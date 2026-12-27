@@ -30,7 +30,32 @@ public:
 
     ~PendingDescription()
     {
-        static_cast<void>(owner_->release_description(id_));
+        if (owner_)
+        {
+            static_cast<void>(owner_->release_description(id_));
+        }
+    }
+
+    u16 take()
+    {
+        owner_ = nullptr;
+        return id_;
+    }
+
+    Status publish(sched::ProcessResources& resources, sched::SchedulerState::DescriptorSlot& slot, bool close_on_exec)
+    {
+        auto status = owner_->install_reserved_descriptor(
+            resources,
+            slot,
+            id_,
+            close_on_exec,
+            sched::SchedulerState::DescriptorReference::transfer
+        );
+        if (status)
+        {
+            take();
+        }
+        return status;
     }
 
 private:
@@ -74,6 +99,11 @@ public:
     [[nodiscard]] Fd fd() const
     {
         return slot_.fd;
+    }
+
+    [[nodiscard]] Status publish(PendingDescription& pending, bool close_on_exec)
+    {
+        return pending.publish(resources_, slot_, close_on_exec);
     }
 
     [[nodiscard]] Status publish(u16 description, bool close_on_exec)
@@ -332,7 +362,7 @@ Result<Fd> PosixService::openat_limited(
         }
         static_cast<void>(reserved->path.assign(path));
         const auto number = fd.fd();
-        if (auto status = fd.publish(description.value(), (flags & o_CLOEXEC) != 0); !status.ok())
+        if (auto status = fd.publish(pending, (flags & o_CLOEXEC) != 0); !status.ok())
         {
             return status;
         }
@@ -422,14 +452,10 @@ Result<Fd> PosixService::openat_limited(
     const auto number = fd.fd();
     if (truncating && deferred)
     {
-        if (auto status = scheduler_->retain_description(description.value()); !status)
-        {
-            return status;
-        }
-        *deferred = {fd.take(), description.value(), nullptr, flags, max_regular_size};
+        *deferred = {fd.take(), pending.take(), nullptr, flags, max_regular_size};
         return Status::would_block("open awaits truncation");
     }
-    if (auto status = fd.publish(description.value(), (flags & o_CLOEXEC) != 0); !status.ok())
+    if (auto status = fd.publish(pending, (flags & o_CLOEXEC) != 0); !status.ok())
     {
         return status;
     }
@@ -813,7 +839,7 @@ Result<Fd> PosixService::memfd_create(std::string_view name, u32 flags)
     }
     PendingDescription pending(*scheduler_, description.value());
     const auto number = fd.fd();
-    if (auto status = fd.publish(description.value(), (flags & mfd_CLOEXEC) != 0); !status)
+    if (auto status = fd.publish(pending, (flags & mfd_CLOEXEC) != 0); !status)
     {
         return status;
     }

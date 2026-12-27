@@ -1257,6 +1257,12 @@ Result<uptr> native_brk(sched::ProcessResources& resources, uptr address);
 
 Status store(Pages& pages, uptr address, const void* data, usize count);
 Status string_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& result);
+
+inline Status pathname_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& path)
+{
+    return uaccess::copy_pathname(space, address, path);
+}
+
 i64 error(Status status);
 Status encode_result(const sched::ProcessControlBlock& process, hw::UserFrame& frame, i64 result);
 Status set_result(const sched::ProcessControlBlock& process, hw::UserFrame& frame, i64 result);

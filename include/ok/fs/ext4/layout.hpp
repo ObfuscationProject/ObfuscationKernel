@@ -345,7 +345,12 @@ public:
         const ResolveContext& context
     ) override;
     Status remove(std::string_view name, bool directory) override;
-    Status remove_checked(std::string_view name, bool directory, const ResolveContext& context) override;
+    Status remove_checked(
+        std::string_view name,
+        bool directory,
+        const ResolveContext& context,
+        RemovalCheck* check = nullptr
+    ) override;
     Status chmod(u32 mode) override;
     ModeChangeResult change_mode(u32 mode, user::Credentials caller) override;
     Status chown(u32 uid, u32 gid) override;
@@ -393,7 +398,7 @@ private:
         const RenameCheck* check = nullptr
     );
     Result<FixedString<96>> directory_path_active(const Node& root) const;
-    Status remove_active(std::string_view name, bool directory, const ResolveContext& context);
+    Status remove_active(std::string_view name, bool directory, const ResolveContext& context, RemovalCheck* check);
     Status chmod_active(u32 mode);
     ModeChangeResult change_mode_active(u32 mode, user::Credentials caller);
     Status chown_active(u32 uid, u32 gid, bool clear_set_id = false);
@@ -535,7 +540,7 @@ private:
         return timestamps_ == Ext4TimestampPolicy::maintained;
     }
 
-    Status validate_times(const Inode& record) const;
+    Status validate_times(const Inode& record, FileAttributes* times = nullptr) const;
     Status prepare_event(TimestampEvent& event, std::span<const TimestampTarget> targets);
     Status apply_event(const TimestampEvent& event, Inode& record, Ext4TimestampFields fields) const;
     Status apply_mode(u32 ino, Inode& record, u32 mode);
@@ -571,7 +576,7 @@ private:
     Status write_block(u32 block, const Block& data);
     // File contents: always written to the home block (ordered data).
     Status write_data_block(u32 block, const Block& data);
-    Result<Inode> inode(u32 ino) const;
+    Result<Inode> inode(u32 ino, FileAttributes* times = nullptr) const;
     Status save_inode(u32 ino, const Inode& data);
     // A nonzero owner verifies extent block checksums with its inode seed.
     Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0) const;
@@ -764,6 +769,7 @@ private:
     Status destroy(u32 ino);
     Ext4Node* evict_locked();
     Ext4Node* node(u32 ino, std::string_view name);
+    Ext4Node* node_locked(u32 ino, std::string_view name);
     Metadata metadata(const Inode& inode) const;
     Status writable(const Inode& inode) const;
     // A socket inode the durable writer accepts: no flags, size, blocks or

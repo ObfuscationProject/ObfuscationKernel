@@ -25,7 +25,7 @@ def main():
         subprocess.run([*shlex.split(args.cxx), '-std=c++23', '-O1', '-g', '-Wall', '-Wextra',
                         '-Wpedantic', '-Werror', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
                         *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []),
-                        '-DOK_ARCH_TARGET_X86_64', '-I', str(root/'include'),
+                        '-DOK_ARCH_TARGET_X86_64', '-DOK_HOST_PATH_METRICS', '-I', str(root/'include'),
                         *(str(path) for path in sources), '-o', str(executable)], check=True)
         subprocess.run([str(executable)], check=True)
     print('PASS all ten Linux openat profiles: hosted adapter/service models; no guest execution', flush=True)

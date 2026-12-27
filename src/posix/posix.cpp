@@ -1,5 +1,6 @@
 #include "ok/posix/posix.hpp"
 
+#include "../fs/path_metrics.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/syscall/syscall.hpp"
 
@@ -199,6 +200,7 @@ sched::ThreadLocalState& PosixService::thread_local_state()
 
 user::Credentials PosixService::user_credentials() const
 {
+    OK_PATH_COUNT(credentials);
     if (const auto bound = caller(); bound.process)
     {
         return bound.process->credentials();

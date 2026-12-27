@@ -28,6 +28,8 @@ def main():
     source = output / 'source'
     root = Path(__file__).resolve().parents[1]
     names = ['include/ok/fs/fat.hpp', 'include/ok/fs/fat_fs.hpp', 'src/fs/fat.cpp', 'src/fs/fat_fs.cpp',
+             'src/fs/path_metrics.hpp', 'src/fs/ram_directory.hpp', 'src/fs/ram_lookup_stats.hpp',
+             'src/smp/rcu_pool.hpp', 'src/arch/x86_64/cpu_local.hpp', 'src/arch/tlb_tags.hpp',
              'tests/host/fat_fs_tests.cpp', 'scripts/test_fat_fs.py', 'src/fs/vfs.cpp', 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp', 'src/arch/x86_64/ops.cpp', 'src/arch/ops_private.hpp']
     shutil.copytree(root / 'include', source / 'include')
     for name in names:

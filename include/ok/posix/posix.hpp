@@ -329,7 +329,8 @@ public:
 
     [[nodiscard]] fs::Credentials credentials() const
     {
-        return fs::Credentials{.uid = euid(), .gid = egid()};
+        const auto ids = user_credentials();
+        return {.uid = ids.euid, .gid = ids.egid};
     }
 
     [[nodiscard]] user::Credentials user_credentials() const;

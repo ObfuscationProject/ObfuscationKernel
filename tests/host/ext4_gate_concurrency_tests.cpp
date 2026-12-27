@@ -524,6 +524,11 @@ void inline_release(const Bytes& image)
     CHECK(root->create("victim", NodeType::regular));
     auto* victim = static_cast<Ext4Node*>(child(*root, "victim"));
     CHECK(root->remove("victim", false));
+    // Reclaiming a second inode must leave the held one blocking a clean sync.
+    CHECK(root->create("other", NodeType::regular));
+    CHECK(root->remove("other", false));
+    CHECK(fs->detached_ == 1 && !fs->ready_detached_);
+    CHECK(fs->sync() && fs->dirty_);
     disk.fs = fs.get();
     disk.probe = root;
     static std::atomic<bool> owned{false};
@@ -541,6 +546,8 @@ void inline_release(const Bytes& image)
     }
     CHECK(owned.load() && gate_open(*fs));
     CHECK(victim->phase_ == Ext4Node::Phase::vacant || victim->phase_ == Ext4Node::Phase::tombstone);
+    CHECK(!fs->detached_ && !fs->ready_detached_);
+    CHECK(fs->sync() && !fs->dirty_);
 }
 
 // The hold is recorded at fs_provider: after the description position lock

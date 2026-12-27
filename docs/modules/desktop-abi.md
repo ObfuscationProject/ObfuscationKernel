@@ -191,6 +191,10 @@ both branches merge as 90. UAPI stays 0.17.0.
 
 ## Advisory file locks
 
+The description table lock protects the live flock count. Last close skips
+the cleanup scan when there are no locks and the description has no epoll
+watches.
+
 A flock conversion drops the old lock before competing for the new one.
 A failed nonblocking upgrade therefore releases its shared lock. Duplicates
 and forked descriptors share the same flock owner.

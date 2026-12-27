@@ -218,6 +218,9 @@ void namespace_mutations(fs::Node& root)
     CHECK(left->rename("source", *right, "victim"));
     CHECK(!left->lookup("source") && right->lookup("victim") == source);
     CHECK(victim->metadata().link_count == 0 && source->metadata().link_count == 3);
+    fs::RemovalCheck stale{*victim};
+    CHECK(right->remove_checked("victim", false, {}, &stale) && stale.changed);
+    CHECK(right->lookup("victim") == source);
     check_content(*victim, "victim");
     CHECK(victim->write(0, bytes("Victim")));
     check_content(*source, "source");

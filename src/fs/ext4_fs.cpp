@@ -576,9 +576,14 @@ Status Ext4Node::remove(std::string_view name, bool directory)
     return remove_checked(name, directory, {});
 }
 
-Status Ext4Node::remove_checked(std::string_view name, bool directory, const ResolveContext& context)
+Status Ext4Node::remove_checked(
+    std::string_view name,
+    bool directory,
+    const ResolveContext& context,
+    RemovalCheck* check
+)
 {
-    return name_operation([&] { return remove_active(name, directory, context); });
+    return name_operation([&] { return remove_active(name, directory, context, check); });
 }
 
 Status Ext4Node::chmod(u32 mode)
@@ -1175,10 +1180,13 @@ bool Ext4Node::concurrent_io() const
     return true;
 }
 
-Status Ext4FileSystem::validate_times(const Inode& record) const
+Status Ext4FileSystem::validate_times(const Inode& record, FileAttributes* times) const
 {
-    FileAttributes attributes;
-    return io_status(decode_ext4_times(std::span<const std::byte>{record}.first(inode_size_), attributes));
+    OK_PATH_COUNT(time_decodes);
+    FileAttributes discarded;
+    return io_status(
+        decode_ext4_times(std::span<const std::byte>{record}.first(inode_size_), times ? *times : discarded)
+    );
 }
 
 Status Ext4FileSystem::apply_event(const TimestampEvent& event, Inode& record, Ext4TimestampFields fields) const
@@ -1709,7 +1717,7 @@ Status Ext4FileSystem::write_block(u32 block, const Block& data)
     return status;
 }
 
-Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
+Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino, FileAttributes* times) const
 {
     if (maintained() && failed_)
     {
@@ -1720,7 +1728,8 @@ Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
         return io_status(corrupt());
     }
     const auto group = (ino - 1) / inodes_per_group_;
-    Block buffer{};
+    Block buffer;
+    Inode out{};
     const auto table = group_layout_[group].table;
     const auto offset = ((ino - 1) % inodes_per_group_) * inode_size_;
     const auto block = table + offset / block_size_;
@@ -1741,16 +1750,13 @@ Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
                     return Status::io_error("ext4 inode checksum mismatch");
                 }
                 return {};
-            }
+            },
+            within,
+            {out.data(), inode_size_}
         );
         !status)
     {
         return status;
-    }
-    Inode out{};
-    for (usize i = 0; i < inode_size_; ++i)
-    {
-        out[i] = buffer[offset % block_size_ + i];
     }
     if (r32(out.data() + 108))
     {
@@ -1758,7 +1764,7 @@ Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
     }
     if (maintained())
     {
-        if (auto status = validate_times(out); !status)
+        if (auto status = validate_times(out, times); !status)
         {
             return status;
         }
@@ -2576,6 +2582,7 @@ Result<Ext4FileSystem::DirectoryBlock> Ext4FileSystem::directory_block(
 
 Result<Ext4FileSystem::Location> Ext4FileSystem::find(u32 dir, const Inode& directory, std::string_view name) const
 {
+    OK_PATH_COUNT(directory_searches);
     if ((r16(directory.data()) & mode_type_mask) != mode_directory)
     {
         return Status::invalid_argument("not a directory");
@@ -3160,7 +3167,13 @@ Ext4Node* Ext4FileSystem::evict_locked()
 
 Ext4Node* Ext4FileSystem::node(u32 ino, std::string_view name)
 {
+    OK_PATH_COUNT(node_locks);
     smp::ScopedSpinLock guard(identity_lock_);
+    return node_locked(ino, name);
+}
+
+Ext4Node* Ext4FileSystem::node_locked(u32 ino, std::string_view name)
+{
     if (!ino || ino > inodes_)
     {
         if (!failed_)
@@ -3231,12 +3244,19 @@ Result<Metadata> Ext4Node::query_metadata_active() const
     {
         return Status::not_found("ext4 node was removed");
     }
-    auto data = fs_->inode(ino_);
+    FileAttributes times;
+    auto data = fs_->inode(ino_, &times);
     if (!data)
     {
         return data.status();
     }
     auto metadata = fs_->metadata(data.value());
+    if (fs_->maintained())
+    {
+        metadata.attributes = times;
+        metadata.attributes.access.source = metadata.attributes.modification.source =
+            metadata.attributes.change.source = TimestampSource::maintained_ext4;
+    }
     metadata.attributes.inode = ino_;
     metadata.attributes.mark(Attribute::inode);
     auto allocation = ext4_allocated_blocks512(
@@ -3254,21 +3274,12 @@ Result<Metadata> Ext4Node::query_metadata_active() const
     {
         return fs_->io_status(allocation.status());
     }
-    if (!fs_->writable_ || fs_->maintained())
+    if (!fs_->writable_)
     {
-        if (auto status = decode_ext4_times(
-                std::span<const std::byte>{data.value()}.first(fs_->inode_size_),
-                metadata.attributes
-            );
-            !status)
+        if (auto status = fs_->validate_times(data.value(), &metadata.attributes); !status)
         {
-            return fs_->io_status(status);
+            return status;
         }
-    }
-    if (fs_->maintained())
-    {
-        metadata.attributes.access.source = metadata.attributes.modification.source =
-            metadata.attributes.change.source = TimestampSource::maintained_ext4;
     }
     return metadata;
 }
@@ -3826,6 +3837,10 @@ Result<Node*> Ext4Node::lookup_active(std::string_view name, bool retained, bool
     {
         return Status::not_found("ext4 node was removed");
     }
+    if (name.size() > max_name_length)
+    {
+        return Status::name_too_long("ext4 name exceeds 255 bytes");
+    }
     auto data = fs_->inode(ino_);
     if (!data)
     {
@@ -3840,26 +3855,25 @@ Result<Node*> Ext4Node::lookup_active(std::string_view name, bool retained, bool
     {
         return fs_->io_status(corrupt());
     }
-    auto* node = fs_->node(found.value(), name);
+    OK_PATH_COUNT(node_locks);
+    smp::ScopedSpinLock guard(fs_->identity_lock_);
+    auto* node = fs_->node_locked(found.value(), name);
     if (!node)
     {
         return Status::no_memory("ext4 node cache capacity exceeded");
     }
+    if (retained)
     {
-        smp::ScopedSpinLock guard(fs_->identity_lock_);
-        if (retained)
+        if (auto status = node->retain_locked(); !status)
         {
-            if (auto status = node->retain_locked(); !status)
-            {
-                return status;
-            }
+            return status;
         }
-        if (exposed)
+    }
+    if (exposed)
+    {
+        if (auto status = node->expose_locked(); !status)
         {
-            if (auto status = node->expose_locked(); !status)
-            {
-                return status;
-            }
+            return status;
         }
     }
     return static_cast<Node*>(node);
@@ -4305,7 +4319,11 @@ Status Ext4Node::create_symlink_active(
     {
         return Status::not_found("ext4 node was removed");
     }
-    if (!valid_name(name) || target.empty() || target.find('\0') != std::string_view::npos)
+    if (auto status = name_status(name, "invalid symbolic link name"); !status)
+    {
+        return status;
+    }
+    if (target.empty() || target.find('\0') != std::string_view::npos)
     {
         return Status::invalid_argument("invalid symbolic link");
     }
@@ -4755,9 +4773,9 @@ Status Ext4Node::link_active(std::string_view name, Node& target, const ResolveC
     {
         return Status::cross_device("hard link crosses filesystems");
     }
-    if (!valid_name(name))
+    if (auto status = name_status(name, "invalid hard link name"); !status)
     {
-        return Status::invalid_argument("invalid hard link name");
+        return status;
     }
     auto& source = static_cast<Ext4Node&>(target);
     if (!source.ino_)
@@ -4864,9 +4882,12 @@ Result<bool> Ext4Node::rename_active(
     {
         return Status::cross_device("rename crosses filesystems");
     }
-    if (!valid_name(old_name) || !valid_name(new_name))
+    for (auto name : {old_name, new_name})
     {
-        return Status::invalid_argument("invalid rename component");
+        if (auto status = name_status(name, "invalid rename component"); !status)
+        {
+            return status;
+        }
     }
     auto& new_parent = static_cast<Ext4Node&>(destination);
     if (!new_parent.ino_)
@@ -5203,15 +5224,20 @@ Result<bool> Ext4Node::rename_active(
     return true;
 }
 
-Status Ext4Node::remove_active(std::string_view name, bool directory, const ResolveContext& context)
+Status Ext4Node::remove_active(
+    std::string_view name,
+    bool directory,
+    const ResolveContext& context,
+    RemovalCheck* check
+)
 {
     if (!fs_ || !ino_)
     {
         return Status::not_found("ext4 node was removed");
     }
-    if (!valid_name(name))
+    if (auto status = name_status(name, "invalid removal name"); !status)
     {
-        return Status::invalid_argument("invalid removal name");
+        return status;
     }
     auto parent = fs_->inode(ino_);
     if (!parent)
@@ -5227,12 +5253,20 @@ Status Ext4Node::remove_active(std::string_view name, bool directory, const Reso
     {
         return location.status();
     }
-    auto found_victim = lookup_active(name, false, false);
-    if (!found_victim)
+    const auto number = location.value().inode;
+    if (!number || number > fs_->inodes_)
     {
-        return found_victim.status();
+        return fs_->io_status(corrupt());
     }
-    auto* victim = static_cast<Ext4Node*>(found_victim.value());
+    auto* victim = fs_->node(number, name);
+    if (!victim)
+    {
+        return Status::no_memory("ext4 node cache capacity exceeded");
+    }
+    if (check && &check->victim != victim)
+    {
+        return check->conflict();
+    }
     auto data = fs_->inode(victim->ino_);
     if (!data)
     {
@@ -5268,10 +5302,13 @@ Status Ext4Node::remove_active(std::string_view name, bool directory, const Reso
     {
         return fs_->io_status(corrupt());
     }
-    Ext4FileSystem::Block block{};
-    if (auto status = fs_->read_block(location.value().block, block); !status.ok())
+    Ext4FileSystem::Block block;
+    if (!fs_->durable())
     {
-        return status;
+        if (auto status = fs_->read_block(location.value().block, block); !status)
+        {
+            return status;
+        }
     }
     Ext4FileSystem::TimestampEvent event;
     const Ext4FileSystem::TimestampTarget times[]{
@@ -5515,7 +5552,8 @@ Result<DirectoryListing> Ext4Node::list_active(DirectoryReadIntent intent, usize
                         full = true;
                         return false;
                     }
-                    auto child_inode = fs_->inode(number);
+                    FileAttributes times;
+                    auto child_inode = fs_->inode(number, &times);
                     if (!child_inode)
                     {
                         failure = child_inode.status();
@@ -5528,22 +5566,14 @@ Result<DirectoryListing> Ext4Node::list_active(DirectoryReadIntent intent, usize
                         return false;
                     }
                     target.metadata = fs_->metadata(child_inode.value());
-                    target.metadata.attributes.inode = number;
-                    target.metadata.attributes.mark(Attribute::inode);
                     if (fs_->maintained())
                     {
-                        if (auto status = decode_ext4_times(
-                                std::span<const std::byte>{child_inode.value()}.first(fs_->inode_size_),
-                                target.metadata.attributes
-                            );
-                            !status)
-                        {
-                            failure = fs_->io_status(status);
-                            return false;
-                        }
+                        target.metadata.attributes = times;
                         target.metadata.attributes.access.source = target.metadata.attributes.modification.source =
                             target.metadata.attributes.change.source = TimestampSource::maintained_ext4;
                     }
+                    target.metadata.attributes.inode = number;
+                    target.metadata.attributes.mark(Attribute::inode);
                     return true;
                 }
             ))

@@ -92,7 +92,10 @@ void cache_contract(Disk& disk, fs::Ext4FileSystem& volume, memory::MemoryManage
         CHECK(!volume.durable_report().staged_blocks && !vfs.lookup("/bad"));
     }
     CHECK(volume.durable_report().aborted_operations && root->create("bad", fs::NodeType::directory));
+    fs::path_metrics = {};
     CHECK(root->remove("bad", true) && volume.sync());
+    // The durable erase locates the entry again after possible inline expansion.
+    CHECK(fs::path_metrics.directory_searches == 2);
 
     CHECK(vfs.create("/sparse", fs::NodeType::regular));
     auto sparse = vfs.resolve({}, "/sparse");
@@ -189,6 +192,18 @@ void cache_contract(Disk& disk, fs::Ext4FileSystem& volume, memory::MemoryManage
 
 void path_walks(const Bytes& image, bool mounted)
 {
+    if (mounted)
+    {
+        testing::ext4_clock::set({{1700000111, 123456789}, {0, 1}, 1, time::RealtimeOrigin::administrator_software});
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(disk, {true, fs::Ext4TimestampPolicy::maintained}));
+        fs::path_metrics = {};
+        auto metadata = volume->root()->query_metadata();
+        CHECK(metadata && metadata.value().attributes.access.source == fs::TimestampSource::maintained_ext4);
+        CHECK(fs::path_metrics.time_decodes == 1);
+        testing::ext4_clock::reset();
+    }
     alignas(4096) static std::array<std::byte, 64 * 1024 * 1024> ram;
     memory::MemoryManager manager;
     memory::PhysicalMemoryMap map;
@@ -378,6 +393,19 @@ void path_walks(const Bytes& image, bool mounted)
         auto file = service.open("/a/b/c/d/e/file", posix::o_RDONLY);
         CHECK(file && service.close(file.value()));
         auto deep = count();
+        CHECK(!fs::path_metrics.detached_slots);
+        CHECK(fs::path_metrics.node_locks == 6 && fs::path_metrics.directory_searches == 6);
+        if (round)
+        {
+            const auto& open = fs::path_metrics;
+            CHECK(open.hits == 25 && !open.crc_bytes && open.cache_bytes == 19 * 256 + 6 * 4096);
+            std::printf(
+                "ext4 open depth=6 hits=%u copied=%u detached=%u\n",
+                open.hits,
+                open.cache_bytes,
+                open.detached_slots
+            );
+        }
         disk.arm();
         start_reads(service);
         auto start = count();

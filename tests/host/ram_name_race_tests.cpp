@@ -282,6 +282,25 @@ void rename_changes_the_checked_nodes()
     Fixture f;
     const auto rename = [&](std::string_view from, std::string_view to)
     { return f.vfs.rename(as_user(), from, as_user(), to); };
+    // A file cannot inherit the trailing slash check of the directory it replaces.
+    for (bool slash_on_source : {false, true})
+    {
+        CHECK(f.vfs.create("/tmp/d", NodeType::directory));
+        u64 replacement{};
+        at(move,
+           false,
+           [&]
+           {
+               CHECK(f.vfs.rmdir("/tmp/d"));
+               replacement = f.make("/tmp/d");
+           });
+        CHECK(
+            f.vfs.rename(slash_on_source ? "/tmp/d/" : "/tmp/d", slash_on_source ? "/tmp/e" : "/tmp/e/").code()
+            == StatusCode::not_directory
+        );
+        CHECK(replacement && f.inode("/tmp/d") == replacement && !f.inode("/tmp/e"));
+        CHECK(f.vfs.unlink("/tmp/d"));
+    }
     // A root file takes the source's name.
     const auto own = f.make("/tmp/a", user.uid);
     u64 foreign{};
@@ -486,6 +505,7 @@ void enumeration_and_rename_finish()
     Fixture f;
     CHECK(f.vfs.create("/tmp/C", NodeType::directory));
     CHECK(f.vfs.create("/tmp/P", NodeType::directory));
+    f.make("/tmp/P/skip");
     CHECK(f.vfs.rename("/tmp/C", "/tmp/P/C"));
     const auto file = f.make("/tmp/P/f");
     auto parent = f.vfs.resolve({}, "/tmp/P"), child = f.vfs.resolve({}, "/tmp/P/C");
@@ -524,8 +544,11 @@ void enumeration_and_rename_finish()
                      wait_for([&] { return spins[2] > 0 || done; }, "the rename did not reach its locks");
                  }}
             );
-            auto listing = parent.value().node()->list_from(0);
+            auto listing = parent.value().node()->list_from(1);
             CHECK(listing && listing.value().count == 2);
+            const auto& entries = listing.value().entries;
+            CHECK(entries[0].name.view() == "C" && entries[0].metadata.type == NodeType::directory);
+            CHECK(entries[1].name.view() == "f" && entries[1].metadata.attributes.inode == file);
             listed = true;
         }
     );
@@ -533,6 +556,7 @@ void enumeration_and_rename_finish()
     renamer.join();
     lister.join();
     CHECK(f.inode("/tmp/P/C/f") == file);
+    CHECK(f.vfs.unlink("/tmp/P/skip"));
     CHECK(f.vfs.unlink("/tmp/P/C/f") && f.vfs.rmdir("/tmp/P/C") && f.vfs.rmdir("/tmp/P"));
 }
 
@@ -547,11 +571,14 @@ void nothing_is_created_in_a_removed_directory()
             CHECK(f.vfs.create(parent, NodeType::directory));
             auto held = f.vfs.resolve({}, parent);
             CHECK(held);
+            const bool shm = parent.starts_with("/dev/shm/");
+            const auto before = f.vfs.ram_statistics(shm);
             at(ADDRESS(RamNode::attach_child), false, [&] { CHECK(f.vfs.rmdir(parent)); });
             CHECK(f.vfs.create({}, parent + "/C", type, 0755, 0, 0, "target").code() == StatusCode::not_found);
             CHECK(held.value().node()->metadata().link_count == 0);
             CHECK(held.value().node()->list_from(0).value().count == 0);
-            // ~Fixture: both nodes are free again.
+            const auto after = f.vfs.ram_statistics(shm);
+            CHECK(after.free_files == before.free_files && after.free_blocks == before.free_blocks);
         }
     }
 }
@@ -620,13 +647,15 @@ enum class Kind : u8
     rmdir,
     rename,
     link,
+    symlink,
     lookup,
+    nested,
+    follow,
     list,
     links
 };
 
-// One operation and what it returned. Directories are held handles and names
-// have one component, so each operation is one step, link excepted.
+// A hard link or a nested path can keep the first lookup across a rename.
 struct Operation
 {
     Kind kind{};
@@ -644,6 +673,7 @@ struct ModelNode
     u32 links{};
     u64 parent{};
     std::vector<Entry> entries{};
+    bool symlink{};
 };
 
 struct Model
@@ -725,8 +755,7 @@ struct Model
         return StatusCode::ok;
     }
 
-    // Runs `op` here and compares. `source` is what the first step of a hard
-    // link found; `more`: the second step is still to come.
+    // Keep the first result in source while another step can interleave.
     bool step(const Operation& op, u64& source, bool& more)
     {
         const auto& directory = nodes.at(op.from);
@@ -735,6 +764,7 @@ struct Model
         {
             case Kind::create:
             case Kind::mkdir:
+            case Kind::symlink:
                 if (!directory.links || found)
                 {
                     return op.code == (found ? StatusCode::already_exists : StatusCode::not_found);
@@ -743,7 +773,8 @@ struct Model
                 {
                     return false;
                 }
-                nodes[op.result] = {op.kind == Kind::mkdir, op.kind == Kind::mkdir ? 2u : 1u, 0, {}};
+                nodes[op.result] =
+                    {op.kind == Kind::mkdir, op.kind == Kind::mkdir ? 2u : 1u, 0, {}, op.kind == Kind::symlink};
                 add(op.from, op.name, op.result);
                 return true;
             case Kind::unlink:
@@ -790,8 +821,35 @@ struct Model
                     add(op.to, op.new_name, source);
                     return op.code == StatusCode::ok;
                 }
+            case Kind::nested:
+                if (!source)
+                {
+                    if (!found)
+                    {
+                        return op.code == StatusCode::not_found;
+                    }
+                    const auto& first = nodes.at(found);
+                    if (!first.directory && !first.symlink)
+                    {
+                        return op.code == StatusCode::not_directory;
+                    }
+                    // All symlinks point to "." in the directory of the lookup.
+                    source = first.symlink ? op.from : found;
+                    more = true;
+                    return true;
+                }
+                {
+                    const auto child = find(source, op.new_name);
+                    return child ? op.code == StatusCode::ok && op.result == child : op.code == StatusCode::not_found;
+                }
             case Kind::lookup:
-                return found ? op.code == StatusCode::ok && op.result == found : op.code == StatusCode::not_found;
+            case Kind::follow:
+                if (!found)
+                {
+                    return op.code == StatusCode::not_found;
+                }
+                return op.code == StatusCode::ok
+                       && op.result == (op.kind == Kind::follow && nodes.at(found).symlink ? op.from : found);
             case Kind::list:
                 return op.code == StatusCode::ok && op.entries == directory.entries;
             case Kind::links:
@@ -831,6 +889,9 @@ struct Search
         for (const auto& [inode, node] : state.model.nodes)
         {
             put(inode);
+            put(node.directory);
+            put(node.symlink);
+            put(node.parent);
             put(node.links);
             put(node.entries.size());
             for (const auto& entry : node.entries)
@@ -933,11 +994,15 @@ struct RandomRun
         {
             case Kind::create:
             case Kind::mkdir:
+            case Kind::symlink:
             {
-                const auto type = op.kind == Kind::mkdir ? NodeType::directory : NodeType::regular;
+                const auto type = op.kind == Kind::mkdir     ? NodeType::directory
+                                  : op.kind == Kind::symlink ? NodeType::symlink
+                                                             : NodeType::regular;
                 VirtualFileSystem::OperationGuard operation(vfs);
                 CHECK(operation);
-                auto made = vfs.create_unlocked(in(from), name, type, 0755, 0, 0, {}, false);
+                auto made =
+                    vfs.create_unlocked(in(from), name, type, 0755, 0, 0, type == NodeType::symlink ? "." : "", false);
                 op.code = made.status().code();
                 op.result = made ? made.value().node()->metadata().attributes.inode : 0;
                 break;
@@ -953,8 +1018,16 @@ struct RandomRun
                 op.code = vfs.link(in(from), name, in(to), new_name).code();
                 break;
             case Kind::lookup:
+            case Kind::follow:
+            case Kind::nested:
             {
-                auto found = vfs.resolve(in(from), name, FinalComponent::no_follow);
+                const char nested[]{op.name, '/', '/', '.', '/', op.new_name};
+                const auto path = op.kind == Kind::nested ? std::string_view{nested, sizeof(nested)} : name;
+                auto found = vfs.resolve(
+                    in(from),
+                    path,
+                    op.kind == Kind::follow ? FinalComponent::follow : FinalComponent::no_follow
+                );
                 op.code = found.status().code();
                 op.result = found ? found.value().node()->metadata().attributes.inode : 0;
                 break;
@@ -1030,7 +1103,7 @@ void random_names_match_a_serial_order(std::string_view base, usize rounds, u64 
                     {
                         auto& op = history[cpu].emplace_back();
                         // Mostly changes, and few names, so that they meet.
-                        op.kind = static_cast<Kind>(random(4) ? random(6) : random(9));
+                        op.kind = static_cast<Kind>(random(2) ? random(7) : random(12));
                         op.name = static_cast<char>('a' + random(2));
                         op.new_name = static_cast<char>('a' + random(2));
                         run.perform(op, random(3), random(3));

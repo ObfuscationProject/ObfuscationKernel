@@ -1,10 +1,12 @@
 #pragma once
 
 #include "ok/arch/execution.hpp"
+#include "ok/core/fixed.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/smp/lock.hpp"
 
+#include <array>
 #include <atomic>
 #include <type_traits>
 #include <utility>
@@ -132,6 +134,53 @@ inline Status recover(
     auto once = [&] { return hw::copy_from_user(space, destination, source, size); };
     auto status = once();
     return status ? status : detail::recover(space, source, size, false, Attempt{once}, status);
+}
+
+[[nodiscard]] inline Status copy_string(const hw::AddressSpace& space, uptr address, FixedString<256>& result)
+{
+    result.clear();
+    std::array<char, 256> chunk;
+    while (result.size() < chunk.size())
+    {
+        const auto at = address + result.size();
+        if (at < address)
+        {
+            return Status::fault("invalid user string");
+        }
+        const usize page = hw::page_size - at % hw::page_size;
+        const usize left = chunk.size() - result.size();
+        usize count = page < left ? page : left;
+        // Never fault in the next page speculatively. A short mapping can
+        // still contain a terminator before the refused part of this chunk.
+        while (!uaccess::copy_from_user(space, chunk.data(), at, count))
+        {
+            if (count == 1)
+            {
+                return Status::fault("invalid user string");
+            }
+            count /= 2;
+        }
+        usize used = 0;
+        while (used < count && chunk[used])
+        {
+            ++used;
+        }
+        if (auto status = result.append({chunk.data(), used}); !status)
+        {
+            return status;
+        }
+        if (used < count)
+        {
+            return {};
+        }
+    }
+    return Status::overflow("user string exceeds limit");
+}
+
+[[nodiscard]] inline Status copy_pathname(const hw::AddressSpace& space, uptr address, FixedString<256>& path)
+{
+    auto status = copy_string(space, address, path);
+    return status.code() == StatusCode::overflow ? Status::name_too_long("pathname exceeds capacity") : status;
 }
 
 [[nodiscard]] inline Status copy_to_user(

@@ -1,4 +1,5 @@
 // Simulated CPUs. Private access lets the model stop a lookup after its acquire load.
+#include "../../src/fs/path_metrics.hpp"
 #include "../../src/fs/ram_directory.hpp"
 #include "../../src/fs/ram_lookup_stats.hpp"
 #include "ok/posix/posix.hpp"
@@ -50,6 +51,71 @@ void missing(RamNode& parent, std::string_view name)
     const auto before = locks();
     assert(parent.lookup_child_retained(name).status().code() == StatusCode::not_found);
     assert(locks() == before + 1);
+}
+
+void walk_cost()
+{
+    auto fs = std::make_unique<VirtualFileSystem>();
+    auto scheduler = std::make_unique<sched::Scheduler>();
+    driver::ConsoleDriver console;
+    auto service = std::make_unique<posix::PosixService>();
+    assert(console.start() && service->initialize(*fs, console, *scheduler));
+    for (auto directory : {"/a", "/a/b", "/a/b/c", "/a/b/c/d", "/a/b/c/d/e"})
+    {
+        assert(fs->create(directory, NodeType::directory));
+    }
+    for (auto path : {"/f", "/a/b/f", "/a/b/c/d/e/f"})
+    {
+        assert(fs->create(path, NodeType::regular));
+        const auto depth = std::string_view(path).size() / 2;
+        // Include the first lookup and hits after the index has warmed.
+        for (usize i = 0; i < 16; ++i)
+        {
+            path_metrics = {};
+            auto stat = service->stat(path);
+            assert(stat && path_metrics.ram_metadata == depth + 1);
+            assert(path_metrics.admissions == 1 && path_metrics.credentials == 1);
+            assert(!path_metrics.path_copies && path_metrics.separators == depth);
+            assert(!path_metrics.mount_slots && !path_metrics.wait_slots);
+            path_metrics = {};
+            auto opened = service->open(path, posix::o_RDONLY);
+            assert(opened && path_metrics.ram_metadata == depth + 1);
+            assert(path_metrics.description_retains == 1);
+            assert(path_metrics.admissions == 1 && path_metrics.credentials == 2);
+            assert(!path_metrics.mount_slots && !path_metrics.wait_slots);
+            assert(service->close(opened.value()));
+            assert(!path_metrics.desktop_purges);
+        }
+        std::printf("RAM stat/open depth=%zu metadata=%zu per call\n", depth, depth + 1);
+    }
+    {
+        VirtualFileSystem::OperationGuard operation(*fs);
+        assert(operation);
+        assert(fs->queue_operation_wait({1, 1, 1}).value());
+        assert(fs->queue_operation_wait({1, 2, 1}).value());
+        assert(fs->cancel_operation_wait({1, 1, 1}));
+        path_metrics = {};
+    }
+    assert(path_metrics.wait_slots == 1 && fs->take_ready_operation_wait().value().thread == 2);
+    auto mount = fs->mount_ram_owned("/a");
+    assert(mount && !service->stat("/a/b/f") && path_metrics.crossings == 1);
+    assert(fs->detach(mount.value()));
+    auto root = fs->mount_ram_owned("/");
+    assert(root && !service->stat("/f") && fs->detach(root.value()));
+    path_metrics = {};
+    assert(service->stat("/a/b/f") && !path_metrics.mount_slots && !path_metrics.wait_slots);
+    assert(fs->create({}, "/alias", NodeType::symlink, 0777, 0, 0, "a/b"));
+    assert(
+        service->stat("/alias/f")
+        && service->statat(posix::at_FDCWD, "/alias", posix::at_SYMLINK_NOFOLLOW).value().type == NodeType::symlink
+    );
+    assert(fs->create({}, "/second", NodeType::symlink, 0777, 0, 0, "/alias"));
+    path_metrics = {};
+    assert(service->stat("/second///./f") && path_metrics.path_copies == 2);
+    assert(service->stat("/second///f///").status().code() == StatusCode::not_directory);
+    assert(service->set_identity(1000, 1000));
+    assert(fs->chmod("/a", 0700));
+    assert(service->stat("/alias/f").status().code() == StatusCode::denied);
 }
 
 void counters()
@@ -666,7 +732,8 @@ int main()
 {
 #if defined(OK_RAM_DIRECTORY_INDEX)
     for (auto test :
-         {mutations,
+         {walk_cost,
+          mutations,
           validation,
           reconfiguration,
           pressure,
@@ -692,6 +759,7 @@ int main()
         sizeof(directory_indexes)
     );
 #else
+    walk_cost();
     counters();
 #endif
     assert(!lock_violation_count(0) && !lock_violation_count(1) && !lock_violation_count(2));

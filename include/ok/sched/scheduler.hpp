@@ -1477,12 +1477,19 @@ public:
     };
 
     Result<DescriptorSlot> reserve_descriptor_slot(ProcessResources& resources, i32 minimum = 0);
-    // Publishes `description` (one reference taken here) into the reserved slot.
+    enum class DescriptorReference : u8
+    {
+        retain,
+        transfer
+    };
+
+    // Transfer consumes the caller's reference only on success.
     Status install_reserved_descriptor(
         ProcessResources& resources,
         DescriptorSlot& slot,
         u16 description,
-        bool close_on_exec = false
+        bool close_on_exec = false,
+        DescriptorReference reference = DescriptorReference::retain
     );
     // Gives an unpublished reserved slot back; nothing else changes.
     void cancel_descriptor_slot(ProcessResources& resources, DescriptorSlot& slot);

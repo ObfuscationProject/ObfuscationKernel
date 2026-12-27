@@ -48,6 +48,9 @@ CONTROLS = (
     ('parent', (
         ('if (auto status = entry_access(context, metadata_); !status)\n    {\n        return status;\n    }\n    if (name.empty())',
          'static_cast<void>(context);\n    if (name.empty())'),)),
+    ('random', (
+        ('&& (!final || trailing || policy == FinalComponent::follow || policy == FinalComponent::create_target)',
+         '&& (trailing || policy == FinalComponent::follow || policy == FinalComponent::create_target)'),)),
     ('rollback', (
         ('void RamNode::discard()\n{\n    smp::ScopedSpinLock guard(lock_);\n', 'void RamNode::discard()\n{\n'),)),
 )
@@ -96,9 +99,10 @@ def main():
             source.write_text(text)
             program = linked(f'without-{case}', compiled(source, case, '-finstrument-functions', f'-I{(ROOT / VFS).parent}'), test, *others)
             result = subprocess.run([program, case], stderr=subprocess.PIPE, text=True)
-            if result.returncode != 1 or not result.stderr.startswith('FAIL '):
+            expected = 'FAIL no serial order:' if case == 'random' else 'FAIL '
+            if result.returncode != 1 or not result.stderr.startswith(expected):
                 raise ValueError(f'the {case} test did not fail without its fix: {result.returncode} {result.stderr}')
-            print(f'control {case}: {result.stderr.strip()}')
+            print(f'control {case}: {result.stderr.splitlines()[0]}')
 
 
 if __name__ == '__main__':

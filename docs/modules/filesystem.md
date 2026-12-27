@@ -8,7 +8,11 @@ drivers, disk-image creation and root-selection policy.
 
 ## VFS and file semantics
 
-The mount table holds eight roots. Lookup normalizes `.` and `..` before
+The mount table holds eight roots. The namespace gate protects the root
+mount ID and a bitmap of attached slots. Walks visit only attached slots.
+The last operation to leave wakes only queued waiters, tracked separately
+from ready tickets under the VFS bookkeeping lock.
+Lookup normalizes `.` and `..` before
 selecting the longest matching mount path, so `/mount/../tmp` resolves through
 the parent namespace. Lookup, creation, directory listing, removal, metadata,
 read/write, truncate, rename, hard links and sync delegate to the selected filesystem's nodes.
@@ -29,11 +33,29 @@ paths, resolving `..` and rejecting cross-mount rename/link operations. Boot
 root selection explicitly rebinds the kernel service cwd to the selected root;
 ordinary covered directory handles remain unreachable by pathname.
 
-Native string arguments, including both rename paths and unlink, use
-checked copies bounded by the current page and the remaining 256-byte
-capacity. A refused range is retried in smaller pieces. A terminator ends
-the walk before the next page. The Linux open adapter has its own bytewise
-copy in the SDK.
+Linux pathname copies and native string arguments, including both rename
+paths and unlink, use checked copies bounded by the current page and the
+remaining 256-byte capacity. A refused range is retried in smaller pieces.
+A copy may include bytes beyond the terminator on the same page. A NUL
+ends the walk before the next page. Both pathname boundaries report
+ENAMETOOLONG if no NUL appears in the first 256 bytes. Other native strings
+retain their overflow status. Native dispatch clears only the admitted
+output range. An open has no output buffer to clear, and stat clears
+the size of its ABI record.
+
+Symlink creation returns the provider's publication status without looking
+up the new name again. A concurrent unlink cannot turn that success into
+a missing-name error. Releasing the retained parent can still report a
+cleanup failure.
+
+The resolver reads the caller's pathname view until a symlink requires
+expansion. It advances past separators once and keeps the original suffix
+for the expansion length check, including repeated and trailing slashes.
+
+A successful open transfers the pending description reference to its
+reserved descriptor slot. If publication fails the opener still owns the
+reference. Deferred truncation keeps it in the request until completion
+or cancellation.
 
 An exclusive create of an ordinary leaf uses the no-follow creation walk
 after reserving the descriptor. Special components, trailing separators and
@@ -69,9 +91,10 @@ reports the free nodes and buffers. The boot archive may take at most
 beyond that, so that userland keeps room for sockets and runtime directories.
 Until ABI97 the tree had 128 nodes of 3320 bytes: the OS compositor fixture's
 105 archive entries and the boot-time nodes filled it exactly, and `mkdir`
-failed with ENOMEM. RAM, SimpleFS, boot-archive and FAT names
-are limited to 31 bytes (`max_path_segment`); a longer valid component is
-ENAMETOOLONG there, for lookups as for creations.
+failed with ENOMEM. RAM, SimpleFS and FAT names are limited to 31 bytes
+(`max_path_segment`). Lookup and creation return ENAMETOOLONG for longer
+components. The boot archive parser treats a component over 31 bytes as
+malformed input and rejects the archive with EINVAL.
 
 ## Retained RAM lookup
 
@@ -82,6 +105,14 @@ child references are unchanged. Direct borrowed `RamNode::lookup()`, dot
 components, symlinks, misses and failed validation use the locked path.
 The borrowed `VirtualFileSystem::lookup()` walks retained components that
 can use the index before exposing the final identity.
+
+A retained lookup in the local RAM pool returns the child type under the
+child lock on both paths. Ordinary walks query full metadata once per
+parent for search permission and once on the final file for stat or open.
+POSIX stat holds one namespace admission through resolution, final metadata
+and release. Each access decision takes both effective IDs from one snapshot.
+Ordinary RAM stat and open use 2, 4 and 7 queries at depths 1, 3 and 6.
+Symlinks still need a size check. Other providers keep their checked child metadata query.
 
 The first build takes eight successful non-symlink component lookups without
 an entry change. An entry change resets partial progress. If the index served
@@ -166,7 +197,8 @@ and mutation cost in release builds without lookup counters.
 
 Pathname components and directory entries hold up to 255 bytes
 (`max_name_length`, Linux `NAME_MAX`); each filesystem refuses names beyond
-its own limit with ENAMETOOLONG, and ext4 stores the full 255 bytes (lookup,
+its own limit with ENAMETOOLONG. The ext4 block writer stores the full 255
+bytes (lookup,
 create, rename, link, unlink, readdir, htree and the durable writer's
 directory entries; statfs reports `name_max` 255). Before
 `fix/ext4-names-and-sockets` the single constant `max_path_segment = 32`
@@ -202,14 +234,18 @@ direct, name-based `rename` returns `Status::unsupported` through the VFS,
 which the Linux syscall interface maps to ENOSYS. Both ext4
 providers verify the inodes and parent access under their own serialization.
 A changed entry restarts the VFS walk. After four conflicts the fifth
-attempt excludes all RAM and ext4 name changes. The mounted metadata
+attempt excludes all RAM, ext4 and FAT name changes. The mounted metadata
 provider still requires a free destination for a cross-directory move
 and returns EEXIST if the checked destination exists.
 
+Unlink and rmdir pass the retained victim to `Node::remove_checked` outside
+the local RAM pool. Both ext4 providers and FAT compare it with the live
+entry under provider serialization before any write. A replacement restarts
+the walk as for rename. FAT creation and removal also take the name gate.
+Providers with only name-based removal return ENOSYS through the VFS.
 For checked callers, ext4 also verifies parent write and search permission
-at commit for creation, hard links and removal where supported. Unlink and
-rmdir check sticky ownership against the victim found at commit. Providers
-without checked creation or removal hooks retain the VFS prechecks.
+at commit for creation, hard links and removal where supported. Removal
+checks sticky ownership against the current victim.
 
 AF_UNIX pathname sockets bind in the RAM namespace and, with the durable
 ext4 writer, on ext4: `bind` creates a socket inode (mode `S_IFSOCK`, directory
@@ -219,8 +255,9 @@ retained, so `connect` finds the listener by identity), and the binding's
 release releases it like any retained path, outside the scheduler's
 `ofd_table` lock. `unlink` removes the inode like a blockless file. The
 read-only and non-durable ext4 profiles and the mounted-metadata lane refuse
-socket creation (EOPNOTSUPP); the mounted-metadata lane also keeps its own
-31-byte namespace planner limit (`include/ok/fs/ext4/dir.hpp`).
+socket creation (EOPNOTSUPP). The mounted metadata provider enforces its
+31-byte planner limit at lookup, creation, rename and removal
+(`include/ok/fs/ext4/dir.hpp`).
 
 Overwrites preserve bytes beyond the written range, zero-length writes preserve
 file size, reads beyond EOF return zero, and extension fills holes with zeros.

@@ -1978,7 +1978,7 @@ i64 exec_image(
     }
     FixedString<256> path;
     Arguments arguments;
-    if (auto status = string_from_user(space, a[0], path); !status.ok())
+    if (auto status = pathname_from_user(space, a[0], path); !status.ok())
     {
         return error(status);
     }

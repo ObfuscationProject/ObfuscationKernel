@@ -134,6 +134,12 @@ public:
         return change();
     }
 
+    Status create_symlink(std::string_view name, std::string_view target, u32, u32) override
+    {
+        CHECK(name == "link" && target == "file");
+        return change();
+    }
+
     Status remove(std::string_view, bool) override
     {
         return change();
@@ -349,6 +355,22 @@ void directory_descriptors()
     CHECK(f->file.pins == 2);
 }
 
+void symlink_publication()
+{
+    auto f = std::make_unique<Fixture>();
+    // The provider has committed, but the name is already gone or unreadable.
+    for (usize fail : {0u, 2u})
+    {
+        f->root.lookups = f->root.mutations = 0;
+        f->root.fail_lookup = fail;
+        CHECK(f->service.symlinkat("file", posix::at_FDCWD, "/link"));
+        CHECK(f->root.mutations == 1 && f->root.lookups == 1);
+    }
+    f->root.fail_lookup = 0;
+    f->root.fail_mutation = true;
+    CHECK(f->service.symlinkat("file", posix::at_FDCWD, "/link").code() == StatusCode::denied);
+}
+
 void namespace_errors()
 {
     for (int operation = 0; operation < 6; ++operation)
@@ -393,7 +415,8 @@ void namespace_errors()
     auto linked = f->vfs.link("/file", "/missing");
     CHECK(!linked && linked.message() == "directory read failed" && f->root.mutations == 0);
     f->root.fail_lookup_name = {};
-    // A provider with only a name-based rename cannot verify the entries.
+    // A provider with only name-based operations cannot verify the entries.
+    CHECK(f->vfs.unlink("/file").code() == StatusCode::unsupported && f->root.mutations == 0);
     renamed = f->vfs.rename("/file", "/missing");
     CHECK(renamed.code() == StatusCode::unsupported && f->root.mutations == 0);
     CHECK(syscall::ErrnoMapper::errno_for(renamed) == syscall::linux_ENOSYS);
@@ -857,6 +880,7 @@ int main()
     descriptors();
     path_cleanup();
     directory_descriptors();
+    symlink_publication();
     namespace_errors();
     retained_payload_cleanup();
     ram_listing_storage();

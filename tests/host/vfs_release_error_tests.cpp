@@ -186,8 +186,14 @@ struct CountedNode final : fs::Node
         return fail_mutation ? Result<bool>{Status::no_space("primary mutation failure")} : Result<bool>{true};
     }
 
-    Status remove(std::string_view, bool) override
+    Status remove_checked(
+        std::string_view name,
+        bool,
+        const ok::fs::ResolveContext&,
+        ok::fs::RemovalCheck* check
+    ) override
     {
+        CHECK(check && lookup(name) == &check->victim);
         ++mutations;
         return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
     }

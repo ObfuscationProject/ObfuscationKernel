@@ -23,6 +23,9 @@ without a journal keeps the **legacy** profile described below.
 
 ## Clean metadata cache
 
+Maintained mounts decode timestamps while validating the inode. Metadata
+queries and directory listings reuse those values for the same record.
+
 A writable durable mount with a working 4 KiB page allocator uses the
 permanent root directory's otherwise unused `FilePageCache`. Page zero holds
 tags. Each other page holds one clean 1, 2 or 4 KiB filesystem block. The
@@ -37,7 +40,9 @@ An allocation miss can always use the caller's uncached buffer.
 The cache covers inode table reads, directory lookup and enumeration
 (including htree blocks), owner-checked extent mapping and the durable
 allocator's inode and block bitmaps. Admission follows validation. A table
-block tracks verified inode records separately. Directory and extent tags
+block tracks verified inode records separately. A verified hit copies just
+the requested record. An unchecked record still takes the full block
+verification path, even if a neighbour has passed its checksum. Directory and extent tags
 include the inode and generation, and directory tags distinguish index
 and root formats. Bitmap checks use the descriptor checksum fields, except
 for a bitmap just synthesized from an uninitialized group. Regular data,
@@ -106,6 +111,8 @@ after a successful block read on descent.
 The separate bounded writer selected by `--journal_root=mounted-metadata`
 accepts wall-clock seconds from 0 through 2147483647 (2038-01-19 03:14:07 UTC).
 Outside that range it refuses timestamped data writes and mode or owner changes.
+Its 31-byte component limit applies to lookups and namespace changes.
+Longer components return ENAMETOOLONG before a directory search or update.
 
 ## Supported on-disk format (legacy profile)
 
@@ -118,7 +125,7 @@ The initial writer deliberately supports a bounded, non-journalled ext4 subset:
   at most four physical runs. Sparse holes read as zeros. Initialized extents
   beyond EOF and unwritten-extent mutation are explicitly unsupported.
 - Regular files, symbolic links and ordinary linear directories; Linux-layout 32-bit uid/gid updates; other creator OS layouts are rejected.
-- 128 cached nodes, 31-byte component names, 64-entry directory listing buffers.
+- 128 cached nodes, 255-byte component names, 32-entry directory listing pages.
 
 In this profile journal replay, metadata checksums, indexed directories,
 64-bit group descriptors, bigalloc and inline data are not implemented (the
@@ -173,9 +180,13 @@ hold is recorded at lock rank `fs_provider`, below the description position
 lock. A last release of an unlinked inode runs the drain inline only when the
 gate is free and the checkpoint idle. Otherwise the operation or checkpoint
 finisher drains it.
-The identity lock protects both the number of detached nodes and the number
-ready for destruction. An empty ready set skips the node walk. The holder
-rechecks readiness under that lock before opening the gate.
+
+The identity lock protects the total number of detached nodes and the subset
+ready for destruction. A node becomes ready at detach if unreferenced,
+otherwise on last release. Retirement removes it from both counts once.
+An empty ready set skips the node walk. The holder rechecks readiness under
+the lock before opening the gate. Legacy sync keeps the volume dirty while
+any detached node remains, even when none is ready.
 
 Maintained timestamps follow the [strict provider policy](../qualification/MAINTAINED_EXT4_TIMESTAMPS.md).
 Each nonzero regular read, including EOF, needs its own access event. A
@@ -195,6 +206,14 @@ gate before admitting any name change, including direct calls. The fifth
 attempt holds it exclusively from lookup through commit. Admission and
 cleanup failures remain errors.
 
+The block writer finds the canonical node and retains or exposes it under
+one identity lock. Removal uses the inode number from the initial search.
+Durable erase locates the record again after possible inline expansion.
+Only the legacy writer reads the original block for an in-place edit.
+
+For VFS removal both providers compare the current entry with the retained
+victim before preparing a write. A replacement makes the VFS restart the
+walk, including type and mount protection checks.
 At commit the writer checks write and search access on the parent for
 creation (including symlinks and sockets), hard links and removal. Removal
 uses the current directory and victim owners for sticky directories. The
@@ -358,11 +377,13 @@ transport.
 ## Validation
 
 `python3 scripts/test_posix_ext4_truncate.py` includes the hosted counting
-disk model. It checks absolute and dirfd-relative RAM churn, a five-directory
-open and the file reads of a small static image (script probe, ELF prefix,
-one load segment). It exercises allocator pressure, replacement, abort,
-block reuse, concurrent gate owners, checksums and failed reads. It does
-not enter user mode.
+disk model. Absolute and dirfd-relative RAM churn each require one
+description allocation probe and no detached slot visits. A warm ext4
+open at depth six takes 25 cache hits and copies 29,440 bytes (19 inode
+records and six 4 KiB directory blocks). The model also checks the reads
+of a small static image (script probe, ELF prefix, one load segment),
+allocator pressure, replacement, abort, block reuse, concurrent gate
+owners, checksums and failed reads. It does not enter user mode.
 
 `python3 scripts/test_split_file_io.py` compares delayed and synchronous
 write and flush traces and final images, injects failed barriers and

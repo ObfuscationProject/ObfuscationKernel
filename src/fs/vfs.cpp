@@ -1,5 +1,6 @@
 #include "ok/fs/vfs.hpp"
 
+#include "ok/core/lowest_bit.hpp"
 #include "ok/fs/archive_directory_profile.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -192,15 +193,11 @@ bool valid_component(std::string_view name)
 // is ENAMETOOLONG there, as on any filesystem with a shorter NAME_MAX.
 Status ram_component(std::string_view name, const char* invalid)
 {
-    if (!valid_component(name))
-    {
-        return Status::invalid_argument(invalid);
-    }
     if (name.size() >= max_path_segment)
     {
         return Status::name_too_long("RAM name exceeds 31 bytes");
     }
-    return {};
+    return valid_component(name) ? Status{} : Status::invalid_argument(invalid);
 }
 } // namespace
 
@@ -789,6 +786,7 @@ Status RamNode::rename(std::string_view old_name, Node& destination, std::string
 
 Metadata RamNode::metadata() const
 {
+    OK_PATH_COUNT(ram_metadata);
     Metadata out{};
     user::native::SharedFileHandle handle{};
     {
@@ -1124,7 +1122,7 @@ Result<Node*> RamNode::lookup_child_retained(std::string_view child)
 }
 
 template <bool Changing>
-Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] bool final)
+Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] bool final, NodeType* type)
 {
     // The RAM tree holds names of at most 31 bytes: a longer one is
     // ENAMETOOLONG here, as on any filesystem with a shorter NAME_MAX.
@@ -1139,14 +1137,14 @@ Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] 
         Node* found = nullptr;
         if constexpr (Changing)
         {
-            found = RamDirectoryIndex::try_retain_for_change(*this, child);
+            found = RamDirectoryIndex::try_retain_for_change(*this, child, type);
         }
         else
         {
             smp::RcuReadGuard guard;
             if (auto* index = guard.load(index_))
             {
-                found = index->try_retain(*this, child);
+                found = index->try_retain(*this, child, type);
             }
         }
         if (found)
@@ -1166,6 +1164,10 @@ Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] 
             if (auto status = node.retain_locked(); !status)
             {
                 return status;
+            }
+            if (type)
+            {
+                *type = node.metadata_.type;
             }
             positive = ordinary && node.metadata_.type != NodeType::symlink;
 #if defined(OK_RAM_DIRECTORY_INDEX)
@@ -1398,6 +1400,7 @@ Result<u64> VirtualFileSystem::enter_operation(OperationContention* contention, 
         }
         return Status::overflow("VFS operation serial exhausted");
     }
+    OK_PATH_COUNT(admissions);
     return ++operation_serial_;
 }
 
@@ -1417,16 +1420,16 @@ void VirtualFileSystem::leave_operation(u64) const
     }
     // The last holder makes the deferred operations ready.
     smp::ScopedSpinLock guard(lock_);
-    if (operation_active())
+    static_assert(operation_wait_capacity <= 32);
+    if (!waiting_ || operation_active())
     {
         return;
     }
-    for (auto& wait : operation_waits_)
+    while (waiting_)
     {
-        if (wait.phase == OperationWaitPhase::waiting)
-        {
-            wait.phase = OperationWaitPhase::ready;
-        }
+        OK_PATH_COUNT(wait_slots);
+        operation_waits_[lowest_bit(waiting_)].phase = OperationWaitPhase::ready;
+        waiting_ &= waiting_ - 1;
     }
 }
 
@@ -1461,6 +1464,7 @@ Result<bool> VirtualFileSystem::queue_operation_wait(sched::WaitTicket ticket)
     {
         return Status::no_memory("VFS operation wait capacity");
     }
+    waiting_ |= 1u << (available - operation_waits_.data());
     *available = {ticket, OperationWaitPhase::waiting};
     return true;
 }
@@ -1487,6 +1491,7 @@ Status VirtualFileSystem::cancel_operation_wait(sched::WaitTicket ticket)
     {
         if (wait.phase != OperationWaitPhase::unused && wait.ticket == ticket && !wait.consumer)
         {
+            waiting_ &= ~(1u << (&wait - operation_waits_.data()));
             wait = {};
             return {};
         }
@@ -1532,6 +1537,7 @@ Result<bool> VirtualFileSystem::queue_certified_operation_wait(
     {
         return Status::no_memory("VFS operation wait capacity");
     }
+    waiting_ |= 1u << (available - operation_waits_.data());
     *available = {ticket, OperationWaitPhase::waiting, consumer};
     return true;
 }
@@ -1566,6 +1572,7 @@ Status VirtualFileSystem::cancel_certified_operation_wait(sched::WaitTicket tick
     {
         if (wait.phase != OperationWaitPhase::unused && wait.ticket == ticket && wait.consumer == consumer)
         {
+            waiting_ &= ~(1u << (&wait - operation_waits_.data()));
             wait = {};
             return {};
         }
@@ -1591,25 +1598,7 @@ VirtualFileSystem::MetadataAdmission VirtualFileSystem::try_stat_absolute(
         return MetadataAdmission(operation.status(), std::move(contention));
     }
     const ResolveContext context{.credentials = credentials, .check_search = true};
-    auto resolved = resolve_unlocked(context, path, policy);
-    if (!resolved)
-    {
-        return MetadataAdmission(resolved.status());
-    }
-    return MetadataAdmission(with_retained(
-        resolved.value(),
-        [&]() -> Result<Metadata>
-        {
-            auto* node = resolved.value().object.node;
-            auto value = node->query_metadata();
-            if (!value)
-            {
-                return value.status();
-            }
-            complete_metadata(*node, value.value());
-            return value;
-        }
-    ));
+    return MetadataAdmission(stat_unlocked(context, path, policy));
 }
 
 VirtualFileSystem::VirtualFileSystem()
@@ -1659,7 +1648,7 @@ VirtualFileSystem::~VirtualFileSystem()
         {
             if (entry.attached())
             {
-                entry.phase = MountPhase::detached;
+                set_mount_phase(entry, MountPhase::detached);
             }
             entry.root = entry.covered = nullptr;
         }
@@ -1799,7 +1788,7 @@ Status VirtualFileSystem::mount_borrowed(std::string_view path, Node& root)
                         entry.root = &root;
                         entry.covered = covered;
                         entry.covered_mount_id = covered_mount_id;
-                        entry.phase = MountPhase::borrowed;
+                        set_mount_phase(entry, MountPhase::borrowed);
                     }
                     return Status::success();
                 }
@@ -1912,7 +1901,7 @@ Result<VfsMountHandle> VirtualFileSystem::mount_owned(std::string_view path, Mou
             entry.covered_mount_id = resolved.value().object.mount_id;
             entry.root_reference.emplace(std::move(root));
             entry.covered_reference.emplace(std::move(*resolved.value().retained));
-            entry.phase = MountPhase::owned;
+            set_mount_phase(entry, MountPhase::owned);
         }
         return VfsMountHandle(*this, index + 1);
     };
@@ -2130,7 +2119,7 @@ Result<VfsMountHandle> VirtualFileSystem::mount_ram_unlocked(std::string_view pa
                 entry.covered_mount_id = resolved.value().object.mount_id;
                 entry.ram_root_reference.emplace(std::move(root_hold));
                 entry.covered_reference.emplace(std::move(*resolved.value().retained));
-                entry.phase = MountPhase::owned_ram;
+                set_mount_phase(entry, MountPhase::owned_ram);
                 ++ram_mounts_;
             }
             return VfsMountHandle(*this, index + 1);
@@ -2438,7 +2427,7 @@ Status VirtualFileSystem::detach(VfsMountHandle mount)
         entry.root_reference.reset();
         entry.ram_root_reference.reset();
         entry.covered_reference.reset();
-        entry.phase = MountPhase::detached;
+        set_mount_phase(entry, MountPhase::detached);
         entry.root = entry.covered = nullptr;
         if (ram)
         {
@@ -2748,8 +2737,11 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                     return status;
                 }
             }
-            if (type == NodeType::symlink
-                && (target.empty() || target.size() >= 256 || target.find('\0') != std::string_view::npos))
+            if (type == NodeType::symlink && target.size() >= 256)
+            {
+                return Status::name_too_long("symlink target exceeds pathname capacity");
+            }
+            if (type == NodeType::symlink && (target.empty() || target.find('\0') != std::string_view::npos))
             {
                 return Status::invalid_argument("invalid symlink target");
             }
@@ -3386,7 +3378,10 @@ Status VirtualFileSystem::remove_unlocked(
                             return Status::not_empty("directory is not empty");
                         }
                     }
-                    return parent->remove_checked(resolved.leaf.view(), directory, context);
+                    RemovalCheck check{*node};
+                    auto status = parent->remove_checked(resolved.leaf.view(), directory, context, &check);
+                    changed = check.changed;
+                    return status;
                 }
             );
         }
@@ -3516,12 +3511,30 @@ Result<DirectoryListing> VirtualFileSystem::list(std::string_view path)
 
 Result<Metadata> VirtualFileSystem::stat(std::string_view path)
 {
+    return stat_at({}, path, FinalComponent::follow);
+}
+
+Result<Metadata> VirtualFileSystem::stat_at(const ResolveContext& context, std::string_view path, FinalComponent policy)
+{
+    if (policy != FinalComponent::follow && policy != FinalComponent::no_follow)
+    {
+        return Status::invalid_argument("invalid stat policy");
+    }
     OperationGuard operation(*this);
     if (!operation)
     {
         return operation.status();
     }
-    auto resolved = resolve_unlocked({}, path, FinalComponent::follow);
+    return stat_unlocked(context, path, policy);
+}
+
+Result<Metadata> VirtualFileSystem::stat_unlocked(
+    const ResolveContext& context,
+    std::string_view path,
+    FinalComponent policy
+)
+{
+    auto resolved = resolve_unlocked(context, path, policy);
     if (!resolved)
     {
         return resolved.status();
@@ -3702,16 +3715,34 @@ Result<FixedString<96>> VirtualFileSystem::directory_path(Node& directory, usize
                : result;
 }
 
-PathHandle VirtualFileSystem::root_handle() const
+// The namespace gate keeps these summaries stable for a whole walk.
+void VirtualFileSystem::set_mount_phase(Mount& entry, MountPhase phase)
 {
-    for (usize i = 0; i < mounts_.size(); ++i)
+    static_assert(std::tuple_size_v<decltype(mounts_)> <= 32);
+    const usize index = &entry - mounts_.data();
+    const auto bit = 1u << index;
+    entry.phase = phase;
+    if (entry.attached())
     {
-        if (mounts_[i].attached() && mounts_[i].path.view() == "/")
+        attached_ |= bit;
+        if (entry.path.view() == "/")
         {
-            return {mounts_[i].root, i + 1};
+            root_mount_id_ = index + 1;
         }
     }
-    return {root_, 0};
+    else
+    {
+        attached_ &= ~bit;
+        if (root_mount_id_ == index + 1)
+        {
+            root_mount_id_ = 0;
+        }
+    }
+}
+
+PathHandle VirtualFileSystem::root_handle() const
+{
+    return {root_mount_id_ ? mounts_[root_mount_id_ - 1].root : root_, root_mount_id_};
 }
 
 Status VirtualFileSystem::validate_mount_id(usize mount_id) const
@@ -3798,11 +3829,12 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     {
         return status;
     }
-    FixedString<256> pending;
-    if (auto status = pending.assign(path); !status.ok())
+    if (path.size() >= 256)
     {
         return Status::name_too_long("pathname exceeds capacity");
     }
+    auto pending = path;
+    std::optional<FixedString<256>> storage;
     const auto root = context.root.node ? context.root : root_handle();
     auto current = path.front() == '/' || !context.start.node ? root : context.start;
     if (!current.node)
@@ -3817,7 +3849,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     current_hold.emplace(PathReference(current));
     usize cursor = 0, expansions = 0;
     std::string_view segment;
-    while (next_segment(pending.view(), cursor, segment))
+    while (next_segment(pending, cursor, segment))
     {
         smp::rcu_checkpoint();
         if (!current.node)
@@ -3842,13 +3874,15 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
                 return status;
             }
         }
-        usize next = cursor;
-        while (next < pending.size() && pending.view()[next] == '/')
+        // Keep the exact suffix for symlink expansion and its capacity check.
+        const usize suffix = cursor;
+        while (cursor < pending.size() && pending[cursor] == '/')
         {
-            ++next;
+            OK_PATH_COUNT(separators);
+            ++cursor;
         }
-        const bool final = next == pending.size();
-        const bool trailing = final && cursor < pending.size();
+        const bool final = cursor == pending.size();
+        const bool trailing = final && suffix != cursor;
         if (final
             && (policy == FinalComponent::parent
                 || (policy == FinalComponent::create_directory && segment != "." && segment != "..")))
@@ -3893,8 +3927,11 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         }
         const bool changing = context.for_change || policy == FinalComponent::parent
                               || policy == FinalComponent::create_directory || policy == FinalComponent::create_target;
-        auto found =
-            changing ? lookup_for_change(current.node, segment, final) : current.node->lookup_child_retained(segment);
+        NodeType type{};
+        auto* ram = ram_node(current.node);
+        auto found = !ram       ? current.node->lookup_child_retained(segment)
+                     : changing ? ram->lookup_retained<true>(segment, final, &type)
+                                : ram->lookup_retained<false>(segment, final, &type);
         if (!found)
         {
             if (found.status().code() != StatusCode::not_found)
@@ -3918,23 +3955,29 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         {
             *device = node->module_device();
         }
-        auto metadata = node->query_metadata();
-        if (!metadata)
+        // A retained RAM node keeps its type. Other providers can fail validation.
+        usize size{};
+        if (!ram || type == NodeType::symlink)
         {
-            return metadata.status();
+            auto metadata = node->query_metadata();
+            if (!metadata)
+            {
+                return metadata.status();
+            }
+            type = metadata.value().type;
+            size = metadata.value().size;
         }
-        if (metadata.value().type == NodeType::symlink && policy == FinalComponent::no_symlinks)
+        if (type == NodeType::symlink && policy == FinalComponent::no_symlinks)
         {
             return Status::too_many_symlinks("mount path must not contain a symlink");
         }
-        if (metadata.value().type == NodeType::symlink
+        if (type == NodeType::symlink
             && (!final || trailing || policy == FinalComponent::follow || policy == FinalComponent::create_target))
         {
             if (++expansions > 40)
             {
                 return Status::too_many_symlinks("symlink traversal limit exceeded");
             }
-            const auto size = metadata.value().size;
             if (!size)
             {
                 return Status::not_found("empty symlink target");
@@ -3958,7 +4001,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             {
                 return Status::invalid_argument("symlink target contains a null byte");
             }
-            if (!expanded.assign(target).ok() || !expanded.append(pending.view().substr(cursor)).ok())
+            if (!expanded.assign(target).ok() || !expanded.append(pending.substr(suffix)).ok())
             {
                 return Status::name_too_long("expanded pathname exceeds capacity");
             }
@@ -3978,7 +4021,8 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
                 }
                 current = root;
             }
-            pending = expanded;
+            OK_PATH_COUNT(path_copies);
+            pending = storage.emplace(expanded).view();
             cursor = 0;
             continue;
         }
@@ -3987,10 +4031,11 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             return status;
         }
         current.node = node;
-        for (usize i = 0; i < mounts_.size(); ++i)
+        for (auto mask = attached_; mask; mask &= mask - 1)
         {
-            if (mounts_[i].attached() && mounts_[i].covered == current.node
-                && mounts_[i].covered_mount_id == current.mount_id)
+            OK_PATH_COUNT(mount_slots);
+            const usize i = lowest_bit(mask);
+            if (mounts_[i].covered == current.node && mounts_[i].covered_mount_id == current.mount_id)
             {
                 if (auto status = mounts_[i].root->retain(); !status)
                 {
@@ -4011,7 +4056,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     {
         return Status::invalid_argument("root has no final pathname component");
     }
-    if (pending.view().back() == '/')
+    if (pending.back() == '/')
     {
         auto metadata = current.node->query_metadata();
         if (!metadata)
@@ -4098,6 +4143,10 @@ Status VirtualFileSystem::parent_access(const ResolveContext& context, PathHandl
 
 Result<bool> VirtualFileSystem::protects_mount(Node& node)
 {
+    if (!attached_)
+    {
+        return false;
+    }
     // Mount roots, covered nodes and their ancestors are directories.
     if (auto* ram = ram_node(&node))
     {
@@ -4292,6 +4341,7 @@ bool VirtualFileSystem::next_segment(std::string_view path, usize& cursor, std::
 {
     while (cursor < path.size() && path[cursor] == '/')
     {
+        OK_PATH_COUNT(separators);
         ++cursor;
     }
     if (cursor >= path.size())

@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <memory>
+#include <string>
 #include <thread>
 
 using namespace ok;
@@ -81,6 +82,23 @@ int main(int argc, char** argv)
     testing::ext4_clock::reset();
     const usize original_writes = disk.writes, original_flushes = disk.flushes;
     const Bytes same_name_before = disk.live;
+    CHECK(root->lookup_child_retained(std::string(31, 'x')).status().code() == StatusCode::not_found);
+    for (usize length : {32, 255, 256})
+    {
+        const std::string name(length, 'x');
+        CHECK(root->lookup_child(name).status().code() == StatusCode::name_too_long);
+        CHECK(root->lookup_child_retained(name).status().code() == StatusCode::name_too_long);
+        CHECK(
+            root->create_child_retained(name, {NodeType::regular, 0644, 0, 0}).status().code()
+            == StatusCode::name_too_long
+        );
+        CHECK(root->remove(name, false).code() == StatusCode::name_too_long);
+        CHECK(root->rename("seed", *root, name).code() == StatusCode::name_too_long);
+        CHECK(
+            root->rename_checked(name, *root, "note", {*retained, nullptr, {}, {}}).status().code()
+            == StatusCode::name_too_long
+        );
+    }
     const ResolveContext user{.credentials = {1000, 1000}, .check_search = true};
     auto directory = root->lookup_child_retained("lost+found");
     CHECK(directory);
@@ -183,6 +201,9 @@ int main(int argc, char** argv)
     auto* sub = held_sub.value().node();
     auto* existing = held_existing.value().node();
     const auto stale_writes = restarted.writes;
+    RemovalCheck wrong_file{*existing};
+    CHECK(next_root->remove_checked("text", false, {}, &wrong_file) && wrong_file.changed);
+    CHECK(restarted.writes == stale_writes && next_mount->report().phase == Ext4MountPhase::readable);
     const auto conflict = [&](std::string_view from, Node& destination, std::string_view to, const RenameCheck& check)
     {
         const auto renamed = next_root->rename_checked(from, destination, to, check);

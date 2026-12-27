@@ -6401,6 +6401,10 @@ class Ext4MountedMetadata final
 
         Result<Node*> lookup_child(std::string_view name) override
         {
+            if (auto status = check_length(name); !status)
+            {
+                return status;
+            }
             return mount_->read_operation(
                 [&]() -> Result<Node*>
                 {
@@ -6427,6 +6431,10 @@ class Ext4MountedMetadata final
 
         Result<Node*> lookup_child_retained(std::string_view name) override
         {
+            if (auto status = check_length(name); !status)
+            {
+                return status;
+            }
             Node* retained{};
             auto found = mount_->read_operation(
                 [&]() -> Result<Node*>
@@ -6809,14 +6817,23 @@ class Ext4MountedMetadata final
             return remove_checked(name, directory, {});
         }
 
-        Status remove_checked(std::string_view name, bool directory, const ResolveContext& context) override
+        Status remove_checked(
+            std::string_view name,
+            bool directory,
+            const ResolveContext& context,
+            RemovalCheck* check = nullptr
+        ) override
         {
             const NameCommit commit;
             if (!commit.status)
             {
                 return commit.status;
             }
-            return mount_->namespace_regular(*this, name, {}, directory, false, nullptr, context);
+            if (auto status = check_length(name); !status)
+            {
+                return status;
+            }
+            return mount_->namespace_regular(*this, name, {}, directory, false, nullptr, context, check);
         }
 
         Status link(std::string_view, Node&) override
@@ -6826,6 +6843,10 @@ class Ext4MountedMetadata final
 
         Status rename(std::string_view old_name, Node& destination, std::string_view new_name) override
         {
+            if (auto status = check_length(old_name, new_name); !status)
+            {
+                return status;
+            }
             return mount_->rename_dispatch(*this, old_name, destination, new_name);
         }
 
@@ -6836,6 +6857,10 @@ class Ext4MountedMetadata final
             const RenameCheck& check
         ) override
         {
+            if (auto status = check_length(old_name, new_name); !status)
+            {
+                return status;
+            }
             RenameAttempt attempt{check};
             auto status = mount_->rename_dispatch(*this, old_name, destination, new_name, &attempt);
             return status ? Result<bool>{!attempt.changed} : Result<bool>{status};
@@ -6847,6 +6872,15 @@ class Ext4MountedMetadata final
         }
 
     private:
+        static Status check_length(std::string_view name, std::string_view other = {})
+        {
+            if (name.size() >= max_path_segment || other.size() >= max_path_segment)
+            {
+                return Status::name_too_long("mounted metadata name exceeds 31 bytes");
+            }
+            return {};
+        }
+
         // Mount lock held; lifetime acquisition performs no I/O.
         Status retain_locked()
         {
@@ -7508,7 +7542,8 @@ private:
         bool directory,
         bool replace,
         RenameAttempt* check,
-        const ResolveContext& removal = {}
+        const ResolveContext& removal = {},
+        RemovalCheck* expected = nullptr
     )
     {
         if (!reclaim_workspace_)
@@ -7555,6 +7590,18 @@ private:
             return reject(
                 check && source.status().code() == StatusCode::not_found ? check->conflict() : source.status()
             );
+        }
+        if (expected)
+        {
+            bool matches;
+            {
+                smp::ScopedSpinLock guard(lock_);
+                matches = matches_entry_locked(&expected->victim, source.value());
+            }
+            if (!matches)
+            {
+                return reject(expected->conflict());
+            }
         }
         auto source_inode = view_.inode(source.value());
         if (!source_inode)
@@ -8691,6 +8738,10 @@ private:
         const ResolveContext& context
     )
     {
+        if (auto status = MountedNode::check_length(name); !status)
+        {
+            return status;
+        }
         const NameCommit commit;
         if (!commit.status)
         {
@@ -8940,6 +8991,18 @@ private:
 #include "ok/fs/ext4/detail/mounted_regular_move.inc"
 
     // The update owns the namespace. Only slot identity needs the mount lock.
+    [[nodiscard]] bool matches_entry_locked(const Node* expected, u32 inode)
+    {
+        for (const auto& slot : nodes_)
+        {
+            if (&slot == expected && slot.inode_ == inode)
+            {
+                return authentic_node_locked(slot).ok();
+            }
+        }
+        return !expected && !inode;
+    }
+
     [[nodiscard]] Status verify_rename(
         RenameAttempt& attempt,
         MountedNode& from,
@@ -8951,18 +9014,7 @@ private:
         const auto& check = attempt.expected;
         {
             smp::ScopedSpinLock guard(lock_);
-            const auto matches = [&](const Node* expected, u32 inode)
-            {
-                for (const auto& slot : nodes_)
-                {
-                    if (&slot == expected && slot.inode_ == inode)
-                    {
-                        return authentic_node_locked(slot).ok();
-                    }
-                }
-                return !expected && !inode;
-            };
-            if (!matches(&check.source, source) || !matches(check.target, target))
+            if (!matches_entry_locked(&check.source, source) || !matches_entry_locked(check.target, target))
             {
                 return attempt.conflict();
             }

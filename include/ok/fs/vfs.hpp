@@ -218,8 +218,21 @@ struct DirectoryListing
 
 class VirtualFileSystem;
 class FilePageCache;
+class Node;
 struct ResolveContext;
 struct RenameCheck;
+
+struct RemovalCheck
+{
+    const Node& victim;
+    bool changed{};
+
+    Status conflict()
+    {
+        changed = true;
+        return {};
+    }
+};
 
 // Direct calls and mounts through different VFS instances share this gate.
 OK_KERNEL_STATE smp::SharedGate<smp::LockRank::ram_names> name_gate OK_KERNEL_STATE_INIT({});
@@ -392,9 +405,15 @@ public:
         return Status::unsupported("remove unavailable");
     }
 
-    virtual Status remove_checked(std::string_view name, bool directory, const ResolveContext&)
+    // A conflict leaves the name untouched and asks the VFS to repeat its checks.
+    virtual Status remove_checked(
+        std::string_view name,
+        bool directory,
+        const ResolveContext&,
+        RemovalCheck* check = nullptr
+    )
     {
-        return remove(name, directory);
+        return check ? Status::unsupported("conditional removal unavailable") : remove(name, directory);
     }
 
     // Sets the access and modification times and the change time to now.
@@ -917,7 +936,7 @@ private:
     template <typename Operation>
     Result<Node*> with_child_identity(std::string_view child, Operation&& operation);
     template <bool Changing>
-    Result<Node*> lookup_retained(std::string_view child, bool final = true);
+    Result<Node*> lookup_retained(std::string_view child, bool final = true, NodeType* type = nullptr);
 
     // One name in a directory, on the directory's list in creation order.
     // `node` is null exactly while the entry is free. Entries change under
@@ -1108,6 +1127,7 @@ public:
     Result<FileBuffer> read_file(std::string_view path);
     Result<DirectoryListing> list(std::string_view path);
     Result<Metadata> stat(std::string_view path);
+    Result<Metadata> stat_at(const ResolveContext& context, std::string_view path, FinalComponent policy);
     // Caller retains node identity through this checked snapshot.
     Result<Metadata> query_metadata(Node& node) const;
     [[nodiscard]] Node* lookup(std::string_view path, usize* mount_id = nullptr);
@@ -1312,6 +1332,7 @@ private:
     void add_socket_reference(PathHandle handle);
     [[nodiscard]] Status release_socket_reference(PathHandle handle);
     [[nodiscard]] Status retire_ram_tree(RamNode& root);
+    Result<Metadata> stat_unlocked(const ResolveContext& context, std::string_view path, FinalComponent policy);
     void complete_metadata(const Node& node, Metadata& metadata) const;
     [[nodiscard]] Status validate_mount_id(usize mount_id) const;
     [[nodiscard]] PathHandle root_handle() const;
@@ -1362,6 +1383,8 @@ private:
         usize socket_references{};
     };
 
+    void set_mount_phase(Mount& entry, MountPhase phase);
+
     FilesystemIdentities<9> identities_{};
     TerminalNamespace* terminals_{};
     IdentitySequence<> inode_sequence_{};
@@ -1383,10 +1406,13 @@ private:
     mutable smp::SpinLock ram_pool_{};
     Status mount_cleanup_failure_{};
     mutable std::array<OperationWait, operation_wait_capacity> operation_waits_{};
+    mutable u32 waiting_{};
     mutable smp::SpinLock lock_{};
     // Mount fallbacks run while RAM nodes, provider-facing locks and admission
     // bookkeeping still exist. External provider storage must outlive the VFS.
     std::array<Mount, 8> mounts_{};
+    u32 attached_{};
+    usize root_mount_id_{};
     VfsMountHandle shm_mount_{};
     user::native::ShmStorage storage_{};
 };

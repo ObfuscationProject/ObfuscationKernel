@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 
 #include <unistd.h>
 using namespace ok;
@@ -149,6 +150,14 @@ int main(int argc, char** argv)
     if (std::strcmp(argv[2], "write") == 0)
     {
         const auto before = disk.writes;
+        for (usize length : {32u, 255u, 256u})
+        {
+            const std::string name(length, 'x');
+            CHECK(root->lookup_child(name).status().code() == StatusCode::name_too_long);
+            CHECK(root->lookup_child_retained(name).status().code() == StatusCode::name_too_long);
+            CHECK(root->create(name, fs::NodeType::regular).code() == StatusCode::name_too_long);
+            CHECK(root->remove(name, false).code() == StatusCode::name_too_long);
+        }
         CHECK(!root->create_child("wrong-owner", {fs::NodeType::regular, 0644, 1000, 0}));
         CHECK(!root->create_child("wrong-mode", {fs::NodeType::regular, 0600, 0, 0}));
         CHECK(disk.writes == before);
@@ -199,11 +208,19 @@ int main(int argc, char** argv)
         static fs::VirtualFileSystem vfs;
         CHECK(vfs.create("/media", fs::NodeType::directory));
         CHECK(vfs.mount("/media", *root));
+        const std::string limit = "/media/" + std::string(31, 'x');
+        CHECK(vfs.create(limit, fs::NodeType::regular) && vfs.stat(limit));
+        CHECK(vfs.stat(limit + "x").status().code() == StatusCode::name_too_long);
+        CHECK(vfs.create(limit + "x", fs::NodeType::regular).code() == StatusCode::name_too_long);
+        CHECK(vfs.unlink(limit));
         CHECK(vfs.create({}, "/media/vfs-open.txt", fs::NodeType::regular, 0644, 0, 0));
         auto held = vfs.resolve({}, "/media/vfs-open.txt");
         CHECK(held);
         const std::array<std::byte, 4> content{std::byte{'o'}, std::byte{'p'}, std::byte{'e'}, std::byte{'n'}};
         CHECK(held.value().node()->write(0, content));
+        fs::RemovalCheck stale{*deleted};
+        CHECK(root->remove_checked("VFS-OPEN.TXT", false, {}, &stale) && stale.changed);
+        CHECK(root->lookup("vfs-open.txt") == held.value().node());
         CHECK(vfs.remove({}, "/media/vfs-open.txt", false));
         CHECK(!vfs.resolve({}, "/media/vfs-open.txt"));
         auto retained_data = held.value().node()->read(0, 4);

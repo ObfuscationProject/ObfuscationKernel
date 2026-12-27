@@ -454,6 +454,7 @@ public:
             {
                 released_keys[released++] = entry.key;
                 entry = {};
+                --flock_count_;
             }
         }
         return released;
@@ -479,6 +480,7 @@ public:
             if (own)
             {
                 *own = {};
+                --flock_count_;
                 released = true;
             }
             return {};
@@ -492,6 +494,7 @@ public:
                 if (own)
                 {
                     *own = {};
+                    --flock_count_;
                     released = true;
                 }
                 return Status::would_block("flock conflicts with another open file's lock");
@@ -513,6 +516,7 @@ public:
             if (entry.owner == 0xffffu)
             {
                 entry = {key, owner, exclusive, uid};
+                ++flock_count_;
                 return {};
             }
         }
@@ -521,12 +525,7 @@ public:
 
     [[nodiscard]] usize flock_count() const
     {
-        usize count = 0;
-        for (const auto& entry : flocks_)
-        {
-            count += entry.owner != 0xffffu;
-        }
-        return count;
+        return flock_count_;
     }
 
     [[nodiscard]] usize live_objects() const
@@ -557,6 +556,7 @@ private:
     std::array<TimerfdObject, max_timerfd_objects> timerfds_{};
     std::array<SignalfdObject, max_signalfd_objects> signalfds_{};
     std::array<FlockEntry, max_flock_entries> flocks_{};
+    usize flock_count_{};
     u32 next_generation_{1};
 };
 
