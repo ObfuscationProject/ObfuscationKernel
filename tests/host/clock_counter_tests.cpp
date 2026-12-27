@@ -1,4 +1,5 @@
 #include "../../src/arch/clock_counter.hpp"
+#include "../../src/interrupt/idle_deadline.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -54,6 +55,25 @@ void shared_clock()
     assert(skewed.sample(5500).value() == 1000);
     assert(skewed.sample(4000).value() == 1000);
     assert(skewed.sample(6500).value() == 1500);
+
+    // CPU 1 advances the floor between CPU 0's counter read and conversion.
+    for (const auto timer : {ok::interrupt::IdleTimer::clint(), ok::interrupt::IdleTimer::generic(62500000)})
+    {
+        SharedCounterClock clock;
+        assert(clock.initialize(timer.hz, 0));
+        const auto ms = timer.hz / 1000;
+        const auto sample = [&](u64& origin)
+        {
+            origin = ms;
+            assert(clock.sample(3 * ms).value() == 3000000);
+            return clock.at_counter(origin);
+        };
+        ok::interrupt::IdleDeadline idle{4000000};
+        const auto arm = ok::interrupt::idle_arm(&idle, timer, sample, [] { return u64{0}; });
+        assert(arm.compare() == 4 * ms);
+        assert(clock.sample(ms).value() == 3000000);
+        assert(idle.due(clock.sample(4 * ms).value()));
+    }
 
     SharedCounterClock exhausted;
     assert(exhausted.initialize(1, 0));

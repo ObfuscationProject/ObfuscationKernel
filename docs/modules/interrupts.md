@@ -192,7 +192,10 @@ check stays pending for the masked wait. UP kernels omit the remote
 compare-exchange and keep local cancellation. Device waits keep their original
 watchdog and line protocol. Secondary idle ticks and user quanta are unchanged.
 
-Idle takes the raw counter and monotonic time from one clock sample.
+Idle converts the same raw counter it uses as the comparator origin.
+On AArch64 and RV64 a later sample on another CPU advances the shared
+monotonic floor only for software time, including the final expiry check.
+It cannot shorten the interval added to an older counter reading.
 ARM writes the absolute physical compare register, RISC-V writes
 `mtimecmp` and Malta writes the low 32 bits of the target to CP0 Compare.
 The BookE and LoongArch countdowns subtract elapsed counter ticks just
