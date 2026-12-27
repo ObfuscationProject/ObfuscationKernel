@@ -2080,9 +2080,9 @@ void blocking_connect(Kernel& kernel)
         expect(wait && wait->tcp_endpoint.generation && tcp_poll_links(kernel, group, fd) == 1);
         const auto pending = native::poll_ready(kernel, *wait);
         CHECK(pending && pending.value() == 0);
-        auto stale = *wait;
-        ++stale.tcp_endpoint.generation;
-        const auto replaced = native::poll_ready(kernel, stale);
+        ++wait->tcp_endpoint.generation;
+        const auto replaced = native::poll_ready(kernel, *wait);
+        --wait->tcp_endpoint.generation;
         CHECK(replaced && replaced.value() == 1);
         mock::entry_trap = {hw::TrapKind::timer};
         if (expires)
