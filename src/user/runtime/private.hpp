@@ -1258,8 +1258,7 @@ Status string_from_user(const hw::AddressSpace& space, uptr address, FixedString
 
 inline Status pathname_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& path)
 {
-    auto status = string_from_user(space, address, path);
-    return status.code() == StatusCode::overflow ? Status::name_too_long("native pathname exceeds capacity") : status;
+    return uaccess::copy_pathname(space, address, path);
 }
 
 i64 error(Status status);

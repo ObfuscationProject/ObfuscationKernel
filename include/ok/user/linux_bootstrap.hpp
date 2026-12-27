@@ -64,29 +64,7 @@ namespace ok::user::linux_bootstrap
 namespace lu = abi::linux_user;
 namespace hw = arch::execution;
 
-// Copy a bounded NUL-terminated pathname one checked byte at a time. A short
-// path may end at a mapping boundary; bytes beyond the terminator are untouched.
-inline Status copy_pathname(const hw::AddressSpace& space, uptr address, FixedString<256>& path)
-{
-    path.clear();
-    for (usize offset = 0; offset < 256; ++offset)
-    {
-        char value{};
-        if (address > ~uptr{0} - offset || !uaccess::copy_from_user(space, &value, address + offset, 1))
-        {
-            return Status::fault("Linux pathname is not readable");
-        }
-        if (!value)
-        {
-            return Status::success();
-        }
-        if (!path.append(value))
-        {
-            return Status::name_too_long("Linux pathname exceeds supported capacity");
-        }
-    }
-    return Status::name_too_long("Linux pathname exceeds supported capacity");
-}
+using uaccess::copy_pathname;
 
 // Linux struct utsname: six NUL-padded 65-byte fields on every profile. The
 // personality reports the Linux ABI the adapter follows (6.13).

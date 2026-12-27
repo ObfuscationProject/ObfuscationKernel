@@ -637,10 +637,17 @@ void test_legacy(
     );
 }
 
-void native_path_copies()
+template <typename Copy>
+void path_copies(Copy copy, StatusCode too_long)
 {
     FixedString<256> result;
-    const auto read = [&](uptr address) { return native::string_from_user({}, address, result); };
+    const auto read = [&](uptr address) { return copy({}, address, result); };
+    for (auto name : {"/f", "/a/b/f", "/a/b/c/d/e/f"})
+    {
+        put_path(name);
+        mock::copies = 0;
+        CHECK(read(path_address) && result.view() == name && mock::copies == 1);
+    }
     constexpr auto path = "/run/wp10-42/d0/file0";
     put_path(path);
     mock::copies = 0;
@@ -662,7 +669,7 @@ void native_path_copies()
     mock::forbidden = 0;
     CHECK(read(~uptr{0}).code() == StatusCode::fault);
     std::memset(mock::memory.data() + 128, 'a', 256);
-    CHECK(read(path_address).code() == StatusCode::overflow);
+    CHECK(read(path_address).code() == too_long);
     mock::memory[128 + 255] = std::byte{};
     CHECK(read(path_address) && result.size() == 255);
 }
@@ -671,7 +678,8 @@ int main()
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
-    native_path_copies();
+    path_copies(native::string_from_user, StatusCode::overflow);
+    path_copies(user::linux_bootstrap::copy_pathname, StatusCode::name_too_long);
     auto made = kernel.scheduler().create_user_process(
         "openat",
         kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})

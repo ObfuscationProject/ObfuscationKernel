@@ -272,43 +272,7 @@ Status retire_group_stacks(sched::ProcessControlBlock& process)
 
 Status string_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& result)
 {
-    result.clear();
-    std::array<char, 256> chunk;
-    while (result.size() < chunk.size())
-    {
-        const auto at = address + result.size();
-        if (at < address)
-        {
-            return Status::fault("invalid user string");
-        }
-        const usize page = hw::page_size - at % hw::page_size;
-        const usize left = chunk.size() - result.size();
-        usize count = page < left ? page : left;
-        // Never fault in the next page speculatively. A short mapping can
-        // still contain a terminator before the refused part of this chunk.
-        while (!uaccess::copy_from_user(space, chunk.data(), at, count))
-        {
-            if (count == 1)
-            {
-                return Status::fault("invalid user string");
-            }
-            count /= 2;
-        }
-        usize used = 0;
-        while (used < count && chunk[used])
-        {
-            ++used;
-        }
-        if (auto status = result.append({chunk.data(), used}); !status)
-        {
-            return status;
-        }
-        if (used < count)
-        {
-            return {};
-        }
-    }
-    return Status::overflow("user string exceeds limit");
+    return uaccess::copy_string(space, address, result);
 }
 
 i64 error(Status status)

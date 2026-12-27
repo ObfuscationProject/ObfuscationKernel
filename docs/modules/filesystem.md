@@ -33,13 +33,13 @@ paths, resolving `..` and rejecting cross-mount rename/link operations. Boot
 root selection explicitly rebinds the kernel service cwd to the selected root;
 ordinary covered directory handles remain unreachable by pathname.
 
-Native string arguments, including both rename paths and unlink, use
-checked copies bounded by the current page and the remaining 256-byte
-capacity. A refused range is retried in smaller pieces. A terminator ends
-the walk before the next page. The Linux open adapter has its own bytewise
-copy in the SDK. Both pathname boundaries report ENAMETOOLONG if no NUL
-appears in the first 256 bytes. Other native strings retain their overflow
-status.
+Linux pathname copies and native string arguments, including both rename
+paths and unlink, use checked copies bounded by the current page and the
+remaining 256-byte capacity. A refused range is retried in smaller pieces.
+A copy may include bytes beyond the terminator on the same page. A NUL
+ends the walk before the next page. Both pathname boundaries report
+ENAMETOOLONG if no NUL appears in the first 256 bytes. Other native strings
+retain their overflow status.
 
 Symlink creation returns the provider's publication status without looking
 up the new name again. A concurrent unlink cannot turn that success into
