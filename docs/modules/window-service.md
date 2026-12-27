@@ -346,7 +346,11 @@ unless a successful new activation already superseded it.
    serial, values[0] (evdev code), values[1] (1 down, 0 up), modifiers
    and milliseconds. Keymaps and repeats belong to user space. Never
    return releases or generate synthetic presses. Stop repeat on release,
-   reset, focus loss or lost sync.
+   reset, focus loss or lost sync. If another press delays a program
+   release, EVENT_REPEAT_STOP names the released serial immediately or
+   just after its forwarded press. Stop its timer without dispatching a
+   release. The real KEY release follows in order. Drain through EAGAIN
+   before firing timers, including after a one-event read.
 2. For an edit the engine sends a proposal tagged with the press serial.
    The program verifies the peer and original widget, validates the edit
    and reserves space before acknowledging it on the socket. Stage it

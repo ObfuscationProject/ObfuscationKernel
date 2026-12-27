@@ -224,6 +224,15 @@ void Service::offer_key()
     notify(method);
 }
 
+void Service::stop_repeat(u32 serial)
+{
+    QueuedEvent stop{};
+    stop.type = OK_WINDOW_EVENT_REPEAT_STOP;
+    stop.serial = serial;
+    stop.milliseconds = now_;
+    send(*field_, stop);
+}
+
 bool Service::intercept(Pressed& pressed, QueuedEvent event)
 {
     if (!field_ || field_->number != event.window)
@@ -249,6 +258,10 @@ bool Service::intercept(Pressed& pressed, QueuedEvent event)
         if (!key_count_ || pressed.route == Route::consumed)
         {
             return false;
+        }
+        if (pressed.route != Route::waiting)
+        {
+            stop_repeat(event.serial);
         }
     }
     else
@@ -276,18 +289,24 @@ void Service::decide(bool forward, bool answered)
             down.route = route;
         }
     }
+    bool released_behind_press = false;
     for (u32 i = 1; i < key_count_; ++i)
     {
         auto& later = intercepted_[(first_key_ + i) % intercepted_.size()];
         if (later.event.serial == press.serial)
         {
             later.route = route;
+            released_behind_press = i > 1;
             break;
         }
     }
     if (forward)
     {
         deliver_key(*field_, press);
+        if (answered && released_behind_press)
+        {
+            stop_repeat(press.serial);
+        }
     }
     else if (answered)
     {

@@ -624,6 +624,7 @@ private:
     bool offer_read_{};
     bool decision_read_{};
     void offer_key();
+    void stop_repeat(u32 serial);
     void revoke_method(Desktop& desktop, Retired& retired);
     void field_changed(Connection& connection);
     void end_field(bool recover);

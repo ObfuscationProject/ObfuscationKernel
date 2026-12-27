@@ -929,8 +929,40 @@ void release_fields()
     desk.finish_typing();
 }
 
+void stop_repeat()
+{
+    for (bool early : {false, true})
+    {
+        Typing desk;
+        desk.enable();
+        desk.press(14);
+        const auto key = desk.only(desk.engine, OK_WINDOW_EVENT_KEY).front();
+        desk.press(31);
+        if (early)
+        {
+            desk.release(14);
+        }
+        CHECK(desk.answer(key.serial));
+        ok_window_event_v2 first{};
+        CHECK(desk.service.read(desk.program, {&first, 1}) && first.type == OK_WINDOW_EVENT_KEY && first.values[1]);
+        CHECK(desk.dispatched(key.serial));
+        if (!early)
+        {
+            desk.release(14);
+        }
+        const auto stop = desk.events(desk.program);
+        CHECK(stop.size() == 1 && stop[0].type == OK_WINDOW_EVENT_REPEAT_STOP && stop[0].serial == key.serial);
+        const auto second = desk.only(desk.engine, OK_WINDOW_EVENT_KEY);
+        CHECK(second.size() == 2 && second[early].values[1] && desk.answer(second[early].serial));
+        const auto events = desk.only(desk.program, OK_WINDOW_EVENT_KEY);
+        CHECK(events.size() == 2 && events[1].serial == key.serial && !events[1].values[1]);
+        desk.finish_typing();
+    }
+}
+
 void shell_tests()
 {
+    stop_repeat();
     release_fields();
     ordered_close();
     publication_and_cancellation();

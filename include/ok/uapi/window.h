@@ -265,6 +265,8 @@ struct ok_window_present
 /* Program: ordered decision, no key to dispatch. A forwarded KEY has
  * values[2] = KEY_FORWARD. A recovered KEY has values[2] = 0. */
 #define OK_WINDOW_EVENT_KEY_CONSUMED 20U
+/* Program: stop repeating this serial now. Its ordered KEY release still follows. */
+#define OK_WINDOW_EVENT_REPEAT_STOP 21U
 #define OK_WINDOW_FIELD_BEGIN 1U
 #define OK_WINDOW_FIELD_UPDATE 2U
 #define OK_WINDOW_FIELD_END 3U
