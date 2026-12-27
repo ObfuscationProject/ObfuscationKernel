@@ -1,0 +1,284 @@
+// The native VM mock supplies translations. The filesystem, journal and
+// file pages are real kernel code over a hosted block image.
+#include "ok/fs/ext4/layout.hpp"
+#include "ok/memory/physical_map.hpp"
+
+class MappingDisk final : public driver::BlockDevice
+{
+public:
+    std::FILE* image{};
+    bool fail{};
+    sched::ProcessResources* owner{};
+    fs::Node* node{};
+    uptr address{};
+
+    driver::BlockGeometry geometry() const override
+    {
+        return {32 * 1024 * 1024 / 512, 512, true};
+    }
+
+    Status read_blocks(u64 first, std::span<std::byte> data) override
+    {
+        CHECK(!std::fseek(image, first * 512, SEEK_SET));
+        CHECK(std::fread(data.data(), 1, data.size(), image) == data.size());
+        return {};
+    }
+
+    Status write_blocks(u64 first, std::span<const std::byte> data) override
+    {
+        if (fail)
+        {
+            return Status::io_error("injected mapped write failure");
+        }
+        if (auto* process = std::exchange(owner, nullptr))
+        {
+            CHECK(!process->mm.owned_by_current_cpu());
+            CHECK(node->sync().code() == StatusCode::busy);
+            const smp::ScopedHostedCpu other(1);
+            hw::Trap fault{};
+            fault.kind = hw::TrapKind::page_fault;
+            fault.fault_address = address;
+            CHECK(native::resolve_user_fault(*process, fault, process->mm.translation_sequence.load()));
+            auto* page = mock::page(process->native_space, address);
+            CHECK(page && (page->flags & hw::page_write));
+            reinterpret_cast<std::byte*>(page->physical_address)[3] = std::byte{53};
+            CHECK(!smp::lock_violation_count(1));
+        }
+        CHECK(!std::fseek(image, first * 512, SEEK_SET));
+        CHECK(std::fwrite(data.data(), 1, data.size(), image) == data.size());
+        return {};
+    }
+
+    Status flush() override
+    {
+        CHECK(!std::fflush(image));
+        return {};
+    }
+};
+
+int main(int argc, char** argv)
+{
+    CHECK(argc == 2 || argc == 3);
+    CHECK(native::check_mapped_dirty_queue());
+    constexpr auto size = hw::page_size;
+    alignas(4096) static std::array<std::byte, 512 * size> ram;
+    memory::PhysicalMemoryMap map;
+    CHECK(
+        map.add({reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable}, memory::MapSource::fdt)
+    );
+    CHECK(map.normalize(size));
+    static memory::MemoryManager manager;
+    CHECK(manager.initialize(map, size) && manager.initialize_objects());
+    MappingDisk device;
+    device.image = std::fopen(argv[1], "r+b");
+    CHECK(device.image);
+    static fs::Ext4FileSystem volume;
+    fs::Ext4MountOptions options{};
+    options.page_memory = &manager;
+    options.cache_pages = 4;
+    CHECK(volume.mount(device, options));
+    static fs::VirtualFileSystem vfs;
+    auto root_reference = volume.retain_root();
+    CHECK(root_reference);
+    auto mount = vfs.mount_owned("/tmp", std::move(root_reference.value()));
+    CHECK(mount);
+    auto* root = volume.root();
+    auto* node = root->create_child_retained("db", {}).value();
+    CHECK(node && node->page_cache() && node->truncate(size * 2 + 7));
+    CHECK(root->link("link", *node));
+    auto* linked = root->lookup_child_retained("link").value();
+    CHECK(linked == node);
+    Fixture fixture;
+    auto& r = fixture.resources;
+    auto shared = [&](fs::Node* file, usize offset, usize length, u8 access, bool writable)
+    { return native::native_mmap(r, 0, length, access, posix::map_SHARED, 3, offset, file, 0, {}, writable); };
+    const auto initial = mock::used_frames();
+    CHECK(shared(node, 0, size, 3, false).status().code() == StatusCode::denied);
+    r.limits.address_space.current = initial * size;
+    CHECK(shared(node, 0, size, 1, true).status().code() == StatusCode::no_memory);
+    r.limits.address_space.current = ~u64{0};
+    CHECK(!shared(node, 0, native::page_pool.user_capacity_count() * size, 3, true));
+    CHECK(!native::disk::find(*node) && mock::used_frames() == initial);
+    mock::fail_update = true;
+    CHECK(!shared(node, 0, size, 3, true));
+    mock::fail_update = false;
+    CHECK(mock::used_frames() == initial);
+    const auto base = shared(node, 0, size * 4, 3, true).value();
+    const auto second = shared(linked, size, size, 1, false).value();
+    const auto addr = base + size;
+    auto record = [&](uptr at) { return mock::page(r.native_space, at); };
+    CHECK(record(addr)->physical_address == record(second)->physical_address);
+    CHECK(mock::used_frames() == initial + 4 && !record(base + 3 * size));
+    CHECK(native::native_mprotect(r, second, size, 3).code() == StatusCode::denied);
+    CHECK(native::resolve_shm_fault(r, base + 3 * size) == native::ModuleFaultResult::bus_error);
+    auto put = [&](uptr at, unsigned char value)
+    {
+        hw::Trap trap{};
+        trap.kind = hw::TrapKind::page_fault;
+        trap.fault_address = at;
+        CHECK(!hw::user_range(r.native_space, at, 1, true));
+        CHECK(native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()));
+        CHECK(hw::user_range(r.native_space, at, 1, true));
+        reinterpret_cast<std::byte*>(record(at & ~(size - 1))->physical_address)[at % size] = std::byte(value);
+    };
+    auto* data = reinterpret_cast<std::byte*>(record(addr)->physical_address);
+    CHECK(data[1] == std::byte{});
+    put(addr + 1, 42);
+    // Evict the backing cache page before reading through the other name.
+    auto* pressure = root->create_child_retained("pressure", {}).value();
+    CHECK(pressure->truncate(9 * size));
+    for (usize i = 0; i < 9; ++i)
+    {
+        CHECK(pressure->read(i * size, 1));
+    }
+    CHECK(!node->page_cache()->lookup(1));
+    CHECK(pressure->release() && root->remove("pressure", false));
+    CHECK(linked->read(size + 1, 1).value().data[0] == std::byte{42});
+    if (argc == 3)
+    {
+        device.fail = true;
+        CHECK(native::native_msync(r, addr, size, 4).code() == StatusCode::io_error);
+        CHECK(node->sync().code() == StatusCode::io_error);
+        native::release_address_space(r);
+        CHECK(!std::fclose(device.image));
+        std::puts("PASS mapped write-back device failure reaches msync and fsync");
+        return 0;
+    }
+    sched::ProcessResources child;
+    CHECK(child.native_pages.reserve(native::page_pool, 1, true));
+    {
+        const native::ShmGate::Guard mappings(native::shm_gate);
+        const sched::AddressSpaceGate::Hold hold(r.mm);
+        CHECK(native::disk::inherit(child, *record(addr), *native::owned_frame(r.native_pages, *record(addr))));
+        child.native_space = native::create_page_space(child.native_pages).value();
+    }
+    CHECK(mock::page(child.native_space, addr)->physical_address == record(addr)->physical_address);
+    CHECK(!hw::user_range(child.native_space, addr, 1, true));
+    {
+        const sched::AddressSpaceGate::Hold hold(child.mm);
+        CHECK(native::resolve_withheld(child, child.native_space, addr, 1).value() == 1);
+    }
+    CHECK(hw::user_range(child.native_space, addr, 1, true));
+    data[0] = std::byte{38};
+    const std::byte marker{77};
+    CHECK(linked->write(size + 2, {&marker, 1}));
+    CHECK(data[1] == std::byte{42} && data[2] == marker);
+    CHECK(native::native_msync(r, addr, 1, 5).code() == StatusCode::invalid_argument);
+    CHECK(!native::native_msync(r, addr + 1, 1, 4));
+    CHECK(native::native_msync(r, base, size * 4, 4));
+    CHECK(!hw::user_range(r.native_space, addr, 1, true));
+    CHECK(!volume.durable_report().dirty_pages);
+    CHECK(!hw::user_range(child.native_space, addr, 1, true));
+    {
+        const sched::AddressSpaceGate::Hold hold(child.mm);
+        CHECK(native::resolve_withheld(child, child.native_space, addr, 1).value() == 1);
+    }
+    data[0] = std::byte{39};
+    auto previous = native::ImageRetirementReservation::reserve();
+    auto replacement = modeled_image();
+    CHECK(native::retire_then_install(child, replacement, previous.value(), [&] { return Status{}; }));
+    CHECK(!native::disk::find(*node)->dirty && replacement.retire());
+    // Store again from a second modeled CPU while the first sync is writing.
+    put(addr + 3, 52);
+    device.owner = &r;
+    device.node = node;
+    device.address = addr;
+    CHECK(node->sync() && !device.owner);
+    CHECK(native::disk::find(*node)->dirty && data[3] == std::byte{53});
+    CHECK(node->sync());
+    put(addr + 4, 54);
+    CHECK(volume.commit_due(1));
+    CHECK(volume.commit_due(7'000'000'000ULL));
+    CHECK(!hw::user_range(r.native_space, addr, 1, true));
+    CHECK(!volume.durable_report().dirty_pages);
+    CHECK(native::native_mprotect(r, addr, size, 0));
+    CHECK(native::native_mprotect(r, addr, size, 3));
+    put(addr + 5, 55);
+    mock::fail_remap = true;
+    CHECK(!native::native_msync(r, addr, size, 4));
+    mock::fail_remap = false;
+    CHECK(native::native_msync(r, addr, size, 4));
+    put(addr + 5, 55);
+    mock::fail_remap = true;
+    CHECK(volume.commit_due(8'000'000'000ULL));
+    mock::fail_remap = false;
+    CHECK(node->sync().code() == StatusCode::busy);
+    CHECK(node->sync());
+    CHECK(vfs.detach(mount.value()).code() == StatusCode::busy);
+    CHECK(volume.freeze_clean().code() == StatusCode::busy);
+    CHECK(native::native_mremap(r, base, size * 4, size * 5, true).status().code() == StatusCode::unsupported);
+    CHECK(native::native_mremap(r, base, size * 4, size * 3, false));
+    CHECK(native::native_msync(r, base, size * 4, 4).code() == StatusCode::no_memory);
+    const auto tail = base + 2 * size;
+    put(tail + 2, 91);
+    CHECK(node->truncate(2 * size));
+    const auto blocks = node->query_metadata().value().blocks;
+    CHECK(node->truncate(2 * size + 6));
+    CHECK(node->sync());
+    CHECK(node->query_metadata().value().blocks == blocks);
+    CHECK(native::resolve_shm_fault(r, tail) == native::ModuleFaultResult::resolved);
+    CHECK(reinterpret_cast<std::byte*>(record(tail)->physical_address)[2] == std::byte{});
+    CHECK(node->append({&marker, 1}).value() == 2 * size + 6);
+    CHECK(reinterpret_cast<std::byte*>(record(tail)->physical_address)[6] == marker);
+    put(tail + 7, 90);
+    CHECK(node->sync());
+    CHECK(node->query_metadata().value().size == size * 2 + 7);
+    CHECK(node->truncate(size * 3));
+    CHECK(reinterpret_cast<std::byte*>(record(tail)->physical_address)[7] == std::byte{});
+    mock::fail_update = true;
+    CHECK(!node->truncate(size + 6));
+    mock::fail_update = false;
+    CHECK(node->query_metadata().value().size == size * 3);
+    const auto frame = *native::owned_frame(r.native_pages, *record(tail));
+    CHECK(native::page_pool.pin(frame));
+    CHECK(node->truncate(size + 6).code() == StatusCode::busy);
+    CHECK(native::page_pool.unpin(frame));
+    CHECK(native::resolve_shm_fault(r, tail) == native::ModuleFaultResult::resolved);
+    CHECK(node->truncate(size + 6));
+    CHECK(native::resolve_shm_fault(r, tail) == native::ModuleFaultResult::bus_error);
+    CHECK(node->write(size * 2 + 1, {&marker, 1}));
+    CHECK(native::resolve_shm_fault(r, tail) == native::ModuleFaultResult::resolved);
+    auto* restored = reinterpret_cast<std::byte*>(record(tail)->physical_address);
+    CHECK(restored[0] == std::byte{} && restored[1] == marker);
+    put(addr + 6, 56);
+    CHECK(native::native_munmap(r, addr, size));
+    CHECK(!native::disk::find(*node)->dirty);
+    CHECK(native::native_munmap(r, second, size));
+    auto result = node->read(size, 7).value();
+    CHECK(result.data[0] == std::byte{39});
+    CHECK(result.data[1] == std::byte{42} && result.data[2] == marker);
+    CHECK(result.data[3] == std::byte{53} && result.data[4] == std::byte{54});
+    CHECK(result.data[5] == std::byte{55} && result.data[6] == std::byte{56});
+    put(base, 92);
+    CHECK(native::native_mmap(r, base, size, 3, 0x32, ~uptr{0}, 0));
+    CHECK(node->read(0, 1).value().data[0] == std::byte{92});
+    CHECK(linked->release());
+    CHECK(root->remove("link", false) && root->remove("db", false));
+    CHECK(node->release());
+    put(tail, 96);
+    auto* kept = root->create_child_retained("db", {}).value();
+    CHECK(kept != node && kept->truncate(size * 2));
+    auto fresh = shared(kept, size, size, 3, true).value();
+    CHECK(record(fresh)->physical_address != record(tail)->physical_address);
+    put(fresh + 20, 103);
+    CHECK(kept->release());
+    native::release_address_space(r);
+    for (auto& file : native::disk::files)
+    {
+        CHECK(!file.node);
+    }
+    CHECK(!mock::used_frames() && !mock::live_spaces());
+    CHECK(vfs.detach(mount.value()));
+    CHECK(volume.freeze_clean());
+    CHECK(!root->page_cache());
+    static fs::Ext4FileSystem reopened;
+    CHECK(reopened.mount(device, false));
+    auto* persisted = reopened.root()->lookup_child_retained("db").value();
+    CHECK(!persisted->page_cache());
+    auto payload = persisted->read(size, 21);
+    CHECK(payload && payload.value().size == 21 && payload.value().data[20] == std::byte{103});
+    CHECK(persisted->release());
+    CHECK(!smp::lock_violation_count(smp::current_cpu()));
+    CHECK(!std::fclose(device.image));
+    return 0;
+}

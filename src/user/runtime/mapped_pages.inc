@@ -1,0 +1,669 @@
+// Included by vm.cpp. The provider gate is inside mapped_file, so descriptor
+// I/O cannot race a fill, a size change or a write-back snapshot.
+namespace
+{
+namespace disk
+{
+struct File;
+
+struct Page
+{
+    File* file{};
+    usize offset{};
+    memory::PhysicalFrame frame{};
+    Page* next{};
+    Page* dirty_next{};
+    u16 aliases{};
+    bool dirty{};
+};
+
+struct File
+{
+    fs::Node* node{};
+    usize size{};
+    Page* pages{};
+    Page* dirty{};
+    Status error{};
+    bool pending{};
+    bool retry_reclaim{};
+};
+
+struct Alias
+{
+    sched::ProcessResources* owner{};
+    uptr address{};
+    Page* page{};
+    u16 next{};
+};
+
+// Frame storage is charged separately, against the native user quota.
+constinit std::array<File, 64> files{};
+constinit std::array<Page, 1024> frames{};
+constinit std::array<Alias, 4097> aliases{}; // Zero ends a list.
+constinit smp::FineLock<smp::LockRank::page_cache> lock{};
+using Guard = decltype(lock)::Guard;
+constinit std::atomic<bool> pending{};
+constinit Page* writing{};
+
+File* find(const fs::Node& node)
+{
+    for (auto& file : files)
+    {
+        if (file.node == &node)
+        {
+            return &file;
+        }
+    }
+    return nullptr;
+}
+
+Page* lookup(File& file, usize offset)
+{
+    for (auto* page = file.pages; page && page->offset <= offset; page = page->next)
+    {
+        if (page->offset == offset)
+        {
+            return page;
+        }
+    }
+    return nullptr;
+}
+
+std::byte* bytes(Page& page)
+{
+    return reinterpret_cast<std::byte*>(page.frame.address);
+}
+
+// Only the mapped_file holder changes the index. The spin lock protects
+// alias links and dirty queues against mm-only retirement and write faults.
+Result<u16> attach(Page& page, sched::ProcessResources& owner, uptr address)
+{
+    const Guard guard(lock);
+    for (u16 i = 1; i < aliases.size(); ++i)
+    {
+        if (!aliases[i].owner)
+        {
+            aliases[i] = {&owner, address, &page, page.aliases};
+            page.aliases = i;
+            return i;
+        }
+    }
+    return Status::no_memory("file mapping alias table full");
+}
+
+Status inherit(sched::ProcessResources& child, const hw::PageMapping& page, memory::PhysicalFrame frame)
+{
+    if (auto status = page_pool.retain_shared(frame); !status)
+    {
+        return status;
+    }
+    auto slot = attach(*aliases[page.shm_slot].page, child, page.virtual_address);
+    if (!slot)
+    {
+        static_cast<void>(page_pool.release_reference(frame));
+        return slot.status();
+    }
+    auto copy = page;
+    copy.shm_slot = slot.value();
+    settle_access(copy, intended_access(page), false);
+    auto status = child.native_pages.push_back(copy, frame);
+    if (!status)
+    {
+        detach(copy.shm_slot);
+        static_cast<void>(page_pool.release_reference(frame));
+    }
+    return status;
+}
+
+void detach(u16 slot)
+{
+    const Guard guard(lock);
+    auto& alias = aliases[slot];
+    auto& page = *alias.page;
+    auto* link = &page.aliases;
+    while (*link && *link != slot)
+    {
+        link = &aliases[*link].next;
+    }
+    if (!*link)
+    {
+        runtime_failure = Status::fault("lost file mapping alias");
+        return;
+    }
+    *link = alias.next;
+    // A walk may already have taken this link. Keep next until slot reuse.
+    alias.owner = nullptr;
+    page.file->pending = true;
+    pending.store(true, std::memory_order_release);
+}
+
+void mark(Page& page)
+{
+    const Guard guard(lock);
+    if (!page.dirty)
+    {
+        page.dirty = true;
+        page.dirty_next = page.file->dirty;
+        page.file->dirty = &page;
+    }
+}
+
+// The record under mm owns this link through the translation update.
+void mark_alias(u16 slot)
+{
+    mark(*aliases[slot].page);
+}
+
+// Both mapped_file and shm_gate held: no new mmap or fork can reuse a
+// removed link. Revalidate the address under mm after a concurrent unmap.
+Status protect(Page& page, bool revoke)
+{
+    u16 slot{};
+    {
+        const Guard guard(lock);
+        slot = page.aliases;
+    }
+    while (slot)
+    {
+        Alias alias;
+        const auto current = slot;
+        {
+            const Guard guard(lock);
+            alias = aliases[slot];
+            slot = alias.next;
+        }
+        if (!alias.owner)
+        {
+            continue;
+        }
+        auto& owner = *alias.owner;
+        const sched::AddressSpaceGate::Hold hold(owner.mm);
+        auto& pages = owner.native_pages;
+        const auto i = record_at(pages, alias.address);
+        if (i == pages.size() || pages[i].virtual_address != alias.address || !ordinary(pages[i])
+            || pages[i].shm_slot != current || (pages[i].shm & shm_revoked))
+        {
+            continue;
+        }
+        auto& record = pages[i];
+        if (revoke)
+        {
+            auto cloned = Pages::clone(pages, page_pool);
+            if (!cloned)
+            {
+                return cloned.status();
+            }
+            auto& copy = cloned.value()[i];
+            copy.shm |= shm_revoked | intended_access(record);
+            copy.flags = copy.copy_on_write = 0;
+            if (auto status = hw::update_space(owner.native_space, pages.view(), cloned.value().view()); !status)
+            {
+                return status;
+            }
+            pages.swap(cloned.value());
+        }
+        else if (record.flags & hw::page_write)
+        {
+            const auto old = record;
+            settle_access(record, intended_access(old), false);
+            if (auto status = hw::remap(owner.native_space, record); !status)
+            {
+                record = old;
+                return status;
+            }
+        }
+        else
+        {
+            continue;
+        }
+        owner.mm.translations_changed();
+    }
+    return {};
+}
+
+Status writeback(Page& page)
+{
+    auto& file = *page.file;
+    if (page.offset >= file.size)
+    {
+        return {};
+    }
+    {
+        const ShmGate::Guard mappings(shm_gate);
+        if (!mappings.status())
+        {
+            return mappings.status();
+        }
+        if (auto status = protect(page, false); !status)
+        {
+            return status;
+        }
+    }
+    // A fault during or after rearming queues another pass. Never mirror
+    // this write back into the frame over a newer user store.
+    const auto count = file.size - page.offset;
+    writing = &page;
+    const auto status = file.node->write(page.offset, {bytes(page), count < hw::page_size ? count : hw::page_size});
+    writing = nullptr;
+    return status;
+}
+
+Status flush_file(File& file, bool background)
+{
+    Page* batch;
+    {
+        const Guard guard(lock);
+        batch = std::exchange(file.dirty, nullptr);
+    }
+    Status result{};
+    while (batch)
+    {
+        auto& page = *batch;
+        {
+            const Guard guard(lock);
+            batch = page.dirty_next;
+            page.dirty = false;
+        }
+        if (auto status = writeback(page); !status)
+        {
+            mark(page);
+            if (result)
+            {
+                result = status;
+            }
+        }
+    }
+    if (background)
+    {
+        if (!result && file.error)
+        {
+            file.error = result;
+        }
+        return {};
+    }
+    if (!file.error)
+    {
+        return std::exchange(file.error, Status{});
+    }
+    return result;
+}
+
+void reclaim(File& file)
+{
+    file.retry_reclaim = false;
+    auto** link = &file.pages;
+    while (*link)
+    {
+        auto& page = **link;
+        const Guard guard(lock);
+        if (!page.aliases && (page.dirty || !file.error))
+        {
+            file.retry_reclaim = true;
+        }
+        else if (!page.aliases)
+        {
+            auto pins = page_pool.pin_count(page.frame);
+            if (pins && !pins.value() && page_pool.release_reference(page.frame))
+            {
+                *link = page.next;
+                page = {};
+                continue;
+            }
+            file.pending = true;
+            pending.store(true, std::memory_order_release);
+        }
+        link = &page.next;
+    }
+    if (!file.pages)
+    {
+        auto* node = file.node;
+        file = {};
+        if (auto status = node->release(); !status)
+        {
+            runtime_failure = status;
+        }
+    }
+}
+
+Status flush(const void* filesystem, bool background, bool freeze)
+{
+    Status result{};
+    for (auto& file : files)
+    {
+        if (!file.node || file.node->filesystem_identity() != filesystem)
+        {
+            continue;
+        }
+        if (auto status = flush_file(file, background); !status && result)
+        {
+            result = status;
+        }
+        if (file.retry_reclaim || freeze)
+        {
+            reclaim(file);
+        }
+        if (freeze && file.node && result)
+        {
+            result = Status::busy("live file mapping prevents clean seal");
+        }
+    }
+    return result;
+}
+
+void overlay(const fs::Node& node, usize offset, std::span<std::byte> data)
+{
+    auto* file = find(node);
+    if (!file)
+    {
+        return;
+    }
+    for (usize i = 0; i < data.size();)
+    {
+        const usize within = (offset + i) % hw::page_size;
+        auto* page = lookup(*file, offset + i - within);
+        const usize length = data.size() - i < hw::page_size - within ? data.size() - i : hw::page_size - within;
+        if (page)
+        {
+            copy_bytes(data.data() + i, bytes(*page) + within, length);
+        }
+        i += length;
+    }
+}
+
+void resized(fs::Node& node, usize size)
+{
+    auto* file = find(node);
+    if (!file || size == file->size)
+    {
+        return;
+    }
+    const usize start = size < file->size ? size : file->size;
+    if (size < file->size)
+    {
+        // Revoked pages cannot be dirtied again until growth. A stale
+        // dirty entry would allocate a hole if growth came before sync.
+        const Guard guard(lock);
+        auto** link = &file->dirty;
+        while (*link)
+        {
+            auto& page = **link;
+            if (page.offset >= size)
+            {
+                *link = page.dirty_next;
+                page.dirty = false;
+                page.dirty_next = nullptr;
+            }
+            else
+            {
+                link = &page.dirty_next;
+            }
+        }
+    }
+    for (auto* page = file->pages; page; page = page->next)
+    {
+        if (page->offset <= start && start - page->offset < hw::page_size)
+        {
+            for (usize i = start - page->offset; i < hw::page_size; ++i)
+            {
+                bytes(*page)[i] = std::byte{};
+            }
+        }
+        else if (size < file->size && page->offset > start)
+        {
+            for (usize i = 0; i < hw::page_size; ++i)
+            {
+                bytes(*page)[i] = std::byte{};
+            }
+        }
+    }
+    file->size = size;
+}
+
+// The provider reports each completed cache-page chunk, even on a short write.
+void written(fs::Node& node, usize offset, std::span<const std::byte> data)
+{
+    auto* file = find(node);
+    if (!file || data.empty())
+    {
+        return;
+    }
+    if (offset + data.size() > file->size)
+    {
+        resized(node, offset + data.size());
+    }
+    const auto within = offset % hw::page_size;
+    if (auto* page = lookup(*file, offset - within); page && page != writing)
+    {
+        copy_bytes(bytes(*page) + within, data.data(), data.size());
+    }
+}
+
+Status shrink(fs::Node& node, usize size)
+{
+    auto* file = find(node);
+    if (!file || size >= file->size)
+    {
+        return {};
+    }
+    const ShmGate::Guard mappings(shm_gate);
+    if (!mappings.status())
+    {
+        return mappings.status();
+    }
+    // Until the provider succeeds, faults can restore the old contents.
+    for (auto* page = file->pages; page; page = page->next)
+    {
+        if (page->offset < size)
+        {
+            continue;
+        }
+        if (auto status = protect(*page, true); !status)
+        {
+            return status;
+        }
+        auto pins = page_pool.pin_count(page->frame);
+        if (!pins || pins.value())
+        {
+            return Status::busy("mapped file page pinned during shrink");
+        }
+    }
+    return {};
+}
+
+constexpr fs::mapped::Operations operations{overlay, written, shrink, resized, flush};
+
+Result<File*> open(fs::Node& node)
+{
+    if (auto* file = find(node))
+    {
+        return file;
+    }
+    auto metadata = node.query_metadata();
+    if (!metadata)
+    {
+        return metadata.status();
+    }
+    if (metadata.value().type != fs::NodeType::regular)
+    {
+        return Status::unsupported("mapping requires a regular file");
+    }
+    for (auto& file : files)
+    {
+        if (!file.node)
+        {
+            if (auto status = node.retain(); !status)
+            {
+                return status;
+            }
+            fs::mapped::operations = &operations;
+            file.node = &node;
+            file.size = metadata.value().size;
+            file.pending = true;
+            pending.store(true, std::memory_order_release);
+            return &file;
+        }
+    }
+    return Status::no_memory("mapped file table full");
+}
+
+Result<Page*> obtain(File& file, usize offset)
+{
+    auto** link = &file.pages;
+    while (*link && (*link)->offset < offset)
+    {
+        link = &(*link)->next;
+    }
+    if (*link && (*link)->offset == offset)
+    {
+        return *link;
+    }
+    for (auto& page : frames)
+    {
+        if (page.file)
+        {
+            continue;
+        }
+        auto frame = page_pool.allocate_frame();
+        if (!frame)
+        {
+            return frame.status();
+        }
+        auto status = page_pool.mark_shared(frame.value());
+        usize copied{};
+        while (status && copied < hw::page_size && offset < file.size && copied < file.size - offset)
+        {
+            auto read = file.node->read(offset + copied, hw::page_size - copied);
+            if (!read || !read.value().size || read.value().size > hw::page_size - copied)
+            {
+                status = read ? Status::io_error("short mapped file fill") : read.status();
+                break;
+            }
+            copy_bytes(
+                reinterpret_cast<void*>(frame.value().address + copied),
+                read.value().data.data(),
+                read.value().size
+            );
+            copied += read.value().size;
+        }
+        if (!status)
+        {
+            static_cast<void>(page_pool.release_reference(frame.value()));
+            return status;
+        }
+        for (; copied < hw::page_size; ++copied)
+        {
+            reinterpret_cast<std::byte*>(frame.value().address)[copied] = std::byte{};
+        }
+        // An alias or page-table allocation can still fail.
+        {
+            const Guard guard(lock);
+            file.pending = true;
+            pending.store(true, std::memory_order_release);
+        }
+        page = {&file, offset, frame.value(), *link};
+        *link = &page;
+        return &page;
+    }
+    return Status::no_memory("mapped file frame limit reached");
+}
+} // namespace disk
+} // namespace
+
+#ifdef OK_ENABLE_TEST_POINTS
+Status check_mapped_dirty_queue()
+{
+    // Two aliases queue one page. A shrink to zero discards both pages.
+    disk::File file{};
+    disk::Page first{&file}, second{&file, hw::page_size};
+    disk::mark(first);
+    disk::mark(second);
+    disk::mark(first);
+    if (file.dirty != &second || second.dirty_next != &first || first.dirty_next)
+    {
+        return Status::fault("mapped file dirty queue lost page identity");
+    }
+    if (!disk::flush_file(file, false) || file.dirty || first.dirty || second.dirty)
+    {
+        return Status::fault("mapped file dirty queue retained truncated pages");
+    }
+    return {};
+}
+#endif
+
+void drain_mapped_files()
+{
+    if (!disk::pending.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    const fs::mapped::Hold hold;
+    disk::pending.store(false, std::memory_order_relaxed);
+    for (auto& file : disk::files)
+    {
+        {
+            const disk::Guard guard(disk::lock);
+            if (!file.node || !std::exchange(file.pending, false))
+            {
+                continue;
+            }
+        }
+        static_cast<void>(disk::flush_file(file, true));
+        disk::reclaim(file);
+    }
+}
+
+Status native_msync(sched::ProcessResources& resources, uptr address, usize length, uptr flags)
+{
+    if (address % hw::page_size || (flags & ~uptr{7}) || (flags & 5) == 5)
+    {
+        return Status::invalid_argument("invalid msync range or flags");
+    }
+    if (!length)
+    {
+        return {};
+    }
+    auto rounded = native_page_length(length);
+    if (!rounded || !valid_native_range(address, rounded.value()))
+    {
+        return Status::no_memory("msync range outside address space");
+    }
+    const fs::mapped::Hold hold;
+    std::array<bool, disk::files.size()> selected{};
+    {
+        const sched::AddressSpaceGate::Hold mm(resources.mm);
+        const auto& pages = resources.native_pages;
+        auto index = record_at(pages, address);
+        for (uptr at = address; at < address + rounded.value(); at += hw::page_size, ++index)
+        {
+            if (index == pages.size() || pages[index].virtual_address != at)
+            {
+                return Status::no_memory("msync has an unmapped page");
+            }
+            if (ordinary(pages[index]))
+            {
+                const auto* file = disk::aliases[pages[index].shm_slot].page->file;
+                selected[file - disk::files.data()] = true;
+            }
+        }
+    }
+    for (usize i = 0; i < selected.size(); ++i)
+    {
+        if (selected[i] && disk::files[i].node)
+        {
+            // A concurrent unmap may make the last alias reclaimable
+            // inside the provider's flush.
+            auto& node = *disk::files[i].node;
+            if (auto status = node.retain(); !status)
+            {
+                return status;
+            }
+            const auto result = node.sync();
+            const auto released = node.release();
+            if (!result || !released)
+            {
+                return result ? released : result;
+            }
+        }
+    }
+    return {};
+}

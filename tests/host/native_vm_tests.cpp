@@ -3,6 +3,7 @@
 #ifndef OK_ENABLE_TEST_POINTS
 #define OK_ENABLE_TEST_POINTS
 #endif
+#define OK_HOSTED_REMAP
 #include "native_runtime_units.hpp"
 
 #include <cstdio>
@@ -2210,7 +2211,6 @@ void check_shared_file_write_request_uses_existing_rw_ptes()
     native::runtime_failure = {};
 }
 
-#ifdef OK_NATIVE_COW_FORK
 namespace mock
 {
 usize remaps{};
@@ -2269,6 +2269,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr, usize)
 }
 } // namespace ok::arch::execution
 
+#ifdef OK_NATIVE_COW_FORK
 // Exec closes the old image's module file mappings before the new space is
 // published: clearing their pages by address must not meet the new image's.
 void check_exec_closes_module_mappings()
@@ -2948,6 +2949,9 @@ void check_large_revocation()
     std::puts("PASS hosted 65536-page named revocation and rollback");
 }
 
+#ifdef OK_HOSTED_EXT4_MAPPINGS
+#include "mapped_files_tests.hpp"
+#else
 int main(int argc, char** argv)
 {
     if (argc > 1 && std::string_view{argv[1]} == "--large-revocation")
@@ -3029,3 +3033,4 @@ int main(int argc, char** argv)
 #endif
     std::puts("PASS: native VM transaction tests (hosted backend model)");
 }
+#endif

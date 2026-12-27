@@ -57,7 +57,8 @@ has them all.
 | 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
 | 16 | `ofd_position` | B | per description | Offset and append mode across one offset-dependent I/O with its provider call |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | All chunks of a file write across open descriptions |
-| 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
+| 18 | `mapped_file` | B (gate) | 1 | Ordinary shared mapping index, provider data I/O, size changes and write-back |
+| 19 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
 | 21 | `shm_gate` | B (gate) | 1 | Named mapping owners, mapping publication, fork, teardown and truncate invalidation |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
@@ -67,7 +68,7 @@ has them all.
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
 | 39 | `ram_topology` | A | per RAM filesystem | Parent links, entry lists and the hard link entry pool; create, unlink, rename and link |
-| 40 | `page_cache` | A | per cache | Reserved: the ext4 durable writer's per-node `FilePageCache` is touched only under its filesystem's `fs_provider` gate, so the cache takes no lock of its own |
+| 40 | `page_cache` | A | 1 | Mapped file reverse links, dirty lists and deferred retirement. The ext4 storage cache itself stays under `fs_provider` |
 | 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it only a file reference (`module_files`) |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |
 | 43 | `futex_bucket_second` | A (via `lock_as`) | | The higher-index bucket of WAKE_OP or CMP_REQUEUE |
@@ -174,7 +175,7 @@ opens of one node share it. A collision makes unrelated writes wait.
 The gate spans all chunks, including copies between provider calls.
 Each provider releases its own locks before the next user copy. Fault
 recovery can therefore take `mm` (22) and must release it before the
-next provider operation (18). A copy fault ends the request and releases
+next provider operation (19). A copy fault ends the request and releases
 the gate with only the completed prefix written.
 
 Interface configuration (net-config's `EthernetInterface::set_ipv4`,
@@ -250,9 +251,33 @@ dropped, still under `mm`.
 `RankedSpinLock::lock_as<R>()` records a different rank for one acquisition,
 like Linux `spin_lock_nested`. Only the futex bucket pair uses it.
 
+## Ordinary file mappings
+
+The global `mapped_file` serving gate serializes cached ext4 reads,
+writes, truncate, mapping admission and write-back across mounts. This
+also serializes unrelated cached file data operations. VM calls into a
+provider reuse the hold. A provider still owns its own gate for each
+operation. Never call a provider under `shm_gate`, `mm` or `page_cache`.
+
+A write fault holds mm and takes `page_cache` only to queue its page.
+Retirement unlinks an alias under the same spin lock. The outer VM call
+drains queued file work after releasing mm. The periodic runtime pass
+also retries cleanup after a pin or quarantine held up release.
+
+A write-back or shrink walk holds `mapped_file` and `shm_gate`, excluding
+alias creation by mmap and fork and keeping process owners alive. It
+copies one reverse link under `page_cache`, drops the spin lock, then
+rechecks the slot and address under that owner's mm. Unmapped links
+cannot be reused during the walk. Only one mm is held at a time.
+Translation updates and quiescence finish before the provider write
+or truncate starts. Recovery of a revoked page drops mm before taking
+the file and shared-memory gates, then verifies the current record.
+
+## Storage and other locks
+
 **ext4 durable writer (storage-durable).** The batch, undo record, journal,
 write-back page caches and their charge account are filesystem state under
-`fs_provider` (18). Write-back allocates frames and slab entries under
+`fs_provider` (19). Write-back allocates frames and slab entries under
 `frame` (74) and `slab` (72) while holding the gate. The storage
 housekeeping hook (`fs::run_storage_housekeeping`) runs in CPU 0's main loop
 in the window where the loop has released the BKL, and enters the gate

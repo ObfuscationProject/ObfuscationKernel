@@ -332,8 +332,8 @@ public:
         return {};
     }
 
-    // A provider that caches file contents exposes the node-owned page cache;
-    // null means uncached I/O through read/write.
+    // Only providers implementing the mapped-file I/O hooks expose a cache.
+    // The provider retains exclusive control of its cache operations.
     [[nodiscard]] virtual FilePageCache* page_cache()
     {
         return nullptr;

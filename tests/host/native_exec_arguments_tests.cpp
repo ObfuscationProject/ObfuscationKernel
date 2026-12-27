@@ -1,6 +1,7 @@
 #include "unavailable_realtime.hpp"
 // Exec argument arena, #! interpreter resolution and ENOEXEC with the actual
 // runtime loader units and a hosted execution backend; no guest execution.
+#define OK_HOSTED_REMAP
 #include "native_runtime_units.hpp"
 
 #include <cstdio>

@@ -126,6 +126,39 @@ first pass after the latch, as
 control characters in the message are replaced, 96 bytes at most). A
 remount clears `failed_` but not the record.
 
+## Mapped file I/O
+
+Only the durable writer with a bound FilePageCache participates. The VM
+cannot map a storage frame directly because native translations, retirement
+and futex pins require a native user frame. The first mapping fills that
+frame through a regular read under `mapped_file`. While it is indexed,
+every successful node read substitutes the mapped bytes for the overlapping
+range. Each completed cache-write chunk updates the same range of the
+mapped frame before releasing the gate, including append and a prefix
+completed before an error. Cache eviction and refill therefore cannot
+expose an older disk copy. Unmapped offsets always use the storage cache.
+
+The VM writes dirty pages through Ext4Node::write, clipped to the current
+size. This uses the ordinary allocation, undo, journal and ordered data
+paths. The provider skips copying this write back over a concurrent mapped
+store. Only a clean, unaliased, unpinned frame can leave the index. At
+that point the storage cache or its committed backing contains the file
+bytes. The node remains retained through close, unlink and replacement.
+
+munmap, MAP_FIXED replacement, exec and exit transfer dirty data to the
+writer after retiring translations. These operations do not force a
+device flush. Each commit_due poll also transfers mapped changes before
+the batch age and pressure checks. msync, fsync, fdatasync, persistent
+sync and filesystem sync drain mappings before the existing durability
+barrier. A failed transfer stays queued. Background and retirement errors
+are reported by the next explicit sync on the mount even after a successful
+retry. Device failures keep the existing mount quarantine. Detach and
+freeze_clean refuse outstanding mappings or pins.
+
+Run `python3 -B scripts/test_mapped_files.py` and repeat with `--eager`.
+These hosted checks use the VM mock and real ext4 code on 1, 2 and 4 KiB
+block images. They do not exercise guest faults or disk transports.
+
 ## A commit keeps the CPU
 
 A journal commit writes its blocks and flushes the disk with the CPU halted
@@ -155,7 +188,7 @@ that enters the filesystem meanwhile: it spins at the `fs_provider` gate.
 - Every CPU runs one kernel loop on one stack (`module-services.md`). A system
   call runs on it, so a call that waited in the middle of a commit could not
   be switched away: its frames would lie under those of the next thread's call.
-- The commit holds `fs_provider` (18) and `block_request` (20). A gate belongs
+- The commit holds `fs_provider` (19) and `block_request` (20). A gate belongs
   to a CPU, not to a thread. Another call on the same CPU that reaches the
   filesystem gets `busy` for a re-entry, which is an error and no wait, and
   `lock_debug` would keep both holds on the CPU's record while unrelated calls

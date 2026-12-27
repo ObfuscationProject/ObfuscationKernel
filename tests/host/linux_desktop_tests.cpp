@@ -252,6 +252,12 @@ int main()
         && lu::DesktopCodec<lu::Profile::rv64>::epoll_pwait == 22
     );
 
+    // x86_64 msync validates alignment, flags and mapping holes.
+    CHECK(linux_call(26, ua(0), 0, 4) == 0);
+    CHECK(linux_call(26, ua(1), 1, 4) == -22);
+    CHECK(linux_call(26, ua(0), 1, 5) == -22);
+    CHECK(linux_call(26, ua(0), 1, 4) == -12);
+
     // epoll_create/epoll_create1.
     CHECK(linux_call(D::epoll_create, 0) == -22);
     CHECK(linux_call(D::epoll_create1, 0x1234) == -22);

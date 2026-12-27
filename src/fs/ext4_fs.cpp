@@ -1,6 +1,7 @@
 #include "ext4/checksum.hpp"
 #include "ext4/dirent.hpp"
 #include "ext4/latch.hpp"
+#include "mapped_file.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/fs/mode_policy.hpp"
@@ -278,6 +279,18 @@ Status Ext4FileSystem::mount(driver::BlockDevice& device, Ext4MountOptions optio
 
 Status Ext4FileSystem::sync()
 {
+    if (gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(write_back());
+    if (write_back())
+    {
+        if (auto status = mapped::flush(this); !status)
+        {
+            return status;
+        }
+    }
     return operation(nullptr, [&] { return sync_active(); });
 }
 
@@ -296,7 +309,18 @@ Result<FileBuffer> Ext4Node::read(usize offset, usize count) const
     {
         return Status::not_found("ext4 node has no owner");
     }
-    return fs_->operation(this, [&] { return read_active(offset, count); });
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
+    auto result = fs_->operation(this, [&] { return read_active(offset, count); });
+    if (cache_.bound() && result && mapped::operations)
+    {
+        auto& out = result.value();
+        mapped::operations->read(*this, offset, {out.data.data(), out.size});
+    }
+    return result;
 }
 
 Status Ext4Node::write(usize offset, std::span<const std::byte> input)
@@ -305,6 +329,11 @@ Status Ext4Node::write(usize offset, std::span<const std::byte> input)
     {
         return Status::not_found("ext4 node has no owner");
     }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
     return fs_->operation(this, [&] { return write_active(offset, input); });
 }
 
@@ -315,6 +344,11 @@ Result<usize> Ext4Node::append(std::span<const std::byte> input)
     {
         return Status::not_found("ext4 node has no owner");
     }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
     return fs_->operation(
         this,
         [&]() -> Result<usize>
@@ -340,7 +374,24 @@ Status Ext4Node::truncate(usize size)
     {
         return Status::not_found("ext4 node has no owner");
     }
-    return fs_->operation(this, [&] { return truncate_active(size); });
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
+    if (cache_.bound() && mapped::operations)
+    {
+        if (auto status = mapped::operations->shrink(*this, size); !status)
+        {
+            return status;
+        }
+    }
+    auto result = fs_->operation(this, [&] { return truncate_active(size); });
+    if (result && cache_.bound() && mapped::operations)
+    {
+        mapped::operations->resized(*this, size);
+    }
+    return result;
 }
 
 Result<Node*> Ext4Node::lookup_child(std::string_view name)
@@ -932,6 +983,18 @@ Result<MountedRootReference> Ext4FileSystem::retain_root()
 
 Status Ext4FileSystem::freeze_clean()
 {
+    if (gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(write_back());
+    if (write_back())
+    {
+        if (auto status = mapped::flush(this, false, true); !status)
+        {
+            return status;
+        }
+    }
     return operation(
         nullptr,
         [&]() -> Status
@@ -978,6 +1041,18 @@ Ext4DurableReport Ext4FileSystem::durable_report() const
 
 Status Ext4FileSystem::commit_due(u64 now_ns)
 {
+    if (gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(write_back());
+    if (write_back())
+    {
+        if (auto status = mapped::flush(this, true); !status)
+        {
+            return status;
+        }
+    }
     return operation(
         nullptr,
         [&]() -> Status
@@ -3351,11 +3426,33 @@ Status Ext4Node::truncate_active(usize size)
     return Status::success();
 }
 
+FilePageCache* Ext4Node::page_cache()
+{
+    if (!fs_ || fs_->gate_.owned_by_current_cpu())
+    {
+        return nullptr;
+    }
+    const mapped::Hold hold(cache_.bound());
+    return cache_.bound() && !fs_->frozen_ ? &cache_ : nullptr;
+}
+
 Status Ext4Node::sync()
 {
     if (!fs_)
     {
         return Status::not_found("ext4 node has no owner");
+    }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
+    if (cache_.bound())
+    {
+        if (auto status = mapped::flush(fs_); !status)
+        {
+            return status;
+        }
     }
     return fs_->operation(this, [&] { return fs_->sync_active(); });
 }
@@ -3375,7 +3472,7 @@ Status Ext4Node::sync_persistent()
     // The durable sync_active is journal_quiesce: ordered data written back,
     // the open batch committed, the log checkpointed and emptied,
     // needs_recovery cleared and a final device FLUSH, all of it checked.
-    return fs_->operation(this, [&] { return fs_->sync_active(); });
+    return sync();
 }
 
 Status Ext4Node::retain_locked()

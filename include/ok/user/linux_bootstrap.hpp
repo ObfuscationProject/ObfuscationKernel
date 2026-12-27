@@ -56,6 +56,7 @@ namespace ok::user::native
 inline namespace runtime_detail
 {
 void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadId tid);
+Status native_msync(sched::ProcessResources& resources, uptr address, usize length, uptr flags);
 } // namespace runtime_detail
 } // namespace ok::user::native
 
@@ -640,6 +641,19 @@ i64 dispatch(
         const auto expected = Codec::syscall_number(operation);
         return expected && number == *expected;
     };
+    constexpr std::array<u32, static_cast<usize>(lu::Profile::count)>
+        msync_numbers{144, 26, 227, 144, 227, 227, 227, 4144, 5025, 144};
+    if (number == msync_numbers[static_cast<usize>(Profile)])
+    {
+        auto call = Bridge::decode_call(frame, 3);
+        if (!call)
+        {
+            return -14;
+        }
+        const auto& args = call.value().arguments;
+        auto status = native::native_msync(process->resources(), args[0], args[1], args[2]);
+        return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
+    }
     using Usage = lu::UsageCodec<Profile>;
     if (number == Usage::getrusage || number == Usage::times)
     {

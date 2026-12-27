@@ -290,6 +290,7 @@ public:
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;
     Status sync() override;
+    FilePageCache* page_cache() override;
     // OK_SYS_SYNC_PERSISTENT: only a writable durable volume admits it. The
     // barrier is the clean-seal path (journal commit, checkpoint, empty log,
     // device FLUSH); other ext4 profiles keep the VFS refusal.

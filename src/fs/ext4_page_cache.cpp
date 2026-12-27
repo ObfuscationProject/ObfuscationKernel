@@ -18,6 +18,7 @@
 // every later one fail, unwritten dirty data is lost, and the last committed
 // transaction stays consistent on disk.
 
+#include "mapped_file.hpp"
 #include "ok/fs/ext4/layout.hpp"
 
 #include <new>
@@ -244,6 +245,10 @@ Status Ext4FileSystem::cache_write(Ext4Node& node, u32 ino, Inode& inode, usize 
         }
         // This page is part of the batch now; only later pages can be undone.
         undo_checkpoint();
+        if (mapped::operations)
+        {
+            mapped::operations->written(node, position, in.subspan(done - length, length));
+        }
     }
     return Status::success();
 }

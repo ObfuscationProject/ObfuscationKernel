@@ -27,7 +27,8 @@ enum class LockRank : u8
     net_service = 13,   // The UDP/TCP services, their waits and the link poller (gate, WP7a).
     vfs_namespace = 14, // Mount table and mount crossing (shared gate).
     ofd_position = 16,  // One open description's offset and flags across one I/O.
-    fs_provider = 18,   // A filesystem's operation gate (a hold recorded by the gate).
+    mapped_file = 18,   // File mapping publication and coherent provider I/O.
+    fs_provider = 19,   // A filesystem's operation gate (a hold recorded by the gate).
     block_request = 20, // One in-flight block device request (OS drivers).
     mm = 22,            // One process's address space records; held across quiesce_root.
     files = 30,         // One process's descriptor table.

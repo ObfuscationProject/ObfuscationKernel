@@ -37,13 +37,13 @@ struct PageMapping
     uptr physical_address{0};
     u8 flags{page_read};
     // Runtime bookkeeping that backends ignore: write access is intended but
-    // withheld from `flags` while the private frame is shared copy-on-write.
+    // withheld for private copy-on-write or the first store to a file page.
     u8 copy_on_write{0};
     // The memory attribute (memory::MappingAttribute: 0 cached, 1
     // write-combining, 2 uncached). Records are always cached; a driver-backed
     // page (insert_device_page) carries what device_page_attribute granted.
     u8 attribute{0};
-    // Named tmpfs mappings retain their file slot across EOF invalidation.
+    // Named tmpfs file slot or ordinary file alias across EOF invalidation.
     u8 shm{};
     u16 shm_slot{};
     u32 shm_page{};
