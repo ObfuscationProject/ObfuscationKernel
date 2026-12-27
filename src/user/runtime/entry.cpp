@@ -1,4 +1,5 @@
 // Native start/step loop, user entry and syscall dispatch.
+#include "deadline_service.hpp"
 #include "dispatch_policy.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
@@ -2047,7 +2048,15 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     // wait here; due process keys run their timers below. Poll timeouts,
     // sleeps and PTY VTIME timers are thread keys, so no step scans them.
     std::array<u16, sched::max_processes> due_timers{};
-    const usize due_timer_count = kernel.scheduler().expire_deadlines(now, due_timers);
+    usize due_timer_count = 0;
+    const auto expiry = expire_at_sample(kernel.scheduler(), arch::monotonic_nanoseconds, due_timers, due_timer_count);
+    if (!expiry)
+    {
+        fail_runtime(expiry.status());
+        return false;
+    }
+    now = expiry.value();
+    kernel.posix().set_monotonic_time(now, arch::clock_resolution_ns());
 #if defined(OK_STEP_SIGNALS)
     // Expired timers queue their signals before interruptible waits are chosen.
     private_timer_service_due(kernel, now, {due_timers.data(), due_timer_count});
@@ -3035,7 +3044,8 @@ bool idle()
 {
     const auto cpu = smp::current_cpu();
     return runtime_kernel != nullptr && runtime_kernel->scheduler().cpu_idle(cpu)
-           && runtime_kernel->scheduler().run_queue(cpu).empty();
+           && runtime_kernel->scheduler().run_queue(cpu).empty()
+           && idle_before_deadline(runtime_kernel->scheduler().earliest_deadline(), arch::monotonic_nanoseconds);
 }
 
 // Ends a process whose file mapping refused an access.

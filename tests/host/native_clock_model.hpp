@@ -45,6 +45,7 @@ Status shutdown_backend_failure{};
 #endif
 StatusCode clock_failure = StatusCode::io_error;
 usize clock_reads{};
+u64 after_sample_ns{};
 bool realtime_fail = true;
 StatusCode realtime_failure = StatusCode::not_initialized;
 time::EpochTime epoch{1709210096, 123456789};
@@ -126,7 +127,10 @@ Status initialize_clock()
 Result<u64> monotonic_nanoseconds()
 {
     ++mock::clock_reads;
-    return mock::clock_fail ? Result<u64>(Status{mock::clock_failure}) : Result<u64>(mock::now);
+    const auto sample = mock::now;
+    mock::now += mock::after_sample_ns;
+    mock::after_sample_ns = 0;
+    return mock::clock_fail ? Result<u64>(Status{mock::clock_failure}) : Result<u64>(sample);
 }
 
 u64 clock_resolution_ns()

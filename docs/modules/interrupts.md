@@ -175,3 +175,7 @@ Linux processes' `ITIMER_REAL` and POSIX timers (`src/user/runtime/timers.cpp`)
 expire in the runtime step, so the tick that ends an idle wait also serves
 them; their signals use the pending-signal queues and rearm on dequeue. See
 [Linux interval timers](../abi/linux-timers.md).
+
+Housekeeping samples monotonic time again after device service, immediately
+before expiring the heap. Process timers use that same sample. CPU 0 checks
+again before idle so a deadline crossed during selection gets another pass.

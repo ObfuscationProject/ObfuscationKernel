@@ -4,6 +4,7 @@
 // per wait, removal on completion, the timeout, retry and probe actions,
 // process keys, batched expiry and expiry racing completion on host threads.
 // Host threads stand in for CPUs; no guest runs (scope=model).
+#include "../../src/user/runtime/deadline_service.hpp"
 #include "ok/sched/scheduler.hpp"
 #include "race_coverage.hpp"
 
@@ -213,6 +214,28 @@ struct Fixture
         return scheduler.expire_deadlines(now, due);
     }
 };
+
+void housekeeping_crosses_deadline()
+{
+    Fixture f;
+    const smp::ScopedHostedCpu cpu{0};
+    const auto pid = f.process();
+    const auto ticket = f.park(pid);
+    CHECK(f.scheduler.arm_wait_deadline(ticket, 100));
+    u64 clock = 99;
+    const auto sample = [&]() -> Result<u64> { return clock; };
+    const auto before = sample().value();
+    CHECK(user::native::idle_before_deadline(f.scheduler.earliest_deadline(), sample));
+    ++clock;
+    CHECK(!user::native::idle_before_deadline(f.scheduler.earliest_deadline(), sample));
+    CHECK(f.expire(before) == 0 && f.scheduler.wakes(WakeSource::timer) == 0);
+    std::array<u16, max_processes> due{};
+    usize count = 1;
+    const auto now = user::native::expire_at_sample(f.scheduler, sample, due, count);
+    CHECK(now && now.value() == 100 && count == 0 && f.scheduler.wakes(WakeSource::timer) == 1);
+    CHECK(user::native::idle_before_deadline(f.scheduler.earliest_deadline(), sample));
+    std::puts("crossed deadline: same-pass timer completions 0 -> 1, extra waits 1 -> 0");
+}
 
 // One deadline per wait (the earlier of two arms); completion removes it;
 // expiry completes the wait as timed out and queues the parked thread; a
@@ -472,6 +495,7 @@ int main()
 {
     heap_against_model();
     heap_capacity();
+    housekeeping_crosses_deadline();
     scheduler_wait_deadlines();
     scheduler_actions();
     scheduler_process_keys();
