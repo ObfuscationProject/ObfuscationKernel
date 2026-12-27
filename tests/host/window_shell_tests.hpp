@@ -303,8 +303,131 @@ void menus()
     desk.finish();
 }
 
+struct Typing : ShellDesk
+{
+    Connection engine{};
+    ok_window_text_field field = sized<ok_window_text_field>();
+
+    Typing()
+    {
+        field.window = shown(program, 50, 60);
+        field.flags = OK_WINDOW_FIELD_ENABLED;
+        field.caret = {12, 15, 1, 16};
+        connect_engine();
+    }
+
+    void connect_engine()
+    {
+        engine = {};
+        CHECK(
+            service.open(engine, 1000, nullptr)
+            && service.connect(engine, 1000, role(OK_WINDOW_ROLE_INPUT_METHOD, desktop_number))
+        );
+    }
+
+    void enable()
+    {
+        field.generation = 0;
+        field.flags = OK_WINDOW_FIELD_ENABLED;
+        CHECK(service.set_text_field(program, field) && field.generation);
+        auto fields = only(engine, OK_WINDOW_EVENT_TEXT_FIELD);
+        CHECK(fields.size() == 1 && fields[0].serial == field.generation && fields[0].window == field.window);
+        CHECK(fields[0].values[0] == 12 && fields[0].values[3] == 16);
+    }
+
+    Status answer(u32 serial, u32 action = OK_WINDOW_KEY_FORWARD)
+    {
+        return service.return_key(engine, {sizeof(ok_window_return_key), field.generation, serial, action});
+    }
+
+    void finish_typing()
+    {
+        close(engine);
+        close(shell);
+        finish();
+    }
+};
+
+void input_method()
+{
+    static_assert(sizeof(ok_window_text_field) == 32 && sizeof(ok_window_return_key) == 16);
+    Typing desk;
+    auto& s = desk.service;
+    auto& engine = desk.engine;
+    auto& program = desk.program;
+    Connection other{};
+    CHECK(s.open(other, 1000, nullptr));
+    const auto join = role(OK_WINDOW_ROLE_INPUT_METHOD, desk.desktop_number);
+    CHECK(code(s.connect(other, 1001, join)) == StatusCode::permission);
+    CHECK(code(s.connect(other, 1000, join)) == StatusCode::busy);
+    desk.close(other);
+    CHECK(!desk.window(engine, toplevel()));
+    CHECK(!s.set_text_field(desk.other, desk.field));
+    desk.enable();
+    desk.press(30);
+    desk.press(31);
+    desk.release(30);
+    desk.release(31);
+    CHECK(desk.only(program, OK_WINDOW_EVENT_KEY).empty());
+    const auto keys = desk.only(engine, OK_WINDOW_EVENT_KEY);
+    CHECK(keys.size() == 4 && keys[0].values[2] == static_cast<i32>(desk.field.generation));
+    CHECK(!desk.answer(keys[1].serial) && desk.answer(keys[0].serial));
+    CHECK(!desk.answer(keys[0].serial));
+    CHECK(desk.only(program, OK_WINDOW_EVENT_KEY).size() == 1);
+    CHECK(desk.answer(keys[1].serial, OK_WINDOW_KEY_CONSUME));
+    const auto released = desk.only(program, OK_WINDOW_EVENT_KEY);
+    CHECK(released.size() == 1 && released[0].serial == keys[0].serial && !released[0].values[1]);
+    desk.press(32);
+    const auto old = desk.only(engine, OK_WINDOW_EVENT_KEY).front().serial;
+    auto stale = desk.field;
+    desk.field.flags |= OK_WINDOW_FIELD_SECRET;
+    CHECK(s.set_text_field(program, desk.field) && !desk.field.generation);
+    CHECK(!s.set_text_field(program, stale));
+    desk.release(32);
+    desk.press(33);
+    desk.release(33);
+    CHECK(desk.only(engine, OK_WINDOW_EVENT_KEY).empty());
+    auto direct = desk.only(program, OK_WINDOW_EVENT_KEY);
+    CHECK(direct.size() == 2 && direct.front().values[0] == 33);
+    desk.enable();
+    CHECK(stale.generation != desk.field.generation && !desk.answer(old));
+    desk.press(34);
+    desk.press(35);
+    auto offers = desk.only(engine, OK_WINDOW_EVENT_KEY);
+    CHECK(offers.size() == 2 && desk.answer(offers[0].serial));
+    desk.release(34);
+    desk.close(engine);
+    desk.release(35);
+    desk.press(36);
+    desk.release(36);
+    direct = desk.only(program, OK_WINDOW_EVENT_KEY);
+    CHECK(direct.size() == 6 && direct[0].values[0] == 34 && direct[1].values[0] == 35 && direct[2].values[0] == 34);
+    CHECK(!direct[2].values[1] && !direct[3].values[1]);
+    desk.connect_engine();
+    desk.enable();
+    desk.press(37);
+    CHECK(s.show_desktop(desk.manager, desk.greeter));
+    desk.release(37);
+    CHECK(desk.only(engine, OK_WINDOW_EVENT_KEY).empty() && desk.only(program, OK_WINDOW_EVENT_KEY).empty());
+    CHECK(s.show_desktop(desk.manager, desk.desktop_number));
+    desk.enable();
+    desk.press(38);
+    s.tick(1'000'000'000);
+    desk.release(38);
+    CHECK(desk.only(program, OK_WINDOW_EVENT_KEY).size() == 2);
+    desk.enable();
+    for (u32 i = 0; i < OK_WINDOW_MAX_INTERCEPTED / 2 + 1; ++i)
+    {
+        desk.press(30);
+        desk.release(30);
+    }
+    CHECK(desk.only(program, OK_WINDOW_EVENT_KEY).size() == OK_WINDOW_MAX_INTERCEPTED + 2);
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    input_method();
     menus();
     shell_tasks();
     layers();

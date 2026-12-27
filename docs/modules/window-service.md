@@ -181,6 +181,33 @@ reconfigures maximized windows using the desktop's eight-word slot mask,
 including on hidden desktops. Output resizes also reconfigure layers.
 Observers are linked per desktop and removed on disconnect or desktop end.
 
+## Text fields and keys
+
+One desktop UID connection may take `ROLE_INPUT_METHOD`. Only the window
+with keyboard focus calls `SET_TEXT_FIELD`. ENABLED with generation zero
+starts a field and returns a nonzero generation. Use it to update the
+window-relative caret. An old generation fails. A disabled or SECRET field
+and a lock layer bypass interception. A coalesced `TEXT_FIELD` tells the
+engine the active window, generation in serial and caret x, y, width and
+height in values. Window and generation zero reset the engine and notify
+the former owner. The current field is offered when an engine joins.
+
+The engine reads KEY with the generation in values[2]. Answer each press
+once with `RETURN_KEY` in read order, choosing FORWARD or CONSUME. A return
+names an offered serial and generation, never an invented key. Releases
+follow the same decision automatically. Until a decision, later keys wait.
+One seat holds up to 64 intercepted events. At capacity, after one second
+without an answer to the oldest press, or on final engine release, the
+service forwards undecided keys in order to the still active field and
+restores direct input. Re-enable to resume composition. Changing field,
+focus, desktop or seat cancels unanswered offers. Already forwarded
+presses still receive releases. Reset discards unread offers.
+
+Use a user-space channel for preedit, commits, deletion and surrounding
+text. Bind messages to the window and generation, reject obsolete edits
+and never send secret content. The kernel exchanges no text for these
+operations. Keymaps, repetition and engine selection stay in user space.
+
 ## Task list
 
 The shell alone enumerates presented toplevels on its desktop, including

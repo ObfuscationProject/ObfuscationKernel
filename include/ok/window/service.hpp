@@ -236,6 +236,7 @@ struct Desktop
     WindowIndex* index{};
     Window* popups{};
     Connection* shell{};
+    Connection* method{};
     Connection* observers{};
     std::array<Layer, OK_WINDOW_MAX_LAYERS> layers{};
     ok_window_rectangle work{};
@@ -297,6 +298,7 @@ struct Connection
     bool watch_desktops{};
     bool desktops_unread{};
     bool list_unread{};
+    bool field_unread{};
     bool unresponsive{};
     Connection* timed_next{};
     Connection** timed_link{};
@@ -355,6 +357,8 @@ public:
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
+    Status set_text_field(Connection& connection, ok_window_text_field& request);
+    Status return_key(Connection& method, const ok_window_return_key& request);
     Status reposition(Connection& connection, const ok_window_reposition& request);
     Status get_toplevel(const Connection& shell, ok_window_toplevel& request) const;
     Status task(const Connection& shell, const ok_window_task& request);
@@ -541,6 +545,14 @@ private:
         u32 device{}; // The bit of the device whose press began it.
     };
 
+    enum class Route : u8
+    {
+        direct,
+        waiting,
+        forwarded,
+        consumed
+    };
+
     struct Pressed
     {
         u32 code{}; // 0: free; no device sends it.
@@ -549,7 +561,29 @@ private:
         u32 desktop{};
         u32 serial{};
         bool frame{};
+        Route route{};
     };
+
+    struct Intercept
+    {
+        QueuedEvent event{};
+        Route route{};
+    };
+
+    // Only the shown desktop can have an active field.
+    Window* field_{};
+    u32 generation_{};
+    ok_window_rectangle caret_{};
+    std::array<Intercept, OK_WINDOW_MAX_INTERCEPTED> intercepted_{};
+    u32 first_key_{};
+    u32 key_count_{};
+    u32 offered_{};
+    void field_changed(Connection& connection);
+    void end_field(bool recover);
+    bool intercept(Pressed& pressed, QueuedEvent event);
+    void decide(bool forward);
+    void deliver_key(Window& window, const QueuedEvent& event);
+    void check_method();
 
     struct Area
     {

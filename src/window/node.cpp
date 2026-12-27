@@ -682,6 +682,18 @@ public:
                         return service.connect(connection, call.euid, record, seat);
                     }
                 );
+            case OK_WINDOW_IOC_SET_TEXT_FIELD:
+                return answer(
+                    call,
+                    argument,
+                    ok_window_text_field{},
+                    [&](auto& record) { return service.set_text_field(connection, record); }
+                );
+            case OK_WINDOW_IOC_RETURN_KEY:
+                return with(
+                    ok_window_return_key{},
+                    [&](const auto& record) { return service.return_key(connection, record); }
+                );
             case OK_WINDOW_IOC_REPOSITION:
                 return with(
                     ok_window_reposition{},

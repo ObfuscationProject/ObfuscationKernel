@@ -162,6 +162,7 @@ void Service::tick(u64 nanoseconds)
     {
         milliseconds_ = now;
     }
+    check_method();
     if (milliseconds_ >= next_check_)
     {
         next_check_ = ~u64{0};

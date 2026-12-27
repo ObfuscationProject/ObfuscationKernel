@@ -506,6 +506,14 @@ Status Service::open(Connection& connection, u32 uid, void* file, Account* candi
 
 void Service::close(Connection& connection, Retired& retired)
 {
+    if (connection.desktop && connection.desktop->method == &connection)
+    {
+        if (field_ && field_->connection->desktop == connection.desktop)
+        {
+            end_field(true);
+        }
+        connection.desktop->method = nullptr;
+    }
     remove_all(connection, retired);
     connection.queue_count = 0;
     watch_queue(connection);
@@ -607,7 +615,8 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         scene_changed();
         return Status::success();
     }
-    if (request.role != OK_WINDOW_ROLE_PROGRAM && request.role != OK_WINDOW_ROLE_SHELL)
+    if (request.role != OK_WINDOW_ROLE_PROGRAM && request.role != OK_WINDOW_ROLE_SHELL
+        && request.role != OK_WINDOW_ROLE_INPUT_METHOD)
     {
         return Status::invalid_argument("window service role");
     }
@@ -631,6 +640,18 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
             return Status::busy("the desktop has a shell");
         }
         desktop->shell = &connection;
+    }
+    if (request.role == OK_WINDOW_ROLE_INPUT_METHOD)
+    {
+        if (desktop->method)
+        {
+            return Status::busy("the desktop has an input method");
+        }
+        desktop->method = &connection;
+        if (field_ && field_->connection->desktop == desktop)
+        {
+            field_changed(connection);
+        }
     }
     connection.role = request.role;
     connection.desktop = desktop;
@@ -690,6 +711,10 @@ Status Service::end_desktop(const Connection& manager, uptr number, Retired& ret
     {
         return Status::no_device("no such desktop");
     }
+    if (field_ && field_->connection->desktop == desktop)
+    {
+        end_field(false);
+    }
     for (auto* connection = connections_; connection; connection = connection->next)
     {
         if (connection->desktop == desktop)
@@ -702,6 +727,7 @@ Status Service::end_desktop(const Connection& manager, uptr number, Retired& ret
             connection->queue_count = 0;
             watch_queue(*connection);
             connection->list_unread = false;
+            connection->field_unread = false;
             connection->queue_lost = false;
             connection->clipboard_unread = false;
             notify(*connection);
@@ -1808,6 +1834,7 @@ void Service::let_go(bool superseded, u32 milliseconds)
 
 void Service::compositor_gone()
 {
+    end_field(false);
     drop_input();
     compositor_->scene_unread = false;
     compositor_ = nullptr;
@@ -2056,9 +2083,12 @@ void Service::press(u32 code, u32 milliseconds, u32 devices)
         event.on = true;
         event.serial = slot->serial;
         event.milliseconds = milliseconds;
-        focused_->connection->last_serial = slot->serial;
-        focused_->connection->press_root = focused_->number;
-        send(*focused_, event);
+        event.window = focused_->number;
+        event.modifiers = modifiers(*desktop);
+        if (!intercept(*slot, event))
+        {
+            deliver_key(*focused_, event);
+        }
     }
 }
 
@@ -2135,7 +2165,7 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
 
 void Service::release(Pressed& pressed, u32 milliseconds)
 {
-    const auto was = pressed;
+    auto was = pressed;
     pressed = {};
     auto* window = was.window && !was.frame ? find_window(was.window) : nullptr;
     if (!window)
@@ -2147,6 +2177,16 @@ void Service::release(Pressed& pressed, u32 milliseconds)
     event.code = static_cast<u16>(was.code);
     event.serial = was.serial;
     event.milliseconds = milliseconds;
+    if (!is_button(was.code))
+    {
+        event.window = window->number;
+        event.modifiers = modifiers(*window->connection->desktop);
+        if (!intercept(was, event) && was.route != Route::consumed)
+        {
+            deliver_key(*window, event);
+        }
+        return;
+    }
     if (is_button(was.code) && window->connection->desktop->number == shown_)
     {
         const auto area = content_area(*window);
@@ -2858,6 +2898,7 @@ void Service::settle()
     auto* const focus = desktop ? keyboard_focus(*desktop) : nullptr;
     if (focus != focused_)
     {
+        end_field(false);
         QueuedEvent event{};
         event.type = OK_WINDOW_EVENT_FOCUS;
         if (auto* const old = focused_)
@@ -2910,6 +2951,10 @@ void Service::rehover()
 // The window's record goes away.
 void Service::forget(const Window& window)
 {
+    if (field_ == &window)
+    {
+        end_field(false);
+    }
     auto& connection = *window.connection;
     u32 kept = 0;
     for (u32 i = 0; i < connection.queue_count; ++i)
@@ -2976,9 +3021,25 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         put(connection.desktops_unread, event_of(OK_WINDOW_EVENT_DESKTOPS_CHANGED, 0));
         return count ? Result<usize>{count} : Status::would_block("no event");
     }
-    if (auto status = usable(connection); !status)
+    if (auto status = usable(connection);
+        !status && (connection.role != OK_WINDOW_ROLE_INPUT_METHOD || connection.ended))
     {
         return status;
+    }
+    if (connection.field_unread)
+    {
+        auto field = event_of(OK_WINDOW_EVENT_TEXT_FIELD, 0);
+        if (field_ && connection.desktop == field_->connection->desktop
+            && (&connection == connection.desktop->method || &connection == field_->connection))
+        {
+            field.window = field_->number;
+            field.serial = generation_;
+            field.values[0] = static_cast<i32>(caret_.x);
+            field.values[1] = static_cast<i32>(caret_.y);
+            field.values[2] = static_cast<i32>(caret_.width);
+            field.values[3] = static_cast<i32>(caret_.height);
+        }
+        put(connection.field_unread, field);
     }
     put(connection.output_unread, event_of(OK_WINDOW_EVENT_OUTPUT_CHANGED, 0));
     put(connection.list_unread, event_of(OK_WINDOW_EVENT_LIST_CHANGED, 0));
@@ -3018,6 +3079,10 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         event.serial = queued.serial;
         event.modifiers = queued.modifiers;
         event.milliseconds = queued.milliseconds;
+        if (connection.role == OK_WINDOW_ROLE_INPUT_METHOD && queued.type == OK_WINDOW_EVENT_KEY && queued.on)
+        {
+            ++offered_;
+        }
         if (queued.type == OK_WINDOW_EVENT_FOCUS)
         {
             event.values[0] = queued.on;
@@ -3085,8 +3150,9 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
 
 bool Service::readable(const Connection& connection) const
 {
-    if (connection.ended_unread || connection.desktops_unread || connection.list_unread || connection.output_unread
-        || connection.queue_count || connection.queue_lost || connection.clipboard_unread || connection.scene_unread)
+    if (connection.ended_unread || connection.field_unread || connection.desktops_unread || connection.list_unread
+        || connection.output_unread || connection.queue_count || connection.queue_lost || connection.clipboard_unread
+        || connection.scene_unread)
     {
         return true;
     }

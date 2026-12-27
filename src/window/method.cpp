@@ -1,0 +1,222 @@
+#include "ok/window/service.hpp"
+
+namespace ok::window
+{
+void Service::field_changed(Connection& connection)
+{
+    connection.field_unread = true;
+    notify(connection);
+}
+
+Status Service::set_text_field(Connection& connection, ok_window_text_field& request)
+{
+    if (connection.ended)
+    {
+        return Status::no_device("the desktop has ended");
+    }
+    if (!focused_ || focused_->connection != &connection || focused_->number != request.window)
+    {
+        return Status::permission("only the focused window has a field");
+    }
+    if (request.flags & ~(OK_WINDOW_FIELD_ENABLED | OK_WINDOW_FIELD_SECRET))
+    {
+        return Status::invalid_argument("field flags");
+    }
+    if (request.generation && (!field_ || request.generation != generation_))
+    {
+        return Status::no_device("old field");
+    }
+    if (request.flags != OK_WINDOW_FIELD_ENABLED || focused_->layer == OK_WINDOW_LAYER_LOCK)
+    {
+        end_field(false);
+        request.generation = 0;
+        return Status::success();
+    }
+    const auto& caret = request.caret;
+    if (caret.x > OK_WINDOW_MAX_EDGE || caret.y > OK_WINDOW_MAX_EDGE || caret.width > OK_WINDOW_MAX_EDGE - caret.x
+        || caret.height > OK_WINDOW_MAX_EDGE - caret.y)
+    {
+        return Status::invalid_argument("field caret");
+    }
+    if (!request.generation)
+    {
+        end_field(false);
+        if (!++generation_)
+        {
+            ++generation_;
+        }
+        field_ = focused_;
+        request.generation = generation_;
+    }
+    caret_ = caret;
+    if (auto* method = connection.desktop->method)
+    {
+        field_changed(*method);
+    }
+    return Status::success();
+}
+
+void Service::deliver_key(Window& window, const QueuedEvent& event)
+{
+    auto& connection = *window.connection;
+    if (event.on && event.serial == connection.desktop->input_serial)
+    {
+        connection.last_serial = event.serial;
+        connection.press_root = window.number;
+    }
+    queue(connection, event);
+    notify(connection);
+}
+
+// A release can precede the decision on its press or wait behind another key.
+bool Service::intercept(Pressed& pressed, QueuedEvent event)
+{
+    if (!field_ || field_->number != event.window || !field_->connection->desktop->method)
+    {
+        return false;
+    }
+    auto& method = *field_->connection->desktop->method;
+    const bool offer = event.on || pressed.route != Route::direct;
+    if (key_count_ == intercepted_.size() || method.queue_lost || method.queue_count == OK_WINDOW_MAX_QUEUED)
+    {
+        end_field(true);
+        return false;
+    }
+    if (offer)
+    {
+        auto copy = event;
+        copy.x = static_cast<i32>(generation_);
+        queue(method, copy);
+        notify(method);
+    }
+    if (!event.on && (!key_count_ || pressed.route == Route::consumed))
+    {
+        return false;
+    }
+    if (event.on)
+    {
+        pressed.route = Route::waiting;
+    }
+    event.queued_ms = static_cast<u32>(milliseconds_);
+    intercepted_[(first_key_ + key_count_++) % intercepted_.size()] = {event, pressed.route};
+    return true;
+}
+
+void Service::decide(bool forward)
+{
+    const auto& press = intercepted_[first_key_].event;
+    const auto route = forward ? Route::forwarded : Route::consumed;
+    for (auto& down : pressed_)
+    {
+        if (down.window == press.window && down.serial == press.serial)
+        {
+            down.route = route;
+        }
+    }
+    for (u32 i = 1; i < key_count_; ++i)
+    {
+        auto& later = intercepted_[(first_key_ + i) % intercepted_.size()];
+        if (later.event.serial == press.serial)
+        {
+            later.route = route;
+            break;
+        }
+    }
+    if (forward)
+    {
+        deliver_key(*field_, press);
+    }
+    do
+    {
+        first_key_ = (first_key_ + 1) % intercepted_.size();
+        --key_count_;
+        const auto& next = intercepted_[first_key_];
+        if (!key_count_ || next.event.on)
+        {
+            break;
+        }
+        if (next.route != Route::consumed)
+        {
+            deliver_key(*field_, next.event);
+        }
+    } while (true);
+}
+
+Status Service::return_key(Connection& method, const ok_window_return_key& request)
+{
+    if (method.ended)
+    {
+        return Status::no_device("the desktop has ended");
+    }
+    if (!method.desktop || method.desktop->method != &method)
+    {
+        return Status::permission("not the input method");
+    }
+    if (!field_ || field_->connection->desktop != method.desktop || request.generation != generation_)
+    {
+        return Status::no_device("old field");
+    }
+    if (!offered_ || !key_count_ || intercepted_[first_key_].event.serial != request.serial
+        || (request.action != OK_WINDOW_KEY_FORWARD && request.action != OK_WINDOW_KEY_CONSUME))
+    {
+        return Status::invalid_argument("not the oldest offered key");
+    }
+    --offered_;
+    decide(request.action == OK_WINDOW_KEY_FORWARD);
+    check_method();
+    return Status::success();
+}
+
+void Service::check_method()
+{
+    if (field_
+        && (field_->connection->queue_lost
+            || (key_count_ && static_cast<u32>(milliseconds_) - intercepted_[first_key_].event.queued_ms >= 1000)))
+    {
+        end_field(!field_->connection->queue_lost);
+    }
+}
+
+void Service::end_field(bool recover)
+{
+    if (!field_)
+    {
+        return;
+    }
+    auto& owner = *field_->connection;
+    while (key_count_)
+    {
+        decide(recover);
+    }
+    for (auto& down : pressed_)
+    {
+        if (down.window == field_->number)
+        {
+            if (down.route == Route::consumed)
+            {
+                down.window = 0;
+            }
+            down.route = Route::direct;
+        }
+    }
+    field_ = nullptr;
+    offered_ = 0;
+    if (auto* method = owner.desktop->method)
+    {
+        // Drop unread offers. Preserve independent pointer events.
+        u32 kept = 0;
+        for (u32 i = 0; i < method->queue_count; ++i)
+        {
+            const auto& item = method->queue[(method->queue_head + i) % OK_WINDOW_MAX_QUEUED];
+            if (item.type != OK_WINDOW_EVENT_KEY)
+            {
+                method->queue[(method->queue_head + kept++) % OK_WINDOW_MAX_QUEUED] = item;
+            }
+        }
+        method->queue_count = kept;
+        watch_queue(*method);
+        field_changed(*method);
+    }
+    field_changed(owner);
+}
+} // namespace ok::window

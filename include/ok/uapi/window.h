@@ -18,6 +18,7 @@
  *            another come: the windows stay.
  *   program  the uid of the desktop it names: owns windows on that desktop.
  *   shell  one program per desktop with layer and task rights.
+ *   input method  one per desktop UID and desktop, keys for an active field.
  *
  * An unminimized window appears on its first PRESENT. The kernel allocates
  * its buffers; the program maps one with mmap(MAP_SHARED) at the returned
@@ -66,6 +67,7 @@
 #define OK_WINDOW_ROLE_PROGRAM 2U
 #define OK_WINDOW_ROLE_COMPOSITOR 3U
 #define OK_WINDOW_ROLE_SHELL 4U
+#define OK_WINDOW_ROLE_INPUT_METHOD 5U
 
 struct ok_window_connect
 {
@@ -243,6 +245,33 @@ struct ok_window_present
 #define OK_WINDOW_EVENT_OUTPUT_CHANGED 17U
 
 #define OK_WINDOW_EVENT_LIST_CHANGED 18U /* shell: enumerate again */
+
+/* TEXT_FIELD serial: generation, values: caret x, y, width, height. Zero ends it.
+ * Engine KEY values[2] carries the generation. Decide only presses, in order. */
+#define OK_WINDOW_EVENT_TEXT_FIELD 19U
+#define OK_WINDOW_FIELD_ENABLED 1U
+#define OK_WINDOW_FIELD_SECRET 2U
+
+struct ok_window_text_field
+{
+    uint32_t size;
+    uint32_t window;
+    uint32_t flags;
+    uint32_t generation;              /* in: zero activates, current updates; out: zero if inactive */
+    struct ok_window_rectangle caret; /* window coordinates */
+};
+
+#define OK_WINDOW_KEY_FORWARD 1U
+#define OK_WINDOW_KEY_CONSUME 2U
+#define OK_WINDOW_MAX_INTERCEPTED 64U
+
+struct ok_window_return_key
+{
+    uint32_t size;
+    uint32_t generation;
+    uint32_t serial;
+    uint32_t action;
+};
 
 #define OK_WINDOW_MODIFIER_SHIFT 1U
 #define OK_WINDOW_MODIFIER_CONTROL 2U
@@ -471,5 +500,7 @@ struct ok_window_title
 #define OK_WINDOW_IOC_GET_TOPLEVEL 0x6f570017U
 #define OK_WINDOW_IOC_TASK 0x6f570018U
 #define OK_WINDOW_IOC_REPOSITION 0x6f570019U
+#define OK_WINDOW_IOC_SET_TEXT_FIELD 0x6f57001aU
+#define OK_WINDOW_IOC_RETURN_KEY 0x6f57001bU
 
 #endif
