@@ -194,6 +194,10 @@ CPU counts its own posts, served passes and polls. The report sums
 native-width counters on read, so a live snapshot can span several posts.
 Concurrent posts set one pending bit per source. The consumer exchanges
 that bit before checking the driven flag to acquire a racing first post.
+Every post also marks CPU 0's return work before the wake decision. This
+includes a coalesced post in a new turn. CPU 0 clears the mark before
+checking sources and tests it again before entering idle. The periodic
+maintenance tick still services polled playback.
 
 `sched::WaitRegistration` records the `WakeSource` that completed a wait:
 another thread, a timer (every timeout), an interrupt-driven device event, or

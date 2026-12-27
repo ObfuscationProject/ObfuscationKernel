@@ -6,6 +6,7 @@
 #include "ok/sched/wait_queue.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/time/clocksource.hpp"
 #include "ok/time/interval_timer.hpp"
 #include "ok/time/latency_histogram.hpp"
@@ -843,10 +844,25 @@ static void check_event_consumer_ipi()
     CHECK(interrupt::take_event(EventSource::audio));
     interrupt::drive_events(EventSource::audio);
     CHECK(!interrupt::take_event(EventSource::audio));
+    auto& work = smp::return_work[interrupt::event_consumer];
+    work.begin();
+    CHECK(work.try_idle());
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+    {
+        CHECK(smp::return_work[cpu].pending());
+        ++model_ipis[cpu];
+    };
     {
         smp::ScopedHostedCpu secondary(1);
         interrupt::post_event(EventSource::audio);
+    }
+    // A new turn can begin before the pending bit has been consumed.
+    CHECK(!work.try_idle());
+    work.begin();
+    {
+        smp::ScopedHostedCpu secondary(1);
         interrupt::post_event(EventSource::audio);
+        CHECK(work.pending());
     }
     CHECK(model_ipis[0] == 3 && !interrupt::take_event(EventSource::network));
     CHECK(interrupt::events_posted() && interrupt::take_event(EventSource::audio));

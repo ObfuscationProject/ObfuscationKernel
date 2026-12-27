@@ -6,6 +6,7 @@
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "ok/smp/return_work.hpp"
 
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
 #include "../arch/x86_64/ioapic.hpp"
@@ -905,6 +906,10 @@ bool idle_until_interrupt()
     {
         return false;
     }
+    if (!smp::return_work[event_consumer].try_idle())
+    {
+        return false;
+    }
     return wait_here(0);
 }
 
@@ -1059,7 +1064,9 @@ void post_event(EventSource source)
     {
         bump(local_interrupts().events[index].posted);
     }
-    if (!posted[index].exchange(true, std::memory_order_acq_rel) && smp::current_cpu() != event_consumer)
+    const bool wake = !posted[index].exchange(true, std::memory_order_acq_rel);
+    smp::return_work[event_consumer].post_before_wake();
+    if (wake && smp::current_cpu() != event_consumer)
     {
         smp::send_ipi(event_consumer, smp::ipi_device);
     }

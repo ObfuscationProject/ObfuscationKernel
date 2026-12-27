@@ -12,6 +12,7 @@
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/hotplug.hpp"
 #include "ok/smp/kernel_lock.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/user/runtime.hpp"
 #include "ok/window/node.hpp"
 
@@ -123,6 +124,7 @@ namespace ok::detail
     bool audio_pending = false;
     for (;;)
     {
+        ok::smp::return_work[ok::interrupt::event_consumer].begin();
         shutdown_boundary();
         // Bottom halves and the link poller need no kernel lock once native
         // userland runs (WP7a): a line's handlers run on one CPU at a time
