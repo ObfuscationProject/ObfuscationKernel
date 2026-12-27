@@ -196,6 +196,15 @@ static void orphan_model(Disk& disk, fs::FatFileSystem& volume, unsigned seed)
             pending += count;
         }
         check_table(disk, info, pending + 1, false);
+        // An open deleted file refuses the sync before any pending chain is touched.
+        auto open = root->create_child_retained("open", file);
+        CHECK(open && open.value()->write(0, {data.data(), 1}));
+        CHECK(root->remove("open", false));
+        writes = disk.writes;
+        CHECK(volume.sync().code() == StatusCode::busy && disk.writes == writes);
+        check_table(disk, info, pending + 2, false);
+        CHECK(open.value()->release());
+        check_table(disk, info, pending + 1, false);
         CHECK(volume.sync());
         check_table(disk, info, 1, true);
         auto current = fresh.value()->read(0, kept);

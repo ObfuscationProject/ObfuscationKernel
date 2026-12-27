@@ -1253,6 +1253,15 @@ Status FatFileSystem::sync()
     {
         return device_->flush();
     }
+    // Refuse before the first write: an open deleted file keeps the volume dirty anyway.
+    for (usize i = 1; i < used_; ++i)
+    {
+        const auto& node = nodes_[i];
+        if (!node.live_ && node.first_ && node.references_)
+        {
+            return Status::busy("FAT retained unlinked data prevents clean publication");
+        }
+    }
     for (usize i = 1; i < used_; ++i)
     {
         // An allocated orphan keeps its slot until reclamation succeeds.

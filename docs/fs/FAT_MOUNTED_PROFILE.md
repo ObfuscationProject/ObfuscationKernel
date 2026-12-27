@@ -53,7 +53,8 @@ This is not SMP filesystem qualification.
 Writes mark the media dirty before changing allocation or namespace state.
 Ordinary sync flushes changes, publishes the clean flag, then flushes again.
 Sync returns `busy` while an unlinked retained file still owns clusters, so an
-orphan allocation cannot be published as clean. If final release fails before
+orphan allocation cannot be published as clean. It decides this before its
+first device access, whatever else is pending. If final release fails before
 writing the chain, the dead node still records its allocation. Sync retries
 these nodes under the volume gate before publishing clean state. A retry that
 fails before writing leaves the orphan pending. A partial free disables writes
