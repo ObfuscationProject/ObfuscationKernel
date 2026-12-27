@@ -233,7 +233,9 @@ Kept separate; none of them is physical power loss on hardware.
     `e2fsck -fyD` re-indexing, then the writer extends e2fsprogs-built indexes.
   - Foreign replay: debugfs `jo/jw/jc` transactions (checksum v3 and none, with a
     revoke) are refused read-only, replayed writable, and the replayed blocks
-    equal e2fsck's own replay.
+    equal e2fsck's own replay. A one-shot error at each recovery read
+    must preserve the log and marker, even when replay writes the primary
+    superblock. A second mount must reproduce the fault-free image.
   - Own log, independent recovery: images cut right after a commit FLUSH are
     recovered by the writer and by `e2fsck -fy`; both trees agree, both clean.
   - Power-cut matrix: every device operation of the workload is a cut point

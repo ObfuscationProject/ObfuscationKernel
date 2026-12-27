@@ -151,18 +151,23 @@ def foreign_replay(app, tmp, checksum):
     image = tmp / f'replay-{label}.img'
     mkfs(image, '1024', BASE + (',metadata_csum' if checksum else ''), '8M')
     data = tmp / 'payload.bin'
-    data.write_bytes(bytes((i * 7 + 3) % 251 for i in range(3 * 1024)))
+    # Replay a superblock whose saved feature word predates needs_recovery.
+    with image.open('rb') as disk:
+        disk.seek(1024)
+        superblock = disk.read(1024)
+    data.write_bytes(bytes((i * 7 + 3) % 251 for i in range(3 * 1024)) + superblock)
     script = tmp / 'journal.cmd'
-    script.write_text(f'jo{" -c" if checksum else ""}\njw -b 6000,6001,6002 {data}\njw -r 6001\njc\n')
+    script.write_text(f'jo{" -c" if checksum else ""}\njw -b 6000,6001,6002,1 {data}\njw -r 6001\njc\n')
     run(['debugfs', '-w', '-f', script, image])
     assert 'needs_recovery' in run(['dumpe2fs', '-h', image]).stdout
     run([app, image, 'reject-ro'])
+    run([app, image, 'recovery-reads'])
     theirs = tmp / f'replay-{label}-e2fsck.img'
     shutil.copy(image, theirs)
     result = run(['e2fsck', '-fy', theirs], check=False)
     assert result.returncode in (0, 1), result.stdout
     report = run([app, image, 'replay']).stdout
-    assert 'replayed=2 blocks=2 revoked=1' in report, report
+    assert 'replayed=2 blocks=3 revoked=1' in report, report
     fsck_clean(image, label + ' replay')
     ours, reference = image.read_bytes(), theirs.read_bytes()
     for block in (6000, 6001, 6002):

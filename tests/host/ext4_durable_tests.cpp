@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -417,6 +418,46 @@ Status captured_write(fs::Node& node, usize offset, std::string_view input, usiz
         CHECK(status.code() == StatusCode::would_block);
     }
     return Status::fault();
+}
+
+void recovery_reads(const std::vector<std::byte>& image)
+{
+    DelayedDisk reference(image);
+    {
+        fs::Ext4FileSystem volume;
+        CHECK_OK(volume.mount(reference, options(true)));
+        CHECK(volume.durable_report().replayed_transactions == 2);
+    }
+    // The superblock is also a payload. Only the final write clears recovery.
+    const u64 super_write = (u64{1} << 63) | 2;
+    CHECK(std::count(reference.trace.begin(), reference.trace.end(), super_write) == 2);
+    const auto end = std::find(reference.trace.rbegin(), reference.trace.rend(), super_write).base();
+    std::vector<usize> faults;
+    for (usize i = 0; i < usize(end - reference.trace.begin()); ++i)
+    {
+        const auto op = reference.trace[i];
+        if (!(op >> 63))
+        {
+            faults.push_back(i + 1);
+        }
+    }
+    CHECK(faults.size() > 10);
+    std::shuffle(faults.begin(), faults.end(), std::mt19937(0x47306));
+    for (auto fault : faults)
+    {
+        DelayedDisk disk(image);
+        disk.fault = fault;
+        {
+            fs::Ext4FileSystem failed;
+            CHECK(!failed.mount(disk, options(true)));
+            CHECK(disk.trace.size() == fault);
+            CHECK((std::to_integer<u8>(disk.image()[1024 + 96]) & 4) != 0);
+        }
+        fs::Ext4FileSystem retry;
+        CHECK_OK(retry.mount(disk, options(true)));
+        CHECK(retry.durable_report().replayed_transactions == 2);
+        CHECK(disk.image() == reference.image());
+    }
 }
 
 void automatic(const std::vector<std::byte>& image)
@@ -1862,6 +1903,11 @@ int main(int argc, char** argv)
     testing::ext4_clock::reset();
     CHECK(argc >= 3);
     const std::string mode = argv[2];
+    if (mode == "recovery-reads")
+    {
+        recovery_reads(load(argv[1]));
+        return 0;
+    }
     if (mode == "short-log")
     {
         RecordingDevice disk(load(argv[1]));

@@ -62,6 +62,12 @@ periodic `commit_due` also release the entire cache when free frames fall
 to the atomic reserve plus 1/32 of managed frames. Reclaim runs under the
 provider gate, never from an allocator callback.
 
+Recovery treats a torn trailing descriptor as the end of the log. A device
+read error in any pass, including payload verification or the final read of
+the recovered superblock, stops mount with the log and recovery marker
+available for retry. A replayed superblock keeps the marker set until
+the home writes and journal retirement are durable.
+
 ## Durable journal reservations
 
 Under the provider gate each mutation reserves its worst case before its

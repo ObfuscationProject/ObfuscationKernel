@@ -46,6 +46,17 @@ Status corrupt_journal(std::string_view message)
     return Status::io_error(message);
 }
 
+void patch_recovery(std::byte* s, bool on)
+{
+    u32 incompat = le32(s + 96);
+    incompat = on ? (incompat | incompat_recover) : (incompat & ~incompat_recover);
+    put_le32(s + 96, incompat);
+    if (le32(s + 100) & ro_metadata_csum)
+    {
+        put_le32(s + superblock_checksum_offset, superblock_checksum(s));
+    }
+}
+
 struct Tag
 {
     u32 target{};
@@ -484,6 +495,7 @@ Status Ext4FileSystem::recover_journal()
                 }
                 u32 count = 0;
                 u32 at = next(position);
+                bool read_failed = false;
                 const auto status = parse_tags(
                     block,
                     [&](const Tag& tag) -> Status
@@ -496,6 +508,7 @@ Status Ext4FileSystem::recover_journal()
                         {
                             if (auto read = journal_read(at, payload); !read)
                             {
+                                read_failed = true;
                                 return read;
                             }
                             if (jbd2_tag_checksum(journal_.seed, current, payload.data(), block_size_) != tag.checksum)
@@ -510,7 +523,7 @@ Status Ext4FileSystem::recover_journal()
                 );
                 if (!status)
                 {
-                    if (status.code() != StatusCode::io_error)
+                    if (read_failed || status.code() != StatusCode::io_error)
                     {
                         return status;
                     }
@@ -677,6 +690,16 @@ Status Ext4FileSystem::recover_journal()
                         {
                             put_be32(payload.data(), jbd2_magic);
                         }
+                        if (tag.target == 1024 / block_size_)
+                        {
+                            // A logged superblock must not retire replay mid-pass.
+                            auto* s = payload.data() + 1024 % block_size_;
+                            if (metadata_csum_ && superblock_checksum(s) != le32(s + superblock_checksum_offset))
+                            {
+                                return corrupt_journal("ext4 replay superblock checksum mismatch");
+                            }
+                            patch_recovery(s, true);
+                        }
                         ++report_.replayed_blocks;
                         return io_status(device_->write_blocks(
                             static_cast<u64>(tag.target) * (block_size_ / 512),
@@ -697,6 +720,12 @@ Status Ext4FileSystem::recover_journal()
         }
     }
     report_.replayed_transactions += committed;
+    // Finish every recovery read before retiring the log.
+    std::array<std::byte, 1024> recovered{};
+    if (auto status = io_status(device_->read_blocks(2, recovered)); !status)
+    {
+        return status;
+    }
     // Empty the log, then clear needs_recovery on the recovered superblock.
     put_be32(super.data() + 28, 0);
     put_be32(super.data() + 24, sequence + committed);
@@ -713,7 +742,12 @@ Status Ext4FileSystem::recover_journal()
         return status;
     }
     journal_.empty_on_disk = true;
-    return set_recovery_flag(false);
+    patch_recovery(recovered.data(), false);
+    if (auto status = io_status(device_->write_blocks(2, recovered)); !status)
+    {
+        return status;
+    }
+    return io_status(device_->flush());
 }
 
 usize Ext4FileSystem::transaction_slot(u32 block) const
@@ -737,24 +771,14 @@ Status Ext4FileSystem::set_recovery_flag(bool on, bool defer_flush)
     {
         return status;
     }
-    const auto patch = [&](std::byte* s)
-    {
-        u32 incompat = le32(s + 96);
-        incompat = on ? (incompat | incompat_recover) : (incompat & ~incompat_recover);
-        put_le32(s + 96, incompat);
-        if (le32(s + 100) & ro_metadata_csum)
-        {
-            put_le32(s + superblock_checksum_offset, superblock_checksum(s));
-        }
-    };
-    patch(super.data());
+    patch_recovery(super.data(), on);
     if (auto status = io_status(device_->write_blocks(2, super)); !status)
     {
         return status;
     }
     if (const auto slot = transaction_slot(1024 / block_size_); slot < transaction_count_)
     {
-        patch(transaction_data_[slot].data() + 1024 % block_size_);
+        patch_recovery(transaction_data_[slot].data() + 1024 % block_size_, on);
     }
     if (defer_flush)
     {
