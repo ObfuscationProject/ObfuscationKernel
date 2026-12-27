@@ -361,15 +361,26 @@ password.
   that is written (taken by the terminal): echo discarded by an ISIG flush or
   dropped on overflow leaves it where it was.
 - Erasing a tab takes back exactly what the tab moved, as in Linux, while the
-  line is undisturbed. A line is disturbed when program output is written
-  inside it or when echo is dropped on overflow, because the width of its tabs
-  is then uncertain. Erasing a tab on a disturbed line removes it from the
-  input but moves the cursor back over nothing, and tab erases still pending
-  at that moment are withdrawn. The next line, or a reprint (VREPRINT), is
-  undisturbed again. So a tab erase never reaches cells the tab did not move
-  over; Linux can erase program output there. Erasing any other character
-  always takes back its one or two columns, on a disturbed line too, and so
-  can still reach the output there, as in Linux.
+  line is undisturbed. A line is disturbed when its input no longer tells what
+  its cells show:
+  - program output is written inside it (a write that puts out nothing does
+    not count);
+  - echo is dropped on overflow, or TCFLSH discards PTY output that the
+    master has not read;
+  - an ISIG character is echoed and NOFLSH keeps the line, or a VERASE is
+    echoed as itself because ECHOE is off;
+  - a full input buffer gives up its newest byte, whose echo stays;
+  - a control character other than a tab is echoed as itself (ECHOCTL off).
+
+  Erasing a tab on a disturbed line removes it from the input but moves the
+  cursor back over nothing, and tab erases still pending at that moment are
+  withdrawn. The next line and a reprint (VREPRINT) start undisturbed.
+- Limits of that rule, where an erase can still reach other cells, as in
+  Linux. Erasing any other character always takes back its one or two columns,
+  on a disturbed line too. A tab is measured with the modes and columns the
+  discipline knows: ECHO, ECHOCTL or OPOST changed inside a line, characters
+  that are not one column wide, and the cursor position after discarded output
+  until the next carriage return are not tracked.
 - ISIG: VINTR → SIGINT, VQUIT → SIGQUIT, VSUSP → SIGTSTP, to the foreground
   group. Unless NOFLSH is set, input and the peer's queued output are flushed.
   With no foreground group nothing is sent.
@@ -765,7 +776,7 @@ from 80, and the paired OS consumer declares 81 and refuses 80 and 82.
 | 6 | 8 PTYs, shared with raw pairs. | landed (S5, S6) |
 | 7 | No console vhangup. VTIME on the console is treated as 0 (PTY slaves run it, S7). IXON output stop works on PTY slaves only. | VTIME landed (S4, S7); IXON landed (S5); hangup landed (S8) |
 | 8 | VMIN reads are admitted atomically, and a blocked read re-reads VMIN when woken (a TCSETS that lowers VMIN can complete it; Linux keeps the VMIN of the read's start). Signal consequence: item 21. | landed (S1) |
-| 9 | Echo overflow and console overrun drop bytes and are counted. Echo kept after a drop, or held back by a console write, keeps the XTABS expansion computed when it was generated. A tab erase on a line with output or dropped echo inside it takes back nothing (Linux computes a width that may reach into the output). | landed (S1, S4) |
+| 9 | Echo overflow and console overrun drop bytes and are counted. Echo kept after a drop, or held back by a console write, keeps the XTABS expansion computed when it was generated. A tab erase on a disturbed line (§7) takes back nothing (Linux computes a width that may reach into the output). | landed (S1, S4) |
 | 10 | A PTY master cannot be a controlling terminal. | landed (S5) |
 | 11 | Native `stat` has no rdev, and there is no `ttyname` (no `/proc`). Linux `stat` reports `st_rdev`; the OS names a slave by the path it opened or by TIOCGPTN. | landed (S6) |
 | 12 | After a hangup and a later re-acquire by the leader, members forked earlier see the new ctty (a member that detached itself with TIOCNOTTY does not). | landed (S8) |

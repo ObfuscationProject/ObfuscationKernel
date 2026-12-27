@@ -753,6 +753,78 @@ bool tab_erase_reach()
     return true;
 }
 
+// Other events after which the input no longer tells what the line's cells
+// show, and output that shows nothing and so is no such event.
+bool tab_erase_events()
+{
+    const Termios cooked_tabs = linux_std_termios();
+    std::array<std::byte, 8> out{};
+    {
+        // A suppressed CR and a newline without room write nothing.
+        Termios termios = cooked_tabs;
+        termios.oflag |= oflag::onocr;
+        Tty tty{};
+        tty.receive(termios, bytes("\t"), 1, false);
+        CHECK(tty.process_output(termios, bytes("\r"), out).consumed == 1);
+        CHECK(!tty.process_output(termios, bytes("\n"), std::span{out}.first(1)).consumed);
+        CHECK(echo_of(tty) == "\t");
+        tty.receive(termios, bytes("\x7f"), 1, false);
+        CHECK(echo_of(tty) == std::string(8, '\b'));
+    }
+    {
+        // NOFLSH keeps the line, and the echoed signal stands inside it.
+        Termios termios = cooked_tabs;
+        termios.lflag |= lflag::noflsh;
+        Tty tty{};
+        tty.receive(termios, bytes("a\x03\t"), 1, false);
+        CHECK(echo_of(tty) == "a^C\t" && tty.buffered() == 2);
+        tty.receive(termios, bytes("\x7f"), 1, false);
+        CHECK(echo_of(tty).empty() && tty.buffered() == 1);
+    }
+    {
+        // A full buffer gives up its newest byte, whose echo stays.
+        ok::tty::NTty<64, 128> tty{};
+        tty.receive(cooked_tabs, bytes(std::string(62, 'a') + "\tX"), 1, false);
+        CHECK(tty.buffered() == 64 && echo_of(tty).size() == 64);
+        tty.receive(cooked_tabs, bytes("\x7f"), 1, false);
+        CHECK(echo_of(tty).empty() && tty.buffered() == 62);
+    }
+    for (const bool reprint : {false, true})
+    {
+        // A control sent as itself may move the cursor.
+        Termios termios = cooked_tabs;
+        termios.lflag &= ~lflag::echoctl;
+        Tty tty{};
+        tty.receive(termios, bytes("a\t\b"), 1, false);
+        tty.receive(termios, bytes(reprint ? "\x12" : ""), 1, false);
+        echo_of(tty);
+        tty.receive(termios, bytes("\x7f\x7f"), 1, false);
+        CHECK(echo_of(tty).empty() && tty.buffered() == 1);
+        // The rubout of a character does not count as one.
+        tty.receive(
+            termios,
+            bytes(
+                "\x15"
+                "a\tb\x7f\x7f"
+            ),
+            1,
+            false
+        );
+        CHECK(echo_of(tty) == "\b \ba\tb\b \b\b");
+    }
+    {
+        // Without ECHOE an erase shows its own character.
+        Termios termios = cooked_tabs;
+        termios.lflag &= ~lflag::echoe;
+        Tty tty{};
+        tty.receive(termios, bytes("a\tb\x7f"), 1, false);
+        CHECK(echo_of(tty) == "a\tb^?");
+        tty.receive(termios, bytes("\x17"), 1, false);
+        CHECK(echo_of(tty) == "\b \b" && !tty.buffered());
+    }
+    return true;
+}
+
 // Random typing, output, partial drains and overflow of a small echo ring.
 bool tab_erase_model()
 {
@@ -1247,7 +1319,7 @@ int main()
         return 1;
     }
     if (!switching_and_capacity() || !echo_ring_and_sink() || !echo_columns() || !tab_erase_reach()
-        || !tab_erase_model() || !differential(steps) || !raw_equivalence(steps))
+        || !tab_erase_events() || !tab_erase_model() || !differential(steps) || !raw_equivalence(steps))
     {
         return 1;
     }

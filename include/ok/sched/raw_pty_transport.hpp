@@ -875,6 +875,10 @@ public:
         std::uint8_t wakes = 0;
         if (master ? input : output)
         {
+            if (pair->master_input.size)
+            {
+                pair->slave.ldisc.output_discarded();
+            }
             pair->master_input.clear();
             wakes |= wake_slave_write;
             if (flush_echo(*pair))

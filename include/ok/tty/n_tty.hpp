@@ -110,10 +110,6 @@ public:
     constexpr Output process_output(const Termios& termios, std::span<const std::byte> in, std::span<std::byte> out)
     {
         Output result{};
-        if (!in.empty())
-        {
-            disturb_line();
-        }
         // Echo still pending is written after this output, so the output starts
         // where the written bytes left the cursor.
         column_ = written_column_;
@@ -131,6 +127,10 @@ public:
                 break;
             }
             ++result.consumed;
+        }
+        if (result.produced)
+        {
+            disturb_line();
         }
         sync_written_columns();
         rebase_columns();
@@ -176,6 +176,12 @@ public:
             settle_echo();
         }
         return total;
+    }
+
+    // Bytes that left here, echo perhaps among them, were discarded unread.
+    constexpr void output_discarded()
+    {
+        disturb_line();
     }
 
     [[nodiscard]] constexpr usize echo_pending() const
@@ -636,6 +642,7 @@ private:
         }
         if (used == ReadCapacity)
         {
+            disturb_line(); // Its echo stays.
             --read_head_;
             erase(read_[mask(read_head_)]);
             set_line_end(read_head_, false);
@@ -735,8 +742,9 @@ private:
         ++echo_written_;
     }
 
-    // Program output or dropped echo inside a line moves what is echoed after
-    // it, so how far a tab of this line moved is no longer known. The erase of
+    // Called when the line's input no longer tells what its cells show:
+    // program output, lost echo, echo of a byte that is not in the input, or a
+    // control sent as itself. How far a tab moved is then unknown. The erase of
     // a tab then takes back nothing: it must never reach cells that the tab
     // did not move over. Erases still pending were computed before and go too.
     constexpr void disturb_line()
@@ -859,6 +867,10 @@ private:
             push_echo(static_cast<u8>(value ^ 0x40));
             column_ += 2;
             return;
+        }
+        if (control(value) && value != '\t')
+        {
+            disturb_line(); // The terminal may move its cursor.
         }
         echo_raw(termios, value);
     }
@@ -1056,6 +1068,7 @@ private:
             {
                 if (kind == Kind::erase && !(local & lflag::echoe))
                 {
+                    disturb_line();
                     echo_char(termios, termios[Cc::erase]);
                 }
                 else if (last == '\t')
@@ -1202,6 +1215,7 @@ private:
                 }
                 if (local & lflag::echo)
                 {
+                    disturb_line();
                     echo_char(termios, value);
                 }
                 return true;
