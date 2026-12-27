@@ -6,7 +6,18 @@
 #define WINDOW_RECORD(name, bytes)                                                                                     \
     _Static_assert(sizeof(struct ok_window_##name) == (bytes) && offsetof(struct ok_window_##name, size) == 0, #name)
 
+WINDOW_RECORD(connect, 32);
+WINDOW_RECORD(desktop, 16);
 WINDOW_RECORD(create, 48);
+WINDOW_RECORD(set, 560);
+WINDOW_RECORD(buffer, 48);
+WINDOW_RECORD(present, 288);
+WINDOW_RECORD(screen, 32);
+WINDOW_RECORD(action, 32);
+WINDOW_RECORD(clipboard, 96);
+WINDOW_RECORD(scene, 48);
+WINDOW_RECORD(frame, 16);
+WINDOW_RECORD(title, 272);
 WINDOW_RECORD(event, 56);
 WINDOW_RECORD(desktops, 368);
 WINDOW_RECORD(desktop_info, 40);
@@ -36,4 +47,6 @@ _Static_assert(offsetof(struct ok_window_create, flags) == 32, "creation flags")
 _Static_assert(offsetof(struct ok_window_desktop_info, activity_ns) == 24, "activity alignment");
 _Static_assert(offsetof(struct ok_window_toplevel, application) == 24, "application");
 _Static_assert(offsetof(struct ok_window_toplevel, title) == 280, "title");
-_Static_assert(sizeof(struct ok_window_scene_window) == 336, "scene entry");
+_Static_assert(offsetof(struct ok_window_scene_window, length) == 56, "scene mapping");
+_Static_assert(offsetof(struct ok_window_buffer, flags) == 20, "picture admission");
+_Static_assert(OK_WINDOW_IOC_DESIGNATE_SHELL == 0x6f570021U, "shell designation");

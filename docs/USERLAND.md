@@ -25,16 +25,19 @@ The [window service](modules/window-service.md) uses `ok/uapi/window.h`.
 All roles must CONNECT with `OK_WINDOW_UAPI_VERSION` (3). Other versions
 fail with EOPNOTSUPP. Read whole 56-byte `ok_window_event` records.
 Popup and candidate CONFIGURE events include fitted coordinates.
-The shell owns layers and task requests. The manager designates a live
-engine opener. The program and engine authenticate their private socket
+Service roles stay with the live opening process. The root manager
+designates the shell and input method separately. Designate the next
+open before the child opens the node to use the service reserve.
+The shell owns layers and task requests. The program and engine authenticate their private socket
 peers against a 64-bit field. The kernel offers one press at a time and
 orders engine decisions and program dispatch by serial. See the
 [field contract and example](modules/window-service.md#text-fields-and-keys).
 The manager can inspect picture readiness, shell ownership, engine
 connection and activity with `GET_DESKTOPS`. `RETIRE_SHELL` withdraws
 the observed shell generation without ending the desktop. Use
-`GET_BUDGET` before sizing pictures. CREATE_BUFFER rejects pictures above
-the permanent two-picture limit with EOVERFLOW. The child event syscall
+`GET_BUDGET` before sizing pictures. CREATE_BUFFER rejects ordinary
+pictures above the permanent two-picture limit with EOVERFLOW. Shell
+layers and candidates can claim a separate service picture. The child event syscall
 is separate from these ioctls.
 
 The roadmap tests compile this header into the kernel test path and assert that

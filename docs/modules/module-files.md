@@ -44,7 +44,11 @@ bounded by the capacities above.
 The kernel's own services use the same table and page runs for their nodes
 (`window-service.md`). They own slot 16 (`kernel_file_slot`,
 `kernel_memory_slot`), which no module context can name, with files of their
-own, so neither side can use up the other's.
+own, so neither side can use up the other's. The window node limits
+ordinary opens to 220 of 256 kernel files. Root and manager-designated
+service opens can reach the reserve. The node checks authorization
+again before taking a reserved file. Poll and epoll pass the waiting
+process's identity to the window node even on a rescan from another task.
 
 ### The operations (a runtime boundary)
 
@@ -575,7 +579,7 @@ Hosted models (scope=model):
   a zap (the commit is stale and the fault asks again), `munmap` trimming
   and splitting an area (`map_open` for the tail), `fork`, `mprotect`, exit
   and exec closing every mapping once, sparse pages shared across owners,
-  owner, UID and system exhaustion, compositor and greeter capacity, failed
+  owner, UID and system exhaustion, compositor and service picture capacity, failed
   growth at a page boundary and balanced file references. Guarded pages
   detect scans of unrelated owners and recounts within a fork batch.
   A split during the first quiescence puts the ninth root's tail into

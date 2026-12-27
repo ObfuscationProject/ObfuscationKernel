@@ -94,7 +94,7 @@ struct ok_window_connect
     uint32_t reserved[4];
 };
 
-/* The login screen's: at most one; a slot and some buffer memory are kept for it. */
+/* One greeter slot and a share of picture storage are reserved. */
 #define OK_WINDOW_DESKTOP_GREETER 1U
 
 struct ok_window_desktop
@@ -102,7 +102,7 @@ struct ok_window_desktop
     uint32_t size;    /* sizeof(struct ok_window_desktop) */
     uint32_t uid;     /* whose programs may connect */
     uint32_t flags;   /* OK_WINDOW_DESKTOP_* */
-    uint32_t desktop; /* out: its number, never 0 and not reused soon */
+    uint32_t desktop; /* out: nonzero number, unique until reboot */
 };
 
 /* Manager: select a live unconnected open or reserve the child's next
@@ -154,8 +154,8 @@ struct ok_window_desktops
 };
 
 #define OK_WINDOW_KIND_TOPLEVEL 1U
-#define OK_WINDOW_KIND_LAYER 3U     /* shell: zero extent until SET_LAYER */
-#define OK_WINDOW_KIND_POPUP 2U     /* bound to a parent, above it, gone with it */
+#define OK_WINDOW_KIND_POPUP 2U     /* above its parent, gone with it */
+#define OK_WINDOW_KIND_LAYER 3U     /* shell only */
 #define OK_WINDOW_KIND_CANDIDATE 4U /* input method, field names the activation */
 
 #define OK_WINDOW_CREATE_UNDECORATED 1U /* toplevel with client-side decorations */
@@ -171,12 +171,16 @@ struct ok_window_reposition
     uint32_t token; /* nonzero, EBUSY until CONFIGURE returns it */
 };
 
+/* CREATE_WINDOW takes a positive extent except for a layer, which takes
+ * zero until SET_LAYER. Only a popup takes parent and x,y. Its flags
+ * are zero, GRABBED or PASSIVE. Only a toplevel accepts UNDECORATED.
+ * A candidate needs the live field. Leave all unused inputs zero. */
 struct ok_window_create
 {
     uint32_t size;   /* sizeof(struct ok_window_create) */
     uint32_t kind;   /* OK_WINDOW_KIND_* */
     uint32_t parent; /* popup: a window of this connection; toplevel: 0 */
-    uint32_t width;  /* wanted, 1 .. OK_WINDOW_MAX_EDGE */
+    uint32_t width;  /* wanted, at most OK_WINDOW_MAX_EDGE */
     uint32_t height;
     int32_t x; /* popup: relative to the parent; toplevel: must be 0 */
     int32_t y;
@@ -188,7 +192,7 @@ struct ok_window_create
 
 #define OK_WINDOW_SET_TITLE 1U
 #define OK_WINDOW_SET_APPLICATION 2U
-#define OK_WINDOW_SET_LIMITS 4U
+#define OK_WINDOW_SET_LIMITS 4U /* toplevel only */
 #define OK_WINDOW_SET_STATE 8U
 #define OK_WINDOW_SET_CURSOR 16U
 
@@ -279,12 +283,13 @@ struct ok_window_present
     struct ok_window_rectangle damage[OK_WINDOW_MAX_DAMAGE]; /* inside the buffer */
 };
 
-/* Popup and candidate CONFIGURE: width, height, resolved x and y.
- * Popup coordinates are parent-relative, candidate coordinates are on screen. */
-#define OK_WINDOW_EVENT_CONFIGURE 1U       /* values: width, height, OK_WINDOW_STATE_* */
+/* CONFIGURE gives width and height in values[0..1]. The last two are
+ * resolved x,y for popups (parent-relative) and candidates (screen),
+ * OK_WINDOW_STATE_* and zero otherwise. */
+#define OK_WINDOW_EVENT_CONFIGURE 1U
 #define OK_WINDOW_EVENT_CLOSE 2U           /* overlay outside press: its serial, otherwise zero */
 #define OK_WINDOW_EVENT_BUFFER_RELEASED 3U /* values[0]: the buffer */
-#define OK_WINDOW_EVENT_DISMISSED 4U       /* the user closed a popup: hidden for good, destroy it */
+#define OK_WINDOW_EVENT_DISMISSED 4U       /* popup or candidate withdrawn for good, destroy it */
 #define OK_WINDOW_EVENT_DESKTOP_ENDED 5U   /* window 0; every later request is ENXIO */
 #define OK_WINDOW_EVENT_FOCUS 6U           /* values[0]: 1 keys come to this window, 0 no longer */
 #define OK_WINDOW_EVENT_KEY 7U             /* values: evdev code, 1 pressed or 0 released */
@@ -365,10 +370,10 @@ struct ok_window_event
     uint32_t size; /* sizeof(struct ok_window_event) */
     uint32_t type; /* OK_WINDOW_EVENT_* */
     uint32_t window;
-    uint32_t serial; /* CONFIGURE: its own; KEY, BUTTON: press; DISMISSED: outside press or 0 */
+    uint32_t serial; /* configure revision, press identity or zero */
     int32_t values[4];
     uint32_t modifiers;    /* OK_WINDOW_MODIFIER_* at the event, after a KEY */
-    uint32_t milliseconds; /* KEY, BUTTON, POINTER, WHEEL: when, modulo 2^32 */
+    uint32_t milliseconds; /* input or frame time modulo 2^32 */
     uint32_t flags;        /* OK_WINDOW_RELEASE_*, otherwise 0 */
     uint32_t token;        /* CONFIGURE after REPOSITION, otherwise zero */
     uint64_t field;        /* TEXT_FIELD, engine keys, decisions and recovered offers */
@@ -489,8 +494,8 @@ struct ok_window_clipboard
 
 /* One window of the scene that has a picture and is not hidden. */
 #define OK_WINDOW_SCENE_FOCUSED 1U
-#define OK_WINDOW_SCENE_UNRESPONSIVE 4U
 #define OK_WINDOW_SCENE_UNDECORATED 2U /* omit the server frame */
+#define OK_WINDOW_SCENE_UNRESPONSIVE 4U
 
 struct ok_window_scene_window
 {
@@ -517,8 +522,10 @@ struct ok_window_scene_window
 
 /* The compositor's view of the shown desktop, bottom to top. The pictures of a
  * scene stay in compositor ownership until FRAME_DONE or the next GET_SCENE.
- * Existing mappings survive destruction. A first mapping can already fail. Both the array and the header must
- * pass the initial write checks. A later copy fault loses the answer.
+ * Existing mappings survive destruction. A first mapping can already fail.
+ * Present with ok_display_present.scene set to the returned serial.
+ * Both array and header must pass the initial write checks.
+ * A later copy fault loses the answer.
  * On lease loss existing read-only picture mappings, including forked
  * copies, read as zero. Scene and frame requests then return ENXIO. */
 struct ok_window_scene
@@ -535,7 +542,7 @@ struct ok_window_scene
     uint32_t reserved[2];
 };
 
-/* The newest scene was shown or its turn passed. */
+/* Report the newest scene when shown or when its turn passed. */
 struct ok_window_frame
 {
     uint32_t size;         /* sizeof(struct ok_window_frame) */
@@ -554,9 +561,9 @@ struct ok_window_title
     char title[OK_WINDOW_TEXT_CAPACITY]; /* out */
 };
 
-/* ioctl requests in the 'oW' group. END_DESKTOP, SHOW_DESKTOP (0: none), LOCK
- * and UNLOCK (a desktop), DESTROY_WINDOW and DESTROY_BUFFER take a number by value; the others take a
- * pointer to the record. */
+/* END_DESKTOP, SHOW_DESKTOP (0 for none), LOCK, UNLOCK, DESTROY_WINDOW
+ * and DESTROY_BUFFER take a number by value. Other requests take a
+ * pointer to the corresponding record. */
 #define OK_WINDOW_IOC_CONNECT 0x6f570001U
 #define OK_WINDOW_IOC_CREATE_DESKTOP 0x6f570002U
 #define OK_WINDOW_IOC_END_DESKTOP 0x6f570003U
@@ -582,7 +589,6 @@ struct ok_window_title
 #define OK_WINDOW_IOC_GET_SCENE 0x6f570011U
 #define OK_WINDOW_IOC_FRAME_DONE 0x6f570012U
 #define OK_WINDOW_IOC_GET_TITLE 0x6f570013U
-
 #define OK_WINDOW_IOC_GET_DESKTOPS 0x6f570014U
 #define OK_WINDOW_IOC_GET_OUTPUT 0x6f570015U
 #define OK_WINDOW_IOC_SET_LAYER 0x6f570016U
@@ -594,6 +600,6 @@ struct ok_window_title
 #define OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD 0x6f57001cU
 #define OK_WINDOW_IOC_RETIRE_SHELL 0x6f57001dU
 #define OK_WINDOW_IOC_GET_BUDGET 0x6f57001eU
-#define OK_WINDOW_IOC_DESIGNATE_SHELL 0x6f57001fU
+#define OK_WINDOW_IOC_DESIGNATE_SHELL 0x6f570021U
 
 #endif

@@ -59,8 +59,8 @@ Ordinary program files without private input retain their usual lifetime.
   a program operates on its own windows and buffers.
 - **Stacking.** A new toplevel goes on top. A popup goes above its toplevel's
   other popups and leaves with its parent.
-- **Client decorations.** Set `OK_WINDOW_CREATE_UNDECORATED` in the first former
-  reserved word of `ok_window_create` for a toplevel. The compositor must omit
+- **Client decorations.** Set `OK_WINDOW_CREATE_UNDECORATED` in
+  `ok_window_create.flags` for a toplevel. The compositor must omit
   its frame when the scene carries `OK_WINDOW_SCENE_UNDECORATED`. Hit testing
   stops at the content edge. Maximization reserves no frame space. A client
   can still use `ACT` with a content press for move and resize.
@@ -230,7 +230,8 @@ the device that began it is lost, whatever other devices hold.
   Use GRABBED with the newest press serial received for this root to reject
   delayed openings. A press outside dismisses a grabbed or flagless popup.
   PASSIVE inherits survival from its parent. Outside presses mark the
-  target ancestry once, then visit each popup once, parent first. Only GRABBED takes a serial. Ancestor dismissal
+  target ancestry once, then visit each popup once, parent first.
+  Only GRABBED takes a serial. Ancestor dismissal
   and root focus loss still close descendants. The toolkit handles keyboard
   navigation at the root.
   `DISMISSED` carries the outside press serial, or zero when no
@@ -256,8 +257,8 @@ program's (`lib/gui`).
 
 ## Shell and output
 
-One manager-designated opener with the desktop UID may take `ROLE_SHELL`. It counts as a
-program and has ordinary program operations. Only it can create `KIND_LAYER`
+One manager-designated opener with the desktop UID may take `ROLE_SHELL`.
+It can also perform ordinary window operations. Only it can create `KIND_LAYER`
 (zero width and height), at most eight. Call `SET_LAYER` before presenting
 and wait for `CONFIGURE`. Repeat to change options. Output and scale inputs
 are reserved and must be zero. Extents, margins and zones are at most 8192.
@@ -311,7 +312,7 @@ Keep all 64 bits, including in socket messages.
 
 | ioctl | Record | Bytes | Use |
 | --- | --- | ---: | --- |
-| `IOC_DESIGNATE_INPUT_METHOD` | `ok_window_designate` | 16 | Manager sets desktop, pid and flags for either designation. |
+| `IOC_DESIGNATE_SHELL`, `IOC_DESIGNATE_INPUT_METHOD` | `ok_window_designate` | 16 | Manager sets desktop, pid and flags for either designation. |
 | `IOC_SET_TEXT_FIELD` | `ok_window_text_field` | 40 | Window, field, action, peer_pid, caret rectangle. Only BEGIN writes a reply. |
 | `IOC_RETURN_KEY` | `ok_window_return_key` | 24 | Serial, field, action. Reserved zero. |
 | `IOC_CREATE_WINDOW` | `ok_window_create` | 48 | A candidate carries field at offset 40. All other kinds leave it zero. |
@@ -325,6 +326,9 @@ DESKTOP_ENDED ends the connection. Stop work, unmap pictures and close
 the descriptors. A later ioctl cannot reclaim the role on this open.
 
 ### Admission and revocation
+
+For guaranteed admission use the [next-open handshake](#protected-service-pictures)
+below. With flags zero the manager can also select an existing open.
 
 1. After exec, as the desktop UID, the engine opens the node and signals
    readiness to the session manager. Keep that open unconnected. The
@@ -661,8 +665,8 @@ A title is read apart (`GET_TITLE`), when its number in the scene changes.
 
 `LOCK` hides the desktop immediately. The first lock waiting for the current
 lease sets a one-second deadline. Overlapping locks keep that deadline.
-The compositor passes the `GET_SCENE` serial in the former reserved word
-of display `PRESENT`. The service rejects a missing or superseded serial
+The compositor passes the `GET_SCENE` serial in `ok_display_present.scene`
+on every display `PRESENT`. The service rejects a missing or superseded serial
 with `EAGAIN` before copying pixels. While covered it substitutes black.
 A fresh scene and `FRAME_DONE` can satisfy the lock once every exposed
 display has had a full successful present of that same scene. A partial update or failed flush
@@ -795,8 +799,9 @@ ordinary opens. Per desktop 256 − 8 − 1 = 247 windows are available to
 ordinary users. Withdrawal frees the role's windows before its successor
 connects. It need not wait for a surviving mapping to release the old file.
 
-NEXT_OPEN protects a service file even at the ordinary PID and UID
-limits. At saturation a root open is restricted to the manager. Use the
+For NEXT_OPEN, have the supervised child report readiness after exec and
+UID setup. Designate its PID, then signal it to open and connect. This
+protects a service file even at the ordinary PID and UID limits. At saturation a root open is restricted to the manager. Use the
 canonical /dev/windows path without O_CREAT. A designated open can
 use the scheduler's system description reserve. POSIX verifies the
 resolved device and the node rechecks the grant before consuming it.
@@ -819,7 +824,7 @@ scene array gives `ENOSPC` without taking the previous scene.
 Bytes below are hosted x86_64 C++23 `sizeof` values, excluding allocator
 headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
-page size is 4,096 bytes on all ten. Both wire layouts use fixed widths.
+page size is 4,096 bytes on all ten. The wire layout uses fixed widths.
 Together, the service and empty mapping table occupy 25,064 B in this model.
 The desktop index and mapping pages are extra only while allocated.
 
@@ -892,7 +897,9 @@ report RCU checkpoints for each data page outside the service lock.
 
 - `scripts/test_module_files.py` parks a window client on a mixed poll
   with child events and on epoll. It checks descriptor close during a wait,
-  the desktop end wake and removal of both sets of wait links.
+  the desktop end wake and removal of both sets of wait links. It also
+  checks an inherited manager file, a leading empty readv segment and a
+  designated shell open with the ordinary description table full.
 
 - The hosted model in `scripts/test_window_service.py` runs 20 random
   request sequences, each step checked against the counts, charges and links, and
