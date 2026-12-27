@@ -697,6 +697,12 @@ Status SchedulerState::collect_unix_rights()
                     }
                 }
             }
+            // A later last release must see an idle collector.
+            if (pending_child == invalid_description && !detached.used)
+            {
+                collecting_unix_rights_ = false;
+                return result;
+            }
         }
         if (pending_child != invalid_description)
         {
@@ -707,10 +713,6 @@ Status SchedulerState::collect_unix_rights()
             }
             continue;
         }
-        if (!detached.used)
-        {
-            break;
-        }
         const auto released = release_unix_record(detached);
         if (result && !released)
         {
@@ -718,9 +720,4 @@ Status SchedulerState::collect_unix_rights()
         }
         // Callback-driven reuse requires a fresh graph, never a borrowed pointer.
     }
-    {
-        const OfdGuard table(ofd_table_);
-        collecting_unix_rights_ = false;
-    }
-    return result;
 }

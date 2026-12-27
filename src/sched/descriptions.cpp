@@ -392,7 +392,7 @@ bool SchedulerState::release_unless_last(u16 id)
     // (endpoint counts move with a description's first and last reference).
     const OfdGuard table(ofd_table_);
     auto* open = open_description(id);
-    if (!open || open->references <= 1)
+    if (!open || open->references <= open->unix_queue_references + 1)
     {
         return false;
     }
@@ -409,7 +409,7 @@ Status SchedulerState::release_description(u16 id)
     // service gate (WP7a).
     // Locked phase: the reference, the endpoint counts and the slot.
     OpenFileDescription retired{};
-    bool last{};
+    bool last{}, collect{};
     u16 pipe = invalid_description, unix_write_pipe = invalid_description;
     // flock keys this release unlocked; their waiters are woken below.
     std::array<u64, max_flock_entries> unlocked_keys{};
@@ -425,6 +425,8 @@ Status SchedulerState::release_description(u16 id)
             return Status::bad_descriptor("open description has no reference to release");
         }
         --open->references;
+        // A remaining reference outside the queues keeps this root reachable.
+        collect = open->references <= open->unix_queue_references;
         // Only a last reference changes what the pipes' peers see (their
         // endpoint counts): a pin or a duplicate going wakes nobody.
         if (!open->references)
@@ -595,7 +597,7 @@ Status SchedulerState::release_description(u16 id)
         }
     }
     // The rights collection runs only while rights are in flight (spec 4.13).
-    if (!collecting_unix_rights_ && rights_in_flight())
+    if (collect && rights_in_flight())
     {
         const auto collected = collect_unix_rights();
         if (result && !collected)

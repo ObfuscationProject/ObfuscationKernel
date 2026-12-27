@@ -925,10 +925,7 @@ public:
 
     // Drops the pin now; its release status (for a last release) is returned.
     Status reset();
-    // Drops the pin unless its reference is the description's last (a sibling
-    // closed the slot meanwhile): true when the pin is gone, false when it
-    // still holds that reference, for a reset(). (Since WP7a a reset() may
-    // run the last release without the kernel lock.)
+    // The last pin outside UNIX queues needs a full release through reset().
     [[nodiscard]] bool release_unless_last();
 
 private:
@@ -1423,11 +1420,8 @@ public:
     // wakes follow, then the unlocked phase: provider, socket path, TCP, UDP
     // and shared-file releases, with no scheduler lock held.
     Status release_description(u16 id);
-    // Drops one reference of `id` only when it is not the last one (the
-    // locked phase alone, under ofd_table); false, keeping the reference,
-    // when a release would be the last, which the caller then runs through
-    // the pin's reset() (WP6 left that release to the kernel lock; since WP7a
-    // it needs none).
+    // Drop a reference under ofd_table only if another external reference
+    // remains. Otherwise the caller keeps it for a full release.
     [[nodiscard]] bool release_unless_last(u16 id);
     Status install_descriptor(ProcessResources& resources, i32 fd, u16 description, bool close_on_exec = false);
     Status close_descriptor(ProcessResources& resources, i32 fd);

@@ -329,6 +329,12 @@ It does not serialize count reads. Retained POSIX and PTY operations use
 TCP open rollback checks ownership and the zero count in the same hold
 before discarding an unpublished description.
 
+Only the last reference outside UNIX queues can strand queued rights.
+That release requests collection when rights are in flight. The collector
+claims the scan under `ofd_table` and clears its active flag in the same
+hold as the final empty scan. Detached references are released outside
+the lock before a fresh scan.
+
 `pick`, `put_prev`, `complete_wait`, the probe and stop/continue take no
 kernel lock. These entry points still require it (`check_bkl`), which is why
 fork, clone, exec, exit and wait still dispatch under the lock:
