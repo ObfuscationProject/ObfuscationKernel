@@ -1237,6 +1237,28 @@ static void check_timer_records()
     );
 }
 
+namespace ok::time
+{
+struct HostedHistogram
+{
+    static void check()
+    {
+        LatencyHistogram samples;
+        samples.record(1);
+        samples.count_ = samples.buckets_[1] = (u64{1} << 32) - 1;
+        samples.record(1);
+        samples.record(2);
+        CHECK(samples.count() == (u64{1} << 32) + 1 && samples.percentile(999) == 1);
+        samples.count_ = ~u64{0};
+        samples.buckets_[1] = samples.count_ / 2;
+        samples.buckets_[2] = samples.count_ - samples.buckets_[1];
+        samples.record(3);
+        CHECK(samples.count() == ~u64{0} && samples.maximum() == 2);
+        CHECK(samples.percentile(499) == 1 && samples.percentile(500) == 2 && samples.percentile(1000) == 2);
+    }
+};
+} // namespace ok::time
+
 static void check_latency_histogram()
 {
     // Counter ticks to nanoseconds: exact on the boards' rates, no wrap.
@@ -1538,6 +1560,7 @@ int main()
     check_interval_timer();
     check_timer_codec();
     check_timer_records();
+    time::HostedHistogram::check();
     check_latency_histogram();
     check_device_removal();
     check_network_binding();

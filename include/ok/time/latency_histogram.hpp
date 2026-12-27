@@ -30,7 +30,7 @@ namespace ok::time
 // A log-linear latency histogram in nanoseconds: values below 8 have a bucket
 // each, larger ones eight buckets per power of two, so a percentile is exact
 // to within one eighth of its value. Values from 2^32 ns (4.3 s) share the
-// last bucket; the minimum, maximum and mean stay exact. Bucketing shifts only
+// last bucket; the sum saturates at the u64 limit. Bucketing shifts only
 // 32-bit values (a variable 64-bit shift is a libgcc call on MIPS o32).
 // Recording is constant time and allocates nothing.
 class LatencyHistogram
@@ -42,6 +42,10 @@ public:
 
     constexpr void record(u64 nanoseconds)
     {
+        if (count_ == ~u64{0})
+        {
+            return;
+        }
         ++buckets_[index(nanoseconds)];
         if (!count_ || nanoseconds < minimum_)
         {
@@ -55,7 +59,7 @@ public:
         ++count_;
     }
 
-    [[nodiscard]] constexpr usize count() const
+    [[nodiscard]] constexpr u64 count() const
     {
         return count_;
     }
@@ -84,7 +88,8 @@ public:
         {
             return 0;
         }
-        const u64 rank = (static_cast<u64>(count_) * per_mille + 999) / 1000;
+        const u64 fraction = per_mille < 1000 ? per_mille : 1000;
+        const u64 rank = count_ / 1000 * fraction + (count_ % 1000 * fraction + 999) / 1000;
         u64 seen = 0;
         for (usize bucket = 0; bucket < bucket_count; ++bucket)
         {
@@ -135,8 +140,11 @@ public:
     }
 
 private:
-    u32 buckets_[bucket_count]{};
-    usize count_{};
+#ifndef OK_KERNEL_FREESTANDING
+    friend struct HostedHistogram;
+#endif
+    u64 buckets_[bucket_count]{};
+    u64 count_{};
     u64 minimum_{};
     u64 maximum_{};
     u64 total_{};
