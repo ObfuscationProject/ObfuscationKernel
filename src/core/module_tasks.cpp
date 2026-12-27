@@ -340,7 +340,7 @@ int worker_entry(void* argument)
 }
 } // namespace
 
-// Hosted models have no kernel image bounds.
+// Hosted models have no kernel image bounds (both are null) and load no modules.
 extern "C" char _kernel_start[] __attribute__((weak)), _kernel_file_end[] __attribute__((weak));
 
 static const char* diagnostic_site(const char* site, [[maybe_unused]] const char* fallback)
@@ -348,7 +348,8 @@ static const char* diagnostic_site(const char* site, [[maybe_unused]] const char
 #if defined(OK_LOCK_DEBUG)
     // A module may unload before a diagnostic or stall snapshot is printed.
     const auto address = reinterpret_cast<uptr>(site);
-    if (address < reinterpret_cast<uptr>(_kernel_start) || address >= reinterpret_cast<uptr>(_kernel_file_end))
+    const auto end = reinterpret_cast<uptr>(_kernel_file_end);
+    if (end && (address < reinterpret_cast<uptr>(_kernel_start) || address >= end))
     {
         return fallback;
     }

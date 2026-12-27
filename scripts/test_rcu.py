@@ -77,6 +77,8 @@ def check_link(root, out, cxx, flags):
     subprocess.run([*common, *flags, *smp, "-pthread", "-DOK_LOCK_DEBUG", "-fno-access-control", "-no-pie",
                     root / "tests/host/rcu_link_tests.cpp", *(root / path for path in deps),
                     *(out / (name + ".o") for name in ("boot", "sdk", "module")),
+                    # The program is the kernel image here: a site outside it belongs to a module.
+                    "-Wl,--defsym=_kernel_start=__executable_start,--defsym=_kernel_file_end=_end",
                     "-Wl,--gc-sections", "-o", out / "link"], check=True)
     subprocess.run([out / "link"], check=True, timeout=30)
     subprocess.run([*common, "-DOK_KERNEL_FREESTANDING", root / "tests/host/rcu_trap_tests.cpp",
