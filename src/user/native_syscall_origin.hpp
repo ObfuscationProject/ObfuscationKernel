@@ -2664,21 +2664,34 @@ private:
         }
     }
 
+    // Whether `ticket` is `thread`'s wait, parked for `reason` and `key` or
+    // completed ready. One look under the task lock: a waker on another CPU
+    // may complete it at any time.
+    [[nodiscard]] static bool parked_or_ready(
+        const Record& record,
+        const sched::ThreadControlBlock& thread,
+        sched::WaitTicket ticket,
+        sched::ThreadWaitReason reason,
+        u64 key
+    )
+    {
+        const auto* process = record.scheduler->find(record.identity.pid);
+        const auto observed = process ? record.scheduler->observe_wait(*process, thread, ticket, reason, key)
+                                      : std::optional<sched::WaitCompletion>{};
+        return observed && (*observed == sched::WaitCompletion::none || *observed == sched::WaitCompletion::ready);
+    }
+
     [[nodiscard]] static bool current_wait(const Record& record, const PipeBinding& binding)
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
         const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
-        if (!thread || !thread->syscall_pending || thread->wait_registration.ticket() != binding.ticket || !description
-            || !description->readable || description->pipe != binding.pipe || !description->references)
+        if (!thread || !thread->syscall_pending || !description || !description->readable
+            || description->pipe != binding.pipe || !description->references)
         {
             return false;
         }
-        return thread->wait_registration.active()
-                   ? thread->state == sched::ProcessState::blocked
-                         && thread->wait_reason == sched::ThreadWaitReason::pipe_read
-                         && thread->wait_key == binding.pipe
-                   : thread->wait_registration.completion() == sched::WaitCompletion::ready;
+        return parked_or_ready(record, *thread, binding.ticket, sched::ThreadWaitReason::pipe_read, binding.pipe);
     }
 
     [[nodiscard]] static bool valid_binding(const Identity& identity, const PipeBinding& binding)
@@ -2694,16 +2707,15 @@ private:
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
         const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
-        if (!thread || !thread->syscall_pending || thread->wait_registration.ticket() != binding.ticket || !description
-            || !description->writable || description->pipe != binding.pipe || !description->references)
+        if (!thread || !thread->syscall_pending || !description || !description->writable
+            || (description->unix_write_pipe != sched::invalid_description ? description->unix_write_pipe
+                                                                           : description->pipe)
+                   != binding.pipe
+            || !description->references)
         {
             return false;
         }
-        return thread->wait_registration.active()
-                   ? thread->state == sched::ProcessState::blocked
-                         && thread->wait_reason == sched::ThreadWaitReason::pipe_write
-                         && thread->wait_key == binding.pipe
-                   : thread->wait_registration.completion() == sched::WaitCompletion::ready;
+        return parked_or_ready(record, *thread, binding.ticket, sched::ThreadWaitReason::pipe_write, binding.pipe);
     }
 
     [[nodiscard]] static bool valid_binding(const Identity& identity, const PipeWriteBinding& binding)
@@ -2752,18 +2764,19 @@ private:
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
         const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
-        if (!thread || !thread->syscall_pending || thread->wait_registration.ticket() != binding.ticket || !description
-            || !description->references || description->pty_endpoint != binding.endpoint
+        if (!thread || !thread->syscall_pending || !description || !description->references
+            || description->pty_endpoint != binding.endpoint
             || !(writing ? description->writable : description->readable))
         {
             return false;
         }
-        return thread->wait_registration.active()
-                   ? thread->state == sched::ProcessState::blocked
-                         && thread->wait_reason
-                                == (writing ? sched::ThreadWaitReason::pty_write : sched::ThreadWaitReason::pty_read)
-                         && thread->wait_key == sched::SchedulerState::pty_wait_key(binding.endpoint)
-                   : thread->wait_registration.completion() == sched::WaitCompletion::ready;
+        return parked_or_ready(
+            record,
+            *thread,
+            binding.ticket,
+            (writing ? sched::ThreadWaitReason::pty_write : sched::ThreadWaitReason::pty_read),
+            sched::SchedulerState::pty_wait_key(binding.endpoint)
+        );
     }
 
     template <typename Binding>
@@ -2786,45 +2799,33 @@ private:
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        if (!thread || !thread->syscall_pending || thread->wait_registration.ticket() != binding.ticket
-            || thread->console_wait_epoch != binding.epoch)
+        if (!thread || !thread->syscall_pending || thread->console_wait_epoch != binding.epoch)
         {
             return false;
         }
-        return thread->wait_registration.active()
-                   ? thread->state == sched::ProcessState::blocked
-                         && thread->wait_reason == sched::ThreadWaitReason::console_read
-                         && thread->wait_key == binding.epoch
-                   : thread->wait_registration.completion() == sched::WaitCompletion::ready;
+        return parked_or_ready(record, *thread, binding.ticket, sched::ThreadWaitReason::console_read, binding.epoch);
     }
 
     [[nodiscard]] static bool current_wait(const Record& record, const TerminalControlBinding& binding)
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        if (!thread || !thread->syscall_pending || thread->wait_registration.ticket() != binding.ticket)
+        if (!thread || !thread->syscall_pending)
         {
             return false;
         }
-        return thread->wait_registration.active()
-                   ? thread->state == sched::ProcessState::blocked
-                         && thread->wait_reason == sched::ThreadWaitReason::job_control
-                         && thread->wait_key == binding.key
-                   : thread->wait_registration.completion() == sched::WaitCompletion::ready;
+        return parked_or_ready(record, *thread, binding.ticket, sched::ThreadWaitReason::job_control, binding.key);
     }
 
     [[nodiscard]] static bool current_wait(const Record& record, const ModuleCallBinding& binding)
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        if (!thread || !thread->syscall_pending || thread->wait_registration.ticket() != binding.ticket)
+        if (!thread || !thread->syscall_pending)
         {
             return false;
         }
-        return thread->wait_registration.active()
-                   ? thread->state == sched::ProcessState::blocked && thread->wait_reason == binding.reason
-                         && thread->wait_key == binding.key
-                   : thread->wait_registration.completion() == sched::WaitCompletion::ready;
+        return parked_or_ready(record, *thread, binding.ticket, binding.reason, binding.key);
     }
 
     [[nodiscard]] static bool valid_binding(const Identity& identity, const ModuleCallBinding& binding)
@@ -2932,15 +2933,17 @@ private:
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        if (!thread || !thread->syscall_pending || thread->wait_registration.ticket() != binding.ticket)
+        if (!thread || !thread->syscall_pending)
         {
             return false;
         }
-        return thread->wait_registration.active()
-                   ? thread->state == sched::ProcessState::blocked
-                         && thread->wait_reason == sched::ThreadWaitReason::child
-                         && thread->wait_key == child_wait_key(binding.operation)
-                   : thread->wait_registration.completion() == sched::WaitCompletion::ready;
+        return parked_or_ready(
+            record,
+            *thread,
+            binding.ticket,
+            sched::ThreadWaitReason::child,
+            child_wait_key(binding.operation)
+        );
     }
 
     [[nodiscard]] static bool valid_binding(const Identity& identity, const ChildBinding& binding)

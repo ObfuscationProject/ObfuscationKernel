@@ -612,6 +612,103 @@ void pipe_no_lost_wake()
     );
 }
 
+// Housekeeping without the waiter's task lock (prune_pipe_writes and the
+// syscall-origin checks) looks at a wait while a free call on another CPU
+// completes it. A waker changes the registration, state, reason and key
+// together under that lock, so every look finds the wait pending or completed,
+// never replaced: a wait taken for a stale one restarts its call, and a
+// blocked write would send its first bytes twice.
+void wake_versus_observation()
+{
+    Fixture f;
+    const auto pid = f.process();
+    auto& resources = f.resources(pid);
+    auto created = f.scheduler.create_pipe(resources);
+    CHECK(created);
+    const auto pipe = f.scheduler.open_description(f.description(pid, created.value()[0]))->pipe;
+    const auto* process = f.scheduler.find(pid);
+    const auto& owner = f.thread(pid);
+    CHECK(process);
+    const FreePaths free_paths;
+    constexpr usize rounds = 20000;
+    Barrier barrier{3};
+    WaitTicket ticket{};
+    std::atomic<usize> pending{0}, stale{0};
+    std::thread writer(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                delay(round, 1);
+                const std::byte byte{0x21};
+                CHECK(f.scheduler.write_pipe_fragment(pipe, {&byte, 1}, true));
+                barrier.arrive_and_wait();
+            }
+        }
+    );
+    std::thread housekeeping(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{2};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                for (;;)
+                {
+                    const auto seen =
+                        f.scheduler.observe_wait(*process, owner, ticket, ThreadWaitReason::pipe_read, pipe);
+                    if (!seen)
+                    {
+                        stale.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                    if (*seen != WaitCompletion::none)
+                    {
+                        CHECK(*seen == WaitCompletion::ready);
+                        break;
+                    }
+                    pending.fetch_add(1, std::memory_order_relaxed);
+                }
+                barrier.arrive_and_wait();
+            }
+        }
+    );
+    {
+        const smp::ScopedHostedCpu cpu{0};
+        for (usize round = 0; round < rounds; ++round)
+        {
+            f.run(pid);
+            auto armed = f.scheduler.arm_pipe_wait(ThreadWaitReason::pipe_read, pipe);
+            CHECK(armed);
+            ticket = armed.value();
+            f.scheduler.put_prev(0);
+            // Another channel, or an older ticket, is not this wait.
+            CHECK(!f.scheduler.observe_wait(*process, owner, ticket, ThreadWaitReason::pipe_write, pipe));
+            auto older = ticket;
+            --older.generation;
+            CHECK(!f.scheduler.observe_wait(*process, owner, older, ThreadWaitReason::pipe_read, pipe));
+            barrier.arrive_and_wait();
+            barrier.arrive_and_wait();
+            f.run(pid);
+            f.scheduler.settle_wait_links(0);
+            std::array<std::byte, 1> out{};
+            CHECK(f.scheduler.read_pipe(pipe, out, true));
+            f.scheduler.put_prev(0);
+        }
+    }
+    writer.join();
+    housekeeping.join();
+    CHECK(stale.load() == 0 && pending.load() > 0);
+    for (const auto fd : created.value())
+    {
+        CHECK(f.scheduler.close_descriptor(resources, fd));
+    }
+    expect_clean_checks();
+    std::printf("wake_versus_observation rounds=%zu pending=%zu stale=0\n", rounds, pending.load());
+}
+
 // The AF_UNIX rights collection against a send (spec 4.13): one CPU passes
 // the read end of a pipe over a socket pair, another closes the receiving
 // socket and the passed descriptor, a third runs the collection. A right
@@ -1189,6 +1286,7 @@ int main()
     close_versus_pin_drop();
     two_thread_openat();
     pipe_no_lost_wake();
+    wake_versus_observation();
     unix_gc_versus_send();
     tty_commit_retry();
     ram_rename_versus_lookup();

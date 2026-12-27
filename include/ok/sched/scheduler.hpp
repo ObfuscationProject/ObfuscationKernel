@@ -1598,6 +1598,19 @@ public:
     void notify_cpus(u32 kicks);
     // Whether `ticket` is its thread's pending wait, read under its task lock.
     [[nodiscard]] bool wait_pending(WaitTicket ticket);
+    // How `ticket` stands while it is still `thread`'s latest wait: none while
+    // the thread is blocked on it for `reason` (and `key`), else how it was
+    // completed. No value: the wait was replaced, or the thread is parked for
+    // something else. A waker without the kernel lock changes these fields
+    // together under the task lock; read one by one they can show a wait
+    // completed in between as a stale one.
+    [[nodiscard]] std::optional<WaitCompletion> observe_wait(
+        const ProcessControlBlock& process,
+        const ThreadControlBlock& thread,
+        WaitTicket ticket,
+        ThreadWaitReason reason,
+        std::optional<u64> key = std::nullopt
+    ) const;
     // Sets the probe of a pending wait (spec 4.7 A5: a timed signal wait
     // reached its deadline) and queues the thread if it is parked.
     bool probe_wait(WaitTicket ticket);
