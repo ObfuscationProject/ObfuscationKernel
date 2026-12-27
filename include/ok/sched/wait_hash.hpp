@@ -31,14 +31,14 @@ struct WaitHashTicket
 {
     u32 thread{};
     u32 generation{};
-    u16 index{0xffff};
+    u32 index{invalid_thread_index};
     u32 owner{};
 
     [[nodiscard]] constexpr bool operator==(const WaitHashTicket&) const = default;
 };
 
 // `Lock` is the bucket lock: the ranked wait_hash spin lock in the kernel, a
-// real lock in the hosted race models. Pool slots are claimed with a word
+// real lock in the hosted race models. Pool slots are claimed with a byte
 // exchange and released with a store, so no lock guards the pool and i386
 // needs no compare-exchange.
 template <usize Buckets, usize Entries, RunQueueLock Lock>
@@ -242,12 +242,12 @@ private:
     {
         u64 key{};
         u64 sequence{};
-        std::atomic<u32> claimed{};
         u32 thread{}, generation{}, owner{};
-        u16 index{};
+        u32 index{};
         u16 next{none};       // Bucket list, under the bucket lock.
         u16 owner_next{none}; // The owner's chain, the owner's alone.
         u8 reason{};
+        std::atomic<u8> claimed{};
         bool linked{}; // Under the bucket lock.
     };
 

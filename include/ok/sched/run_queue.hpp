@@ -23,7 +23,7 @@ struct ThreadRef
     [[nodiscard]] constexpr bool operator==(const ThreadRef&) const = default;
 };
 
-inline constexpr u16 invalid_thread_index = 0xffff;
+inline constexpr u32 invalid_thread_index = ~u32{};
 
 // A thread named by its fixed TCB slot (process slot * 8 + thread slot) and
 // its id. Slots never move and tids are never reused (they stay below 2^30),
@@ -31,7 +31,7 @@ inline constexpr u16 invalid_thread_index = 0xffff;
 // Placement records carry handles, never PCB/TCB addresses.
 struct ThreadHandle
 {
-    u16 index{invalid_thread_index};
+    u32 index{invalid_thread_index};
     u32 tid{};
     // A run-queue entry's enqueue number (ThreadControlBlock::queue_sequence
     // when it was pushed); not part of the thread's identity.

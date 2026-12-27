@@ -46,7 +46,7 @@ constexpr u16 none = 0xffff;
 
 WaitHashTicket ticket(u64 thread, u64 generation = 1)
 {
-    return {static_cast<u32>(thread), static_cast<u32>(generation), static_cast<u16>(thread)};
+    return {static_cast<u32>(thread), static_cast<u32>(generation), static_cast<u32>(thread)};
 }
 
 void expect_clean_checks()
@@ -221,7 +221,7 @@ struct Fixture
         return *scheduler.find_thread(pid, pid);
     }
 
-    u16 index(ProcessId pid)
+    u32 index(ProcessId pid)
     {
         return scheduler.find(pid)->thread_index(thread(pid));
     }

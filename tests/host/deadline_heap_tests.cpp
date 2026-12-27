@@ -68,7 +68,7 @@ void heap_against_model()
     usize pops = 0, moves = 0;
     for (usize operation = 0; operation < 200000; ++operation)
     {
-        const auto key = static_cast<u16>(random() % deadline_keys);
+        const auto key = static_cast<u32>(random() % deadline_keys);
         const u64 deadline = random() % 5000;
         switch (random() % 4)
         {
@@ -110,8 +110,8 @@ void heap_against_model()
             u64 lowest = never;
             for (usize k = 0; k < deadline_keys; ++k)
             {
-                CHECK(heap->contains(static_cast<u16>(k)) == model[k].has_value());
-                CHECK(heap->when(static_cast<u16>(k)) == (model[k] ? *model[k] : never));
+                CHECK(heap->contains(static_cast<u32>(k)) == model[k].has_value());
+                CHECK(heap->when(static_cast<u32>(k)) == (model[k] ? *model[k] : never));
                 present += model[k].has_value();
                 if (model[k] && *model[k] < lowest)
                 {
@@ -142,18 +142,41 @@ void heap_against_model()
 // present key moves it and never grows the heap; out-of-range keys are refused.
 void heap_capacity()
 {
+    auto wide = std::make_unique<DeadlineHeap<263168>>();
+    for (u32 key : {65534u, 65535u, 65536u, 262143u, 263167u})
+    {
+        CHECK(wide->set(key, key));
+        CHECK(wide->when(key) == key);
+        WaitRegistration registration;
+        auto ticket = registration.arm(1, 2, key);
+        CHECK(ticket && ticket.value().index == key);
+        auto stale = ticket.value();
+        stale.index ^= 65536;
+        CHECK(!registration.complete(stale, WaitCompletion::ready));
+        CHECK((ThreadHandle{key, 2}.valid()));
+    }
+    for (u32 key : {65534u, 65535u, 65536u, 262143u, 263167u})
+    {
+        CHECK(wide->pop_due(key) == key);
+    }
+    for (u32 key = 0; key < 263168; ++key)
+    {
+        CHECK(wide->set(key, key));
+    }
+    CHECK(wide->consistent() && wide->remove(263167) && wide->consistent());
+
     auto heap = std::make_unique<Heap>();
     for (usize key = 0; key < deadline_keys; ++key)
     {
-        CHECK(heap->set(static_cast<u16>(key), deadline_keys - key));
+        CHECK(heap->set(static_cast<u32>(key), deadline_keys - key));
     }
     CHECK(heap->size() == deadline_keys && heap->consistent() && heap->earliest() == 1);
     for (usize key = 0; key < deadline_keys; key += 3)
     {
-        CHECK(heap->set(static_cast<u16>(key), 10000 + key));
+        CHECK(heap->set(static_cast<u32>(key), 10000 + key));
     }
     CHECK(heap->size() == deadline_keys && heap->consistent());
-    CHECK(!heap->set(static_cast<u16>(deadline_keys), 1) && !heap->remove(static_cast<u16>(deadline_keys)));
+    CHECK(!heap->set(static_cast<u32>(deadline_keys), 1) && !heap->remove(static_cast<u32>(deadline_keys)));
     usize popped = 0;
     while (const auto key = heap->pop_due(never - 1))
     {
@@ -190,7 +213,7 @@ struct Fixture
         return *scheduler.find_thread(pid, pid);
     }
 
-    u16 key(ProcessId pid)
+    u32 key(ProcessId pid)
     {
         return scheduler.find(pid)->thread_index(thread(pid));
     }

@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <concepts>
+#include <memory>
 #include <optional>
 
 namespace ok::sched
@@ -22,7 +23,8 @@ namespace ok::sched
 inline constexpr usize max_processes = 64;
 inline constexpr usize max_threads_per_process = 8;
 inline constexpr usize max_thread_slots = max_processes * max_threads_per_process;
-static_assert(max_threads_per_process == 8, "the slot placement mirrors list eight initial words");
+inline constexpr u16 invalid_process_slot = 0xffff;
+static_assert(max_processes < invalid_process_slot);
 static_assert(max_thread_slots < invalid_thread_index);
 
 // A TCB slot: free (no record), embryo (being prepared by clone), live (a
@@ -85,9 +87,9 @@ struct ExitRequest
     u8 signal{};
 };
 
-[[nodiscard]] constexpr u16 thread_index(usize process_slot, usize thread_slot)
+[[nodiscard]] constexpr u32 thread_index(usize process_slot, usize thread_slot)
 {
-    return static_cast<u16>(process_slot * max_threads_per_process + thread_slot);
+    return static_cast<u32>(process_slot * max_threads_per_process + thread_slot);
 }
 
 // One process slot. `pid` (0 when free) and `lifecycle` are stored under the
@@ -115,12 +117,18 @@ struct BasicProcessSlot
     // the CPU running the thread and the run queue holding its one entry.
     // Stored under the task lock together with the TCB field; stealing and
     // the idle check load them without it (spec 3.4).
-    std::array<std::atomic<u32>, max_threads_per_process> on_cpu{
-        {no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word}
-    };
-    std::array<std::atomic<u32>, max_threads_per_process> queued_cpu{
-        {no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word}
-    };
+    std::array<std::atomic<u32>, max_threads_per_process> on_cpu{};
+    std::array<std::atomic<u32>, max_threads_per_process> queued_cpu{};
+
+    constexpr BasicProcessSlot()
+    {
+        for (usize i = 0; i < max_threads_per_process; ++i)
+        {
+            std::construct_at(&on_cpu[i], no_cpu_word);
+            std::construct_at(&queued_cpu[i], no_cpu_word);
+        }
+    }
+
     // RunFlag bits and the process affinity mask, mirrored under the task lock.
     std::atomic<u32> run_flags{0};
     std::atomic<u32> affinity{0xffff};

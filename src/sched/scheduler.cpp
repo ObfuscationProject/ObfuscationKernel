@@ -3890,7 +3890,7 @@ bool SchedulerState::watch_channel(WaitTicket ticket, ThreadWaitReason reason, u
     return link_wait(ticket, reason, key);
 }
 
-void SchedulerState::release_wait_links(u16 index)
+void SchedulerState::release_wait_links(u32 index)
 {
     if (index >= max_thread_slots)
     {
@@ -3913,7 +3913,7 @@ void SchedulerState::release_wait_links(u16 index)
     }
 }
 
-std::optional<WaitTicket> SchedulerState::pending_ticket(u16 index, u32 owner, u32 thread, u32 generation)
+std::optional<WaitTicket> SchedulerState::pending_ticket(u32 index, u32 owner, u32 thread, u32 generation)
 {
     if (index >= max_thread_slots)
     {
@@ -3974,7 +3974,7 @@ void SchedulerState::publish_earliest_locked()
     earliest_.store(deadlines_.earliest(), std::memory_order_release);
 }
 
-void SchedulerState::forget_wait_deadline_locked(u16 index)
+void SchedulerState::forget_wait_deadline_locked(u32 index)
 {
     if (index >= deadline_thread_keys)
     {
@@ -4042,7 +4042,7 @@ void SchedulerState::set_process_deadline(usize process_slot, u64 deadline)
     {
         return;
     }
-    const auto key = static_cast<u16>(deadline_thread_keys + process_slot);
+    const auto key = static_cast<u32>(deadline_thread_keys + process_slot);
     bool earlier;
     {
         const DeadlineLock::Guard guard{deadline_lock_};
@@ -4060,7 +4060,7 @@ void SchedulerState::set_process_deadline(usize process_slot, u64 deadline)
     wake_timer_owner(earlier);
 }
 
-u64 SchedulerState::deadline_of(u16 key)
+u64 SchedulerState::deadline_of(u32 key)
 {
     const DeadlineLock::Guard guard{deadline_lock_};
     return deadlines_.when(key);
@@ -4077,7 +4077,7 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
     {
         struct Due
         {
-            u16 key{};
+            u32 key{};
             DeadlineEntry entry{};
         };
 

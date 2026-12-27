@@ -646,10 +646,10 @@ public:
     }
 
     // A thread's ThreadHandle index (process slot * 8 + thread slot).
-    [[nodiscard]] u16 thread_index(const ThreadControlBlock& thread) const
+    [[nodiscard]] u32 thread_index(const ThreadControlBlock& thread) const
     {
         const auto slot = slot_of(thread);
-        return process_slot_ == invalid_thread_index || slot == max_threads_per_process
+        return process_slot_ == invalid_process_slot || slot == max_threads_per_process
                    ? invalid_thread_index
                    : sched::thread_index(process_slot_, slot);
     }
@@ -720,7 +720,7 @@ private:
         return std::nullopt;
     }
 
-    u16 process_slot_{invalid_thread_index};
+    u16 process_slot_{invalid_process_slot};
     std::array<ThreadControlBlock, max_threads_per_process> threads_{};
 };
 
@@ -783,7 +783,7 @@ struct WaitLinks
 // active wait's deadline) and one per process slot (its earliest timer).
 inline constexpr usize deadline_thread_keys = max_thread_slots;
 inline constexpr usize deadline_keys = max_thread_slots + max_processes;
-static_assert(deadline_keys == 576);
+static_assert(deadline_keys < ~u32{});
 using DeadlineLock = smp::RankedSpinLock<smp::LockRank::deadline>;
 // What a thread key does when it expires: complete the wait as timed out,
 // complete it as ready so that its owner re-evaluates (a wait without a
@@ -1635,7 +1635,7 @@ public:
         return earliest_.load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] u64 deadline_of(u16 key);
+    [[nodiscard]] u64 deadline_of(u32 key);
 
     [[nodiscard]] WaitChannels& wait_channels()
     {
@@ -1868,7 +1868,7 @@ public:
     [[nodiscard]] const ThreadControlBlock* thread_at(ThreadHandle handle) const;
 
     // The PCB of the slot a thread index falls in, whatever its lifecycle.
-    [[nodiscard]] ProcessControlBlock& slot_process(u16 index)
+    [[nodiscard]] ProcessControlBlock& slot_process(u32 index)
     {
         return slots_[index / max_threads_per_process].pcb;
     }
@@ -2394,15 +2394,15 @@ private:
     void occupy_locked(smp::CpuId cpu, ProcessSlot& slot, ThreadControlBlock& thread);
     // Caller holds the thread's task lock: its wait deadline goes (the
     // deadline lock nests above the task lock).
-    void forget_wait_deadline_locked(u16 index);
+    void forget_wait_deadline_locked(u32 index);
     // Links a pending wait of thread slot `index` on (reason, key) and records
     // the handle; on exhaustion the wait retries within a tick.
     bool link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 key);
-    void release_wait_links(u16 index);
+    void release_wait_links(u32 index);
     void publish_earliest_locked();
     [[nodiscard]] static ThreadControlBlock* pending_wait_locked(ProcessSlot& slot, WaitTicket ticket);
     // The full ticket of the pending wait a compact one names, if still pending.
-    [[nodiscard]] std::optional<WaitTicket> pending_ticket(u16 index, u32 owner, u32 thread, u32 generation);
+    [[nodiscard]] std::optional<WaitTicket> pending_ticket(u32 index, u32 owner, u32 thread, u32 generation);
     void count_wake(WakeSource source);
     [[nodiscard]] bool steal_eligible(ThreadHandle handle, smp::CpuId victim, smp::CpuId cpu) const;
     // The CPU 0 fallback of select_cpu admits a thread whose affinity names no configured CPU.

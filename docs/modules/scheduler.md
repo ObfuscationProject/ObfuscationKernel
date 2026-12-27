@@ -490,3 +490,10 @@ pipe continuation table can skip it when both read and write pools are
 empty. A pass over a single kind checks just that pool. The two Linux UDP
 passes share a pool. Populated indexes retain their full ownership checks.
 UDP change notifications still run for poll listeners.
+
+## Task indexes
+
+Thread handles, wait tickets, detached wakes and deadline keys use 32-bit
+slot indexes. The all-ones thread index denotes an external registration.
+Process slots have their own 16-bit sentinel. Timer keys follow all thread
+keys. Neither index determines the width of the CPU affinity mask.
