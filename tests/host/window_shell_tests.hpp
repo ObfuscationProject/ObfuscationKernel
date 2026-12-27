@@ -960,8 +960,45 @@ void stop_repeat()
     }
 }
 
+void candidate_barrier()
+{
+    Typing desk;
+    auto& s = desk.service;
+    auto& e = desk.engine;
+    desk.enable();
+    auto menu = toplevel(100, 50);
+    menu.kind = OK_WINDOW_KIND_CANDIDATE;
+    menu.field = desk.field.field;
+    desk.paint(e, desk.window(e, menu).value());
+    desk.press(30);
+    const auto first = desk.only(e, OK_WINDOW_EVENT_KEY).front().serial;
+    CHECK(desk.answer(first) && desk.only(desk.program, OK_WINDOW_EVENT_KEY).size() == 1);
+    desk.press(31);
+    desk.click(65, 95);
+    s.wheel(1, -2, 99);
+    desk.press(32);
+    for (auto event : desk.events(e))
+    {
+        CHECK(event.type == OK_WINDOW_EVENT_POINTER);
+    }
+    CHECK(desk.dispatched(first));
+    const auto offered = desk.events(e);
+    CHECK(offered.size() == 1 && offered[0].values[0] == 31);
+    CHECK(desk.answer(offered[0].serial) && desk.only(desk.program, OK_WINDOW_EVENT_KEY).size() == 1);
+    CHECK(!s.readable(e) && desk.dispatched(offered[0].serial));
+    const auto events = desk.events(e);
+    CHECK(events.size() == 4 && events[0].type == OK_WINDOW_EVENT_BUTTON && events[1].type == OK_WINDOW_EVENT_BUTTON);
+    CHECK(events[2].type == OK_WINDOW_EVENT_WHEEL && events[2].values[0] == 1 && events[2].values[1] == -2);
+    CHECK(events[2].values[2] == 3 && events[2].values[3] == 4 && events[3].values[0] == 32);
+    desk.click(65, 95);
+    CHECK(desk.operation(desk.program, OK_WINDOW_FIELD_END));
+    CHECK(desk.only(e, OK_WINDOW_EVENT_BUTTON).empty());
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    candidate_barrier();
     stop_repeat();
     release_fields();
     ordered_close();

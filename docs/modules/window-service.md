@@ -430,6 +430,10 @@ picture fails with EINVAL. On a resize drain new configurations and
 redraw. An old oversized picture is withdrawn immediately. The original
 preferred extent is retained for later growth.
 
+Candidate BUTTON and WHEEL records wait for KEY_DISPATCHED on every
+earlier press and precede the next offer. Motion alone is advisory.
+At most 64 actions can wait for one second. Overflow reports SYNC_LOST.
+Field termination discards pending and unread candidate actions.
 Bind pointer actions to the current candidate window and field. Sequence
 candidate edits on the same authenticated socket after earlier key
 decisions. Field end withdraws the candidate and sends DISMISSED to the

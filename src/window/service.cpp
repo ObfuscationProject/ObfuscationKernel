@@ -2498,6 +2498,21 @@ void Service::wheel(i32 up, i32 right, u32 milliseconds)
     {
         end_field(true);
     }
+    if (window == candidate_)
+    {
+        QueuedEvent event{};
+        event.window = window->number;
+        event.type = OK_WINDOW_EVENT_WHEEL;
+        event.milliseconds = milliseconds;
+        event.modifiers = modifiers(*window->connection->desktop);
+        event.x = up;
+        event.y = right;
+        // Wheels have no serial. Both offsets fit signed 16 bits on this output.
+        event.serial = static_cast<u16>(pointer_x_ - window->shown_x)
+                       | (static_cast<u32>(static_cast<u16>(pointer_y_ - window->shown_y)) << 16);
+        candidate_action(event);
+        return;
+    }
     constexpr i32 far = 1 << 20;
     window->wheel_up = bounded(i64{window->wheel_up} + up, -far, far);
     window->wheel_right = bounded(i64{window->wheel_right} + right, -far, far);
@@ -2598,6 +2613,11 @@ void Service::send(Window& window, const QueuedEvent& event)
     auto sent = event;
     sent.window = window.number;
     sent.modifiers = modifiers(*window.connection->desktop);
+    if (&window == candidate_ && sent.type == OK_WINDOW_EVENT_BUTTON)
+    {
+        candidate_action(sent);
+        return;
+    }
     queue(*window.connection, sent);
     notify(*window.connection);
 }
@@ -3490,7 +3510,15 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event_v2
             event.modifiers = queued.modifiers;
             event.flags = queued.cancelled ? OK_WINDOW_RELEASE_CANCELLED : 0;
             event.milliseconds = queued.milliseconds;
-            if (queued.type == OK_WINDOW_EVENT_FOCUS)
+            if (queued.type == OK_WINDOW_EVENT_WHEEL)
+            {
+                event.values[0] = queued.x;
+                event.values[1] = queued.y;
+                event.values[2] = static_cast<i16>(queued.serial);
+                event.values[3] = static_cast<i16>(queued.serial >> 16);
+                event.serial = 0;
+            }
+            else if (queued.type == OK_WINDOW_EVENT_FOCUS)
             {
                 event.values[0] = queued.on;
             }
@@ -3673,6 +3701,7 @@ void Service::remove_window(Window& target, Retired& retired)
         if (&window == candidate_)
         {
             candidate_ = nullptr;
+            action_count_ = 0;
         }
         if (!window.parent && window.kind != OK_WINDOW_KIND_CANDIDATE && visible(window))
         {

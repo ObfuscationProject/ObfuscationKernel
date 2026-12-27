@@ -224,6 +224,52 @@ void Service::offer_key()
     notify(method);
 }
 
+// The latest earlier press can still be waiting for its first offer.
+void Service::candidate_action(QueuedEvent event)
+{
+    auto& method = *candidate_->connection;
+    if (!key_count_ && !dispatch_)
+    {
+        queue(method, event);
+        notify(method);
+        check_method();
+        return;
+    }
+    if (action_count_ == actions_.size())
+    {
+        method.queue_lost = true;
+        end_field(true);
+        return;
+    }
+    u32 after = dispatch_;
+    for (u32 i = key_count_; i; --i)
+    {
+        const auto& key = intercepted_[(first_key_ + i - 1) % intercepted_.size()].event;
+        if (key.on)
+        {
+            after = key.serial;
+            break;
+        }
+    }
+    event.queued_ms = static_cast<u32>(milliseconds_);
+    actions_[(first_action_ + action_count_++) % actions_.size()] = {event, after};
+}
+
+void Service::dispatch_actions(u32 serial)
+{
+    while (action_count_ && actions_[first_action_].after == serial)
+    {
+        const auto& event = actions_[first_action_].event;
+        if (candidate_ && candidate_->number == event.window)
+        {
+            queue(*candidate_->connection, event);
+            notify(*candidate_->connection);
+        }
+        first_action_ = (first_action_ + 1) % actions_.size();
+        --action_count_;
+    }
+}
+
 void Service::stop_repeat(u32 serial)
 {
     QueuedEvent stop{};
@@ -358,6 +404,7 @@ Status Service::return_key(Connection& connection, const ok_window_return_key& r
         }
         dispatch_ = 0;
         decision_read_ = false;
+        dispatch_actions(request.serial);
         offer_key();
     }
     else
@@ -387,6 +434,7 @@ void Service::check_method()
     }
     const auto& owner = *focused_->connection;
     if (owner.queue_lost || owner.desktop->method->queue_lost
+        || (action_count_ && static_cast<u32>(milliseconds_) - actions_[first_action_].event.queued_ms >= 1000)
         || (key_count_ && static_cast<u32>(milliseconds_) - intercepted_[first_key_].event.queued_ms >= 1000))
     {
         end_field(!owner.queue_lost);
@@ -416,6 +464,7 @@ void Service::end_field(bool recover)
             down.route = Route::direct;
         }
     }
+    action_count_ = 0;
     dismiss_candidate();
     field_ = nullptr;
     dispatch_ = 0;
@@ -423,18 +472,9 @@ void Service::end_field(bool recover)
     decision_read_ = false;
     if (auto* method = owner.desktop->method)
     {
-        // Drop unread offers. Preserve independent pointer events.
-        u32 kept = 0;
-        for (u32 i = 0; i < method->queue_count; ++i)
-        {
-            const auto& item = method->queue[(method->queue_head + i) % OK_WINDOW_MAX_QUEUED];
-            if (item.type != OK_WINDOW_EVENT_KEY)
-            {
-                method->queue[(method->queue_head + kept++) % OK_WINDOW_MAX_QUEUED] = item;
-            }
-        }
+        // All ordered engine events belong to the retired field.
         method->pass = {};
-        method->queue_count = kept;
+        method->queue_count = 0;
         watch_queue(*method);
         field_changed(*method);
     }
@@ -499,6 +539,13 @@ void Service::dismiss_candidate()
     }
     auto& window = *candidate_;
     candidate_ = nullptr;
+    for (auto& down : pressed_)
+    {
+        if (down.window == window.number)
+        {
+            down.window = down.desktop = 0;
+        }
+    }
     if (window.shown && window.connection->desktop->number == shown_)
     {
         scene_changed();

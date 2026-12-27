@@ -625,6 +625,18 @@ private:
     bool decision_read_{};
     void offer_key();
     void stop_repeat(u32 serial);
+
+    struct CandidateAction
+    {
+        QueuedEvent event{};
+        u32 after{};
+    };
+
+    std::array<CandidateAction, OK_WINDOW_MAX_INTERCEPTED> actions_{};
+    u32 first_action_{};
+    u32 action_count_{};
+    void candidate_action(QueuedEvent event);
+    void dispatch_actions(u32 serial);
     void revoke_method(Desktop& desktop, Retired& retired);
     void field_changed(Connection& connection);
     void end_field(bool recover);
