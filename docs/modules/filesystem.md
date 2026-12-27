@@ -29,6 +29,12 @@ paths, resolving `..` and rejecting cross-mount rename/link operations. Boot
 root selection explicitly rebinds the kernel service cwd to the selected root;
 ordinary covered directory handles remain unreachable by pathname.
 
+Native string arguments, including both rename paths and unlink, use
+checked copies bounded by the current page and the remaining 256-byte
+capacity. A refused range is retried in smaller pieces. A terminator ends
+the walk before the next page. The Linux open adapter has its own bytewise
+copy in the SDK.
+
 An exclusive create of an ordinary leaf uses the no-follow creation walk
 after reserving the descriptor. Special components, trailing separators and
 deferred creation retain the preliminary lookup. Rename shares the retained
