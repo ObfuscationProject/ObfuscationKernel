@@ -517,6 +517,10 @@ per lock hold. All due process keys fit in one service pass before timer
 rearm, including when more than 256 timers remain continuously due. The
 signal gate serializes process timer reviews, indexed by nonempty words.
 
+Orphan reaping visits only departed parentless slots other than init.
+Exit, reparenting and autoreap detach update the bitmap. A failed reap
+remains pending until the slot is successfully retired.
+
 ## Admission
 
 The logical limit is 1,024 processes with eight TCBs each, or 8,192 thread

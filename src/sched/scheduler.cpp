@@ -3459,6 +3459,7 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
         }
         slot->lifecycle.store(static_cast<u32>(ProcessLifecycle::zombie), std::memory_order_release);
     }
+    track_orphan(*process);
     // A zombie keeps no channel entry and no timer deadline.
     for (const auto& thread : process->thread_records())
     {
@@ -3538,6 +3539,7 @@ Status SchedulerState::begin_process_exit(ProcessId pid)
         auto* child = find(child_pid);
         const bool to_init = init && child->execution() == ProcessExecution::user_process;
         child->set_parent(to_init ? user_init_pid : 0);
+        track_orphan(*child);
         if (to_init)
         {
             static_cast<void>(init->append_child(child_pid));
@@ -3634,6 +3636,7 @@ Status SchedulerState::reparent_children(ProcessId from, ProcessId to)
         // The old parent's selectors may no longer match any child.
         wake_job_waiters(*process);
         process->set_parent(to);
+        track_orphan(*process);
         if (target != nullptr)
         {
             static_cast<void>(target->add_child(child));
@@ -3707,6 +3710,7 @@ Status SchedulerState::reap_process(ProcessId pid)
     }
     // The process released its external resources. Its slot is freed now,
     // or by the last unpin; the PCB stays in place until reallocation.
+    orphans_.set(slot->number, false);
     release_process_slot(*slot);
     return Status::success();
 }
@@ -3798,14 +3802,16 @@ Status SchedulerState::detach_completed_child_to_reaper(ProcessId parent, Proces
         return status;
     }
     process->set_parent(0);
+    track_orphan(*process);
     return Status::success();
 }
 
 Status SchedulerState::reap_orphans_checked(OrphanReapProgress& progress)
 {
     progress = {};
-    for (auto slot_index : occupied_slots())
+    for (auto slot_index : orphans_.indices())
     {
+        ++progress.examined;
         auto& slot = slots_[slot_index];
         if (!slot.visible())
         {
@@ -3832,7 +3838,7 @@ Status SchedulerState::reap_orphans_checked(OrphanReapProgress& progress)
 usize SchedulerState::reap_orphans()
 {
     usize reaped = 0;
-    for (auto slot_index : occupied_slots())
+    for (auto slot_index : orphans_.indices())
     {
         auto& slot = slots_[slot_index];
         if (!slot.visible())

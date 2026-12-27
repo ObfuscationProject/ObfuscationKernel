@@ -387,8 +387,27 @@ void checked_reap_failures_and_legacy_behavior()
     }
 }
 
+void pending_orphans()
+{
+    Fixture f;
+    const auto parent = f.process(), child = f.child(parent);
+    for (usize i = 0; i < 300; ++i)
+    {
+        static_cast<void>(f.process());
+    }
+    f.finish(child);
+    OrphanReapProgress progress;
+    CHECK(f.scheduler.reap_orphans_checked(progress) && progress.examined == 0);
+    CHECK(f.scheduler.reparent_children(parent, 0));
+    CHECK(f.scheduler.reap_orphans_checked(progress) && progress.examined == 1 && progress.reaped == 1);
+    f.finish(parent);
+    CHECK(f.scheduler.reap_process(parent));
+    CHECK(f.scheduler.reap_orphans_checked(progress) && progress.examined == 0);
+}
+
 int main()
 {
+    pending_orphans();
     detach_lifetime_and_waiters();
     signal_status_and_completed_state();
     detach_rejection_matrix();

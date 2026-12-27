@@ -87,6 +87,7 @@ struct OrphanReapProgress
     usize reaped{};
     ProcessId failed_pid{};
     bool failed_after_erase{};
+    usize examined{};
 };
 
 enum class ProcessState : u8
@@ -2703,6 +2704,16 @@ private:
     Status allocate_block(ProcessSlot& slot, ProcessId pid, std::string_view name);
     void release_block(u16 slot, ProcessControlBlock* block);
     TaskDirectory directory_{};
+    TaskBits<max_processes> orphans_{};
+
+    void track_orphan(const ProcessControlBlock& process)
+    {
+        orphans_.set(
+            process.process_slot(),
+            process.pid() != user_init_pid && !process.parent_pid() && process.departed()
+        );
+    }
+
     TaskBits<max_processes> staged_forks_{};
 
     [[nodiscard]] ProcessIndices occupied_slots() const
