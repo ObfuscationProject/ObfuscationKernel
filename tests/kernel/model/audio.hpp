@@ -134,6 +134,10 @@ public:
         {
             flags |= position_uncertain;
         }
+        if (xrun_on_stop)
+        {
+            flags |= position_underrun;
+        }
         last_discard = discard;
         clear();
         return {};
@@ -162,7 +166,7 @@ public:
 
     Format format{playback_format};
     bool configured{}, running{}, blocked{}, lost{}, last_discard{}, oversize{};
-    bool consume_on_stop{}, consume_on_submit{}, uncertain_on_stop{};
+    bool xrun_on_stop{}, consume_on_stop{}, consume_on_submit{}, uncertain_on_stop{};
     bool fail_configure{}, fail_start{}, fail_submit{}, fail_stop{}, fail_reset{};
     u32 head{}, depth{}, held{}, pending{}, stops{}, resets{}, flags{};
     u64 timestamp{}, submitted{}, completed{};
@@ -189,10 +193,21 @@ inline Status check_playback()
             return Status::fault("playback model prefill");
         }
     }
-    if (!service.start(owner) || !device.consume() || !device.consume() || !service.service() || !service.writable()
+    if (!service.start(owner) || !device.take() || !service.service() || service.progress().completed
+        || service.writable())
+    {
+        return Status::fault("playback model unpublished completion");
+    }
+    device.uncertain_on_stop = device.xrun_on_stop = true;
+    if (!device.publish() || !device.consume() || !service.service() || !service.writable() || !device.take()
         || !service.change_session(2, false) || device.depth || !device.last_discard)
     {
         return Status::fault("playback model completion and revoke");
+    }
+    const auto progress = service.progress();
+    if (!progress.uncertain || progress.completed != 2 * period_frames || progress.discarded || progress.underruns != 1)
+    {
+        return Status::fault("playback model stop position and XRUN");
     }
     return service.shutdown();
 }

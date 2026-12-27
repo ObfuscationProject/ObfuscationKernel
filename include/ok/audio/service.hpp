@@ -281,7 +281,7 @@ public:
                 {
                     if (state_ == State::running && status.code() == StatusCode::broken_pipe)
                     {
-                        auto stopped = missed_refill();
+                        auto stopped = stop(State::xrun, true);
                         return stopped ? status : stopped;
                     }
                     if (status.code() != StatusCode::would_block)
@@ -439,22 +439,13 @@ public:
         {
             return lose();
         }
-        if (underrun)
+        if (underrun || missed || (!queued_ && state_ == State::running))
         {
-            ++progress_.underruns;
-            return stop(State::xrun, true);
-        }
-        if (missed)
-        {
-            return missed_refill();
+            return stop(State::xrun, true, underrun);
         }
         if (!queued_ && state_ == State::draining)
         {
             return stop(State::configured, false);
-        }
-        if (!queued_ && state_ == State::running)
-        {
-            return missed_refill();
         }
         return {};
     }
@@ -465,12 +456,6 @@ private:
     {
         auto status = service();
         return state_ == State::xrun ? Status::broken_pipe() : status;
-    }
-
-    Status missed_refill()
-    {
-        ++progress_.missed_refills;
-        return stop(State::xrun, true);
     }
 
     [[nodiscard]] bool streaming() const
@@ -499,7 +484,7 @@ private:
         slots_ = {};
     }
 
-    Status stop(State next, bool discard)
+    Status stop(State next, bool discard, bool underrun = false)
     {
         if (streaming())
         {
@@ -516,6 +501,19 @@ private:
                 || (uncertain && (!discard || state_ == State::prepared || final == queued_ * period_frames)))
             {
                 return lose();
+            }
+            // The event queue can catch up after the last TX snapshot.
+            if (underrun || (position.flags & position_underrun))
+            {
+                ++progress_.underruns;
+                if (!discard)
+                {
+                    next = State::xrun;
+                }
+            }
+            else if (next == State::xrun)
+            {
+                ++progress_.missed_refills;
             }
             // A returned buffer alone does not distinguish played from discarded.
             progress_.uncertain = uncertain;

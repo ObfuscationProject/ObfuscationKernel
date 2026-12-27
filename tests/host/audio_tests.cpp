@@ -223,6 +223,43 @@ void stop_position()
     }
 }
 
+void terminal_xrun()
+{
+    for (unsigned path = 0; path < 5; ++path)
+    {
+        Fixture f;
+        f.run();
+        auto& d = f.device;
+        d.xrun_on_stop = true;
+        if (path != 1)
+        {
+            assert(f.s.drain(f.owner));
+        }
+        if (path == 2 || path == 3)
+        {
+            assert(d.post({d.tokens[0], 0, path == 2 ? Outcome::underrun : Outcome::missed_refill}));
+        }
+        while (d.depth > (path == 4 ? 1U : 0U))
+        {
+            assert(d.consume());
+        }
+        if (path == 4)
+        {
+            d.uncertain_on_stop = true;
+            assert(f.s.drop(f.owner) && f.s.state() == State::configured && f.s.progress().uncertain);
+        }
+        else
+        {
+            assert(f.s.service() && f.s.state() == State::xrun);
+            assert(f.s.progress().completed == target * period_frames && f.write().code() == StatusCode::broken_pipe);
+        }
+        assert(f.s.progress().underruns == 1 && !f.s.progress().missed_refills && d.stops == 1);
+        d.xrun_on_stop = false;
+        assert(f.s.prepare(f.owner) && !d.flags && f.s.service() && f.s.state() == State::prepared);
+        assert(f.s.drop(f.owner) && f.s.progress().underruns == 1);
+    }
+}
+
 void terminal_batches()
 {
     for (unsigned fault = 0; fault < 4; ++fault)
@@ -512,6 +549,7 @@ int main()
     transitions();
     running_progress();
     stop_position();
+    terminal_xrun();
     terminal_batches();
     failures();
     publication_boundary();
