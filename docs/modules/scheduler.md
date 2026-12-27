@@ -347,6 +347,9 @@ matching waiters of that parent. Explicit reparenting wakes the former
 parent's matching waiters to recheck eligibility. Both explicit transfer
 and adoption by init notify the new parent of a departed child or a
 pending stop or continue report. This check uses the stored lifecycle
-without scanning live threads. The waiting thread retains its original
+without scanning live threads. Native adoption and completion use the
+same lifecycle checks. Under the kernel and signal gates they validate
+the named parent thread or select the lowest live native TID under
+that process's task lock. The waiting thread retains its original
 selector for restart and status checks. A second waiter in the same parent
 may need to recheck after a sibling consumes the report.

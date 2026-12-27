@@ -8,6 +8,9 @@
 // kernel lock, and the housekeeping turn's exclusion. Host threads stand in for
 // CPUs; no AP starts, no IPI is sent and no guest runs (scope=model).
 #include "../../src/user/runtime/step_lock.hpp"
+#include "../../src/user/signals/child_exit_lifecycle.hpp"
+#include "../../src/user/signals/process_pending.hpp"
+#include "ok/abi/linux_native.hpp"
 #include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/kernel_lock.hpp"
 #include "race_coverage.hpp"
@@ -185,6 +188,90 @@ struct ModelHost
 };
 
 static_assert(QuiesceHost<ModelHost>);
+
+// The signal gate does not exclude a pick on another CPU.
+void native_adoption_versus_pick()
+{
+    using namespace user::native;
+    using Life = ChildExitLifecycle<abi::linux_user::configured_native_profile()>;
+
+    struct Owner
+    {
+        ProcessId pid{};
+        u64 epoch{1};
+        ProcessPendingSignals<Life::Actions::max_signal, 32> shared{};
+        ChildExitLineage lineage{};
+    };
+
+    Fixture f;
+    auto& s = f.scheduler;
+    f.context.mode = arch::PrivilegeMode::user;
+    auto init = s.create_init_process(f.context);
+    CHECK(init);
+    f.thread(init.value()).native_active = true;
+    CHECK(s.set_cpu_affinity(init.value(), 2));
+    CHECK(s.set_runnable(init.value()));
+    const auto parent = f.process();
+    CHECK(s.activate(parent));
+    CHECK(s.set_cpu_affinity(parent, 2));
+    const auto child = s.fork_process(parent);
+    CHECK(child);
+    f.thread(child.value()).native_active = true;
+    std::array<Owner, 3> owners{};
+    owners[0].pid = init.value();
+    owners[1].pid = parent;
+    owners[2].pid = child.value();
+    owners[2].lineage = {parent, 1, parent, {}};
+    for (auto& owner : owners)
+    {
+        CHECK(owner.shared.reset({owner.pid, owner.pid, owner.epoch}));
+    }
+    auto lookup = [&](ProcessId id) -> Owner*
+    {
+        for (auto& owner : owners)
+        {
+            if (owner.pid == id)
+            {
+                return &owner;
+            }
+        }
+        return nullptr;
+    };
+    std::atomic<unsigned> picks{};
+    std::atomic<bool> done{};
+    std::thread runner(
+        [&]
+        {
+            const smp::ScopedHostedCpu hosted{1};
+            while (!done.load(std::memory_order_relaxed))
+            {
+                if (auto pick = s.pick(1))
+                {
+                    picks.fetch_or(pick->ref.pid == child.value() ? 1u : 2u, std::memory_order_relaxed);
+                    s.put_prev(1);
+                }
+            }
+        }
+    );
+    for (unsigned i = 0; picks.load(std::memory_order_relaxed) != 3; ++i)
+    {
+        CHECK(i < 1000000);
+        std::this_thread::yield();
+    }
+    Life::Adoption adoption{};
+    for (unsigned i = 0; i < 128; ++i)
+    {
+        CHECK(Life::prepare_adoption(s, parent, lookup, adoption));
+        CHECK(adoption.to_tid == init.value() && adoption.live_children.size() == 1);
+    }
+    CHECK(s.reparent_children(parent, init.value()));
+    CHECK(Life::commit_adoption(s, adoption, lookup));
+    CHECK(s.process_group_orphaned(parent));
+    done.store(true, std::memory_order_relaxed);
+    runner.join();
+    CHECK(owners[2].lineage.parent_tid == init.value());
+    expect_clean_checks();
+}
 
 Scheduler* frozen_scheduler{};
 
@@ -1263,7 +1350,8 @@ void stop_continue_versus_wake()
 // those, for repeating one under a pinned or loaded host.
 int main(int argc, char** argv)
 {
-    constexpr std::array<std::pair<std::string_view, void (*)()>, 8> models{{
+    constexpr std::array<std::pair<std::string_view, void (*)()>, 9> models{{
+        {"native_adoption_versus_pick", native_adoption_versus_pick},
         {"exec_quiesces_user_siblings", exec_quiesces_user_siblings},
         {"exec_quiesces_free_siblings", exec_quiesces_free_siblings},
         {"housekeeping_token_exclusion", housekeeping_token_exclusion},

@@ -19,8 +19,10 @@ Status SchedulerState::stop_process(ProcessId pid, u8 signal)
 {
     auto *process = find(pid);
     if (!process) return Status::not_found("process not found");
-    if (process->state() == ProcessState::zombie || process->state() == ProcessState::exited)
+    if (process->departed())
+    {
         return Status::already_exists("process has already exited");
+    }
     if (!signal) return Status::invalid_argument("stop requires a signal");
     if (process->job_.stopped) return Status::success();
     u32 kick = 0;
@@ -85,10 +87,22 @@ void SchedulerState::consume_job_report(ProcessId pid, bool stop)
 }
 bool SchedulerState::process_group_orphaned(ProcessId group, ProcessId ignored) const
 {
-    return job_group_orphaned(processes(), group, ignored, user_init_pid, [](const ProcessControlBlock &process) {
-        return JobMember{process.pid(), process.parent_pid(), process.process_group_id(), process.session_id(),
-                         process.state() != ProcessState::zombie && process.state() != ProcessState::exited};
-    });
+    return job_group_orphaned(
+        processes(),
+        group,
+        ignored,
+        user_init_pid,
+        [](const ProcessControlBlock& process)
+        {
+            return JobMember{
+                process.pid(),
+                process.parent_pid(),
+                process.process_group_id(),
+                process.session_id(),
+                !process.departed()
+            };
+        }
+    );
 }
 u16 SchedulerState::stopped_processes() const
 {

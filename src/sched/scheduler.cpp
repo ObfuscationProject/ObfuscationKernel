@@ -1441,6 +1441,21 @@ void SchedulerState::settle_park(smp::CpuId cpu, WaitClass wait_class, bool prob
     }
 }
 
+ThreadId SchedulerState::live_native_tid(const ProcessControlBlock& process, ThreadId requested)
+{
+    TaskHold hold{task_slot(process)};
+    ThreadId selected{};
+    for (const auto& thread : process.live_threads())
+    {
+        if (thread.native_active && thread.state != ProcessState::exited && (!requested || thread.tid == requested)
+            && (!selected || thread.tid < selected))
+        {
+            selected = thread.tid;
+        }
+    }
+    return selected;
+}
+
 SchedulerState::WaitSnapshot SchedulerState::wait_snapshot(
     const ProcessControlBlock& process,
     const ThreadControlBlock& thread

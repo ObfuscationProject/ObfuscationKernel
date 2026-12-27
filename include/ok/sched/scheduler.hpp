@@ -1682,6 +1682,8 @@ public:
     // Sets the probe of a pending wait (spec 4.7 A5: a timed signal wait
     // reached its deadline) and queues a parked owner. Signal generators also kick an armed owner.
     bool probe_wait(WaitTicket ticket, bool kick_owner = false);
+    // Under the kernel and signal gates, select a live native TID (lowest if unnamed).
+    [[nodiscard]] ThreadId live_native_tid(const ProcessControlBlock& process, ThreadId requested = 0);
     [[nodiscard]] ThreadControlBlock* find_thread(ProcessId pid, ThreadId tid);
     [[nodiscard]] ThreadControlBlock* current_thread();
     // Spec 4.3 A2: unlinks the channel's entries a batch at a time under the
