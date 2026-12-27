@@ -353,9 +353,12 @@ void fast_retransmit_and_recovery()
     CHECK(hole.fields.sequence == base + 3 * 536 && hole.payload[0] == data[2144 + 3 * 536]);
     // The full ACK ends recovery with the window at the threshold.
     const u32 high = c.snapshot().send_next;
+    // Another partial ACK and the full ACK arrive before output.
+    input(c, ack(base + 4 * 536), 229);
     input(c, ack(high), 230);
     CHECK(!c.snapshot().recovering && c.snapshot().congestion_window <= flight_bytes / 2 + 536);
     CHECK(c.snapshot().congestion_window >= 536);
+    CHECK(seen(take(c, 230)).fields.sequence == high);
 }
 
 void timeout_goes_back()
@@ -1085,8 +1088,53 @@ void icmp_errors()
     CHECK(classify_icmp_error<Ipv4Family>(Icmp{icmpv4::echo_reply, 0, 0, {}, {}}).kind == K::none);
 }
 
+void persist_recovery()
+{
+    Big c;
+    establish(c);
+    CHECK(c.write(pattern(4096)));
+    std::deque<Packet> store;
+    CHECK(burst(c, 101, store).size() == 4);
+    for (int i = 0; i < 3; ++i)
+    {
+        input(c, ack(iss + 1), 102);
+    }
+    CHECK(c.snapshot().recovering);
+    take(c, 102);
+    input(c, ack(iss + 1, 0), 103);
+    input(c, ack(iss + 537, 80), 104);
+    auto resumed = burst(c, 104, store);
+    CHECK(resumed.size() == 1 && resumed.front().payload.size() == 80);
+    CHECK(resumed.front().fields.sequence == iss + 537 && !c.snapshot().recovering);
+    CHECK(c.snapshot().retransmit_deadline == 104 + c.snapshot().rto_ms);
+    input(c, ack(iss + 537, 20), 105);
+    CHECK(seen(take(c, c.snapshot().retransmit_deadline)).payload.size() == 20);
+
+    // Only the first 80 bytes have rejoined the flight when credit grows.
+    Big r;
+    establish(r);
+    CHECK(r.write(pattern(4096)));
+    CHECK(burst(r, 101, store).size() == 4);
+    input(r, ack(iss + 1, 0), 102);
+    input(r, ack(iss + 1, 80), 103);
+    CHECK(seen(take(r, 103)).payload.size() == 80);
+    for (int i = 0; i < 4; ++i)
+    {
+        input(r, ack(iss + 1, 1200), 104);
+    }
+    CHECK(r.snapshot().recovering);
+    u32 cursor = iss + 1;
+    for (auto packet : burst(r, 104, store))
+    {
+        CHECK(packet.fields.sequence == cursor);
+        cursor += packet.payload.size();
+    }
+    CHECK(cursor == iss + 1201);
+}
+
 int main()
 {
+    persist_recovery();
     acknowledgments();
     wrapped_copy();
     slow_start_and_peer_window();

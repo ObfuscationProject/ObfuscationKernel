@@ -166,12 +166,12 @@ Layers:
 
   | State and event | Action |
   |---|---|
-  | Window closed with queued or outstanding data or FIN | Wait one RTO. Preserve the highest sequence sent. |
+  | Window closed with queued or outstanding data or FIN | End fast recovery and wait one RTO. Preserve the highest sequence sent. |
   | Deadline, data available | Probe with one byte at SND.UNA. Extend SND.MAX only, keeping the reply sequence acceptable. |
   | Deadline, only FIN left | Send an empty probe one sequence number back. |
   | Probe submitted | Double the interval up to 60 s. Count only submitted retries. |
   | Answer without room | Clear unanswered retries and retain backoff. |
-  | Room again | Disarm persist. Resume at the first unaccepted byte or FIN and start a fresh RTO on submission. |
+  | Room again | Disarm persist. Resume within current credit at the first unaccepted byte or FIN and start a fresh RTO on submission. |
   | Silence after eight retries | Report timeout or the saved soft error. |
 
 - TCP releases an implicit binding if listen or connect fails before

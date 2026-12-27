@@ -872,7 +872,7 @@ public:
             if (limit < peer_mss_)
             {
                 peer_mss_ = limit;
-                retransmit_head_ = sending() && rtx_.persist == Persist::off;
+                retransmit_head_ = sending() && outstanding() && rtx_.persist == Persist::off;
             }
             return true;
         }
@@ -1313,6 +1313,13 @@ private:
         if (previous == Persist::off && state == Persist::waiting)
         {
             // A shrinking window can cover an earlier flight. Preserve SND.MAX.
+            // Resumption owns the whole flight, including any recovery hole.
+            if (recovery_)
+            {
+                cc_.exit_recovery(snd_max_ - snd_una_, segment());
+                recovery_ = false;
+            }
+            dupacks_ = 0;
             snd_nxt_ = snd_una_;
             rtt_timing_ = retransmit_head_ = false;
             rtx_ = {true, deadline(now, rto_), 0, false, state, rto_};
@@ -1348,10 +1355,10 @@ private:
         }
     }
 
-    // The first unacknowledged segment: queued bytes from SND.UNA, or the FIN alone.
+    // SND.MAX can include an earlier flight. Retry only the live one.
     bool head(Plan& next)
     {
-        const usize data = min(min(tx_size_, usize{snd_max_ - snd_una_}), segment());
+        const usize data = min(sent_data(), min(segment(), peer_window_));
         if (data)
         {
             next.payload = data;
@@ -1359,7 +1366,7 @@ private:
             next.fields.flags = tcp_ack | tcp_psh;
             return true;
         }
-        if (fin_sent())
+        if (fin_in_flight())
         {
             next.fields.flags = tcp_fin | tcp_ack;
             return true;
@@ -1602,6 +1609,8 @@ private:
             peer_window_ -= min(peer_window_, ack - snd_una_);
         }
         snd_una_ = ack;
+        // A queued fast retransmission belonged to the old head.
+        retransmit_head_ = false;
         correction_.reset();
         if (before(snd_nxt_, snd_una_))
         {
@@ -1625,7 +1634,7 @@ private:
             else
             {
                 cc_.partial(static_cast<u32>(released), segment());
-                retransmit_head_ = true;
+                retransmit_head_ = outstanding() != 0;
             }
         }
         else if (released)
@@ -1633,7 +1642,7 @@ private:
             cc_.acknowledged(static_cast<u32>(released), segment());
         }
         rtx_.retries = 0;
-        if (snd_una_ == snd_max_)
+        if (snd_una_ == snd_max_ || (!outstanding() && rtx_.persist == Persist::off))
         {
             rtx_ = {};
         }
