@@ -2206,14 +2206,8 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     if (!lock.held() && scheduler.earliest_deadline() <= now)
     {
         // Expire thread tickets even while another CPU holds the BKL.
-        // Zero stays due even for a timer service with an earlier clock sample.
         const SignalHold signals;
-        std::array<u16, sched::max_processes> processes;
-        const auto due = scheduler.expire_deadlines(now, processes);
-        for (usize i = 0; i < due; ++i)
-        {
-            scheduler.set_process_deadline(processes[i], 0);
-        }
+        scheduler.expire_wait_deadlines(now);
     }
     bool due = cpu == 0 || scheduler.earliest_deadline() <= now;
 #if defined(OK_STEP_SIGNALS)

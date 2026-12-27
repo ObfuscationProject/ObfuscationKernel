@@ -512,10 +512,12 @@ Steals consider only queued work and apply the destination's affinity rules.
 Wait link heads and deadline nodes belong to their TCB. Channel entries use
 a free list and retain the bounded pool's timed retry on exhaustion.
 
-Deadline service snapshots the active count and detaches at most 32 records
-per lock hold. All due process keys fit in one service pass before timer
-rearm, including when more than 256 timers remain continuously due. The
-signal gate serializes process timer reviews, indexed by nonempty words.
+Deadline service detaches up to 32 keys per lock hold and 256 per pass.
+It alternates due threads and timers, taking the oldest due entry in each
+tree. Reinserted timers join the tail even at deadline zero. Both minima
+contribute to the published deadline. The pre-lock pass expires only thread
+tickets, leaving all timer slots for the locked pass. The signal gate
+serializes timer reviews, indexed by nonempty words.
 
 Orphan reaping visits only departed parentless slots other than init.
 Exit, reparenting and autoreap detach update the bitmap. A failed reap

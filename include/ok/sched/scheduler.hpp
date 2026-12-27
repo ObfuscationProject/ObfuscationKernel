@@ -1691,12 +1691,19 @@ public:
     bool arm_wait_deadline(WaitTicket ticket, u64 deadline, DeadlineAction action = DeadlineAction::timeout);
     // A process slot's earliest timer expiry; DeadlineHeap::never removes it.
     void set_process_deadline(usize process_slot, u64 deadline);
-    // Expires every due deadline (spec 4.6): thread keys complete, probe or
-    // retry their wait here; due process slots are written to `processes`
-    // for the caller's timer service. It has room for every process key, so
-    // none waits behind keys that are due on every step. Returns how many
-    // it wrote.
-    usize expire_deadlines(u64 now, std::span<u16, max_processes> processes);
+    // A pass shares this budget between waiting threads and process timers.
+    static constexpr usize expiry_budget = 256;
+
+    usize expire_deadlines(u64 now, std::span<u16, max_processes> processes)
+    {
+        return expire_batch(now, processes);
+    }
+
+    // Without the kernel lock only thread tickets can be serviced.
+    void expire_wait_deadlines(u64 now)
+    {
+        static_cast<void>(expire_batch(now, {}));
+    }
 
     // The earliest armed deadline, loaded without the lock.
     [[nodiscard]] u64 earliest_deadline() const
@@ -2761,12 +2768,15 @@ private:
     // Deadlines (spec 4.6): the heap, the wait each thread key belongs to,
     // and the earliest deadline for lock-free checks.
     DeadlineLock deadline_lock_{};
-    DeadlineTree deadlines_{};
+    DeadlineTree deadlines_{}, timer_deadlines_{};
+    usize expire_batch(u64 now, std::span<u16> processes);
     std::array<DeadlineTree::Node, max_processes> timers_{};
 
     u64 first_deadline() const
     {
-        return deadlines_.root() ? deadlines_.root()->minimum : ~u64{};
+        const auto thread = deadlines_.root() ? deadlines_.root()->minimum : ~u64{};
+        const auto timer = timer_deadlines_.root() ? timer_deadlines_.root()->minimum : ~u64{};
+        return thread < timer ? thread : timer;
     }
 
     ThreadControlBlock& indexed_thread(u32 index)

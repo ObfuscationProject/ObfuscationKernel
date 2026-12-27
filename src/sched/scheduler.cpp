@@ -4186,11 +4186,11 @@ void SchedulerState::set_process_deadline(usize process_slot, u64 deadline)
         earlier = deadline < first_deadline();
         if (deadline == DeadlineHeap<deadline_keys>::never)
         {
-            deadlines_.remove(timers_[process_slot]);
+            timer_deadlines_.remove(timers_[process_slot]);
         }
         else
         {
-            deadlines_.set(timers_[process_slot], {key}, deadline);
+            timer_deadlines_.set(timers_[process_slot], {key}, deadline);
         }
         publish_earliest_locked();
     }
@@ -4220,7 +4220,7 @@ u64 SchedulerState::deadline_of(u32 key)
     return node.height ? node.key : ~u64{};
 }
 
-usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> processes)
+usize SchedulerState::expire_batch(u64 now, std::span<u16> processes)
 {
     // Every process key fits in `processes`: a key popped here is set again
     // only by the caller's service, after this call.
@@ -4230,7 +4230,11 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
     usize budget;
     {
         const DeadlineLock::Guard guard{deadline_lock_};
-        budget = deadlines_.size();
+        budget = deadlines_.size() + (processes.empty() ? 0 : timer_deadlines_.size());
+        if (budget > expiry_budget)
+        {
+            budget = expiry_budget;
+        }
         if (now > deadline_clock_)
         {
             deadline_clock_ = now;
@@ -4251,22 +4255,24 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
             const DeadlineLock::Guard guard{deadline_lock_};
             while (budget && count < due.size())
             {
-                if (first_deadline() > now)
-                {
-                    break;
-                }
-                const auto when = first_deadline();
-                auto* key = deadlines_.first(when);
+                // Oldest due first within each tree. A rearmed zero timer
+                // joins the tail, behind ordinary expirations.
+                const bool thread = deadlines_.root() && deadlines_.root()->minimum <= now;
+                const bool timer =
+                    !processes.empty() && timer_deadlines_.root() && timer_deadlines_.root()->minimum <= now;
+                auto& tree = timer && (!thread || count % 2) ? timer_deadlines_ : deadlines_;
+                auto* key = tree.first(now);
                 if (!key)
                 {
                     break;
                 }
+                const auto when = key->key;
                 if (when != 0 && now - when > late)
                 {
                     late = now - when;
                 }
                 due[count] = {key->value.key, key->value};
-                deadlines_.remove(*key);
+                tree.remove(*key);
                 --budget;
                 ++count;
             }

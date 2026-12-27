@@ -409,6 +409,19 @@ void scheduler_actions()
 // more than one batch of due keys expire in one call.
 void scheduler_process_keys()
 {
+    {
+        Fixture many;
+        const smp::ScopedHostedCpu cpu{0};
+        for (usize i = 0; i < 300; ++i)
+        {
+            const auto ticket = many.park(many.process());
+            CHECK(many.scheduler.arm_wait_deadline(ticket, 10));
+        }
+        CHECK(many.expire(10) == 0 && many.scheduler.earliest_deadline() == 10);
+        CHECK(many.scheduler.wakes(WakeSource::timer) == 256);
+        CHECK(many.expire(10) == 0 && many.scheduler.earliest_deadline() == never);
+        CHECK(many.scheduler.wakes(WakeSource::timer) == 300);
+    }
     Fixture f;
     const smp::ScopedHostedCpu cpu{0};
     for (usize slot = 0; slot < 8; ++slot)
@@ -424,7 +437,7 @@ void scheduler_process_keys()
     CHECK(due[0] == 0 && due[1] == 1 && due[2] == 2 && due[3] == 3);
     CHECK(f.scheduler.earliest_deadline() == 104);
     CHECK(f.scheduler.expire_deadlines(1000, due) == 4 && f.scheduler.earliest_deadline() == never);
-    // Forty parked waits due at once: one call expires them all (8 batches of 32).
+    // Multiple lock batches in a single pass.
     std::vector<ProcessId> pids;
     for (usize i = 0; i < 40; ++i)
     {
@@ -446,36 +459,30 @@ void scheduler_process_keys()
         CHECK(f.thread(pid).wait_registration.completion() == WaitCompletion::timeout);
     }
     CHECK(smp::evidence_max(&smp::EvidenceCpu::deadline_late_max_us) == 5000);
-    // Keys due on every step (0: a timer awaiting its signal's dequeue) on
-    // all but one process slot: the last slot's ordinary expiry is handed out
-    // in the same call, not deferred behind them, and the 0 keys record no
-    // lateness (they would claim the whole uptime).
+    // Continuous zero timers must not starve a later, nonzero expiration.
     for (usize slot = 0; slot + 1 < max_processes; ++slot)
     {
         f.scheduler.set_process_deadline(slot, 0);
     }
-    f.scheduler.set_process_deadline(max_processes - 1, 3'000'000'000);
-    for (usize round = 0; round < 3; ++round)
+    constexpr u64 now = 3'000'000'000;
+    f.scheduler.set_process_deadline(max_processes - 1, now);
+    std::array<bool, max_processes> seen{};
+    for (usize round = 0; round < 4; ++round)
     {
-        std::array<u16, max_processes> due{};
-        CHECK(
-            f.scheduler.expire_deadlines(3'000'000'000 + round, due) == (round == 0 ? max_processes : max_processes - 1)
-        );
-        std::sort(due.begin(), due.begin() + (round == 0 ? max_processes : max_processes - 1));
-        for (usize slot = 0; slot + 1 < max_processes; ++slot)
+        f.scheduler.expire_wait_deadlines(now);
+        CHECK(f.scheduler.earliest_deadline() == 0);
+        CHECK(f.scheduler.expire_deadlines(now, due) == 256);
+        for (usize i = 0; i < 256; ++i)
         {
-            CHECK(due[slot] == slot);
-        }
-        if (round == 0)
-        {
-            CHECK(due[max_processes - 1] == max_processes - 1);
-        }
-        // The caller's service sets them again; the timer slot has expired.
-        for (usize slot = 0; slot + 1 < max_processes; ++slot)
-        {
-            f.scheduler.set_process_deadline(slot, 0);
+            CHECK(!seen[due[i]]);
+            seen[due[i]] = true;
+            if (due[i] + 1u < max_processes)
+            {
+                f.scheduler.set_process_deadline(due[i], 0);
+            }
         }
     }
+    CHECK(seen.back());
     CHECK(smp::evidence_max(&smp::EvidenceCpu::deadline_late_max_us) == 5000);
     for (usize slot = 0; slot < max_processes; ++slot)
     {
