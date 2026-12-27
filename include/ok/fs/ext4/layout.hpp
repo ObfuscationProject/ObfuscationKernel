@@ -353,7 +353,9 @@ private:
     Result<Node*> create_active(std::string_view name, const InitialNodeAttributes& attributes, bool retained);
     Status create_symlink_active(std::string_view name, std::string_view target, u32 uid, u32 gid);
     Status link_active(std::string_view name, Node& target);
-    Status rename_active(
+    template <typename Action>
+    auto name_operation(Action action, bool retained = false) -> decltype(action());
+    Result<bool> rename_active(
         std::string_view old_name,
         Node& new_parent,
         std::string_view new_name,

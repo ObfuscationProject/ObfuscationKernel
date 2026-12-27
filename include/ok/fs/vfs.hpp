@@ -220,6 +220,31 @@ class FilePageCache;
 struct ResolveContext;
 struct RenameCheck;
 
+// Direct calls and mounts through different VFS instances share this gate.
+OK_KERNEL_STATE smp::SharedGate<smp::LockRank::ram_names> name_gate OK_KERNEL_STATE_INIT({});
+
+class NameCommit final
+{
+public:
+    NameCommit() = default;
+    NameCommit(const NameCommit&) = delete;
+    NameCommit& operator=(const NameCommit&) = delete;
+
+    ~NameCommit()
+    {
+        if (shared_ && status)
+        {
+            name_gate.leave_shared();
+        }
+    }
+
+private:
+    const bool shared_ = !name_gate.owned_exclusive_by_current_cpu();
+
+public:
+    const Status status = shared_ ? name_gate.enter_shared() : Status::success();
+};
+
 // Internal topology checks must not be reported as directory access events.
 enum class DirectoryReadIntent : u8
 {
@@ -394,8 +419,8 @@ public:
         return Status::unsupported("rename unavailable");
     }
 
-    // Verify both entries and parent permissions in the commit. Only RAM
-    // conflicts can ask the VFS to retry under the RAM name gate.
+    // False requests a fresh walk before any effect. Every name change
+    // in a retrying provider must take NameCommit before provider locks.
     virtual Result<bool> rename_checked(std::string_view, Node&, std::string_view, const RenameCheck&)
     {
         return Status::unsupported("provider cannot verify rename");

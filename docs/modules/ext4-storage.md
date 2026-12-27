@@ -93,7 +93,11 @@ The filesystem operation gate serializes namespace mutation. A VFS rename
 compares the retained source and destination with the directory entries
 under this gate, including an absent destination, and checks parent access
 and sticky ownership again. The mounted metadata provider does this under
-update admission. A changed entry can cause refusal before any write.
+update admission. A changed entry returns a conflict before any write.
+The VFS repeats the walk and checks. Both providers take the shared name
+gate before admitting any name change, including direct calls. The fifth
+attempt holds it exclusively from lookup through commit. Admission and
+cleanup failures remain errors.
 If a multi-write rename or link fails after changing metadata, the mount is
 quarantined and a later sync cannot mark it clean. Quarantine detects failure
 without providing rollback or power-loss atomicity.
@@ -234,6 +238,9 @@ from two CPUs, a waiter marked SPINNING, busy only on same-CPU reentry, a
 release deferred to another CPU's operation, and the `fs_provider` rank. It also
 runs the VFS/ext4 callback lock control and release integration tests. Each is
 built with and without `OK_LOCK_DEBUG`; `--tsan` runs them under ThreadSanitizer.
+`test_ext4_mounted_rename.py --clean-image IMAGE` checks name changes through the
+mounted metadata provider, with `e2fsck` on the result; the image comes from
+`make_clean_ext4_fixture.py`.
 
 The separate OS `scripts/test_persistent_ext4.py` boots a real Virtio disk,
 loads `/init` and applications from ext4, writes a note, renames files/directories and creates hard links through native

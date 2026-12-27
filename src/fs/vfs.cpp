@@ -193,31 +193,6 @@ Status ram_component(std::string_view name, const char* invalid)
 
 namespace
 {
-// A RAM tree can also be reached through another VFS's mount.
-constinit smp::SharedGate<smp::LockRank::ram_names> ram_names;
-
-class NameCommit final
-{
-public:
-    NameCommit() = default;
-    NameCommit(const NameCommit&) = delete;
-    NameCommit& operator=(const NameCommit&) = delete;
-
-    ~NameCommit()
-    {
-        if (shared_ && status)
-        {
-            ram_names.leave_shared();
-        }
-    }
-
-private:
-    const bool shared_ = !ram_names.owned_exclusive_by_current_cpu();
-
-public:
-    const Status status = shared_ ? ram_names.enter_shared() : Status::success();
-};
-
 template <typename Operation>
 Status retry_name(Operation attempt)
 {
@@ -231,14 +206,14 @@ Status retry_name(Operation attempt)
         }
     }
     // Exclude other commits from the next lookup through the change.
-    if (auto status = ram_names.enter_exclusive(); !status)
+    if (auto status = name_gate.enter_exclusive(); !status)
     {
         return status;
     }
     bool changed = false;
     const auto status = attempt(changed);
-    ram_names.leave_exclusive();
-    return status && changed ? Status::fault("RAM name changed under exclusive gate") : status;
+    name_gate.leave_exclusive();
+    return status && changed ? Status::fault("name changed under exclusive gate") : status;
 }
 
 // The owning VFS's ram_topology lock for a scope (spec 4.13): taken before

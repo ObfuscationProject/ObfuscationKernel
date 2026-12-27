@@ -12,6 +12,7 @@
 #include "ok/core/module_loader.hpp"
 #include "ok/core/module_services.hpp"
 #include "ok/display/device.hpp"
+#include "ok/fs/vfs.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/lock.hpp"
 
@@ -238,6 +239,7 @@ namespace
     OK_MODULE_EXPORT(smp::lock_violation_handler);
     OK_MODULE_EXPORT(smp::cpu_modes);
     OK_MODULE_EXPORT(smp::spin_service);
+    OK_MODULE_EXPORT(fs::name_gate);
     OK_MODULE_EXPORT(smp::lock_stat_cpus);
     OK_MODULE_EXPORT(smp::check_cpus);
 #if defined(OK_LOCK_DEBUG)

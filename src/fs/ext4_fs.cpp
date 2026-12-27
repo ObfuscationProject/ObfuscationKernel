@@ -361,49 +361,49 @@ Result<Node*> Ext4Node::lookup_child_retained(std::string_view name)
     return fs_->operation(this, [&] { return lookup_active(name, true, false); }, false, true);
 }
 
-Result<Node*> Ext4Node::create_child(std::string_view name, const InitialNodeAttributes& attributes)
+template <typename Action>
+auto Ext4Node::name_operation(Action action, bool retained) -> decltype(action())
 {
     if (!fs_)
     {
         return Status::not_found("ext4 node has no owner");
     }
-    return fs_->operation(this, [&] { return create_active(name, attributes, false); });
+    // A device callback cannot wait for a lower-ranked name gate.
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
+    }
+    return fs_->operation(this, action, false, retained);
+}
+
+Result<Node*> Ext4Node::create_child(std::string_view name, const InitialNodeAttributes& attributes)
+{
+    return name_operation([&] { return create_active(name, attributes, false); });
 }
 
 Result<Node*> Ext4Node::create_child_retained(std::string_view name, const InitialNodeAttributes& attributes)
 {
-    if (!fs_)
-    {
-        return Status::not_found("ext4 node has no owner");
-    }
-    return fs_->operation(this, [&] { return create_active(name, attributes, true); }, false, true);
+    return name_operation([&] { return create_active(name, attributes, true); }, true);
 }
 
 Status Ext4Node::create_symlink(std::string_view name, std::string_view target, u32 uid, u32 gid)
 {
-    if (!fs_)
-    {
-        return Status::not_found("ext4 node has no owner");
-    }
-    return fs_->operation(this, [&] { return create_symlink_active(name, target, uid, gid); });
+    return name_operation([&] { return create_symlink_active(name, target, uid, gid); });
 }
 
 Status Ext4Node::link(std::string_view name, Node& target)
 {
-    if (!fs_)
-    {
-        return Status::not_found("ext4 node has no owner");
-    }
-    return fs_->operation(this, [&] { return link_active(name, target); });
+    return name_operation([&] { return link_active(name, target); });
 }
 
 Status Ext4Node::rename(std::string_view old_name, Node& target, std::string_view new_name)
 {
-    if (!fs_)
-    {
-        return Status::not_found("ext4 node has no owner");
-    }
-    return fs_->operation(this, [&] { return rename_active(old_name, target, new_name); });
+    return name_operation([&] { return rename_active(old_name, target, new_name); }).status();
 }
 
 Result<bool> Ext4Node::rename_checked(
@@ -413,12 +413,7 @@ Result<bool> Ext4Node::rename_checked(
     const RenameCheck& check
 )
 {
-    if (!fs_)
-    {
-        return Status::not_found("ext4 node has no owner");
-    }
-    auto status = fs_->operation(this, [&] { return rename_active(old_name, target, new_name, &check); });
-    return status ? Result<bool>{true} : Result<bool>{status};
+    return name_operation([&] { return rename_active(old_name, target, new_name, &check); });
 }
 
 Result<FixedString<96>> Ext4Node::directory_path(const Node& root) const
@@ -432,11 +427,7 @@ Result<FixedString<96>> Ext4Node::directory_path(const Node& root) const
 
 Status Ext4Node::remove(std::string_view name, bool directory)
 {
-    if (!fs_)
-    {
-        return Status::not_found("ext4 node has no owner");
-    }
-    return fs_->operation(this, [&] { return remove_active(name, directory); });
+    return name_operation([&] { return remove_active(name, directory); });
 }
 
 Status Ext4Node::chmod(u32 mode)
@@ -4475,7 +4466,7 @@ Status Ext4Node::link_active(std::string_view name, Node& target)
     return Status::success();
 }
 
-Status Ext4Node::rename_active(
+Result<bool> Ext4Node::rename_active(
     std::string_view old_name,
     Node& destination,
     std::string_view new_name,
@@ -4529,7 +4520,29 @@ Status Ext4Node::rename_active(
     auto source_number = fs_->child(ino_, from.value(), old_name);
     if (!source_number)
     {
+        if (check && source_number.status().code() == StatusCode::not_found)
+        {
+            return false;
+        }
         return source_number.status();
+    }
+    auto target_number = fs_->child(new_parent.ino_, to.value(), new_name);
+    if (!target_number && target_number.status().code() != StatusCode::not_found)
+    {
+        return target_number.status();
+    }
+    const bool same = target_number && target_number.value() == source_number.value();
+    Ext4FileSystem::Inode target{};
+    if (check)
+    {
+        const auto matches = [&](const Node& node, u32 number)
+        { return fs_->owns(node) && static_cast<const Ext4Node&>(node).ino_ == number; };
+        if (!matches(check->source, source_number.value())
+            || (target_number ? !check->target || !matches(*check->target, target_number.value())
+                              : check->target != nullptr))
+        {
+            return false;
+        }
     }
     if (source_number.value() == 2)
     {
@@ -4554,23 +4567,8 @@ Status Ext4Node::rename_active(
     {
         return fs_->io_status(corrupt());
     }
-    auto target_number = fs_->child(new_parent.ino_, to.value(), new_name);
-    if (!target_number && target_number.status().code() != StatusCode::not_found)
-    {
-        return target_number.status();
-    }
-    const bool same = target_number && target_number.value() == source_number.value();
-    Ext4FileSystem::Inode target{};
     if (check)
     {
-        const auto matches = [&](const Node& node, u32 number)
-        { return fs_->owns(node) && static_cast<const Ext4Node&>(node).ino_ == number; };
-        if (!matches(check->source, source_number.value())
-            || (target_number ? !check->target || !matches(*check->target, target_number.value())
-                              : check->target != nullptr))
-        {
-            return Status::busy("ext4 rename entry changed");
-        }
         const auto file = fs_->metadata(source.value());
         if (auto status = entry_access(check->from, fs_->metadata(from.value()), &file); !status)
         {
@@ -4596,7 +4594,7 @@ Status Ext4Node::rename_active(
     }
     if (same)
     {
-        return Status::success();
+        return true;
     }
     Ext4Node* victim = nullptr;
     if (target_number)
@@ -4819,7 +4817,7 @@ Status Ext4Node::rename_active(
         }
     }
     mutation.committed = true;
-    return Status::success();
+    return true;
 }
 
 Status Ext4Node::remove_active(std::string_view name, bool directory)

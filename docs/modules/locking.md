@@ -55,7 +55,7 @@ has them all.
 | 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
 | 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | per VFS | Mount table and mount crossing, exclusive for mount changes and archive import |
-| 15 | `ram_names` | B (shared gate) | 1 | Shared for RAM name commits, exclusive for the final attempt after four conflicts |
+| 15 | `ram_names` | B (shared gate) | 1 | Shared for RAM and ext4 name commits, exclusive for the final attempt after four conflicts |
 | 16 | `ofd_position` | B | per description | Offset and append mode across one offset-dependent I/O with its provider call |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | All chunks of a file write across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
@@ -162,16 +162,17 @@ across waits. Whole-file locks use the pinned description directly.
 Status flags use one atomic word, so a pipe caller takes no position
 lock into wait registration.
 
-**Names in the RAM file systems.** A path walk drops the topology and node
-locks between steps. Each attach, detach, move or hard link takes `ram_names`
-shared before `ram_topology` and the directory locks. After four changes of
-the checked entries, removal or rename takes `ram_names` exclusive before
-looking up the names a fifth time. The commit uses that hold. The same gate
-covers direct RAM renames and trees mounted through another VFS. Waiting
-writers hold off new readers and waiters serve interrupts. The bound is on
-attempts, not on waiting time.
+**Names in RAM and ext4.** The shared `name_gate` (rank `ram_names`) covers
+every name change, including direct node calls and trees mounted through
+another VFS. RAM takes it before `ram_topology` and the directory locks.
+Both ext4 providers take it before operation or update admission, including
+for creation and symlinks. After four conflicts the VFS takes the gate
+exclusive for the fifth walk through commit. That commit uses the existing
+hold. Other RAM and ext4 name changes can wait across device I/O. Waiting
+writers hold off new readers and waiters serve interrupts. Only the number
+of attempts is bounded.
 
-Under `ram_topology` and the locks of the directories being changed:
+In RAM, under `ram_topology` and the locks of the directories being changed:
 
 - `attach_child` refuses a removed parent and a name that exists. The creator
   holds a reference on the node before it has a name. Without one, another CPU
@@ -195,8 +196,9 @@ Under `ram_topology` and the locks of the directories being changed:
 A VFS rename calls `rename_checked` with the retained source, the retained
 target or its absence, and the callers' access contexts. A mounted RAM tree
 uses its owner's topology lock and reports a conflict to the outer VFS.
-Only RAM can request that retry. Other providers verify the entries and
-permissions under their own serialization or refuse the operation.
+Both ext4 providers also report changed entries before any mutation. The
+VFS repeats resolution and access checks on a conflict. Provider admission,
+I/O and cleanup errors end the operation.
 
 `openat` applies the same rule to device nodes whose slot is used again (ptys
 and module nodes): it takes the node's generation before the access check, and
@@ -440,6 +442,7 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | `scripts/test_kernel_work.py` | The BKL checks, the mode bits, the free-work evidence and the retry request |
 | `scripts/test_owed_wakes.py` | The owed-wake marks of the exact poll audit: a producer racing an auditor is never counted while its wake is owed, the same race without marks is, and a lost wake always is |
 | `scripts/test_ext4_gate_concurrency.py` | Provider gates under host-thread races |
+| `scripts/test_ext4_mounted_rename.py` | The mounted ext4 provider: conflicts, access and the name gate at the commit of a rename, creation or removal |
 | `scripts/test_linux_file_io_equivalence.py` | Free and BKL file paths on ten profiles, plus hosted races over offsets, descriptor replacement, append and status flags |
 | `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |
 | `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls |

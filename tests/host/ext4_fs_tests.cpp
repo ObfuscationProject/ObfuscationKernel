@@ -202,12 +202,14 @@ void namespace_mutations(fs::Node& root)
     CHECK(victim && victim->retain());
     CHECK(victim->write(0, bytes("victim")));
     const fs::ResolveContext user{.credentials = {1000, 1000}, .check_search = true};
-    CHECK(
-        left->rename_checked("source", *right, "victim", {*victim, victim, {}, {}}).status().code() == StatusCode::busy
-    );
-    CHECK(
-        left->rename_checked("source", *right, "victim", {*source, nullptr, {}, {}}).status().code() == StatusCode::busy
-    );
+    auto stale_source = left->rename_checked("source", *right, "victim", {*victim, victim, {}, {}});
+    CHECK(stale_source && !stale_source.value());
+    auto stale_target = left->rename_checked("source", *right, "victim", {*source, nullptr, {}, {}});
+    CHECK(stale_target && !stale_target.value());
+    auto gone_source = left->rename_checked("gone", *right, "victim", {*source, victim, {}, {}});
+    CHECK(gone_source && !gone_source.value());
+    auto gone_target = left->rename_checked("source", *right, "gone", {*source, victim, {}, {}});
+    CHECK(gone_target && !gone_target.value());
     CHECK(
         left->rename_checked("source", *right, "victim", {*source, victim, {}, user}).status().code()
         == StatusCode::denied
