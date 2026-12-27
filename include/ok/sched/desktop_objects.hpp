@@ -75,6 +75,14 @@ struct EpollRegistration
     EpollObject* owner{};
     EpollRegistration *reverse{}, **back{}, *collision{}, **bucket{};
     u16 index{}, previous{}, next{};
+    u64 order{};
+};
+
+struct EpollCursor
+{
+    u64 after{};
+    u16 last{0xffff};
+    bool more{};
 };
 
 struct EpollObject : private NonCopyable
@@ -93,6 +101,7 @@ struct EpollObject : private NonCopyable
     u32 generation{};
     usize count{};
     u16 head{none}, tail{none};
+    u64 sequence{};
     std::array<Page*, (max_epoll_entries + width - 1) / width> pages{};
     std::array<EpollRegistration*, 64> buckets{};
 
@@ -156,7 +165,18 @@ struct EpollObject : private NonCopyable
             page->free &= page->free - 1;
             auto& node = page->nodes[bit];
             auto& chain = bucket(entry.description, entry.fd);
-            node = {entry, this, reverse, &reverse, chain, &chain, static_cast<u16>(i * width + bit), tail, none};
+            node = {
+                entry,
+                this,
+                reverse,
+                &reverse,
+                chain,
+                &chain,
+                static_cast<u16>(i * width + bit),
+                tail,
+                none,
+                ++sequence
+            };
             if (chain)
             {
                 chain->bucket = &node.collision;

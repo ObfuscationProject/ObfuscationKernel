@@ -85,6 +85,9 @@ instance itself, or that would nest more than four deep, is `ELOOP`.
 Registrations live on demand-allocated pages with separate registration
 order, lookup by description and fd, and reverse links for final close.
 The wait scans eight entries at a time, including at each nesting level.
+Each batch continues after the last registration seen in insertion order.
+Deleting a registration or reusing its slot between batches leaves surviving
+entries in order. New registrations join the tail.
 
 ## epoll_wait
 

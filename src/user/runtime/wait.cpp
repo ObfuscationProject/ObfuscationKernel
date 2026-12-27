@@ -385,7 +385,7 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
         else if (handle.kind == sched::DesktopKind::epoll && depth < sched::max_epoll_nesting)
         {
             std::array<sched::EpollEntry, 8> entries{};
-            u16 cursor = sched::EpollObject::none;
+            sched::EpollCursor cursor{};
             do
             {
                 auto listed = scheduler.epoll_registrations(id, entries, &cursor);
@@ -405,7 +405,7 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
                         depth + 1
                     );
                 }
-            } while (cursor != sched::EpollObject::none);
+            } while (cursor.more);
         }
         else
         {
@@ -991,7 +991,7 @@ Result<u16> nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id)
     inner.epoll = true;
     inner.epoll_description = id;
     inner.nesting = static_cast<u8>(outer.nesting + 1);
-    u16 cursor = sched::EpollObject::none;
+    sched::EpollCursor cursor{};
     Result<u16> result{u16{0}};
     do
     {
@@ -1017,7 +1017,7 @@ Result<u16> nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id)
             result = static_cast<u16>(OK_POLLIN);
             break;
         }
-    } while (cursor != sched::EpollObject::none);
+    } while (cursor.more);
     sched::release_file_page(&page_pool, scratch);
     return result;
 }
@@ -1853,7 +1853,7 @@ static i64 begin_readiness_wait(
     };
     if (epoll)
     {
-        u16 cursor = sched::EpollObject::none;
+        sched::EpollCursor cursor{};
         do
         {
             std::array<sched::EpollEntry, 8> entries{};
@@ -1874,7 +1874,7 @@ static i64 begin_readiness_wait(
                 }
                 wait->registration(wait->count++, entries[i]);
             }
-        } while (cursor != sched::EpollObject::none);
+        } while (cursor.more);
     }
     if (!wait->reserve(request.size()))
     {

@@ -75,7 +75,7 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
     return Status::invalid_argument("unknown epoll_ctl operation");
 }
 
-Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output, u16* cursor) const
+Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output, EpollCursor* cursor) const
 {
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(epoll);
@@ -86,24 +86,39 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntr
         return Status::invalid_argument("epoll_wait descriptor is not an epoll instance");
     }
     usize count = 0;
-    auto at = cursor && *cursor != EpollObject::none ? *cursor : object->head;
-    while (at != EpollObject::none && count < output.size())
+    auto* node = object->at(object->head);
+    if (cursor && cursor->after)
     {
-        auto* node = object->at(at);
-        if (!node)
+        // A removed slot can already belong to an append.
+        auto* last = object->at(cursor->last);
+        if (last && last->order == cursor->after)
         {
-            at = EpollObject::none;
-            break;
+            node = object->at(last->next);
         }
+        else
+        {
+            while (node && node->order <= cursor->after)
+            {
+                node = object->at(node->next);
+            }
+        }
+    }
+    while (node && count < output.size())
+    {
         if (!node->entry.disabled)
         {
             output[count++] = node->entry;
         }
-        at = node->next;
+        if (cursor)
+        {
+            cursor->last = node->index;
+            cursor->after = node->order;
+        }
+        node = object->at(node->next);
     }
     if (cursor)
     {
-        *cursor = at;
+        cursor->more = node != nullptr;
     }
     return count;
 }

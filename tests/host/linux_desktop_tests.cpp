@@ -344,6 +344,38 @@ int main()
         "close purge"
     );
 
+    // A batch boundary survives deletion of either side and reuse of both slots.
+    for (bool reuse : {false, true})
+    {
+        auto& scheduler = kernel.scheduler();
+        for (i32 fd = 0; fd < 10; ++fd)
+        {
+            CHECK(scheduler.epoll_control(epoll_id, 1, writer, fd, D::epollout, fd));
+        }
+        std::array<sched::EpollEntry, 8> batch{};
+        sched::EpollCursor cursor{};
+        CHECK(scheduler.epoll_registrations(epoll_id, batch, &cursor).value() == 8);
+        CHECK(batch.back().fd == 7);
+        for (i32 fd : {7, 8})
+        {
+            CHECK(scheduler.epoll_control(epoll_id, 2, writer, fd, 0, 0));
+            if (reuse)
+            {
+                CHECK(scheduler.epoll_control(epoll_id, 1, writer, fd, D::epollout, fd + 10));
+            }
+        }
+        CHECK(scheduler.epoll_registrations(epoll_id, batch, &cursor).value() == (reuse ? 3u : 1u));
+        CHECK(batch[0].fd == 9);
+        CHECK(!reuse || (batch[1].data == 17 && batch[2].data == 18));
+        for (i32 fd = 0; fd < 10; ++fd)
+        {
+            if (reuse || (fd != 7 && fd != 8))
+            {
+                CHECK(scheduler.epoll_control(epoll_id, 2, writer, fd, 0, 0));
+            }
+        }
+    }
+
     if constexpr (sched::max_process_fds == 1024)
     {
         const auto refs = kernel.scheduler().open_description(writer)->references;
