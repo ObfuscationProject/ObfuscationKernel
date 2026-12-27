@@ -267,18 +267,19 @@ Status create_desktop(Connection& connection, const ModuleCall& call, uptr argum
     {
         return Status::no_memory("desktop index");
     }
-    if (auto status = run([&](Retired&) { return service.create_desktop(connection, record, *index); }); !status)
+    if (auto status = run([&](Retired&) { return service.reserve_desktop(connection, record); }); !status)
     {
         discard(index);
         return status;
     }
     const auto stored = store(call, argument, record);
-    if (!stored)
+    const auto finished =
+        run([&](Retired&) { return service.finish_desktop(connection, record.desktop, *index, stored.ok()); });
+    if (!finished)
     {
-        static_cast<void>(run([&](Retired& retired)
-                              { return service.end_desktop(connection, record.desktop, retired); }));
+        discard(index);
     }
-    return stored;
+    return stored ? finished : stored;
 }
 
 Status create_window(Connection& connection, const ModuleCall& call, uptr argument)

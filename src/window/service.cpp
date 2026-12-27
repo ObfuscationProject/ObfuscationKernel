@@ -804,6 +804,12 @@ Status Service::check_manager(const Connection& connection) const
 
 Status Service::create_desktop(const Connection& manager, ok_window_desktop& request, WindowIndex& index)
 {
+    const auto status = reserve_desktop(manager, request);
+    return status ? finish_desktop(manager, request.desktop, index, true) : status;
+}
+
+Status Service::reserve_desktop(const Connection& manager, ok_window_desktop& request)
+{
     if (auto status = check_manager(manager); !status)
     {
         return status;
@@ -817,30 +823,48 @@ Status Service::create_desktop(const Connection& manager, ok_window_desktop& req
     u32 same = 0;
     for (auto& desktop : desktops_)
     {
-        if (!desktop.number)
+        if (!desktop.number && !desktop.reserved)
         {
             slot = &desktop;
         }
-        same += desktop.number && desktop.greeter == greeter;
+        same += (desktop.number || desktop.reserved) && desktop.greeter == greeter;
     }
     // One slot is the greeter's, so its desktop always fits.
     if (same == (greeter ? 1 : OK_WINDOW_MAX_DESKTOPS - 1))
     {
         return greeter ? Status::busy("the greeter has a desktop") : Status::no_space("the desktops");
     }
-    do
+    if (last_desktop_ == ~u32{0})
     {
-        ++last_desktop_;
-    } while (!last_desktop_ || find_desktop(last_desktop_));
-    *slot = {};
-    slot->index = &index;
-    slot->number = last_desktop_;
+        return Status::no_space("desktop numbers");
+    }
+    slot->reserved = request.desktop = ++last_desktop_;
     slot->uid = request.uid;
     slot->greeter = greeter;
-    slot->work = {0, 0, screen_.width, screen_.height};
-    request.desktop = last_desktop_;
-    desktops_changed();
     return Status::success();
+}
+
+Status Service::finish_desktop(const Connection& manager, u32 number, WindowIndex& index, bool copied)
+{
+    for (auto& desktop : desktops_)
+    {
+        if (number && desktop.reserved == number)
+        {
+            const auto status = check_manager(manager);
+            if (!copied || !status)
+            {
+                desktop = {};
+                return copied ? status : Status::fault("desktop answer");
+            }
+            desktop.reserved = 0;
+            desktop.number = number;
+            desktop.index = &index;
+            desktop.work = {0, 0, screen_.width, screen_.height};
+            desktops_changed();
+            return Status::success();
+        }
+    }
+    return Status::no_device("desktop reservation");
 }
 
 Status Service::end_desktop(const Connection& manager, uptr number, Retired& retired)

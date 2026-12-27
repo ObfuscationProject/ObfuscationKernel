@@ -3743,8 +3743,14 @@ void through_the_node(Machine& machine)
     auto desktop = sized<ok_window_desktop>();
     desktop.uid = 1000;
     // An answer that cannot be stored leaves nothing behind.
-    stores_until_fault = 0;
-    CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == -OK_EFAULT);
+    during_copy = [&]
+    {
+        auto list = sized<ok_window_desktops>();
+        CHECK(!manager(OK_WINDOW_IOC_GET_DESKTOPS, list) && !list.count);
+        CHECK(manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, 1) == -OK_ENXIO);
+        stores_until_fault = 0;
+    };
+    CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == -OK_EFAULT && !manager.poll());
     CHECK(manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, 1) == -OK_ENXIO);
     CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == 0);
     CHECK(manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, desktop.desktop) == 0);

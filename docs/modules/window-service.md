@@ -102,8 +102,10 @@ Ordinary program files without private input retain their usual lifetime.
   destinations before taking anything. It then takes the events or scene once.
   If a thread removes write access during the copy, the call can return
   `EFAULT` and lose only that connection's answer. The node does not restore the
-  records. A lost scene answer requests a fresh scene. A failed desktop
-  reply requests destruction. A failed window reply cancels publication.
+  records. A lost scene answer requests a fresh scene. Desktop creation reserves a
+  slot and number privately, including the greeter limit. Publication
+  requires successful copyout and the same live manager. Failed desktop
+  and window replies cancel their reservations without notification.
   A new buffer stays private until the reply succeeds. A failed reply
   cancels the slot and charge.
 - **No log line** carries a title or an application id.

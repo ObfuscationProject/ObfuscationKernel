@@ -224,7 +224,8 @@ using WindowMask = std::array<u32, OK_WINDOW_MAX_DESKTOP_WINDOWS / 32>;
 
 struct Desktop
 {
-    u32 number{}; // 0: a free slot.
+    u32 number{}; // Zero until publication.
+    u32 reserved{};
     u32 uid{};
     u32 input_serial{};
     bool caps_lock{};
@@ -406,6 +407,8 @@ public:
     Status get_desktops(Connection& manager, ok_window_desktops& request);
     void activity(u64 nanoseconds);
     Status create_desktop(const Connection& manager, ok_window_desktop& request, WindowIndex& index);
+    Status reserve_desktop(const Connection& manager, ok_window_desktop& request);
+    Status finish_desktop(const Connection& manager, u32 number, WindowIndex& index, bool copied);
     Status end_desktop(const Connection& manager, uptr number, Retired& retired);
     Status show_desktop(const Connection& manager, uptr number);
     Status lock_desktop(const Connection& manager, uptr number, u64 nanoseconds);
