@@ -15,7 +15,9 @@ Sequence exhaustion is checked before object publication and never wraps.
 A bounded VFS-owned registry assigns major0/nonzero anonymous minor pairs to live
 provider instances. The internal `filesystem_identity()` token is only a lookup
 key; no exported number is derived from its address. Aliases of one provider share
-the device pair within that VFS; distinct registered providers differ. Registrations
+the device pair within that VFS. Distinct registered providers differ. The VFS
+publishes a new registration with the mount after validation and temporary
+reference cleanup succeed. Failed attempts consume no numbers. Registrations
 are retained for the entire VFS lifetime, including covered roots and retained
 paths/descriptions. The provider backing must outlive the VFS and all its retained
 references and must not be reconstructed at a registered address. Numbers are

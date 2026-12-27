@@ -1631,10 +1631,11 @@ Status VirtualFileSystem::mount_borrowed(std::string_view path, Node& root)
                     {
                         return status;
                     }
-                    // Capacity and nonwrapping identity admission precede namespace publication.
+                    // Stage admission before irreversible exposure. Only this operation can publish.
+                    auto identities = identities_;
                     if (const auto* provider = root.filesystem_identity())
                     {
-                        if (auto identity = identities_.admit(provider); !identity)
+                        if (auto identity = identities.admit(provider); !identity)
                         {
                             return identity.status();
                         }
@@ -1668,8 +1669,13 @@ Status VirtualFileSystem::mount_borrowed(std::string_view path, Node& root)
                     {
                         return status;
                     }
+                    if (auto status = resolved.value().retained->release(); !status)
+                    {
+                        return status;
+                    }
                     {
                         smp::ScopedSpinLock guard(lock_);
+                        identities_ = identities;
                         entry.root = &root;
                         entry.covered = covered;
                         entry.covered_mount_id = covered_mount_id;
@@ -1763,9 +1769,10 @@ Result<VfsMountHandle> VirtualFileSystem::mount_owned(std::string_view path, Mou
         {
             return status;
         }
+        auto identities = identities_;
         if (const auto* provider = node.value()->filesystem_identity())
         {
-            if (auto identity = identities_.admit(provider); !identity)
+            if (auto identity = identities.admit(provider); !identity)
             {
                 return identity.status();
             }
@@ -1776,6 +1783,7 @@ Result<VfsMountHandle> VirtualFileSystem::mount_owned(std::string_view path, Mou
         }
         {
             smp::ScopedSpinLock guard(lock_);
+            identities_ = identities;
             auto& entry = mounts_[index];
             entry.path = mount_path;
             entry.root = node.value();
