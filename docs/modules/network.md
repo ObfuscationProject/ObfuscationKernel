@@ -105,7 +105,9 @@ Layers:
   from the send ring, which retains the data until acknowledged.
 - Linux TCP reads, including vector and message receives, wait for bytes,
   EOF or an error. `MSG_WAITALL` asks for the full length. `MSG_PEEK` leaves
-  bytes queued and a peek stops at the receive window. Writes wait until
+  bytes queued and a peek stops at the receive window. If another reader
+  consumes bytes while a partial peek sleeps, the peek wakes and returns
+  the contiguous prefix already copied. Writes wait until
   all bytes are queued. `MSG_NOSIGNAL` suppresses SIGPIPE on EPIPE.
   `O_NONBLOCK` and `MSG_DONTWAIT` skip the wait. The vector limit is 64.
 - A blocking Linux accept or accept4 waits for a child. Only the winner

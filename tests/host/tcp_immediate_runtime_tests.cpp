@@ -1897,6 +1897,24 @@ void blocking_streams(Kernel& kernel)
             expect(invoke(kernel, group, 0, {child, payload_pointer, 4}) == 4);
         }
     }
+    for (usize arriving : {0, 2, 4})
+    {
+        deliver(0, 2);
+        invoke(kernel, group, 45, {child, payload_pointer, 4, 0x102}, true);
+        CHECK(poll_wait(group.pid)->transfer.done == 2);
+        std::array<std::byte, 4> competing{};
+        CHECK(service.read(accepted, competing).value() == 2);
+        if (arriving)
+        {
+            deliver(0, arriving);
+        }
+        resume(2);
+        expect(!std::memcmp(mock::memory.data() + 128, bytes.data(), 2));
+        if (arriving)
+        {
+            CHECK(service.read(accepted, competing).value() == arriving);
+        }
+    }
     // Fill the ring, reopen less than an MSS and peek through the refill.
     constexpr usize capacity = net::NativeTcpStreamService::Table::receive_bytes;
     constexpr uptr buffer = hw::user_begin + 4096;

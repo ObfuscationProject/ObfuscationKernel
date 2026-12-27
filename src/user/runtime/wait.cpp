@@ -678,8 +678,7 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
         {
             return usize{t.write_shutdown || ready.value().writable_bytes != 0};
         }
-        // PEEK leaves the prefix queued. Only new bytes can advance WAITALL.
-        return usize{t.eof || t.receive_buffered > (io.peek ? io.done : 0)};
+        return usize{t.eof || io.peek_displaced(t.receive_consumed) || t.receive_buffered > (io.peek ? io.done : 0)};
     }
     if (wait.tcp_endpoint.generation)
     {

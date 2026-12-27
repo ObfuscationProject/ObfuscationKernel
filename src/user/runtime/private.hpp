@@ -3612,6 +3612,14 @@ private:
                     return Status::io_error("TCP endpoint retired");
                 }
                 const auto& t = protocol.value().transport;
+                if (io.peek_displaced(t.receive_consumed))
+                {
+                    break; // The copied prefix belongs to the old head.
+                }
+                if (io.peek && !io.done)
+                {
+                    io.peek_head = t.receive_consumed;
+                }
                 const usize skipped = io.peek ? io.done : 0;
                 if (t.error_pending && (io.send || t.receive_buffered <= skipped))
                 {

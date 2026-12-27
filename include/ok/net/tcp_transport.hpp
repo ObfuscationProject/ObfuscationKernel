@@ -98,6 +98,7 @@ struct Snapshot
     bool recovering{};
     // The failure has not been reported yet (Linux sk_err is set).
     bool error_pending{};
+    u64 receive_consumed{};
 };
 
 // One executor owns this noncopyable control block. Input and write bytes are
@@ -160,7 +161,8 @@ public:
             out_of_order(),
             dupacks_,
             recovery_,
-            failure_ != Failure::none && !error_reported_
+            failure_ != Failure::none && !error_reported_,
+            receive_consumed_
         };
     }
 
@@ -567,6 +569,7 @@ private:
     {
         rx_head_ = (rx_head_ + count) % ReceiveCapacity;
         rx_size_ -= count;
+        receive_consumed_ += count;
         if (!eof_ && state_ != State::closed
             && (!can_delay_ack() || window() >= advertised_ + (ReceiveCapacity + 1) / 2))
         {
@@ -1736,6 +1739,7 @@ private:
     void reset_fields()
     {
         advertised_ = 0;
+        receive_consumed_ = 0;
         timed_.reset();
         ack_deadline_ = 0;
         persist_due_ = false;
@@ -1783,6 +1787,7 @@ private:
         challenge_deadline_{};
     std::optional<u64> timed_{};
     usize advertised_{};
+    u64 receive_consumed_{};
     u64 persist_deadline_{}, rtt_sent_at_{}, ack_deadline_{};
     bool persist_due_{};
     bool read_shutdown_{}, orphaned_{};
