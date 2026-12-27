@@ -184,8 +184,9 @@ kernel's input devices and the network link. A driver whose line is bound
 calls `drive_events()` once; its bottom half then posts the source and the
 loop consumes device input only after a post. A blocked network transmit
 backlog also triggers a TX completion check on an ordinary pass. This
-check neither consumes RX nor counts as a device event. A consumer that stops before the source is
-empty (a one-byte console step, the Ethernet receive budget) posts it again.
+check neither consumes RX nor counts as a device event. A consumer that
+stops before the source is empty (a one-byte console step, the Ethernet
+receive budget) posts it again.
 An undriven source, before the service starts or without a bound line, is
 polled on every pass. The UART receive rings are one
 `ConsoleRing` (`src/interrupt/console_ring.hpp`) on every profile: the
@@ -198,7 +199,10 @@ FIFO unmasks reception. Notifications follow lock release.
 another thread, a timer (every timeout), an interrupt-driven device event, or
 a polled device. Console reads, poll/select on the console or a socket, TCP
 waits and UDP receives made ready by device data take the source of that
-device's events (`event_wake_source()`); the scheduler counts ready and timed
+device's events (`event_wake_source()`). A UDP poll wake for transmit
+space retains the source of the change. A TX-only pass counts as a poll
+wake even on an IRQ-driven link. A pass serving a network post on that
+link counts as an interrupt wake. The scheduler counts ready and timed
 out waits by source. `OK_IRQ_EVENTS` reports each event source as
 `driven:posted:served:polled` and the wake counts. The driven flag is
 published with release ordering and read with acquire ordering. Reports

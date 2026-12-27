@@ -196,9 +196,9 @@ on main `ddbfe45`, ABI 77):
   virtio-pci devices are absent) drive the source with nothing to poll.
 - Network: the NIC's bottom half (ObfuscationOS `feat/irq-wait-time`) posts
   the network source after `drive_events()` at bind time. A pass without a
-  post (`net::LinkPass{device = false}`) leaves the TX ledger and the RX queue
-  alone and runs only closes, TCP timers and queued segments with the TX
-  credit it holds. The first pass, before the driver binds its line, polls.
+  post (`net::LinkPass{device = false}`) skips RX. It samples TX completions
+  if a datagram backlog remains blocked. Closes, timers and queued segments
+  still run. The first pass, before the driver binds its line, polls.
 - Block and RNG (ObfuscationOS): the bottom half also signals the waiting
   request, which rechecks the used ring only after its own line fired, not on
   ticks or other lines. With the line bound only the bottom half reads the
@@ -222,8 +222,9 @@ on main `ddbfe45`, ABI 77):
   wake. A console read woken by input, poll/select made ready by console
   input or socket data, a TCP wait made readable, writable or connected, and
   a UDP receive made ready by a queued datagram take the source of that
-  device's events: interrupt once it is driven, poll before. The scheduler
-  counts ready and timed-out waits by source.
+  device's events. A TX-only pass that frees a UDP FIFO place wakes a
+  blocked poll as `poll` even on a driven link. The scheduler counts ready
+  and timed-out waits by source.
 - `OK_IRQ_EVENTS scope=hardware console=D:P:S:Q input=… network=…
   wakes=thread:…,timer:…,interrupt:…,poll:…` gives, per source, driven (1/0),
   posts, served posts and polled passes.

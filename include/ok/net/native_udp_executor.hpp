@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/net/native_udp.hpp"
+#include "ok/sched/wait_registration.hpp"
 
 namespace ok::net
 {
@@ -75,6 +76,11 @@ public:
         return failure_;
     }
 
+    [[nodiscard]] sched::WakeSource readiness_source() const
+    {
+        return readiness_source_;
+    }
+
     [[nodiscard]] NativeUdpExecutorState state() const
     {
         return {
@@ -115,7 +121,13 @@ public:
     }
 
     // Shared credit counts free FIFO places. Only the Ethernet pump spends NIC credit.
-    Status observe_shared_link(usize credit, usize controls, u64 dropped, Status outcome = {})
+    Status observe_shared_link(
+        usize credit,
+        usize controls,
+        u64 dropped,
+        Status outcome = {},
+        sched::WakeSource source = sched::WakeSource::thread
+    )
     {
         if (!shared_link_)
         {
@@ -142,6 +154,8 @@ public:
         if (before.active != active_ || before.failed != !failure_.ok() || (!before.transmit_credit && credit_)
             || before.failure_cause != failure_cause_)
         {
+            // Notification can follow another pass with no readiness change.
+            readiness_source_ = source;
             if (!readiness_sequence_.advance())
             {
                 return failure_.ok() ? retire(Status::overflow("shared UDP readiness is exhausted")) : failure_;
@@ -287,6 +301,7 @@ private:
     usize head_{}, count_{}, credit_{};
     u64 dropped_control_{};
     bool active_{}, shared_link_{};
+    sched::WakeSource readiness_source_{sched::WakeSource::poll};
     NativeUdpReadinessSequence<> readiness_sequence_{};
 };
 

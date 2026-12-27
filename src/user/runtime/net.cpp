@@ -1784,7 +1784,7 @@ Status notify_udp_receives(Kernel& kernel)
     };
     // The UDP wake sites of poll (spec 4.3): each socket whose readiness
     // moved wakes its poll channel; a move of the executor's readiness
-    // (transmit credit, link failure) wakes every socket's.
+    // (transmit space, link failure) wakes every socket's.
     auto& scheduler = kernel.scheduler();
     const auto source = interrupt::event_wake_source(interrupt::EventSource::network);
     kernel.native_udp().take_changed(
@@ -1803,9 +1803,10 @@ Status notify_udp_receives(Kernel& kernel)
         {
             queue.notify(scheduler, evaluate);
         }
+        const auto executor_source = kernel.native_udp_executor().readiness_source();
         for (u32 slot = 1; slot <= udp_receive_queues.size(); ++slot)
         {
-            scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_poll_channel(slot), source);
+            scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_poll_channel(slot), executor_source);
         }
     }
     if (udp_receive_rescan)

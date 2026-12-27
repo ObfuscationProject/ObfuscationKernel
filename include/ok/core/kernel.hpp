@@ -555,7 +555,7 @@ private:
     net::TransmitBacklog<> transmit_backlog_{};
     // Under net_stack: offers the backlog to the NIC; true when it is empty.
     bool flush_transmit_backlog_locked();
-    Status publish_udp_admission(usize available);
+    Status publish_udp_admission(usize available, sched::WakeSource source = sched::WakeSource::thread);
     net::LinkProbe network_probe_;
     ModuleManager kernel_modules_;
     driver::DriverManager drivers_;

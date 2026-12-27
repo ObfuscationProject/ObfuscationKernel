@@ -994,18 +994,19 @@ Status Kernel::poll_network()
             }
         );
     }
-    const auto observed = publish_udp_admission(available);
+    const auto observed = publish_udp_admission(available, pass.device ? pass.source : sched::WakeSource::poll);
     return observed ? result : observed;
 }
 
-Status Kernel::publish_udp_admission(usize available)
+Status Kernel::publish_udp_admission(usize available, sched::WakeSource source)
 {
     const auto state = native_ethernet_executor_.state();
     const auto observed = native_udp_executor_.observe_shared_link(
         available,
         state.controls,
         state.dropped_control,
-        state.retired ? Status{state.cause, "common Ethernet link is retired"} : Status{}
+        state.retired ? Status{state.cause, "common Ethernet link is retired"} : Status{},
+        source
     );
     if (!observed)
     {

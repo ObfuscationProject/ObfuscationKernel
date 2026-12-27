@@ -2104,8 +2104,19 @@ void udp_backlog(Kernel& kernel)
         }
         extension.completed = 1;
         CHECK(kernel.poll_network() && kernel.transmit_backlog().size() == 3);
+        // A later pass with no readiness change must preserve the wake source.
+        if (!posted)
+        {
+            interrupt::post_event(interrupt::EventSource::network);
+            CHECK(kernel.poll_network());
+        }
+        const auto interrupts = kernel.scheduler().wakes(sched::WakeSource::interrupt);
+        const auto polls = kernel.scheduler().wakes(sched::WakeSource::poll);
         CHECK(native::notify_udp_receives(kernel));
         expect(thread->wait_registration.completion() == sched::WaitCompletion::ready);
+        expect(thread->wait_registration.source() == (posted ? sched::WakeSource::interrupt : sched::WakeSource::poll));
+        expect(kernel.scheduler().wakes(sched::WakeSource::interrupt) == interrupts + posted);
+        expect(kernel.scheduler().wakes(sched::WakeSource::poll) == polls + !posted);
         // A second TX sample sees no descriptor before the waiter resumes.
         CHECK(kernel.poll_network() && !kernel.native_ethernet_executor().state().credit);
         mock::entry_trap = {hw::TrapKind::timer};
