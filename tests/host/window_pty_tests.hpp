@@ -51,7 +51,6 @@ struct PtyDesk
         CHECK(!program(OK_WINDOW_IOC_CREATE_BUFFER, buffer));
         auto show_root = show(root.window, buffer.buffer);
         CHECK(!program(OK_WINDOW_IOC_PRESENT, show_root));
-        field.version = OK_WINDOW_PTY_FIELD_VERSION;
         field.window = root.window;
         field.caret = {12, 10, 1, 16};
         drain(program);
@@ -169,7 +168,7 @@ void pty_fields(Machine& machine)
     d.drain(d.program);
     d.mode(d.line);
     auto bad = d.field;
-    bad.version++;
+    bad.reserved++;
     CHECK(d.program(OK_WINDOW_IOC_BEGIN_PTY_FIELD, bad) == -OK_EINVAL);
     bad = d.field;
     bad.master_fd = d.slave_fd;
@@ -304,8 +303,7 @@ void random_pty_fields(Machine& machine)
             d.key(31, false);
             transition(9);
             CHECK(!d.valid());
-            ok_window_pty_text
-                stale{sizeof(stale), OK_WINDOW_PTY_FIELD_VERSION, d.field.master_fd, 1, d.field.field, {'x'}};
+            ok_window_pty_text stale{sizeof(stale), 0, d.field.master_fd, 1, d.field.field, {'x'}};
             CHECK(d.program(OK_WINDOW_IOC_WRITE_PTY_TEXT, stale) == -OK_ENXIO);
             CHECK(!d.s.terminal(d.slave.terminal)->ldisc.buffered());
             d.type(32);
@@ -373,14 +371,7 @@ void race_pty_fields(Machine& machine)
         CHECK(!d.begin());
         if (i % 3 == 2)
         {
-            ok_window_pty_text text{
-                sizeof(text),
-                OK_WINDOW_PTY_FIELD_VERSION,
-                d.field.master_fd,
-                3,
-                d.field.field,
-                {0xe4, 0xb8, 0xad}
-            };
+            ok_window_pty_text text{sizeof(text), 0, d.field.master_fd, 3, d.field.field, {0xe4, 0xb8, 0xad}};
             sync.arrive_and_wait();
             const auto result = d.program(OK_WINDOW_IOC_WRITE_PTY_TEXT, text);
             sync.arrive_and_wait();
@@ -474,7 +465,6 @@ void pty_conversions(Machine& machine)
     d.mode(d.echoed);
     CHECK(!d.begin());
     auto text = sized<ok_window_pty_text>();
-    text.version = OK_WINDOW_PTY_FIELD_VERSION;
     text.master_fd = d.field.master_fd;
     text.length = 3;
     text.field = d.field.field;
@@ -494,9 +484,9 @@ void pty_conversions(Machine& machine)
     text.length = sizeof(text.text) + 1;
     CHECK(commit() == -OK_EINVAL);
     text.length = 3;
-    ++text.version;
+    ++text.reserved;
     CHECK(commit() == -OK_EINVAL);
-    --text.version;
+    --text.reserved;
     CHECK(!buffered());
     CHECK(!commit());
     read(d.slave.description);
@@ -574,7 +564,7 @@ void ptmx_conversions(Machine& machine)
     d.field.master_fd = alias;
     open(second, attach);
     CHECK(d.s.close_descriptor(d.files, second) && d.valid());
-    ok_window_pty_text text{sizeof(text), OK_WINDOW_PTY_FIELD_VERSION, alias, 1, d.field.field, {'x'}};
+    ok_window_pty_text text{sizeof(text), 0, alias, 1, d.field.field, {'x'}};
     const auto commit = [&] { return d.program(OK_WINDOW_IOC_WRITE_PTY_TEXT, text); };
     CHECK(!commit());
     // A dormant ptmx slave keeps the input and session, but loses its field.

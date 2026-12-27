@@ -691,7 +691,7 @@ Status begin_pty_field(Connection& connection, const ModuleCall& call, uptr argu
     {
         return status;
     }
-    if (record.version != OK_WINDOW_PTY_FIELD_VERSION || record.field)
+    if (record.reserved || record.field)
     {
         return Status::invalid_argument("PTY field record");
     }
@@ -743,8 +743,7 @@ Status write_pty_text(Connection& connection, const ModuleCall& call, uptr argum
     {
         return status;
     }
-    if (record.version != OK_WINDOW_PTY_FIELD_VERSION || !record.field || !record.length
-        || record.length > sizeof(record.text))
+    if (record.reserved || !record.field || !record.length || record.length > sizeof(record.text))
     {
         return Status::invalid_argument("PTY text record");
     }

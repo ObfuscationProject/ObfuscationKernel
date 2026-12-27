@@ -342,12 +342,10 @@ struct ok_window_text_field
  * getpass and login to read a password. Every change of ICANON, ECHO, the
  * foreground group or the session ends the field. A password read without
  * ICANON, or on a remote host, is not recognized. */
-#define OK_WINDOW_PTY_FIELD_VERSION 1U
-
 struct ok_window_pty_field
 {
     uint32_t size;
-    uint32_t version; /* OK_WINDOW_PTY_FIELD_VERSION */
+    uint32_t reserved;
     uint32_t window;
     int32_t master_fd; /* writable PTY master of the opening process */
     uint64_t field;    /* zero in, fresh recipient generation out */
@@ -360,7 +358,7 @@ struct ok_window_pty_field
 struct ok_window_pty_text
 {
     uint32_t size;
-    uint32_t version; /* OK_WINDOW_PTY_FIELD_VERSION */
+    uint32_t reserved;
     int32_t master_fd;
     uint32_t length; /* 1..OK_WINDOW_MAX_PTY_TEXT, no terminator */
     uint64_t field;  /* exact generation returned by BEGIN_PTY_FIELD */

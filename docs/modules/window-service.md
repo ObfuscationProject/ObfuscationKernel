@@ -404,9 +404,10 @@ Use nonblocking I/O. Never transfer these streams between processes.
 ### PTY fields
 
 A terminal that uses transparent composition needs both PTY requests.
-Check for `OK_WINDOW_PTY_FIELD_VERSION == 1` and set
-`version` in both records to that constant. Fall back to direct typing
-if the extension is missing, the terminal is private or activation fails.
+They belong to interface version 3 and have no version of their own.
+Leave `reserved` zero. A kernel without them answers ENOTTY. Fall back
+to direct typing then, and while the terminal is private or activation
+fails.
 Never substitute ordinary FIELD_BEGIN or decide eligibility by polling
 termios.
 

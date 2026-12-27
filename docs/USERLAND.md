@@ -33,8 +33,8 @@ peers against a 64-bit field. The kernel offers one press at a time and
 orders engine decisions and program dispatch by serial. See the
 [field contract and example](modules/window-service.md#text-fields-and-keys).
 Terminals can opt into [PTY fields](modules/window-service.md#pty-fields)
-with `OK_WINDOW_PTY_FIELD_VERSION == 1`. Use `BEGIN_PTY_FIELD` on the
-window connection with the master's descriptor and `WRITE_PTY_TEXT`
+of window interface version 3. Use `BEGIN_PTY_FIELD` on the window
+connection with the master's descriptor and `WRITE_PTY_TEXT`
 with the returned generation for every conversion, including retries.
 Keep private and unsupported terminals on direct input.
 The manager can inspect picture readiness, shell ownership, engine
