@@ -1244,7 +1244,7 @@ private:
         const auto& ip = parsed.value();
         const auto* own = find_address(ip.destination);
         const bool multicast = wire::multicast(ip.destination);
-        if (multicast ? !joined(ip.destination) : !own)
+        if (multicast ? !joined(ip.destination) : (!own || own->state == Ipv6AddressState::duplicated))
         {
             return filtered();
         }

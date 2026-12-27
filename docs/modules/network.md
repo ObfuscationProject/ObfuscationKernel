@@ -22,7 +22,8 @@ Layers:
   device pass to drain RX. An idle or budget-limited pass requests
   another device pass. A full control queue retries on a later tick.
   Administrative down discards queued controls and invalidates tentative
-  probes. Detection restarts on up.
+  probes. Detection restarts on up. An address that failed DAD cannot
+  receive unicast traffic.
   Its IPv4 address, prefix, routes and administrative state change at run
   time (Linux devinet/FIB semantics, one address); the Linux interface and
   routing ioctls on a socket (`ok/user/linux_interface_ioctl.hpp`:

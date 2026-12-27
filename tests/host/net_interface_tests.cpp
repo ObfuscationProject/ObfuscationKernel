@@ -322,6 +322,11 @@ void duplicate_address()
     nic.each_ipv6([&](const net::Ipv6AddressSnapshot& a)
                   { duplicated = a.address == self6 && a.state == net::Ipv6AddressState::duplicated; });
     CHECK(duplicated && nic.tick(2000) && !nic.local(self6) && !nic.source(router6));
+    auto datagram =
+        ip6(self_mac,
+            router_mac,
+            [&](std::span<std::byte> o) { return wire::build_udp<V6>(o, router6, self6, 4000, 5000, 9, 64, payload); });
+    CHECK(nic.receive(datagram, 2001).family == net::Delivery::none);
     // A simultaneous probe for the same tentative address is also a conflict.
     net::EthernetInterface other;
     CHECK(other.configure(config()) && other.tick(0));
