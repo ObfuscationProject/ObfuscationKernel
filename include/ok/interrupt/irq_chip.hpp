@@ -226,11 +226,112 @@ public:
         const void* binding = nullptr
     )
     {
+        Guard guard(lock_);
+        return bind_locked(line, trigger, handler, context, target, callback, binding);
+    }
+
+    struct PairLine
+    {
+        IrqLine line;
+        IrqTrigger trigger;
+        void* context;
+        smp::CpuId target;
+    };
+
+    Status bind_pair(PairLine first, PairLine second, IrqHandler handler, uptr callback)
+    {
+        Guard guard(lock_);
+        if (first.line == second.line || running_here(first.line) || running_here(second.line))
+        {
+            return Status::busy("paired IRQ lines overlap or run locally");
+        }
+        const auto install = [&](PairLine item)
+        { return bind_locked(item.line, item.trigger, handler, item.context, item.target, callback, item.context); };
+        if (auto status = install(first); !status)
+        {
+            return status;
+        }
+        auto result = install(second);
+        if (!result)
+        {
+            // No drain can see the temporary entry under the router lock.
+            auto& entry = lines_[first.line];
+            if (entry.count == 1 && !chip_.mask(first.line))
+            {
+                bump(controller_errors_);
+            }
+            erase(entry, entry.count - 1);
+        }
+        return result;
+    }
+
+    Status unbind_pair(IrqLine a, void* first, IrqLine b, void* second)
+    {
+        if (a == b || a >= max_irq_lines || b >= max_irq_lines)
+        {
+            return Status::invalid_argument("invalid IRQ pair");
+        }
+        {
+            Guard guard(lock_);
+            if (running_here(a) || running_here(b))
+            {
+                return Status::busy("local drain owns paired IRQ");
+            }
+            auto index = [&](IrqLine line, void* owner)
+            {
+                usize i{};
+                while (i < lines_[line].count && lines_[line].handlers[i].binding != owner)
+                {
+                    ++i;
+                }
+                return i;
+            };
+            const auto i = index(a, first), j = index(b, second);
+            if (!first || !second || i == lines_[a].count || j == lines_[b].count)
+            {
+                return Status::not_found("incomplete IRQ pair");
+            }
+            if (lines_[a].count == 1)
+            {
+                if (auto status = chip_.mask(a); !status)
+                {
+                    return status;
+                }
+            }
+            if (lines_[b].count == 1)
+            {
+                if (auto status = chip_.mask(b); !status)
+                {
+                    if (lines_[a].count == 1 && !running(a) && !lines_[a].pending.load() && !chip_.unmask(a))
+                    {
+                        bump(controller_errors_);
+                    }
+                    return status;
+                }
+            }
+            erase(lines_[a], i);
+            erase(lines_[b], j);
+        }
+        wait_not_running(lines_[a]);
+        wait_not_running(lines_[b]);
+        return {};
+    }
+
+private:
+    Status bind_locked(
+        IrqLine line,
+        IrqTrigger trigger,
+        IrqHandler handler,
+        void* context,
+        smp::CpuId target,
+        uptr callback,
+        const void* binding
+    )
+    {
         if (line >= chip_.line_count() || line >= max_irq_lines || handler == nullptr)
         {
             return Status{StatusCode::invalid_argument, "irq line out of range or without handler"};
         }
-        Guard guard(lock_);
         auto& entry = lines_[line];
         for (usize i = 0; i < entry.count; ++i)
         {
@@ -280,6 +381,7 @@ public:
         return Status::success();
     }
 
+public:
     // Removes one handler; the line is masked when its last handler goes.
     Status unbind(IrqLine line, IrqHandler handler, void* context, const void* binding = nullptr)
     {
@@ -309,16 +411,8 @@ public:
                         return status;
                     }
                 }
-                for (usize j = i + 1; j < entry.count; ++j)
-                {
-                    entry.handlers[j - 1] = entry.handlers[j];
-                }
-                entry.handlers[--entry.count] = {};
+                erase(entry, i);
                 result = Status::success();
-                if (entry.count == 0)
-                {
-                    reset(entry);
-                }
                 break;
             }
         }
@@ -699,6 +793,19 @@ private:
         else
         {
             return true;
+        }
+    }
+
+    static void erase(Line& entry, usize i)
+    {
+        for (usize j = i + 1; j < entry.count; ++j)
+        {
+            entry.handlers[j - 1] = entry.handlers[j];
+        }
+        entry.handlers[--entry.count] = {};
+        if (!entry.count)
+        {
+            reset(entry);
         }
     }
 

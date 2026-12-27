@@ -597,7 +597,7 @@ Status InputIrq::install(IrqLine line, IrqTrigger trigger)
     {
         return Status::denied("input attachment requires the kernel lock");
     }
-    if (!handler_ || bound_)
+    if (!handler_ || bound_ || auxiliary_)
     {
         return Status::invalid_argument("invalid input binding");
     }
@@ -627,9 +627,9 @@ Status unbind_input_irq(InputIrq& binding)
     {
         return Status::denied("input removal requires the kernel lock");
     }
-    if (!binding.bound_)
+    if (!binding.bound_ || binding.auxiliary_)
     {
-        return Status::not_found("input has no IRQ");
+        return Status::not_found("input has no individual IRQ");
     }
     if (router.running_here(binding.line_))
     {
@@ -656,26 +656,38 @@ Status bind_ps2_irqs(Ps2Irqs& pair)
     {
         return mouse.status();
     }
-    if (auto status = pair.keyboard_.install(keys.value().line, keys.value().trigger); !status)
+    auto& a = pair.keyboard_;
+    auto& b = pair.mouse_;
+    if (!smp::require_bkl("bind_ps2_irqs") || !platform_irqs_started() || a.bound_ || b.bound_ || !a.handler_)
     {
-        return status;
+        return Status::denied("paired IRQ installation is unavailable");
     }
-    if (auto status = pair.mouse_.install(mouse.value().line, mouse.value().trigger); !status)
-    {
-        if (auto removed = unbind_input_irq(pair.keyboard_); !removed)
-        {
-            return removed;
-        }
-        return status;
-    }
-    return {};
+    a.line_ = keys.value().line;
+    b.line_ = mouse.value().line;
+    auto result = router.bind_pair(
+        {a.line_, keys.value().trigger, &a, spread_target(a.line_, ~u32{0})},
+        {b.line_, mouse.value().trigger, &b, spread_target(b.line_, ~u32{0})},
+        InputIrq::invoke,
+        reinterpret_cast<uptr>(a.handler_)
+    );
+    a.bound_ = b.bound_ = result.ok();
+    return result;
 }
 
 Status unbind_ps2_irqs(Ps2Irqs& pair)
 {
-    const auto mouse = unbind_input_irq(pair.mouse_);
-    const auto keys = unbind_input_irq(pair.keyboard_);
-    return mouse ? keys : mouse;
+    auto& a = pair.keyboard_;
+    auto& b = pair.mouse_;
+    if (!smp::require_bkl("unbind_ps2_irqs") || !a.bound_ || !b.bound_)
+    {
+        return Status::denied("paired IRQ removal is unavailable");
+    }
+    auto result = router.unbind_pair(a.line_, &a, b.line_, &b);
+    if (result)
+    {
+        a.bound_ = b.bound_ = false;
+    }
+    return result;
 }
 #endif
 

@@ -280,16 +280,16 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     const interrupt::InputArm arm{
         queue_lock,
         *+[](interrupt::InputIrq&)
-        {
-            CHECK(queue_lock.owned_by_current_cpu());
-            used = 64;
-        },
+         {
+             CHECK(queue_lock.owned_by_current_cpu());
+             used = 64;
+         },
         *+[](interrupt::InputIrq&)
-        {
-            CHECK(queue_lock.owned_by_current_cpu() && used == 64);
-            recycled += used;
-            used = 0;
-        }
+         {
+             CHECK(queue_lock.owned_by_current_cpu() && used == 64);
+             recycled += used;
+             used = 0;
+         }
     };
     CHECK(interrupt::bind_input_irq(unrelated, 6, interrupt::IrqTrigger::level, arm));
     CHECK(interrupt::bind_input_irq(shared, 5, interrupt::IrqTrigger::level, arm));
@@ -350,7 +350,12 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     static interrupt::Ps2Irqs ps2(
         foreign,
         keyboard,
-        +[](interrupt::InputIrq&) { return interrupt::InputCount{keys, mouse}; }
+        +[](interrupt::InputIrq&)
+        {
+            CHECK(interrupt::unbind_ps2_irqs(ps2).code() == StatusCode::busy);
+            CHECK(interrupt::platform_irq_bound(1) && interrupt::platform_irq_bound(12));
+            return interrupt::InputCount{keys, mouse};
+        }
     );
     CHECK(interrupt::bind_platform_irq(12, interrupt::IrqTrigger::level, nic, nullptr));
     CHECK(!interrupt::bind_ps2_irqs(ps2) && !interrupt::platform_irq_bound(1));

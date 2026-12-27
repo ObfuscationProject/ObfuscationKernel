@@ -90,6 +90,7 @@ private:
     friend Status bind_input_irq(InputIrq&, IrqLine, IrqTrigger, InputArm);
 #if defined(__x86_64__) || defined(__i386__)
     friend Status bind_ps2_irqs(Ps2Irqs&);
+    friend Status unbind_ps2_irqs(Ps2Irqs&);
 #endif
     friend class Ps2Irqs;
     Status install(IrqLine line, IrqTrigger trigger);

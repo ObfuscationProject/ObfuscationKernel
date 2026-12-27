@@ -105,7 +105,9 @@ it. The driver still answers for the count actually staged. Zero never
 posts. On the PC, while the
 8042 is lent, the rescue handlers skip their input post. The PS/2 driver
 uses `Ps2Irqs(keyboard, mouse, handler)`. `bind_ps2_irqs` resolves ISA
-1 and 12 through the rescue routing and rolls back a partial attachment.
+1 and 12 through the rescue routing. Both installation and removal
+change the two handler lists under one router lock. A local snapshot of
+either line refuses the operation before mutation.
 Serialize both handlers and polling at the controller. From either handler
 return `InputCount{keys, pointer}` with successful insertions only.
 For Virtio count staged records separately from recycled buffers, which
