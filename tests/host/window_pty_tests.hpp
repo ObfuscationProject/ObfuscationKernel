@@ -609,3 +609,36 @@ void ptmx_conversions(Machine& machine)
     CHECK(d.s.terminal_control(master, {.operation = PtyDesk::Op::set_now, .termios = tty::raw_pair_termios()}));
     CHECK(!d.valid() && commit() == -OK_ENXIO);
 }
+
+// Another process holds the same master: a copy of the descriptor gives it
+// neither the field nor the right to end it.
+void shared_master(Machine& machine)
+{
+    PtyDesk d(machine);
+    d.mode(d.line);
+    const auto pid = static_cast<u32>(d.s.fork_process(d.pid).value());
+    auto& copies = d.s.find(pid)->resources();
+    CHECK(d.s.set_runnable(pid));
+    Program other(machine, 1000, pid);
+    auto join = role(OK_WINDOW_ROLE_PROGRAM, d.desktop.desktop);
+    CHECK(!other(OK_WINDOW_IOC_CONNECT, join) && !d.begin());
+    ok_window_pty_text text{sizeof(text), 0, d.field.master_fd, 1, d.field.field, {'x'}};
+    const auto as = [&](u32 caller, Program& program, u32 command, auto record)
+    {
+        CHECK(d.s.activate(caller));
+        const auto result = program(command, record);
+        CHECK(d.s.activate(d.pid));
+        return result;
+    };
+    auto taken = d.field;
+    taken.field = 0;
+    CHECK(as(pid, other, OK_WINDOW_IOC_BEGIN_PTY_FIELD, taken) == -OK_EPERM);
+    CHECK(as(pid, other, OK_WINDOW_IOC_WRITE_PTY_TEXT, text) == -OK_ENXIO);
+    CHECK(d.valid() && !d.s.terminal(d.slave.terminal)->ldisc.buffered());
+    // Its last close of the master, not the program's, hangs the terminal up.
+    CHECK(d.s.close_descriptor(d.files, d.field.master_fd) && d.valid());
+    CHECK(d.program(OK_WINDOW_IOC_WRITE_PTY_TEXT, text) == -OK_EBADF);
+    CHECK(d.s.close_descriptor(copies, d.field.master_fd) && !d.valid());
+    CHECK(d.s.close_descriptor(d.files, d.slave_fd) && d.s.close_descriptor(copies, d.slave_fd));
+    other.close();
+}

@@ -1142,6 +1142,9 @@ void test_pty_field()
     CHECK(s.set_process_group(pid, child, child) && revoked == 1);
     group(child);
     CHECK(revoked == 2 && bind(3));
+    // A stopped group keeps its terminal until somebody else takes it.
+    CHECK(s.stop_process(child, 19) && revoked == 2 && bind(3));
+    CHECK(s.continue_process(child) && revoked == 2);
     const auto other = s.fork_process(pid).value();
     CHECK(s.set_process_group(pid, other, child));
     CHECK(s.exit_process(child, 0) && revoked == 2);

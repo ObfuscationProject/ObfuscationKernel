@@ -453,14 +453,23 @@ have reached the engine.
 3. Every change of ICANON or ECHO, also between two modes that both allow
    a field, a different foreground group or session, loss of the last live
    group member, hangup or last close of either endpoint invalidates even
-   a pending activation. Restoring the old state or
-   reopening a slave cannot restore the field. The kernel dismisses the
+   a pending activation. Restoring the old state or reopening a slave
+   cannot restore the field. The kernel dismisses the
    candidate, withdraws unread offers and actions, rejects late replies
    and forwards undecided input in order. The program gets a reset
    after earlier decisions and recovery, before subsequent direct keys.
    Discard preedit and outstanding proposals. Already decided keys are
    never replayed. A read that took events before revocation may still
    be copying its answer. Check the generation on both endpoints.
+   A stopped group keeps its terminal and its field until the shell takes
+   the terminal back, as it keeps typed-ahead keys. Programs of one
+   foreground group share the field too: a script that runs one program
+   after another in its own group is one recipient unless a mode changes.
+   Another process that holds the master, by fork or by passing, cannot
+   use the field. It can still change the mode, which ends the field, and
+   the terminal hangs up only when the last holder closes the master.
+   A key that was still undecided when a program flushed its input
+   arrives after the flush, like any key still on its way.
 4. To deliver a confirmed conversion, issue WRITE_PTY_TEXT on the same
    window connection. Supply a writable master descriptor for that pair,
    the original `field`, byte `length` from 1 through 256 and those bytes
@@ -477,9 +486,9 @@ have reached the engine.
    or unwritable descriptor and ENOTTY a descriptor other than a master.
    EINVAL covers malformed records, control characters in every mode and
    text the current line discipline would interpret as commands or
-   transform. Send physical editing keys
-   and line delimiters through the ordinary terminal path. The program
-   remains responsible for text encoding and proposal order.
+   transform. Send physical editing keys and line delimiters through the
+   ordinary terminal path. The program remains responsible for text
+   encoding and proposal order.
 
 ### Ordered decisions
 
@@ -1047,7 +1056,8 @@ outside the terminal and window locks.
   and conditional writes. It also races activation against the last member
   leaving a group and checks that unrelated group changes and key offers
   take no terminal lock. The PTY owner and scheduler wait models cover
-  input capacity, command characters, group membership and endpoint lifetime.
+  input capacity, command characters, stopped groups, group membership and
+  endpoint lifetime.
 - Guest checks belong to the paired ObfuscationOS `tests/native/window_steps.h`
   in the module-files gate. Exercise both personalities and the window
   compositor on all ten profiles. Check the locked scene, engine fallback,
