@@ -284,7 +284,10 @@ whole number and the connection. Picture and buffer numbers use values
 
 With 64 MiB of managed RAM, the module page allowance is 8,192 pages.
 The shared revocation page leaves 8,191 for storage. Ordinary desktops
-can use at most 6,143, leaving 2,048 for the greeter. A 64 × 48 picture
+can use at most 6,143, leaving 2,048 for the greeter. The global limit
+counts both classes. Only ordinary allocations count against the ordinary
+ceiling, in either order. Each charge keeps its original class until refund,
+even after desktop destruction. A 64 × 48 picture
 uses three data pages and one table page. The reserve protects quota.
 Physical allocation, record allocation and the other admission limits
 can still prevent creation. Even when users fill all ordinary mapping slots,

@@ -1009,14 +1009,19 @@ Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request
 
 Status Service::charge(Desktop& desktop, usize pages, Buffer& record)
 {
-    const usize total = desktop.greeter ? limits_.total : limits_.total - limits_.reserve;
     const usize storage = storage_pages(pages);
-    if (desktop.pages + storage > limits_.desktop || pages_ + storage > total)
+    if (desktop.pages + storage > limits_.desktop || pages_ + storage > limits_.total
+        || (!desktop.greeter && ordinary_pages_ + storage > limits_.total - limits_.reserve))
     {
         return Status::no_space("the desktop's memory");
     }
     record.pages = pages;
     record.desktop = desktop.number;
+    record.greeter = desktop.greeter;
+    if (!record.greeter)
+    {
+        ordinary_pages_ += storage;
+    }
     desktop.pages += storage;
     pages_ += storage;
     return Status::success();
@@ -1086,7 +1091,8 @@ Status Service::finish_buffer(Connection& connection, Buffer& record, bool publi
 void Service::refund_pages(Retired& retired)
 {
     pages_ -= retired.pages;
-    retired.pages = 0;
+    ordinary_pages_ -= retired.ordinary_pages;
+    retired.pages = retired.ordinary_pages = 0;
 }
 
 Status Service::destroy_buffer(Connection& connection, uptr number, Retired& retired)
@@ -3114,6 +3120,10 @@ void Service::cancel_buffer(Buffer& buffer, Retired& retired)
         desktop->pages -= storage;
     }
     retired.pages += storage;
+    if (!buffer.greeter)
+    {
+        retired.ordinary_pages += storage;
+    }
     buffer.next = retired.buffers;
     retired.buffers = &buffer;
 }

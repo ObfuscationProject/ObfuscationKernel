@@ -2488,6 +2488,35 @@ void random_requests(u32 seed)
         CHECK(order[4].type == OK_WINDOW_EVENT_POINTER && order[4].values[0] == 30);
         desk.finish();
     }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        state.limit({12, 8, 4});
+        Connection login{};
+        CHECK(state.open(login, 0, nullptr) && state.connect(login, 0, role(OK_WINDOW_ROLE_PROGRAM, desk.greeter)));
+        const auto form = desk.window(login, toplevel()).value();
+        const auto top = desk.window(desk.program, toplevel()).value();
+        const auto ordinary = [&] { CHECK(desk.buffer(desk.program, picture(top, 32, 224))); };
+        if (seed % 2)
+        {
+            ordinary();
+        }
+        auto screen = desk.buffer(login, picture(form, 32, 96)).value();
+        auto* view = state.map_buffer(login, screen.offset, screen.length, false).value();
+        CHECK(desk.end(desk.manager, desk.greeter));
+        if (!(seed % 2))
+        {
+            ordinary();
+        }
+        CHECK(state.pages() == 12);
+        Retired retired{};
+        state.unmap_buffer(*view, retired);
+        CHECK(state.pages() == 12);
+        desk.collect(retired);
+        CHECK(state.pages() == 8);
+        desk.close(login);
+        desk.finish();
+    }
     Model model;
     auto& service = model.service;
     Connection manager;

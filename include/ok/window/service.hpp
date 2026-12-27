@@ -100,7 +100,8 @@ struct Buffer
     usize pages{};   // Only data pages are mapped.
     void* storage{}; // The node's: the pages themselves.
     BufferState state{BufferState::program};
-    bool held{}; // Part of the compositor's scene.
+    bool greeter{}; // Charge class survives desktop teardown.
+    bool held{};    // Part of the compositor's scene.
     bool release_unread{};
     u32 picture{};    // Its number for the compositor; 0 for a clipboard item.
     u32 references{}; // Window, pending reply and mappings.
@@ -300,6 +301,7 @@ struct Retired
     Window* windows{};
     Buffer* buffers{};
     usize pages{}; // Still charged until the node frees the buffers.
+    usize ordinary_pages{};
 };
 
 // Buffer pages: all together, one desktop alone, and the part of the total
@@ -599,6 +601,7 @@ private:
     u32 last_window_{};
     bool wake_{};
     usize pages_{};
+    usize ordinary_pages_{};
     PageLimits limits_{};
 
     enum class ScenePhase : u8
