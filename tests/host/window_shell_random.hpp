@@ -3,6 +3,252 @@
 
 #include "window_shell_tests.hpp"
 
+// A and B share one toplevel. The event stream alone chooses the recipient.
+void random_field_orders(u32 seed)
+{
+    std::mt19937 random(seed);
+    const auto coin = [&] { return random() & 1U; };
+    for (u32 round = 0; round < 96; ++round)
+    {
+        Typing desk;
+        auto& s = desk.service;
+        auto& p = desk.program;
+        auto& e = desk.engine;
+        auto& f = desk.field;
+        const auto order = round % 16;
+        Retired retired{};
+        const auto valid = [&]
+        {
+            const bool client = desk.operation(p, OK_WINDOW_FIELD_CHECK, 19).ok();
+            CHECK(client == desk.operation(e, OK_WINDOW_FIELD_CHECK, 17).ok());
+            CHECK(!desk.operation(p, OK_WINDOW_FIELD_CHECK, 20));
+            CHECK(!desk.operation(e, OK_WINDOW_FIELD_CHECK, 18));
+            return client;
+        };
+        if (order < 3)
+        {
+            CHECK(s.set_text_field(p, f, true) && !valid());
+            const auto pending = f;
+            f.field = 0;
+            if (!order)
+            {
+                desk.enable();
+            }
+            else if (order == 1)
+            {
+                s.retire_process(19, retired);
+                CHECK(e.ended);
+            }
+            else
+            {
+                desk.press(15);
+            }
+            CHECK(!s.finish_field(p, pending, coin()) && valid() == !order);
+            desk.finish_typing();
+            continue;
+        }
+        desk.enable();
+        CHECK(valid());
+        if (order == 3)
+        {
+            const auto menu_size = 1 + random() % 256;
+            auto menu = toplevel(menu_size, menu_size);
+            menu.kind = OK_WINDOW_KIND_CANDIDATE;
+            menu.field = f.field;
+            const auto id = desk.window(e, menu).value();
+            const u32 width = 60 + random() % 180, height = 60 + random() % 180;
+            CHECK(s.set_screen(desk.compositor, Desk::screen(width, height)));
+            f.action = OK_WINDOW_FIELD_UPDATE;
+            f.caret = {static_cast<u32>(random() % 200), static_cast<u32>(random() % 100), 1, 16};
+            CHECK(s.set_text_field(p, f));
+            const auto config = desk.only(e, OK_WINDOW_EVENT_CONFIGURE).front();
+            const auto* v = config.values;
+            CHECK(config.window == id && v[2] >= 0 && v[3] >= 0);
+            CHECK(v[0] + v[2] <= static_cast<i32>(width) && v[1] + v[3] <= static_cast<i32>(height));
+            auto buf = desk.buffer(e, picture(id, v[0], v[1])).value();
+            CHECK(s.present(e, show(id, buf.buffer)));
+            CHECK(desk.look().back().window == id);
+            CHECK(s.lock_desktop(desk.manager, desk.desktop_number, 1) && !valid() && desk.look().empty());
+            CHECK(desk.only(e, OK_WINDOW_EVENT_DISMISSED).size() == 1);
+            desk.finish_typing();
+            continue;
+        }
+
+        if (order == 12)
+        {
+            const auto choice = coin();
+            auto menu = toplevel(80, 40);
+            menu.kind = OK_WINDOW_KIND_CANDIDATE;
+            menu.field = f.field;
+            desk.paint(e, desk.window(e, menu).value());
+            desk.press(31);
+            if (choice)
+            {
+                desk.release(31);
+            }
+            for (u32 i = 0; i < OK_WINDOW_MAX_QUEUED / 2; ++i)
+            {
+                desk.click(63 + random() % 30, 93 + random() % 20);
+            }
+            CHECK(e.queue_lost && desk.only(e, OK_WINDOW_EVENT_SYNC_LOST).size() == 1);
+            CHECK(!valid() && !e.queue_lost);
+            desk.release(31);
+            CHECK(desk.only(p, OK_WINDOW_EVENT_KEY).size() == 2);
+            desk.finish_typing();
+            continue;
+        }
+        if (order == 13)
+        {
+            desk.press(32);
+            const auto offered = desk.only(e, OK_WINDOW_EVENT_KEY).front();
+            desk.press(33);
+            if (coin())
+            {
+                desk.release(33);
+            }
+            const bool forward = coin();
+            CHECK(desk.answer(offered.serial, forward ? OK_WINDOW_KEY_FORWARD : OK_WINDOW_KEY_CONSUME));
+            CHECK(desk.only(e, OK_WINDOW_EVENT_KEY).empty());
+            s.tick(1'000'000'000ULL + random() % 1000);
+            CHECK(!valid() && !desk.dispatched(offered.serial));
+            desk.release(32);
+            desk.release(33);
+            CHECK(desk.only(p, OK_WINDOW_EVENT_KEY).size() == (forward ? 4 : 2));
+            desk.finish_typing();
+            continue;
+        }
+        if (order >= 14)
+        {
+            desk.press(30);
+            auto old = f;
+            if (coin())
+            {
+                desk.release(30);
+            }
+            if (order == 14)
+            {
+                s.retire_process(19, retired);
+                CHECK(e.ended);
+            }
+            else
+            {
+                CHECK(desk.designate(0));
+            }
+            CHECK(!valid());
+            desk.close(e);
+            desk.connect_engine();
+            desk.release(30);
+            const auto direct = desk.only(p, OK_WINDOW_EVENT_KEY);
+            CHECK(direct.size() == 2 && direct[0].field == old.field);
+            desk.enable();
+            CHECK(f.field != old.field && valid());
+            old.action = OK_WINDOW_FIELD_CHECK;
+            old.peer_pid = 17;
+            old.caret = {};
+            CHECK(!s.set_text_field(e, old));
+            desk.finish_typing();
+            continue;
+        }
+
+        const u32 code = 30 + random() % 6;
+        desk.press(code);
+        const auto serial = p.desktop->input_serial;
+        const bool early = coin();
+        if (early)
+        {
+            desk.release(code);
+        }
+        const bool answer = order >= 8;
+        const bool consume = answer && coin();
+        if (answer || coin())
+        {
+            const auto keys = desk.only(e, OK_WINDOW_EVENT_KEY);
+            CHECK(keys.size() == 1 + static_cast<usize>(early) && keys[0].field == f.field && keys[0].serial == serial);
+        }
+        if (answer)
+        {
+            CHECK(desk.answer(serial, consume ? OK_WINDOW_KEY_CONSUME : OK_WINDOW_KEY_FORWARD));
+            CHECK(!desk.dispatched(serial));
+        }
+        if (order == 4)
+        {
+            const auto old = f;
+            desk.enable();
+            auto stale = old;
+            stale.action = OK_WINDOW_FIELD_END;
+            stale.caret = {};
+            CHECK(!s.set_text_field(p, stale) && valid() && f.field != old.field);
+            desk.release(code);
+            CHECK(desk.only(p, OK_WINDOW_EVENT_KEY).empty());
+            desk.finish_typing();
+            continue;
+        }
+        const bool tab = order % 2;
+        if (order == 5)
+        {
+            s.tick(1'000'000'000ULL);
+        }
+        if (!tab)
+        {
+            desk.go(65 + random() % 80, 65 + random() % 30);
+        }
+        const auto change = tab ? 15U : left_button;
+        desk.press(change);
+        CHECK(!valid() && !desk.answer(serial));
+        if (order == 6 || order == 9)
+        {
+            s.retire_process(19, retired);
+            CHECK(e.ended);
+        }
+        else if (order == 7 || order == 10)
+        {
+            CHECK(desk.designate(0) && e.ended);
+        }
+        desk.press(40);
+        desk.release(40);
+        desk.release(change);
+        if (!early)
+        {
+            desk.release(code);
+        }
+        if (!e.ended)
+        {
+            CHECK(desk.only(e, OK_WINDOW_EVENT_KEY).empty());
+        }
+        bool secret = false;
+        u32 original = 0, local = 0, releases = 0;
+        for (const auto& event : desk.events(p))
+        {
+            if (event.serial == serial
+                && (event.type == OK_WINDOW_EVENT_KEY_CONSUMED || event.type == OK_WINDOW_EVENT_KEY))
+            {
+                if (event.type == OK_WINDOW_EVENT_KEY && !event.values[1])
+                {
+                    ++releases;
+                    continue;
+                }
+                CHECK(!secret && event.field == f.field && (event.type == OK_WINDOW_EVENT_KEY_CONSUMED) == consume);
+                ++original;
+            }
+            else if ((event.type == OK_WINDOW_EVENT_BUTTON || event.type == OK_WINDOW_EVENT_KEY) && event.values[1])
+            {
+                CHECK(!event.field);
+                if (event.values[0] == static_cast<i32>(change))
+                {
+                    secret = true;
+                }
+                else
+                {
+                    CHECK(secret && event.values[0] == 40);
+                    ++local;
+                }
+            }
+        }
+        CHECK(original == 1 && local == 1 && releases == !consume);
+        desk.finish_typing();
+    }
+}
+
 void random_shell_requests(u32 seed)
 {
     Typing desk;

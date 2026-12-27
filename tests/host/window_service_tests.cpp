@@ -4084,6 +4084,7 @@ int main()
     for (u32 seed = 1; seed <= 20; ++seed)
     {
         random_requests(seed);
+        random_field_orders(seed);
         random_shell_requests(seed);
     }
     auto machine = std::make_unique<Machine>();

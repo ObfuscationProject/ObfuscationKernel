@@ -777,8 +777,41 @@ void candidate_fit()
     desk.finish_typing();
 }
 
+void field_admission()
+{
+    Typing desk;
+    auto& s = desk.service;
+    auto& p = desk.program;
+    auto& shell = desk.shell;
+    auto request = desk.field;
+    Account owner{.pid = 18};
+    desk.close(shell);
+    shell = {};
+    CHECK(
+        s.open(shell, 1000, nullptr, &owner) && s.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, desk.desktop_number))
+    );
+    request.window = desk.window(shell, toplevel()).value();
+    desk.paint(shell, request.window);
+    CHECK(s.focused()->number == request.window && !s.set_text_field(shell, request));
+    CHECK(!s.set_text_field(p, desk.field));
+    auto layer = desk.layer(OK_WINDOW_LAYER_OVERLAY, OK_WINDOW_KEYBOARD_EXCLUSIVE);
+    CHECK(s.set_layer(shell, layer));
+    desk.paint(shell, layer.window);
+    request.window = layer.window;
+    CHECK(s.focused()->number == request.window && !s.set_text_field(shell, request));
+    CHECK(desk.destroy_window(shell, layer.window));
+    CHECK(desk.destroy_window(shell, shell.windows->number));
+    desk.enable();
+    s.seat_lost();
+    CHECK(!desk.operation(p, OK_WINDOW_FIELD_CHECK, 19));
+    desk.field.field = 0;
+    CHECK(!s.set_text_field(p, desk.field));
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    field_admission();
     candidate_fit();
     shortcut_transition();
     widget_boundaries();
