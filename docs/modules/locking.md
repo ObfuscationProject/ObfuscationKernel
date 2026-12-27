@@ -194,6 +194,9 @@ recovery can therefore take `mm` (22) and must release it before the
 next provider operation (18). A copy fault ends the request and releases
 the gate with only the completed prefix written.
 
+The extension shutdown preflight reads link ownership under `net_service`
+so a concurrent first link activation cannot change it during the callback.
+
 Interface configuration (net-config's `EthernetInterface::set_ipv4`,
 `clear_ipv4`, `add_route4`, `remove_route4` and `set_up`, reached through
 the Linux interface and routing ioctls on a socket) is network service state.
@@ -310,7 +313,10 @@ So does every syscall whose `bkl_required` row is `unlocked`
 3. **Mount topology.** Mount, detach, archive import and read-only file
    creation, which also take `vfs_namespace` exclusive.
 4. **Power and shutdown.** Shutdown admission, the native shutdown coordinator
-   and reboot or poweroff. The shutdown boundary closes the steps and waits,
+   and reboot or poweroff. PREPARE reads only the caller's native state.
+   COMMIT checks child quiescence before the native ownership report, since
+   a running service updates its backend frame outside the BKL.
+   The shutdown boundary closes the steps and waits,
    with the BKL released, until every other CPU's slot is empty.
 5. **CPU 0 rescue and the kernel GUI.** `Kernel::tick` (once native userland
    started it dispatches only `kernel_thread` records), the debug shell, the

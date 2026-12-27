@@ -495,10 +495,10 @@ Status original_init_state(Kernel& kernel)
         kernel.scheduler().find_thread(original_shutdown_owner.process, original_shutdown_owner.leader);
     if (!process || !leader || process->pid() != 1 || process->parent_pid()
         || process->execution() != sched::ProcessExecution::user_process
-        || process->resources().personality != Personality::native || process->state() == sched::ProcessState::created
-        || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-        || leader->state == sched::ProcessState::exited || leader->owner != process->pid() || !leader->native_active
-        || !process->resources().native_space.root || process->resources().native_pages.empty())
+        || process->resources().personality != Personality::native || process->created() || process->departed()
+        || process->live_count() != 1 || leader->state == sched::ProcessState::exited || leader->owner != process->pid()
+        || !leader->native_active || !process->resources().native_space.root
+        || process->resources().native_pages.empty())
     {
         return Status::denied("shutdown original init is not a live native process");
     }
@@ -507,12 +507,7 @@ Status original_init_state(Kernel& kernel)
     {
         return Status::denied("shutdown original init requires all six root identities");
     }
-    usize live{};
-    for (const auto& thread : process->thread_records())
-    {
-        live += thread.state != sched::ProcessState::exited;
-    }
-    if (live != 1 || !leader->entry_stack.pool || !leader->kernel_stack_top)
+    if (!leader->entry_stack.pool || !leader->kernel_stack_top)
     {
         return Status::denied("shutdown original init must retain its single leader");
     }
@@ -536,7 +531,7 @@ Status shutdown_quiesced_groups(Kernel& kernel, ShutdownOwner owner)
         {
             return Status::busy("native shutdown retains an unresolved original-init child");
         }
-        if (process.state() != sched::ProcessState::zombie && process.state() != sched::ProcessState::exited)
+        if (!process.departed())
         {
             return Status::busy("native shutdown requires quiesced user child groups");
         }
@@ -594,15 +589,18 @@ Result<ShutdownCaller> shutdown_caller(Kernel& kernel)
     {
         return Status::busy("native shutdown caller admission is closed");
     }
+    const auto* thread = kernel.scheduler().current_thread();
+    const auto* process = kernel.scheduler().find(kernel.scheduler().current_pid());
+    if (!process || !thread || process->pid() != original_shutdown_owner.process
+        || thread != kernel.scheduler().find_thread(process->pid(), original_shutdown_owner.leader))
+    {
+        return Status::denied("shutdown caller is not the original init leader");
+    }
     if (auto status = original_init_state(kernel); !status)
     {
         return status;
     }
-    const auto* thread = kernel.scheduler().current_thread();
-    const auto* process = kernel.scheduler().find(kernel.scheduler().current_pid());
-    if (!process || !thread || process->pid() != original_shutdown_owner.process
-        || thread != kernel.scheduler().find_thread(process->pid(), original_shutdown_owner.leader)
-        || thread->state != sched::ProcessState::running || process->state() != sched::ProcessState::running)
+    if (thread->state != sched::ProcessState::running || process->state() != sched::ProcessState::running)
     {
         return Status::denied("shutdown caller is not the canonical running original init leader");
     }
@@ -638,7 +636,21 @@ Status shutdown_preflight(Kernel& kernel, ShutdownOwner owner)
     {
         return Status::busy("native shutdown reservation has an active entry");
     }
-    // Service children remain admissible until the OS has quiesced them.
+    return {};
+}
+
+Status shutdown_check_commit(Kernel& kernel, ShutdownOwner owner)
+{
+    if (auto status = shutdown_preflight(kernel, owner); !status)
+    {
+        return status;
+    }
+    if (auto status = shutdown_quiesced_groups(kernel, owner); !status)
+    {
+        return status;
+    }
+    // Only the single init leader remains. A live service could be changing
+    // its backend frame or wait records without the kernel lock.
     const auto report = shutdown_report(kernel);
     if (!report.failure)
     {
@@ -656,19 +668,6 @@ Status shutdown_preflight(Kernel& kernel, ShutdownOwner owner)
     if (report.origin_borrows || report.origin_pending)
     {
         return Status::busy("native shutdown has borrowed or deferred origin retirement");
-    }
-    return {};
-}
-
-Status shutdown_check_commit(Kernel& kernel, ShutdownOwner owner)
-{
-    if (auto status = shutdown_preflight(kernel, owner); !status)
-    {
-        return status;
-    }
-    if (auto status = shutdown_quiesced_groups(kernel, owner); !status)
-    {
-        return status;
     }
     if (auto status = kernel.scheduler().shutdown_console_status(); !status)
     {

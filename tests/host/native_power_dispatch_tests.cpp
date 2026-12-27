@@ -71,6 +71,7 @@ public:
 
     Status shutdown_preflight(Kernel&) override
     {
+        CHECK(net::service_gate.owned_by_current_cpu());
         ++preflights;
         return {};
     }
@@ -332,6 +333,7 @@ void console(Kernel& kernel)
     kernel.scheduler().console_input('s');
     CHECK(kernel.scheduler().console_readable(child, epoch.value()));
     CHECK(!kernel.scheduler().shutdown_console_status());
+    mock::shutdown_backend_executing = true;
     CHECK(prepare(kernel) == 1); // PREPARE must precede service and console retirement.
     CHECK(commit(kernel) == -16);
     CHECK(kernel.scheduler().revoke_console(epoch.value()));
@@ -342,6 +344,8 @@ void console(Kernel& kernel)
     CHECK(commit(kernel) == -16); // Console retirement does not replace child reap.
     CHECK(kernel.scheduler().exit_process(child, 0));
     CHECK(kernel.scheduler().wait_process(1, child));
+    CHECK(commit(kernel) == -16 && !native_shutdown_pending());
+    mock::shutdown_backend_executing = false;
     CHECK(kernel.scheduler().shutdown_console_status());
     CHECK(commit(kernel) == 0 && native_shutdown_pending() && !storage_seals);
 }

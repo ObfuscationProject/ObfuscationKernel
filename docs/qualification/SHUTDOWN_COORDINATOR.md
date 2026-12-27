@@ -102,7 +102,10 @@ disk, synchronized halt, reboot, poweroff, physical execution or SMP behavior.
 The runtime binds the original init only after successful startup, with a
 nonrepeating boot lifetime identity. The caller is resolved from the canonical
 running PCB/TCB; native personality, original leader, one live thread and all six
-root IDs are checked again. COMMIT queues only after child quiescence. The
+root IDs are checked again. PREPARE checks the caller's entry and the
+platform, producer and storage capabilities while services may still execute.
+COMMIT checks for reaped children and departed groups before inspecting
+backend frames, quarantine and continuation ownership. The
 adapter rechecks that quiescence at the outer boundary before closing admission.
 
 Native retirement runs the real `finish` path for the original init; it does not

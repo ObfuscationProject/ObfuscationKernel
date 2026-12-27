@@ -2440,6 +2440,8 @@ Status Kernel::shutdown_preflight_producers()
     {
         return status;
     }
+    // The extension inspects link state that the unlocked poller can change.
+    const net::ServiceScope net_service;
     return extension() ? extension()->shutdown_preflight(*this) : Status{};
 }
 
