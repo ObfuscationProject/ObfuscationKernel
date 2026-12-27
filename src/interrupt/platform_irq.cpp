@@ -1,6 +1,8 @@
 #include "isa_irq.hpp"
 #include "ok/arch/clock.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/interrupt/platform.hpp"
+#include "ok/net/service_gate.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -504,6 +506,69 @@ Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, v
         return Status::not_initialized("platform interrupts are not started");
     }
     return router.bind(line, trigger, handler, context, spread_target(line, ~u32{0}));
+}
+
+bool DeviceBinding::serialized() const
+{
+    if (kind_ == DeviceWait::audio)
+    {
+        // Boot and unattached teardown hold the BKL. Playback runs outside it.
+        return audio::service_gate.owned_by_current_cpu() || smp::require_bkl("audio IRQ binding");
+    }
+    return kind_ == DeviceWait::transmit ? net::service_gate.owned_by_current_cpu() : gate_.owned_by_current_cpu();
+}
+
+Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger)
+{
+    if (!binding.serialized())
+    {
+        return Status::denied();
+    }
+    if (binding.bound_)
+    {
+        return Status::already_exists();
+    }
+    if (!platform_irqs_started())
+    {
+        return Status::not_initialized();
+    }
+    binding.line_ = line;
+    auto status = router.bind_device(line, trigger, binding.action_, spread_target(line, ~u32{0}));
+    binding.bound_ = status.ok();
+    return status;
+}
+
+Status unbind_device_irq(DeviceBinding& binding)
+{
+    if (!binding.serialized() || !smp::check_class_wait("device IRQ removal"))
+    {
+        return Status::denied();
+    }
+    if (!binding.bound_)
+    {
+        return Status::not_found();
+    }
+    if (router.running_here(binding.line_))
+    {
+        return Status::busy();
+    }
+    // A stuck remote handler must keep its module pin, even with no clock.
+    const smp::SpinningScope spinning;
+    for (u32 attempt = 0; attempt < 65536; ++attempt)
+    {
+        auto status = router.unbind_device(binding.line_, binding.action_);
+        if (status.code() != StatusCode::busy)
+        {
+            if (status)
+            {
+                binding.bound_ = false;
+            }
+            return status;
+        }
+        smp::serve_while_spinning();
+        arch::ArchOperations::spin_pause();
+    }
+    return Status::busy("device IRQ handler still active");
 }
 
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context)

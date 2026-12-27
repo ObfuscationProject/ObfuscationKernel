@@ -2,6 +2,7 @@
 
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/sched/wait_registration.hpp"
+#include "ok/smp/gate.hpp"
 #include "ok/time/latency_histogram.hpp"
 
 namespace ok::interrupt
@@ -163,8 +164,76 @@ enum class DeviceWait : u8
     block,
     entropy,
     transmit,
+    audio, // Event source only, never waits on the request gate.
 };
-inline constexpr usize device_wait_count = 3;
+inline constexpr usize device_wait_count = static_cast<usize>(DeviceWait::audio);
+
+class DeviceBinding;
+Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger);
+Status unbind_device_irq(DeviceBinding& binding);
+
+// Keep the request gate, device and completion kind together across delayed attachment.
+class DeviceBinding
+{
+public:
+    using RequestGate = smp::ServingGate<smp::LockRank::block_request>;
+
+    [[nodiscard]] bool bound() const
+    {
+        return bound_;
+    }
+
+    [[nodiscard]] IrqLine line() const
+    {
+        return line_;
+    }
+
+    [[nodiscard]] DeviceWait kind() const
+    {
+        return kind_;
+    }
+
+private:
+    template <DeviceWait>
+    friend class DeviceIrq;
+    friend Status bind_device_irq(DeviceBinding&, IrqLine, IrqTrigger);
+    friend Status unbind_device_irq(DeviceBinding&);
+    [[nodiscard]] bool serialized() const;
+
+    constexpr DeviceBinding(DeviceWait kind, void* device, IrqHandler handler)
+        : kind_(kind)
+        , action_{handler, device}
+    {
+    }
+
+    const DeviceWait kind_;
+    IrqAction action_;
+    RequestGate gate_{};
+    IrqLine line_{};
+    bool bound_{};
+};
+
+template <DeviceWait Kind>
+class DeviceIrq final : public DeviceBinding
+{
+    static_assert(
+        Kind == DeviceWait::block || Kind == DeviceWait::entropy || Kind == DeviceWait::transmit
+        || Kind == DeviceWait::audio
+    );
+
+public:
+    template <class Owner>
+    constexpr DeviceIrq(Owner& device, IrqHandler handler)
+        : DeviceBinding(Kind, &device, handler)
+    {
+    }
+
+    RequestGate& request_gate()
+    requires(Kind == DeviceWait::block || Kind == DeviceWait::entropy)
+    {
+        return gate_;
+    }
+};
 
 struct DeviceWaitStatistics
 {

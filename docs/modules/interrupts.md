@@ -157,6 +157,20 @@ router leaves edge-triggered lines unmasked in the top half on this chip
 pending again and its handlers run once more. Level-triggered lines are
 masked as on the other chips.
 
+## Device IRQ ownership
+
+A playback module owns a stable `DeviceIrq<DeviceWait::audio>` and binds it
+under the kernel lock during probe. Removal runs under the audio gate on
+device loss or shutdown, or the kernel lock during unattached teardown.
+The binding uses the board's usual routing and leaves other handlers on
+a shared line intact. The driver must first mask its source or establish
+reset. A typed removal refuses a local snapshot and bounds retries for a
+remote snapshot. Failure retains the binding, callback and module pin.
+The loader counts both the binding and the actual driver function and
+context. Queries of bound lines take the same router lock as removal.
+Playback interrupt handlers acknowledge and post without taking the audio
+gate or a block request gate.
+
 ## Device event sources
 
 `EventSource` names what the kernel loop serves for devices: the console, the

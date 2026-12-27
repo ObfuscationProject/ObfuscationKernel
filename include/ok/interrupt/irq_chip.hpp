@@ -173,6 +173,13 @@ static_assert(RoutableIrqChip<ModelIrqChip>);
 // status, consumes completions) with interrupts disabled, outside trap context.
 using IrqHandler = void (*)(void* context, IrqLine line);
 
+// One stable identity per typed device, including on a shared line.
+struct IrqAction
+{
+    const IrqHandler handler;
+    void* const context;
+};
+
 // Splits an interrupt into a bounded top half and a deferred bottom half. The
 // top half runs in the trap path of the CPU that took the line: it
 // acknowledges the line, masks it so a level-triggered device cannot re-enter
@@ -272,6 +279,20 @@ public:
         return Status::success();
     }
 
+    Status bind_device(IrqLine line, IrqTrigger trigger, IrqAction& action, smp::CpuId target)
+    {
+        if (!action.handler)
+        {
+            return Status::invalid_argument();
+        }
+        return bind(line, trigger, invoke_device, &action, target);
+    }
+
+    Status unbind_device(IrqLine line, IrqAction& action)
+    {
+        return unbind(line, invoke_device, &action);
+    }
+
     // Removes one handler; the line is masked when its last handler goes.
     Status unbind(IrqLine line, IrqHandler handler, void* context)
     {
@@ -293,6 +314,21 @@ public:
                 {
                     continue;
                 }
+                if (handler == invoke_device)
+                {
+                    // Leave ownership intact if a snapshot or the controller still needs it.
+                    if (entry.running.load(std::memory_order_relaxed))
+                    {
+                        return Status::busy();
+                    }
+                    if (entry.count == 1)
+                    {
+                        if (auto status = chip_.mask(line); !status)
+                        {
+                            return status;
+                        }
+                    }
+                }
                 for (usize j = i + 1; j < entry.count; ++j)
                 {
                     entry.handlers[j - 1] = entry.handlers[j];
@@ -302,12 +338,15 @@ public:
                 if (entry.count == 0)
                 {
                     reset(entry);
-                    result = chip_.mask(line);
+                    if (handler != invoke_device)
+                    {
+                        result = chip_.mask(line);
+                    }
                 }
                 break;
             }
         }
-        if (result.code() != StatusCode::not_found)
+        if (handler != invoke_device && result.code() != StatusCode::not_found)
         {
             wait_not_running(entry);
         }
@@ -423,9 +462,16 @@ public:
         {
             for (usize i = 0; i < entry.count; ++i)
             {
-                const auto handler = reinterpret_cast<uptr>(entry.handlers[i].handler);
-                const auto context = reinterpret_cast<uptr>(entry.handlers[i].context);
-                if ((handler >= begin && handler - begin < size) || (context >= begin && context - begin < size))
+                const auto& item = entry.handlers[i];
+                const auto within = [=](auto pointer)
+                {
+                    const auto address = reinterpret_cast<uptr>(pointer);
+                    return address >= begin && address - begin < size;
+                };
+                const auto* action =
+                    item.handler == invoke_device ? static_cast<const IrqAction*>(item.context) : nullptr;
+                if (within(item.handler) || within(item.context)
+                    || (action && (within(action->handler) || within(action->context))))
                 {
                     ++found;
                 }
@@ -558,6 +604,12 @@ public:
         return line < max_irq_lines && lines_[line].running.load(std::memory_order_acquire) != 0;
     }
 
+    [[nodiscard]] bool running_here(IrqLine line) const
+    {
+        return line < max_irq_lines
+               && lines_[line].running.load(std::memory_order_relaxed) == running_value(smp::current_cpu());
+    }
+
     // Some line may be pending (sequentially consistent with the top half's
     // store, so a waiter that published itself first cannot miss it).
     [[nodiscard]] bool pending() const
@@ -587,6 +639,12 @@ public:
 
 private:
     using Guard = smp::RankedSpinGuard<smp::LockRank::irq_router>;
+
+    static void invoke_device(void* context, IrqLine line)
+    {
+        const auto& action = *static_cast<const IrqAction*>(context);
+        action.handler(action.context, line);
+    }
 
     struct Handler
     {

@@ -29,7 +29,7 @@ static_assert(
 );
 
 using Gate = smp::ServingGate<smp::LockRank::audio>;
-constinit Gate gate{};
+constexpr Gate& gate = service_gate;
 
 memory::ModuleMemory& heap()
 {

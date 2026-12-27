@@ -3,11 +3,14 @@
 #include "ok/core/kernel_state.hpp"
 #include "ok/core/types.hpp"
 #include "ok/sched/module_file_handle.hpp"
+#include "ok/smp/gate.hpp"
 
 #include <atomic>
 
 namespace ok::audio
 {
+OK_KERNEL_STATE smp::ServingGate<smp::LockRank::audio> service_gate OK_KERNEL_STATE_INIT({});
+
 // Advisory for one local pick. Tids are never reused.
 OK_KERNEL_STATE std::atomic<u32> refill_tid OK_KERNEL_STATE_INIT({});
 
