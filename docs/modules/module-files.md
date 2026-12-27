@@ -162,7 +162,9 @@ kernel lock on the paths a process uses (`locking.md`):
   (`pin_descriptor` with a reference when a sibling could close the slot),
   then binds it to the calling CPU with `PosixService::FileBinding`.
   Linux ioctl forwarding and the native handlers borrow this pin even if a
-  sibling closes or replaces the descriptor. A parked poll retains its own
+  sibling closes or replaces the descriptor. Held file routes keep the
+  same pin. Scalar and vector transfers pass the classified description
+  directly to the module handler. A missing description gives `EBADF`. A parked poll retains its own
   references and links the file channels before rechecking readiness.
 - **The handlers** take a reference on the file (under `module_files`), drop
   the lock and call the module with no kernel lock held: no BKL, no class A

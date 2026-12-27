@@ -926,6 +926,15 @@ int main()
     const auto anon = linux_call(O::ioctl, fd, make_anon, 1);
     CHECK(anon >= 3 && process->fd_table().entry(static_cast<i32>(anon))->close_on_exec);
     CHECK(linux_call(O::ioctl, anon, 0x4d10, 0) == (anon_token & 0xff));
+    {
+        auto& leader = process->leader();
+        const auto saved = leader.native_frame;
+        leader.native_frame = frame_of(number(O::read), anon, ua(256), 1);
+        native::SyscallRoute held{.family = smp::KernelFamily::file_io};
+        native::refine_held_route(kernel, *process, leader, held, false);
+        CHECK(held.pinned && held.pinned->get()->module_file);
+        leader.native_frame = saved;
+    }
     CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(anon)) == 1);
     CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(fd)) == -22);  // Another kind of module file.
     CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(epfd)) == -9); // Not a module file.
@@ -973,6 +982,9 @@ int main()
         const auto threaded = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(threaded.free && !threaded.bail_out && threaded.pinned && threaded.pinned->referenced());
         leader.native_frame = frame_of(number(O::read), static_cast<u64>(fd), ua(256), 16);
+        native::SyscallRoute held{.family = smp::KernelFamily::file_io};
+        native::refine_held_route(kernel, *process, leader, held, false);
+        CHECK(held.pinned && held.pinned->get() == threaded.pinned->get());
         const auto reading = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(reading.free && reading.pinned && reading.pinned->referenced());
         leader.native_frame = frame_of(number(O::ioctl), static_cast<u64>(epfd), 0x5401, 0);
@@ -987,6 +999,8 @@ int main()
             CHECK(linux_call(O::ioctl, fd, echo, ua(128)) == 0 && get<u32>(132) == 22);
             CHECK(native_call(syscall::Number::write, fd, ua(512), 1) == 1);
             CHECK(linux_call(O::read, fd, ua(256), 1) == 1);
+            CHECK(native_call(syscall::Number::write, fd, ua(512), 1) == 1);
+            CHECK(linux_call(O::read, (u64{1} << 32) | fd, ua(256), 1) == 1);
         }
         CHECK(kernel.posix().duplicate_to(saved_fd.value(), fd) && kernel.posix().close(saved_fd.value()));
         leader.native_frame = saved;
