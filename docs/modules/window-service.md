@@ -789,7 +789,11 @@ Physical allocation, record allocation and the other admission limits
 can still prevent creation. The first direct mapping
 of a protected picture has a service slot even if ordinary mappings are
 full. Other mappings, including fork copies, use ordinary capacity.
-The eight greeter-specific slots are replaced by 34 for service pictures.
+Two slots per shell and engine give 2 × (9 + 8) = 34 direct mappings
+and 34 picture numbers. Adding two manager files leaves 256 − 36 = 220
+ordinary opens. Per desktop 256 − 8 − 1 = 247 windows are available to
+ordinary users. Withdrawal frees the role's windows before its successor
+connects. It need not wait for a surviving mapping to release the old file.
 
 NEXT_OPEN protects a service file even at the ordinary PID and UID
 limits. At saturation a root open is restricted to the manager. Use the
@@ -816,18 +820,18 @@ Bytes below are hosted x86_64 C++23 `sizeof` values, excluding allocator
 headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
 page size is 4,096 bytes on all ten. Both wire layouts use fixed widths.
-Together, the service and empty mapping table occupy 24,552 B in this model.
+Together, the service and empty mapping table occupy 25,064 B in this model.
 The desktop index and mapping pages are extra only while allocated.
 
 | Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
 | --- | --- |
-| Service | 22,768 B resident, formerly 12,712. Includes nine 808 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. Two shared rings of 64 × 32 B each for intercepted keys and waiting candidate actions. |
+| Service | 23,280 B resident. Includes nine 864 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. Two shared rings of 64 × 32 B each for intercepted keys and waiting candidate actions. |
 | Desktop index | One 4,032 B object per created desktop, freed on desktop end. 256 pointers (2,048 B) and eight 248 B blocks for geometry, visibility, focus and stacking rank. |
-| Connection and account | One 7,592 B record per open (formerly 7,496 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
+| Connection and account | One 7,608 B record per open, charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
 | Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, decisions, repeat stops, buttons, candidate wheels and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 56 B = 896 B. A wake batch holds 256 file pointers (2,048 B). |
 | Input | 32 simultaneous press records × 24 B = 768 B. Eight device decoders × 36 B = 288 B. |
-| Native windows and surfaces | One 1,016 B record per window in a 1,024 B allocation, including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
-| Buffer records and pictures | Each buffer is 72 B (formerly 64 B), a 128 B slab charge. A compositor view is 16 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. A full bitmap refuses attachment. The current scene uses 256 picture bucket heads (2,048 B). |
+| Native windows and surfaces | One 1,024 B record per window in a 1,024 B allocation, including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
+| Buffer records and pictures | Each buffer is 88 B, a 128 B slab charge. A compositor view is 16 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. Ordinary pictures may occupy 65,501 numbers, leaving 34 for services. The current scene uses 256 picture bucket heads (2,048 B). |
 | Buffer pages | At most 8,192 × 8,192 × 4 B = 256 MiB each. For P data pages and W bytes per pointer, allocate T = ceil(P / (4,096 / W)) table pages and T × W bytes for their pointers. At maximum, 128 tables and 1,024 B on 64-bit, 64 tables and 256 B on 32-bit. One shared zero page for revoked views. |
 | Clipboard | One item per desktop, at most 1 MiB of data and a 64 B media type. Same page layout as buffers. |
 | Scene snapshot | 256 × 336 B = 86,016 B payload. Each connection has 22 page pointers (176 B). The compositor grows its snapshot by one page of 12 records at a time, at most 90,112 B cached. Concurrent copies borrow separate pages. |
@@ -902,19 +906,23 @@ report RCU checkpoints for each data page outside the service lock.
   attempting to use the buffer, and a window closed during copyout. On 64 MiB
   of modeled RAM it fills the ordinary allowance and allocates the full
   greeter reserve. The model checks that retired and cancelled buffers
-  still count before disposal and that only greeter programs get the
-  mapping grant. It also checks seat input handoff, two fake screens with
+  still count before disposal and only the first direct mapping of a
+  service picture gets the mapping grant. It also checks seat input handoff, two fake screens with
   failed flushes, late copy faults and a mapping table with a recording
   backend for fork and revocation. Scene tests fragment free memory,
   take another scene, present black and attempt completion during copy.
   Five threads use the real lock while desktops end under their programs
   and the compositor.
-  The large node model fills two desktops with 512 windows, 224 program
-  opens on the shown desktop and 1,280 mappings. It checks quota isolation,
+  The large node model fills two desktops with 494 program windows, 212 program
+  opens on the shown desktop and 1,235 mappings. It checks quota isolation,
   stale numbers, short snapshots and reclamation. A separate
   run tries all 120 orders of closing the client, unmapping the two views,
   ending the desktop and completing the frame. The state model holds all
-  65,535 picture numbers through retirement, frees one and reuses it.
+  65,501 ordinary picture numbers through retirement and still paints a panel.
+  Four randomized runs fill ordinary files, mappings, windows, PID and
+  desktop storage and the global page allowance. They vary service order,
+  copy faults, inherited callers and teardown, replacing the manager,
+  panel, lock screen and engine with old mappings and files still held.
   `--sanitize` adds the address, undefined behaviour and thread sanitizers.
 - The same runner compiles `tests/native/window_wire_compile.c` as C11.
   `tests/host/window_shell_tests.hpp` exercises the shell, menus, desktop

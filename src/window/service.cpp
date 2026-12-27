@@ -1658,11 +1658,16 @@ Status Service::attach_buffer(Connection& connection, ok_window_buffer& request,
             connection.last_buffer = connection.last_buffer % last_buffer_number + 1;
         } while (own_buffer(connection, connection.last_buffer).window);
         record.number = connection.last_buffer;
+        if (!record.service_instance && ordinary_pictures_ == last_buffer_number - service_pictures)
+        {
+            return Status::no_space("service picture numbers");
+        }
         record.picture = next_picture();
         if (!record.picture)
         {
             return Status::no_space("picture numbers");
         }
+        ordinary_pictures_ += !record.service_instance;
         record.state = BufferState::pending;
         record.references = 2; // The window may disappear during copyout.
         slot = &record;
@@ -4168,6 +4173,7 @@ void Service::drop_buffer(Buffer& buffer, Retired& retired)
     }
     if (buffer.picture)
     {
+        ordinary_pictures_ -= !buffer.service_instance;
         pictures_[buffer.picture / 64] &= ~(u64{1} << (buffer.picture % 64));
     }
     cancel_buffer(buffer, retired);

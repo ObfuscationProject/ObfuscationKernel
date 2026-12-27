@@ -4981,11 +4981,13 @@ void release_orders(Machine& machine)
 
 void picture_exhaustion()
 {
-    Session model;
+    Desk model;
     model.service.limit({200000, 200000, 0});
+    static_assert(service_pictures == user::module_mapping_service_picture_reserve);
+    constexpr auto ordinary = last_buffer_number - service_pictures;
     const u32 window = model.window(model.program, toplevel()).value();
     std::vector<Buffer*> held;
-    for (u32 i = 0; i < last_buffer_number; ++i)
+    for (u32 i = 0; i < ordinary; ++i)
     {
         auto record = model.buffer(model.program, picture(window, 1, 1)).value();
         auto mapped = model.service.map_buffer(model.program, record.offset, record.length, false);
@@ -4996,11 +4998,23 @@ void picture_exhaustion()
     CHECK(code(model.buffer(model.program, picture(window, 1, 1)).status()) == StatusCode::no_space);
     CHECK(model.service.pages() == 2 * held.size());
     Retired retired{};
+    Connection shell{};
+    Account opener{.pid = 42};
+    auto& service = model.service;
+    ok_window_designate grant{sizeof(grant), model.desktop_number, opener.pid, 0};
+    CHECK(service.open(shell, 1000, nullptr, &opener) && service.designate(model.manager, grant, retired, true));
+    CHECK(service.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, model.desktop_number)));
+    auto layer = toplevel(0, 0);
+    layer.kind = OK_WINDOW_KIND_LAYER;
+    auto panel = picture(model.window(shell, layer).value(), 800, 40);
+    panel.flags = OK_WINDOW_BUFFER_SERVICE;
+    CHECK(model.buffer(shell, panel));
+    model.close(shell);
     model.service.unmap_buffer(*held.back(), retired);
     held.pop_back();
     model.collect(retired);
     CHECK(model.buffer(model.program, picture(window, 1, 1)));
-    CHECK(model.program.windows->buffers[0]->picture == last_buffer_number);
+    CHECK(model.program.windows->buffers[0]->picture == ordinary + 2);
     model.close(model.program);
     for (auto* buffer : held)
     {
@@ -5280,6 +5294,10 @@ int main()
     release_orders(*machine);
     process_limits(*machine);
     full_desktop(*machine);
+    for (u32 seed = 1; seed <= 4; ++seed)
+    {
+        random_recovery(*machine, seed);
+    }
 #if defined(OK_HOSTED_LOCK_MODEL)
     race(*machine);
 #endif

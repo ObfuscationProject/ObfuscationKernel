@@ -43,9 +43,10 @@ constexpr usize buffer_tables(usize pages)
 // Opaque page offsets fit even a 32-bit byte offset.
 inline constexpr u32 buffer_offset_shift = 12;
 inline constexpr u32 last_buffer_number = 0xffff;
-// Connections one user other than root may hold open, in all roles.
+// Two generations per shell and per ordinary desktop's engine.
+inline constexpr u32 service_pictures = 2 * (2 * OK_WINDOW_MAX_DESKTOPS - 1);
 inline constexpr u32 user_connection_capacity = OK_WINDOW_MAX_CONNECTIONS;
-inline constexpr u32 ordinary_connections = 220;
+inline constexpr u32 ordinary_connections = 256 - service_pictures - 2;
 inline constexpr u32 desktop_connection_capacity = OK_WINDOW_MAX_CONNECTIONS;
 inline constexpr u32 process_connection_capacity = 64;
 inline constexpr u32 process_window_capacity = OK_WINDOW_MAX_DESKTOP_WINDOWS / 2;
@@ -845,6 +846,7 @@ private:
     u32 exposed_{};   // Displays that may still show a desktop.
     u32 uncovered_{}; // Those still awaiting a full post-lock present.
     u32 last_picture_{};
+    u32 ordinary_pictures_{};
     std::array<u64, (last_buffer_number + 1) / 64> pictures_{}; // The numbers in use.
 
     ok_window_screen screen_{};
