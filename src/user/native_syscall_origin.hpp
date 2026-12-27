@@ -732,15 +732,18 @@ public:
         }
     }
 
-    void revoke_process(sched::ProcessId pid)
+    // At exec commit the old leases are in escrow, no longer in the TCBs.
+    void revoke_lease(Handle lease, memory::KernelEntryStackOwner owner)
     {
-        smp::check_bkl("SyscallOriginTable::revoke_process");
-        for (auto& record : records_)
+        smp::check_bkl("SyscallOriginTable::revoke_lease");
+        if (lease.pool != pool_ || lease.slot >= capacity)
         {
-            if (record.identity.pid == pid)
-            {
-                revoke_record(record);
-            }
+            return;
+        }
+        auto& record = records_[lease.slot];
+        if (record.identity.lease == lease && record.identity.pid == owner.pid && record.identity.tid == owner.tid)
+        {
+            revoke_record(record);
         }
     }
 
@@ -1272,8 +1275,7 @@ public:
             const auto* record = resolve_linux_udp_receive_identity(identity);
             return record && !record->linux_udp_borrows && record->linux_udp_receive_binding == binding
                    && same_frame(record->frame, frame) && binding.ticket.generation
-                   && (current_linux_udp_wait(*record, binding, sched::WaitCompletion::none)
-                       || current_linux_udp_wait(*record, binding, sched::WaitCompletion::ready));
+                   && current_linux_udp_wait(*record, binding);
         }
         const auto* record = resolve(identity);
         return record && record->kind == Kind::linux_restart && record->bound && family_admits<Binding>(record->family)
@@ -1379,31 +1381,18 @@ public:
         return true;
     }
 
-    void retire_pipe(sched::ProcessId pid, sched::ThreadId tid, const PipeBinding& binding)
-    {
-        retire_binding(pid, tid, binding);
-    }
-
-    void retire_pipe_write(sched::ProcessId pid, sched::ThreadId tid, const PipeWriteBinding& binding)
-    {
-        retire_binding(pid, tid, binding);
-    }
-
-    void retire_child(sched::ProcessId pid, sched::ThreadId tid, const ChildBinding& binding)
-    {
-        retire_binding(pid, tid, binding);
-    }
-
-    void retire_futex(sched::ProcessId pid, sched::ThreadId tid, const FutexBinding& binding)
-    {
-        retire_binding(pid, tid, binding);
-    }
-
     template <typename Binding>
-    requires terminal_binding<Binding>
-    void retire_terminal(sched::ProcessId pid, sched::ThreadId tid, const Binding& binding)
+    requires supported_binding<Binding>
+    void retire_binding(const sched::ThreadControlBlock* thread, const Binding& binding)
     {
-        retire_binding(pid, tid, binding);
+        auto* record = thread ? owned(*thread) : nullptr;
+        if (record && record->kind == Kind::linux_restart && record->live && record->bound
+            && family_admits<Binding>(record->family) && record->terminal == terminal_tag<Binding>()
+            && bound_record<Binding>(*record) == binding)
+        {
+            record->live = false;
+            record->bound = false;
+        }
     }
 
     // The binding of the console wait the record currently owns.
@@ -1645,11 +1634,6 @@ public:
         return true;
     }
 
-    void retire_tcp(sched::ProcessId pid, sched::ThreadId tid, const TcpBinding& binding)
-    {
-        retire_binding(pid, tid, binding);
-    }
-
     [[nodiscard]] bool has_tcp_immediate(const sched::ThreadControlBlock& thread) const
     {
         const auto* record = owned(thread);
@@ -1701,7 +1685,7 @@ public:
         const LinuxUdpReceiveCapture& capture,
         const Frame& frame,
         const LinuxUdpReceiveBinding& binding,
-        sched::WaitCompletion cause
+        std::optional<sched::WaitCompletion> cause = std::nullopt
     ) const
     {
         const auto* record = resolve_linux_udp_receive(capture);
@@ -1812,8 +1796,7 @@ public:
         auto* record = resolve_linux_udp_receive(capture);
         if (!record || record->linux_udp_borrows || !binding.ticket.generation
             || record->linux_udp_receive_binding != binding || !same_frame(record->frame, frame)
-            || (!current_linux_udp_wait(*record, binding, sched::WaitCompletion::none)
-                && !current_linux_udp_wait(*record, binding, sched::WaitCompletion::ready)))
+            || !current_linux_udp_wait(*record, binding))
         {
             return Status::denied("Linux UDP interruption lost exact published authority");
         }
@@ -2049,7 +2032,7 @@ private:
 
     static void revoke_record(Record& record)
     {
-        // revoke() for the owner (its CPU, or the kernel lock), revoke_process under the lock.
+        // revoke() for the owner (its CPU, or the kernel lock), revoke_lease under the lock.
         if (record.linux_udp_borrows)
         {
             record.linux_udp_revoke_pending = true;
@@ -2215,23 +2198,6 @@ private:
         }
     }
 
-    template <typename Binding>
-    requires supported_binding<Binding>
-    void retire_binding(sched::ProcessId pid, sched::ThreadId tid, const Binding& binding)
-    {
-        smp::check_owner_or_bkl(pid, tid, "SyscallOriginTable::retire_binding");
-        for (auto& record : records_)
-        {
-            if (record.kind == Kind::linux_restart && record.live && record.bound && record.identity.pid == pid
-                && record.identity.tid == tid && family_admits<Binding>(record.family)
-                && record.terminal == terminal_tag<Binding>() && bound_record<Binding>(record) == binding)
-            {
-                record.live = false;
-                record.bound = false;
-            }
-        }
-    }
-
     [[nodiscard]] static bool current_bound_wait(const Record& record)
     {
         if (record.kind == Kind::native_udp_receive)
@@ -2243,8 +2209,7 @@ private:
         }
         if (record.kind == Kind::linux_udp_receive)
         {
-            return current_linux_udp_wait(record, record.linux_udp_receive_binding, sched::WaitCompletion::none)
-                   || current_linux_udp_wait(record, record.linux_udp_receive_binding, sched::WaitCompletion::ready);
+            return current_linux_udp_wait(record, record.linux_udp_receive_binding);
         }
         if (record.kind != Kind::linux_restart)
         {
@@ -2531,20 +2496,23 @@ private:
         {
             return std::nullopt;
         }
-        const auto wait = record.scheduler->wait_snapshot(*process, *thread);
-        return wait.active || wait.runnable() ? wait.observe(ticket, sched::ThreadWaitReason::udp_receive, endpoint)
-                                              : std::nullopt;
+        return record.scheduler
+            ->observe_wait(*process, *thread, ticket, sched::ThreadWaitReason::udp_receive, endpoint);
     }
 
     [[nodiscard]] static bool current_linux_udp_wait(
         const Record& record,
         const LinuxUdpReceiveBinding& binding,
-        sched::WaitCompletion cause
+        std::optional<sched::WaitCompletion> expected = std::nullopt
     )
     {
-        return record.scheduler && valid_linux_udp_binding(record.identity, binding, true)
-               && (cause == sched::WaitCompletion::none || cause == sched::WaitCompletion::ready)
-               && udp_completion(record, binding.ticket, binding.endpoint) == cause;
+        if (!record.scheduler || !valid_linux_udp_binding(record.identity, binding, true))
+        {
+            return false;
+        }
+        const auto cause = udp_completion(record, binding.ticket, binding.endpoint);
+        return (cause == sched::WaitCompletion::none || cause == sched::WaitCompletion::ready)
+               && (!expected || cause == expected);
     }
 
     [[nodiscard]] bool current_linux_udp_access(const Identity& identity, const LinuxUdpReceiveBinding& binding) const
@@ -2564,7 +2532,9 @@ private:
             return false;
         }
         return binding.ticket.generation
-                   ? current_linux_udp_wait(*record, binding, sched::WaitCompletion::ready)
+                   ? valid_linux_udp_binding(identity, binding, true)
+                         && wait.observe(binding.ticket, sched::ThreadWaitReason::udp_receive, binding.endpoint)
+                                == sched::WaitCompletion::ready
                    : valid_linux_udp_binding(identity, binding, false) && wait.ticket == record->linux_udp_wait
                          && thread->dispatch_count == record->linux_udp_dispatch;
     }
@@ -2956,10 +2926,14 @@ private:
     static bool current_wait(const Record& record, const TcpBinding& binding)
     {
         const auto* thread = record.scheduler->find_thread(record.identity.pid, record.identity.tid);
-        return thread && thread->syscall_pending && thread->wait_registration.ticket() == binding.ticket
-               && (thread->wait_registration.active()
-                       ? thread->wait_reason == sched::ThreadWaitReason::poll
-                       : thread->wait_registration.completion() == sched::WaitCompletion::interrupted);
+        const auto* process = record.scheduler->find(record.identity.pid);
+        if (!process || !thread || !thread->syscall_pending)
+        {
+            return false;
+        }
+        const auto cause =
+            record.scheduler->observe_wait(*process, *thread, binding.ticket, sched::ThreadWaitReason::poll);
+        return cause == sched::WaitCompletion::none || cause == sched::WaitCompletion::interrupted;
     }
 
     [[nodiscard]] static bool current_wait(const Record& record, const ChildBinding& binding)

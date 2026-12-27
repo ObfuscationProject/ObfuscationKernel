@@ -1493,7 +1493,7 @@ bool private_sleep_signal_ready(
     const sched::ThreadControlBlock& thread
 )
 {
-    if (!PrivateSleepInterruption::owns(process, thread, thread.wait_registration.ticket()))
+    if (!PrivateSleepInterruption::owns(process, thread, kernel.scheduler().wait_snapshot(process, thread)))
     {
         return false;
     }
@@ -1527,7 +1527,7 @@ bool private_sleep_signal_complete(
         started = false;
         return false;
     }
-    const auto ticket = thread.wait_registration.ticket();
+    const auto ticket = kernel.scheduler().wait_snapshot(process, thread).ticket;
     const auto completion = PrivateSleepInterruption::complete(
         kernel.scheduler(),
         process,
@@ -2295,8 +2295,7 @@ bool private_child_signal_complete(
 
 struct PrivateFutexSignal
 {
-    memory::ObjectHandle object{};
-    FutexWait wait{};
+    SyscallOrigins::FutexBinding binding{};
     SyscallOrigins::Identity origin{};
     PrivateSignalView::Delivery pending{};
     sched::SignalAction action{};
@@ -2336,12 +2335,11 @@ bool private_futex_signal_owned(
     }
     const auto origin = syscall_origins.identity(process, thread);
     // Timed waits own an interruptible continuation, but no restart permit.
-    if (!syscall_origins.validate_bound(origin, thread.native_frame, futex_origin_binding(object, wait)))
+    out.binding = futex_origin_binding(object, wait);
+    if (!syscall_origins.validate_bound(origin, thread.native_frame, out.binding))
     {
         return false;
     }
-    out.object = object;
-    out.wait = wait;
     out.origin = origin;
     return true;
 }
@@ -2357,12 +2355,12 @@ bool private_futex_signal_select(
     {
         return false;
     }
-    if (out.wait.timeout_address)
+    if (out.binding.timeout_address)
     {
         const auto now = arch::monotonic_nanoseconds();
         // Expiry and a previously claimed wake complete through the normal path.
         // Never reread or rebase the original relative timeout in user memory.
-        if (!now || !out.wait.timeout.armed() || now.value() >= out.wait.timeout.deadline())
+        if (!now || !out.binding.deadline || now.value() >= out.binding.deadline)
         {
             return false;
         }
@@ -2418,14 +2416,13 @@ bool private_futex_signal_complete(
     {
         return false;
     }
-    const auto& wait = selected.wait;
-    const auto binding = futex_origin_binding(selected.object, wait);
+    const auto& binding = selected.binding;
     if (selected.action.handler == sched::SignalAction::default_handler)
     {
         finish(kernel, process.pid(), 0, static_cast<u8>(selected.pending.info.signal));
         return false;
     }
-    auto record = futex_objects.resolve(selected.object);
+    auto record = futex_objects.resolve(binding.object);
     if (!record)
     {
         runtime_failure = record.status();
@@ -2435,7 +2432,7 @@ bool private_futex_signal_complete(
     constexpr u64 sa_restart = 0x10000000;
     // Linux ERESTART_RESTARTBLOCK becomes EINTR for a caught timed WAIT,
     // independently of SA_RESTART. Only the original null timeout may restart.
-    const bool restart = !wait.timeout_address && (selected.action.flags & sa_restart) != 0;
+    const bool restart = !binding.timeout_address && (selected.action.flags & sa_restart) != 0;
     bool published = false;
     // Published and interrupted under the wait's bucket (spec 4.5). A waker
     // or the timeout that completed the wait first wins: its result comes
@@ -2507,7 +2504,7 @@ bool private_futex_signal_complete(
     }
     // Exact ticket retirement and object release precede handler construction.
     // Sigreturn restores only the user frame; a restart must execute anew.
-    cancel_futex(kernel, selected.object, "interrupted", restart ? 0 : -4);
+    cancel_futex(kernel, binding.object, "interrupted", restart ? 0 : -4);
     thread.syscall_pending = false;
     if (!runtime_failure)
     {
@@ -2517,11 +2514,11 @@ bool private_futex_signal_complete(
     if constexpr (native_signal_diagnostics)
     {
         emit("OK_NATIVE_FUTEX_SIGNAL pid=");
-        emit_number(wait.pid);
+        emit_number(binding.ticket.owner);
         emit(" tid=");
-        emit_number(wait.tid);
+        emit_number(binding.ticket.thread);
         emit(" wait=");
-        emit_number(wait.ticket.generation);
+        emit_number(binding.ticket.generation);
         emit(" origin=");
         emit_number(selected.origin.capture);
         emit(" signal=");
@@ -2530,17 +2527,17 @@ bool private_futex_signal_complete(
         emit(" pc=");
         emit_number(thread.native_frame.pc);
         emit(" syscall=");
-        emit_number(wait.syscall);
+        emit_number(binding.syscall);
         emit(" address=");
-        emit_number(wait.address);
+        emit_number(binding.address);
         emit(" operation=");
         emit_number(binding.operation);
         emit(" expected=");
-        emit_number(wait.expected);
+        emit_number(binding.expected);
         emit(" timeout=");
-        emit_number(wait.timeout_address);
+        emit_number(binding.timeout_address);
         emit(" deadline=");
-        emit_number(wait.timeout.deadline());
+        emit_number(binding.deadline);
         emit(" live=");
         emit_number(futex_objects.accounting().live_objects);
         emit("\n");
@@ -2767,35 +2764,23 @@ bool private_signal_wait_frame(const sched::ThreadControlBlock& thread, const Pr
     return record.request.kind == SignalWaitKind::suspend && result && result.value().error == 4;
 }
 
-bool private_signal_wait_owner(
+std::optional<sched::WaitCompletion> private_signal_wait_owner(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread
 )
 {
     const auto* r = signal_waits.find(thread);
-    return r && r->phase == PrivateSignalWaitState::Phase::waiting && kernel.scheduler().find(process.pid()) == &process
-           && kernel.scheduler().find_thread(process.pid(), thread.tid) == &thread && process.pid() == thread.owner
-           && process.resources().personality == Personality::linux && !process.departed() && thread.native_active
-           && thread.syscall_pending && private_signal_wait_frame(thread, *r)
-           && thread.wait_registration.ticket() == r->ticket;
-}
-
-bool private_signal_wait_owned(
-    Kernel& kernel,
-    const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
-)
-{
-    if (!private_signal_wait_owner(kernel, process, thread))
+    if (!(r && r->phase == PrivateSignalWaitState::Phase::waiting && kernel.scheduler().find(process.pid()) == &process
+          && kernel.scheduler().find_thread(process.pid(), thread.tid) == &thread && process.pid() == thread.owner
+          && process.resources().personality == Personality::linux && !process.departed() && thread.native_active
+          && thread.syscall_pending && private_signal_wait_frame(thread, *r)))
     {
-        return false;
+        return std::nullopt;
     }
-    const auto& r = *signal_waits.find(thread);
-    const auto reason = r.request.kind == SignalWaitKind::timed ? sched::ThreadWaitReason::signal_wait
-                                                                : sched::ThreadWaitReason::signal_suspend;
-    return thread.state == sched::ProcessState::blocked && thread.wait_reason == reason && thread.wait_key == r.epoch
-           && thread.wait_registration.pending(r.ticket);
+    const auto reason = r->request.kind == SignalWaitKind::timed ? sched::ThreadWaitReason::signal_wait
+                                                                 : sched::ThreadWaitReason::signal_suspend;
+    return kernel.scheduler().observe_wait(process, thread, r->ticket, reason, r->epoch);
 }
 } // namespace
 enum class PrivateSignalWaitOutcome : u8
@@ -2825,30 +2810,21 @@ PrivateSignalWaitSelection private_signal_wait_select(
     u64 now
 )
 {
-    if (!private_signal_wait_owner(kernel, process, thread))
+    const auto cause = private_signal_wait_owner(kernel, process, thread);
+    if (!cause)
     {
         return {};
+    }
+    if (*cause != sched::WaitCompletion::none)
+    {
+        // A readiness wake alone consumes no signal.
+        return {
+            *cause == sched::WaitCompletion::ready ? PrivateSignalWaitOutcome::rearm
+                                                   : PrivateSignalWaitOutcome::cancelled,
+            {}
+        };
     }
     const auto& r = *signal_waits.find(thread);
-    if (!thread.wait_registration.active())
-    {
-        // A committed external cancellation owns the outcome. A generic ready
-        // wake only rearms the copied logical request; it consumes no signal.
-        if (thread.state == sched::ProcessState::runnable || thread.state == sched::ProcessState::running)
-        {
-            return {
-                thread.wait_registration.completion() == sched::WaitCompletion::ready
-                    ? PrivateSignalWaitOutcome::rearm
-                    : PrivateSignalWaitOutcome::cancelled,
-                {}
-            };
-        }
-        return {};
-    }
-    if (!private_signal_wait_owned(kernel, process, thread))
-    {
-        return {};
-    }
     auto pending = private_signal_pending(kernel, process, thread);
     if (!pending)
     {
@@ -3360,8 +3336,8 @@ bool private_signal_admit_blocked(
     PrivateChildSignal child;
     PrivateFutexSignal futex;
     PrivatePollSignal poll;
-    return private_signal_wait_owned(kernel, recipient, target)
-           || PrivateSleepInterruption::owns(recipient, target, target.wait_registration.ticket())
+    return private_signal_wait_owner(kernel, recipient, target) == sched::WaitCompletion::none
+           || PrivateSleepInterruption::owns(recipient, target, kernel.scheduler().wait_snapshot(recipient, target))
            || private_pipe_signal_owned(kernel, recipient, target, pipe)
            || private_pipe_write_signal_owned(kernel, recipient, target, pipe_write)
            || private_child_signal_owned(kernel, recipient, target, child)
@@ -3411,7 +3387,7 @@ std::optional<bool> private_free_wait_admitted(
     }
     if (thread.native_deadline.armed())
     {
-        return PrivateSleepInterruption::owns(process, thread, thread.wait_registration.ticket());
+        return PrivateSleepInterruption::owns(process, thread, kernel.scheduler().wait_snapshot(process, thread));
     }
     // A cpuN/online write waits uninterruptibly (D); a kill ends it through
     // the pending exit (docs/modules/sysfs.md).
@@ -4435,12 +4411,11 @@ bool private_linux_udp_signal_owned(
         return false;
     }
     const auto& wait = *resolved.value();
-    const auto cause = kernel.scheduler().wait_snapshot(process, thread).completion;
     if (member->pid != process.pid() || member->tid != thread.tid || wait.pid != process.pid() || wait.tid != thread.tid
         || wait.phase != LinuxUdpReceivePhase::published || !wait.capture || !wait.binding
         || *wait.binding != linux_udp_receive_binding(object, wait)
         || syscall_origins.linux_udp_receive_borrowed(*wait.capture)
-        || !syscall_origins.validate_linux_udp_receive(*wait.capture, thread.native_frame, *wait.binding, cause))
+        || !syscall_origins.validate_linux_udp_receive(*wait.capture, thread.native_frame, *wait.binding))
     {
         return false;
     }

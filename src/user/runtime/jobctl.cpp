@@ -492,6 +492,16 @@ void private_jobctl_settle(Kernel& kernel)
 
 namespace
 {
+bool jobctl_qualified(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread
+)
+{
+    const auto wait = kernel.scheduler().wait_snapshot(process, thread);
+    return wait.runnable() || private_wait_interruptible(kernel, process, thread, wait);
+}
+
 JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& recipient, const JobSignalRequest& request)
 {
     auto& scheduler = kernel.scheduler();
@@ -547,6 +557,16 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
                 if (state->deferred_fatal)
                 {
                     jobctl_condemn(kernel, *state, recipient);
+                }
+                else if (linux)
+                {
+                    for (const auto& thread : recipient.live_threads())
+                    {
+                        if (thread.native_active)
+                        {
+                            private_park_condemn(kernel, recipient, thread);
+                        }
+                    }
                 }
             }
         }
@@ -667,8 +687,7 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
         unblocked = true;
         // A waiting thread qualifies by its wait's interruptible class (spec
         // 4.7), recorded when it parked.
-        const auto wait = kernel.scheduler().wait_snapshot(recipient, thread);
-        qualified |= wait.runnable() || private_wait_interruptible(kernel, recipient, thread, wait);
+        qualified |= jobctl_qualified(kernel, recipient, thread);
     }
     if (!ignored && unblocked && !qualified && !recipient.job_control().stopped)
     {
@@ -722,11 +741,14 @@ JobSignalOutcome private_generate_signal(
     return outcome;
 }
 
-// Linux copy_process refuses a fork while a signal is pending (spec 4.12).
-// A pending fatal default the caller can take is decided now as the group's
-// pending exit, so the fork's publication undoes the child: a kill(-pgrp)
-// queued on the parent before the child existed cannot miss the child.
-void private_fork_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+namespace
+{
+void condemn_pending_default(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    bool parking
+)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     if (process.resources().personality != Personality::linux || process.pid() == sched::user_init_pid)
@@ -753,11 +775,50 @@ void private_fork_condemn(Kernel& kernel, sched::ProcessControlBlock& process, c
         if (action && action->handler == sched::SignalAction::default_handler
             && job::default_action(numbering, signal) == job::DefaultAction::terminate)
         {
+            if (parking && next.from_shared)
+            {
+                bool eligible = false;
+                for (const auto& peer : process.live_threads())
+                {
+                    if (&peer != &thread && peer.native_active && !peer.native_signal_mask.contains(signal)
+                        && jobctl_qualified(kernel, process, peer))
+                    {
+                        eligible = true;
+                        break;
+                    }
+                }
+                if (eligible)
+                {
+                    blocked.set(signal);
+                    continue;
+                }
+            }
             state->deferred_fatal = static_cast<u8>(signal);
             jobctl_condemn(kernel, *state, process);
             return;
         }
         blocked.set(signal);
+    }
+}
+
+} // namespace
+
+// Linux copy_process refuses a fork while a signal is pending (spec 4.12).
+// A pending fatal default the caller can take is decided now as the group's
+// pending exit, so the fork's publication undoes the child: a kill(-pgrp)
+// queued on the parent before the child existed cannot miss the child.
+void private_fork_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+{
+    condemn_pending_default(kernel, process, thread, false);
+}
+
+// A provisional recipient can no longer take its pending default.
+void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+{
+    if (!process.job_control().stopped && private_signal_maybe_pending(kernel, process, thread)
+        && !jobctl_qualified(kernel, process, thread))
+    {
+        condemn_pending_default(kernel, process, thread, true);
     }
 }
 
@@ -965,6 +1026,8 @@ BackgroundAccess private_terminal_background(
     {
         return BackgroundAccess::io_error;
     }
+    // A continue can run between this stop and the job-control park.
+    thread.terminal_gate_mark = kernel.scheduler().wait_snapshot(caller, thread).continue_generation;
     static_cast<void>(send_kernel_group_signal(kernel, group, signal));
     const auto* process = kernel.scheduler().find(caller.pid());
     if (!process || jobctl_completed(*process))
@@ -994,7 +1057,7 @@ i64 private_job_control_park(
 )
 {
     const SignalHold signal_hold; // Signal state (WP7b).
-    auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::job_control, key);
+    auto ticket = register_terminal_wait(kernel.scheduler(), sched::ThreadWaitReason::job_control, key);
     if (!ticket)
     {
         return error(ticket.status());
@@ -1347,7 +1410,7 @@ struct ConsoleReadAccess
 
     static void retire(Kernel&, sched::ThreadControlBlock& thread, const Selection& selection, i64)
     {
-        syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding);
+        syscall_origins.retire_binding(&thread, selection.binding);
         thread.console_wait_epoch = 0;
     }
 };
@@ -1372,7 +1435,7 @@ struct JobControlAccess
     )
     {
         const auto bound = syscall_origins.bound_terminal_control(origin, thread.native_frame);
-        if (!bound || bound->ticket != thread.wait_registration.ticket())
+        if (!bound)
         {
             return false;
         }
@@ -1403,7 +1466,7 @@ struct JobControlAccess
 
     static void retire(Kernel&, sched::ThreadControlBlock& thread, const Selection& selection, i64)
     {
-        syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding);
+        syscall_origins.retire_binding(&thread, selection.binding);
     }
 };
 
@@ -1430,7 +1493,7 @@ struct ModuleCallAccess
     )
     {
         const auto bound = syscall_origins.bound_module_call(origin, thread.native_frame);
-        if (!bound || bound->ticket != thread.wait_registration.ticket())
+        if (!bound)
         {
             return false;
         }
@@ -1461,7 +1524,7 @@ struct ModuleCallAccess
 
     static void retire(Kernel& kernel, sched::ThreadControlBlock& thread, const Selection& selection, i64)
     {
-        syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding);
+        syscall_origins.retire_binding(&thread, selection.binding);
         cancel_lock_waits(kernel, thread.owner, thread.tid);
     }
 };

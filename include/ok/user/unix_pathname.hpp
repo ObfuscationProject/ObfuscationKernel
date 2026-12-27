@@ -25,7 +25,8 @@ i64 unix_pathname(
     FillArguments&& fill_arguments,
     CopyIn&& copy_in,
     CopyOut&& copy_out,
-    Writable&& writable
+    Writable&& writable,
+    u64* wait_key = nullptr
 )
 {
     using Call = abi::linux_user::UnixPathCall;
@@ -183,7 +184,7 @@ i64 unix_pathname(
             const auto result = posix.bind_unix_description(id, path.value().view());
             return result ? 0 : failure(result);
         }
-        const auto result = posix.connect_unix_description(id, path.value().view());
+        const auto result = posix.connect_unix_description(id, path.value().view(), wait_key);
         return result ? (result.value() ? 0 : -111) : failure(result.status());
     }
     if (operation == Call::listen)

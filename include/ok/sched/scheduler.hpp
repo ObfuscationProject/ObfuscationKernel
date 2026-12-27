@@ -1225,7 +1225,8 @@ public:
         bool timer_expired,
         private_pty::ReadTimer timer,
         std::span<std::byte> staged,
-        std::optional<PreparedPtyRead>* preview
+        std::optional<PreparedPtyRead>* preview,
+        PtyReadState* blocked = nullptr
     );
     // A PTY read as prepare and preview (tty lock), copy-out (`copy`, no lock)
     // and commit (tty lock, revision check; spec 4.13). A commit another
@@ -1245,7 +1246,8 @@ public:
         bool timer_expired,
         private_pty::ReadTimer timer,
         Copy&& copy,
-        Writable&& writable
+        Writable&& writable,
+        PtyReadState* blocked = nullptr
     )
     {
         for (usize attempt = 0;; ++attempt)
@@ -1257,8 +1259,16 @@ public:
             }
             std::array<std::byte, private_pty::RawPtyTable<>::queue_capacity> staged{};
             std::optional<PreparedPtyRead> preview;
-            auto size =
-                stage_pty_read(description, endpoint, count, timer_expired, timer, staged, last ? nullptr : &preview);
+            auto size = stage_pty_read(
+                description,
+                endpoint,
+                count,
+                timer_expired,
+                timer,
+                staged,
+                last ? nullptr : &preview,
+                blocked
+            );
             if (!size)
             {
                 return size;
@@ -1470,7 +1480,8 @@ public:
         u16 description,
         const fs::SocketPathReference* target,
         UnixPeerCredentials credentials,
-        std::string_view abstract
+        std::string_view abstract,
+        u64* wait_key = nullptr
     );
     Status listen_unix_socket(u16 description, usize backlog, UnixPeerCredentials credentials);
     Status connect_unix_socket(u16 description, const fs::SocketPathReference& target, UnixPeerCredentials credentials);
@@ -1529,6 +1540,13 @@ public:
     // drops whatever its previous wait left linked. Tokens never identify a
     // TCB address.
     Result<WaitTicket> register_current_wait(ThreadWaitReason reason, u64 key);
+
+    // The owner continues in the same syscall, even if a wake beat cancellation.
+    void cancel_current_wait(WaitTicket ticket)
+    {
+        static_cast<void>(complete_wait(ticket, WaitCompletion::cancelled));
+        static_cast<void>(resume_current(smp::current_cpu()));
+    }
 
     // The reasons whose waits wake_waiters completes, so their waits are
     // linked on their own channel when armed: child, pipe, console, PTY,
@@ -1941,6 +1959,7 @@ public:
         WaitCompletion completion{};
         bool active{};
         bool probed{};
+        u32 continue_generation{};
 
         [[nodiscard]] bool runnable() const
         {
@@ -2139,10 +2158,6 @@ public:
     {
         return (u64{2} << 16) | listener;
     }
-
-    // The channel of the listener whose full queue refused this socket's last
-    // connect; none after any other outcome.
-    [[nodiscard]] std::optional<u64> unix_connect_wait(u16 description) const;
 
     // No-argument native services act for the thread of the calling CPU.
     [[nodiscard]] ProcessId current_pid() const
@@ -2420,7 +2435,6 @@ private:
         bool used{};
         u64 generation{};
         u16 description{invalid_description};
-        u16 full_listener{invalid_description}; // Of a client: unix_connect_wait.
         UnixEndpointState state{UnixEndpointState::unbound};
         std::optional<fs::SocketPathReference> binding{};
         UnixPeerCredentials listen_credentials{}, peer_credentials{};

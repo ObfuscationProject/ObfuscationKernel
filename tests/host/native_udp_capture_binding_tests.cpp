@@ -552,7 +552,11 @@ void observation_guards()
     CHECK(!f.origins.validate_native_udp(token.value(), f.thread().native_frame, binding, WaitState::pending));
     f.process().resources().native_space = current;
     CHECK(f.origins.validate_native_udp(token.value(), f.thread().native_frame, binding, WaitState::pending));
-    f.origins.revoke_process(f.pid);
+    auto lease = f.thread().entry_stack;
+    ++lease.generation;
+    f.origins.revoke_lease(lease, {f.pid, f.thread().tid});
+    CHECK(f.origins.validate_native_udp(token.value(), f.thread().native_frame, binding, WaitState::pending));
+    f.origins.revoke_lease(f.thread().entry_stack, {f.pid, f.thread().tid});
     CHECK(!f.origins.validate_native_udp(token.value(), f.thread().native_frame, binding, WaitState::pending));
 }
 

@@ -585,7 +585,7 @@ i64 dispatch(
                 return native(call, complete);
             }
         }
-        const auto run = [&]() -> i64
+        const auto run = [&](u64& connect_key) -> i64
         {
             return native::unix_pathname<Profile>(
                 kernel.posix(),
@@ -612,7 +612,8 @@ i64 dispatch(
                 [&](u64 address, std::span<const u8> bytes)
                 { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
                 [&](u64 address, usize length)
-                { return uaccess::user_range(space, static_cast<uptr>(address), length, true); }
+                { return uaccess::user_range(space, static_cast<uptr>(address), length, true); },
+                &connect_key
             );
         };
         const auto result = native::run_unix_path_call(

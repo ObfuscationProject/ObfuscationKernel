@@ -116,9 +116,13 @@ void cancel_poll(Kernel& kernel, memory::ObjectHandle object, std::string_view r
         return;
     }
     const auto wait = *found.value();
+    const auto* owner_thread = unlink_wait_index(kernel, poll_waits, wait, object);
     if (wait.tcp_endpoint.generation)
     {
-        syscall_origins.retire_tcp(wait.pid, wait.tid, {object, wait.ticket, wait.tcp_endpoint});
+        syscall_origins.retire_binding(
+            owner_thread,
+            SyscallOrigins::TcpBinding{object, wait.ticket, wait.tcp_endpoint}
+        );
     }
 #ifdef OK_PRIVATE_POLL_MASK
     if (auto* owner = kernel.scheduler().find_thread(wait.pid, wait.tid))
@@ -126,14 +130,6 @@ void cancel_poll(Kernel& kernel, memory::ObjectHandle object, std::string_view r
         poll_signal_masks.complete(*owner, object, wait.ticket, false);
     }
 #endif
-    // Remove membership before dropping any references or the object storage.
-    for (auto& entry : poll_waits)
-    {
-        if (entry.pid == wait.pid && entry.tid == wait.tid && entry.object == object)
-        {
-            entry = {};
-        }
-    }
     if (wait.ticket.generation)
     {
         static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::cancelled));
@@ -1255,14 +1251,8 @@ void cancel_child_wait(Kernel& kernel, memory::ObjectHandle object, std::string_
         return;
     }
     const auto wait = *resolved.value();
-    syscall_origins.retire_child(wait.pid, wait.tid, child_origin_binding(object, wait));
-    for (auto& entry : child_waits)
-    {
-        if (entry.object == object)
-        {
-            entry = {};
-        }
-    }
+    const auto* owner = unlink_wait_index(kernel, child_waits, wait, object);
+    syscall_origins.retire_binding(owner, child_origin_binding(object, wait));
     // A stale object's retirement cannot cancel a newer wait on this thread.
     if (wait.ticket.generation)
     {
@@ -2319,8 +2309,8 @@ bool poll_wake_owed(Kernel& kernel, const PollWait& wait)
 void audit_probed_poll(Kernel& kernel, sched::ThreadRef chosen)
 {
     auto* thread = kernel.scheduler().current_thread();
-    if (!thread || thread->tid != chosen.tid || thread->state != sched::ProcessState::blocked
-        || thread->wait_reason != sched::ThreadWaitReason::poll || !thread->wait_registration.active())
+    auto* process = kernel.scheduler().find(chosen.pid);
+    if (!thread || !process || thread->tid != chosen.tid || thread->owner != chosen.pid)
     {
         return;
     }
@@ -2330,7 +2320,10 @@ void audit_probed_poll(Kernel& kernel, sched::ThreadRef chosen)
         return;
     }
     auto resolved = poll_objects.resolve(object);
-    if (!resolved || !thread->wait_registration.pending(resolved.value()->ticket))
+    if (!resolved
+        || kernel.scheduler()
+                   .observe_wait(*process, *thread, resolved.value()->ticket, sched::ThreadWaitReason::poll, 0)
+               != sched::WaitCompletion::none)
     {
         return;
     }

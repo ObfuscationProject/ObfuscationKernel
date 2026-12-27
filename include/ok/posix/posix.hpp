@@ -347,7 +347,7 @@ public:
     Status bind_unix_description(u16 description, std::string_view path);
     Status listen_unix_description(u16 description, usize backlog);
     // false reports a retained stale socket node, distinct from a missing pathname.
-    Result<bool> connect_unix_description(u16 description, std::string_view path);
+    Result<bool> connect_unix_description(u16 description, std::string_view path, u64* wait_key = nullptr);
     Result<sched::UnixAccept> prepare_unix_accept(u16 description, u32 flags = 0);
     Result<sched::UnixPeerCredentials> unix_peer_credentials(u16 description) const;
     Result<usize> send_unix_rights(

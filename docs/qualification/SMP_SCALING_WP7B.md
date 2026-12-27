@@ -156,7 +156,9 @@ at 0 for `hotplug` and `signal`; `process` and `wait` still read above 0.
     place in `OK_SMP_KERNEL_CHECKS` (no format change). The gate still
     requires 0.
   - An armed wait whose class is still unknown is provisionally
-    interruptible until its owner settles the park.
+    interruptible until its owner settles the park. If the owner records
+    an uninterruptible wait, it rechecks pending terminating defaults under
+    the signal gate so a provisional admission cannot strand the process.
 - **The signal gate** (spec 4.7, with a deviation: see below).
   - **What it covers.** All of the runtime's signal state is under one class
     B gate, `signal_gate`: a `ServingGate` at the new rank `signal` = 12,

@@ -442,7 +442,12 @@ process's terminal association, a module's syscall handler, a namespace
 held by a mount) asks for the whole call to run again under it
 (`smp::request_locked_retry`, a bail-out). A continuation of such a call (a
 pipe or PTY wait's resume) runs under the lock and counts as a bail-out of
-its family. Socket calls, their waits, the UDP and TCP services and the link
+its family. Cancellation looks up the owner's entry-stack lease and checks
+the published PID and TID before reading the indexed wait object. Origin
+retirement checks the binding in that lease alone. Exec revokes only the
+leases saved from the old image before the scheduler collapsed the group.
+
+Socket calls, their waits, the UDP and TCP services and the link
 poller hold the network service gate (`include/ok/net/service_gate.hpp`,
 class B rank `net_service` 13) instead of the lock; bottom halves run
 without it once userland started (`docs/qualification/SMP_SCALING_WP7A.md`).
@@ -516,6 +521,9 @@ WAKE_OP and CMP_REQUEUE hold the caller's `mm` and both buckets, so a compare
 and the enqueue or requeue that follows it cannot be split by another futex
 call. If READY or TIMEOUT wins before initial origin binding, the exact
 ticket still authorizes the result. Only a pending ticket can restart.
+Signal selection uses the immutable request and deadline. The arm trace
+uses the original key, so neither reader copies links, keys or frame pins
+that a concurrent requeue can change under the bucket locks.
 Requeue prepares destination pins before waking anyone, counts successful
 wakes and moves under each waiter's task lock, and fills positions lost to
 expiry in queue order.

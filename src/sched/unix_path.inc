@@ -430,17 +430,6 @@ Status SchedulerState::listen_unix_socket(u16 description, usize backlog, UnixPe
     return {};
 }
 
-std::optional<u64> SchedulerState::unix_connect_wait(u16 description) const
-{
-    const OfdGuard table(ofd_table_);
-    const auto* endpoint = unix_endpoint(description);
-    if (!endpoint || endpoint->full_listener == invalid_description)
-    {
-        return std::nullopt;
-    }
-    return unix_connect_wait_key(endpoint->full_listener);
-}
-
 // Last close clears the description before retiring its endpoint.
 const OpenFileDescription* SchedulerState::listener_description_locked(const UnixEndpoint& queue) const
 {
@@ -463,9 +452,14 @@ Status SchedulerState::connect_unix_socket(
     u16 description,
     const fs::SocketPathReference* target,
     UnixPeerCredentials credentials,
-    std::string_view abstract
+    std::string_view abstract,
+    u64* wait_key
 )
 {
+    if (wait_key)
+    {
+        *wait_key = 0;
+    }
     usize listener_slot{};
     u64 listener_generation{};
     UnixEndpoint *listener = nullptr, *client = nullptr;
@@ -517,10 +511,12 @@ Status SchedulerState::connect_unix_socket(
         {
             return Status::not_found("socket node has no live UNIX listener");
         }
-        const bool wait = full(*listener);
-        client->full_listener = wait ? listener->description : invalid_description;
-        if (wait)
+        if (full(*listener))
         {
+            if (wait_key)
+            {
+                *wait_key = unix_connect_wait_key(listener->description);
+            }
             return Status::would_block("UNIX listener backlog is full");
         }
         listener_slot = static_cast<usize>(listener - unix_endpoints_.data());
@@ -579,7 +575,10 @@ Status SchedulerState::connect_unix_socket(
         }
         else if (full(queue)) // Another CPU's connect took the last place.
         {
-            client->full_listener = queue.description;
+            if (wait_key)
+            {
+                *wait_key = unix_connect_wait_key(queue.description);
+            }
             filled = true;
             listener = nullptr;
         }
@@ -929,7 +928,6 @@ Status SchedulerState::release_unix_endpoint(UnixEndpointHandle handle)
         endpoint.used = false;
         endpoint.generation = 0;
         endpoint.description = invalid_description;
-        endpoint.full_listener = invalid_description;
         endpoint.pending_count = 0;
         endpoint.pending.fill(invalid_description);
         endpoint.accept_token = 0;

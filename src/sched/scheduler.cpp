@@ -1455,7 +1455,8 @@ SchedulerState::WaitSnapshot SchedulerState::wait_snapshot(
         registration.active() ? thread.wait_key : thread.completed_key,
         registration.completion(),
         registration.active(),
-        thread.probe || thread.queued_cpu != no_cpu
+        thread.probe || thread.queued_cpu != no_cpu,
+        process.job_.continue_generation
     };
 }
 

@@ -1676,7 +1676,6 @@ struct ExecRetirement
 
     void consume(Kernel& kernel, sched::ProcessControlBlock& process)
     {
-        syscall_origins.revoke_process(process.pid());
         cancel_descriptor_waits(kernel, process.pid());
         cancel_child_wait(kernel, process.pid());
         // Scheduler collapse is committed, but the process still owns its old
@@ -1975,15 +1974,14 @@ i64 exec_image(
 #endif
     const auto inherited_affinity =
         kernel.scheduler().thread_affinity(*process, *kernel.scheduler().find_thread(pid, calling_tid));
-    // Every old thread's hotplug record goes with the old image, the
-    // surviving leader's too: its lease and wait ticket carry over.
-    std::array<RetainedEntryStack, sched::max_threads_per_process> hotplug_writers{};
-    usize hotplug_writer_count{};
+    // The old image owns these leases through commit, including the surviving leader's.
+    std::array<RetainedEntryStack, sched::max_threads_per_process> old_owners{};
+    usize old_owner_count{};
     for (const auto& old_thread : process->thread_records())
     {
         if (old_thread.entry_stack.pool)
         {
-            hotplug_writers[hotplug_writer_count++] = {{pid, old_thread.tid}, old_thread.entry_stack, 0};
+            old_owners[old_owner_count++] = {{pid, old_thread.tid}, old_thread.entry_stack, 0};
         }
     }
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
@@ -1992,15 +1990,6 @@ i64 exec_image(
     const auto personality_before_exec = process->resources().personality;
     auto* pending_before_exec = private_signal_queue(*kernel.scheduler().find_thread(pid, calling_tid));
     const auto altstack_before_exec = *private_signal_altstack(*kernel.scheduler().find_thread(pid, calling_tid));
-    std::array<RetainedEntryStack, sched::max_threads_per_process> old_signal_owners{};
-    usize old_signal_owner_count{};
-    for (const auto& old_thread : process->thread_records())
-    {
-        if (old_thread.entry_stack.pool)
-        {
-            old_signal_owners[old_signal_owner_count++] = {{pid, old_thread.tid}, old_thread.entry_stack, 0};
-        }
-    }
 #endif
     ExecRetirement retirement{*process, calling_tid};
     VfsImageRetirement vfs_retirement;
@@ -2093,9 +2082,9 @@ i64 exec_image(
         {
             // Scheduler commit has escrowed the old entry stacks. A failed
             // futex discharge must retain them and both VM generations.
-            for (usize i = 0; i < hotplug_writer_count; ++i)
+            for (usize i = 0; i < old_owner_count; ++i)
             {
-                cpu_control_retire(hotplug_writers[i].handle, pid, hotplug_writers[i].owner.tid);
+                cpu_control_retire(old_owners[i].handle, pid, old_owners[i].owner.tid);
             }
             if (auto status = cancel_futex(kernel, pid); !status)
             {
@@ -2135,6 +2124,10 @@ i64 exec_image(
 #endif
             // Close callbacks may invalidate an escrowed lease. Retire the
             // old image's robust lists and clear-TID words before any close.
+            for (usize i = 0; i < old_owner_count; ++i)
+            {
+                syscall_origins.revoke_lease(old_owners[i].handle, old_owners[i].owner);
+            }
             retirement.consume(kernel, *process);
             static_cast<void>(kernel.scheduler().close_on_exec_descriptors(process->resources()));
             return status;
@@ -2190,11 +2183,11 @@ i64 exec_image(
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
     private_signal_exec(kernel, *process, pending_before_exec, altstack_before_exec);
     private_jobctl_exec(kernel, *process, personality_before_exec);
-    for (usize index = 0; index < old_signal_owner_count; ++index)
+    for (usize index = 0; index < old_owner_count; ++index)
     {
-        if (old_signal_owners[index].handle != process->leader().entry_stack)
+        if (old_owners[index].handle != process->leader().entry_stack)
         {
-            private_signal_thread_retire(pid, old_signal_owners[index].owner.tid, old_signal_owners[index].handle);
+            private_signal_thread_retire(pid, old_owners[index].owner.tid, old_owners[index].handle);
         }
     }
 #endif

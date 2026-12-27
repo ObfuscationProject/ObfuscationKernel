@@ -542,7 +542,7 @@ bool module_file_vector_io(
             }
             else
             {
-                static_cast<void>(kernel.scheduler().complete_wait(ticket.value(), sched::WaitCompletion::cancelled));
+                kernel.scheduler().cancel_current_wait(ticket.value());
             }
         }
         if (moved < 0)

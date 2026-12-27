@@ -35,6 +35,7 @@ usize outputs{};
 usize partial_output{};
 uptr last_input{};
 usize last_input_size{};
+void (*input_hook)(uptr, usize){};
 u64 now = 3000000042;
 bool clock_fail{};
 #ifdef OK_SHUTDOWN_RUNTIME_MODEL
@@ -291,6 +292,10 @@ Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size
     mock::now += mock::copy_clock_step;
     mock::last_input = address;
     mock::last_input_size = size;
+    if (mock::input_hook)
+    {
+        mock::input_hook(address, size);
+    }
     if (!user_range(s, address, size, false))
     {
         return Status::fault();

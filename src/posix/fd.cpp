@@ -440,7 +440,7 @@ Status PosixService::listen_unix_description(u16 description, usize backlog)
     return scheduler_->listen_unix_socket(description, backlog, {getpid(), euid(), egid()});
 }
 
-Result<bool> PosixService::connect_unix_description(u16 description, std::string_view path)
+Result<bool> PosixService::connect_unix_description(u16 description, std::string_view path, u64* wait_key)
 {
     if (!initialized_ || !scheduler_ || !vfs_)
     {
@@ -448,7 +448,8 @@ Result<bool> PosixService::connect_unix_description(u16 description, std::string
     }
     if (!path.empty() && !path.front())
     {
-        const auto status = scheduler_->connect_unix_socket(description, nullptr, {getpid(), euid(), egid()}, path);
+        const auto status =
+            scheduler_->connect_unix_socket(description, nullptr, {getpid(), euid(), egid()}, path, wait_key);
         if (!status && status.code() != StatusCode::not_found)
         {
             return status;
@@ -465,7 +466,8 @@ Result<bool> PosixService::connect_unix_description(u16 description, std::string
     {
         return node.status();
     }
-    const auto connected = scheduler_->connect_unix_socket(description, node.value(), {getpid(), euid(), egid()});
+    const auto connected =
+        scheduler_->connect_unix_socket(description, &node.value(), {getpid(), euid(), egid()}, {}, wait_key);
     if (connected)
     {
         return true;

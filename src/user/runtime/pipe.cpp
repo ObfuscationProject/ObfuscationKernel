@@ -228,14 +228,8 @@ void cancel_pipe_read(Kernel& kernel, memory::ObjectHandle object, std::string_v
         return;
     }
     const auto wait = *resolved.value();
-    syscall_origins.retire_pipe(wait.pid, wait.tid, pipe_origin_binding(object, wait));
-    for (auto& entry : pipe_read_waits)
-    {
-        if (entry.object == object)
-        {
-            entry = {};
-        }
-    }
+    const auto* owner = unlink_wait_index(kernel, pipe_read_waits, wait, object);
+    syscall_origins.retire_binding(owner, pipe_origin_binding(object, wait));
     // An old object's teardown cannot complete or cancel a replacement wait.
     if (wait.ticket.generation)
     {
@@ -618,14 +612,8 @@ void cancel_pipe_write(Kernel& kernel, memory::ObjectHandle object, std::string_
         return;
     }
     const auto wait = *resolved.value();
-    syscall_origins.retire_pipe_write(wait.pid, wait.tid, pipe_write_origin_binding(object, wait));
-    for (auto& entry : pipe_write_waits)
-    {
-        if (entry.object == object)
-        {
-            entry = {};
-        }
-    }
+    const auto* owner = unlink_wait_index(kernel, pipe_write_waits, wait, object);
+    syscall_origins.retire_binding(owner, pipe_write_origin_binding(object, wait));
     // An old object's teardown cannot complete or cancel a replacement wait.
     if (wait.ticket.generation)
     {

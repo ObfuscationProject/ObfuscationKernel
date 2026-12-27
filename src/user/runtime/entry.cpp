@@ -207,7 +207,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 runtime_failure = saved.status();
                 return error(saved.status());
             }
-            if (caller->wait_registration.ticket() == saved.value()->ticket)
+            if (kernel.scheduler().wait_snapshot(*process, *caller).ticket == saved.value()->ticket)
             {
                 return resume_pipe_read(kernel, *process, object, complete);
             }
@@ -223,7 +223,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     auto blocked_caller = [&]
     {
         const auto* thread = kernel.scheduler().find_thread(pid, calling_tid);
-        return thread && thread->state == sched::ProcessState::blocked;
+        return thread && kernel.scheduler().wait_snapshot(*process, *thread).active;
     };
     auto& space = process->resources().native_space;
     const auto number = static_cast<N>(call.number);
@@ -482,7 +482,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             a[0],
             false,
             complete,
-            [&]() -> i64
+            [&](u64& connect_key) -> i64
             {
                 return unix_pathname<lu::configured_native_profile(), true>(
                     kernel.posix(),
@@ -495,7 +495,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                     { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); },
                     [&](u64 address, std::span<const u8> bytes)
                     { return uaccess::copy_to_user(space, address, bytes.data(), bytes.size()); },
-                    [&](u64 address, usize length) { return uaccess::user_range(space, address, length, true); }
+                    [&](u64 address, usize length) { return uaccess::user_range(space, address, length, true); },
+                    &connect_key
                 );
             }
         );
@@ -2113,12 +2114,20 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
     }
     if (!lock.held())
     {
-        if (const auto admitted = private_free_wait_admitted(kernel, process, thread);
-            admitted && (!*admitted || !private_signal_maybe_pending(kernel, process, thread)))
+        if (const auto admitted = private_free_wait_admitted(kernel, process, thread))
         {
-            kernel.scheduler()
-                .settle_park(cpu, *admitted ? sched::WaitClass::interruptible : sched::WaitClass::none, false);
-            return;
+            if (!*admitted)
+            {
+                const SignalHold signals;
+                kernel.scheduler().settle_park(cpu, sched::WaitClass::none, false);
+                private_park_condemn(kernel, process, thread);
+                return;
+            }
+            if (!private_signal_maybe_pending(kernel, process, thread))
+            {
+                kernel.scheduler().settle_park(cpu, sched::WaitClass::interruptible, false);
+                return;
+            }
         }
     }
     lock.take();
@@ -2127,6 +2136,10 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
     const bool pending = interruptible && private_wait_signal_ready(kernel, process, thread, 0);
     kernel.scheduler()
         .settle_park(cpu, interruptible ? sched::WaitClass::interruptible : sched::WaitClass::none, pending);
+    if (!interruptible)
+    {
+        private_park_condemn(kernel, process, thread);
+    }
 #endif
 }
 
@@ -2813,7 +2826,7 @@ i64 free_file_call(
         }
         bool would_block{};
         const auto result = linux_file_io::regular_rw(access, writing, route.fd, address, size, would_block);
-        if (would_block && thread.state == sched::ProcessState::blocked)
+        if (would_block && kernel.scheduler().wait_snapshot(process, thread).active)
         {
             complete = false;
         }

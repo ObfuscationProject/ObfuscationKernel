@@ -140,10 +140,10 @@ void emit_futex_arm(const FutexWait& wait, uptr pc)
 #endif
 }
 
-void emit_shared_futex_arm(const FutexWait& wait)
+void emit_shared_futex_arm(const FutexWait& wait, [[maybe_unused]] const FutexWait::Key& key)
 {
 #ifdef OK_ENABLE_TEST_POINTS
-    if (!wait.key.shared)
+    if (!key.shared)
     {
         return;
     }
@@ -152,13 +152,13 @@ void emit_shared_futex_arm(const FutexWait& wait)
     emit(" tid=");
     emit_number(wait.tid);
     emit(" owner=");
-    emit_number(reinterpret_cast<uptr>(wait.key.frame.owner));
+    emit_number(reinterpret_cast<uptr>(key.frame.owner));
     emit(" index=");
-    emit_number(wait.key.frame.index);
+    emit_number(key.frame.index);
     emit(" generation=");
-    emit_number(wait.key.frame.generation);
+    emit_number(key.frame.generation);
     emit(" offset=");
-    emit_number(wait.key.word_offset);
+    emit_number(key.word_offset);
     emit(" ticket=");
     emit_number(wait.ticket.generation);
     emit(" pinned=");
@@ -262,7 +262,10 @@ Status cancel_futex(Kernel& kernel, memory::ObjectHandle object, std::string_vie
     static_cast<void>(owner_unlink(*resolved.value(), [](bool listed) { return listed; }));
     const auto wait = *resolved.value();
     const auto ticket = wait.ticket;
-    syscall_origins.retire_futex(wait.pid, wait.tid, futex_origin_binding(object, wait));
+    syscall_origins.retire_binding(
+        kernel.scheduler().find_thread(wait.pid, wait.tid),
+        futex_origin_binding(object, wait)
+    );
     if (ticket.generation)
     {
         static_cast<void>(kernel.scheduler().complete_wait(ticket, sched::WaitCompletion::cancelled));
@@ -1415,7 +1418,7 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
         }
     }
     emit_futex_arm(wait, current->native_frame.pc);
-    emit_shared_futex_arm(wait);
+    emit_shared_futex_arm(wait, key.value());
     complete = false;
     return 0;
 }

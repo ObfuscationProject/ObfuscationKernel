@@ -13,6 +13,7 @@
 // attempt keeping its input on a bad destination.
 #include "ok/fs/vfs.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/user/unix_pathname_wait.hpp"
 #include "race_coverage.hpp"
 
 #include <array>
@@ -1357,8 +1358,87 @@ void poll_watch_versus_wake()
     );
 }
 
+// A shared client can see two full listeners between a call and its link.
+void connect_channels()
+{
+    Fixture f;
+    const auto pid = f.process();
+    f.run(pid);
+    auto& scheduler = f.scheduler;
+    auto& resources = f.resources(pid);
+    const auto socket = [&]
+    {
+        const auto fd = scheduler.create_unix_socket(resources);
+        CHECK(fd);
+        return fd.value();
+    };
+    const UnixPeerCredentials peer{pid, 0, 0};
+    const auto listener = [&](std::string_view name)
+    {
+        const auto id = f.description(pid, socket());
+        CHECK(scheduler.bind_unix_abstract(id, name));
+        CHECK(scheduler.listen_unix_socket(id, 1, peer));
+        CHECK(scheduler.connect_unix_socket(f.description(pid, socket()), nullptr, peer, name));
+        return id;
+    };
+    const std::string_view first{"\0a", 2}, second{"\0b", 2};
+    const auto a = listener(first), b = listener(second);
+    const auto fd = socket();
+    const auto client = f.description(pid, fd);
+    for (const bool change : {false, true})
+    {
+        bool complete = true;
+        usize calls{};
+        const auto run = [&](u64& key) -> i64
+        {
+            const auto target = change && calls ? second : first;
+            ++calls;
+            if (change && calls == 2)
+            {
+                scheduler.wake_waiters(ThreadWaitReason::pipe_write, SchedulerState::unix_connect_wait_key(a));
+            }
+            CHECK(scheduler.connect_unix_socket(client, nullptr, peer, target, &key).code() == StatusCode::would_block);
+            std::thread other(
+                [&]
+                {
+                    const smp::ScopedHostedCpu cpu{1};
+                    u64 unrelated{};
+                    CHECK(
+                        scheduler.connect_unix_socket(client, nullptr, peer, second, &unrelated).code()
+                        == StatusCode::would_block
+                    );
+                    CHECK(unrelated == SchedulerState::unix_connect_wait_key(b));
+                }
+            );
+            other.join();
+            return -11;
+        };
+        CHECK(
+            user::native::run_unix_path_call(
+                scheduler,
+                *scheduler.find(pid),
+                abi::linux_user::UnixPathCall::connect,
+                fd,
+                false,
+                complete,
+                run
+            )
+            == -11
+        );
+        const auto wait = scheduler.wait_snapshot(*scheduler.find(pid), f.thread(pid));
+        CHECK(calls == (change ? 3u : 2u));
+        CHECK(!complete && wait.active && wait.key == SchedulerState::unix_connect_wait_key(change ? b : a));
+        scheduler.wake_waiters(ThreadWaitReason::pipe_write, wait.key);
+        CHECK(scheduler.resume_current(0));
+    }
+    scheduler.put_prev(0);
+    CHECK(scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
 int main()
 {
+    connect_channels();
     close_versus_pinned_read();
     close_versus_pin_drop();
     two_thread_openat();

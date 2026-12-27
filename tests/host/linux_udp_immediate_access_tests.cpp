@@ -458,7 +458,7 @@ void exercise()
         CHECK(second);
         first.value().reset();
         CHECK(second.value().live());
-        f.origins.revoke_process(f.pid);
+        f.origins.revoke_lease(f.thread().entry_stack, {f.pid, f.thread().tid});
         CHECK(!second.value().live());
     }
     for (bool writing : {false, true})

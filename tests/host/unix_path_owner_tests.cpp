@@ -400,7 +400,7 @@ void queue_pressure_and_plain_accept_flags()
 }
 
 // The backlog is listen()'s argument up to the cap, and a connect that found
-// the queue full names the listener it waits for until its next outcome.
+// the queue full returns its own listener key.
 void backlog_is_honoured_and_a_full_queue_names_its_listener()
 {
     run(
@@ -415,26 +415,25 @@ void backlog_is_honoured_and_a_full_queue_names_its_listener()
                 {
                     clients[i] = f.socket();
                     f.connect(clients[i], "/tmp/backlog.sock");
-                    CHECK(!f.scheduler.unix_connect_wait(f.id(clients[i])));
                 }
                 auto target = f.vfs.resolve_socket(f.context, "/tmp/backlog.sock");
                 CHECK(target);
                 const auto late = f.socket();
+                u64 key{};
                 const auto attempt = [&]
-                { return f.scheduler.connect_unix_socket(f.id(late), target.value(), client_credential).code(); };
-                CHECK(!f.scheduler.unix_connect_wait(f.id(late)));
+                {
+                    return f.scheduler.connect_unix_socket(f.id(late), &target.value(), client_credential, {}, &key)
+                        .code();
+                };
                 CHECK(attempt() == StatusCode::would_block);
-                CHECK(
-                    f.scheduler.unix_connect_wait(f.id(late))
-                    == std::optional<u64>{sched::SchedulerState::unix_connect_wait_key(f.id(listener))}
-                );
+                CHECK(key == sched::SchedulerState::unix_connect_wait_key(f.id(listener)));
                 auto accepted = f.scheduler.prepare_unix_accept(f.resources(), f.id(listener));
                 CHECK(accepted);
                 CHECK(attempt() == StatusCode::would_block); // A prepared accept has freed no place yet.
                 const auto server = accepted.value().commit();
                 CHECK(server);
                 CHECK(attempt() == StatusCode::ok);
-                CHECK(!f.scheduler.unix_connect_wait(f.id(late)));
+                CHECK(!key);
                 CHECK(f.posix.close(server.value()));
                 CHECK(f.posix.close(late));
                 for (usize i = 0; i < expected; ++i)

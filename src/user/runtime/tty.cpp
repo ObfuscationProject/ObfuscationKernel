@@ -456,10 +456,10 @@ i64 tty_console_read(
         }
     }
     auto& scheduler = kernel.scheduler();
+    const auto generation = scheduler.wait_snapshot(process, caller).continue_generation;
     // The job check runs at the first entry and again when a continue ended
     // the wait (Linux restarts the read after the stop interrupted it).
-    if (!tty_console_redirected(description)
-        && (!caller.console_wait_epoch || caller.terminal_gate_mark != process.job_control().continue_generation))
+    if (!tty_console_redirected(description) && (!caller.console_wait_epoch || caller.terminal_gate_mark != generation))
     {
         bool parked = false;
         if (auto status = tty_gate(
@@ -495,8 +495,8 @@ i64 tty_console_read(
             return error(status);
         }
         caller.console_wait_epoch = epoch;
-        caller.terminal_gate_mark = process.job_control().continue_generation;
-        auto ticket = scheduler.register_current_wait(sched::ThreadWaitReason::console_read, epoch);
+        caller.terminal_gate_mark = generation;
+        auto ticket = register_terminal_wait(scheduler, sched::ThreadWaitReason::console_read, epoch);
         if (!ticket)
         {
             caller.console_wait_epoch = 0;

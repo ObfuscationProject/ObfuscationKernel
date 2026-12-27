@@ -691,6 +691,41 @@ PollWaitIndex* lease_wait_slot(std::array<PollWaitIndex, N>& table, const sched:
     return nullptr;
 }
 
+// Only the owner or its quiescer may read the published object.
+template <usize N, typename Wait>
+const sched::ThreadControlBlock* unlink_wait_index(
+    Kernel& kernel,
+    std::array<PollWaitIndex, N>& table,
+    const Wait& wait,
+    memory::ObjectHandle object
+)
+{
+    if (!wait.pid)
+    {
+        return nullptr;
+    }
+    const auto* owner = kernel.scheduler().find_thread(wait.pid, wait.tid);
+    const auto clear = [&](PollWaitIndex& entry)
+    {
+        if (entry.pid.load(std::memory_order_acquire) == wait.pid && entry.tid == wait.tid && entry.object == object)
+        {
+            entry = {};
+        }
+    };
+    if (owner && owner->entry_stack.pool && owner->entry_stack.slot < N)
+    {
+        clear(table[owner->entry_stack.slot]);
+    }
+    else
+    {
+        for (auto& entry : table)
+        {
+            clear(entry);
+        }
+    }
+    return owner;
+}
+
 // This bounded index contains identities only; the records live in owned pages.
 extern std::array<PollWaitIndex, memory::KernelEntryStackPool::capacity> poll_waits;
 Status activate_pool(Kernel* kernel = nullptr);
@@ -867,6 +902,27 @@ constexpr usize pipe_write_object_pages =
 using PipeWriteObjects = memory::ObjectPool<PipeWriteWait, NativePagePool, pipe_write_object_pages>;
 extern PipeWriteObjects pipe_write_objects;
 extern std::array<PollWaitIndex, pipe_write_capacity> pipe_write_waits;
+
+// The mark belongs to the job check, which can precede the link.
+inline Result<sched::WaitTicket> register_terminal_wait(
+    sched::SchedulerState& scheduler,
+    sched::ThreadWaitReason reason,
+    u64 key
+)
+{
+    auto ticket = scheduler.register_current_wait(reason, key);
+    if (ticket)
+    {
+        const auto* thread = scheduler.current_thread();
+        const auto* process = scheduler.find(ticket.value().owner);
+        if (thread && process
+            && thread->terminal_gate_mark != scheduler.wait_snapshot(*process, *thread).continue_generation)
+        {
+            static_cast<void>(scheduler.complete_wait(ticket.value(), sched::WaitCompletion::ready));
+        }
+    }
+    return ticket;
+}
 
 struct PtyWait : IoOwner
 {
@@ -1924,6 +1980,7 @@ JobSignalOutcome private_generate_signal(
 // Before fork publication: a pending fatal default `thread` can take becomes
 // the group's pending exit (spec 4.12; Linux copy_process with a signal
 // pending).
+void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 void private_fork_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 bool private_jobctl_admit_blocked(
     Kernel& kernel,

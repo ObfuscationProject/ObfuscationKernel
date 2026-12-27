@@ -280,11 +280,14 @@ binding names the descriptor, and the captured frame must be the call on it.
 **A parked read.** A blocking read that got `-EAGAIN` links its wait on the
 file's channel and, in a Linux process with a captured origin, binds the same
 `ModuleCallBinding` (a re-dispatched read rebinds each wait it arms, as a
-console read does). A caught signal therefore interrupts it: `EINTR`, or the
-restart with `SA_RESTART`. The resume never asks the module (no module code
-runs under the signal gate), so a signal that arrives with the module's wake
-wins over the data; the module still holds what it would have returned, the
-next read gets it, and the interruption changes no module state. A native
+console read does). If the post-link read returns `module_restart_syscall`
+without progress, the caller retires the ticket and resumes running before
+arming the restart wait, even if a notification already completed the first
+ticket. A caught signal gives `EINTR` or the restart with `SA_RESTART`.
+The resume never asks the module for data under the signal gate. A signal
+that arrives with the module's wake wins over the data. The module still
+holds the data for the next read and the interruption changes no module
+state. A native
 process's parked read ends only by its wake or its exit.
 
 ### Module lifetime

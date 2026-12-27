@@ -57,6 +57,8 @@ struct Device final : ModuleFileOperations
     int passes{}, signal_on_pass{}, ready_on_pass{};
     u64 signal_pid{};
     u32 signal{};
+    unsigned restart_read{};
+    bool wake_read{};
     bool signal_first{}; // The signal arrives after the call entered, before the wait.
 
     Status open(ModuleFile& opened, const ModuleCall&) override
@@ -126,6 +128,15 @@ struct Device final : ModuleFileOperations
 
     i64 read(ModuleFile&, const ModuleCall& call, uptr buffer, usize size, u64&) override
     {
+        if (restart_read && !--restart_read)
+        {
+            if (wake_read)
+            {
+                native_module_file_wake(file);
+            }
+            enqueue(*kernel_ptr, signal_pid, signal_pid, 10);
+            return module_restart_syscall;
+        }
         if (!queued)
         {
             return -11;
@@ -461,6 +472,23 @@ void retire_parked_lock(Kernel& kernel, bool exec)
     CHECK(!s.open_description(id));
 }
 
+// A post-link interruption needs a fresh ticket even if the first was woken.
+void restart_after_link(Kernel& kernel, bool wake)
+{
+    const auto pid = create(kernel);
+    const auto fd = open_node(kernel, pid);
+    caught(kernel, pid, 10, true);
+    device.signal_pid = pid;
+    device.restart_read = 2;
+    device.wake_read = wake;
+    enter(kernel, pid, pid, linux_read, fd, read_at, 16);
+    auto& thread = thread_of(kernel, pid, pid);
+    expect(thread.syscall_pending && bound(kernel, pid) && !device.restart_read);
+    expect(native::private_terminal_signal_complete(kernel, *kernel.scheduler().find(pid), thread));
+    expect(!thread.syscall_pending && thread.native_frame.pc == site && result_of(kernel, pid, pid) == linux_read);
+    release(kernel, pid);
+}
+
 // A blocking read parks; a caught signal interrupts it. Without SA_RESTART
 // EINTR (completed through the family); with it, end to end through step():
 // the restart publication, then the handler frame, then the restarted read
@@ -731,6 +759,8 @@ int main()
     retire_parked_lock(kernel, false);
     unix_ready_before_binding(kernel, true);
     unix_ready_before_binding(kernel, false);
+    restart_after_link(kernel, false);
+    restart_after_link(kernel, true);
     parked_read(kernel, false);
     parked_read(kernel, true);
     wake_and_signal(kernel);
