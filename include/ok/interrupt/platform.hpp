@@ -9,11 +9,12 @@ namespace ok::interrupt
 
 // Platform interrupt service over the profile's PlatformIrqChip. Top halves
 // arrive from the architecture trap paths of the CPU a line is routed to,
-// with interrupts disabled. Bottom halves run under the kernel lock on any CPU
-// that drains: the boot CPU's kernel loop, a secondary CPU's runtime step and
-// a driver waiting inside a syscall. The boot CPU's loop consumes the event
-// sources and idles in idle_until_interrupt() when nothing is runnable. Every
-// call is made with interrupts disabled.
+// with interrupts disabled. Any draining CPU can run bottom halves. CPU 0's
+// loop holds the kernel lock during boot and forced BKL dispatch and drops
+// it for the normal native runtime drain. The router serializes one line's
+// handlers. Drivers must synchronize with other lines, submissions and reset.
+// The boot CPU consumes the event sources and idles in idle_until_interrupt()
+// when nothing is runnable. Every call is made with interrupts disabled.
 //
 // Routing: on a controller that can target CPUs (GICv2 on aarch64, the PLIC
 // on rv64, the I/O APIC on x86_64) a line bound while N CPUs are online goes
@@ -39,8 +40,8 @@ Status start_platform_irqs();
 [[nodiscard]] bool platform_irqs_supported();
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
-// Runs pending bottom halves; the caller holds the kernel lock. Inside a
-// kernel section it runs nothing (and bind_platform_irq refuses).
+// Runs pending bottom halves with the caller's kernel lock state unchanged.
+// Handlers run outside the router lock and take only ranks from device up.
 usize drain_platform_irqs();
 // From a user-mode TrapKind::interrupt on boards whose trap path does not claim
 // the line itself (Malta): claims the controller's pending line and runs its
@@ -52,12 +53,10 @@ void service_slice_interrupts();
 // Halts this CPU, interrupts masked, until it took a device line, a tick (its
 // local timer on a secondary CPU) or an IPI; a top half another CPU runs ends
 // the wait with an IPI. Returns at once when a line is already pending, and
-// false without waiting when the profile cannot idle on interrupts or this
+// false without waiting before startup, if the profile cannot idle or this
 // is a secondary CPU of a profile whose device lines reach CPU 0 only
-// (x86_64 on the 8259 pair) or inside a kernel section, whose driver polls.
-// Inside a section it first serves this CPU's pending interrupts
-// (serve_local_interrupts; the poll loop then calls smp::serve_while_polling).
-// A caller holding the kernel lock keeps holding it.
+// (x86_64 on the 8259 pair). Hold no spin lock across a device wait.
+// A caller holding the kernel lock keeps it.
 bool wait_for_interrupt();
 // wait_for_interrupt() for a driver waiting on its own bound `line`: a top
 // half of another line on another CPU sends this CPU no IPI. Both return at
@@ -155,8 +154,7 @@ void record_timer_latency(TimerWake wake, u64 late, u64 frequency);
 // by how they waited: on the device's bound line, reading the device once and
 // then only after its own interrupt (a completion the first read already saw
 // counts here too), or by polling, before the service started, without a line,
-// with polling selected or inside a kernel section (where wait_for_interrupt()
-// refuses, so a wait on a bound line is counted as polled).
+// with polling selected or when wait_for_interrupt() cannot halt this CPU.
 enum class DeviceWait : u8
 {
     block,

@@ -54,9 +54,17 @@ number, removing one of them lowers it, and a sharer that joins later waits
 for the next interrupt. The last unbind drops the pending event and marks the
 line `retired`, so a drain that still runs the old handlers does not unmask a
 line that has a new binding by then. The driver still quiesces its device
-before it unbinds. Any CPU drains, with or without the kernel lock: the boot
-CPU's loop, a secondary CPU's runtime step and a driver waiting inside a
-syscall. The boot CPU alone consumes the event sources;
+before it unbinds.
+
+Any CPU can drain pending lines. CPU 0's loop keeps the big kernel lock
+(BKL) during boot and forced dispatch (`smp_unlocked=n`). In the normal
+native runtime it drops the BKL before draining. Secondary CPUs and drivers
+waiting inside syscalls can also drain. Handlers inherit the caller's lock
+state. A driver must synchronize ring access across submission, completion,
+reset and handlers of other lines, even if its caller holds the BKL.
+Bottom halves take locks ranked `device` or higher and cannot sleep.
+
+The boot CPU alone consumes the event sources;
 a post made on another CPU that finds its source idle sends CPU 0 an IPI
 (`ipi_device`), so its idle wait ends.
 
@@ -101,8 +109,9 @@ checks for pending lines; a top half on another CPU marks its line pending
 before it reads who waits and sends each waiter an IPI, which stays pending at
 the waiter's controller until its halt claims it, so no wake is lost. On
 aarch64, rv64 and x86_64 (on the I/O APIC) a driver waiting inside a
-syscall on a secondary CPU halts there instead of polling; it keeps the kernel
-lock while it waits. An x86_64 boot left on the 8259 fallback polls there. The boot CPU's kernel loop idles in
+syscall on a secondary CPU can halt there. A caller that already holds the
+kernel lock retains it across the wait. An x86_64 boot left on the 8259
+fallback polls there. The boot CPU's kernel loop idles in
 `idle_until_interrupt()`, which top halves on other CPUs do not end: a
 secondary CPU drains the lines it took in its next runtime step (before the
 runtime admits it, whenever the kernel lock is free), and the event posts of
