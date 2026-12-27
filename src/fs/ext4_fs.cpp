@@ -1120,8 +1120,8 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
     {
         batch_operations_ = options.batch_operations ? options.batch_operations : 1;
         batch_seconds_ = options.batch_seconds;
-        // Without a usable allocator binding file data stays write-through.
-        if (options.page_memory)
+        // Exposing a cache also admits shared mappings. Every dirty page must fit.
+        if (options.page_memory && journal_reserve(credits::write(4096 / block_size_, inline_data_)))
         {
             static_cast<void>(cache_bind(options.page_memory, options.cache_pages));
         }
@@ -3600,8 +3600,7 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
         return Status::success();
     }
     const auto first_blocks = fs_->write_back() ? 4096 / fs_->block_size_ : 1;
-    const auto conversion = fs_->is_inline(node) ? 2u : 0u;
-    if (auto status = fs_->journal_reserve(credits::write(first_blocks) + conversion); !status)
+    if (auto status = fs_->journal_reserve(credits::write(first_blocks, fs_->is_inline(node))); !status)
     {
         return status;
     }

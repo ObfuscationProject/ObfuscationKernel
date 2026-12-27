@@ -12,6 +12,7 @@
 //   ext4-durable-test IMAGE crash OUTDIR  power-cut matrix with e2fsck
 //   ext4-durable-test IMAGE automatic     compare batch traces and inject faults
 
+#include "../../src/fs/mapped_file.hpp"
 #include "../../src/fs/split_sync.hpp"
 #include "ext4_realtime_model.hpp"
 #include "ok/fs/ext4/layout.hpp"
@@ -494,6 +495,24 @@ void reuse(const std::vector<std::byte>& image)
             CHECK_OK(root.remove("reuse", false));
         }
     }
+}
+
+void short_mapping(const std::vector<std::byte>& image, bool fits)
+{
+    RecordingDevice disk(image);
+    fs::Ext4FileSystem volume;
+    CHECK_OK(volume.mount(disk, options(true)));
+    auto file = find(*volume.root(), "mapped");
+    CHECK(file && bool(file->page_cache()) == fits);
+    CHECK(volume.durable_report().write_back == fits);
+    if (fits)
+    {
+        CHECK_OK(fs::mapped::provider->check_write(*file.node, 0, 4096));
+    }
+    CHECK_OK(file->write(0, bytes("X")));
+    CHECK_OK(file->sync());
+    auto data = file->read(0, 1);
+    CHECK(data && data.value().data[0] == std::byte{'X'});
 }
 
 void automatic(const std::vector<std::byte>& image)
@@ -1947,6 +1966,11 @@ int main(int argc, char** argv)
     if (mode == "reuse")
     {
         reuse(load(argv[1]));
+        return 0;
+    }
+    if (mode == "short-mapping")
+    {
+        short_mapping(load(argv[1]), std::atoi(argv[3]) != 0);
         return 0;
     }
     if (mode == "short-log")

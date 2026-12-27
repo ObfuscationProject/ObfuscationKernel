@@ -216,7 +216,7 @@ struct Ext4MountOptions
     Ext4TimestampPolicy timestamps{Ext4TimestampPolicy::unqualified};
     // Durable profile only. A memory manager enables write-back of file data
     // through per-node FilePageCache pages (at most `cache_pages` frames);
-    // null keeps file data write-through.
+    // Missing memory or a short journal keeps file data write-through.
     memory::MemoryManager* page_memory{nullptr};
     u32 cache_pages{1024};
     // Batching: the running transaction commits after this many mutating

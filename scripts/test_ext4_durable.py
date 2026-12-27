@@ -45,6 +45,7 @@ power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
 import argparse
 import hashlib
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -379,13 +380,29 @@ def crowded_orphans(app, tmp):
     print('PASS 100 victims in one orphan-file block and linked truncate, e2fsck -fn clean', flush=True)
 
 
-def shorten_log(image):
+def shorten_log(image, ring=116):
     # Leave 56 payload blocks plus descriptor and commit per half of the ring (1 KiB blocks).
     journal = int(debugfs(image, 'bmap <8> 0'))
     with image.open('r+b') as disk:
         disk.seek(journal * 1024 + 16)
         length = int.from_bytes(disk.read(4), 'big')
-        disk.write((length - 116).to_bytes(4, 'big'))
+        disk.write((length - ring).to_bytes(4, 'big'))
+
+
+def short_mappings(app, tmp):
+    rng = random.Random(0x73686f72)
+    data = tmp / 'mapped'
+    for inline, minimum in ((False, 124), (True, 128)):
+        image = tmp / f'mapping-{minimum}.img'
+        mkfs(image, '1024', BASE + (',ext_attr,inline_data' if inline else ''), '8M')
+        data.write_bytes(b'm' * (40 if inline else 4096))
+        debugfs(image, f'write {data} mapped', write=True)
+        rings = [116, minimum - 1, minimum, minimum + 1, rng.randrange(116, 131)]
+        rng.shuffle(rings)
+        for ring in rings:
+            shorten_log(image, ring)
+            run([app, image, 'short-mapping', int(ring >= minimum)], mode='batched')
+    print('PASS short rings, mapping admission and write-through fallback', flush=True)
 
 
 def scattered(app, tmp):
@@ -632,6 +649,7 @@ def main():
     shorten_log(image)
     run([app, image, 'short-log'], mode='batched')
     print('PASS journal pressure and pre-mutation short-log refusal', flush=True)
+    short_mappings(app, tmp)
     scattered(app, tmp)
     for tag, mode in (('large', 'batched'), ('fragmented', 'nocache')):
         crash(app, tmp, '1024', PROFILES['csum-htree'] + ',64bit', '32M', mode, tag)

@@ -105,6 +105,12 @@ whose contents are themselves journalled.
 | Shrink, last close, immediate reclamation after removal or replacement, classic orphan or orphan-file recovery | 56 per step |
 | Clear the orphan-file feature marker after cleanup | 1 |
 
+Before binding the file cache the mount checks the empty journal against
+one full page, including conversion on an inline-data volume. A shorter
+ring keeps write-through I/O and exposes no page cache for disk mappings.
+On 1 KiB blocks the minimum usable ring for write-back is 124 blocks
+or 128 with inline data.
+
 The old write-back reservation was 24 per page. Write-through asked for
 16 only when allocating. Namespace and single-inode changes relied on
 batch headroom or an inner conversion check. Free-count correction,

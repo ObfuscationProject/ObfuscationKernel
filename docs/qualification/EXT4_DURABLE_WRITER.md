@@ -133,7 +133,10 @@ the initiating thread is exiting.
 
 ## File data: write-back and ordering
 
-With `page_memory`, each regular file's 4 KiB pages are cached in kernel
+Write-back requires `page_memory` and space for the full page reservation
+in an empty journal, including any inline conversion. Otherwise the mount
+uses write-through and refuses shared disk mappings.
+With write-back, each regular file's 4 KiB pages are cached in kernel
 frames charged to the mount (`cache_pages`, 1024 by default). A page is filled
 from disk when it enters the cache. A failed fill evicts the file's clean
 pages, including the incomplete frame. After an I/O failure, reads return
