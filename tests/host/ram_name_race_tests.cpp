@@ -486,6 +486,7 @@ void enumeration_and_rename_finish()
     Fixture f;
     CHECK(f.vfs.create("/tmp/C", NodeType::directory));
     CHECK(f.vfs.create("/tmp/P", NodeType::directory));
+    f.make("/tmp/P/skip");
     CHECK(f.vfs.rename("/tmp/C", "/tmp/P/C"));
     const auto file = f.make("/tmp/P/f");
     auto parent = f.vfs.resolve({}, "/tmp/P"), child = f.vfs.resolve({}, "/tmp/P/C");
@@ -524,8 +525,11 @@ void enumeration_and_rename_finish()
                      wait_for([&] { return spins[2] > 0 || done; }, "the rename did not reach its locks");
                  }}
             );
-            auto listing = parent.value().node()->list_from(0);
+            auto listing = parent.value().node()->list_from(1);
             CHECK(listing && listing.value().count == 2);
+            const auto& entries = listing.value().entries;
+            CHECK(entries[0].name.view() == "C" && entries[0].metadata.type == NodeType::directory);
+            CHECK(entries[1].name.view() == "f" && entries[1].metadata.attributes.inode == file);
             listed = true;
         }
     );
@@ -533,6 +537,7 @@ void enumeration_and_rename_finish()
     renamer.join();
     lister.join();
     CHECK(f.inode("/tmp/P/C/f") == file);
+    CHECK(f.vfs.unlink("/tmp/P/skip"));
     CHECK(f.vfs.unlink("/tmp/P/C/f") && f.vfs.rmdir("/tmp/P/C") && f.vfs.rmdir("/tmp/P"));
 }
 
