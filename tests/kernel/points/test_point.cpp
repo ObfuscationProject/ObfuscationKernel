@@ -1,5 +1,6 @@
 #include "ok/core/test_point.hpp"
 
+#include "../model/task_frames.hpp"
 #include "../model/vm_model.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/fs/ext4/layout.hpp"
@@ -276,6 +277,10 @@ Status test_scheduler(TestPointRunner& runner)
         return status;
     }
     static sched::Scheduler scheduler;
+    if (auto status = tests::give_task_frames(scheduler); !status)
+    {
+        return status;
+    }
     if (auto status = runner.check_status("sched", "configure-cpus", scheduler.configure_cpus(2)); !status.ok())
     {
         return status;

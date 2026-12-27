@@ -742,7 +742,7 @@ private:
         update(record_mask_, record_count_, RecordedThreadSlot{}(thread.slot_state));
     }
     friend class SchedulerState;
-    friend struct ProcessTestAccess; // Hosted tests only.
+    friend struct ProcessTestAccess; // Tests only.
     ProcessId pid_{0};
     u32 console_epoch_{}; // Only the scheduler may issue or inherit membership.
     ProcessId parent_pid_{0};

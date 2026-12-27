@@ -1,3 +1,4 @@
+#include "../model/task_frames.hpp"
 #include "ok/interrupt/interrupt.hpp"
 #include "ok/smp/preempt.hpp"
 #include "roadmap_tests.hpp"
@@ -104,6 +105,10 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel& kernel)
     }
 
     static sched::Scheduler scheduler;
+    if (auto status = tests::give_task_frames(scheduler); !status)
+    {
+        return status;
+    }
     if (auto status = scheduler.configure_cpus(4); !status.ok())
     {
         return status;
@@ -158,6 +163,10 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel& kernel)
     }
 
     static sched::Scheduler advanced;
+    if (auto status = tests::give_task_frames(advanced); !status)
+    {
+        return status;
+    }
     if (auto status = advanced.configure_cpus(2); !status.ok())
     {
         return status;
@@ -226,6 +235,10 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel& kernel)
     }
 
     static sched::Scheduler accounting;
+    if (auto status = tests::give_task_frames(accounting); !status)
+    {
+        return status;
+    }
     if (auto status = accounting.configure_cpus(1); !status.ok())
     {
         return status;
@@ -386,6 +399,10 @@ Status test_preemption()
     auto& ops = arch::arch_operations(arch::configured_architecture());
 
     static sched::Scheduler idle_scheduler;
+    if (auto status = tests::give_task_frames(idle_scheduler); !status)
+    {
+        return status;
+    }
     if (auto status = idle_scheduler.configure_cpus(1); !status.ok())
     {
         return status;
@@ -406,6 +423,10 @@ Status test_preemption()
     }
 
     static sched::Scheduler scheduler;
+    if (auto status = tests::give_task_frames(scheduler); !status)
+    {
+        return status;
+    }
     if (auto status = scheduler.configure_cpus(1); !status.ok())
     {
         return status;

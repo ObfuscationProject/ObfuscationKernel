@@ -1,3 +1,4 @@
+#include "../model/task_frames.hpp"
 #include "ok/core/module.hpp"
 #include "roadmap_tests.hpp"
 
@@ -520,6 +521,10 @@ Status test_kernel_process_backed_module()
 {
     auto& ops = arch::arch_operations(arch::configured_architecture());
     static sched::Scheduler scheduler;
+    if (auto status = tests::give_task_frames(scheduler); !status)
+    {
+        return status;
+    }
     if (auto status = scheduler.configure_cpus(4); !status.ok())
     {
         return status;
