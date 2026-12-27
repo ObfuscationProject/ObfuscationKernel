@@ -70,13 +70,16 @@ without writing them. For a nonzero firmware BAR, its alignment bounds its
 possible extent even when it starts in its own slot. Only a known placement
 whose size was checked can rely on the slot limit.
 
-Before moving any BAR, save the command and every BAR dword the probe
-may change, including high halves. Disable I/O, memory decoding and bus
-mastering for BAR writes. On a failed attachment before DMA ownership,
-discard tentative mappings and restore those BARs with decoding disabled,
-then restore the command last. The LoongArch rescue input probe uses its
-board's separate fixed mappings and rolls back on capability, device kind
-or queue setup failure. It never reconfigures a slot it already claimed.
+The LoongArch rescue input probe saves the command and BAR0, BAR1, BAR4
+and BAR5. It disables decoding and bus mastering for BAR writes. On
+capability, device kind or queue setup failure it restores these BARs
+and then the command. All these failures precede queue publication.
+It skips slots it already claimed.
+
+Distribution drivers own rollback across discovery and attachment. The
+kernel PCI service has no saved configuration to restore if a later
+initialization step fails. Restoring a command that enables DMA requires
+a quiescent device. If a halt cannot be confirmed, keep bus mastering disabled.
 
 ## Driver ABI
 
