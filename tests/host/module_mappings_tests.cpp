@@ -18,6 +18,8 @@
 #include <utility>
 #if defined(OK_HOSTED_LOCK_MODEL)
 #include "hosted_race.hpp"
+
+#include <chrono>
 #endif
 
 using namespace ok;
@@ -145,7 +147,7 @@ bool installed(const void* owner, uptr address, uptr* frame = nullptr)
 }
 
 // The runtime's fault protocol against the table: prepare, ask the module
-// with no lock, commit, put; a stale commit asks again.
+// with no lock, commit, finish; a stale commit asks again.
 user::ModuleCommit fault(
     Table& table,
     const void* owner,
@@ -172,7 +174,7 @@ user::ModuleCommit fault(
         {
             committed = table.commit(*ticket, {0, answer.frame.address, 0, 0, static_cast<u8>(answer.attribute)});
         }
-        CHECK(table.backend().put(ticket->file));
+        CHECK(table.finish(*ticket));
         if (committed != user::ModuleCommit::stale)
         {
             return committed;
@@ -266,7 +268,7 @@ void mappings()
     CHECK(!table.prepare(parent, base + 2 * page));
     auto tail = table.prepare(parent, base + 3 * page);
     CHECK(tail && tail->page == 3);
-    CHECK(table.backend().put(tail->file));
+    CHECK(table.finish(*tail));
     // Trimming the tail's front: nothing is left of it, so it closes.
     CHECK(table.drain([&](Table::Pending& pending, usize& cursor)
                       { return table.remove(parent, base + 3 * page, base + 4 * page, pending, cursor); }));
@@ -280,7 +282,7 @@ void mappings()
         CHECK(table.protect(child, base, base + page, 1, pending).status().code() == StatusCode::invalid_argument);
         auto met = table.protect(child, base, base + 4 * page, arch::execution::page_read, pending);
         CHECK(met && met.value());
-        CHECK(pending.run(table.backend()));
+        CHECK(pending.run(table));
         CHECK(!installed(child, base + page));
     }
 
@@ -300,7 +302,7 @@ void mappings()
             CHECK(table.protect(&reader, at, at + page, 0, pending).value());
             CHECK(table.protect(&reader, at, at + page, arch::execution::page_read, pending).value());
         }
-        CHECK(pending.run(table.backend()) && table.detach(&reader));
+        CHECK(pending.run(table) && table.detach(&reader));
         buffer.opens -= 1; // The counts below are of the other processes.
         buffer.closes -= 2;
     }
@@ -345,6 +347,46 @@ void mappings()
     CHECK(recording.references.load() == 0 && table.statistics().areas == 0);
 }
 
+void fault_pins()
+{
+    static Table table;
+    Buffer buffer;
+    ModuleFile file{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+    int object{};
+    constexpr uptr base = 0x50000000;
+    CHECK(table.backend().reference(&file));
+    CHECK(table.add(parent, base, 3, &file, &object, 0, arch::execution::page_read));
+    auto first = table.prepare(parent, base);
+    auto second = table.prepare(parent, base + 2 * page);
+    CHECK(first && second);
+
+    // Copies and split tails get their own mapping pin, never the fault pins.
+    CHECK(table.drain([&](Table::Pending& pending, usize& cursor)
+                      { return table.copy(parent, child, pending, cursor); }));
+    CHECK(table.detach(child) && buffer.closes == 1);
+    CHECK(table.drain([&](Table::Pending& pending, usize& cursor)
+                      { return table.remove(parent, base + page, base + 2 * page, pending, cursor); }));
+    CHECK(table.detach(parent) && buffer.closes == 2);
+    CHECK(table.finish(*first) && buffer.closes == 2);
+
+    // The address is free while the old slot is still pinned.
+    CHECK(table.backend().reference(&file));
+    auto replacement = table.add(parent, base, 3, &file, &object, 0, arch::execution::page_read);
+    CHECK(replacement && replacement.value() != second->slot);
+    CHECK(table.commit(*second, {}) == user::ModuleCommit::stale);
+    CHECK(table.finish(*second) && buffer.closes == 3);
+
+    // The last fault may also finish before the unmap quiesces its root.
+    auto last = table.prepare(parent, base);
+    CHECK(last);
+    Table::Pending pending;
+    usize cursor = 0;
+    const auto removed = table.remove(parent, base, base + 3 * page, pending, cursor);
+    CHECK(removed && removed.value());
+    CHECK(pending.roots() == 1 && table.finish(*last) && buffer.closes == 3);
+    CHECK(pending.run(table) && buffer.closes == 4 && recording.references == 0);
+}
+
 // The uniprocessor backends' cache of driver-backed pages
 // (execution_spaces.hpp): per-space keys, replacement of a page, round-robin
 // eviction of the oldest page when full, range clears and a whole-space purge.
@@ -372,6 +414,72 @@ void device_page_cache()
 }
 
 #if defined(OK_HOSTED_LOCK_MODEL)
+// The last mapping owns the object independently of the open file.
+void fault_during_last_unmap()
+{
+    struct SlowBuffer final : ModuleFileOperations
+    {
+        std::atomic<bool> entered{}, unmapped{};
+        std::atomic<usize> closes{};
+        smp::RankedSpinLock<smp::LockRank::window> lock;
+
+        void release(ModuleFile&) override
+        {
+        }
+
+        i64 fault(ModuleFile&, void*, u64, ModuleFault& answer) override
+        {
+            entered = true;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!unmapped)
+            {
+                CHECK(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::yield();
+            }
+            CHECK(closes == 0);
+            answer.frame.address = 0x100000;
+            return 0;
+        }
+
+        void map_close(ModuleFile&, void*) override
+        {
+            const decltype(lock)::Guard guard(lock);
+            CHECK(unmapped);
+            ++closes;
+        }
+    } buffer;
+
+    static Table table;
+    ModuleFile file{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+    constexpr uptr base = 0x60000000;
+    CHECK(table.backend().reference(&file));
+    CHECK(table.add(parent, base, 1, &file, &buffer, 0, arch::execution::page_read, true));
+    test::race(
+        2,
+        [&](unsigned cpu)
+        {
+            if (cpu == 1)
+            {
+                int retries = 0;
+                CHECK(fault(table, parent, base, &retries) == user::ModuleCommit::failed);
+                CHECK(retries == 1);
+                return;
+            }
+            while (!buffer.entered)
+            {
+                std::this_thread::yield();
+            }
+            CHECK(table.drain([&](Table::Pending& pending, usize& cursor)
+                              { return table.remove(parent, base, base + page, pending, cursor); }));
+            CHECK(!table.occupied(parent, base, base + page) && !table.prepare(parent, base));
+            CHECK(buffer.closes == 0 && recording.references > 0);
+            buffer.unmapped = true;
+        }
+    );
+    CHECK(buffer.closes == 1 && recording.references == 0 && !installed(parent, base));
+    CHECK(test::lock_violations() == 0);
+}
+
 // Host threads: faulting threads of two processes, a zapping thread and a
 // thread that unmaps and remaps one process's area, over one object. No
 // stale frame survives a zap that returned: the final zap leaves nothing.
@@ -444,7 +552,9 @@ int main()
 {
     device_page_cache();
     mappings();
+    fault_pins();
 #if defined(OK_HOSTED_LOCK_MODEL)
+    fault_during_last_unmap();
     concurrent();
     std::puts("module mapping race model: pass");
 #endif

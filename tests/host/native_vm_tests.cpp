@@ -2201,6 +2201,61 @@ void check_shared_file_write_request_uses_existing_rw_ptes()
     native::runtime_failure = {};
 }
 
+void check_module_mapping_protection()
+{
+    Fixture fixture;
+    auto& resources = fixture.resources;
+    resources.personality = sched::UserPersonality::linux;
+
+    struct Operations final : ModuleFileOperations
+    {
+        usize closes{}, releases{};
+
+        void map_close(ModuleFile&, void*) override
+        {
+            ++closes;
+        }
+
+        void release(ModuleFile&) override
+        {
+            ++releases;
+        }
+    } operations;
+
+    auto file = fs::kernel_module_files.create_anonymous(0, operations, nullptr, 2, "picture");
+    CHECK(file);
+    constexpr uptr base = hw::user_begin + 0x2000000;
+    constexpr uptr picture = base + hw::page_size;
+    constexpr usize length = 2 * hw::page_size;
+    auto& table = native::module_mappings;
+    auto ordinary = table.add(&resources, base, 1, file.value(), &operations, 0, hw::page_read);
+    CHECK(ordinary && table.backend().reference(file.value()));
+    auto reader = table.add(&resources, picture, 2, file.value(), &operations, 1, hw::page_read, true);
+    CHECK(reader);
+    const auto generation = table.area(reader.value())->generation;
+    CHECK(native::native_mprotect(resources, picture, length, posix::prot_WRITE).code() == StatusCode::denied);
+    CHECK(
+        native::native_mprotect(resources, picture, length, posix::prot_READ | posix::prot_WRITE).code()
+        == StatusCode::denied
+    );
+    CHECK(
+        native::native_mprotect(resources, base, length + hw::page_size, posix::prot_WRITE).code() == StatusCode::denied
+    );
+    CHECK(native::native_mprotect(resources, base, hw::page_size, posix::prot_WRITE).code() == StatusCode::unsupported);
+    CHECK(
+        native::native_mprotect(resources, picture, hw::page_size, posix::prot_WRITE).code()
+        == StatusCode::invalid_argument
+    );
+    CHECK(table.area(reader.value())->generation == generation && table.area(reader.value())->flags == hw::page_read);
+    CHECK(table.area(ordinary.value())->flags == hw::page_read);
+    // Both a refused callback and a fault without access must drop their pins.
+    CHECK(native::resolve_module_fault(resources, picture, 0) == native::ModuleFaultResult::bus_error);
+    CHECK(native::native_mprotect(resources, picture, length, posix::prot_NONE));
+    CHECK(native::resolve_module_fault(resources, picture, 0) == native::ModuleFaultResult::segmentation);
+    CHECK(table.detach(&resources));
+    CHECK(operations.closes == 2 && operations.releases == 1);
+}
+
 #ifdef OK_NATIVE_COW_FORK
 namespace mock
 {
@@ -2793,6 +2848,7 @@ int main(int argc, char**)
     check_range_retirement_capacity_preflight_is_read_only();
     check_mmap_staging_builds_from_current_records();
     check_shared_file_write_request_uses_existing_rw_ptes();
+    check_module_mapping_protection();
     check_noop_unmap_with_exhausted_metadata_quota();
     check_munmap_failure_is_atomic_at_metadata_quota();
     review_fixed_full_process_capacity();

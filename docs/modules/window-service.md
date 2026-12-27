@@ -25,8 +25,9 @@ driver's node, and no path of the kernel needed a new case.
 `start_service` publishes it before the first user program.
 
 An open is a connection. A mapping holds a reference on the file, as on Linux,
-so the connection ends when its last descriptor is closed *and* its buffers are
-unmapped; at process exit both happen.
+so the connection lasts through the last descriptor and the last mapping.
+If a fault is still running when a sibling unmaps the buffer, the mapping
+keeps the file and buffer alive until the fault finishes (`module-files.md`).
 
 Mode 0666: anyone may open it. What a connection may do depends on the role it
 takes, and the kernel decides that from the caller's effective uid.
@@ -107,8 +108,9 @@ over at any time and finds every window as it was.
    and its shape, and which parts of each picture changed since the scene before.
    Without room for all windows it fails with `ENOSPC` and takes nothing. Moves
    and a new order are not damage; the compositor compares two scenes for those.
-3. It maps a picture at the scene's `offset`, read only: a writable mapping is
-   `EACCES`, and so is a later `mprotect`. A picture's number names no other while
+3. It maps a picture at the scene's `offset` read only. A writable mapping
+   fails with `EACCES`, as does a later `mprotect` of the whole picture with
+   `PROT_WRITE` or `PROT_READ | PROT_WRITE`. A picture's number names no other while
    a mapping of it exists, so mappings can be kept from frame to frame. Only what
    the last scene shows can be mapped, and nothing of a desktop hidden since.
 4. `FRAME_DONE` with the scene's serial says that it is on the screen. Programs

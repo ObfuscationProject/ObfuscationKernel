@@ -1822,17 +1822,16 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
     }
     // Module file mappings in the range take the access whole (a range that
     // cuts one is refused) and lose their translations.
-    const usize module_pages = module_mappings.pages_in(&resources, address, address + rounded.value());
-    if (module_pages)
+    const auto module_range =
+        module_mappings.admit_protection(&resources, address, address + rounded.value(), flags.value());
+    if (!module_range)
     {
-        if (!module_mappings.whole_areas(&resources, address, address + rounded.value()))
-        {
-            return Status::invalid_argument("mprotect would split a module file mapping");
-        }
-        if (protection == posix::prot_WRITE)
-        {
-            return Status::unsupported("module file mappings take none, read, read/write or read/execute");
-        }
+        return module_range.status();
+    }
+    const usize module_pages = module_range.value();
+    if (module_pages && protection == posix::prot_WRITE)
+    {
+        return Status::unsupported("module file mappings take none, read, read/write or read/execute");
     }
     // Complete authority/protection admission before staging any changed page
     // list or hardware table. A refusal preserves the entire original range.
@@ -1870,7 +1869,7 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
         ModuleMappings::Pending pending;
         auto protected_areas =
             module_mappings.protect(&resources, address, address + rounded.value(), flags.value(), pending);
-        if (auto status = pending.run(module_mappings.backend()); !status)
+        if (auto status = pending.run(module_mappings); !status)
         {
             runtime_failure = status;
         }

@@ -397,7 +397,7 @@ DRM maps buffers by mmap of the device (or a dma-buf) at a fake offset:
 | `mmap(file, call, request, mapping)` | `mmap` of the file: `request` is the offset, the length (whole pages), `OK_PROT_*` and `OK_MAP_*`; the module names the object and the object page the first page shows | `-ENODEV` |
 | `fault(file, object, page, fault)` | a process (or a kernel copy) touched object page `page`; the module answers a module page frame and its caching | `-EFAULT` |
 | `map_open(file, object)` | a mapping was duplicated (fork, a split by `munmap`) | nothing |
-| `map_close(file, object)` | a mapping went (`munmap`, exit, exec), after its translations were cleared on every CPU; once per mapping and copy | nothing |
+| `map_close(file, object)` | once per removed mapping or copy, after its translations were cleared on every CPU and its outstanding faults finished | nothing |
 
 `native_module_unmap_mapping_range(context, object, first_page, pages)`
 (`pages` 0: to the end) is Linux's `unmap_mapping_range`: the translations of
@@ -426,11 +426,11 @@ the module keeps a frame it answered until it zapped it or the object's last
   is the runtime's `module_mappings`). One record per area, at most 256 in
   the system: the process (its resources, which never move), the range, the
   file (a reference), the object, the first object page, the access, a
-  generation and a zap count. The records are also the reverse map a zap
-  walks. One lock, `module_maps` (rank 44, class A).
+  generation, a pin count and a zap count. The records are also the reverse
+  map a zap walks. One lock, `module_maps` (rank 44, class A).
 - **Fault.** A user page fault first asks the table (`resolve_module_fault`):
   under the process's `mm` gate and `module_maps` it finds the area and
-  takes a ticket (slot, generation, zap count) with a file reference, drops
+  takes a ticket (slot, generation, zap count) that pins the area, drops
   both and calls the module's `fault` with no lock held. It checks the frame
   is a module page (`native_module_page_of`; device memory is not accepted
   yet), takes `mm` and `module_maps` again and commits: if the area is the
@@ -443,7 +443,15 @@ the module keeps a frame it answered until it zapped it or the object's last
   active harts before taking `module_maps` for commit. Commit still checks
   the ticket for a concurrent zap. A refusal by the module raises `SIGBUS`.
   An access the mapping does not permit raises `SIGSEGV`. A thread resumes
-  if another thread installed the page meanwhile.
+  if another thread installed the page meanwhile. Every attempt releases its
+  pin outside `mm`, including on refusal, retry or an already present page.
+- **Lifetime.** The area keeps its object and file reference until both
+  translation quiescence and the last fault ticket have finished. Removal
+  immediately hides the area from lookup and frees its address range.
+  `munmap` does not wait for a slow fault. The slot stays reserved until
+  the last pin drops, even across a change of generation. Whoever drops
+  that pin calls `map_close` once and then puts the file. A split tail or
+  fork copy starts with its own mapping pin and inherits no fault tickets.
 - **Kernel copies.** A copy that fails on a page of an area (a `read` into a
   mapped buffer) asks the module for the untouched pages of its range
   (`populate_module_pages`, from uaccess's recovery) and retries. A copy that
@@ -462,11 +470,13 @@ the module keeps a frame it answered until it zapped it or the object's last
   (`map_close` after its translations were cleared and quiesced); process
   exit and exec remove every area of the process; `fork` copies every area
   for the child (`map_open`; the child's space has no translation yet).
-  `mprotect` (writing refused with `EACCES` when the module's answer to `mmap`
-  was `read_only`) gives whole areas the new access and clears their
-  translations (a range that cuts an area is `EINVAL`); `brk` and `mremap`
-  never grow into an area. These run holding the process's `mm`, and their
-  module calls run there too, in batches of sixteen (`ModulePendingCalls`).
+  `mprotect` gives whole areas the new access and clears their translations.
+  A range that cuts an area is `EINVAL`. For whole areas, a `read_only`
+  mapping makes both `PROT_WRITE` and `PROT_READ | PROT_WRITE` fail with
+  `EACCES` before the general rejection of write-only module mappings
+  (`ENOSYS` on Linux). `brk` and `mremap` never grow into an area.
+  These operations hold the process's `mm` and batch up to sixteen calls
+  (`ModulePendingCalls`). A close deferred to a fault runs outside `mm`.
 - **Other mappings.** `mmap`, `munmap`, `mprotect` and `brk` elsewhere in the
   process update its space in place (`update_space`) and leave driver-backed
   translations alone. A space built from records (`create_space`: exec and
@@ -511,6 +521,11 @@ Hosted models (scope=model):
   changes anything, file references balancing; the uniprocessor backends'
   page cache (keys, replacement, eviction, clears). The race build has host
   threads faulting in two processes, zapping, and unmapping and remapping.
+  It also holds a callback open while a sibling unmaps the last area and
+  checks that the close runs once and the stale fault installs nothing.
+- `tests/host/native_vm_tests.cpp` (`scripts/test_native_vm.py`): runtime
+  protection admission for read-only and ordinary module mappings, and pin
+  release after a refused callback or a touch with no access.
 - `tests/host/module_file_signal_tests.cpp` (same runner, the runtime built
   with the signal runtime and syscall origins, "Signals"): a Linux process's
   parked read interrupted by a caught signal (EINTR; the SA_RESTART restart
