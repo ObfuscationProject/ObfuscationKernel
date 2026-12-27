@@ -2432,10 +2432,60 @@ void random_requests(u32 seed)
         desk.click(110, 110);
         auto got = sized<ok_window_clipboard>();
         desk.unmap(*state.read_clipboard(desk.program, got).value());
+        CHECK(desk.only(desk.program, OK_WINDOW_EVENT_CLIPBOARD).empty());
         desk.click(410, 110);
         desk.click(110, 110);
         CHECK(got.item == request.item && desk.only(desk.program, OK_WINDOW_EVENT_CLIPBOARD).empty());
         CHECK(desk.end(desk.manager, desk.desktop_number));
+        desk.finish();
+    }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        const auto first = desk.shown(desk.program, 100, 100);
+        const auto second = desk.shown(desk.program, 400, 100);
+        desk.go(410, 120);
+        desk.drain();
+        desk.press(30);
+        state.wheel(1, 0, desk.now);
+        CHECK(state.ask_close(first));
+        bool key = false, wheel = false, close = false;
+        for (unsigned i = 0; i < 10; ++i)
+        {
+            CHECK(state.resize(second, 180 + random() % 30, 100));
+            desk.go(420 + i, 120);
+            ok_window_event event{};
+            CHECK(state.read(desk.program, {&event, 1}).value() == 1);
+            key |= event.type == OK_WINDOW_EVENT_KEY;
+            wheel |= event.type == OK_WINDOW_EVENT_WHEEL;
+            close |= event.type == OK_WINDOW_EVENT_CLOSE && event.window == first;
+        }
+        CHECK(key && wheel && close);
+        desk.release(30);
+        desk.drain();
+        // The reader stops between the queue and the pointer; a click comes, then a movement.
+        desk.press(30);
+        desk.go(430, 120);
+        ok_window_event event{};
+        CHECK(state.read(desk.program, {&event, 1}).value() == 1 && event.type == OK_WINDOW_EVENT_KEY);
+        desk.press(left_button);
+        desk.go(440, 120);
+        desk.release(left_button);
+        desk.go(450, 120);
+        const auto after = desk.events(desk.program);
+        CHECK(after.size() == 3 && after[0].type == OK_WINDOW_EVENT_BUTTON && after[1].values[2] == 40);
+        CHECK(after[2].type == OK_WINDOW_EVENT_POINTER && after[2].values[0] == 50);
+        desk.release(30);
+        // Or between the pointers of two windows.
+        desk.drain();
+        desk.go(120, 120);
+        CHECK(state.read(desk.program, {&event, 1}).value() == 1 && event.window == second && !event.values[2]);
+        desk.press(left_button);
+        desk.release(left_button);
+        desk.go(130, 120);
+        const auto order = desk.events(desk.program);
+        CHECK(order.size() == 5 && order[2].type == OK_WINDOW_EVENT_BUTTON && order[2].values[2] == 20);
+        CHECK(order[4].type == OK_WINDOW_EVENT_POINTER && order[4].values[0] == 30);
         desk.finish();
     }
     Model model;

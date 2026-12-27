@@ -2731,6 +2731,13 @@ void Service::settle()
 void Service::forget(const Window& window)
 {
     auto& connection = *window.connection;
+    auto& pass = connection.pass;
+    if (pass.window == &window)
+    {
+        pass.window = window.next;
+        pass.field = 0;
+    }
+    const auto queued = pass.queued;
     u32 kept = 0;
     for (u32 i = 0; i < connection.queue_count; ++i)
     {
@@ -2738,6 +2745,10 @@ void Service::forget(const Window& window)
         if (event.window != window.number)
         {
             connection.queue[(connection.queue_head + kept++) % OK_WINDOW_MAX_QUEUED] = event;
+        }
+        else if (i < queued)
+        {
+            --pass.queued;
         }
     }
     connection.queue_count = kept;
@@ -2802,93 +2813,146 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
     {
         return status;
     }
-    for (auto* window = connection.windows; window; window = window->next)
+    // Resume a bounded pass. Refilling a field cannot displace its successors.
+    auto& pass = connection.pass;
+    while (count < out.size())
     {
-        auto size = event_of(OK_WINDOW_EVENT_CONFIGURE, window->number);
-        size.serial = window->serial;
-        size.values[0] = static_cast<i32>(window->width);
-        size.values[1] = static_cast<i32>(window->height);
-        size.values[2] = static_cast<i32>(window->state);
-        put(window->configure_unread, size);
-        for (auto* buffer : window->buffers)
+        // A place never overtakes the button that was pressed or released before it.
+        if (!pass.active || (pass.motion && connection.queue_count))
         {
-            if (buffer)
+            pass = {connection.windows, connection.queue_count, 0, true, false};
+        }
+        while (auto* window = pass.window)
+        {
+            u8 field = 0;
+            const auto emit = [&](bool& unread, const ok_window_event& event)
             {
-                auto released = event_of(OK_WINDOW_EVENT_BUFFER_RELEASED, window->number);
-                released.values[0] = static_cast<i32>(buffer->number);
-                put(buffer->release_unread, released);
+                if (field++ >= pass.field && unread && count < out.size())
+                {
+                    put(unread, event);
+                    pass.field = field;
+                }
+            };
+            if (!pass.motion)
+            {
+                auto size = event_of(OK_WINDOW_EVENT_CONFIGURE, window->number);
+                size.serial = window->serial;
+                size.values[0] = static_cast<i32>(window->width);
+                size.values[1] = static_cast<i32>(window->height);
+                size.values[2] = static_cast<i32>(window->state);
+                emit(window->configure_unread, size);
+                for (auto* buffer : window->buffers)
+                {
+                    if (buffer)
+                    {
+                        auto released = event_of(OK_WINDOW_EVENT_BUFFER_RELEASED, window->number);
+                        released.values[0] = static_cast<i32>(buffer->number);
+                        emit(buffer->release_unread, released);
+                    }
+                    else
+                    {
+                        ++field;
+                    }
+                }
+                auto frame = event_of(OK_WINDOW_EVENT_FRAME, window->number);
+                frame.milliseconds = window->frame_time;
+                emit(window->frame_unread, frame);
+                emit(window->close_unread, event_of(OK_WINDOW_EVENT_CLOSE, window->number));
+                auto dismissed = event_of(OK_WINDOW_EVENT_DISMISSED, window->number);
+                dismissed.serial = window->dismissed_serial;
+                emit(window->dismissed_unread, dismissed);
             }
+            else
+            {
+                auto event = event_of(OK_WINDOW_EVENT_POINTER, window->number);
+                const u32 slot = slot_of(window->number);
+                const u32 bit = 1U << (slot % 32);
+                event.modifiers = connection.pointer_updated[slot / 32] & bit ? window->pointer_modifiers
+                                                                              : connection.recovery_modifiers;
+                event.milliseconds = window->pointer_time;
+                event.values[0] = window->pointer_x;
+                event.values[1] = window->pointer_y;
+                event.values[2] = window->pointer_inside;
+                emit(window->pointer_unread, event);
+                if (bool turned = window->wheel_up || window->wheel_right; turned)
+                {
+                    event.type = OK_WINDOW_EVENT_WHEEL;
+                    event.modifiers = connection.wheel_updated[slot / 32] & bit ? window->wheel_modifiers
+                                                                                : connection.recovery_modifiers;
+                    event.values[0] = window->wheel_up;
+                    event.values[1] = window->wheel_right;
+                    event.milliseconds = window->wheel_time;
+                    event.values[2] = window->wheel_x;
+                    event.values[3] = window->wheel_y;
+                    emit(turned, event);
+                    if (!turned)
+                    {
+                        window->wheel_up = window->wheel_right = 0;
+                    }
+                }
+            }
+            if (count == out.size())
+            {
+                return count;
+            }
+            pass.window = window->next;
+            pass.field = 0;
         }
-        auto frame = event_of(OK_WINDOW_EVENT_FRAME, window->number);
-        frame.milliseconds = window->frame_time;
-        put(window->frame_unread, frame);
-        put(window->close_unread, event_of(OK_WINDOW_EVENT_CLOSE, window->number));
-        auto dismissed = event_of(OK_WINDOW_EVENT_DISMISSED, window->number);
-        dismissed.serial = window->dismissed_serial;
-        put(window->dismissed_unread, dismissed);
-    }
-    while (connection.queue_count && count < out.size())
-    {
-        const auto& queued = connection.queue[connection.queue_head];
-        connection.queue_head = (connection.queue_head + 1) % OK_WINDOW_MAX_QUEUED;
-        --connection.queue_count;
-        auto event = event_of(queued.type, queued.window);
-        event.serial = queued.serial;
-        event.modifiers = queued.modifiers;
-        event.milliseconds = queued.milliseconds;
-        if (queued.type == OK_WINDOW_EVENT_FOCUS)
+        if (pass.motion)
         {
-            event.values[0] = queued.on;
+            pass = {};
+            if (!readable(connection))
+            {
+                break;
+            }
+            continue;
         }
-        else
+        while (pass.queued && count < out.size())
         {
-            event.values[0] = queued.code;
-            event.values[1] = queued.on;
-            event.values[2] = queued.x;
-            event.values[3] = queued.y;
+            const auto& queued = connection.queue[connection.queue_head];
+            connection.queue_head = (connection.queue_head + 1) % OK_WINDOW_MAX_QUEUED;
+            --connection.queue_count;
+            --pass.queued;
+            auto event = event_of(queued.type, queued.window);
+            event.serial = queued.serial;
+            event.modifiers = queued.modifiers;
+            event.milliseconds = queued.milliseconds;
+            if (queued.type == OK_WINDOW_EVENT_FOCUS)
+            {
+                event.values[0] = queued.on;
+            }
+            else
+            {
+                event.values[0] = queued.code;
+                event.values[1] = queued.on;
+                event.values[2] = queued.x;
+                event.values[3] = queued.y;
+            }
+            out[count++] = event;
         }
-        out[count++] = event;
-    }
-    if (!connection.queue_count && connection.queue_lost && count < out.size())
-    {
-        const bool focus = focused_ && focused_->connection == &connection;
-        auto event = event_of(OK_WINDOW_EVENT_SYNC_LOST, focus ? focused_->number : 0);
-        event.modifiers = connection.recovery_modifiers;
-        put(connection.queue_lost, event);
-    }
-    if (!connection.queue_count)
-    {
+        if (count == out.size())
+        {
+            return count;
+        }
+        if (connection.queue_count)
+        {
+            pass = {}; // News of the windows may belong before what was queued since.
+            continue;
+        }
+        if (connection.queue_lost)
+        {
+            const bool focus = focused_ && focused_->connection == &connection;
+            auto event = event_of(OK_WINDOW_EVENT_SYNC_LOST, focus ? focused_->number : 0);
+            event.modifiers = connection.recovery_modifiers;
+            put(connection.queue_lost, event);
+        }
+        if (count == out.size())
+        {
+            return count;
+        }
         put(connection.clipboard_unread, event_of(OK_WINDOW_EVENT_CLIPBOARD, 0));
-    }
-    // The pointer is where it is after every button above.
-    for (auto* window = connection.windows; window && !connection.queue_count; window = window->next)
-    {
-        auto event = event_of(OK_WINDOW_EVENT_POINTER, window->number);
-        const u32 slot = slot_of(window->number);
-        const u32 bit = 1U << (slot % 32);
-        event.modifiers =
-            connection.pointer_updated[slot / 32] & bit ? window->pointer_modifiers : connection.recovery_modifiers;
-        event.milliseconds = window->pointer_time;
-        event.values[0] = window->pointer_x;
-        event.values[1] = window->pointer_y;
-        event.values[2] = window->pointer_inside;
-        put(window->pointer_unread, event);
-        if (bool turned = window->wheel_up || window->wheel_right; turned && !window->pointer_unread)
-        {
-            event.type = OK_WINDOW_EVENT_WHEEL;
-            event.modifiers =
-                connection.wheel_updated[slot / 32] & bit ? window->wheel_modifiers : connection.recovery_modifiers;
-            event.values[0] = window->wheel_up;
-            event.values[1] = window->wheel_right;
-            event.milliseconds = window->wheel_time;
-            event.values[2] = window->wheel_x;
-            event.values[3] = window->wheel_y;
-            put(turned, event);
-            if (!turned)
-            {
-                window->wheel_up = window->wheel_right = 0;
-            }
-        }
+        pass.motion = true;
+        pass.window = connection.windows;
     }
     if (!count)
     {

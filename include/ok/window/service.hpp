@@ -273,6 +273,16 @@ struct Connection
     SceneWindows snapshot{}; // The node's spare storage.
 
     std::array<QueuedEvent, OK_WINDOW_MAX_QUEUED> queue{};
+
+    struct ReadPass
+    {
+        Window* window{};
+        u32 queued{};
+        u8 field{};
+        bool active{};
+        bool motion{};
+    } pass{};
+
     u32 queue_head{};
     u32 queue_count{};
     bool queue_lost{}; // An event found no room: SYNC_LOST comes after the queue.

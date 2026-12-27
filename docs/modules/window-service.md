@@ -56,7 +56,13 @@ takes, and the kernel decides that from the caller's effective uid.
   wish to close, a released buffer, where the pointer is, how far the wheel
   turned. A newer one updates an unread one in place. Keys, buttons
   and the focus are a history: they wait in a queue of 256 per connection, in
-  their order. When it is full the program reads what is there and then
+  their order. Short reads resume a pass through window state, the history
+  present at its start, the clipboard, then pointer and wheel updates.
+  A refilled field waits for the next pass. Each pass preserves focus before
+  press, dismissal before its click and queued history before `SYNC_LOST`.
+  History queued meanwhile starts the next pass at once, so no pointer place
+  comes before the older button that it follows.
+  When it is full the program reads what is there and then
   `SYNC_LOST`. Overflow cancels the connection's press ownership, grabs and
   pending title clicks and permission to act on a press, even if the
   focus event itself overflowed. Physical codes stay down until release so
