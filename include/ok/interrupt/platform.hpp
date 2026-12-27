@@ -48,7 +48,7 @@ Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
 class InputIrq;
 Status bind_input_irq(InputIrq& binding, IrqLine line, IrqTrigger trigger);
 Status unbind_input_irq(InputIrq& binding);
-void post_input_records(const InputIrq& binding, usize added);
+void post_input_records(const InputIrq& binding, usize added, usize auxiliary);
 
 // The callback reports only new records staged for this device's poll().
 class InputIrq final
@@ -70,21 +70,52 @@ public:
         return device_;
     }
 
-    void post_records(usize added) const
+    void post_records(usize added, usize auxiliary = 0) const
     {
-        post_input_records(*this, added);
+        post_input_records(*this, added, auxiliary);
     }
 
 private:
     friend Status bind_input_irq(InputIrq&, IrqLine, IrqTrigger);
     friend Status unbind_input_irq(InputIrq&);
-    friend void post_input_records(const InputIrq&, usize);
+    friend void post_input_records(const InputIrq&, usize, usize);
+    friend class Ps2Irqs;
+
+    constexpr InputIrq(display::InputDevice& keyboard, display::InputDevice& mouse, Handler handler)
+        : device_(keyboard)
+        , handler_(handler)
+        , auxiliary_(&mouse)
+    {
+    }
+
     static void invoke(void*, IrqLine);
     display::InputDevice& device_;
     const Handler handler_;
+    display::InputDevice* const auxiliary_{};
     IrqLine line_{};
     bool bound_{};
 };
+
+#if defined(__x86_64__) || defined(__i386__)
+// Either i8042 line can drain both ports.
+class Ps2Irqs final
+{
+public:
+    constexpr Ps2Irqs(display::InputDevice& keyboard, display::InputDevice& mouse, InputIrq::Handler handler)
+        : keyboard_(keyboard, mouse, handler)
+        , mouse_(keyboard, mouse, handler)
+    {
+    }
+
+private:
+    friend Status bind_ps2_irqs(Ps2Irqs&);
+    friend Status unbind_ps2_irqs(Ps2Irqs&);
+    InputIrq keyboard_, mouse_;
+};
+
+Status bind_ps2_irqs(Ps2Irqs&);
+Status unbind_ps2_irqs(Ps2Irqs&);
+#endif
 
 // Runs pending bottom halves on the calling CPU.
 usize drain_platform_irqs();

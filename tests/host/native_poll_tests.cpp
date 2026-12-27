@@ -340,9 +340,32 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         CHECK(!interrupt::events_posted());
         CHECK(native::display_service(kernel, 2) && sequence() == ++wakes);
     }
+#if defined(__x86_64__) || defined(__i386__)
+    static usize keys{}, mouse{};
+    static interrupt::Ps2Irqs ps2(
+        foreign,
+        keyboard,
+        +[](interrupt::InputIrq& self) { self.post_records(keys, mouse); }
+    );
+    CHECK(interrupt::bind_platform_irq(12, interrupt::IrqTrigger::level, nic, nullptr));
+    CHECK(!interrupt::bind_ps2_irqs(ps2) && !interrupt::platform_irq_bound(1));
+    CHECK(interrupt::unbind_platform_irq(12, nic, nullptr));
+    CHECK(interrupt::bind_ps2_irqs(ps2));
+    deliver(1);
+    keys = 1;
+    deliver(12);
+    CHECK(!interrupt::events_posted() && kicks == 4);
+    mouse = 1;
+    deliver(1);
+    deliver(12);
+    CHECK(interrupt::events_posted() && kicks == 5);
+    CHECK(native::display_service(kernel, 2) && sequence() == ++wakes);
+    CHECK(interrupt::unbind_ps2_irqs(ps2));
+#endif
+    const auto before_release = kicks;
     control(OK_SEAT_IOC_RELEASE);
     deliver();
-    CHECK(kicks == 4 && !interrupt::events_posted());
+    CHECK(kicks == before_release && !interrupt::events_posted());
     smp::detail::ipi_sender = nullptr;
     smp::detail::online.store(1);
     smp::cpu_record(0).ipi_pending.store(0);

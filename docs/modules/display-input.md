@@ -100,9 +100,12 @@ own binding. Another handler on that line and a nested drain cannot borrow
 it. The driver still answers for the count actually staged. Zero never
 posts. On the PC, while the
 8042 is lent, the rescue handlers skip their input post. The PS/2 driver
-must share ISA IRQs 1 and 12 (resolve each with `isa_irq_line` and edge
-trigger), serialize harvesting across both lines and notify for records
-it staged. Drivers without an IRQ continue to use periodic service.
+uses `Ps2Irqs(keyboard, mouse, handler)`. `bind_ps2_irqs` resolves ISA
+1 and 12 through the rescue routing and rolls back a partial attachment.
+Serialize both handlers and polling at the controller. From either handler
+call `binding.post_records(keys, pointer)` with successful insertions only.
+For Virtio count staged records separately from recycled buffers, which
+include drops when full. Drivers without an IRQ continue to use periodic service.
 
 The first remote post sends CPU 0 a device IPI. CPU 0 checks the mark
 before idling and clears it before polling, so a handler racing the poll

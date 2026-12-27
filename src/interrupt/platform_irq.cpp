@@ -621,16 +621,52 @@ Status unbind_input_irq(InputIrq& binding)
     return status;
 }
 
-void post_input_records(const InputIrq& binding, usize added)
+#if defined(__x86_64__) || defined(__i386__)
+Status bind_ps2_irqs(Ps2Irqs& pair)
 {
-    const auto& device = binding.device();
-    if (!added || !router.invoking(InputIrq::invoke, &binding))
+    const auto keys = isa_irq_line(1, IrqTrigger::edge);
+    const auto mouse = isa_irq_line(12, IrqTrigger::edge);
+    if (!keys)
+    {
+        return keys.status();
+    }
+    if (!mouse)
+    {
+        return mouse.status();
+    }
+    if (auto status = bind_input_irq(pair.keyboard_, keys.value().line, keys.value().trigger); !status)
+    {
+        return status;
+    }
+    if (auto status = bind_input_irq(pair.mouse_, mouse.value().line, mouse.value().trigger); !status)
+    {
+        if (auto removed = unbind_input_irq(pair.keyboard_); !removed)
+        {
+            return removed;
+        }
+        return status;
+    }
+    return {};
+}
+
+Status unbind_ps2_irqs(Ps2Irqs& pair)
+{
+    const auto mouse = unbind_input_irq(pair.mouse_);
+    const auto keys = unbind_input_irq(pair.keyboard_);
+    return mouse ? keys : mouse;
+}
+#endif
+
+void post_input_records(const InputIrq& binding, usize added, usize auxiliary)
+{
+    if ((!added && !auxiliary) || !router.invoking(InputIrq::invoke, &binding))
     {
         return;
     }
     for (const auto& input : seat_inputs)
     {
-        if (input.load(std::memory_order_acquire) == &device)
+        const auto* device = input.load(std::memory_order_acquire);
+        if (device && ((added && device == &binding.device_) || (auxiliary && device == binding.auxiliary_)))
         {
             if (!seat_work_pending.exchange(true, std::memory_order_acq_rel) && smp::current_cpu() != event_consumer)
             {
@@ -1014,14 +1050,14 @@ Result<PlatformLine> pci_intx_line(u8 device, u8 pin, u8 interrupt_line)
 #endif
 }
 
-#if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || defined(__i386__))
+#if defined(__x86_64__) || defined(__i386__)
 Result<PlatformLine> isa_irq_line(u8 irq, IrqTrigger trigger)
 {
     if (irq >= 16 || irq == 0 || irq == 2)
     {
         return Status::invalid_argument("ISA IRQ is the tick, the cascade or out of range");
     }
-#if defined(__x86_64__)
+#if defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
     if (arch::x86::ioapic::active())
     {
         const auto& firmware = arch::x86::ioapic::firmware;
