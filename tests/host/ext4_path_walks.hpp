@@ -333,7 +333,7 @@ void path_walks(const Bytes& image, bool mounted)
                 m.operations
             );
             CHECK(!m.duplicate_slots && m.description_slots == 1);
-            CHECK(m.detached_slots == 128 * m.operations);
+            CHECK(!m.detached_slots);
             CHECK(m.clears == 1 && m.nodes == 1 && !m.buffers);
             const bool prefix = mounted && !relative;
             std::printf(
@@ -378,6 +378,7 @@ void path_walks(const Bytes& image, bool mounted)
         auto file = service.open("/a/b/c/d/e/file", posix::o_RDONLY);
         CHECK(file && service.close(file.value()));
         auto deep = count();
+        CHECK(!fs::path_metrics.detached_slots);
         disk.arm();
         start_reads(service);
         auto start = count();

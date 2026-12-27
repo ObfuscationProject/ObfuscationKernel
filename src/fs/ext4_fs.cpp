@@ -194,6 +194,10 @@ Status Ext4FileSystem::drain_detached()
             {
                 return Status::fault("ext4 cleanup lacks operation admission");
             }
+            if (!ready_detached_)
+            {
+                return {};
+            }
             for (const auto& node : nodes_)
             {
                 OK_PATH_COUNT(detached_slots);
@@ -267,23 +271,10 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
     {
         ext4_detail::latch_record.note(ext4_detail::latch_site::namespace_mutation, "uncommitted namespace mutation");
     }
-    const auto ready = [this]
-    {
-        for (const auto& node : nodes_)
-        {
-            OK_PATH_COUNT(detached_slots);
-            if (node.phase_ == Ext4Node::Phase::detached && !node.references_)
-            {
-                return true;
-            }
-        }
-        return false;
-    };
-    // Without batch work the first empty scan can also be the last.
     if (!failed_ && !transaction_count_ && !report_.dirty_pages && !undo_changed())
     {
         smp::ScopedSpinLock guard(identity_lock_);
-        if (!ready())
+        if (!ready_detached_)
         {
             undo_active_ = false;
             open_gate();
@@ -312,7 +303,7 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
             open_gate();
             return status;
         }
-        if (ready())
+        if (ready_detached_)
         {
             continue;
         }
@@ -326,6 +317,10 @@ void Ext4FileSystem::detach(Ext4Node& node)
 {
     smp::ScopedSpinLock guard(identity_lock_);
     node.phase_ = Ext4Node::Phase::detached;
+    if (!node.references_)
+    {
+        ++ready_detached_;
+    }
 }
 
 bool Ext4FileSystem::owns(const Node& target) const
@@ -3055,6 +3050,7 @@ Status Ext4FileSystem::destroy(u32 ino)
         {
             return Status::busy("ext4 detached inode remains held");
         }
+        --ready_detached_;
         victim->phase_ = Ext4Node::Phase::retiring;
     }
     auto data = inode(ino);
@@ -3770,7 +3766,12 @@ Status Ext4Node::release()
         // An active gate, here or on another CPU, drains this node when it
         // finishes: its holder checks for detached nodes under this lock
         // before it opens the gate.
-        if (references_ || phase_ != Phase::detached || !fs_->gate_.try_enter())
+        if (references_ || phase_ != Phase::detached)
+        {
+            return {};
+        }
+        ++fs_->ready_detached_;
+        if (!fs_->gate_.try_enter())
         {
             return {};
         }

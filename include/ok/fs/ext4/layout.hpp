@@ -864,6 +864,7 @@ private:
     Ext4DurableReport report_{};
     Ext4DurableReport published_report_{};
     std::array<Ext4Node, 128> nodes_{};
+    usize ready_detached_{}; // Detached with no references, under identity_lock_.
     mutable smp::SpinLock identity_lock_{};
     // The operation gate (rank fs_provider): one operation at a time across
     // CPUs. Opened by its holder with identity_lock_ held, after it drained

@@ -21,6 +21,12 @@ protocol, slice plan and evidence are in
 [EXT4_DURABLE_WRITER](../qualification/EXT4_DURABLE_WRITER.md). A volume
 without a journal keeps the **legacy** profile described below.
 
+The provider counts detached nodes with no remaining references under the
+identity lock. Detach and last release make a node ready, and retirement
+consumes it. The gate holder checks that count before opening the gate.
+Clean operations skip the node scan. An unfinished checkpoint still owes
+the drain when it finishes.
+
 ## Clean metadata cache
 
 A writable durable mount with a working 4 KiB page allocator uses the
