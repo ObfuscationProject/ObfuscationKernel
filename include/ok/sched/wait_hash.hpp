@@ -284,6 +284,23 @@ private:
         {
             return none;
         }
+        // An empty page stays on the list after returning its backing.
+        // Promote a resident page once so subsequent claims stay constant time.
+        if (!pages_[first_].entries)
+        {
+            auto* link = &pages_[first_].next;
+            while (*link != none && !pages_[*link].entries)
+            {
+                link = &pages_[*link].next;
+            }
+            if (*link != none)
+            {
+                const auto resident = *link;
+                *link = pages_[resident].next;
+                pages_[resident].next = first_;
+                first_ = resident;
+            }
+        }
         auto& page = pages_[first_];
         if (!page.entries)
         {

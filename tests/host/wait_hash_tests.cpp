@@ -85,6 +85,39 @@ Keys colliding_keys()
     return keys;
 }
 
+// Reclaiming the last page must leave both inline and partial pages usable.
+void hash_resident_slots()
+{
+    FilePages unavailable;
+    WaitHash<4, 384, smp::RankedSpinLock<smp::LockRank::wait_hash>> hash;
+    std::array<u16, 384> ids{};
+    for (auto& id : ids)
+    {
+        id = hash.insert(pipe_read, 1, ticket(1));
+        CHECK(id != none);
+    }
+    for (usize i = 0; i < ids.size(); ++i)
+    {
+        if (i <= 128 || i >= 256)
+        {
+            CHECK(hash.release(ids[i]));
+        }
+    }
+    hash.bind(unavailable);
+    for (usize i = 0; i <= 128; ++i)
+    {
+        ids[i] = hash.insert(pipe_read, 1, ticket(1));
+        CHECK(ids[i] < 256);
+    }
+    CHECK(hash.exhausted() == 0 && hash.claimed() == 256);
+    CHECK(hash.insert(pipe_read, 1, ticket(1)) == none && hash.exhausted() == 1);
+    for (usize i = 0; i < 256; ++i)
+    {
+        CHECK(hash.release(ids[i]));
+    }
+    CHECK(!hash.claimed());
+}
+
 // Wakes take the channel's entries oldest first and leave the other channels
 // of the bucket alone. A taken entry stays its owner's until the owner
 // releases it; release frees it once, linked or not, and keeps the owner's
@@ -637,6 +670,7 @@ void wake_versus_release()
 int main()
 {
     hash_basics();
+    hash_resident_slots();
     hash_exhaustion();
     hash_batches();
     scheduler_owner_unlink();
