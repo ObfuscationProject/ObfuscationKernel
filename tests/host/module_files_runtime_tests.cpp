@@ -742,8 +742,9 @@ void window_waits(Kernel& kernel)
             {
                 CHECK(posix.close(original.value()));
             }
+            put(256, std::array<native::PipeVector, 2>{{{}, {ua(128), sizeof(ok_window_event)}}});
             const auto result = epoll ? linux_call(O::read, fd, ua(128), sizeof(ok_window_event))
-                                      : native_call(syscall::Number::read, fd, ua(128), sizeof(ok_window_event));
+                                      : native_call(syscall::Number::readv, fd, ua(256), 2);
             CHECK(result == -OK_EAGAIN && !done && thread.wait_registration.active());
             if (replace)
             {

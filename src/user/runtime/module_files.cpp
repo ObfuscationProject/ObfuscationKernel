@@ -497,7 +497,7 @@ i64 module_file_vector_io(
             continue;
         }
         i64 moved = transfer(vectors[index]);
-        if (index == 0 && park && moved == eagain)
+        if (!total && park && moved == eagain)
         {
             // Link the wait, then ask again: a wake between the module's first
             // -EAGAIN and the link is seen by the second read (spec 4.3 A3).
