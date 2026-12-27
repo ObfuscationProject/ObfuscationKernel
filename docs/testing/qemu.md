@@ -153,8 +153,9 @@ for each board, replacing any existing `-rtc` option.
 
 Compare the epoch with the base plus elapsed guest seconds. Allow one second
 for calendar quantization. Keep the ppce500 base in 2000..2099.
-An unavailable clock reports `available=0 reason=...`. This fails the
-positive runner check but the kernel continues booting.
+A failed diagnostic read reports `available=0 reason=...`. This fails the
+positive runner check but the kernel continues booting. The first
+`initialize_realtime()` attempt determines the physical anchor's state.
 
 Repeat with disposable ObfuscationOS console login images using matching
 SDKs and no network correction. Check the source above, `state=2`,

@@ -9,6 +9,16 @@ import shlex
 import subprocess
 import tempfile
 
+
+def check_anchor_examples(root, output):
+    guide = (root / 'docs/qualification/QUALIFIED_REALTIME.md').read_text()
+    rows = {tuple(cell.strip(' `') for cell in line.strip('|').split('|'))
+            for line in guide.splitlines() if line.startswith('| `available=')}
+    observed = {tuple(line.split()[1:]) for line in output.splitlines() if line.startswith('RTC_ANCHOR ')}
+    if not observed or rows != observed:
+        raise SystemExit(f'DS1338 anchor examples differ from hosted readings: {rows} != {observed}')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cxx', default=os.environ.get('CXX', 'g++'))
@@ -30,7 +40,9 @@ def main():
             command = [*shlex.split(args.cxx), '-std=c++23', optimization, '-Wall', '-Wextra', '-Wpedantic', '-Werror',
                        '-fno-exceptions', *flags, '-I', str(root/'include'), str(root/'tests/host/realtime_tests.cpp'), '-o', str(binary)]
             subprocess.run(command, check=True)
-            subprocess.run([str(binary)], input=vectors, text=True, check=True)
+            result = subprocess.run([str(binary)], input=vectors, text=True, check=True, stdout=subprocess.PIPE)
+            print(result.stdout, end='')
+            check_anchor_examples(root, result.stdout)
             print('PASS', optimization, 'sanitized' if args.sanitize else 'normal', flush=True)
 
 if __name__ == '__main__':

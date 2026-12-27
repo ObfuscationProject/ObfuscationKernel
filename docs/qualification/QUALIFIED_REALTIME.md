@@ -123,10 +123,25 @@ devices correctly. An absent or untranslatable peer cannot reveal a conflict.
 
 The boot line `OK_RTC_PLATFORM device=ls7a|ds1338 description=fdt available=1`
 includes `epoch_seconds`. Discovery failure reports `device=none`. A missing
-or rejected source reports `available=0 reason=...` and leaves the physical
-anchor unavailable. Neither reader waits a second to observe a tick. These
-checks detect reported stops and cannot detect a frozen calendar whose
-control bits still say it runs.
+or rejected source reports `available=0 reason=...`. This line describes
+only the diagnostic reading. The physical anchor remains uninitialized
+until the first `initialize_realtime()` attempt. That attempt takes a fresh
+reading between monotonic samples and retains its success or failure.
+
+For example, a busy MPC I2C bus can clear between the two reads. With a
+discovered DS1338, a valid calendar and a working monotonic clock, the
+hosted model checks these outcomes.
+
+| Diagnostic | I2C at first initialization | Physical anchor |
+| --- | --- | --- |
+| `available=0` | skipped | uninitialized |
+| `available=1` | skipped | uninitialized |
+| `available=0` | idle | ready |
+| `available=1` | busy | unavailable |
+
+Neither reader waits a second to observe a tick. These checks detect
+reported stops and cannot detect a frozen calendar whose control bits
+still say it runs.
 
 In the paired OS, `modules/boot/storage.cpp` (`realtime_for_root`) first tries the
 kernel clock. Only without a sample can it select the validated volume's

@@ -282,6 +282,34 @@ struct Mpc
     }
 };
 
+void diagnostic_reading()
+{
+    using arch::ppc::read_ds1338;
+    for (bool busy : {false, true})
+    {
+        Mpc bus{.status = static_cast<u8>(busy ? 0x20 : 0x81)};
+        RealtimeClock clock;
+        const auto diagnostic = read_ds1338(bus);
+        assert(diagnostic.ok() != busy && clock.boot_info().state == AnchorState::uninitialized);
+        std::printf("RTC_ANCHOR available=%d skipped uninitialized\n", diagnostic.ok());
+
+        bus.status = busy ? 0x81 : 0x20;
+        const auto reading = read_ds1338(bus);
+        if (busy)
+        {
+            assert(reading && clock.initialize_boot(reading.value(), {1, 1}, {2, 1}, 1));
+            assert(clock.boot_info().state == AnchorState::ready);
+            std::puts("RTC_ANCHOR available=0 idle ready");
+        }
+        else
+        {
+            assert(!reading && !clock.reject_boot(reading.status()));
+            assert(clock.boot_info().state == AnchorState::unavailable);
+            std::puts("RTC_ANCHOR available=1 busy unavailable");
+        }
+    }
+}
+
 void ds1338_registers()
 {
     using arch::ppc::read_ds1338;
@@ -722,6 +750,7 @@ int main()
 {
     registers();
     toy_registers();
+    diagnostic_reading();
     ds1338_registers();
     time32_boundary();
     cmos_registers();
