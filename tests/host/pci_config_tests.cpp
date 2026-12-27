@@ -56,6 +56,45 @@ struct Pair
 
 constinit arch::detail::PciConfigPort<Pair> port{};
 
+// Raw words as seen by the CPU at the Malta register pair.
+struct MaltaPair
+{
+    static inline u32 selector{}, data{};
+
+    static u32 read(u32 address)
+    {
+        selector = address;
+        return data;
+    }
+
+    static void write(u32 address, u32 value)
+    {
+        selector = address;
+        data = value;
+    }
+};
+
+void malta()
+{
+    arch::detail::PciConfigPort<arch::detail::MaltaPciPorts<MaltaPair, std::endian::big>> big;
+    MaltaPair::data = 0xab112046;
+    CHECK(big.read({0, 0}, 0) == 0x462011ab && MaltaPair::selector == 0x80);
+    MaltaPair::data = 0x070400f9;
+    big.update({0, 0}, 4, 0x400, 0x2);
+    CHECK(MaltaPair::selector == 0x04000080 && MaltaPair::data == 0x07000000);
+    big.write({0, 0}, 0x40, 0x11223344);
+    CHECK(MaltaPair::data == 0x44332211);
+    CHECK(big.read({0, 1}, 0x40) == 0x11223344 && MaltaPair::selector == 0x40010080);
+    big.write({10, 3}, 0x40, 0x11223344);
+    CHECK(MaltaPair::selector == 0x40530080 && MaltaPair::data == 0x11223344);
+    CHECK(big.read({10, 3}, 0x40) == 0x11223344);
+
+    arch::detail::PciConfigPort<arch::detail::MaltaPciPorts<MaltaPair, std::endian::little>> little;
+    little.write({0, 0}, 0x40, 0x11223344);
+    CHECK(MaltaPair::selector == 0x80000040 && MaltaPair::data == 0x11223344);
+    CHECK(little.read({0, 0}, 0x40) == 0x11223344);
+}
+
 void bounds()
 {
     port.write({31, 7}, 252, 0x12345678);
@@ -110,6 +149,7 @@ void two_drivers()
 
 int main()
 {
+    malta();
     bounds();
     command();
     two_drivers();

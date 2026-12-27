@@ -3,8 +3,38 @@
 #include "ok/arch/pci_config.hpp"
 #include "ok/smp/lock.hpp"
 
+#include <bit>
+
 namespace ok::arch::detail
 {
+// The GT-64120 takes a little-endian selector and converts downstream data.
+template <typename Pair, std::endian Order = std::endian::native>
+struct MaltaPciPorts
+{
+    static u32 read(u32 address)
+    {
+        return data(address, Pair::read(selector(address)));
+    }
+
+    static void write(u32 address, u32 value)
+    {
+        Pair::write(selector(address), data(address, value));
+    }
+
+private:
+    static constexpr u32 selector(u32 address)
+    {
+        return Order == std::endian::big ? std::byteswap(address) : address;
+    }
+
+    static constexpr u32 data(u32 address, u32 value)
+    {
+        // Its own registers bypass the bridge's downstream conversion.
+        constexpr u32 bus_and_slot = 0x00fff800;
+        return Order == std::endian::big && !(address & bus_and_slot) ? std::byteswap(value) : value;
+    }
+};
+
 // `Ports` reads and writes the register a configuration address word names.
 // It may need several accesses to do so; the lock makes them one.
 template <typename Ports>

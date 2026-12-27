@@ -1,7 +1,5 @@
 #include "pci_config_port.hpp"
 
-#include <bit>
-
 namespace ok::arch
 {
 namespace
@@ -46,16 +44,13 @@ struct Ports
     }
 };
 #elif defined(OK_KERNEL_FREESTANDING) && (defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
-struct Ports
+struct MmioPair
 {
 #if defined(__mips__)
-    // Malta: a little-endian address word; the bridge swaps the data.
-    static constexpr bool swap_address = std::endian::native == std::endian::big;
     static constexpr bool swap_data = false;
     static constexpr i32 pair = static_cast<i32>(0xbbe00cf8u);
 #else
     // e500: a big-endian address word and little-endian data.
-    static constexpr bool swap_address = false;
     static constexpr bool swap_data = true;
     static constexpr u32 pair = 0xe0008000u;
 #endif
@@ -67,7 +62,7 @@ struct Ports
 
     static void select(u32 address)
     {
-        at(0) = swap_address ? __builtin_bswap32(address) : address;
+        at(0) = address;
         asm volatile("sync" : : : "memory");
     }
 
@@ -86,6 +81,11 @@ struct Ports
         asm volatile("sync" : : : "memory");
     }
 };
+#if defined(__mips__)
+using Ports = detail::MaltaPciPorts<MmioPair>;
+#else
+using Ports = MmioPair;
+#endif
 #else
 struct Ports
 {
