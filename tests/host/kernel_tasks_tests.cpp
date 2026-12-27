@@ -584,6 +584,33 @@ void interruptions()
 
 // ---- Timers ---------------------------------------------------------------------------
 
+// A storage call can keep CPU 0 away from the timer pass for many ticks.
+void late_timer()
+{
+    static u64 elapsed{};
+
+    struct Clock : ModelPlatform
+    {
+        static u64 now_ns()
+        {
+            return elapsed;
+        }
+    };
+
+    BasicKernelTasks<FifoTaskPolicy, HostedSwitch, Clock, decltype(domain)> loop{domain};
+    u64 fired{};
+    KernelTimer timer{};
+    timer.data = &fired;
+    timer.callback = [](KernelTimer* t) { *static_cast<u64*>(t->data) = Clock::now_ns(); };
+    CHECK(!loop.arm_timer(timer, 10 * ms, 2));
+    elapsed = 10 * ms - 1;
+    loop.run_pending();
+    CHECK(!fired);
+    elapsed = 300 * ms;
+    CHECK(loop.pending() && !fired);
+    CHECK(loop.run_pending() && fired == elapsed && loop.statistics().timers_fired == 1);
+}
+
 void timers()
 {
     static std::vector<int> order;
@@ -2632,6 +2659,7 @@ int main()
     mutexes();
     completions();
     interruptions();
+    late_timer();
     timers();
     work_queues();
     work_cancellation();

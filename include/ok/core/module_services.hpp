@@ -212,8 +212,9 @@ bool native_module_cancel_delayed_work(DelayedWork& work);
 Result<bool> native_module_cancel_delayed_work_sync(DelayedWork& work);
 
 // Row 9: one-shot timers and sleeps. `deadline_ns` is absolute monotonic
-// time (arch::monotonic_nanoseconds); callbacks run on CPU 0 within a tick
-// of it, in atomic context. True on re-arm. Closed owners leave it unchanged.
+// time (arch::monotonic_nanoseconds). CPU 0 runs due callbacks in atomic
+// context at the next timer pass. There is no bound on lateness.
+// True on re-arm. Closed owners leave it unchanged.
 bool native_module_timer_arm(const NativeModuleContext& context, KernelTimer& timer, u64 deadline_ns);
 // True when it was armed and will not run now; _sync also waits for a
 // running callback.

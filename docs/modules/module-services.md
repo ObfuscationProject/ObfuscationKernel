@@ -14,7 +14,7 @@ DMA and contexts that can sleep.
 | Module-to-module imports | done | `OK_MODULE_REQUIRES` (see `native-module-loader.md`) |
 | 3 vmap, `ioremap`, write-combining | done: a kernel window on x86_64, aarch64 and ppc; direct aliases (contiguous arrays only) on the other seven | `native_module_vmap`, `native_module_vunmap`, `native_module_ioremap`, `native_module_iounmap`, `native_module_mapping_grant`, `native_module_kernel_translation` |
 | 8 Kernel threads, work queues | done (tasks on CPU 0) | `native_module_task_create`, `_task_wake`, `_task_stop`, `_task_should_stop`, `_task_current`, `_task_yield`, `_may_wait`; `native_module_workqueue_create`, `_workqueue_destroy`, `_queue_work`, `_queue_delayed_work`, `_mod_delayed_work`, `_flush_workqueue`, `_flush_work`, `_cancel_work_sync`, `_cancel_delayed_work`, `_cancel_delayed_work_sync` |
-| 9 Timers, `msleep` | done (tick resolution) | `native_module_timer_arm`, `_timer_cancel`, `_timer_cancel_sync`, `_msleep`, `_usleep_range` |
+| 9 Timers, `msleep` | done (best effort) | `native_module_timer_arm`, `_timer_cancel`, `_timer_cancel_sync`, `_msleep`, `_usleep_range` |
 | 10 Mutexes, wait queues, completions | done | `native_module_wait_event`, `_wake_up`, `_complete`, `_complete_all`, `_wait_for_completion`, `_try_wait_for_completion`, `_mutex_lock`, `_mutex_trylock`, `_mutex_unlock` |
 | 11 RCU support | done | `native_module_rcu_read_lock`, `_rcu_read_unlock`, `_synchronize_rcu`, `_call_rcu`, `_rcu_barrier` |
 | 13 User copies | done in K2 (`module-files.md`) | `native_module_copy_from_user`, `_copy_to_user`, `_get_user`, `_put_user`, `_user_range`, for the process a module file operation runs for |
@@ -433,11 +433,14 @@ the OS layer on these.
 ### Timers and sleeping
 
 One-shot timers keep an absolute monotonic deadline in a list sorted by
-deadline under the `module_timers` lock. CPU 0 runs due callbacks from its
-loop (or a driver) in atomic context. The resolution is the loop's pass:
-the periodic tick ends an idle wait, so a timer fires within a tick of its
-deadline (about 10 ms on the QEMU boards). `msleep` and `usleep_range` are
-timed waits on no condition; `usleep_range` waits at least its minimum.
+deadline under the `module_timers` lock. CPU 0 runs due callbacks in atomic
+context at its next timer pass, either from the kernel loop or while
+driving a wait. The deadline is the earliest callback time. The periodic
+tick can end an idle wait, but there is no upper bound on lateness.
+For example, storage housekeeping runs before the timer pass. A stalled
+flush can delay timers and user dispatch even if the driver drains device
+interrupts while waiting. Delayed work and sleeps share this limitation.
+`usleep_range` uses its minimum as the requested delay.
 `cancel` reports whether the timer was pending; `cancel_sync` also waits for
 a running callback.
 
@@ -548,7 +551,7 @@ template on `ucontext` stacks behind `TaskSwitch` and the host clock behind
   that drives the holder;
 - completions (one wake, complete_all), timeouts;
 - timers in deadline order, re-arm, cancel, cancel_sync, a callback's wait
-  refused;
+  refused, a 10 ms timer first serviced at 300 ms on a model clock;
 - ordered queues in order, cancel of a pending item, an unbound queue whose
   two items overlap, an item that queues itself again and is cancelled, one
   that moves between queues while it runs, one that frees itself, delayed
