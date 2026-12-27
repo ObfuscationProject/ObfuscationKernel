@@ -1,7 +1,7 @@
 {
   "all_ten_and_four_supplied_preserved": true,
   "inventory_capsule": {
-    "directory": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01",
+    "directory": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01",
     "freeze_sha256": "f04f85532d34c58f6acdc3214ea3543b76599241c9403f682f1506c9bd53d0f4",
     "result_sha256": "5f65a493c493fc42711d5d701dcdf478aaa14fbaaabc286c1ae1ef93ab9acf04"
   },
@@ -361,14 +361,14 @@
           "mode": "0o664",
           "sha256": "c4215bb0014258fd803b5893efe91df5f0869ab61c2342006c031670d37777f3"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/arm/tools/syscall.tbl"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/arm/tools/syscall.tbl"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "c4215bb0014258fd803b5893efe91df5f0869ab61c2342006c031670d37777f3"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/arm/tools/syscall.tbl"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/arm/tools/syscall.tbl"
       }
     },
     "linux/arch/mips/kernel/syscalls/syscall_n64.tbl": {
@@ -377,14 +377,14 @@
           "mode": "0o664",
           "sha256": "bf0c900b3e72efcb62d4fd72a6921f378beb28cc195863b26d55f2ceb870f878"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/mips/kernel/syscalls/syscall_n64.tbl"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/mips/kernel/syscalls/syscall_n64.tbl"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "bf0c900b3e72efcb62d4fd72a6921f378beb28cc195863b26d55f2ceb870f878"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/mips/kernel/syscalls/syscall_n64.tbl"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/mips/kernel/syscalls/syscall_n64.tbl"
       }
     },
     "linux/arch/mips/kernel/syscalls/syscall_o32.tbl": {
@@ -393,14 +393,14 @@
           "mode": "0o664",
           "sha256": "13155835b2fc295a8600db8f550d014f1b42077dea31b62623a5d58990f0b5fc"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/mips/kernel/syscalls/syscall_o32.tbl"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/mips/kernel/syscalls/syscall_o32.tbl"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "13155835b2fc295a8600db8f550d014f1b42077dea31b62623a5d58990f0b5fc"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/mips/kernel/syscalls/syscall_o32.tbl"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/mips/kernel/syscalls/syscall_o32.tbl"
       }
     },
     "linux/arch/powerpc/kernel/syscalls/syscall.tbl": {
@@ -409,14 +409,14 @@
           "mode": "0o664",
           "sha256": "a5d68da8130f4f27b811bce4b1249412d26ae683eb1f61cb763f566a0fdd421b"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/powerpc/kernel/syscalls/syscall.tbl"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/powerpc/kernel/syscalls/syscall.tbl"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "a5d68da8130f4f27b811bce4b1249412d26ae683eb1f61cb763f566a0fdd421b"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/powerpc/kernel/syscalls/syscall.tbl"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/powerpc/kernel/syscalls/syscall.tbl"
       }
     },
     "linux/arch/x86/entry/syscalls/syscall_32.tbl": {
@@ -425,14 +425,14 @@
           "mode": "0o664",
           "sha256": "b91a30a3e950f0692834d2edc4b8bf1c51cee0f8eec722358eade65a7026785d"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/x86/entry/syscalls/syscall_32.tbl"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/x86/entry/syscalls/syscall_32.tbl"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "b91a30a3e950f0692834d2edc4b8bf1c51cee0f8eec722358eade65a7026785d"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/x86/entry/syscalls/syscall_32.tbl"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/x86/entry/syscalls/syscall_32.tbl"
       }
     },
     "linux/arch/x86/entry/syscalls/syscall_64.tbl": {
@@ -441,14 +441,14 @@
           "mode": "0o664",
           "sha256": "a25d490b97e98fa2ad7912f229555e1c8f0e5ba70960f508ae4c324b2439aa04"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/x86/entry/syscalls/syscall_64.tbl"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/arch/x86/entry/syscalls/syscall_64.tbl"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "a25d490b97e98fa2ad7912f229555e1c8f0e5ba70960f508ae4c324b2439aa04"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/x86/entry/syscalls/syscall_64.tbl"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/arch/x86/entry/syscalls/syscall_64.tbl"
       }
     },
     "linux/include/uapi/asm-generic/unistd.h": {
@@ -457,14 +457,14 @@
           "mode": "0o664",
           "sha256": "53b1df8caee4a4c2ff37d0ec895e22663a0e61b188de61b98f025709ba6c8e18"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/include/uapi/asm-generic/unistd.h"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/include/uapi/asm-generic/unistd.h"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "53b1df8caee4a4c2ff37d0ec895e22663a0e61b188de61b98f025709ba6c8e18"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/include/uapi/asm-generic/unistd.h"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/include/uapi/asm-generic/unistd.h"
       }
     },
     "linux/include/uapi/linux/net.h": {
@@ -473,14 +473,14 @@
           "mode": "0o664",
           "sha256": "7a3044c1910301b969d43b181208e702d6c6174f2aa07fbc0789020078fcd3de"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/include/uapi/linux/net.h"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/include/uapi/linux/net.h"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "7a3044c1910301b969d43b181208e702d6c6174f2aa07fbc0789020078fcd3de"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/include/uapi/linux/net.h"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/include/uapi/linux/net.h"
       }
     },
     "linux/net/ipv4/af_inet.c": {
@@ -489,14 +489,14 @@
           "mode": "0o664",
           "sha256": "a03e0d0ad662b80134ee589abc7ad8495780c211d5c6124d3e4433fa966b4912"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/net/ipv4/af_inet.c"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/net/ipv4/af_inet.c"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "a03e0d0ad662b80134ee589abc7ad8495780c211d5c6124d3e4433fa966b4912"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/net/ipv4/af_inet.c"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/net/ipv4/af_inet.c"
       }
     },
     "linux/net/socket.c": {
@@ -505,14 +505,14 @@
           "mode": "0o664",
           "sha256": "0906834849da611f872a2c49e4b45f896021032e58c876ec186728e088f72cd9"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/net/socket.c"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/linux/net/socket.c"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "0906834849da611f872a2c49e4b45f896021032e58c876ec186728e088f72cd9"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/net/socket.c"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/linux/net/socket.c"
       }
     },
     "musl/arch/aarch64/bits/syscall.h.in": {
@@ -521,14 +521,14 @@
           "mode": "0o664",
           "sha256": "7b20fe57bf92c6b3cf800d4f83998419e92e19a88ead2d57c89c5725e0cfb816"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/aarch64/bits/syscall.h.in"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/aarch64/bits/syscall.h.in"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "7b20fe57bf92c6b3cf800d4f83998419e92e19a88ead2d57c89c5725e0cfb816"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/aarch64/bits/syscall.h.in"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/aarch64/bits/syscall.h.in"
       }
     },
     "musl/arch/arm/bits/syscall.h.in": {
@@ -537,14 +537,14 @@
           "mode": "0o664",
           "sha256": "efa3b140a8393cc7adbaabf8517a133ad510c9f6b94462353fdaa7c82816e3f2"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/arm/bits/syscall.h.in"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/arm/bits/syscall.h.in"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "efa3b140a8393cc7adbaabf8517a133ad510c9f6b94462353fdaa7c82816e3f2"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/arm/bits/syscall.h.in"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/arm/bits/syscall.h.in"
       }
     },
     "musl/arch/i386/bits/syscall.h.in": {
@@ -553,14 +553,14 @@
           "mode": "0o664",
           "sha256": "ca07aaf8e249ae47d65bcb41999035fc3d0543b8304649ddff5fef7e490a315a"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/i386/bits/syscall.h.in"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/i386/bits/syscall.h.in"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "ca07aaf8e249ae47d65bcb41999035fc3d0543b8304649ddff5fef7e490a315a"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/i386/bits/syscall.h.in"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/i386/bits/syscall.h.in"
       }
     },
     "musl/arch/loongarch64/bits/syscall.h.in": {
@@ -569,14 +569,14 @@
           "mode": "0o664",
           "sha256": "0e928dbb7831f1282ce38318e41d835a86dbad7583ad009997ae85f1b0d4ed48"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/loongarch64/bits/syscall.h.in"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/loongarch64/bits/syscall.h.in"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "0e928dbb7831f1282ce38318e41d835a86dbad7583ad009997ae85f1b0d4ed48"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/loongarch64/bits/syscall.h.in"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/loongarch64/bits/syscall.h.in"
       }
     },
     "musl/arch/mips/bits/syscall.h.in": {
@@ -585,14 +585,14 @@
           "mode": "0o664",
           "sha256": "b7be028c3eb942433a711d6d9d86bbbdebe14c5c09da82bdeaedcd073ff79687"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/mips/bits/syscall.h.in"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/mips/bits/syscall.h.in"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "b7be028c3eb942433a711d6d9d86bbbdebe14c5c09da82bdeaedcd073ff79687"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/mips/bits/syscall.h.in"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/mips/bits/syscall.h.in"
       }
     },
     "musl/arch/mips64/bits/syscall.h.in": {
@@ -601,14 +601,14 @@
           "mode": "0o664",
           "sha256": "6fdf8dbe97ac3b0de5d06ccbb043f6ffd327d7cb3b30f20e467fa4fbea593cda"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/mips64/bits/syscall.h.in"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/mips64/bits/syscall.h.in"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "6fdf8dbe97ac3b0de5d06ccbb043f6ffd327d7cb3b30f20e467fa4fbea593cda"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/mips64/bits/syscall.h.in"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/mips64/bits/syscall.h.in"
       }
     },
     "musl/arch/powerpc/bits/syscall.h.in": {
@@ -617,14 +617,14 @@
           "mode": "0o664",
           "sha256": "db3e9eea4493056d7a96f3958dda826650f1c17b1da2270a01fa9def294b39b7"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/powerpc/bits/syscall.h.in"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/powerpc/bits/syscall.h.in"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "db3e9eea4493056d7a96f3958dda826650f1c17b1da2270a01fa9def294b39b7"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/powerpc/bits/syscall.h.in"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/powerpc/bits/syscall.h.in"
       }
     },
     "musl/arch/riscv32/bits/syscall.h.in": {
@@ -633,14 +633,14 @@
           "mode": "0o664",
           "sha256": "fe7b8310adf4e69268591dbd8dd260b6f7dae8a027f2609b2300305bc460b863"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/riscv32/bits/syscall.h.in"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/riscv32/bits/syscall.h.in"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "fe7b8310adf4e69268591dbd8dd260b6f7dae8a027f2609b2300305bc460b863"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/riscv32/bits/syscall.h.in"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/riscv32/bits/syscall.h.in"
       }
     },
     "musl/arch/riscv64/bits/syscall.h.in": {
@@ -649,14 +649,14 @@
           "mode": "0o664",
           "sha256": "60d25e2a66b17577b2f436f6db603ac70ab3d9623f7be2aa1b4ed24043cd3ffd"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/riscv64/bits/syscall.h.in"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/riscv64/bits/syscall.h.in"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "60d25e2a66b17577b2f436f6db603ac70ab3d9623f7be2aa1b4ed24043cd3ffd"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/riscv64/bits/syscall.h.in"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/riscv64/bits/syscall.h.in"
       }
     },
     "musl/arch/x86_64/bits/syscall.h.in": {
@@ -665,14 +665,14 @@
           "mode": "0o664",
           "sha256": "c29e9cb15ff393eda50c320a6d96bb1132191251f8e079148a0646165bb8cabd"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/x86_64/bits/syscall.h.in"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/arch/x86_64/bits/syscall.h.in"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "c29e9cb15ff393eda50c320a6d96bb1132191251f8e079148a0646165bb8cabd"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/x86_64/bits/syscall.h.in"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/arch/x86_64/bits/syscall.h.in"
       }
     },
     "musl/src/internal/syscall.h": {
@@ -681,14 +681,14 @@
           "mode": "0o664",
           "sha256": "2719e9deac186faab6faaa305fb09df7da2c8e16e6c3354a61ab2309bd5041b0"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/src/internal/syscall.h"
+        "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/references-attempt-01/musl/src/internal/syscall.h"
       },
       "retained": {
         "entry": {
           "mode": "0o664",
           "sha256": "2719e9deac186faab6faaa305fb09df7da2c8e16e6c3354a61ab2309bd5041b0"
         },
-        "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/src/internal/syscall.h"
+        "path": "build/prototypes/sdk54-linux-udp-s5-sockname-v1/inventory-attempt-01/reference-source/musl/src/internal/syscall.h"
       }
     }
   },
