@@ -332,6 +332,11 @@ void guard_failure(bool suffix, unsigned path)
     if (path == 1)
     {
         status(
+            pool.activate_entry(lease.value(), {20, 21}, 1).status(),
+            StatusCode::busy,
+            "a second activation leaves the running CPU's lease alone"
+        );
+        status(
             pool.deactivate_entry(lease.value(), {20, 21}, 0),
             StatusCode::fault,
             "deactivation detects canary corruption"

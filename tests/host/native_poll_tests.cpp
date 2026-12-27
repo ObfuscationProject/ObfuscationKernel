@@ -227,6 +227,23 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     };
     CHECK(!native::display_service(kernel, 1) && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
+    // A repeated acquire that cannot store its answer keeps the lease it had.
+    {
+        const ok_seat_lease lease{sizeof(ok_seat_lease), OK_SEAT_UAPI_VERSION, 0, 0, 0};
+        std::memcpy(mock::memory.data(), &lease, sizeof(lease));
+        mock::writable = false;
+        CHECK(
+            native::display_ioctl(
+                kernel,
+                process,
+                {static_cast<uptr>(seat.value()), OK_SEAT_IOC_ACQUIRE, hw::user_begin},
+                complete,
+                result
+            )
+        );
+        mock::writable = true;
+        CHECK(result == -OK_EFAULT && display::seat().holds(process.pid()));
+    }
     CHECK(native::display_service(kernel, 2) && sequence() == wakes);
     control(OK_SEAT_IOC_RELEASE);
     CHECK(!native::display_service(kernel, 3) && sequence() == wakes);
@@ -242,7 +259,16 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     keyboard.rescue = true;
     read_input();
     CHECK(result == -OK_EACCES && display::seat().revoked() == process.pid());
-    CHECK(!native::display_service(kernel, 6) && sequence() == ++wakes);
+    // The read that found the chord wakes the nodes itself, before the next pass.
+    CHECK(sequence() == ++wakes);
+    {
+        // Without POLLIN asked, only an error can end the revoked owner's poll.
+        const auto& opened = *process.fd_table().entry(input.value());
+        u16 events{};
+        CHECK(native::display_poll_events(kernel, process.pid(), opened.description, 0, events));
+        CHECK(events == OK_POLLERR);
+    }
+    CHECK(!native::display_service(kernel, 6) && sequence() == wakes);
     CHECK(!native::display_service(kernel, 7) && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     keyboard.rescue = true;

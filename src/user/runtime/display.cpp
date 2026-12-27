@@ -143,6 +143,7 @@ i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr reque
     {
         return -OK_EINVAL;
     }
+    const bool held = seat.holds(process.pid());
     auto generation = seat.acquire(process.pid(), [&](display::SeatPid pid) { return alive(kernel, pid); });
     display::reclaim_rescue_console(); // A dead holder's displays, if any.
     if (!generation)
@@ -152,7 +153,11 @@ i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr reque
     lease.generation = generation.value();
     if (!store_display(space, argument, lease))
     {
-        static_cast<void>(seat.release(process.pid()));
+        // A lease from an earlier call survives a bad pointer in this one.
+        if (!held)
+        {
+            static_cast<void>(seat.release(process.pid()));
+        }
         return -OK_EFAULT;
     }
     return 0;
@@ -484,7 +489,10 @@ bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description_i
     {
         events = OK_POLLERR;
     }
-    else if (!seat.holds(pid) && pid != seat.revoked())
+    // A revoked owner has one event left to read on each display, none on input.
+    else if (
+        !seat.holds(pid) && (node.kind != fs::DisplayNodeKind::display || !seat.revocation_pending(pid, node.index))
+    )
     {
         events = OK_POLLERR;
     }
@@ -623,7 +631,11 @@ bool display_read(
         {
             const usize step = wanted - copied < chunk.size() ? wanted - copied : chunk.size();
             auto count = read(std::span<Event>{chunk.data(), step});
-            report_revocation(display::seat().take_revocation());
+            if (const auto revoked = display::seat().take_revocation(); revoked)
+            {
+                report_revocation(revoked);
+                wake_nodes(kernel);
+            }
             if (!count && copied)
             {
                 break;

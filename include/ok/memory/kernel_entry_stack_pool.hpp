@@ -160,6 +160,11 @@ public:
             return status;
         }
         auto& record = records_[handle.slot];
+        // Its CPU reads an active record without the lock: refuse, never quarantine it here.
+        if (record.state == State::active)
+        {
+            return Status::busy("entry stack lease is active on another CPU");
+        }
         if (auto status = check_canaries(handle.slot); !status)
         {
             return quarantine(record, status);
@@ -179,10 +184,6 @@ public:
         if (active_slot_[cpu] != capacity)
         {
             return Status::busy("another entry stack lease is active on this CPU");
-        }
-        if (records_[handle.slot].state == State::active)
-        {
-            return Status::busy("entry stack lease is active on another CPU");
         }
         if (epoch_ == ~u64{0})
         {
