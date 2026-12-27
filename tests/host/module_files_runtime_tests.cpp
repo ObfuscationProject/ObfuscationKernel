@@ -862,7 +862,7 @@ void audio_waits(Kernel& kernel)
     activate(manager.value());
     put_string(0, "/dev/audio0");
     CHECK(!native_call(N::chown, ua(0), 42, 42));
-    const auto play = [&]
+    const auto play = [&](bool start = true)
     {
         ok_audio_info info{};
         info.size = sizeof(info);
@@ -882,11 +882,15 @@ void audio_waits(Kernel& kernel)
         put(64, ok_audio_config{sizeof(ok_audio_config), 1, session, lease.generation, 1, 48000, 2, 960, 6, 0});
         CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_CONFIGURE, ua(64)));
         CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_PREPARE, ua(0)));
-        for (u32 i = 0; i < 5; ++i)
+        const auto depth = start ? audio::target : audio::periods;
+        for (u32 i = 0; i < depth; ++i)
         {
             CHECK(native_call(N::write, fd, ua(256), 3840) == 3840);
         }
-        CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_START, ua(0)));
+        if (start)
+        {
+            CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_START, ua(0)));
+        }
         ok_audio_status snapshot{};
         snapshot.size = sizeof(snapshot);
         snapshot.version = 1;
@@ -894,11 +898,48 @@ void audio_waits(Kernel& kernel)
         snapshot.generation = lease.generation;
         put(64, snapshot);
         CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_GET_STATUS, ua(64)));
-        CHECK(get<ok_audio_status>(64).queued_periods == 5);
+        CHECK(get<ok_audio_status>(64).queued_periods == depth);
         return fd;
     };
 
-    auto fd = play();
+    // A full prefill cannot drain. The parked poll holds the description alive.
+    auto fd = play(false);
+    auto alias = posix.duplicate(fd);
+    CHECK(alias);
+    put(128, ok_pollfd{fd, OK_POLLOUT, 0});
+    CHECK(!native_call(N::poll, ua(128), 1, ~uptr{0}) && !done);
+    scheduler.put_prev(0);
+    activate(manager.value());
+    CHECK(scheduler.close_descriptor(process.resources(), fd) && output.depth == audio::periods);
+    CHECK(thread.wait_registration.completion() != sched::WaitCompletion::ready);
+    CHECK(scheduler.close_descriptor(process.resources(), alias.value()));
+    CHECK(!output.depth && !audio::playback().owner().file);
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    activate(mixer.value());
+    scheduler.settle_wait_links(0);
+    bool complete = true;
+    auto resumed = native::resume_owned_wait(kernel, process, thread, complete);
+    CHECK(resumed && *resumed == 1 && complete && get<ok_pollfd>(128).revents == OK_POLLHUP);
+
+    for (bool replace : {false, true})
+    {
+        activate(manager.value());
+        fd = play();
+        auto pin = scheduler.pin_descriptor(process.resources(), fd, true);
+        CHECK(pin);
+        if (replace)
+        {
+            CHECK(posix.duplicate_to(0, fd));
+            CHECK(posix.close(fd));
+        }
+        else
+        {
+            CHECK(posix.close_range(fd, fd));
+        }
+        CHECK(!output.depth && !audio::playback().owner().file);
+    }
+    activate(manager.value());
+    fd = play();
     put(128, ok_pollfd{fd, OK_POLLOUT, 0});
     CHECK(native_call(N::poll, ua(128), 1, ~uptr{0}) == 0 && !done);
     scheduler.put_prev(0);
@@ -911,8 +952,8 @@ void audio_waits(Kernel& kernel)
     CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
     activate(mixer.value());
     scheduler.settle_wait_links(0);
-    bool complete = true;
-    auto resumed = native::resume_owned_wait(kernel, process, thread, complete);
+    complete = true;
+    resumed = native::resume_owned_wait(kernel, process, thread, complete);
     CHECK(resumed && *resumed == 1 && complete && get<ok_pollfd>(128).revents == OK_POLLOUT);
     process.resources().personality = sched::UserPersonality::linux;
     using D = lu::DesktopCodec<lu::Profile::x86_64>;
@@ -981,6 +1022,7 @@ void audio_waits(Kernel& kernel)
     CHECK(child);
     activate(child.value());
     CHECK(native_call(N::write, fd, ua(256), 3840) == -OK_EACCES);
+    CHECK(posix.close(fd) && output.running);
     std::array<std::byte, 1> data{};
     auto received = posix.prepare_unix_receive(pair.value()[1], data, 1);
     CHECK(received);

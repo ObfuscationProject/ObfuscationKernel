@@ -2,6 +2,7 @@
 
 #include "ok/core/kernel_state.hpp"
 #include "ok/core/types.hpp"
+#include "ok/sched/module_file_handle.hpp"
 
 #include <atomic>
 
@@ -24,6 +25,7 @@ struct Lifecycle
     void (*exit)(u32){};
     void (*revoke)(){};
     Status (*shutdown)(){};
+    void (*last_close)(const void*, sched::ModuleFileHandle){};
 
     explicit operator bool() const
     {

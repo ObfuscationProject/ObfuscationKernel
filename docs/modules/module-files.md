@@ -154,6 +154,12 @@ After the ordinary permission check:
 | `fstat` | anonymous files: anon_inode style (row 14) | the same status (`FileStatusProvider::anonymous_inode`), encoded for `fstat`, `newfstatat` and `statx` |
 | `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD)`, `SCM_RIGHTS`, `fork`, `close`, `close_range`, exec with `O_CLOEXEC`, exit | the open description's references: the file is released once, when its description's last reference goes | same |
 
+Playback also tracks the opener's last descriptor independently of release.
+Close, replacement and range close check for another descriptor naming the
+same module file under the files lock. The removed description pins the
+file while playback retires the lease and wakes polls outside that lock.
+Final release still waits for the last reference.
+
 A module file is never a console, terminal, pipe or socket, so no other path
 sees it.
 

@@ -36,7 +36,7 @@ struct Open
     const void* space{};
     u32 pid{}, euid{};
     u64 session{}, acknowledged{}, notified{};
-    bool exited{};
+    bool retired{};
     std::atomic<u32> ready{};
 
     [[nodiscard]] bool caller(const ModuleCall& call) const
@@ -51,7 +51,7 @@ struct Open
 
     [[nodiscard]] bool hung_up() const
     {
-        return exited || !playback().present() || (writable() && session != playback().session());
+        return retired || !playback().present() || (writable() && session != playback().session());
     }
 
     [[nodiscard]] u32 mask() const
@@ -423,7 +423,7 @@ public:
                 entry.space = call.space;
                 entry.pid = call.pid;
                 entry.euid = call.euid;
-                entry.exited = false;
+                entry.retired = false;
                 entry.session = playback().session();
                 entry.acknowledged = entry.notified = playback().changes();
                 entry.ready.store(0, std::memory_order_relaxed);
@@ -522,6 +522,29 @@ public:
 };
 
 constinit Node node{};
+
+void last_close(const void* space, sched::ModuleFileHandle handle)
+{
+    auto& files = fs::kernel_module_files;
+    auto pin = files.acquire(handle);
+    if (!pin)
+    {
+        return;
+    }
+    auto* file = pin.value();
+    if (file->operations == &node && opened(*file).space == space)
+    {
+        static_cast<void>(run(
+            [&]
+            {
+                opened(*file).retired = true;
+                auto& s = playback();
+                return s.owner().file == file ? s.release(s.owner()) : Status::success();
+            }
+        ));
+    }
+    static_cast<void>(files.put(file));
+}
 } // namespace
 
 Status start_service()
@@ -530,7 +553,7 @@ Status start_service()
     {
         return {};
     }
-    lifecycle = {retire_process, revoke, shutdown};
+    lifecycle = {retire_process, revoke, shutdown, last_close};
     auto& files = fs::kernel_module_files;
     auto region =
         files.register_region(fs::kernel_file_slot, fs::audio_major, fs::audio_minor, 1, "audio", node, nullptr);
@@ -560,7 +583,7 @@ void retire_process(u32 pid)
             {
                 if (entry->pid == pid)
                 {
-                    entry->exited = true;
+                    entry->retired = true;
                 }
             }
             auto& s = playback();

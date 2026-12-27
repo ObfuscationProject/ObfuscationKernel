@@ -119,9 +119,11 @@ Set inactive **at the beginning of locking**, before waiting
 for the compositor or mixer. Unlock alone cannot resume a stream.
 Process exit invalidates its opens even if another process holds a duplicate.
 The node checks the opener's address space, PID and effective UID on calls.
-Descriptors duplicated within the process share the lease. Last close also
-drops it. A changed session, lease or stream during a PCM copy prevents
-submission to a successor.
+Descriptors duplicated within the process share the lease. Removing the
+opener's last descriptor drops the lease and publishes hangup even while a
+poll, passed descriptor or in-flight call pins the file. A foreign close
+cannot retire the opener's lease. A changed session, lease or stream
+during a PCM copy prevents submission to a successor.
 
 Use nonblocking writes of one complete period. The module file dispatcher
 also applies this rule to each nonempty writev vector. A full queue or
