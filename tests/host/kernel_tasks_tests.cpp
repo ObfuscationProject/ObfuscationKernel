@@ -985,6 +985,56 @@ void work_storage_reused()
     destroy_queue(state.other);
 }
 
+// While a queue drains, one of its functions queues an item that still runs
+// on another queue. Every worker sleeps until that run ends; one of them runs
+// the item, and all of them have to leave.
+void stop_with_late_item(bool cancel)
+{
+    struct State
+    {
+        ModuleWorkQueue* stopped;
+        ModuleWorkQueue* other;
+        Completion hold{}, late{};
+        WorkItem first{};
+        DelayedWork item{};
+        unsigned calls{};
+    } state{make_queue(WorkQueueKind::unbound, 3), make_queue(WorkQueueKind::ordered, 1)};
+
+    state.item.work.data = state.first.data = &state;
+    state.item.work.function = [](WorkItem* work)
+    {
+        auto& run = *static_cast<State*>(work->data);
+        CHECK(++run.calls != 1 || tasks.wait_for(run.hold, WaitMode::uninterruptible, wait_forever));
+    };
+    state.first.function = [](WorkItem* work)
+    {
+        auto& run = *static_cast<State*>(work->data);
+        CHECK(tasks.wait_for(run.late, WaitMode::uninterruptible, wait_forever));
+        CHECK(tasks.queue_work(*run.stopped, run.item.work));
+    };
+    CHECK(tasks.queue_work(*state.other, state.item.work) && tasks.queue_work(*state.stopped, state.first));
+    step([&] { return state.calls == 1; });
+    auto& stopper = spawn(
+        [](void* data) { return tasks.stop_work_queue(*static_cast<ModuleWorkQueue*>(data)).ok() ? 1 : 2; },
+        state.stopped
+    );
+    CHECK(tasks.wake(stopper) && !settles(stopper) && state.stopped->draining);
+    tasks.complete(state.late, false);
+    CHECK(!settles(stopper) && state.stopped->stopping && state.stopped->head == &state.item.work);
+    if (cancel)
+    {
+        CHECK(tasks.cancel_delayed(state.item));
+    }
+    else
+    {
+        tasks.complete(state.hold, false);
+    }
+    CHECK(settles(stopper) && finish(stopper) == 1 && state.calls == (cancel ? 1 : 2));
+    tasks.complete(state.hold, false);
+    free_queue(state.stopped);
+    destroy_queue(state.other);
+}
+
 // A queue is not stopped under a timer that still has to use it.
 void delayed_lifetime()
 {
@@ -1897,6 +1947,8 @@ int main()
     work_between_queues();
     work_freed_under_waiters();
     work_storage_reused();
+    stop_with_late_item(false);
+    stop_with_late_item(true);
     delayed_lifetime();
     rcu();
     CHECK(tasks.statistics().canary_failures == 0 && tasks.statistics().live == 0);

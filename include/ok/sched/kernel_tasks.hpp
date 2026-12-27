@@ -1580,6 +1580,10 @@ private:
             run->again = nullptr;
             wake_up(queue.idle, 1); // An ordered queue waited with the items behind it.
         }
+        if (queue.stopping && queue.head == nullptr)
+        {
+            wake_up(queue.idle, 0); // All of its workers may leave now.
+        }
         return true;
     }
 
