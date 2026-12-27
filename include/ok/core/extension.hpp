@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/core/module.hpp"
+#include "ok/core/shutdown_storage.hpp"
 #include "ok/fs/vfs.hpp"
 #include "ok/gui/gui.hpp"
 #include "ok/net/native_udp.hpp"
@@ -72,6 +73,11 @@ public:
     {
         return Status::success();
     }
+
+    // Storage stays usable through the final checked seal.
+    virtual Status shutdown_storage_capability(fs::VirtualFileSystem&, SystemPowerAction) = 0;
+    virtual Status shutdown_storage_preflight(fs::VirtualFileSystem&, SystemPowerAction) = 0;
+    virtual Status shutdown_storage_seal(fs::VirtualFileSystem&, const ShutdownStorageBarrier&) = 0;
 
     // PREPARE runs alongside unlocked requests, including getrandom.
     virtual Status shutdown_capability(Kernel&)

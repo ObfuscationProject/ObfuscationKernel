@@ -2,6 +2,7 @@
 #define OK_NATIVE_SIGNAL_RUNTIME 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_NATIVE_MODEL_MEMORY_BYTES 65536
+#include "hosted_extension.hpp"
 #include "native_udp_receive_model.hpp"
 #include "ok/net/native_tcp_sdk_profile.hpp"
 
@@ -43,7 +44,7 @@ public:
     u8 value{};
 };
 
-class Link final : public KernelExtension
+class Link final : public HostedExtension
 {
 public:
     bool offline{};

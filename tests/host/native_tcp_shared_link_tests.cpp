@@ -1,6 +1,7 @@
 // Actual Kernel poll, scheduler waits and captured native UDP continuation.
 // The trap, user mappings, clock and NIC are explicit hosted models.
 #define OK_SYSCALL_ORIGIN_MODEL 1
+#include "hosted_extension.hpp"
 #include "native_udp_receive_model.hpp"
 
 #include <memory>
@@ -23,7 +24,7 @@ void expect(bool value, std::source_location where = std::source_location::curre
 constexpr net::NativeUdpLink
     link{{2, 0x11, 0x22, 0x33, 0x44, 0x55}, {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}, {192, 0, 2, 2}, {192, 0, 2, 1}};
 
-class Link final : public KernelExtension
+class Link final : public HostedExtension
 {
 public:
     Result<net::NativeUdpTransmitState> network_poll_transmit(Kernel&, usize budget) override

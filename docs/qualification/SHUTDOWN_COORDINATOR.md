@@ -62,9 +62,9 @@ clean platform action.
 
 ## Mount admission
 
-ObfuscationOS must supply `ok_shutdown_storage_capability` alongside
-`ok_shutdown_storage_preflight` and `ok_shutdown_storage_seal`. Missing
-hooks refuse PREPARE. The capability hook checks stable boot ownership,
+A distribution must override all three KernelExtension storage methods.
+The standalone kernel has no extension and refuses PREPARE.
+The capability hook checks stable boot ownership,
 durable-root support and transport capabilities while writes continue.
 Use the filesystem and block request gates for any mutable snapshots.
 Leave namespace and queue idleness to the full preflight after the step

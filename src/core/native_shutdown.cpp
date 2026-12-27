@@ -11,13 +11,6 @@
 
 #include <atomic>
 
-extern "C" ok::Status ok_shutdown_storage_capability(ok::fs::VirtualFileSystem&, ok::SystemPowerAction)
-    __attribute__((weak));
-extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem&, ok::SystemPowerAction)
-    __attribute__((weak));
-extern "C" ok::Status ok_shutdown_storage_seal(ok::fs::VirtualFileSystem&, const ok::ShutdownStorageBarrier&)
-    __attribute__((weak));
-
 namespace ok::user
 {
 class NativeShutdownServices final
@@ -39,7 +32,7 @@ public:
         {
             return status;
         }
-        if (!ok_shutdown_storage_capability || !ok_shutdown_storage_preflight || !ok_shutdown_storage_seal)
+        if (!kernel->extension())
         {
             return Status::unsupported("native shutdown has no original storage service");
         }
@@ -59,8 +52,8 @@ public:
         {
             return status;
         }
-        return revalidating ? ok_shutdown_storage_preflight(kernel->vfs(), action)
-                            : ok_shutdown_storage_capability(kernel->vfs(), action);
+        return revalidating ? kernel->extension()->shutdown_storage_preflight(kernel->vfs(), action)
+                            : kernel->extension()->shutdown_storage_capability(kernel->vfs(), action);
     }
 
     Status check_commit(ShutdownOwner original)
@@ -142,7 +135,7 @@ public:
             return status;
         }
         const ShutdownStorageBarrier barrier{ticket};
-        return ok_shutdown_storage_seal(kernel->vfs(), barrier);
+        return kernel->extension()->shutdown_storage_seal(kernel->vfs(), barrier);
     }
 };
 } // namespace ok::user

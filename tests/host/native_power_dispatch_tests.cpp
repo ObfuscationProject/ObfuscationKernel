@@ -97,6 +97,10 @@ void advance(Kernel& kernel)
 class NetworkExtension final : public KernelExtension
 {
 public:
+    Status shutdown_storage_capability(fs::VirtualFileSystem&, SystemPowerAction) override;
+    Status shutdown_storage_preflight(fs::VirtualFileSystem&, SystemPowerAction) override;
+    Status shutdown_storage_seal(fs::VirtualFileSystem&, const ShutdownStorageBarrier&) override;
+
     static constexpr net::NativeUdpLink
         link{{2, 0x11, 0x22, 0x33, 0x44, 0x55}, {2, 0xaa, 0xbb, 0xcc, 0xdd, 0xee}, {192, 0, 2, 2}, {192, 0, 2, 1}};
 
@@ -180,6 +184,7 @@ public:
     }
 };
 
+static_assert(std::is_abstract_v<LegacyExtension>);
 static_assert(!ShutdownExtension<LegacyExtension>);
 static_assert(ShutdownExtension<NetworkExtension>);
 NetworkExtension network;
@@ -1015,8 +1020,6 @@ void network_halt(Kernel& kernel)
 // closed it. The configured link alone must not refuse the halt.
 void udp_closed(Kernel& kernel)
 {
-    LegacyExtension legacy;
-    CHECK(legacy.shutdown_capability(kernel).code() == StatusCode::unsupported);
     const auto fd = udp_socket(kernel);
     CHECK(kernel.native_udp().active_sockets() == 1);
     CHECK(kernel.posix().close(fd) && kernel.native_udp().active_sockets() == 0);
@@ -1132,7 +1135,7 @@ extern "C" ok::Status ok_boot_entropy(ok::posix::PosixService& service)
     return {};
 }
 
-extern "C" ok::Status ok_shutdown_storage_capability(ok::fs::VirtualFileSystem&, ok::SystemPowerAction action)
+ok::Status NetworkExtension::shutdown_storage_capability(ok::fs::VirtualFileSystem&, ok::SystemPowerAction action)
 {
     CHECK(action == SystemPowerAction::halt || action == SystemPowerAction::reboot);
     storage_cpu = smp::current_cpu();
@@ -1140,13 +1143,16 @@ extern "C" ok::Status ok_shutdown_storage_capability(ok::fs::VirtualFileSystem&,
     return storage_status;
 }
 
-extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem& vfs, ok::SystemPowerAction action)
+ok::Status NetworkExtension::shutdown_storage_preflight(ok::fs::VirtualFileSystem& vfs, ok::SystemPowerAction action)
 {
     CHECK(block.available == block.used);
-    return ok_shutdown_storage_capability(vfs, action);
+    return shutdown_storage_capability(vfs, action);
 }
 
-extern "C" ok::Status ok_shutdown_storage_seal(ok::fs::VirtualFileSystem&, const ok::ShutdownStorageBarrier& barrier)
+ok::Status NetworkExtension::shutdown_storage_seal(
+    ok::fs::VirtualFileSystem&,
+    const ok::ShutdownStorageBarrier& barrier
+)
 {
     ++storage_seals;
     sealed_action = barrier.ticket().action;
@@ -1158,9 +1164,7 @@ int main(int argc, char** argv)
     CHECK(argc == 2);
     static Kernel kernel;
     const std::string_view mode{argv[1]};
-    const bool networked =
-        mode == "revoked" || mode.starts_with("udp-") || mode == "tcp-owner" || mode == "link-retired";
-    setup(kernel, networked ? &network : nullptr, mode == "halt" || mode == "revoked");
+    setup(kernel, &network, mode == "halt" || mode == "revoked");
     if (mode == "wire")
     {
         wire(kernel);

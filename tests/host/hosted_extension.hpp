@@ -1,0 +1,25 @@
+#pragma once
+#include "ok/core/extension.hpp"
+
+namespace ok
+{
+// These hosted devices have no shutdown owner.
+class HostedExtension : public KernelExtension
+{
+public:
+    Status shutdown_storage_capability(fs::VirtualFileSystem&, SystemPowerAction) override
+    {
+        return Status::unsupported("hosted storage");
+    }
+
+    Status shutdown_storage_preflight(fs::VirtualFileSystem&, SystemPowerAction) override
+    {
+        return Status::unsupported("hosted storage");
+    }
+
+    Status shutdown_storage_seal(fs::VirtualFileSystem&, const ShutdownStorageBarrier&) override
+    {
+        return Status::unsupported("hosted storage");
+    }
+};
+} // namespace ok
