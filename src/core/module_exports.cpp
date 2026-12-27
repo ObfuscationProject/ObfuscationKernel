@@ -222,10 +222,8 @@ namespace
     OK_MODULE_EXPORT(arch::detail::NativeInstructions<arch::configured_architecture()>::cpu_index);
 #endif
     OK_MODULE_EXPORT(interrupt::platform_irqs_started);
-    OK_MODULE_EXPORT(interrupt::bind_platform_irq);
     OK_MODULE_EXPORT(interrupt::bind_device_irq);
     OK_MODULE_EXPORT(interrupt::unbind_device_irq);
-    OK_MODULE_EXPORT(interrupt::unbind_platform_irq);
     OK_MODULE_EXPORT(interrupt::drain_platform_irqs);
     OK_MODULE_EXPORT(interrupt::wait_for_interrupt);
     OK_MODULE_EXPORT(interrupt::wait_for_line);

@@ -43,8 +43,10 @@ Status start_platform_irqs();
 [[nodiscard]] bool platform_irqs_started();
 // True when this profile has a controller driver and can idle on interrupts.
 [[nodiscard]] bool platform_irqs_supported();
+#if !defined(OK_NATIVE_MODULE_BUILD)
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
+#endif
 class Ps2Irqs;
 class InputIrq;
 

@@ -41,13 +41,13 @@ index/data register pair) under one
 handler runs. Live bound-line and handler-range reports take the same
 lock as binding and removal. A drain claims a line's pending flag by atomic exchange, so one
 CPU at a time runs that line's handlers, and the line stays masked from its
-top half until they return. Driver attachment normally holds the kernel
-lock and uses `bind_platform_irq`. Once checks are armed a missing lock
+top half until they return. Built-in platform attachment holds the kernel
+lock and uses `bind_platform_irq`. Native modules cannot use raw binding or removal. Once checks are armed a missing lock
 returns denied before touching the router. For delayed attachment embed
 `DeviceIrq<Kind>` with the owner and handler. Call `bind_device_irq` and
 `unbind_device_irq` under the network service gate for transmit and under
 the handle's own `request_gate()` for block and entropy. Use that same
-gate for requests. Keep the device and binding alive through removal.
+gate for requests. Leave attachment retryable after a gate refusal. Keep the device and binding alive through removal.
 A nested entropy call gets the same checks as a direct one. The boot loop, a secondary runtime pass
 and a driver waiting inside a syscall can drain bottom halves without the
 kernel lock. The boot CPU alone consumes the event sources;
