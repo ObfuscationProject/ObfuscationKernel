@@ -20,8 +20,9 @@ nor numbers. Detach keeps published identities for the VFS lifetime.
 
 Lookup, creation, directory listing, removal, metadata,
 read/write, truncate, rename, hard links and sync delegate to the selected filesystem's nodes.
-Mounted nodes are not cast to `RamNode`. Unmount and user-facing mount syscalls
-are not implemented.
+Mounted nodes are not cast to `RamNode`. The kernel can detach an owned mount. Detach
+of cached ext4 flushes mapped data and returns EBUSY while a mapping
+still holds the filesystem.
 
 The kernel `DeviceFileSystem`, which ObfuscationOS mounts at `/dev`, provides
 `null`, `zero` and `full` and the terminal nodes `tty`, `console`, `ptmx` and
@@ -213,8 +214,14 @@ continuations](scheduler.md#file-syscall-continuations).
 ## Page cache skeleton
 
 `fs::FilePageCache` (`ok/fs/page_cache.hpp`) holds the page-sized contents of
-one file and is owned by its VFS node. Durable ext4 binds a cache when the
-mount supplies page memory. The provider performs backing-store I/O.
+one file and is owned by its VFS node. `Node::page_cache()` exposes it and
+returns null for providers without mapped-file support. Only writable
+durable ext4 with page memory supplied at mount currently opts in.
+A frozen mount stops exposing its caches. The cache
+stays under provider control. It never performs backing-store I/O itself.
+The [shared mapping contract](memory.md#ordinary-shared-files) uses a
+native frame for each mapped page and the provider's ordinary write path
+to transfer changes to its storage cache.
 
 Pages are frames of kind `page_cache` from the kernel allocator, charged to the
 cache's page account; the sorted page index grows through the kernel slab and

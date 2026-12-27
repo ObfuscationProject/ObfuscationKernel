@@ -1009,6 +1009,16 @@ Status shutdown_retire(Kernel& kernel)
     return {};
 }
 
+namespace
+{
+constinit bool mapped_data_lost{};
+} // namespace
+
+bool shutdown_data_lost()
+{
+    return mapped_data_lost;
+}
+
 Status shutdown_verify_drained(Kernel& kernel)
 {
     if (auto status = shutdown_outer_boundary(kernel); !status)
@@ -1030,6 +1040,11 @@ Status shutdown_verify_drained(Kernel& kernel)
     if (kernel.vfs().socket_path_reference_count())
     {
         return hold_shutdown_failure(Status::busy("native shutdown retains a socket path reference"));
+    }
+    // Unwritable file pages go here, so any frame still owned below is a leak.
+    if (auto status = shutdown_mapped_files(mapped_data_lost); !status)
+    {
+        return hold_shutdown_failure(status);
     }
     const auto report = shutdown_report(kernel);
     if (auto status = native_retirement_empty(report); !status)

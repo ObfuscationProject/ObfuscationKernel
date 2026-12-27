@@ -98,8 +98,11 @@ phase. Its successful fake callbacks certify only mechanism behavior. The
 hosted native power dispatch model also checks pending, failed and stalled
 periodic tickets against a storage preflight that refuses outstanding I/O. The
 reachable Debug refusal point tests the actual legacy Kernel request without
-retiring the test kernel. The exact product desktop loop is also executed with
-hosted stubs and the old loop is retained as a failing negative control.
+retiring the test kernel. The hosted power dispatch runner
+(`scripts/test_native_power_dispatch.py`) calls
+`tests/host/run_power_boundary_tests.py` to execute the product desktop
+loop with stubs. It checks both `clean=0` and `clean=1` for halt, reboot
+and poweroff at both boundaries, plus failure and legacy action refusal.
 
 All ten architecture selections in hosted VFS tests remain hosted selections.
 Freestanding Debug/Release compilation and standalone QEMU debug boot are
@@ -119,7 +122,27 @@ substitute record deletion. Its report covers backend address-space tables,
 entry stack leases/quarantine, VM/mapping pages, shared-file references, object
 pool pages, syscall origin borrows, VFS continuations, waits and signal owners.
 Backend orphan owners and previously contained cleanup errors refuse admission.
-Shared/page ownership is verified again after scheduler resource drainage.
+After scheduler resource drainage, the runtime releases unlinked files
+with no other references. It retries the remaining
+[mapped file writes](../modules/ext4-storage.md#mapped-file-io) once and
+runs their barriers before checking shared and page ownership. If the
+only remaining failures for a file are ENOSPC or unsupported writes,
+ext4 sets and flushes `needs_recovery` before the runtime reports the
+loss (`OK_STORAGE_LOST`) and releases those pages. Failure to persist
+the flag holds the action. A successful `freeze_clean` ends the mount without
+a clean mark and the kernel prints `OK_SHUTDOWN clean=0 action=...`
+before power dispatch. Any other write or barrier error holds the
+action even if ENOSPC or an unsupported write came first.
+Only pages in the mapping index without an alias are released, so a frame
+or pin with any other owner still refuses. A quarantined mount (device or
+metadata I/O error) still fails the seal and holds the power action.
+
+The ObfuscationOS storage owner must check `durable_report().data_lost`
+after a successful freeze. If set, it must print `state=data_lost` on
+`OK_STORAGE_SHUTDOWN` and, on the recovery image, `OK_RECOVERY_SHUTDOWN`.
+Reserve `state=clean_sealed` for a successful freeze without loss. Later
+barriers preserve the recovery flag after a loss and the final freeze
+explicitly sets it.
 
 Kernel service entries and module/driver/scheduler admission are closed once.
 Cleanup can release owners but cannot restart supervision or issue new scheduling,

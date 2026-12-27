@@ -1,5 +1,6 @@
 #include "ok/fs/vfs.hpp"
 
+#include "mapped_file.hpp"
 #include "ok/fs/archive_directory_profile.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -2313,6 +2314,16 @@ Status VirtualFileSystem::detach(VfsMountHandle mount)
         }
     }
     const bool ram = entry.phase == MountPhase::owned_ram;
+    const bool cached = !ram && entry.root->page_cache();
+    const mapped::Hold hold(cached);
+    if (cached)
+    {
+        const auto transfer = mapped::flush(entry.root->filesystem_identity(), mapped::Flush::seal);
+        if (auto status = preserve_operation(transfer, entry.root->sync()); !status)
+        {
+            return status;
+        }
+    }
     if (ram)
     {
         if (auto status = retire_ram_tree(*static_cast<RamNode*>(entry.root)); !status)

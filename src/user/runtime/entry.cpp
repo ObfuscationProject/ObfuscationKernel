@@ -833,10 +833,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 );
                 return mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
             }
-            if (a[3] & posix::map_SHARED)
-            {
-                return error(Status::unsupported("shared VFS mappings require a coherent page cache"));
-            }
+
             auto metadata = description->node->query_metadata();
             if (!metadata)
             {
@@ -849,7 +846,19 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             source = description->node;
             file_size = metadata.value().size;
         }
-        auto mapped = native_mmap(process->resources(), a[0], a[1], a[2], a[3], a[4], a[5], source, file_size);
+        auto mapped = native_mmap(
+            process->resources(),
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            a[4],
+            a[5],
+            source,
+            file_size,
+            {},
+            pinned && pinned->get()->writable
+        );
         return mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
     }
     if (number == N::mprotect)
@@ -1803,6 +1812,10 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     {
         return status;
     }
+    if (auto status = check_mapped_dirty_queue(); !status)
+    {
+        return status;
+    }
     if (auto status = check_module_user_mappings(kernel); !status)
     {
         return status;
@@ -2098,6 +2111,7 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     {
         runtime_failure = retired;
     }
+    drain_mapped_files();
     if (auto retired = shared_files.retry_retirement(); !retired)
     {
         runtime_failure = retired;

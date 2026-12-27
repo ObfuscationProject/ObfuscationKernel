@@ -96,17 +96,20 @@ namespace ok::detail
         if (action.value() != SystemPowerAction::none)
         {
             report_interrupts();
+            const bool clean = !user::native::shutdown_data_lost();
             if (action.value() == SystemPowerAction::halt)
             {
-                platform_write("OK_SHUTDOWN clean=1 action=halt\n");
+                platform_write(clean ? "OK_SHUTDOWN clean=1 action=halt\n" : "OK_SHUTDOWN clean=0 action=halt\n");
             }
             else if (action.value() == SystemPowerAction::reboot)
             {
-                platform_write("OK_SHUTDOWN clean=1 action=reboot\n");
+                platform_write(clean ? "OK_SHUTDOWN clean=1 action=reboot\n" : "OK_SHUTDOWN clean=0 action=reboot\n");
             }
             else if (action.value() == SystemPowerAction::poweroff)
             {
-                platform_write("OK_SHUTDOWN clean=1 action=poweroff\n");
+                platform_write(
+                    clean ? "OK_SHUTDOWN clean=1 action=poweroff\n" : "OK_SHUTDOWN clean=0 action=poweroff\n"
+                );
             }
             else
             {

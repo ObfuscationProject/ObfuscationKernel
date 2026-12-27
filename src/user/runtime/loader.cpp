@@ -1559,6 +1559,7 @@ Status retire_then_install(
     Install&& install_image
 )
 {
+    const MappedRetirement retired_files{resources};
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     auto previous_space = resources.native_space;
     check_translation_writer(resources, "exec retires the previous image");

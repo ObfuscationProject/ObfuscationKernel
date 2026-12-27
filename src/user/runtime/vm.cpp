@@ -1,4 +1,5 @@
 // Native page pool, address-space retirement, mmap/mprotect/munmap/brk and fork copies.
+#include "../../fs/mapped_file.hpp"
 #include "private.hpp"
 
 namespace ok::user::native
@@ -422,21 +423,30 @@ sched::ProcessControlBlock* space_owner(const hw::AddressSpace& space)
     return nullptr;
 }
 
+constexpr u8 shm_named = 8, shm_shared = 16, shm_readonly = 32, shm_revoked = 64, shm_pending = 128, shm_access = 7;
+
+usize record_at(const Pages& pages, uptr address);
+bool ordinary(const hw::PageMapping& page);
+
+namespace disk
+{
+void mark_alias(u16 slot);
+} // namespace disk
+
 // Holding the owner's mm: makes every withheld page of the range writable
 // that an access could reach, from `address` up to its first page that is
 // not mapped readable (a copy stops there). Returns how many it resolved. The
 // cost is bounded by the mapped pages, never by `size`: the walk ends at the
 // first hole and the records are visited once.
 Result<usize> resolve_withheld(
-    [[maybe_unused]] sched::ProcessResources& resources,
-    [[maybe_unused]] const hw::AddressSpace& space,
-    [[maybe_unused]] uptr address,
-    [[maybe_unused]] usize size
+    sched::ProcessResources& resources,
+    const hw::AddressSpace& space,
+    uptr address,
+    usize size
 )
 {
     usize resolved{};
-#ifdef OK_NATIVE_COW_FORK
-    check_translation_writer(resources, "copy-on-write resolution");
+    check_translation_writer(resources, "withheld write resolution");
     // A range outside the user window fails whatever is resolved.
     if (resources.mm.dead || !size || address < hw::user_begin || address >= hw::user_end
         || size > hw::user_end - address)
@@ -451,11 +461,25 @@ Result<usize> resolve_withheld(
         end += hw::page_size;
     }
     auto& pages = resources.native_pages;
-    for (usize index = 0; index < pages.size() && end != first; ++index)
+    for (usize index = record_at(pages, first); index < pages.size() && pages[index].virtual_address < end; ++index)
     {
         const auto& page = pages[index];
-        if (!page.copy_on_write || page.virtual_address < first || page.virtual_address >= end)
+        if (!page.copy_on_write)
         {
+            continue;
+        }
+        if (ordinary(page))
+        {
+            auto& record = pages[index];
+            disk::mark_alias(record.shm_slot);
+            const auto old = record;
+            settle_access(record, intended_access(old), true);
+            if (auto status = hw::remap(space, record); !status)
+            {
+                record = old;
+                return status;
+            }
+            ++resolved;
             continue;
         }
         auto changed = resolve_copy_on_write_at(pages, space, index, page_pool);
@@ -469,7 +493,6 @@ Result<usize> resolve_withheld(
     {
         resources.mm.translations_changed();
     }
-#endif
     return resolved;
 }
 } // namespace
@@ -513,8 +536,21 @@ bool resolve_user_fault(sched::ProcessResources& resources, const hw::Trap& trap
     // or still withheld while another thread resolved it. Holding mm, that
     // writer is done; the access repeats if the page is accessible now. (A fault the change did not cause faults again,
     // and with no further change it is not resumed twice.)
-    return resources.mm.translation_sequence.load(std::memory_order_relaxed) != translations
-           && hw::user_range(space, trap.fault_address, 1);
+    if (resources.mm.translation_sequence.load(std::memory_order_relaxed) == translations)
+    {
+        return false;
+    }
+    if (hw::user_range(space, trap.fault_address, 1))
+    {
+        return true;
+    }
+    // A shrink on another CPU revoked the page after resolve_shm_fault() had
+    // passed it on. The repeated access faults there again, which restores the
+    // page (the shrink failed, or the file grew back) or ends in SIGBUS.
+    const auto& pages = resources.native_pages;
+    const uptr address = trap.fault_address & ~(hw::page_size - 1);
+    const auto index = record_at(pages, address);
+    return index < pages.size() && pages[index].virtual_address == address && (pages[index].shm & shm_revoked);
 }
 
 namespace
@@ -526,7 +562,26 @@ static_assert(smp::LockRank::block_request < shm_rank && shm_rank < smp::LockRan
 using ShmGate = smp::ServingGate<shm_rank>;
 constinit ShmGate shm_gate{};
 constinit std::array<sched::ProcessResources*, sched::max_processes> shm_owners{};
-constexpr u8 shm_named = 8, shm_shared = 16, shm_readonly = 32, shm_revoked = 64, shm_pending = 128, shm_access = 7;
+
+bool ordinary(const hw::PageMapping& page)
+{
+    return (page.shm & (shm_named | shm_shared)) == shm_shared;
+}
+
+namespace disk
+{
+void detach(u16 slot);
+} // namespace disk
+
+Status drop_mapping(const hw::PageMapping& page)
+{
+    if (ordinary(page))
+    {
+        disk::detach(page.shm_slot);
+        return {};
+    }
+    return shared_files.release_mapping(page.shm_slot);
+}
 
 Status remember_shm(sched::ProcessResources& resources)
 {
@@ -553,6 +608,7 @@ Status remember_shm(sched::ProcessResources& resources)
 
 void release_address_space(sched::ProcessResources& resources)
 {
+    const MappedRetirement retired_files{resources};
     const ShmGate::Guard mappings(shm_gate);
     if (!mappings.status())
     {
@@ -678,7 +734,7 @@ Status discharge_quarantine(QuarantinedSpace& saved, bool all, uptr begin, usize
             ownership = Ownership::discharged;
             if (page.shm)
             {
-                if (auto dropped = shared_files.release_mapping(page.shm_slot); !dropped && result)
+                if (auto dropped = drop_mapping(page); !dropped && result)
                 {
                     result = dropped;
                 }
@@ -1188,6 +1244,8 @@ bool owns_pool_page(const Pages& pages, const hw::PageMapping& page)
 }
 } // namespace
 
+#include "mapped_pages.inc"
+
 bool shared_pool_page(const Pages& pages, const hw::PageMapping& page)
 {
     return owned_frame(pages, page) && page_pool.is_shared(page.physical_address);
@@ -1369,7 +1427,7 @@ public:
                     }
                     if (pages_[index].shm)
                     {
-                        if (auto status = shared_files.release_mapping(pages_[index].shm_slot); !status)
+                        if (auto status = drop_mapping(pages_[index]); !status)
                         {
                             runtime_failure = status;
                         }
@@ -1495,6 +1553,63 @@ public:
         return {};
     }
 
+    Status stage_file(
+        sched::ProcessResources& owner,
+        fs::Node& node,
+        usize size,
+        usize offset,
+        u8 access,
+        bool writable
+    )
+    {
+        if (auto status = pages_.reserve(page_pool, size / hw::page_size, true); !status)
+        {
+            return status;
+        }
+        auto file = disk::open(node);
+        if (!file)
+        {
+            return file.status();
+        }
+        for (usize at = 0; at < size; at += hw::page_size)
+        {
+            auto page = disk::obtain(*file.value(), offset + at);
+            if (!page)
+            {
+                return page.status();
+            }
+            const auto frame = page.value()->frame;
+            if (auto status = page_pool.retain_shared(frame); !status)
+            {
+                return status;
+            }
+            auto slot = disk::attach(*page.value(), owner, at);
+            if (!slot)
+            {
+                static_cast<void>(page_pool.release_reference(frame));
+                return slot.status();
+            }
+            hw::PageMapping record{at, frame.address, 0};
+            record.shm = shm_shared | (writable ? 0 : shm_readonly);
+            record.shm_slot = slot.value();
+            if (offset + at >= file.value()->size)
+            {
+                record.shm |= shm_revoked | access;
+            }
+            else
+            {
+                settle_access(record, access, false);
+            }
+            if (auto status = pages_.push_back(record, frame); !status)
+            {
+                disk::detach(record.shm_slot);
+                static_cast<void>(page_pool.release_reference(frame));
+                return status;
+            }
+        }
+        return {};
+    }
+
     Status name(SharedFileHandle handle, usize offset, u8 attributes, usize size, u8 access)
     {
         if (auto status = shared_files.retain_mapping(handle, pages_.size()); !status)
@@ -1527,6 +1642,10 @@ public:
                 return Status::fault("staged mapping lost its exact frame token");
             }
             page.virtual_address += address;
+            if (ordinary(page))
+            {
+                disk::aliases[page.shm_slot].address = page.virtual_address;
+            }
             if (auto status = candidate.push_back(page, *frame); !status)
             {
                 return status;
@@ -1798,7 +1917,7 @@ Status revoke_shm(sched::ProcessResources& resources, u16 slot, usize first, Shm
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     const auto& pages = resources.native_pages;
     auto selected = [&](const hw::PageMapping& page)
-    { return page.shm && !(page.shm & shm_revoked) && page.shm_slot == slot && page.shm_page >= first; };
+    { return (page.shm & shm_named) && !(page.shm & shm_revoked) && page.shm_slot == slot && page.shm_page >= first; };
     usize begin = 0;
     while (begin < pages.size() && !selected(pages[begin]))
     {
@@ -1938,7 +2057,7 @@ Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size)
                 // A private fault after regrowth must take a fresh snapshot.
                 for (auto& page : owner->native_pages)
                 {
-                    if (page.shm_slot == handle.slot && page.shm_page >= first)
+                    if ((page.shm & shm_named) && page.shm_slot == handle.slot && page.shm_page >= first)
                     {
                         page.shm &= ~shm_pending;
                     }
@@ -2076,6 +2195,7 @@ ModuleFaultResult resolve_shm_fault(sched::ProcessResources& resources, uptr add
 {
     using Fault = ModuleFaultResult;
     address &= ~(hw::page_size - 1);
+    bool disk_fault{};
     const auto revoked = [&]
     {
         const auto& pages = resources.native_pages;
@@ -2088,7 +2208,9 @@ ModuleFaultResult resolve_shm_fault(sched::ProcessResources& resources, uptr add
         {
             return Fault::none;
         }
+        disk_fault = ordinary(resources.native_pages[record_at(resources.native_pages, address)]);
     }
+    const fs::mapped::Hold disk_hold(disk_fault);
     const ShmGate::Guard mappings(shm_gate);
     if (!mappings.status())
     {
@@ -2105,6 +2227,28 @@ ModuleFaultResult resolve_shm_fault(sched::ProcessResources& resources, uptr add
     if (!access)
     {
         return Fault::segmentation;
+    }
+    if (ordinary(page))
+    {
+        if (!disk_fault)
+        {
+            return Fault::resolved;
+        }
+        const auto& mapped = *disk::aliases[page.shm_slot].page;
+        if (mapped.offset >= mapped.file->size)
+        {
+            return Fault::bus_error;
+        }
+        auto restored = Pages::clone(resources.native_pages, page_pool);
+        if (!restored)
+        {
+            return Fault::bus_error;
+        }
+        auto& copy = restored.value()[index];
+        copy.shm &= ~(shm_revoked | shm_access);
+        settle_access(copy, access, false);
+        return replace_native_pages(resources, restored.value(), address, address + hw::page_size) ? Fault::resolved
+                                                                                                   : Fault::bus_error;
     }
     const auto handle = shared_files.mapped_file(page.shm_slot);
     auto info = shared_files.info(handle);
@@ -2153,6 +2297,7 @@ Result<uptr> native_mmap(
     bool writable
 )
 {
+    const MappedRetirement retired_files{resources};
     std::optional<ShmGate::Guard> mappings;
     if (shared_file)
     {
@@ -2189,7 +2334,9 @@ Result<uptr> native_mmap(
     {
         return Status::invalid_argument("native mmap requires exactly one of MAP_PRIVATE and MAP_SHARED");
     }
-    if (shared && !anonymous && !shared_file)
+    const bool disk_mapping = shared && !anonymous && !shared_file;
+    const fs::mapped::Hold disk_hold(disk_mapping);
+    if (disk_mapping && (!source || !source->page_cache()))
     {
         return Status::unsupported("shared file mappings require a coherent page cache");
     }
@@ -2204,11 +2351,11 @@ Result<uptr> native_mmap(
     {
         if (static_cast<__INTPTR_TYPE__>(fd) < 0 || (!source && !shared_file))
         {
-            return Status::bad_descriptor("private file mapping requires a readable regular file");
+            return Status::bad_descriptor("file mapping requires a readable regular file");
         }
         if (offset % hw::page_size || offset > ~usize{0} - length)
         {
-            return Status::invalid_argument("private file mapping offset is unaligned or wraps");
+            return Status::invalid_argument("file mapping offset is unaligned or wraps");
         }
         if (mappings && length && (offset + length - 1) / hw::page_size > ~u32{0})
         {
@@ -2227,7 +2374,7 @@ Result<uptr> native_mmap(
         // instead of Linux's SIGBUS) rather than silently exposing zero pages:
         // a dynamic loader reserves a library's whole span this way before it
         // maps each segment over it. A mapping must start inside the file.
-        if (!mappings && offset >= file_size)
+        if (!mappings && !disk_mapping && offset >= file_size)
         {
             return Status::unsupported("private file mapping starts beyond EOF");
         }
@@ -2239,12 +2386,16 @@ Result<uptr> native_mmap(
     }
     auto page_flags = native_page_flags(
         protection,
-        shared && static_cast<bool>(shared_file),
+        shared && (disk_mapping || static_cast<bool>(shared_file)),
         resources.personality == Personality::linux
     );
     if (!page_flags)
     {
         return page_flags.status();
+    }
+    if (disk_mapping && !writable && (protection & posix::prot_WRITE))
+    {
+        return Status::denied("writable shared mapping requires write authority");
     }
     if (shared && shared_file && (protection & posix::prot_WRITE))
     {
@@ -2265,6 +2416,18 @@ Result<uptr> native_mmap(
     if (size / hw::page_size > Pages::capacity)
     {
         return Status::no_memory("native process page capacity exceeded");
+    }
+    if (disk_mapping && writable)
+    {
+        if (auto status = fs::mapped::provider->check_write(*source, offset, size); !status)
+        {
+            if ((protection & posix::prot_WRITE) || status.code() != StatusCode::unsupported)
+            {
+                return status;
+            }
+            // A read-only alias cannot gain unsupported writes through mprotect.
+            writable = false;
+        }
     }
     // MAP_FIXED replaces module file mappings in the range as well.
     if (fixed)
@@ -2359,9 +2522,17 @@ Result<uptr> native_mmap(
     // bytes (a provider read ranks below mm). Nothing here depends on where
     // the range lands.
     StagedRange staged;
-    if (auto status =
-            staged
-                .stage(size, page_flags.value(), shared, shared_file, offset, source, file_size, mappings.has_value());
+    if (auto status = disk_mapping ? staged.stage_file(resources, *source, size, offset, page_flags.value(), writable)
+                                   : staged.stage(
+                                         size,
+                                         page_flags.value(),
+                                         shared,
+                                         shared_file,
+                                         offset,
+                                         source,
+                                         file_size,
+                                         mappings.has_value()
+                                     );
         !status)
     {
         return status;
@@ -2500,7 +2671,7 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
             page.shm = (page.shm & ~shm_access) | flags.value();
             continue;
         }
-        settle_access(page, flags.value(), exclusive_frame(page_pool, page.physical_address));
+        settle_access(page, flags.value(), !ordinary(page) && exclusive_frame(page_pool, page.physical_address));
     }
     auto status = replace_native_pages(resources, candidate, address, address + rounded.value());
     if (status)
@@ -2515,6 +2686,7 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
 
 Status native_munmap(sched::ProcessResources& resources, uptr address, usize length)
 {
+    const MappedRetirement retired_files{resources};
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     if (resources.mm.dead)
     {
@@ -2745,7 +2917,7 @@ Result<uptr> native_mremap(
             }
             if (page->shm)
             {
-                return Status::unsupported("mremap cannot extend a named shared memory mapping");
+                return Status::unsupported("mremap cannot extend a named or ordinary file mapping");
             }
             auto located = shared_files.file_page(*frame);
             if (first)
@@ -2929,6 +3101,7 @@ Result<uptr> native_mremap(
 // stages anonymous frames under it, which ranks allow.
 Result<uptr> native_brk(sched::ProcessResources& resources, uptr address)
 {
+    const MappedRetirement retired_files{resources};
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     if (resources.mm.dead)
     {
@@ -3098,6 +3271,14 @@ i64 fork_process(
             if (!source_frame)
             {
                 return Status::fault("fork page lost exact frame authority");
+            }
+            if (ordinary(page))
+            {
+                if (auto status = disk::inherit(child->resources(), page, *source_frame); !status)
+                {
+                    return status;
+                }
+                continue;
             }
             if (shared_pool_page(parent.native_pages, page))
             {

@@ -142,11 +142,15 @@ a committed block then commits the batch first, for the same guarantee.
 
 Locking (smp-scaling, `docs/modules/locking.md`): every node operation of
 the durable writer, the batch, the undo record, the journal, the page caches
-and their account, runs inside the filesystem's `fs_provider` gate (rank 18,
+and their account, runs inside the filesystem's `fs_provider` gate (rank 19,
 class B, so a holder may wait for the disk). The caches' frames and slab
 entries come from the kernel allocators under their `frame` and `slab` locks
 (class A, taken after the gate). So `concurrent_io()` is true with
 write-back as well, and free file I/O reaches the writer without the BKL.
+The outer `mapped_file` gate (18) covers the transfer between native and
+storage pages. A captured writer updates mapped frames before suspending.
+The [mapping tests](../modules/ext4-storage.md#mapped-file-io) exercise
+the checkpoint and the retry of a joining file operation together.
 The storage housekeeping driver runs in CPU 0's main loop outside the BKL
 (inside it on the `smp_unlocked=n` arm) and enters the gate through
 `commit_due()`. At the committed shutdown boundary CPU 0 stops the hook
@@ -171,16 +175,19 @@ and sync commit. A crash loses at most
 the uncommitted batch, and recovery always lands on an operation boundary that
 ended a batch. `batch_operations = 1` restores one transaction per operation.
 
-`sync` (and `fsync`) writes pages home, commits, writes `s_start = 0` and
-clears `needs_recovery`: the volume is clean for offline checkers until the
-next transaction. `OK_SYS_SYNC_PERSISTENT` (`Ext4Node::sync_persistent`) is
+`sync` (and `fsync`) writes pages home, commits and writes `s_start = 0`.
+It clears `needs_recovery` unless shutdown has already recorded mapped
+data loss. `OK_SYS_SYNC_PERSISTENT` (`Ext4Node::sync_persistent`) is
 that same barrier on a writable durable volume, on any regular file or
 directory node: it returns only after the checked commit, checkpoint, empty
 log and final device FLUSH, so nothing it covers is written after its last
 FLUSH. A read-only durable mount and the non-journalled writer refuse it with
 EOPNOTSUPP without a write (`fs::Node::sync_persistent`: an ordinary sync is
 never turned into persistent-storage admission). `freeze_clean()` does the same once no root reference is
-held and then refuses writes; it is the shutdown seal. Mount replays when `needs_recovery` is set (writable mounts only;
+held and then refuses writes. If shutdown gives up mapped data for lack of
+space or an unsupported write, ext4 flushes `needs_recovery` before the
+pages are dropped. The shutdown seal leaves that flag set
+([mapped file I/O](../modules/ext4-storage.md#mapped-file-io)). Mount replays when `needs_recovery` is set (writable mounts only;
 a read-only mount refuses), wipes a stale log otherwise, then reclaims the
 orphan list, each orphan in its own transaction.
 

@@ -769,6 +769,7 @@ Status Ext4FileSystem::set_recovery_flag(bool on, bool defer_flush)
 void Ext4FileSystem::journal_abort()
 {
     static_cast<void>(nodes_[0].cache_.clear());
+    blocks_counted_ = false;
     transaction_count_ = 0;
     undo_count_ = undo_base_ = 0;
     undo_overflow_ = false;
@@ -779,6 +780,7 @@ void Ext4FileSystem::journal_abort()
 
 void Ext4FileSystem::undo_begin()
 {
+    undo_allocated_ = 0;
     undo_count_ = 0;
     undo_base_ = transaction_count_;
     undo_overflow_ = false;
@@ -799,6 +801,7 @@ void Ext4FileSystem::undo_checkpoint()
         return;
     }
     undo_mutated_ = true;
+    undo_allocated_ = 0;
     undo_count_ = 0;
     undo_base_ = transaction_count_;
     undo_overflow_ = false;
@@ -861,6 +864,11 @@ void Ext4FileSystem::undo_abort()
     }
     if (undo_count_ || transaction_count_ > undo_base_)
     {
+        // A partial page may have taken the last block before failing.
+        if (blocks_counted_)
+        {
+            blocks_left_ += undo_allocated_;
+        }
         ++report_.aborted_operations;
     }
     transaction_count_ = undo_base_;
@@ -1012,6 +1020,12 @@ Status Ext4FileSystem::prepare_journal()
         ++live;
     }
     transaction_count_ = live;
+    undo_allocated_ = 0;
+    if (batch_freed_)
+    {
+        // Blocks still owned on disk become reusable after this commit.
+        blocks_counted_ = false;
+    }
     if (!transaction_count_)
     {
         undo_count_ = undo_base_ = 0;
@@ -1364,7 +1378,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
             }
             if (state.phase == Phase::clear_recovery)
             {
-                if (journal_.recover_on_disk)
+                if (journal_.recover_on_disk && !report_.data_lost)
                 {
                     if (auto status = set_recovery_flag(false, true); !status)
                     {
@@ -1462,7 +1476,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                 state.phase = Phase::clear_recovery;
                 break;
             case Phase::final_flush:
-                journal_.recover_on_disk = false;
+                journal_.recover_on_disk = report_.data_lost;
                 state.phase = Phase::idle;
                 break;
             default:

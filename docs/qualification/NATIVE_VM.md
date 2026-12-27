@@ -17,7 +17,9 @@ virtual interface.
   `MAP_PRIVATE` of a readable regular file eagerly copies the requested pages,
   including nonzero page-aligned offsets and partial-EOF zero fill. It has no
   file-cache coherence. The length is nonzero and rounded up to 4096 bytes
-  with overflow checks.
+  with overflow checks. Shared mappings on cached durable ext4 use
+  [native file frames](../modules/memory.md#ordinary-shared-files) and
+  support Linux msync. The hosted runner is `scripts/test_mapped_files.py`.
   A nonzero address is an optional hint rounded down to a page boundary; an
   occupied or invalid hint falls back to first fit. Ordinary allocation starts
   16 MiB above the architecture's user window base. Every new backing page is
@@ -37,9 +39,10 @@ virtual interface.
   window. Partial unmap splits existing mapped ranges. Already-unmapped pages
   are harmless, including a range spanning both mapped pages and holes.
 
-Unknown flags, ambiguous private/shared selection, invalid anonymous fd/offset
-and write-only requests fail with `EINVAL`. Shared file mappings are explicitly
-unsupported because there is no coherent page cache.
+Unknown flags, ambiguous private/shared selection and invalid anonymous
+fd/offset fail with `EINVAL`. A shared file mapping with write authority
+accepts `PROT_WRITE` as read/write. Ordinary files require a provider
+with mapped-file support. Only cached durable ext4 opts in today.
 
 Executable protection (shared-loader-support): a Linux-personality process
 may map or protect pages `PROT_EXEC` or `PROT_READ | PROT_EXEC`, which musl's
@@ -159,8 +162,8 @@ supported by all current backends.
 This is a bounded native VM slice, not completion of M1 or M5.
 Runtime-sized allocators and copy-on-write fork (the default; see
 [NATIVE_COW_FORK](NATIVE_COW_FORK.md)) arrived with `feat/mm-general`. Demand
-paging, coherent shared file mappings, file-fault `SIGBUS`, cross-process shared-frame futex keys, unbounded
-heap growth and reclaim/OOM policy remain separate work.
+paging, shared files on other providers, private file-fault `SIGBUS`,
+unbounded heap growth and reclaim/OOM policy remain separate work.
 
 ## Verification
 
