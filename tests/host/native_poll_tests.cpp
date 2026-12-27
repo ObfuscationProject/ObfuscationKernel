@@ -580,6 +580,19 @@ void child_events(Kernel& kernel)
         mock::exit_child = spawn();
         poll(100, 2);
         CHECK(!mock::exit_child && collect() > 0);
+        // A nested registration uses EPOLLRDNORM even under a native poll.
+        const auto epoll = static_cast<i32>(native::desktop_epoll_create(kernel, pid, true));
+        CHECK(epoll >= 0 && native::desktop_epoll_control(kernel, pid, epoll, 1, job, 0x40, 1) == 0);
+        const auto watched = spawn();
+        const auto direct = fds;
+        fds = {{{epoll, OK_POLLIN, 0}, {-1, 0, 0}, {-1, 0, 0}}};
+        poll(-1, 0, true);
+        CHECK(scheduler.exit_process(watched, 0));
+        CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+        resume(1);
+        CHECK(fds[0].revents == OK_POLLIN && collect() == static_cast<i64>(watched));
+        CHECK(posix.close(epoll));
+        fds = direct;
         const auto doomed = spawn();
         poll(-1, 0, true);
         CHECK(scheduler.close_descriptor(owner.resources(), job) && !scheduler.job_work_pending());

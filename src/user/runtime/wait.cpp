@@ -351,18 +351,20 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
         return;
     }
     const bool output = (requested & (OK_POLLOUT | wait.write_normal)) != 0;
-    if (description->process_job)
+    if (description->process_local())
     {
-        if (requested & (OK_POLLIN | wait.read_normal))
+        // A nested registration uses the epoll mask even under native poll.
+        const auto read_normal = depth ? 0x40 : wait.read_normal;
+        if (requested & (OK_POLLIN | read_normal))
         {
-            add_channel(channels, count, unwatched, Reason::job_empty, description->process_job);
-        }
-    }
-    else if (description->child_events)
-    {
-        if (requested & (OK_POLLIN | wait.read_normal))
-        {
-            add_channel(channels, count, unwatched, Reason::child, child_wait_key(any_exit));
+            const auto job = description->process_job;
+            add_channel(
+                channels,
+                count,
+                unwatched,
+                job ? Reason::job_empty : Reason::child,
+                job ? job : child_wait_key(any_exit)
+            );
         }
     }
     else if (description->module_file)
@@ -687,18 +689,12 @@ Result<posix::DescriptorReadiness> retained_description_readiness(
     {
         return posix::DescriptorReadiness{.events = posix::ReadyEvents::invalid};
     }
-    if (description->process_job)
+    if (description->process_local())
     {
         using Events = posix::ReadyEvents;
-        const bool ready =
-            (requested & Events::readable) != Events::none && !kernel.scheduler().job_status(*description).live;
-        return posix::DescriptorReadiness{.events = ready ? Events::readable : Events::none};
-    }
-    if (description->child_events)
-    {
-        using Events = posix::ReadyEvents;
-        const bool ready =
-            (requested & Events::readable) != Events::none && child_wait_probe(kernel, pid, any_exit) > 0;
+        const bool ready = (requested & Events::readable) != Events::none
+                           && (description->process_job ? !kernel.scheduler().job_status(*description).live
+                                                        : child_wait_probe(kernel, pid, any_exit) > 0);
         return posix::DescriptorReadiness{.events = ready ? Events::readable : Events::none};
     }
     if (!description->native_tcp_handle && !description->native_udp_handle)

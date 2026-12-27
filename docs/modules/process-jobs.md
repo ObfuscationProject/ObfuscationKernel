@@ -98,7 +98,8 @@ Removal advances the cursor if it names the departing member, before the
 slot can be reused. SIGKILL seals and restarts at the head under the same
 lock. A racing fork either joins the snapshot or rolls back. The last
 departure marks the empty channel under the lock and wakes after release.
-Poll links first and rechecks readiness before parking.
+Poll links first and rechecks readiness before parking. A registration
+inside epoll uses the epoll read mask even when the outer poll is native.
 
 The last installed alias is detected under the files lock, including on
 dup replacement, range close, exec and process teardown. With kill on close
@@ -115,11 +116,11 @@ on the target. Housekeeping rotates among ready jobs and handles at most
 eight targets per pass. Owed terminal signals have a separate budget of
 eight retries with a cursor over slots and signals. Pending job dispatch
 keeps the runtime out of idle and a post wakes CPU 0. SIGKILL uses the
-existing group-exit request and CPU kick,
-including for parked and stopped groups. The next eligible pick completes
-the exit. The dispatch limit covers member selection and posting. Exit
-can still walk children for adoption and scan processes for orphaned
-groups. Outside a job, fork and exit take no extra job lock or allocation.
+existing group-exit request and CPU kick, including for parked and stopped
+groups. The next eligible pick completes the exit. The dispatch limit
+covers member selection and posting. Exit can still walk children for
+adoption and scan processes for orphaned groups. Outside a job, fork and
+exit take no extra job lock or allocation.
 
 ## Coverage
 
