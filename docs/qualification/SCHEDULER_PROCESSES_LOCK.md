@@ -1,5 +1,10 @@
 # Unlocked process scan on ppc and mips64
 
+Superseded: a mapping change now updates the address space in place
+(`arch::execution::update_space`), so no signal state follows a new space and
+`user::resources_owner` with its test is gone. The rest is the record of the
+earlier fix.
+
 Slice of `fix/scheduler-processes-lock`. Debug guests on ppc and mips64
 reported `OK_SMP_KERNEL_ASSERT ... site=SchedulerState::processes` and about
 150 `bkl_asserts` whenever a Linux program changed its mappings (seen with

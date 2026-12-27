@@ -144,11 +144,12 @@ active frame, kernel SIMD area, `executing`, last trap) in a 64-byte aligned
 register. `boot.S` sets CPU 0's after clearing BSS and `initialize()` sets it
 again for runners without that path. Only CPU 0 has the unowned diagnostic
 entry stack; a secondary enters user code only through `enter_owned`.
-`remap()` and `destroy_space()` call `quiesce_root` before tables change, and
-code cache maintenance uses `ic ialluis`. User entries run under per-CPU ASIDs
-(see "User TLB tags"); the only broadcast `tlbi vmalle1is` is the one in
-`initialize()`. `spaces_lock` (rank `arch_spaces`) guards the slot table
-against the entry path's lookup, which runs after the kernel lock was dropped.
+`remap()` and `update_space()` clear leaves before changing frames or switching
+between write and execute. They call `quiesce_root` before installing the
+replacement. Code cache maintenance uses `ic ialluis` after writable windows
+close. Tables left empty by a successful update stay with the space.
+User entries run under per-CPU ASIDs (see "User TLB tags"). The only broadcast
+`tlbi vmalle1is` is the one in `initialize()`.
 
 ## Bring-up
 
@@ -273,9 +274,14 @@ translation.
 `src/arch/tlb_tags.hpp` keeps one 32-slot `TlbTagCache` per CPU. There is no
 global allocator, and an entry needs no lock or handshake.
 
-- Every space carries a `TlbSpaceTag`. Its id is never reused. Its generation
-  moves when `remap` rewrote a translation, under `spaces_lock`, after
-  `quiesce_root` and after the PTE write.
+- Every space carries a `TlbSpaceTag`. Its generation advances under
+  `spaces_lock` after revocation and before `quiesce_root`. Installing new
+  leaves advances it again for CPUs that entered during the gap.
+- On rv64, publishing executable code also requires quiescence for additions.
+  A hart that entered while a writable leaf was draining may have fenced
+  before the last write, so a same-frame write-to-execute switch drains old
+  writers first and then synchronizes instruction fetch. Adding data pages
+  alone requires no quiescence.
 - On entry, a cached tag at the same generation keeps its entries. A stale
   generation, or a tag handed to a new space, invalidates that one tag on that
   CPU before user code runs: `tlbi aside1` while TTBR0 still selects ASID 0
@@ -366,10 +372,19 @@ its own lock ([locking](locking.md)); among them:
 - **Description position lock.** Each open description has an
   `ofd_position` lock, held across every offset-dependent read, write, seek
   and directory read together with its provider call, and around
-  `F_GETFL`/`F_SETFL`. A node-backed `read(2)` staged in 4 KiB chunks holds
-  it across every chunk and the copy-outs between them
-  (`PosixService::read_held`), so it reads one contiguous range while other
-  CPUs read the description. No path holds two.
+  `F_GETFL`/`F_SETFL`. File reads and writes, including vectored calls,
+  hold it across 4 KiB chunks and the copies between them. Each read
+  advances the offset only after copying out the entire chunk. The
+  transfer uses the original pin even if another thread replaces the fd.
+  No path holds two position locks.
+- **File writer gates.** `write`, `writev` and `pwrite64` serialize on the
+  underlying node or memfd across duplicates and independent opens.
+  Linux `pwrite64` samples `O_APPEND` once and leaves the position alone.
+  Other writers cannot split an append, including the prefix reported
+  after a later copy fault. A fault before any progress returns `EFAULT`.
+  Later faults return the completed byte count. Vector preflight can
+  reject an inaccessible range before any transfer. Readers may see
+  intermediate data. The gate does not cover truncation or mapped stores.
 - **Provider gates.** One operation at a time per filesystem, across CPUs
   (ext4, journalled ext4, simplefs, FAT; rank `fs_provider`). The owning CPU
   re-entering gets `busy`; another CPU waits, marked `SPINNING` and serving

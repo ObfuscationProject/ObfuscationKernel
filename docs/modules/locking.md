@@ -56,6 +56,7 @@ has them all.
 | 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
 | 16 | `ofd_position` | B | per description | Offset and flags across one offset-dependent I/O with its provider call |
+| 17 | `posix::file_write_rank` | B (gate) | 127 | All chunks of a file write across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
@@ -111,6 +112,21 @@ gate (`net_service`, 13) instead of `net_stack` alone (`SMP_SCALING_WP7A.md`).
 A signal gate holder may tear down socket state, and no network gate holder
 takes the signal gate: a free call's SIGPIPE is owed to a per-CPU word and
 raised after the call released its gates.
+
+**File writes.** The descriptor lookup releases `files` and `ofd_table`
+before taking any serving lock. Ordinary writes take `ofd_position` and
+then one writer gate. Linux positioned writes hold `ofd_position` only
+to sample `O_APPEND`, releasing it before taking the writer gate. Native
+positioned writes take the writer gate directly. No writer takes a
+position lock inside that gate.
+
+The retained node address or memfd slot selects the gate. Independent
+opens of one node share it. A collision makes unrelated writes wait.
+The gate spans all chunks, including copies between provider calls.
+Each provider releases its own locks before the next user copy. Fault
+recovery can therefore take `mm` (22) and must release it before the
+next provider operation (18). A copy fault ends the request and releases
+the gate with only the completed prefix written.
 
 Interface configuration (net-config's `EthernetInterface::set_ipv4`,
 `clear_ipv4`, `add_route4`, `remove_route4` and `set_up`, reached through
@@ -292,11 +308,7 @@ just before it admits secondary CPUs (`arm_bkl_checks`):
   records. The CPU that runs the thread may touch them without the lock;
   any other CPU needs it.
 - `SchedulerState::check_lookup` accepts the task table or the BKL for
-  `find` and `processes`. A free call that needs its own PCB from its
-  resources uses `user::resources_owner` (`src/user/resources_owner.hpp`):
-  the CPU slot answers the caller's own process, and only another process
-  takes the checked scan. The private PPC and MIPS64 n64 signal states use it
-  when a free mmap, munmap, mprotect or brk replaces the caller's space.
+  `find` and `processes`.
 - `count_bkl_violation(site)` counts a rule with its own condition:
   `PosixService` falling back to the boot resources during an armed dispatch
   for a user caller, or a CPU filling another CPU's slot.
@@ -319,7 +331,7 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | `scripts/test_kernel_work.py` | The BKL checks, the mode bits, the free-work evidence and the retry request |
 | `scripts/test_owed_wakes.py` | The owed-wake marks of the exact poll audit: a producer racing an auditor is never counted while its wake is owed, the same race without marks is, and a lost wake always is |
 | `scripts/test_ext4_gate_concurrency.py` | Provider gates under host-thread races |
-| `scripts/test_linux_file_io_equivalence.py` | The free file path equals the BKL path on ten profiles; a provider without its own gate stays under the lock |
+| `scripts/test_linux_file_io_equivalence.py` | Free and BKL file paths on ten profiles, plus hosted races over offsets, descriptor replacement, append and status flags |
 | `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |
 | `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls |
 | `scripts/test_static_dispatch.py` | The `bkl_required` rows on all ten profiles |

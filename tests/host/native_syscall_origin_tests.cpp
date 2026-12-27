@@ -466,25 +466,20 @@ void lifecycle(Kernel& kernel, bool thumb)
     thread = kernel.scheduler().find_thread(g.pid, g.reader);
     expect(thread == old_address && origin(kernel, g) == id);
     expect(native::syscall_origins.validate_restart(permit.value(), id, thread->native_frame, wait));
-    // Actual runtime table replacement: failed destroy does not alter origins.
+    // A mapping change keeps the space's handle, refused or done, so the parked
+    // call and its permit stay valid.
     mock::spaces_enabled = true;
     const auto previous_space = p->resources().native_space;
-    mock::fail_destroy_root = previous_space.root;
-    bool can_release = true;
     auto staged = native::Pages::clone(p->resources().native_pages, native::page_pool);
     CHECK(staged);
     auto pages = std::move(staged.value());
-    expect(!native::replace_native_pages(p->resources(), pages, can_release) && can_release);
-    expect(Origins::same_space(p->resources().native_space, previous_space));
+    mock::fail_update = true;
+    expect(!native::replace_native_pages(p->resources(), pages, hw::user_begin, hw::user_end));
+    mock::fail_update = false;
     expect(native::syscall_origins.validate_restart(permit.value(), id, captured, wait));
-    expect(native::replace_native_pages(p->resources(), pages, can_release).ok());
-    const auto new_id = origin(kernel, g);
-    expect(!Origins::same_space(new_id.space, id.space) && new_id.capture == id.capture && new_id.image == id.image);
-    expect(!native::syscall_origins.validate_restart(permit.value(), new_id, captured, wait));
-    expect(!native::syscall_origins.prepare_restart(id, captured, wait));
-    id = new_id;
-    permit = native::syscall_origins.prepare_restart(id, captured, wait);
-    expect(permit.ok());
+    expect(native::replace_native_pages(p->resources(), pages, hw::user_begin, hw::user_end).ok());
+    expect(Origins::same_space(p->resources().native_space, previous_space) && origin(kernel, g) == id);
+    expect(native::syscall_origins.validate_restart(permit.value(), id, captured, wait));
     // A fresh child lease with copied registers does not inherit capture authority.
     auto child = kernel.scheduler().create_thread(g.pid, thread->context);
     CHECK(child);
@@ -769,90 +764,25 @@ void shared_transaction(Kernel& kernel)
     const auto first_permit = native::syscall_origins.prepare_restart(first_id, first_frame, first_wait);
     const auto second_permit = native::syscall_origins.prepare_restart(second_id, second_frame, second_wait);
     expect(first_permit && second_permit);
+    // One thread's mapping change concerns neither parked call.
     const auto previous = p->resources().native_space;
-    const hw::AddressSpace next{previous.root + 0x200000, previous.slot, previous.generation + 1};
-    auto transaction = native::syscall_origins.stage_space(&kernel.scheduler(), p->resources(), previous, next);
-    expect(transaction.ok());
-    // A late second-participant failure cannot update the first origin.
-    p->resources().native_space = next;
-    ++second->native_frame.flags;
-    expect(!native::syscall_origins.commit_space(transaction.value(), &kernel.scheduler(), p->resources()));
-    p->resources().native_space = previous;
-    second->native_frame = second_frame;
-    expect(native::syscall_origins.validate_restart(first_permit.value(), first_id, first_frame, first_wait));
-    expect(native::syscall_origins.validate_restart(second_permit.value(), second_id, second_frame, second_wait));
     mock::spaces_enabled = true;
-    bool can_release = true;
     auto staged = native::Pages::clone(p->resources().native_pages, native::page_pool);
     CHECK(staged);
     auto pages = std::move(staged.value());
-    ++second->native_frame.flags;
-    expect(!native::replace_native_pages(p->resources(), pages, can_release));
+    expect(native::replace_native_pages(p->resources(), pages, hw::user_begin, hw::user_end).ok());
     expect(Origins::same_space(previous, p->resources().native_space));
-    second->native_frame = second_frame;
+    expect(origin(kernel, g) == first_id && origin(kernel, h) == second_id);
     expect(native::syscall_origins.validate_restart(first_permit.value(), first_id, first_frame, first_wait));
     expect(native::syscall_origins.validate_restart(second_permit.value(), second_id, second_frame, second_wait));
-    expect(native::replace_native_pages(p->resources(), pages, can_release).ok());
-    const auto updated_first = origin(kernel, g), updated_second = origin(kernel, h);
-    expect(Origins::same_space(updated_first.space, updated_second.space));
-    expect(!Origins::same_space(updated_first.space, previous));
-    expect(updated_first.capture == first_id.capture && updated_second.capture == second_id.capture);
-    expect(!native::syscall_origins.prepare_restart(first_id, first_frame, first_wait));
-    expect(!native::syscall_origins.prepare_restart(second_id, second_frame, second_wait));
-    expect(native::syscall_origins.prepare_restart(updated_first, first_frame, first_wait).ok());
-    expect(native::syscall_origins.prepare_restart(updated_second, second_frame, second_wait).ok());
     leader(kernel, g);
     put(kernel, a.value()[1], '1');
     put(kernel, b.value()[1], '2');
     expect(native::step(kernel));
     expect(native::step(kernel));
-    expect(!native::syscall_origins.live(updated_first) && !native::syscall_origins.live(updated_second));
+    expect(!native::syscall_origins.live(first_id) && !native::syscall_origins.live(second_id));
     retire(kernel, g);
     mock::spaces_enabled = false;
-}
-
-// A sibling whose call runs on another CPU while this thread replaces the
-// address space: its record may go away, or be captured but not bound yet,
-// between the two halves of the transaction. The parked one still follows.
-void running_sibling(Kernel& kernel)
-{
-    for (const bool finishes : {false, true})
-    {
-        auto g = create(kernel);
-        auto pipe = kernel.posix().pipe(0), other = kernel.posix().pipe(0);
-        CHECK(pipe && other);
-        step_arm(kernel, g, pipe.value()[0]);
-        auto* p = kernel.scheduler().find(g.pid);
-        auto made = kernel.scheduler().create_thread(g.pid, p->leader().context);
-        CHECK(made);
-        auto* second = kernel.scheduler().find_thread(g.pid, made.value());
-        CHECK(native::prepare_native_thread(*second));
-        second->native_active = true;
-        second->native_frame = read_frame(other.value()[0], hw::user_begin + 1024, 1);
-        mock::entry_trap = syscall_trap();
-        CHECK(kernel.scheduler().activate_thread(g.pid, second->tid));
-        const auto view = native::entry_stacks.activate_entry(second->entry_stack, {g.pid, second->tid}, 0);
-        CHECK(view);
-        expect(native::syscall_origins.enter(*p, *second, view.value(), kernel.scheduler()).ok());
-        const Group h{g.pid, made.value()};
-        expect(origin(kernel, h).capture != 0);
-        const auto previous = p->resources().native_space;
-        const hw::AddressSpace next{previous.root + 0x200000, previous.slot, previous.generation + 1};
-        // Its lease is still active: only a bound record names a parked owner.
-        auto transaction = native::syscall_origins.stage_space(&kernel.scheduler(), p->resources(), previous, next);
-        expect(transaction.ok());
-        p->resources().native_space = next;
-        if (finishes)
-        {
-            native::syscall_origins.revoke(*second);
-            ++second->native_frame.flags;
-        }
-        expect(native::syscall_origins.commit_space(transaction.value(), &kernel.scheduler(), p->resources()));
-        CHECK(native::entry_stacks.deactivate_entry(second->entry_stack, {g.pid, second->tid}, 0));
-        expect(native::syscall_origins.live(origin(kernel, g)));
-        expect(native::syscall_origins.live(origin(kernel, h)) == !finishes);
-        retire(kernel, g);
-    }
 }
 
 void retained_epoch(Kernel& kernel)
@@ -861,7 +791,6 @@ void retained_epoch(Kernel& kernel)
     auto pipe = kernel.posix().pipe(0);
     CHECK(pipe);
     step_arm(kernel, g, pipe.value()[0]);
-    auto* process = kernel.scheduler().find(g.pid);
     auto* thread = kernel.scheduler().find_thread(g.pid, g.reader);
     const auto id = origin(kernel, g), captured = id;
     const auto wait = binding(kernel, g);
@@ -875,9 +804,6 @@ void retained_epoch(Kernel& kernel)
     expect(origin(kernel, g) == captured);
     expect(!native::syscall_origins.prepare_restart(id, frame, wait));
     expect(!native::syscall_origins.consume_restart(permit.value(), id, frame, wait));
-    const auto previous = process->resources().native_space;
-    const hw::AddressSpace next{previous.root + 0x200000, previous.slot, previous.generation + 1};
-    expect(!native::syscall_origins.stage_space(&kernel.scheduler(), process->resources(), previous, next));
     retire(kernel, g);
 }
 
@@ -932,7 +858,6 @@ int main()
         consume_and_exec(kernel, mode);
     }
     shared_transaction(kernel);
-    running_sibling(kernel);
     immediate(kernel);
     retained_epoch(kernel);
     expect(native::entry_stacks.accounting().leased_slots == 0);

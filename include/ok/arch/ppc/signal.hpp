@@ -1185,7 +1185,6 @@ public:
         handler,
         sigreturn,
         relocation,
-        space,
         restart
     };
 
@@ -1206,7 +1205,6 @@ private:
     View entry_view_{};
     Diagnostics diagnostics_{};
     u64 sequence_floor_{}, lease_epoch_{};
-    Space next_space_{};
     bool fresh_{};
 
     [[nodiscard]] bool owns(Identity id, Capability cap, bool live_space = true) const noexcept
@@ -1363,7 +1361,6 @@ public:
         entry_view_ = {};
         diagnostics_ = {};
         fresh_ = false;
-        next_space_ = {};
     }
 
     [[nodiscard]] bool reset(Identity id, Ppc32ImageAdmission image, Ppc32OwnedLease lease, Capability cap) noexcept
@@ -1581,38 +1578,6 @@ public:
         }
         frame_ = &after;
         transaction_ = Transaction::none;
-        return true;
-    }
-
-    [[nodiscard]] bool stage_space(Identity id, const Frame& frame, Space next, Capability cap) noexcept
-    {
-        if (!unchanged(id, frame, cap) || !next.root || !next.generation
-            || arch::execution::ppc32_private::same_space(next, id.space))
-        {
-            return false;
-        }
-        next_space_ = next;
-        transaction_ = Transaction::space;
-        return true;
-    }
-
-    // The old root may already have been retired after the successful stage.
-    [[nodiscard]] bool commit_space(Identity before, Identity after, const Frame& frame, Capability cap) noexcept
-    {
-        auto expected = before;
-        expected.space = next_space_;
-        const bool valid = transaction_ == Transaction::space && owns(before, cap, false) && after.valid()
-                           && after == expected && lease_.retained(lease_epoch_) && frame_ == &frame
-                           && arch::execution::ppc32_private::same_frame(saved_, frame)
-                           && arch::execution::ppc32_private::address_space_live(after.space);
-        if (!valid)
-        {
-            revoke();
-            return false;
-        }
-        identity_ = after;
-        transaction_ = Transaction::none;
-        next_space_ = {};
         return true;
     }
 

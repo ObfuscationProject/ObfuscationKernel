@@ -343,6 +343,11 @@ void capacity_and_publication()
     auto failed = f.operations.open(f.pid);
     CHECK(!failed && failed.status().code() == StatusCode::process_file_limit);
     CHECK(f.service.active_streams() == before);
+    // A closed standard descriptor's number is as good as any.
+    CHECK(f.scheduler.close_descriptor(f.process().resources(), 0));
+    CHECK(f.operations.open(f.pid).value() == 0);
+    CHECK(f.scheduler.close_descriptor(f.process().resources(), 0));
+    CHECK(f.scheduler.install_descriptor(f.process().resources(), 0, 1));
     CHECK(f.scheduler.close_descriptor(f.process().resources(), 3));
     for (usize i = f.scheduler.open_description_count(); i < sched::max_open_descriptions; ++i)
     {
@@ -555,8 +560,17 @@ void linux_profile()
     CHECK(adapter.error_number(StatusCode::would_block) == 11);
     CHECK(adapter.error_number(StatusCode::bad_descriptor) == 9);
     CHECK(adapter.error_number(StatusCode::system_file_limit) == 23);
-    CHECK(!adapter.error_number(StatusCode::interrupted));
-    const std::array<std::pair<StatusCode, abi::linux_user::UdpErrno>, 13> errors{
+    CHECK(adapter.error_number(StatusCode::interrupted) == 4);
+    // Every status has a number: one without would stop the kernel.
+    for (u32 code = 1; code <= static_cast<u32>(StatusCode::connection_refused); ++code)
+    {
+        CHECK(adapter.error_number(static_cast<StatusCode>(code)) != 0);
+    }
+    CHECK(
+        adapter.error_number(StatusCode::connection_refused)
+        == abi::linux_user::tcp_errno_econnrefused[static_cast<usize>(Profile)]
+    );
+    const std::array<std::pair<StatusCode, abi::linux_user::UdpErrno>, 17> errors{
         {{StatusCode::invalid_argument, abi::linux_user::UdpErrno::e_inval},
          {StatusCode::no_memory, abi::linux_user::UdpErrno::e_nomem},
          {StatusCode::already_exists, abi::linux_user::UdpErrno::e_addrinuse},
@@ -569,7 +583,11 @@ void linux_profile()
          {StatusCode::bad_descriptor, abi::linux_user::UdpErrno::e_badf},
          {StatusCode::io_error, abi::linux_user::UdpErrno::e_io},
          {StatusCode::process_file_limit, abi::linux_user::UdpErrno::e_mfile},
-         {StatusCode::system_file_limit, abi::linux_user::UdpErrno::e_nfile}}
+         {StatusCode::system_file_limit, abi::linux_user::UdpErrno::e_nfile},
+         {StatusCode::not_found, abi::linux_user::UdpErrno::e_netunreach},
+         {StatusCode::no_device, abi::linux_user::UdpErrno::e_netdown},
+         {StatusCode::not_initialized, abi::linux_user::UdpErrno::e_netdown},
+         {StatusCode::busy, abi::linux_user::UdpErrno::e_io}}
     };
     for (const auto& error : errors)
     {
@@ -594,9 +612,11 @@ void linux_profile()
     {
         CHECK(frame.integer[profile.return_register] == error);
     }
-    const auto unchanged = frame.integer;
-    CHECK(!adapter.encode_result(frame, Status::interrupted()));
-    CHECK(frame.integer == unchanged);
+    CHECK(adapter.encode_result(frame, Status::not_found()));
+    CHECK(
+        abi::linux_user::Codec<Profile>::decode_return(frame).value().error
+        == *Constants::errno_number(abi::linux_user::UdpErrno::e_netunreach)
+    );
 }
 
 // AF_INET6 streams keep their socket() family from open, before any bind.

@@ -16,8 +16,8 @@ namespace ok::arch::execution
 inline constexpr usize fixed_space_slots = 64 + (64 + 1) + 16;
 
 // Address-space slots of one backend, kept in table storage. Generations come
-// from one sequence that outlives the storage: a stale handle never matches a
-// later space, even one whose root reuses the same frame.
+// from one sequence that outlives the storage. Handles check the slot and
+// root as well, since generations can wrap.
 //
 // FixedSlots == 0: the slot table doubles when full and is released once its
 // last space retires, so no slot count is fixed. Mutation is serialized by
@@ -110,6 +110,13 @@ public:
             static_cast<u32>(&entry - entries()),
             word(entry.generation).load(std::memory_order_relaxed)
         };
+    }
+
+    // Record-backed spaces keep their slot through growth and clear its
+    // device pages before reuse. Zero denotes a free cache entry.
+    [[nodiscard]] uptr slot_key(const Entry& entry) const
+    {
+        return static_cast<uptr>(&entry - entries()) + 1;
     }
 
     // The live, not retiring space a handle names; lock-free inside a window.
@@ -297,9 +304,253 @@ private:
     u32 next_generation_{1};
 };
 
+// Calls visit(before, after) for every page whose translation differs between
+// two directories, in address order; null where a directory has no record of
+// the page. Ends at the first refusal and returns it.
+template <typename F>
+constexpr Status for_each_change(MappingView previous, MappingView next, F&& visit)
+{
+    usize left = 0, right = 0;
+    while (left < previous.size() || right < next.size())
+    {
+        const auto* before = left < previous.size() ? &previous[left] : nullptr;
+        const auto* after = right < next.size() ? &next[right] : nullptr;
+        if (before && after && before->virtual_address == after->virtual_address)
+        {
+            ++left;
+            ++right;
+            if (before->physical_address == after->physical_address && before->flags == after->flags)
+            {
+                continue;
+            }
+        }
+        else if (!after || (before && before->virtual_address < after->virtual_address))
+        {
+            ++left;
+            after = nullptr;
+        }
+        else
+        {
+            ++right;
+            before = nullptr;
+        }
+        if (auto status = visit(before, after); !status)
+        {
+            return status;
+        }
+    }
+    return {};
+}
+
+// Takes from both directories the records they share at their begin and end, so
+// that a small change to a large space walks little. `previous` is a published
+// directory; false when `next` is not a valid one.
+constexpr bool narrow_change(MappingView& previous, MappingView& next)
+{
+    if (next.count > user_window_pages || (next.count && !next.records))
+    {
+        return false;
+    }
+    const auto same = [](const PageMapping& left, const PageMapping& right)
+    {
+        return left.virtual_address == right.virtual_address && left.physical_address == right.physical_address
+               && left.flags == right.flags;
+    };
+    const PageMapping *before = previous.records, *before_end = before + previous.count;
+    const PageMapping *after = next.records, *after_end = after + next.count;
+    while (before != before_end && after != after_end && same(*before, *after))
+    {
+        ++before;
+        ++after;
+    }
+    while (before != before_end && after != after_end && same(before_end[-1], after_end[-1]))
+    {
+        --before_end;
+        --after_end;
+    }
+    // The shared records are in order; what lies between them has to be too.
+    const PageMapping* last = after_end == next.records + next.count ? after_end : after_end + 1;
+    for (const PageMapping* record = after == next.records ? after + 1 : after; record < last; ++record)
+    {
+        if (record->virtual_address <= record[-1].virtual_address)
+        {
+            return false;
+        }
+    }
+    previous = {before, static_cast<usize>(before_end - before)};
+    next = {after, static_cast<usize>(after_end - after)};
+    return true;
+}
+
+// Pair with the release that first links a zeroed leaf table.
+[[nodiscard]] inline u64 load_directory_entry(u64& entry)
+{
+    return std::atomic_ref<u64>{entry}.load(std::memory_order_acquire);
+}
+
+// Changes arrive in address order. Link the private, zeroed pages through
+// their first two words so staging needs neither extra frames nor a large stack.
+template <typename Table>
+class StagedTables
+{
+public:
+    template <typename Allocate>
+    Status stage(usize index, Allocate allocate)
+    {
+        if (head_ && head_->entries[1] == index)
+        {
+            return {};
+        }
+        auto allocated = allocate();
+        if (!allocated)
+        {
+            return allocated.status();
+        }
+        auto* table = allocated.value();
+        static_assert(sizeof(table->entries[0]) >= sizeof(uptr));
+        table->entries[0] = reinterpret_cast<uptr>(head_);
+        table->entries[1] = index;
+        head_ = table;
+        return {};
+    }
+
+    Status discard(Status failure)
+    {
+        while (head_)
+        {
+            auto* table = pop();
+            if (auto released = release_table_pages(reinterpret_cast<uptr>(table), 1); !released)
+            {
+                failure = released;
+            }
+        }
+        return failure;
+    }
+
+    template <typename Tables>
+    void commit(Tables& tables)
+    {
+        while (head_)
+        {
+            auto* table = pop();
+            const usize index = table->entries[1];
+            table->entries[0] = table->entries[1] = 0;
+            tables.install(index, table);
+        }
+    }
+
+private:
+    Table* pop()
+    {
+        auto* table = head_;
+        head_ = reinterpret_cast<Table*>(static_cast<uptr>(table->entries[0]));
+        return table;
+    }
+
+    Table* head_{};
+};
+
+// A frame or W^X switch first revokes the old leaf and drains its users.
+// Where instruction fetch needs a local fence, even new code in an empty
+// range waits for active CPUs to leave before execute permission appears.
+template <bool SyncCode = false, typename Tables>
+Status update_tables(MappingView previous, MappingView next, Tables&& tables)
+{
+    if (next.empty() || !narrow_change(previous, next))
+    {
+        return Status::invalid_argument("invalid native mapping directory");
+    }
+    const auto new_code = [](const PageMapping* before, const PageMapping* after)
+    {
+        return SyncCode && after && (after->flags & page_execute)
+               && (!before || !(before->flags & page_execute) || before->physical_address != after->physical_address);
+    };
+    const auto in_place = [&](const PageMapping* before, const PageMapping* after)
+    {
+        return before && before->flags && after && after->flags && before->physical_address == after->physical_address
+               && !((before->flags & page_write) && (after->flags & page_execute))
+               && !((before->flags & page_execute) && (after->flags & page_write)) && !new_code(before, after);
+    };
+    if (auto prepared = for_each_change(
+            previous,
+            next,
+            [&](const PageMapping* before, const PageMapping* after)
+            { return after ? tables.prepare(*after, before && before->flags) : Status{}; }
+        );
+        !prepared)
+    {
+        return tables.staged.discard(prepared);
+    }
+    tables.staged.commit(tables);
+    bool settle = false, drain_writers = false, written = false;
+    static_cast<void>(for_each_change(
+        previous,
+        next,
+        [&](const PageMapping* before, const PageMapping* after)
+        {
+            if (in_place(before, after))
+            {
+                tables.write(*after);
+                settle = true;
+            }
+            else if (before && before->flags)
+            {
+                tables.clear(before->virtual_address);
+                settle = true;
+                if (new_code(before, after) && (before->flags & page_write)
+                    && before->physical_address == after->physical_address)
+                {
+                    drain_writers = true;
+                }
+            }
+            else if (new_code(before, after))
+            {
+                settle = true;
+            }
+            return Status{};
+        }
+    ));
+    if (drain_writers)
+    {
+        // A hart might re-enter during the drain, before the last write.
+        tables.settle();
+    }
+    if (settle)
+    {
+        tables.settle();
+    }
+    static_cast<void>(for_each_change(
+        previous,
+        next,
+        [&](const PageMapping* before, const PageMapping* after)
+        {
+            if (after && after->flags && !in_place(before, after))
+            {
+                tables.write(*after);
+                written = true;
+            }
+            return Status{};
+        }
+    ));
+    if (written)
+    {
+        tables.publish();
+    }
+    return {};
+}
+
+// Called under mm before taking module_maps, since quiescence can wait.
+#if defined(__riscv) && __riscv_xlen == 64
+void prepare_device_code(const AddressSpace& space);
+#else
+inline void prepare_device_code(const AddressSpace&)
+{
+}
+#endif
+
 // Driver-backed pages (insert_device_page) of a uniprocessor backend whose
 // refill or user copies read records: one cache for every space, keyed by a
-// value that names one live space (its records or root table address), so a
+// value that names one live space (a slot key or root table address), so a
 // page costs no per-space storage. Entries are found by a linear scan that
 // runs only after the records missed. A full cache evicts round robin; the
 // backend clears an evicted page's leaf where it has tables, and the page
@@ -309,7 +560,7 @@ template <usize N>
 class DevicePageCache
 {
 public:
-    // Key 0 is a free entry (a live key is a records or table address).
+    // Key 0 is a free entry.
     struct Entry
     {
         uptr key{};

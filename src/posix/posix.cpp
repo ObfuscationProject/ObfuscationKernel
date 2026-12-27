@@ -281,24 +281,45 @@ usize PosixService::open_file_count() const
     return resources().files.open_count();
 }
 
+PosixService::FileBinding::FileBinding(PosixService& service, Fd fd, const sched::PinnedDescription* pin)
+    : service_(service)
+    , fd_(fd)
+    , pin_(pin)
+{
+    if (const auto cpu = smp::current_cpu(); cpu < service_.file_bindings_.size())
+    {
+        previous_ = std::exchange(service_.file_bindings_[cpu], this);
+    }
+}
+
+PosixService::FileBinding::~FileBinding()
+{
+    if (const auto cpu = smp::current_cpu(); cpu < service_.file_bindings_.size())
+    {
+        service_.file_bindings_[cpu] = previous_;
+    }
+}
+
+const PosixService::FileBinding* PosixService::file_binding(Fd fd) const
+{
+    const auto cpu = smp::current_cpu();
+    const auto* binding = cpu < file_bindings_.size() ? file_bindings_[cpu] : nullptr;
+    return binding && binding->fd_ == fd ? binding : nullptr;
+}
+
 PosixService::FileDescriptor* PosixService::descriptor(Fd fd)
 {
-    const auto* slot = resources().files.entry(fd);
-    if (scheduler_ == nullptr || slot == nullptr || !slot->used || expectation_refuses(fd, slot->description))
-    {
-        return nullptr;
-    }
-    return scheduler_->open_description(slot->description);
+    return const_cast<FileDescriptor*>(std::as_const(*this).descriptor(fd));
 }
 
 const PosixService::FileDescriptor* PosixService::descriptor(Fd fd) const
 {
-    const auto* slot = resources().files.entry(fd);
-    if (scheduler_ == nullptr || slot == nullptr || !slot->used || expectation_refuses(fd, slot->description))
+    if (const auto* binding = file_binding(fd))
     {
-        return nullptr;
+        return binding->pin_ ? binding->pin_->get() : nullptr;
     }
-    return scheduler_->open_description(slot->description);
+    const auto* slot = resources().files.entry(fd);
+    return scheduler_ && slot && slot->used ? scheduler_->open_description(slot->description) : nullptr;
 }
 
 sched::PinnedDescription PosixService::pin(Fd fd) const
@@ -307,50 +328,15 @@ sched::PinnedDescription PosixService::pin(Fd fd) const
     {
         return {};
     }
+    if (const auto* binding = file_binding(fd))
+    {
+        const auto* pin = binding->pin_;
+        return pin ? sched::PinnedDescription{*scheduler_, pin->id(), pin->get(), false} : sched::PinnedDescription{};
+    }
     // Only the caller's own thread closes a single-threaded process's slots.
     const auto bound = caller();
     const bool shared = !bound.process || bound.process->live_count() > 1;
-    // The pin changes only the description's reference, never the table. An
-    // expectation (a free call's) pins its own description or none.
-    std::optional<u16> required{};
-    if (const auto cpu = smp::current_cpu();
-        cpu < expectations_.size() && expectations_[cpu].fd >= 0 && expectations_[cpu].fd == fd)
-    {
-        required = expectations_[cpu].id;
-    }
-    return scheduler_->pin_descriptor(const_cast<sched::ProcessResources&>(resources()), fd, shared, required);
-}
-
-void PosixService::expect_description(Fd fd, u16 id)
-{
-    if (const auto cpu = smp::current_cpu(); cpu < expectations_.size())
-    {
-        expectations_[cpu] = {fd, id};
-    }
-}
-
-const sched::OpenFileDescription* PosixService::expected_description(Fd fd) const
-{
-    return descriptor(fd);
-}
-
-void PosixService::end_expectation()
-{
-    if (const auto cpu = smp::current_cpu(); cpu < expectations_.size())
-    {
-        expectations_[cpu] = {};
-    }
-}
-
-bool PosixService::expectation_refuses(Fd fd, u16 id) const
-{
-    const auto cpu = smp::current_cpu();
-    if (cpu >= expectations_.size())
-    {
-        return false;
-    }
-    const auto& expected = expectations_[cpu];
-    return expected.fd >= 0 && expected.fd == fd && expected.id != id;
+    return scheduler_->pin_descriptor(const_cast<sched::ProcessResources&>(resources()), fd, shared);
 }
 
 Result<Fd> PosixService::allocate_fd(Fd minimum)
@@ -359,7 +345,7 @@ Result<Fd> PosixService::allocate_fd(Fd minimum)
     {
         return Status::invalid_argument("negative minimum descriptor");
     }
-    for (usize i = static_cast<usize>(minimum); i < max_open_files; ++i)
+    for (usize i = static_cast<usize>(minimum); i < static_cast<usize>(resources().limits.descriptors()); ++i)
     {
         if (!resources().files.contains(static_cast<Fd>(i)))
         {

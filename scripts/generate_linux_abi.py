@@ -45,6 +45,7 @@ OPERATIONS += ['getitimer', 'setitimer', 'alarm', 'timer_create', 'timer_settime
                'timer_getoverrun', 'timer_delete']
 OPERATIONS += ['sched_getaffinity', 'sched_setaffinity', 'getcpu']
 OPERATIONS += ['pause']
+OPERATIONS += ['prlimit64', 'getrlimit', 'ugetrlimit', 'setrlimit']
 ERRORS += ['ESRCH']
 ERRORS += ['ENOTTY']
 CONSOLE_IOCTLS = ['TIOCSCTTY', 'TIOCGSID', 'TIOCGPGRP', 'TIOCSPGRP']
@@ -104,6 +105,7 @@ def sha(data):
 
 
 def definitions(data):
+    data = re.sub(r'/\*.*?\*/', ' ', data, flags=re.S)
     return dict(re.findall(r'^#define[ \t]+([A-Za-z_][A-Za-z_0-9]*)[ \t]+([^\n]+)', data, re.M))
 
 

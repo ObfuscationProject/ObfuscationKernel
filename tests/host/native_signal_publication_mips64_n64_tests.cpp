@@ -378,45 +378,25 @@ static void publication()
         REQUIRE(ready.stage_relocation(id, moved, backend.capability()));
         ready.cancel_relocation();
         REQUIRE(!ready.commit_relocation(id, f, backend.capability()));
-        auto next = id;
-        ++next.space.generation;
-        next.space.slot = 2;
-        next.space.root = 0x777000;
-        REQUIRE(ready.can_publish_space(id, moved, next.space, backend.capability()));
-        REQUIRE(!ready.can_publish_space(id, moved, {}, backend.capability()));
-        REQUIRE(!ready.can_publish_space(id, moved, id.space, backend.capability()));
-        REQUIRE(!ready.can_publish_space(id, corrupted, next.space, backend.capability()));
-        auto wrong = next;
-        ++wrong.image_generation;
-        REQUIRE(!ready.publish_space(id, wrong, moved, backend.capability()));
-        wrong = next;
-        ++wrong.lease_generation;
-        REQUIRE(!ready.publish_space(id, wrong, moved, backend.capability()));
-        REQUIRE(ready.state() == state);
-        REQUIRE(ready.identity() == id);
         // A different task's entry or retirement advances the hardware issuer,
         // but does not erase this task's already consumed parked provenance.
         backend.invalidate();
-        REQUIRE(ready.publish_space(id, next, moved, backend.capability()));
         REQUIRE(ready.state() == state);
-        REQUIRE(ready.identity() == next);
-        REQUIRE(!ready.ready(id, moved, backend.capability()));
-        REQUIRE(!ready.publish_space(id, next, moved, backend.capability()));
-        REQUIRE(ready.ready(next, moved, backend.capability()) == (kind != 3));
-        REQUIRE(ready.deferred(next, moved, backend.capability()) == (kind == 3));
+        REQUIRE(ready.identity() == id);
+        REQUIRE(ready.ready(id, moved, backend.capability()) == (kind != 3));
+        REQUIRE(ready.deferred(id, moved, backend.capability()) == (kind == 3));
         auto completed = moved;
         moved.registers[2] = 0;
         const bool actual = kind == 1;
-        REQUIRE(ready.publish_syscall_completion(next, moved, backend.capability()) == actual);
+        REQUIRE(ready.publish_syscall_completion(id, moved, backend.capability()) == actual);
         if (!actual)
         {
             moved = completed;
         }
-        REQUIRE(ready.stage_relocation(next, moved, backend.capability()));
-        ready.revoke(next);
-        REQUIRE(!ready.commit_relocation(next, f, backend.capability()));
-        REQUIRE(!ready.publish_space(next, id, moved, backend.capability()));
-        REQUIRE(!ready.publish_initial(next, moved, backend.capability()));
+        REQUIRE(ready.stage_relocation(id, moved, backend.capability()));
+        ready.revoke(id);
+        REQUIRE(!ready.commit_relocation(id, f, backend.capability()));
+        REQUIRE(!ready.publish_initial(id, moved, backend.capability()));
     }
     REQUIRE(pool.release(lease, owner));
     std::printf("N64_PUBLICATION_PASS author_new_checks=%u execution=0\n", checks - first);

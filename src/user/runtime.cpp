@@ -880,8 +880,7 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
 #ifdef OK_PRIVATE_PPC32_SIGNAL
     for (const auto& entry : private_ppc_states)
     {
-        result.signal_owners += entry.initial || entry.initial_relocation || entry.initial_space
-                                || entry.staged_space.root
+        result.signal_owners += entry.initial || entry.initial_relocation
                                 || entry.readiness.state() != PrivatePpcReadiness::State::unverified
                                 || entry.readiness.transaction() != PrivatePpcReadiness::Transaction::none;
     }

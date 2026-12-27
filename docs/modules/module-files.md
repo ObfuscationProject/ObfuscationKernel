@@ -306,7 +306,8 @@ unmapped or protected byte, a range outside user space or a wrapped range is
 `Status::fault`, which the module returns as `-EFAULT`. Nothing is partially
 reported: on a fault the destination's contents are unspecified, as with
 Linux's `copy_*_user` returning a residue. `native_module_user_range(call,
-address, size, write)` is Linux's `access_ok`.
+address, size, write)` is Linux's `access_ok`, but it checks the pages and first
+brings in those the caller has not written yet; hold no spin lock.
 
 A copy is a user access, so the module must hold no spin lock across it
 (I2 in `locking.md`); its own mutexes are fine. A `ModuleCall` without an
@@ -438,9 +439,11 @@ the module keeps a frame it answered until it zapped it or the object's last
   profile grants (`hw::device_page_attribute`: PAT on x86_64, MAIR on
   aarch64, WIMGE on ppc, MAT on loongarch64, cached or uncached on MIPS,
   cached elsewhere); otherwise it asks the module again (eight times, then
-  the access repeats). A refusal by the module is `SIGBUS`; an access the
-  mapping does not permit (a write to a read-only one, `PROT_NONE`) is
-  `SIGSEGV`; a page another thread installed meanwhile resumes.
+  the access repeats). For executable pages on rv64 the runtime quiesces
+  active harts before taking `module_maps` for commit. Commit still checks
+  the ticket for a concurrent zap. A refusal by the module raises `SIGBUS`.
+  An access the mapping does not permit raises `SIGSEGV`. A thread resumes
+  if another thread installed the page meanwhile.
 - **Kernel copies.** A copy that fails on a page of an area (a `read` into a
   mapped buffer) asks the module for the untouched pages of its range
   (`populate_module_pages`, from uaccess's recovery) and retries. A copy that
@@ -463,15 +466,18 @@ the module keeps a frame it answered until it zapped it or the object's last
   translations (a range that cuts an area is `EINVAL`); `brk` and `mremap`
   never grow into an area. These run holding the process's `mm`, and their
   module calls run there too, in batches of sixteen (`ModulePendingCalls`).
-- **Replacement.** A space the runtime rebuilds from its records
-  (`create_space`: every `mmap`, `munmap`, `mprotect` and `brk`) holds no
-  driver-backed translation, so after it the next touch of an area faults
-  again; correctness needs nothing else.
+- **Other mappings.** `mmap`, `munmap`, `mprotect` and `brk` elsewhere in the
+  process update its space in place (`update_space`) and leave driver-backed
+  translations alone. A space built from records (`create_space`: exec and
+  `fork`) holds none, so the first touch of an area faults.
 - **Profiles.** Every one of the ten maps a module page frame into user
   space: x86_64, aarch64, rv64 and i386 write their leaf tables; arm32 and
   rv32 write their leaves and keep the page in a cache their user copies
   read; loongarch64, mips, mips64 and ppc refill from the records and then
-  the cache. The cache (`DevicePageCache`, `ok/arch/execution_spaces.hpp`,
+  the cache. These four refill profiles key cached pages by slot index plus
+  one, which survives table growth. They clear the key before slot reuse.
+  Generations still validate handles and may coincide across live slots.
+  The cache (`DevicePageCache`, `ok/arch/execution_spaces.hpp`,
   256 pages per backend, shared by all spaces) evicts its oldest page when
   full; the page faults again when touched. No profile refuses `mmap` of a
   module file, so `ENODEV` from `mmap` only means the module has no `mmap`.

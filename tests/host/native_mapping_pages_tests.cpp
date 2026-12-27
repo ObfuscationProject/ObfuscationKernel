@@ -101,6 +101,21 @@ void growth_moves_unpublished_runs_only()
     auto clone = MappingPages::clone(relocated, growth.pool);
     CHECK(clone && clone.value().size() == relocated.size() && !clone.value().published());
     CHECK(clone.value().view().records != view.records && clone.value()[170].flags == 0);
+    // append() takes over a run of ordered records, nothing else; keep() drops
+    // the others.
+    MappingPages part;
+    CHECK(part.append(relocated, 0, 1).code() == StatusCode::fault && part.append(relocated, 3, 3));
+    CHECK(part.bind(growth.pool) && part.append(relocated, 10, 20) && part.append(relocated, 30, 34));
+    CHECK(part.size() == 14 && part[9].virtual_address == relocated[19].virtual_address);
+    CHECK(part[10].virtual_address == relocated[30].virtual_address && part.retirement(13) == 0);
+    CHECK(part.append(relocated, 33, 40).code() == StatusCode::invalid_argument && part.size() == 14);
+    CHECK(part.append(relocated, 40, relocated.size() + 1).code() == StatusCode::fault && part.size() == 14);
+    part.retirement(11) = 2;
+    part.keep(9, 12);
+    CHECK(part.size() == 3 && part[0].virtual_address == relocated[19].virtual_address);
+    CHECK(part[2].virtual_address == relocated[31].virtual_address && part.retirement(2) == 2 && !part.retirement(1));
+    part.keep(2, 1);
+    CHECK(part.empty() && part.clear());
     CHECK(clone.value().clear() && relocated.clear() && !relocated.published());
     CHECK(growth.pool.object_count() == 0 && growth.frames.free_frames() == growth.frames.total_frames());
     CHECK(!owner.reserve(growth.pool, MappingPages::capacity + 1));

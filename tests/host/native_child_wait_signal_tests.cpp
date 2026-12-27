@@ -806,15 +806,6 @@ void adapters(Kernel& kernel, usize number, std::array<int, 6> slots)
         expect(origins.rearm(identity, capture, binding, newer));
         expect(!origins.validate_bound(identity, capture, binding));
         binding = newer;
-        const auto previous = p->resources().native_space;
-        auto next = previous;
-        ++next.generation;
-        next.root += 4096;
-        auto update = origins.stage_space(&kernel.scheduler(), p->resources(), previous, next);
-        CHECK(update);
-        p->resources().native_space = next;
-        expect(origins.commit_space(update.value(), &kernel.scheduler(), p->resources()));
-        identity.space = next;
         auto permit = origins.prepare_restart(identity, capture, binding);
         expect(permit.ok());
         expect(permit.value().plan().frame.pc == site);

@@ -215,25 +215,46 @@ enum class UserPersonality : u8
     linux
 };
 
-// One RLIMIT value pair in bytes, laid out like the UAPI `ok_rlimit`.
-struct MemoryLimit
+// One RLIMIT value pair, laid out like the UAPI `ok_rlimit`; ~0 is unlimited.
+struct ResourceLimit
 {
     u64 current{~u64{0}};
     u64 maximum{~u64{0}};
 };
 
-// Per-process memory quotas (RLIMIT_AS, RLIMIT_DATA). Native mappings are
-// eager, so every mapped user page is the process's charge against the address
-// space limit; the data limit bounds the brk heap. Inherited by fork, kept by exec.
-struct MemoryLimits
-{
-    MemoryLimit address_space{};
-    MemoryLimit data{};
+inline constexpr u64 default_stack_limit = 8 * 1024 * 1024;
 
-    // Common UAPI resource numbers (x86_64 Linux): RLIMIT_DATA 2, RLIMIT_AS 9.
-    [[nodiscard]] MemoryLimit* find(uptr resource)
+// The limits a process has of its own and the kernel enforces: RLIMIT_AS,
+// RLIMIT_DATA, RLIMIT_STACK and RLIMIT_NOFILE. Mappings are eager, so every
+// mapped user page is the process's charge against the address space limit;
+// the data limit bounds the brk heap, the stack limit the growth of the
+// initial stack, and the open files limit the descriptor numbers handed out.
+// Inherited by fork, kept by exec. A change runs under the kernel lock and
+// holds mm (memory) or files_lock (open files); a reader holds one of them.
+struct ResourceLimits
+{
+    ResourceLimit address_space{};
+    ResourceLimit data{};
+    ResourceLimit stack{default_stack_limit, ~u64{0}};
+    ResourceLimit open_files{max_process_fds, max_process_fds};
+
+    // Common UAPI resource numbers (x86_64 Linux): RLIMIT_DATA 2,
+    // RLIMIT_STACK 3, RLIMIT_NOFILE 7, RLIMIT_AS 9.
+    [[nodiscard]] ResourceLimit* find(uptr resource)
     {
-        return resource == 9 ? &address_space : resource == 2 ? &data : nullptr;
+        switch (resource)
+        {
+            case 2:
+                return &data;
+            case 3:
+                return &stack;
+            case 7:
+                return &open_files;
+            case 9:
+                return &address_space;
+            default:
+                return nullptr;
+        }
     }
 
     [[nodiscard]] Status admit(usize pages, usize page_size) const
@@ -242,15 +263,23 @@ struct MemoryLimits
                                                          : Status::success();
     }
 
+    // Descriptor numbers below this may be handed out.
+    [[nodiscard]] i32 descriptors() const
+    {
+        return static_cast<i32>(open_files.current < max_process_fds ? open_files.current : max_process_fds);
+    }
+
     // Errno-style result. Lowering below current usage is allowed (growth then
-    // fails); only a privileged caller may raise a maximum.
-    static i64 update(MemoryLimit& limit, MemoryLimit requested, bool privileged)
+    // fails); only a privileged caller may raise a maximum, and nobody the open
+    // files past what the descriptor table holds. The caller holds the lock.
+    i64 update(ResourceLimit& limit, ResourceLimit requested, bool privileged)
     {
         if (requested.current > requested.maximum)
         {
             return -22;
         }
-        if (requested.maximum > limit.maximum && !privileged)
+        if ((requested.maximum > limit.maximum && !privileged)
+            || (&limit == &open_files && requested.maximum > max_process_fds))
         {
             return -1;
         }
@@ -262,7 +291,7 @@ struct MemoryLimits
 // One process's address-space gate (rank mm, class B: its holder may wait
 // for quiesce_root, a frame copy or a lower gate). It covers the VM records
 // (native_pages, memory, mappings), native_space publication, the program
-// break, memory_limits, space_sequence and dead. Translation writers
+// break, limits, space_sequence and dead. Translation writers
 // (remap, destroy_space) of a live space run holding it.
 //
 // native_space is published under a seqcount: space_sequence is odd while
@@ -415,12 +444,33 @@ struct ProcessResources
     uptr program_break_base{0x1000'0000};
     uptr program_break{0x1000'0000};
     uptr program_break_limit{0x1010'0000};
+    // The main thread's stack, [stack_begin, stack_end): it grows down on
+    // demand (docs/modules/process-resources.md). Guarded by mm.
+    uptr stack_begin{}, stack_end{};
     uptr next_mapping_address{0x2000'0000};
     u32 file_mode_mask{0022};
-    MemoryLimits memory_limits{};
+    ResourceLimits limits{};
     AddressSpaceGate mm{};
     FilesLock files_lock{};
 };
+
+// The effective change of one of the process's own limits under the lock its
+// readers hold; the kernel lock orders the callers.
+[[nodiscard]] inline i64 change_limit(
+    ProcessResources& resources,
+    ResourceLimit& limit,
+    ResourceLimit requested,
+    bool privileged
+)
+{
+    if (&limit == &resources.limits.open_files)
+    {
+        const FilesLock::Lock::Guard files(resources.files_lock.lock());
+        return resources.limits.update(limit, requested, privileged);
+    }
+    const AddressSpaceGate::Hold hold(resources.mm);
+    return resources.limits.update(limit, requested, privileged);
+}
 
 // The mm holder publishes a new handle (seqcount writer).
 inline void publish_native_space(ProcessResources& resources, const arch::execution::AddressSpace& space) noexcept

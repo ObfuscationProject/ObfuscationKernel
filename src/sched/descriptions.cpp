@@ -740,7 +740,7 @@ Result<SchedulerState::DescriptorSlot> SchedulerState::reserve_descriptor_slot(P
         return token.status();
     }
     const FilesGuard files(resources.files_lock.lock());
-    for (i32 fd = minimum; fd < static_cast<i32>(max_process_fds); ++fd)
+    for (i32 fd = minimum; fd < resources.limits.descriptors(); ++fd)
     {
         if (!resources.files.contains(fd))
         {

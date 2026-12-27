@@ -66,6 +66,11 @@ Result<AddressSpace> create_space(MappingView)
     return Status::unsupported();
 }
 
+Status update_space(const AddressSpace&, MappingView, MappingView)
+{
+    return Status::unsupported();
+}
+
 Status destroy_space(AddressSpace& space)
 {
     space = {};
@@ -193,6 +198,12 @@ void arena()
     CHECK(limits.push_envp(longest));
     CHECK(limits.push_envp(std::string(2, 'y')).code() == StatusCode::argument_list_too_long);
     CHECK(limits.argc() == 1 && limits.envc() == 1);
+    // Two strings of 128 KiB with their pointers: a quarter of the stack limit.
+    const u64 needed = 2 * native::Arguments::max_string_bytes + 2 * sizeof(uptr);
+    CHECK(limits.fit(~u64{0}) && limits.fit(4 * needed) && !limits.fit(4 * needed - 4) && !limits.fit(0));
+    native::Arguments least;
+    CHECK(least.push_argv(std::string(128 * 1024 - sizeof(uptr) - 1, 'x')) && least.fit(0));
+    CHECK(least.push_envp("") && !least.fit(0) && !least.fit(512 * 1024) && least.fit(1024 * 1024));
     native::Arguments many;
     for (usize i = 0; i < native::Arguments::max_strings / 2; ++i)
     {

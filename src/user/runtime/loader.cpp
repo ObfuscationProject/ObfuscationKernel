@@ -315,6 +315,15 @@ public:
         return view(entries(false)[index]);
     }
 
+    // As on Linux the strings and their pointers get a quarter of the stack
+    // limit, but never less than 128 KiB.
+    [[nodiscard]] bool fit(u64 stack_limit) const
+    {
+        constexpr u64 least = 128 * 1024;
+        const u64 budget = stack_limit / 4 > least ? stack_limit / 4 : least;
+        return string_bytes() + (argc_ + envc_) * sizeof(uptr) <= budget;
+    }
+
     // The strings in order with their NULs, cut at `out`: /proc/PID/cmdline.
     [[nodiscard]] std::string_view command_line(std::span<char> out) const
     {
@@ -638,6 +647,8 @@ struct Image
         frame = other.frame;
         memory = other.memory;
         program_break = other.program_break;
+        stack_begin = other.stack_begin;
+        stack_end = other.stack_end;
     }
 
     ~Image()
@@ -678,6 +689,7 @@ struct Image
     hw::UserFrame frame;
     sched::MemoryMap memory;
     uptr program_break{hw::user_begin};
+    uptr stack_begin{}, stack_end{};
 };
 
 namespace
@@ -1061,6 +1073,8 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
             return fail(status);
         }
     }
+    image.stack_begin = stack_top - stack_size;
+    image.stack_end = stack_top;
     static_cast<void>(image.memory.add_area(
         {stack_top - stack_size, stack_size, memory::page_user | memory::page_read | memory::page_write}
     ));
@@ -1220,6 +1234,13 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
         // before this new page executes on the serialized boot CPU.
     }
 #endif
+    // The areas so far admitted the segments one by one; from here on they are
+    // the directory's.
+    image.memory = {};
+    if (auto status = page_memory_map(image.pages, image.memory); !status)
+    {
+        return fail(status);
+    }
     auto space = create_page_space(image.pages);
     if (!space)
     {
@@ -1332,6 +1353,7 @@ Status install(
     const auto previous_break_base = resources.program_break_base;
     const auto previous_break = resources.program_break;
     const auto previous_break_limit = resources.program_break_limit;
+    const auto previous_stack_begin = resources.stack_begin, previous_stack_end = resources.stack_end;
     const auto previous_affinity = process.cpu_affinity_mask();
     auto* scheduler = runtime_kernel ? &runtime_kernel->scheduler() : nullptr;
     const auto previous_thread_affinity =
@@ -1351,6 +1373,8 @@ Status install(
         resources.program_break_base = previous_break_base;
         resources.program_break = previous_break;
         resources.program_break_limit = previous_break_limit;
+        resources.stack_begin = previous_stack_begin;
+        resources.stack_end = previous_stack_end;
         process.set_cpu_affinity_mask(previous_affinity);
         if (scheduler)
         {
@@ -1392,7 +1416,9 @@ Status install(
     sched::publish_native_space(resources, image.space);
     resources.program_break_base = image.program_break;
     resources.program_break = image.program_break;
-    resources.program_break_limit = hw::user_end - 0x100000 - 17 * hw::page_size;
+    resources.stack_begin = image.stack_begin;
+    resources.stack_end = image.stack_end;
+    resources.program_break_limit = stack_floor(resources) - stack_gap;
     thread.tls = {};
     thread.native_signal_mask = mask;
     // The exec'ing thread's affinity, which the new image's only thread keeps.
@@ -1463,6 +1489,12 @@ Status retire_then_install(
         static_cast<void>(image.retire());
         runtime_failure = retired;
         return retired;
+    }
+    // The old image's module file mappings close (module-files.md row 15) while
+    // no space is published: closing clears their translations by address.
+    if (auto status = module_mappings.detach(&resources); !status && runtime_failure)
+    {
+        runtime_failure = status;
     }
     const auto installed = install_image();
     if (!installed)
@@ -1917,6 +1949,10 @@ i64 exec_image(
     {
         return error(status);
     }
+    if (!arguments.fit(process->resources().limits.stack.current))
+    {
+        return error(Status::argument_list_too_long("exec arguments exceed the stack limit's share"));
+    }
     auto previous_image_retirement = ImageRetirementReservation::reserve();
     if (!previous_image_retirement)
     {
@@ -1927,7 +1963,7 @@ i64 exec_image(
     {
         return error(image.status());
     }
-    if (auto status = process->resources().memory_limits.admit(image.value().pages.size(), hw::page_size); !status)
+    if (auto status = process->resources().limits.admit(image.value().pages.size(), hw::page_size); !status)
     {
         return error(status); // The quota survives exec.
     }
@@ -2153,11 +2189,6 @@ i64 exec_image(
     }
     std::array<char, sched::max_command_line> command_line;
     process->set_command(command.view(), arguments.command_line(command_line));
-    // The old image's module file mappings close (module-files.md row 15).
-    if (auto status = module_mappings.detach(&process->resources()); !status && runtime_failure)
-    {
-        runtime_failure = status;
-    }
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))

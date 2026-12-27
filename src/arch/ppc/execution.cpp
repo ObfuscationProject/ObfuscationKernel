@@ -19,13 +19,15 @@ constexpr uptr ram_end = 0x10000000;
 constexpr uptr msr_user = 0x0200c000; // SPE, EE, PR; no unavailable classic FPU.
 
 // Refill reads the runtime-owned records directly; a space needs no tables.
+// The slot key stays valid when the records or the slot table move.
 struct Space
 {
     MappingView mappings{};
+    uptr key{};
 };
 
 constinit SpaceTable<Space> spaces;
-// Driver-backed pages (execution.hpp), keyed by their space's records: refill
+// Driver-backed pages (execution.hpp), keyed by their space's root: refill
 // and user copies look here when no record names the page.
 constinit DevicePageCache<device_page_cache_entries> device_pages;
 bool initialized{};
@@ -51,7 +53,7 @@ const PageMapping* mapping(const Space& space, uptr address)
     {
         return page;
     }
-    return page ? nullptr : device_pages.find(reinterpret_cast<uptr>(space.mappings.records), address);
+    return page ? nullptr : device_pages.find(space.key, address);
 }
 
 bool admissible(const PageMapping& page)
@@ -243,8 +245,7 @@ OwnershipReport ownership_report() noexcept
         [&](const Space& space, uptr root)
         {
             ++report.address_spaces;
-            if (space.mappings.empty() || !space.mappings.valid()
-                || root != reinterpret_cast<uptr>(space.mappings.records))
+            if (space.mappings.empty() || !space.mappings.valid() || root != space.key)
             {
                 report.failure = Status::io_error("native backend has an inconsistent mapping owner");
             }
@@ -340,10 +341,10 @@ Result<AddressSpace> create_space(MappingView mappings)
             publish_code(page.physical_address);
         }
     }
-    // The published records identify the space; no other live space names them.
-    entry.value()->space.mappings = mappings;
-    entry.value()->root = reinterpret_cast<uptr>(mappings.records);
-    return spaces.handle(*entry.value());
+    auto& created = *entry.value();
+    created.space = {mappings, spaces.slot_key(created)};
+    created.root = created.space.key;
+    return spaces.handle(created);
 }
 
 // One CPU runs this profile, so each record simply goes through remap().
@@ -390,6 +391,56 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     return Status::success();
 }
 
+// Pages that appear, go or change (execution.hpp). Misses refill from the records, and
+// native entry clears the user TLB entries, so the new records are the new
+// translations.
+Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
+{
+    auto* stored = storage(space);
+    if (!stored)
+    {
+        return Status::invalid_argument("stale native address space");
+    }
+    if (executing)
+    {
+        return Status::busy("cannot update an executing address space");
+    }
+    MappingView left = previous, entered = next;
+    if (next.empty() || !narrow_change(left, entered))
+    {
+        return Status::invalid_argument("invalid native mapping directory");
+    }
+    auto admitted = for_each_change(
+        left,
+        entered,
+        [&](const PageMapping* before, const PageMapping* after)
+        {
+            if (!after)
+            {
+                return Status{};
+            }
+            if (!admissible(*after))
+            {
+                return Status::invalid_argument("invalid native mapping");
+            }
+            if (!before && device_pages.find(stored->key, after->virtual_address))
+            {
+                return Status::already_exists("user page has a translation no record describes");
+            }
+            if ((after->flags & page_execute) != 0)
+            {
+                publish_code(after->physical_address);
+            }
+            return Status{};
+        }
+    );
+    if (admitted)
+    {
+        stored->mappings = next;
+    }
+    return admitted;
+}
+
 // Driver-backed pages (execution.hpp): misses refill from the cache after the records, and native entry clears the user
 // TLB entries, so the cache entry is the translation. The attribute sets WIMGE: I (write-combining, Linux noncached_wc)
 // or I|G.
@@ -408,11 +459,11 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::already_exists("a record describes this user page");
     }
-    if (device_pages.find(reinterpret_cast<uptr>(stored->mappings.records), page.virtual_address))
+    if (device_pages.find(stored->key, page.virtual_address))
     {
         return Status::already_exists("driver-backed user page already has a translation");
     }
-    static_cast<void>(device_pages.insert(reinterpret_cast<uptr>(stored->mappings.records), page));
+    static_cast<void>(device_pages.insert(stored->key, page));
     return Status::success();
 }
 
@@ -423,7 +474,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     {
         return usize{0};
     }
-    return device_pages.clear(reinterpret_cast<uptr>(stored->mappings.records), address, pages, [](const auto&) {});
+    return device_pages.clear(stored->key, address, pages, [](const auto&) {});
 }
 
 Status destroy_space(AddressSpace& space)
@@ -437,7 +488,7 @@ Status destroy_space(AddressSpace& space)
     {
         return Status::busy("cannot destroy an executing address space");
     }
-    device_pages.clear(reinterpret_cast<uptr>(value->mappings.records), 0, 0, [](const auto&) {});
+    device_pages.clear(value->key, 0, 0, [](const auto&) {});
     const auto retired = spaces.release(*value);
     space = {};
     return retired;

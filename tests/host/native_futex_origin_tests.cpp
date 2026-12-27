@@ -316,15 +316,6 @@ void run()
                 }
                 else
                 {
-                    const auto previous = f->process->resources().native_space;
-                    auto next = previous;
-                    ++next.generation;
-                    next.root += 4096;
-                    auto update = f->origins.stage_space(&f->scheduler, f->process->resources(), previous, next);
-                    CHECK(update);
-                    f->process->resources().native_space = next;
-                    CHECK(f->origins.commit_space(update.value(), &f->scheduler, f->process->resources()));
-                    id.space = next;
                     CHECK(f->origins.validate_bound(id, t.native_frame, binding));
                     auto view = f->pool.activate_entry(t.entry_stack, {f->process->pid(), t.tid}, 0);
                     CHECK(view);

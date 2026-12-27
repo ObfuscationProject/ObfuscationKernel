@@ -14,17 +14,19 @@ nonseekable pipes/consoles and access-mode errors precede data copying.
 
 Offsets and admitted transfer endpoints cannot exceed the target native signed
 word limit (INT32_MAX for32-bit profiles). Rejection is EOVERFLOW, with no high-half
-truncation. Counts above target SSIZE_MAX reject EINVAL. Each call copies at most
-4096bytes and may return short success; the complete bounded output span is
-validated before a read. General Linux partial-copy behavior at page faults is
-not supplied by this policy. Zero-length writes never extend the file.
+truncation. Counts above target SSIZE_MAX reject EINVAL. The adapter stages
+up to 4096 bytes at a time and checks each read destination before the
+provider call. A copy fault returns EFAULT before progress or the number
+of bytes in completed chunks after progress. Zero-length writes never
+extend the file.
 
-The common `PosixService::pwrite_with_policy` uses static policy selection.
-Native `pwrite` writes at its supplied position. Linux positional writes honor
-O_APPEND using checked current EOF, including endpoint-overflow admission, as
-the pinned Linux implementation does. Both leave the shared description position
-unchanged on success and failure. They never seek and restore or alter flags.
-The retained description continues to name the same node across dup/fork/unlink.
+Native `pwrite` writes at its supplied position. Linux `pwrite64` samples
+`O_APPEND` once under the position lock. In append mode it checks the
+endpoint at EOF and uses the provider's append operation. The file writer
+gate keeps the reported bytes together across chunks even when another
+description appends. Both policies leave the shared position unchanged on
+success and failure. Close or replacement of the descriptor during the
+transfer leaves the original pin in effect.
 
 SDK/module ABI14 requires fresh producer/consumer artifacts; native UAPI0.4.0
 is unchanged. Provisional SDK14 exports from different unintegrated candidates

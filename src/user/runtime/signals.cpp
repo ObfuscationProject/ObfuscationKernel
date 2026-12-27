@@ -1,5 +1,4 @@
 // Private signal delivery, frames, waits and per-architecture signal state.
-#include "../resources_owner.hpp"
 #include "private.hpp"
 
 namespace ok::user::native
@@ -283,52 +282,6 @@ Status private_n64_completion(const sched::ProcessControlBlock& process, const h
     return Status::fault("private n64 completion frame has no thread owner");
 }
 
-bool private_n64_space_update(
-    sched::ProcessResources& resources,
-    hw::AddressSpace previous,
-    hw::AddressSpace next,
-    bool commit
-)
-{
-    if (!runtime_kernel)
-    {
-        return false;
-    }
-    // A free mmap, munmap, mprotect or brk replaces the caller's own space
-    // without the kernel lock: resolve its process through this CPU's slot
-    // (resources_owner), never by an unlocked scan of the process slots.
-    const auto* owner = resources_owner(runtime_kernel->scheduler(), resources);
-    if (!owner)
-    {
-        return false;
-    }
-    const auto& process = *owner;
-    for (const auto& thread : process.thread_records())
-    {
-        if (thread.native_active)
-        {
-            if (!validate_entry_stack(entry_stacks, thread))
-            {
-                return false;
-            }
-            auto before = private_n64_identity(process, thread);
-            before.space = previous;
-            if (!before.valid())
-            {
-                return false;
-            }
-            auto& state = private_n64_states[before.slot].readiness;
-            auto after = before;
-            after.space = next;
-            if (commit ? !state.publish_space(before, after, thread.native_frame, private_n64_backend::capability())
-                       : !state.can_publish_space(before, thread.native_frame, next, private_n64_backend::capability()))
-            {
-                return false;
-            }
-        }
-    }
-    return true;
-}
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
 std::array<PrivatePpcState, memory::KernelEntryStackPool::capacity> private_ppc_states{};
@@ -381,10 +334,9 @@ void private_ppc_revoke_slot(u32 slot)
     }
     auto& record = private_ppc_states[slot];
     record.readiness.revoke();
-    record.initial = record.initial_relocation = record.initial_space = false;
+    record.initial = record.initial_relocation = false;
     record.image = {};
     record.lease = {};
-    record.staged_space = {};
 }
 
 void private_ppc_revoke(const sched::ThreadControlBlock& thread)
@@ -592,97 +544,6 @@ Ppc32SignalContext private_ppc_return_context(
 }
 } // namespace
 
-void private_ppc_cancel_transactions()
-{
-    for (auto& record : private_ppc_states)
-    {
-        if (record.readiness.transaction() != PrivatePpcReadiness::Transaction::none)
-        {
-            record.readiness.cancel();
-        }
-        record.initial_relocation = record.initial_space = false;
-        record.staged_space = {};
-    }
-}
-
-bool private_ppc_space_update(
-    sched::ProcessResources& resources,
-    hw::AddressSpace previous,
-    hw::AddressSpace next,
-    bool commit
-)
-{
-    if (resources.personality != Personality::linux)
-    {
-        return true;
-    }
-    if (!runtime_kernel)
-    {
-        return false;
-    }
-    // A free mmap, munmap, mprotect or brk replaces the caller's own space
-    // without the kernel lock: resolve its process through this CPU's slot
-    // (resources_owner), never by an unlocked scan of the process slots.
-    const auto* owner = resources_owner(runtime_kernel->scheduler(), resources);
-    if (!owner)
-    {
-        return false;
-    }
-    const auto& process = *owner;
-    for (const auto& thread : process.thread_records())
-    {
-        if (thread.native_active)
-        {
-            if (!validate_entry_stack(entry_stacks, thread) || thread.entry_stack.slot >= private_ppc_states.size())
-            {
-                return false;
-            }
-            auto before = private_ppc_identity(process, thread);
-            before.space = previous;
-            auto after = before;
-            after.space = next;
-            auto& record = private_ppc_states[thread.entry_stack.slot];
-            if (!(record.readiness.identity() == before))
-            {
-                return false;
-            }
-            if (record.initial)
-            {
-                if (commit)
-                {
-                    if (!record.initial_space || !private_ppc_backend::same_space(record.staged_space, next)
-                        || !private_ppc_backend::same_frame(record.initial_frame, thread.native_frame)
-                        || !record.readiness
-                                .reset(after, record.image, record.lease, private_ppc_backend::capability()))
-                    {
-                        return false;
-                    }
-                    record.initial_space = false;
-                    record.staged_space = {};
-                }
-                else
-                {
-                    if (!private_ppc_initial_valid(process, thread))
-                    {
-                        return false;
-                    }
-                    record.initial_space = true;
-                    record.staged_space = next;
-                }
-            }
-            else if (
-                commit ? !record.readiness
-                              .commit_space(before, after, thread.native_frame, private_ppc_backend::capability())
-                       : !record.readiness
-                              .stage_space(before, thread.native_frame, next, private_ppc_backend::capability())
-            )
-            {
-                return false;
-            }
-        }
-    }
-    return true;
-}
 #endif
 #ifdef OK_PRIVATE_POLL_MASK
 PollSignalMasks poll_signal_masks;
@@ -1185,6 +1046,8 @@ bool private_signal_can_enter(const sched::ProcessControlBlock& process, const h
         return false;
     }
 #endif
+    // A sibling's fault may grow the stack, which replaces the records.
+    const sched::AddressSpaceGate::Hold hold(const_cast<sched::ProcessResources&>(process.resources()).mm);
     for (const auto& page : process.resources().native_pages)
     {
         if (frame.pc >= page.virtual_address && frame.pc - page.virtual_address < hw::page_size)
@@ -1202,6 +1065,7 @@ bool private_signal_restorer(const sched::ProcessControlBlock& process, u64& add
     // Validate the complete code extent and its retained ownership. User VM
     // mutation cannot replace/unmap/protect this reserved page in the fixture.
     const hw::PageMapping* mapping = nullptr;
+    const sched::AddressSpaceGate::Hold hold(const_cast<sched::ProcessResources&>(process.resources()).mm);
     for (const auto& page : process.resources().native_pages)
     {
         if (page.virtual_address == private_signal_code_address)
@@ -1525,6 +1389,7 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
 #if defined(__arm__)
                 const u64 restorer_pc = staged.registers[14] & ~u64{1};
                 bool executable = false;
+                const sched::AddressSpaceGate::Hold hold(process.resources().mm);
                 for (const auto& page : process.resources().native_pages)
                     if (restorer_pc >= page.virtual_address && restorer_pc - page.virtual_address < hw::page_size)
                         executable = (page.flags & hw::page_execute) != 0;

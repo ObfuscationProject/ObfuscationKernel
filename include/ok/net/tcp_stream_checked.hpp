@@ -1,4 +1,5 @@
 #pragma once
+#include <ok/abi/linux_tcp_data.hpp>
 #include <ok/abi/linux_udp_call.hpp>
 #include <ok/net/native_tcp_stream.hpp>
 #include <ok/net/tcp_prepared_accept.hpp>
@@ -359,11 +360,11 @@ private:
                    : nullptr;
     }
 
-    // The lowest free slot from 3, reserved under the files lock before the
+    // The lowest free slot, reserved under the files lock before the
     // stream exists (spec 4.13), so a sibling's open cannot take it meanwhile.
     Result<sched::SchedulerState::DescriptorSlot> reserve(sched::ProcessControlBlock& process)
     {
-        auto slot = scheduler_.reserve_descriptor_slot(process.resources(), 3);
+        auto slot = scheduler_.reserve_descriptor_slot(process.resources());
         if (!slot && slot.status().code() == StatusCode::process_file_limit)
         {
             return Status::process_file_limit("TCP process descriptor table is full");
@@ -503,7 +504,9 @@ public:
         return operations_.write(pid, fd, address, static_cast<usize>(count), copy);
     }
 
-    [[nodiscard]] static std::optional<u32> error_number(StatusCode code)
+    // Every status has an error number: a program must never be able to stop
+    // the kernel by reaching a status without one.
+    [[nodiscard]] static u32 error_number(StatusCode code)
     {
         using Error = abi::linux_user::UdpErrno;
         switch (code)
@@ -511,32 +514,47 @@ public:
             case StatusCode::ok:
                 return 0;
             case StatusCode::invalid_argument:
-                return Constants::errno_number(Error::e_inval);
+                return *Constants::errno_number(Error::e_inval);
             case StatusCode::no_memory:
-                return Constants::errno_number(Error::e_nomem);
+                return *Constants::errno_number(Error::e_nomem);
             case StatusCode::already_exists:
-                return Constants::errno_number(Error::e_addrinuse);
+                return *Constants::errno_number(Error::e_addrinuse);
             case StatusCode::denied:
             case StatusCode::permission:
-                return Constants::errno_number(Error::e_acces);
+                return *Constants::errno_number(Error::e_acces);
             case StatusCode::unsupported:
-                return Constants::errno_number(Error::e_opnotsupp);
+                return *Constants::errno_number(Error::e_opnotsupp);
             case StatusCode::overflow:
-                return Constants::errno_number(Error::e_overflow);
+                return *Constants::errno_number(Error::e_overflow);
             case StatusCode::would_block:
-                return Constants::errno_number(Error::e_again);
+                return *Constants::errno_number(Error::e_again);
             case StatusCode::fault:
-                return Constants::errno_number(Error::e_fault);
+                return *Constants::errno_number(Error::e_fault);
             case StatusCode::bad_descriptor:
-                return Constants::errno_number(Error::e_badf);
+                return *Constants::errno_number(Error::e_badf);
             case StatusCode::io_error:
-                return Constants::errno_number(Error::e_io);
+                return *Constants::errno_number(Error::e_io);
             case StatusCode::process_file_limit:
-                return Constants::errno_number(Error::e_mfile);
+                return *Constants::errno_number(Error::e_mfile);
             case StatusCode::system_file_limit:
-                return Constants::errno_number(Error::e_nfile);
+                return *Constants::errno_number(Error::e_nfile);
+            // No route or neighbour leads to the peer.
+            case StatusCode::not_found:
+                return *Constants::errno_number(Error::e_netunreach);
+            // No configured interface.
+            case StatusCode::not_initialized:
+            case StatusCode::no_device:
+                return *Constants::errno_number(Error::e_netdown);
+            case StatusCode::message_size:
+                return *Constants::errno_number(Error::e_msgsize);
+            case StatusCode::interrupted:
+                return abi::linux_user::tcp_errno_eintr[static_cast<usize>(Selected)];
+            case StatusCode::broken_pipe:
+                return abi::linux_user::tcp_errno_epipe[static_cast<usize>(Selected)];
+            case StatusCode::connection_refused:
+                return abi::linux_user::tcp_errno_econnrefused[static_cast<usize>(Selected)];
             default:
-                return std::nullopt;
+                return *Constants::errno_number(Error::e_io);
         }
     }
 
@@ -544,14 +562,10 @@ public:
     // EINPROGRESS/SO_ERROR and signal restart publication are separate work.
     [[nodiscard]] static Status encode_result(abi::linux_user::RegisterFile& frame, Result<usize> result)
     {
-        const auto number = result ? std::optional<u32>{0} : error_number(result.status().code());
-        if (!number)
-        {
-            return Status::unsupported("TCP status has no reviewed target errno mapping");
-        }
+        const u32 number = result ? 0 : error_number(result.status().code());
         return abi::linux_user::Codec<Selected>::encode_return(
             frame,
-            {result ? static_cast<u64>(result.value()) : 0, *number}
+            {result ? static_cast<u64>(result.value()) : 0, number}
         );
     }
 

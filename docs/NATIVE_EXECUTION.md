@@ -65,8 +65,11 @@ soft limit; `RLIMIT_DATA` bounds its brk heap (see
 [process memory quotas](qualification/PROCESS_MEMORY_QUOTAS.md)). Address
 spaces, their translation tables and mapping records are allocated per process
 from the page pool's object reserve (see [bounded native VM](qualification/NATIVE_VM.md)).
-Remaining fixed bounds: a 128 KiB ELF input buffer, 64 KiB stacks, and up to 16
-argument/environment strings each. Fork shares private pages copy-on-write; a
+Remaining fixed bounds: a 128 KiB ELF input buffer and up to 16
+argument/environment strings each. The main stack starts at 64 KiB and grows on
+demand (see [process resources](modules/process-resources.md)). A change of the
+mappings updates the live translation tables in place and touches only the pages
+that differ (`execution::update_space`). Fork shares private pages copy-on-write; a
 kernel built with `--native_cow_fork=n` copies them eagerly instead (see
 [copy-on-write fork](qualification/NATIVE_COW_FORK.md)).
 
@@ -94,7 +97,10 @@ The native boundary supports fork, execve, wait4, pipe, exit/exit_group; scalar
 and vectored file I/O, positioned reads/writes, fsync/fdatasync, truncate/ftruncate, descriptor duplication/closing and the implemented fcntl operations;
 path lookup/creation/removal, metadata and directory enumeration; cwd, identity,
 umask, uname, sysinfo, getrlimit, clock reads, getrandom and sched_yield.
-Transfers are capped at 4096 bytes per call and may return short counts. Vectored
+File reads and writes, plain, positioned and vectored, cover the whole request in
+4096-byte steps; they return a short count only at end of file, or when a step
+fails after others succeeded. Pipes, terminals and sockets may return short
+counts at any time. Vectored
 I/O accepts up to 16 checked native-word iovecs; offsets and pointer fields follow
 the target word size, while fixed-width UAPI integers retain their declared width.
 The code's whitelist is authoritative. The syscall numbers are this project's

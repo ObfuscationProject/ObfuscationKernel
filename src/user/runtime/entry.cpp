@@ -339,11 +339,11 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     // Per-process memory quotas; other resources keep the static service table.
     if ((number == N::getrlimit || number == N::prlimit64) && process->resources().personality == Personality::native)
     {
-        if (auto* limit = process->resources().memory_limits.find(number == N::prlimit64 ? a[1] : a[0]))
+        if (auto* limit = process->resources().limits.find(number == N::prlimit64 ? a[1] : a[0]))
         {
             const bool prlimit = number == N::prlimit64, set = prlimit && a[2];
             const uptr previous = prlimit ? a[3] : a[1];
-            sched::MemoryLimit requested{}, saved = *limit;
+            sched::ResourceLimit requested{}, saved = *limit;
             if (prlimit && a[0] && a[0] != static_cast<uptr>(pid))
             {
                 return -3; // Only the caller's own limits.
@@ -360,7 +360,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -14;
             }
-            return set ? sched::MemoryLimits::update(*limit, requested, process->credentials().euid == 0) : 0;
+            return set ? sched::change_limit(process->resources(), *limit, requested, process->credentials().euid == 0)
+                       : 0;
         }
     }
     if (number == N::power_prepare || number == N::power_commit)
@@ -959,19 +960,17 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         }
         return 0;
     }
-    if (number == N::writev)
-    {
-        if (const auto* slot = process->fd_table().entry(static_cast<i32>(a[0])); slot && slot->used)
-        {
-            if (const auto* description = kernel.scheduler().open_description(slot->description);
-                description && description->writable && description->control.kind == fs::ControlNodeKind::cpu_online)
-            {
-                return cpu_control_writev(kernel, pid, description->control.index, a[1], a[2], complete);
-            }
-        }
-    }
     if (number == N::readv || number == N::writev)
     {
+        const auto fd = static_cast<i32>(a[0]);
+        const auto pinned = kernel.posix().pin(fd);
+        auto* description = pinned.get();
+        const bool writing = number == N::writev;
+        if (writing && description && description->writable
+            && description->control.kind == fs::ControlNodeKind::cpu_online)
+        {
+            return cpu_control_writev(kernel, pid, description->control.index, a[1], a[2], complete);
+        }
         using Vector = PipeVector;
         std::array<Vector, PipeVectors::capacity> vectors{};
         if (a[2] > vectors.size())
@@ -982,9 +981,6 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         {
             return -14;
         }
-        const auto* slot = process->fd_table().entry(static_cast<i32>(a[0]));
-        auto* description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-        const bool writing = number == N::writev;
         if (!description || !(writing ? description->writable : description->readable))
         {
             return -9;
@@ -1009,7 +1005,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 *process,
                 calling_tid,
                 static_cast<i32>(a[0]),
-                slot->description,
+                pinned.id(),
                 a[1],
                 staged,
                 writing,
@@ -1064,7 +1060,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                                  *process,
                                  calling_tid,
                                  static_cast<i32>(a[0]),
-                                 slot->description,
+                                 pinned.id(),
                                  a[1],
                                  total,
                                  complete,
@@ -1075,7 +1071,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                                  *process,
                                  calling_tid,
                                  static_cast<i32>(a[0]),
-                                 slot->description,
+                                 pinned.id(),
                                  a[1],
                                  staged,
                                  complete,
@@ -1106,70 +1102,20 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 complete
             );
         }
-        std::array<std::byte, sched::pipe_capacity> data{};
-        const usize limit = data.size();
-        if (total > limit)
-        {
-            total = limit;
-        }
-        usize position = 0;
-        if (writing)
-        {
-            for (usize i = 0; i < a[2] && position < total; ++i)
-            {
-                auto length = vectors[i].length < total - position ? vectors[i].length : total - position;
-                if (!uaccess::copy_from_user(space, data.data() + position, vectors[i].base, length))
-                {
-                    return -14;
-                }
-                position += length;
-            }
-        }
-        // A shared-file read takes the position, reads at it and advances it
-        // as one step; a write takes the lock inside PosixService::write.
-        sched::DescriptionPositionGuard shared_position(
-            !writing && description->native_shared_file ? kernel.scheduler().position_lock(description) : nullptr
+        linux_file_io::ProcessAccess access{kernel.posix(), process->resources(), fd, description};
+        bool would_block{};
+        const auto result = linux_file_io::vectored_rw(
+            access,
+            writing,
+            static_cast<posix::Fd>(a[0]),
+            std::span<const Vector>{vectors.data(), a[2]},
+            would_block
         );
-        Result<usize> result = usize{0};
-        if (writing)
+        if (would_block && blocked_caller())
         {
-            result = kernel.posix().write(static_cast<i32>(a[0]), {data.data(), total});
+            complete = false;
         }
-        else if (description->native_shared_file)
-        {
-            result = kernel.posix().pread(static_cast<i32>(a[0]), {data.data(), total}, description->offset);
-        }
-        else
-        {
-            result = kernel.posix().read(static_cast<i32>(a[0]), {data.data(), total});
-        }
-        if (!result)
-        {
-            if (result.status().code() == StatusCode::would_block && blocked_caller())
-            {
-                complete = false;
-            }
-            return error(result.status());
-        }
-        if (!writing)
-        {
-            position = 0;
-            for (usize i = 0; i < a[2] && position < result.value(); ++i)
-            {
-                auto length =
-                    vectors[i].length < result.value() - position ? vectors[i].length : result.value() - position;
-                if (!uaccess::copy_to_user(space, vectors[i].base, data.data() + position, length))
-                {
-                    return -14;
-                }
-                position += length;
-            }
-            if (description->native_shared_file)
-            {
-                description->offset += result.value();
-            }
-        }
-        return static_cast<i64>(result.value());
+        return result;
     }
     if (number == N::rename || number == N::link || number == N::renameat || number == N::linkat)
     {
@@ -1235,20 +1181,18 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         return -22;
     }
     syscall::Request request{.number = number, .caller = pid};
-    const auto* fd = process->fd_table().entry(static_cast<i32>(a[0]));
-    // A free call resolves its descriptor only to the one it pinned
-    // (PosixService::expect_description); a sibling may change the table.
-    const auto* description = free             ? kernel.posix().expected_description(static_cast<i32>(a[0]))
-                              : fd && fd->used ? kernel.scheduler().open_description(fd->description)
-                                               : nullptr;
+    const bool positioned = number == N::pread64 || number == N::pwrite64;
+    const bool transfer = number == N::read || number == N::write || positioned;
+    const auto fd = static_cast<i32>(a[0]);
+    const auto pinned = transfer || number == N::lseek ? kernel.posix().pin(fd) : sched::PinnedDescription{};
+    auto* description = pinned.get();
     // A CPU online attribute: the hotplug route, before every node path.
     if ((number == N::write || number == N::pwrite64) && description && description->writable
         && description->control.kind == fs::ControlNodeKind::cpu_online)
     {
         return cpu_control_write(kernel, pid, description->control.index, a[1], a[2], complete);
     }
-    if ((number == N::read || number == N::write || number == N::pread64 || number == N::pwrite64) && description
-        && description->module_file)
+    if (transfer && description && description->module_file)
     {
         i64 result{};
         static_cast<void>(module_file_io(
@@ -1291,7 +1235,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             *process,
             calling_tid,
             static_cast<i32>(a[0]),
-            fd->description,
+            pinned.id(),
             a[1],
             count,
             writing,
@@ -1305,7 +1249,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             *process,
             calling_tid,
             static_cast<i32>(a[0]),
-            fd->description,
+            pinned.id(),
             a[1],
             a[2],
             complete
@@ -1318,7 +1262,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             *process,
             calling_tid,
             static_cast<i32>(a[0]),
-            fd->description,
+            pinned.id(),
             a[1],
             a[2] < sched::pipe_capacity ? a[2] : sched::pipe_capacity,
             complete
@@ -1369,13 +1313,6 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         case N::write:
         case N::pwrite64:
         {
-            if (description && description->writable && description->native_shared_file)
-            {
-                if (auto status = shared_files.check_write(description->native_shared_file, a[2]); !status)
-                {
-                    return error(status);
-                }
-            }
             input_arg = 1;
             const usize limit = number == N::write && description && description->pipe != sched::invalid_description
                                     ? buffer.size()
@@ -1499,28 +1436,43 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         default:
             return -38;
     }
-    // Node-backed reads and writes and every fsync run the bodies the free
-    // path shares (ok/user/linux_file_io.hpp); the builtin table handlers
-    // of these numbers call the same PosixService operations.
-    if (((number == N::read || number == N::write) && description && description->node
-         && !description->native_shared_file && !description->console && !description->input_console
-         && !description->pty_endpoint && description->pipe == sched::invalid_description)
+    // Reads and writes of node-backed and shared memory files and every fsync
+    // run the bodies the free path shares (ok/user/linux_file_io.hpp); the
+    // builtin table handlers of these numbers call the same PosixService
+    // operations.
+    if ((transfer && description && (description->node || description->native_shared_file) && !description->console
+         && !description->input_console && !description->pty_endpoint
+         && description->pipe == sched::invalid_description)
         || number == N::fsync || number == N::fdatasync)
     {
-        linux_file_io::ProcessAccess access{kernel.posix(), kernel.scheduler(), process->resources()};
+        const bool writing = number == N::write || number == N::pwrite64;
+        if (writing && description->writable && description->native_shared_file)
+        {
+            if (auto status = shared_files.check_write(description->native_shared_file, a[2]); !status)
+            {
+                return error(status);
+            }
+        }
+        linux_file_io::ProcessAccess access{kernel.posix(), process->resources(), fd, description};
         if (number == N::fsync || number == N::fdatasync)
         {
             return linux_file_io::file_sync(access, static_cast<posix::Fd>(a[0]));
         }
+        if (positioned)
+        {
+            return linux_file_io::positioned_rw<posix::PositionedWritePolicy::native>(
+                access,
+                writing,
+                static_cast<posix::Fd>(a[0]),
+                a[1],
+                a[2],
+                a[3],
+                static_cast<u64>(__INTPTR_MAX__)
+            );
+        }
         bool would_block{};
-        const auto result = linux_file_io::regular_rw(
-            access,
-            number == N::write,
-            static_cast<posix::Fd>(a[0]),
-            a[1],
-            a[2],
-            would_block
-        );
+        const auto result =
+            linux_file_io::regular_rw(access, writing, static_cast<posix::Fd>(a[0]), a[1], a[2], would_block);
         if (would_block && blocked_caller())
         {
             complete = false;
@@ -1553,36 +1505,6 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             return -14;
         }
         request.args[output_arg] = reinterpret_cast<uptr>(buffer.data());
-    }
-    if (description && description->native_shared_file && (number == N::read || number == N::pread64))
-    {
-        // read(2) moves the description's position as one step with the read.
-        const sched::DescriptionPositionGuard position(
-            number == N::read ? kernel.scheduler().position_lock(description) : nullptr
-        );
-        auto read = kernel.posix().pread(
-            static_cast<i32>(a[0]),
-            {buffer.data(), output_size},
-            number == N::read ? description->offset : static_cast<usize>(a[3])
-        );
-        if (!read)
-        {
-            return error(read.status());
-        }
-        if (!uaccess::copy_to_user(space, a[1], buffer.data(), read.value()))
-        {
-            return -14;
-        }
-        if (number == N::read)
-        {
-            auto* open = kernel.scheduler().open_description(fd->description);
-            if (!open || open->native_shared_file != description->native_shared_file)
-            {
-                return error(Status::fault("shared file read publication lost its canonical description"));
-            }
-            open->offset += read.value();
-        }
-        return static_cast<i64>(read.value());
     }
     // A free call takes only a builtin direct handler; any other number runs
     // again under the kernel lock (nothing above changed state for it).
@@ -2504,19 +2426,27 @@ bool linux_wait_mask(const hw::UserFrame& frame, lu::Operation operation)
 // a descriptor argument to check for them (fd-family calls name their
 // descriptor first). Only a caller without siblings reads the node: its
 // table cannot change meanwhile, and any other caller bails out anyway.
-bool console_descriptor(Kernel& kernel, const sched::ProcessControlBlock& process, i64 fd)
+void route_fd(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool vectored, SyscallRoute& route)
 {
-    if (fd < 0 || fd >= static_cast<i64>(sched::max_process_fds))
+    if (process.live_count() != 1 || fd < 0 || fd >= static_cast<i32>(sched::max_process_fds))
     {
-        return false;
+        return;
     }
-    const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    const auto* open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+    const sched::OpenFileDescription* open{};
+    if (vectored)
+    {
+        route.fd = fd;
+        open = route.pinned.emplace(kernel.scheduler().pin_descriptor(process.resources(), fd, false)).get();
+    }
+    else
+    {
+        const auto* slot = process.fd_table().entry(fd);
+        open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+    }
     // Desktop descriptors (eventfd, epoll) stay under the lock as well.
-    return open
-           && (open->console || open->input_console || (process.live_count() == 1 && open->desktop)
-               || (process.live_count() == 1 && open->node
-                   && open->node->display_node().kind != fs::DisplayNodeKind::none));
+    route.console = open
+                    && (open->console || open->input_console || open->desktop
+                        || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none));
 }
 
 void route_io(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread, SyscallRoute& route)
@@ -2654,7 +2584,7 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
             }
             if (route.family == smp::KernelFamily::fd)
             {
-                route.console = console_descriptor(kernel, process, static_cast<i32>(static_cast<u32>(a[0])));
+                route_fd(kernel, process, fd, *operation == O::readv || *operation == O::writev, route);
             }
             if (io_family(route.family) || *operation == O::getrandom)
             {
@@ -2769,7 +2699,8 @@ SyscallRoute route_native(Kernel& kernel, sched::ProcessControlBlock& process, c
             }
             if (route.family == smp::KernelFamily::fd)
             {
-                route.console = console_descriptor(kernel, process, static_cast<i32>(a[0]));
+                const auto operation = static_cast<N>(call.number);
+                route_fd(kernel, process, fd, operation == N::readv || operation == N::writev, route);
             }
             if (io_family(route.family) || static_cast<N>(call.number) == N::getrandom)
             {
@@ -2832,6 +2763,11 @@ void refine_held_route(
         SyscallRoute named;
         route_descriptor(kernel, process, static_cast<i32>(static_cast<u32>(first)), named);
         route.family = named.family;
+        if (named.pinned && *named.pinned && (named.pinned->get()->native_shared_file || named.pinned->get()->node))
+        {
+            route.fd = named.fd;
+            route.pinned.emplace(std::move(*named.pinned));
+        }
     }
     // The descriptor's own family counts as a bail-out when it is converted
     // too (WP7a: a pipe or terminal call's continuation resumes its wait
@@ -2843,49 +2779,6 @@ void refine_held_route(
                    == (linux ? dispatch_policy::linux_family(*dispatch_policy::unlocked_operation<profile>(number))
                              : dispatch_policy::native_family(number)));
 }
-
-// A free descriptor call's access: the pinned description is the only one
-// the call may resolve `fd` to (PosixService::expect_description holds every
-// other lookup to it).
-class FreeFileAccess final
-{
-public:
-    FreeFileAccess(
-        posix::PosixService& posix,
-        const sched::ProcessResources& resources,
-        i32 fd,
-        const sched::OpenFileDescription* pinned
-    )
-        : posix_(posix)
-        , space_(resources.native_space)
-        , fd_(fd)
-        , pinned_(pinned)
-    {
-    }
-
-    [[nodiscard]] posix::PosixService& posix()
-    {
-        return posix_;
-    }
-
-    [[nodiscard]] const hw::AddressSpace& space() const
-    {
-        return space_;
-    }
-
-    [[nodiscard]] const sched::OpenFileDescription* description(i32 fd) const
-    {
-        return fd == fd_ ? pinned_ : nullptr;
-    }
-
-private:
-    posix::PosixService& posix_;
-    const hw::AddressSpace& space_;
-    i32 fd_;
-    const sched::OpenFileDescription* pinned_;
-};
-
-static_assert(linux_file_io::Access<FreeFileAccess>);
 
 // A free descriptor call, as the kernel-lock path runs it (the same
 // linux_file_io bodies), against the pinned description.
@@ -2903,20 +2796,10 @@ i64 free_file_call(
     using Bridge = lu::NativeBridge<Profile>;
     using Codec = lu::Codec<Profile>;
     auto& posix = kernel.posix();
-    const auto* pinned = route.pinned ? route.pinned->get() : nullptr;
-    posix.expect_description(route.fd, route.pinned ? route.pinned->id() : sched::invalid_description);
-
-    struct End
-    {
-        posix::PosixService& posix;
-
-        ~End()
-        {
-            posix.end_expectation();
-        }
-    } end{posix};
-
-    FreeFileAccess access{posix, process.resources(), route.fd, pinned};
+    const auto* pin = route.pinned ? &*route.pinned : nullptr;
+    auto* pinned = pin ? pin->get() : nullptr;
+    const posix::PosixService::FileBinding binding(posix, route.fd, pin);
+    linux_file_io::ProcessAccess access{posix, process.resources(), route.fd, pinned};
     const auto name = route.named.value_or(S::count);
     const auto rw = [&](bool writing, uptr address, usize size) -> i64
     {
@@ -3696,6 +3579,12 @@ bool step(Kernel& kernel)
                 !lock.caller_held() && !dispatch_policy::bkl_dispatch_forced
             );
         }
+        std::optional<posix::PosixService::FileBinding> file_binding;
+        if (route.pinned && *route.pinned && (!route.free || route.family != smp::KernelFamily::file_io)
+            && (route.pinned->get()->native_shared_file || route.pinned->get()->node))
+        {
+            file_binding.emplace(kernel.posix(), route.fd, &*route.pinned);
+        }
         // The signal gate (WP7b) for the calls that read or write signal state:
         // the signal family (free or not) and the locked process and wait calls
         // (fork, exec, exit, wait, setpgid...). Taken after the kernel lock;
@@ -3756,6 +3645,7 @@ bool step(Kernel& kernel)
             smp::detail::owner_add(smp::evidence_cpus[cpu].frozen_skips);
             running->syscall_deferred = true;
             running->syscall_delay_slot = linux_udp_delay_slot;
+            file_binding.reset();
             drop_route_pin(route);
             put_prev();
             return runtime_failure.ok();
@@ -4055,6 +3945,7 @@ bool step(Kernel& kernel)
                 finish(kernel, chosen.pid, 127);
             }
         }
+        file_binding.reset();
         drop_route_pin(route);
     }
     settle_park(kernel, lock, cpu);

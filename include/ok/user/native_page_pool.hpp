@@ -211,10 +211,11 @@ public:
     // `alignment`. They count against the object reserve like leased pages
     // and are released as the same run. The run is reserved under the lock
     // and zeroed after it, since only the caller can reach it yet.
-    Result<uptr> allocate_object_run(usize pages, usize alignment = page_size)
+    // `zeroed` is false for a caller that writes every byte before it reads it.
+    Result<uptr> allocate_object_run(usize pages, usize alignment = page_size, bool zeroed = true)
     {
         auto reserved = reserve_object_run(pages, alignment);
-        if (!reserved)
+        if (!reserved || !zeroed)
         {
             return reserved;
         }

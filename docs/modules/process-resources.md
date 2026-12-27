@@ -18,9 +18,13 @@ Descriptor slots hold handles into the scheduler's open-file-description pool.
 keeping descriptor flags and tables independent. Each description has a
 position lock (rank `ofd_position`) held across every offset-dependent read,
 write, seek and directory read together with its provider call, and around
-`F_GETFL`/`F_SETFL`; a node-backed `read(2)` staged in 4 KiB chunks holds it
-across all of them. No path holds two. Last close releases the open
-description. `exec` closes only CLOEXEC descriptors and preserves cwd/identity.
+`F_GETFL`/`F_SETFL`. Staged reads of nodes and memfds hold it across all
+chunks and advance the offset only for chunks copied to the caller.
+A file transfer pins its description once. Close or replacement can
+remove the slot while the transfer finishes on the original description.
+The last reference releases it. [Locking](locking.md) describes how
+writes also serialize across independent opens.
+`exec` closes only CLOEXEC descriptors and preserves cwd/identity.
 Legacy descriptor-table metadata helpers reject copying or closing live
 descriptions; those operations must go through the scheduler to maintain counts.
 ELF/map validation completes before any existing image is replaced. Exit records
@@ -71,21 +75,53 @@ bootstrap stack.
 The service regression invokes real GUI callback boundaries with a host native
 execution stub and verifies that selected or blocked process identities survive.
 
-## Memory quotas
+## Resource limits
 
-`ProcessResources::memory_limits` holds the process's `RLIMIT_AS` and
-`RLIMIT_DATA` soft and hard values in bytes (default unlimited). Fork copies
-them and exec keeps them. Native mappings are eager, so the process's charge is
-its mapped user page count: `native_mmap` (and therefore brk), and the
-replacement image at exec, are admitted only while the result fits the soft
-address-space limit and the backend's per-space mapping capacity. brk growth
+`ProcessResources::limits` holds the process's own soft and hard values:
+`RLIMIT_AS` and `RLIMIT_DATA` in bytes (default unlimited), `RLIMIT_STACK`
+(8 MiB soft, no maximum) and `RLIMIT_NOFILE` (64, the size of the descriptor
+table, which no request may exceed). Fork copies them and exec keeps them.
+
+A new descriptor takes a number below the soft open-file limit, whichever call
+makes it: open, pipe, socket, accept, `SCM_RIGHTS`, `dup2`, `fcntl(F_DUPFD)`.
+It is the lowest free number, 0 to 2 included. Lowering the limit closes
+nothing, and what needs no new number still works at it: `dup2` of a descriptor
+to itself, `truncate` of a path. Linux `poll` takes at most as many records as
+the soft limit. Native mappings are eager, so the process's
+charge is its mapped user page count: `native_mmap` (and therefore brk), growth
+of the main stack, and the replacement image at exec, are admitted only while
+the result fits the soft address-space limit and the backend's per-space mapping
+capacity. brk growth
 must also stay within the data limit. A failed admission returns `ENOMEM` and
 leaves the existing mappings unchanged. Lowering a soft limit below current
 usage is allowed; only later growth fails.
 
-Native `getrlimit` and `prlimit64` (pid 0 or the caller) read and set both
-resources with the common UAPI numbers (`RLIMIT_DATA` 2, `RLIMIT_AS` 9) and the
-`ok_rlimit` layout. A soft value above its maximum is `EINVAL`; raising a
-maximum requires effective UID 0 (`EPERM`). Other resources keep the static
-service values and remain read-only. Linux-personality processes are unchanged.
+The main stack starts with the 16 pages exec gives it and grows down when a
+thread, or a kernel copy for one, touches an address below it. One step adds 16
+pages, or only what the touch needs where a limit has no room for more. The stack may reach `RLIMIT_STACK` below its end, and at most an
+eighth of the user window (`stack_floor`); 256 pages (`stack_gap`) stay free
+between it and the next mapping below. `mmap` without an address and the
+program break stay out of that room; an address `mmap` may choose to ignore is
+taken unless it lies in the stack or that gap. A touch the stack cannot grow to is the
+ordinary fault (`SIGSEGV`, or `EFAULT` from a system call), and so is one below
+a stack whose lowest page lost its access. The stack never shrinks. Stacks a
+program maps for its own threads do not grow. As on Linux, exec takes argument
+and environment strings with their pointers up to a quarter of the soft stack
+limit, 128 KiB at least and 256 KiB of strings at most (`E2BIG`).
+
+Native `getrlimit` and `prlimit64` (pid 0 or the caller) read and set the four
+resources with the common UAPI numbers (`RLIMIT_DATA` 2, `RLIMIT_STACK` 3,
+`RLIMIT_NOFILE` 7, `RLIMIT_AS` 9) and the `ok_rlimit` layout. A soft value above
+its maximum is `EINVAL`; raising a maximum requires effective UID 0 (`EPERM`).
+Other resources keep the static service values and remain read-only.
+
+Linux-personality processes have `prlimit64`, `getrlimit`, `ugetrlimit` and
+`setrlimit` on every profile that has the call, over the same limits and rules
+(`include/ok/abi/linux_rlimit.hpp`: MIPS numbers 5 to 9 differently; the 32-bit
+profiles keep a limit in 32 bits, name unlimited `0xffffffff`, or `0x7fffffff`
+on MIPS, and their old `getrlimit` saturates at `0x7fffffff`). Resources nothing enforces read as unlimited, or as 0 for
+`RLIMIT_CORE`, `RLIMIT_NICE` and `RLIMIT_RTPRIO`; a request may keep the soft
+value and gets `EINVAL` for another one, so no program is told of a bound that
+does not exist. The pid of `prlimit64` is 0, the caller's, or
+one of its threads'; another process's is `ESRCH`.
 

@@ -473,12 +473,6 @@ bool private_n64_capture(
     const hw::KernelEntryStackView& view
 );
 Status private_n64_completion(const sched::ProcessControlBlock& process, const hw::UserFrame& frame, i64 result);
-bool private_n64_space_update(
-    sched::ProcessResources& resources,
-    hw::AddressSpace previous,
-    hw::AddressSpace next,
-    bool commit
-);
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
 using PrivatePpcReadiness = Ppc32PersistentReadiness;
@@ -490,9 +484,8 @@ struct PrivatePpcState
     Ppc32ImageAdmission image{};
     Ppc32OwnedLease lease{};
     hw::UserFrame initial_frame{};
-    hw::AddressSpace staged_space{};
     u64 image_generation{};
-    bool initial{}, initial_relocation{}, initial_space{};
+    bool initial{}, initial_relocation{};
 };
 
 extern std::array<PrivatePpcState, memory::KernelEntryStackPool::capacity> private_ppc_states;
@@ -530,14 +523,6 @@ bool private_ppc_capture(
     const hw::KernelEntryStackView& view
 );
 Status private_ppc_completion(const sched::ProcessControlBlock& process, const hw::UserFrame& frame, i64 result);
-
-void private_ppc_cancel_transactions();
-bool private_ppc_space_update(
-    sched::ProcessResources& resources,
-    hw::AddressSpace previous,
-    hw::AddressSpace next,
-    bool commit
-);
 #endif
 struct QuarantinedEntryStack
 {
@@ -985,6 +970,10 @@ void check_translation_writer(const sched::ProcessResources& resources, const ch
 // write to a withheld page, or a fault on a translation replaced meanwhile.
 // True when the thread may resume.
 bool resolve_user_fault(sched::ProcessResources& resources, const hw::Trap& trap, u32 translations);
+// Kept free below the main stack, as Linux does (stack_guard_gap).
+inline constexpr usize stack_gap = 256 * hw::page_size;
+[[nodiscard]] uptr stack_floor(const sched::ProcessResources& resources);
+[[nodiscard]] Result<usize> grow_stack(sched::ProcessResources& resources, uptr address);
 
 // Driver-backed user mappings (module_files.cpp; docs/modules/module-files.md,
 // row 15). The table's owner is a process's resources (process slots never
@@ -1033,6 +1022,9 @@ Result<uptr> native_mmap_module(
 // marks the address space dead.
 void release_address_space(sched::ProcessResources& resources);
 const memory::PhysicalFrame* owned_frame(const Pages& pages, const hw::PageMapping& page);
+// The memory areas of a whole directory, ascending, neighbours of equal access
+// joined. Every change of a live space keeps its areas in this form.
+Status page_memory_map(const Pages& pages, sched::MemoryMap& map);
 Status discharge_quarantine(QuarantinedSpace& saved, bool all = false, uptr begin = 0, usize size = 0);
 Status finish_quarantine(QuarantinedSpace& saved, bool retry_owners = true);
 Status retry_quarantined_retirement();
@@ -2119,8 +2111,7 @@ public:
                 );
                 if (!captured)
                 {
-                    auto encoded = mapped_error(access, captured.status());
-                    return encoded ? publish(kernel, access, {0, encoded.value()}) : encoded.status();
+                    return publish(kernel, access, {0, mapped_error(access, captured.status())});
                 }
                 if (captured.value().original != TcpDescriptionKind::retained_tcp)
                 {
@@ -2144,8 +2135,7 @@ public:
                 const auto first = first_argument(saved_frame, access);
                 if (!first)
                 {
-                    auto encoded = mapped_error(access, first.status());
-                    return encoded ? publish(kernel, access, {0, encoded.value()}) : encoded.status();
+                    return publish(kernel, access, {0, mapped_error(access, first.status())});
                 }
                 original_fd = static_cast<i32>(static_cast<u32>(first.value()));
                 if (!access.live())
@@ -2160,8 +2150,7 @@ public:
                 auto selected = original.acquire(*current, original_fd);
                 if (!selected)
                 {
-                    auto encoded = mapped_error(access, selected.status());
-                    return encoded ? publish(kernel, access, {0, encoded.value()}) : encoded.status();
+                    return publish(kernel, access, {0, mapped_error(access, selected.status())});
                 }
                 if (selected.value() != TcpDescriptionKind::retained_tcp)
                 {
@@ -2173,8 +2162,7 @@ public:
                             auto request = decode(saved_frame, access);
                             if (!request)
                             {
-                                auto encoded = mapped_error(access, request.status());
-                                return encoded ? publish(kernel, access, {0, encoded.value()}) : encoded.status();
+                                return publish(kernel, access, {0, mapped_error(access, request.status())});
                             }
                             auto result = access.operation() == Call::getsockopt
                                               ? udp_option(kernel, access, request.value(), udp)
@@ -2205,8 +2193,7 @@ public:
             auto request = decode(saved_frame, access);
             if (!request)
             {
-                auto encoded = mapped_error(access, request.status());
-                return encoded ? publish(kernel, access, {0, encoded.value()}) : encoded.status();
+                return publish(kernel, access, {0, mapped_error(access, request.status())});
             }
             auto result = execute(kernel, pid, access, original, request.value());
             const bool raises =
@@ -2388,20 +2375,15 @@ private:
         return request;
     }
 
-    static Result<u32> mapped_error(const Access& access, Status status)
+    static u32 mapped_error(const Access& access, Status status)
     {
         if (access.linux_personality())
         {
-            auto value = net::LinuxTcpStreamAdapter<lu::configured_native_profile()>::error_number(status.code());
-            if (value)
-            {
-                return *value;
-            }
-            return Status::unsupported("TCP status has no exact target errno mapping");
+            return net::LinuxTcpStreamAdapter<lu::configured_native_profile()>::error_number(status.code());
         }
         if (status.code() == StatusCode::unsupported)
         {
-            return u32{95};
+            return 95;
         }
         return static_cast<u32>(syscall::ErrnoMapper::errno_for(status));
     }
@@ -2426,8 +2408,7 @@ private:
         {
             return lu::Return{result.value(), 0};
         }
-        auto number = mapped_error(access, result.status());
-        return number ? Result<lu::Return>{lu::Return{0, number.value()}} : Result<lu::Return>{number.status()};
+        return lu::Return{0, mapped_error(access, result.status())};
     }
 
     // The record a TCP name call reports: the profile's sockaddr_in or

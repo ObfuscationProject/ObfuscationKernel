@@ -249,7 +249,9 @@ Status native_module_copy_to_user(const ModuleCall& call, uptr destination, cons
 // One naturally aligned value of 1, 2, 4 or 8 bytes (get_user / put_user).
 Status native_module_get_user(const ModuleCall& call, uptr source, void* value, usize size);
 Status native_module_put_user(const ModuleCall& call, uptr destination, const void* value, usize size);
-// Whether [address, address + size) lies in the caller's user range (access_ok).
+// Whether the caller may access [address, address + size) now (access_ok). Like
+// the copies it first brings in pages the caller has not written yet, so it may
+// wait and no spin lock may be held.
 [[nodiscard]] bool native_module_user_range(const ModuleCall& call, uptr address, usize size, bool write);
 
 // ---- Row 14: anonymous files ------------------------------------------------

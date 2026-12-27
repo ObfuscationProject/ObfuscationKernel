@@ -68,8 +68,9 @@ struct PageMapping
 // Contiguous records in strictly ascending virtual-address order. A backend
 // may retain the view while the address space it created from it exists: the
 // owner neither moves nor edits published records, except one record at a time
-// through remap(). Zero-flag records retain backing for PROT_NONE but must not
-// acquire a user translation.
+// through remap(), and gives the space other records through update_space().
+// Zero-flag records retain backing for PROT_NONE but must not acquire a user
+// translation.
 struct MappingView
 {
     const PageMapping* records{};
@@ -260,12 +261,20 @@ Status remap(const AddressSpace& space, const PageMapping& mapping);
 // Records without access (PROT_NONE) are skipped; every other one needs its
 // translation. The same writer contract as remap().
 Status protect(const AddressSpace& space, MappingView mappings);
+// Moves a live space from the directory `previous`, which describes it now, to
+// `next`: pages may appear, go, or change frame or access, and the handle stays
+// valid. Only translations whose record differs are touched. A backend that
+// keeps a view keeps `next` from here on. The same writer contract as remap():
+// on return no CPU or window uses a translation `next` does not describe, so
+// the caller may free what only `previous` reached. A refusal (a leaf table
+// that could not be had, an inadmissible record) changes nothing. The changed
+// pages hold no driver-backed translation.
+Status update_space(const AddressSpace& space, MappingView previous, MappingView next);
 
 // Driver-backed user pages (GPU plan K2 row 15, docs/modules/module-files.md):
 // translations that no record describes, for frames a native module supplies
 // when a process touches a page of a module file mapping. A space built from
-// records (create_space) holds none, so a replacement drops them and the next
-// access faults again.
+// records (create_space) holds none; update_space() leaves them alone.
 //
 // insert_device_page() installs the translation of one page that has none
 // (`page.flags` nonzero, `page.attribute` from device_page_attribute; the

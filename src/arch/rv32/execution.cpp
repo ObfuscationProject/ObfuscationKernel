@@ -330,6 +330,78 @@ static u32* leaf_slot(Table& root, uptr address, usize* leaves)
     return &reinterpret_cast<Table*>((directory_entry >> 10) << 12)->entries[(address >> 12) & 1023u];
 }
 
+// Pages that appear, go or change (execution.hpp). One CPU
+// runs this profile and native entry executes sfence.vma.
+Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
+{
+    auto* stored = lookup(space);
+    if (stored == nullptr)
+    {
+        return Status::invalid_argument("stale native address space");
+    }
+    if (entering)
+    {
+        return Status::busy("cannot update an executing address space");
+    }
+
+    struct Tables
+    {
+        Space& value;
+        StagedTables<Table> staged{};
+
+        void install(usize index, Table* table)
+        {
+            value.root->entries[index] = table_entry(*table);
+            ++value.leaves;
+        }
+
+        Status prepare(const PageMapping& page, bool described)
+        {
+            if (!admissible(page))
+            {
+                return Status::invalid_argument("invalid Sv32 user mapping");
+            }
+            if (page.flags == 0)
+            {
+                return {}; // PROT_NONE has no user translation.
+            }
+            const auto* entry = leaf_slot(*value.root, page.virtual_address, nullptr);
+            if (!entry)
+            {
+                return staged.stage(page.virtual_address >> 22, allocate_table);
+            }
+            return !described && *entry ? Status::already_exists("user page has a translation no record describes")
+                                        : Status{};
+        }
+
+        void write(const PageMapping& page)
+        {
+            *leaf_slot(*value.root, page.virtual_address, nullptr) = leaf_entry(page);
+        }
+
+        void clear(uptr address)
+        {
+            *leaf_slot(*value.root, address, nullptr) = 0;
+        }
+
+        void settle()
+        {
+        }
+
+        void publish()
+        {
+        }
+    };
+
+    auto status = update_tables(previous, next, Tables{*stored});
+    if (status)
+    {
+        stored->mappings = next;
+        asm volatile("fence rw,rw\nfence.i" ::: "memory");
+    }
+    return status;
+}
+
 static void clear_device_leaf(const DevicePageCache<device_page_cache_entries>::Entry& entry)
 {
     if (auto* leaf = leaf_slot(*reinterpret_cast<Table*>(entry.key), entry.page.virtual_address, nullptr))

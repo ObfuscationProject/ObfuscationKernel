@@ -35,7 +35,10 @@ per-CPU ASIDs (`docs/modules/smp.md`). Each address space owns a level-1
 root, a level-2 directory and one level-3 table per populated 2 MiB, all
 allocated from the runtime's table storage and released with the space; the
 slot table is fixed (`fixed_space_slots`) and its storage never moves, so the
-entry path looks a space up under `spaces_lock` without the kernel lock.
+entry path validates a space inside its user window without taking a lock.
+Walkers use acquire loads for newly linked tables. A write-to-execute switch
+clears the leaf and drains old writers before cleaning the page and broadcasting
+the instruction-cache invalidation. Only then is the executable leaf installed.
 Application backing pages belong to the caller; the backend owns page tables
 only.
 Every root also links the kernel mapping window (`0x80000000`, 64 MiB of
