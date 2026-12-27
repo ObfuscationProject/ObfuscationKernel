@@ -116,14 +116,15 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 ## Window service changes in ABI103
 
 - `ok/display/device.hpp` adds protected nonvirtual `InputDevice::report_loss()`
-  and a private flag. This changes the base layout. The poll signature,
-  driver vtable and `ok.input.device.v1` name stay the same.
+  and a private flag. Drivers publish `ok.input.device.v2` and fill
+  `std::span<InputSample>` in `poll` so each record carries its wake origin.
 - `ok/display/seat.hpp` changes the seat layout and the kernel's
   `InputTaker` callbacks for device loss, retirement masks and actual blanking.
   `finish_input()` collects wakes after a handover. `Seat::retire` reports
   scanout and input errors separately.
   `revocation_pending(pid, display)` replaces `revoked()` and
-  `retirement_pending()` replaces `blank_pending()`.
+  `retirement_pending()` replaces `blank_pending()` and includes any
+  mapping revocation the input taker still has to finish.
 - `ok/window/service.hpp` changes the service and desktop state and splits
   scene capture from copy completion. Each serial tracks delivery, completion
   and black substitutes. These changes keep the ABI102 window records

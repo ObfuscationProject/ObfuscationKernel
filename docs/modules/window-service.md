@@ -228,6 +228,10 @@ Its second value is 1 if the kernel actually blanked an active display for
 the lock, including on a retirement retry. With no display to blank it is 0.
 A confirmed blank suffices even if deactivation is still pending.
 
+A busy mapping revocation keeps the seat service due even with no holder
+and all devices idle. Until the retry succeeds the service keeps the old
+picture pinned, redirects faults to the zero page and withholds the wake.
+
 ## Limits and memory
 
 The native GUI in ObfuscationOS (`lib/gui/native/window.c` and `window.h`)
@@ -309,9 +313,9 @@ only while allocated.
 | Module mappings (`ok/user/module_mappings.hpp`) | 1,784 B fixed, including 69 directory entries × 24 B with owner and UID summaries. Up to 69 shared pages (276 KiB), each holding 64 areas of 64 B. A pending batch of 16 calls and eight roots is 472 B. A zap collects eight distinct roots in 96 B. More roots select one quiescence of all CPU windows. Commit indexes the pinned slot directly. |
 | Translation cache (`ok/arch/execution_spaces.hpp`) | Where used, 256 × 32 B plus counters = 8,208 B. Eviction causes a refault and frees no area. |
 | Module files (`ok/fs/module_file_table.hpp`) | 256 kernel and 128 module slots × 72 B = 27,648 B. One window node uses one of 16 node records (80 B each) and one of eight regions (120 B each). |
-| Scheduler (`ok/sched/resources.hpp`, `scheduler.hpp`) | 64 process slots × 19,680 B. Each descriptor table has 64 × 32 B = 2,048 B. The 512 shared open descriptions use 512 × 336 B = 172,032 B. The ordinary VM area limit does not count module mappings. |
-| Optional descriptor events (`ok/sched/desktop_objects.hpp`) | 16 epolls × 2,064 B including 64 registrations each, 32 eventfds × 24 B, 64 timerfds × 48 B and 16 signalfds × 24 B. Native windows require none of these. |
-| Seat (`ok/display/seat.hpp`) | Eight input queues of 512 × 16 B = 65,536 B total. Four displays each have 16 flips × 16 B and 16 events × 32 B. The 16 display buffers use 72 B each plus up to 8,294,400 B of pixels each. These are scanout buffers. The 64 revocation records use 24 B each. Input drains in batches of 16, up to 16 batches per device per pass. |
+| Scheduler (`ok/sched/resources.hpp`, `scheduler.hpp`) | 1,024 stable process slots. Live processes allocate their control blocks and owner rows on demand. The default descriptor limit is 64. The shared table has 4,096 descriptions in groups of eight, including 64 reserved system descriptions. The ordinary VM area limit does not count module mappings. |
+| Optional descriptor events (`ok/sched/desktop_objects.hpp`) | 16 epolls with paged registrations (64 per set by default), 32 eventfds × 24 B, 64 timerfds × 48 B and 16 signalfds × 24 B. Native windows require none of these. |
+| Seat (`ok/display/seat.hpp`) | Eight input queues of 512 × 16 B = 65,536 B total. Four displays each have 16 flips × 16 B and 16 events × 32 B. The 16 display buffers use 72 B each plus up to 8,294,400 B of pixels each. These are scanout buffers. The 1,024 revocation records use 24 B each. Input drains in batches of 16, up to 16 batches per device per pass. |
 | ObfuscationOS window compositor | 256 scene answers × 336 B, two scenes of 256 × 336 B items, 256 × 40 B picture entries and 256 × 40 B title entries plus masks. Damage merges at 24 rectangles (408 B including bounds and count). |
 | Rescue GUI (`ok/gui`) | Separate from the native node. 12 surfaces × 518,488 B including 480 × 270 × 4 B of pixels each, one 518,400 B frame and one pending 20 B event. Eight shared buffers × 4,120 B including 4,096 B of data each. Clipboard text has 256 B of room. |
 | Rescue diagnostics (`ok/core/kernel.hpp`, `ok/apps/shell.hpp`) | Four vectors of 12 entries each. The shell window, file manager, task manager and close attempt records take 4,536, 176, 3,440 and 6 B respectively, excluding vector counts and padding. |

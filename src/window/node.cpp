@@ -932,6 +932,11 @@ public:
         return revoking ? 0 : service.cover(nanoseconds);
     }
 
+    bool retirement_pending() const override
+    {
+        return retry_;
+    }
+
     void retirement_blanked(u32 displays) override
     {
         if (retry_)

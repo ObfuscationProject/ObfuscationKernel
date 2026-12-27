@@ -68,6 +68,12 @@ public:
     // Each bit names a scanout still awaiting its retirement blank.
     virtual void seat_lost(u32 pending, bool blanked) = 0;
     virtual void retirement_blanked(u32 displays) = 0;
+
+    virtual bool retirement_pending() const
+    {
+        return false;
+    }
+
     virtual void input_lost(u32 device, u64 now_ns) = 0;
     // The absolute x and y ranges are empty for a device without them.
     // False leaves this batch in the raw queue.
@@ -446,7 +452,8 @@ public:
                 return true;
             }
         }
-        return false;
+        // A compositor view can still be mapped after every device stopped.
+        return taker_ && taker_->retirement_pending();
     }
 
     void set_input_taker(InputTaker& taker)

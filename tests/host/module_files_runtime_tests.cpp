@@ -709,8 +709,23 @@ void window_waits(Kernel& kernel)
     auto& posix = kernel.posix();
     const auto context = kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096});
     auto manager = scheduler.create_user_process("manager", context);
+    CHECK(manager);
+    std::array<sched::ProcessId, sched::max_processes> peers{};
+    usize count = 0;
     auto client = scheduler.create_user_process("client", context);
-    CHECK(manager && client && posix.activate(manager.value()));
+    CHECK(client);
+    while (scheduler.process_count() < sched::max_processes)
+    {
+        auto next = scheduler.create_user_process("peer", context);
+        CHECK(next);
+        if (scheduler.find(next.value())->process_slot() == sched::max_processes - 1)
+        {
+            std::swap(client, next);
+        }
+        peers[count++] = next.value();
+    }
+    CHECK(scheduler.find(client.value())->process_slot() == sched::max_processes - 1);
+    CHECK(posix.activate(manager.value()));
     pid = manager.value();
     scheduler.find(pid)->set_credentials(user::root_credentials());
     auto control = posix.open("/dev/windows", posix::o_RDWR);
@@ -789,6 +804,11 @@ void window_waits(Kernel& kernel)
     native::finish(kernel, pid, 0);
     CHECK(posix.activate(client.value()));
     native::finish(kernel, client.value(), 0);
+    while (count)
+    {
+        const auto peer = peers[--count];
+        CHECK(scheduler.exit_process(peer, 0) && scheduler.reap_process(peer));
+    }
     CHECK(native::runtime_status() && fs::kernel_module_files.statistics().files == 0);
     std::puts("PASS hosted windows: task slots, poll with child events, epoll, close during wait and exit");
 }

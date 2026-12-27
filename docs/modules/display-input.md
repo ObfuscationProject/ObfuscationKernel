@@ -181,7 +181,9 @@ the failed step until the driver confirms it. A new owner can use every other
 display. On the affected display `EAGAIN` precedes activation, copies, flushes,
 presentation accounting and events. The global rescue hook waits until all
 scanouts are idle. A failed input deactivation is retried independently,
-even without a holder. A successor can use other devices immediately.
+even without a holder. A busy compositor mapping revocation also keeps
+service due until every affected address space has quiesced. A successor
+can use other devices immediately.
 The affected input resumes after deactivation, activation and backlog
 discard. At exit the runtime logs `OK_SEAT_BLANK_RETRY` for a scanout or
 `OK_SEAT_INPUT_RETRY` for an input device and continues. A buffer storage

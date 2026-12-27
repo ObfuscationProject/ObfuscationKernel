@@ -3357,7 +3357,11 @@ void through_the_seat(Machine& machine)
     CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0);
     const auto* content = static_cast<Connection*>(program.file->private_data)->windows->content;
     CHECK(content->held && !manager.poll());
-    CHECK(!seat.service(4) && !content->held && compositor.poll() == module_poll_hup);
+    CHECK(!seat.holder() && seat.retirement_pending());
+    defer_zap = true;
+    CHECK(!seat.service(4) && seat.retirement_pending() && content->held && !manager.poll());
+    CHECK(!seat.service(5) && !content->held && compositor.poll() == module_poll_hup);
+    CHECK(!seat.retirement_pending());
     CHECK(compositor.read(events, sizeof(events)) == -OK_ENXIO);
     CHECK(manager.read(events, sizeof(events)) == sizeof(events[0]) && events[0].values[1] == 1);
     CHECK(manager.number(OK_WINDOW_IOC_UNLOCK, user) == 0 && manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, user) == 0);
