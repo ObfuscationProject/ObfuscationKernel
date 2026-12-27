@@ -2268,6 +2268,18 @@ Result<uptr> native_mmap(
     {
         return Status::no_memory("native process page capacity exceeded");
     }
+    if (disk_mapping && writable)
+    {
+        if (auto status = fs::mapped::provider->check_write(*source, offset, size); !status)
+        {
+            if ((protection & posix::prot_WRITE) || status.code() != StatusCode::unsupported)
+            {
+                return status;
+            }
+            // A read-only alias cannot gain unsupported writes through mprotect.
+            writable = false;
+        }
+    }
     // MAP_FIXED replaces module file mappings in the range as well.
     if (fixed)
     {

@@ -13,6 +13,10 @@ public:
     bool fail{};
     usize flushes{};
     usize descriptor_reads{};
+    u64 descriptor_sector{8};
+    bool pending_recovery{};
+    bool recovery{};
+    bool fail_recovery{};
     sched::ProcessResources* owner{};
     fs::Node* node{};
     uptr address{};
@@ -24,7 +28,7 @@ public:
 
     Status read_blocks(u64 first, std::span<std::byte> data) override
     {
-        descriptor_reads += first == 8; // Group descriptors on the 4 KiB image.
+        descriptor_reads += first == descriptor_sector;
         CHECK(!std::fseek(image, first * 512, SEEK_SET));
         CHECK(std::fread(data.data(), 1, data.size(), image) == data.size());
         return {};
@@ -32,6 +36,14 @@ public:
 
     Status write_blocks(u64 first, std::span<const std::byte> data) override
     {
+        if (first == 2 && data.size() == 1024)
+        {
+            pending_recovery = (std::to_integer<u8>(data[96]) & 4) != 0;
+            if (pending_recovery && fail_recovery)
+            {
+                return Status::io_error("injected recovery flag failure");
+            }
+        }
         if (fail)
         {
             return Status::io_error("injected mapped write failure");
@@ -59,6 +71,7 @@ public:
     {
         ++flushes;
         CHECK(!std::fflush(image));
+        recovery = pending_recovery;
         return {};
     }
 };
@@ -217,6 +230,52 @@ int main(int argc, char** argv)
     auto shared = [&](fs::Node* file, usize offset, usize length, u8 access, bool writable)
     { return native::native_mmap(r, 0, length, access, posix::map_SHARED, 3, offset, file, 0, {}, writable); };
     const auto initial = mock::used_frames();
+    const std::string_view mode = argc == 3 ? argv[2] : "";
+    if (mode == "admission" || mode == "unsupported")
+    {
+        for (auto name : {"unwritten", "noatime"})
+        {
+            auto* foreign = root->lookup_child_retained(name).value();
+            if (mode == "admission")
+            {
+                const auto read = shared(foreign, 0, size, 1, true);
+                CHECK(read);
+                CHECK(shared(foreign, 0, size, 3, true).status().code() == StatusCode::unsupported);
+                CHECK(native::native_mprotect(r, read.value(), size, 3).code() == StatusCode::denied);
+                CHECK(native::native_munmap(r, read.value(), size));
+                if (std::string_view(name) == "unwritten")
+                {
+                    // The next page is a hole outside the unwritten extent.
+                    const auto hole = shared(foreign, size, size, 3, true);
+                    CHECK(hole && native::native_munmap(r, hole.value(), size));
+                }
+            }
+            else
+            {
+                // Model a page admitted before the writer discovered the limitation.
+                const fs::mapped::Hold hold;
+                auto* file = native::disk::open(*foreign).value();
+                native::disk::mark(*native::disk::obtain(*file, 0).value());
+                CHECK(foreign->sync().code() == StatusCode::unsupported && file->dirty);
+            }
+            CHECK(foreign->release());
+        }
+        native::release_address_space(r);
+        bool lost{};
+        CHECK(native::shutdown_mapped_files(lost));
+        CHECK(lost == (mode == "unsupported") && !mock::used_frames());
+        if (lost)
+        {
+            CHECK(console.find("OK_STORAGE_LOST file=\"unwritten\"") != std::string::npos);
+            CHECK(console.find("OK_STORAGE_LOST file=\"noatime\"") != std::string::npos);
+        }
+        const std::byte byte{1};
+        CHECK(node->write(0, {&byte, 1}) && node->sync());
+        CHECK(node->release() && linked->release() && vfs.detach(mount.value()) && volume.freeze_clean());
+        CHECK(volume.durable_report().data_lost == lost && !smp::lock_violation_count(smp::current_cpu()));
+        CHECK(!std::fclose(device.image));
+        return 0;
+    }
     CHECK(shared(node, 0, size, 3, false).status().code() == StatusCode::denied);
     r.limits.address_space.current = initial * size;
     CHECK(shared(node, 0, size, 1, true).status().code() == StatusCode::no_memory);
@@ -303,7 +362,7 @@ int main(int argc, char** argv)
     if (argc == 3 && std::string_view(argv[2]) == "recovery-flag")
     {
         // Model a later file's barrier after shutdown has reported a loss.
-        fs::mapped::provider->data_lost(*pressure);
+        CHECK(fs::mapped::provider->data_lost(*pressure));
         CHECK(node->sync());
         native::release_address_space(r);
         CHECK(pressure->release() && linked->release() && node->release() && vfs.detach(mount.value()));
@@ -313,6 +372,60 @@ int main(int argc, char** argv)
     CHECK(pressure->release() && root->remove("pressure", false));
     CHECK(linked->read(size + 1, 1).value().data[0] == std::byte{42});
     bool lost{};
+    if (mode == "near-full" || mode == "last-loss" || mode == "flag-failure")
+    {
+        const auto block = node->filesystem_statistics().value().block_size;
+        device.descriptor_sector = block == 4096 ? 8 : 4;
+        if (block == size)
+        {
+            // The mapped hole will need a fifth extent and a tree block.
+            const std::byte byte{1};
+            for (usize i = 0; i < 4; ++i)
+            {
+                CHECK(node->write((4 + 2 * i) * size, {&byte, 1}));
+            }
+        }
+        auto* other = root->create_child_retained("other", {}).value();
+        const auto end = fill(*other, 0);
+        CHECK(other->sync());
+        const auto left = block == 1024 ? 3u : 1u;
+        const auto free = node->filesystem_statistics().value().free_blocks;
+        CHECK(free <= left && other->truncate(end - (left - free) * block) && other->sync());
+        CHECK(node->filesystem_statistics().value().free_blocks == left);
+        CHECK(node->sync().code() == StatusCode::no_space);
+        if (mode == "near-full")
+        {
+            for (usize pass = 1; pass <= 3; ++pass)
+            {
+                device.descriptor_reads = 0;
+                CHECK(volume.commit_due(pass) && native::disk::find(*node)->dirty);
+                CHECK(device.descriptor_reads < 16); // Less than half the groups.
+            }
+        }
+        native::release_address_space(r);
+        CHECK(node->release() && linked->release() && other->release());
+        device.fail_recovery = mode == "flag-failure";
+        if (device.fail_recovery)
+        {
+            CHECK(native::shutdown_mapped_files(lost).code() == StatusCode::io_error);
+            CHECK(!lost && console.empty() && mock::used_frames());
+            CHECK(volume.freeze_clean().code() == StatusCode::io_error);
+            // The fixture must release the frame that shutdown refused to drop.
+            const fs::mapped::Hold hold;
+            auto* file = native::disk::find(*node);
+            CHECK(file && file->dirty);
+            native::disk::drop_dirty(*file);
+            CHECK(native::disk::reclaim(*file, true));
+        }
+        else
+        {
+            CHECK(native::shutdown_mapped_files(lost) && lost && !mock::used_frames());
+            CHECK(volume.durable_report().data_lost && device.recovery);
+            CHECK(volume.freeze_clean().code() == StatusCode::busy && device.recovery);
+        }
+        CHECK(!std::fclose(device.image));
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[2]) == "reclaim")
     {
         auto* temp = root->create_child_retained("temp", {}).value();
@@ -464,7 +577,8 @@ int main(int argc, char** argv)
                 }
                 return sole;
             },
-            provider->data_lost
+            provider->data_lost,
+            provider->check_write
         };
         fs::mapped::provider = &race;
         CHECK(volume.commit_due(3));

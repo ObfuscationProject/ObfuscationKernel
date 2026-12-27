@@ -263,8 +263,7 @@ struct Ext4DurableReport
     u32 staged_blocks{0}; // Blocks in the running, uncommitted batch.
     bool write_back{false};
     bool frozen{false}; // freeze_clean() ended the mount: later writes fail.
-    // Shutdown dropped mapped data that found no space. The volume is then
-    // frozen without a clean mark: needs_recovery stays set.
+    // Shutdown dropped mapped data. Later barriers must keep needs_recovery set.
     bool data_lost{false};
 };
 
@@ -363,7 +362,8 @@ private:
     Status expose_locked();
     // mapped::Provider (src/fs/mapped_file.hpp): only ext4 nodes are mapped.
     static bool sole_reference(const Node& node);
-    static u32 mapped_data_lost(Node& node);
+    static Result<u32> mapped_data_lost(Node& node);
+    static Status check_mapping_write(Node& node, usize offset, usize size);
     Ext4FileSystem* fs_{nullptr};
     u32 ino_{0};
     u32 references_{0};
@@ -537,7 +537,7 @@ private:
     Result<Inode> inode(u32 ino) const;
     Status save_inode(u32 ino, const Inode& data);
     // A nonzero owner verifies extent block checksums with its inode seed.
-    Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0) const;
+    Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0, bool writing = false) const;
     Status append(Inode& inode, u32 logical, u32 physical);
 
     // Durable profile (src/fs/ext4_journal.cpp, ext4_extent_tree.cpp, ext4_htree.cpp).
@@ -772,7 +772,10 @@ private:
     u32 batch_operations_{1}, batch_seconds_{0}, batch_pending_{0}, batch_freed_{0};
     u64 batch_started_ns_{0}, clock_ns_{0};
     bool batch_clock_{false}, clock_known_{false};
-    bool blocks_exhausted_{false}, undo_allocated_{false};
+    // A failed scan counts the remaining blocks once undo returns its allocations.
+    bool blocks_counted_{false};
+    u32 blocks_left_{0}, undo_allocated_{0};
+    std::array<u16, 8> block_groups_{};
     memory::MemoryManager* cache_memory_{nullptr};
     memory::ChargeAccount cache_account_{};
     MountedRootRetentionDomain root_retention_{};

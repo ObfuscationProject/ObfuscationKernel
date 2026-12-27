@@ -762,7 +762,7 @@ Status Ext4FileSystem::set_recovery_flag(bool on)
 
 void Ext4FileSystem::journal_abort()
 {
-    blocks_exhausted_ = false;
+    blocks_counted_ = false;
     transaction_count_ = 0;
     undo_count_ = undo_base_ = 0;
     undo_overflow_ = false;
@@ -773,7 +773,7 @@ void Ext4FileSystem::journal_abort()
 
 void Ext4FileSystem::undo_begin()
 {
-    undo_allocated_ = false;
+    undo_allocated_ = 0;
     undo_count_ = 0;
     undo_base_ = transaction_count_;
     undo_overflow_ = false;
@@ -794,7 +794,7 @@ void Ext4FileSystem::undo_checkpoint()
         return;
     }
     undo_mutated_ = true;
-    undo_allocated_ = false;
+    undo_allocated_ = 0;
     undo_count_ = 0;
     undo_base_ = transaction_count_;
     undo_overflow_ = false;
@@ -858,9 +858,9 @@ void Ext4FileSystem::undo_abort()
     if (undo_count_ || transaction_count_ > undo_base_)
     {
         // A partial page may have taken the last block before failing.
-        if (undo_allocated_)
+        if (blocks_counted_)
         {
-            blocks_exhausted_ = false;
+            blocks_left_ += undo_allocated_;
         }
         ++report_.aborted_operations;
     }
@@ -1012,11 +1012,11 @@ Status Ext4FileSystem::journal_commit()
         ++live;
     }
     transaction_count_ = live;
-    undo_allocated_ = false;
+    undo_allocated_ = 0;
     if (batch_freed_)
     {
         // Blocks still owned on disk become reusable after this commit.
-        blocks_exhausted_ = false;
+        blocks_counted_ = false;
     }
     if (!transaction_count_)
     {

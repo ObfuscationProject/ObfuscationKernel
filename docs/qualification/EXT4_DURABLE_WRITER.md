@@ -163,8 +163,9 @@ log and final device FLUSH, so nothing it covers is written after its last
 FLUSH. A read-only durable mount and the non-journalled writer refuse it with
 EOPNOTSUPP without a write (`fs::Node::sync_persistent`: an ordinary sync is
 never turned into persistent-storage admission). `freeze_clean()` does the same once no root reference is
-held and then refuses writes; it is the shutdown seal. If shutdown gave up
-mapped data for lack of space it leaves `needs_recovery` set
+held and then refuses writes. If shutdown gives up mapped data for lack of
+space or an unsupported write, ext4 flushes `needs_recovery` before the
+pages are dropped. The shutdown seal leaves that flag set
 ([mapped file I/O](../modules/ext4-storage.md#mapped-file-io)). Mount replays when `needs_recovery` is set (writable mounts only;
 a read-only mount refuses), wipes a stale log otherwise, then reclaims the
 orphan list, each orphan in its own transaction.

@@ -138,6 +138,15 @@ mapped frame before releasing the gate, including append and a prefix
 completed before an error. Cache eviction and refill therefore cannot
 expose an older disk copy. Unmapped offsets always use the storage cache.
 
+For writable MAP_SHARED, ext4 checks the inode and the page-rounded
+range up to EOF at mmap time. The durable writer accepts plain extent
+inodes and supported inline data. It rejects extra extent inode flags
+such as noatime (`chattr +A`) and writes into unwritten extents such as
+preallocation from `fallocate`. A sparse hole can be allocated normally.
+A read-only mapping of an unsupported range cannot gain write access
+through mprotect. Admission reserves no space and cannot predict later
+changes to the file or failures during inline conversion.
+
 The VM writes dirty pages through Ext4Node::write, clipped to the current
 size. This uses the ordinary allocation, undo, journal and ordered data
 paths. The provider skips copying this write back over a concurrent mapped
@@ -155,31 +164,33 @@ three are gone it discards the dirty data and saved error. A failed final
 node release consumes the reference and remains a provider failure.
 
 After a full scan finds no allocatable block, the durable allocator
-returns ENOSPC without rereading group descriptors on each retry.
-Inode allocation and writes to existing blocks still proceed. The
-provider forgets this result when space can return.
+remembers a count of zero. Each block restored by rollback adds one
+to the count. Retries start in the groups of the last allocations,
+in reverse order, and decrement the count on success. At zero the
+allocator returns ENOSPC without reading another group descriptor.
+This covers partial pages and extent tree growth. Inode allocation
+and writes to existing blocks still proceed.
 
 - All explicit block frees go through `free_number`. `extent_truncate`
   frees data and tree blocks on shrink and orphan reclamation.
   `release_inode` also handles long symlinks and calls `attribute_release`
   for external attribute blocks, freed on their last reference.
   `create_symlink_active` can return a block on rollback. A block
-  allocated in this batch can be reused at once.
+  allocated in this batch can be reused at once, so a free invalidates
+  the count.
 - `journal_commit` releases blocks freed in the batch that were still
   owned on disk. A commit without frees preserves the result.
-- `undo_abort` can return allocations from a failed operation, including
-  a partially allocated page. `journal_abort` and `mount_active` also
-  reset the result.
+- `journal_abort` and `mount_active` reset the count to unknown.
 
 fsync, fdatasync and persistent sync transfer mapped changes for the
 named node only. Hard links share one node. msync selects each file
 in the range once and completes all selected syncs. Filesystem sync,
 detach and freeze_clean visit the whole mount. All run the mount's
 durability barrier even after a transfer error. Within one file's write
-pass, any other error takes precedence over ENOSPC. A failed file
-barrier also takes precedence over ENOSPC. This commits other staged
-data even when a sparse page needs space the volume lacks. Device
-failures still quarantine the mount.
+pass, other errors take precedence over both ENOSPC and unsupported
+writes. A failed file barrier also takes precedence over either. Other
+staged data can commit even when a sparse page needs space the volume
+lacks. Device failures still quarantine the mount.
 
 The first pending background, retirement or mount-wide transfer error
 stays with the file until its next explicit file sync, even if a retry
@@ -195,29 +206,32 @@ example after space is freed and write-back succeeds.
 Detach and freeze_clean refuse live mappings, pins and unwritten pages
 while the system runs: the caller can free space and try again.
 
-Shutdown does not let a full volume keep the machine on. After userland
-retires, shutdown first releases unlinked files with no other references
-so their blocks can satisfy the final retry. It gives up pages only if
-the remaining writes failed solely for lack of space. Any other write
-error keeps the failed pages and holds shutdown, even if the provider
-has not quarantined the mount. Each file that lost data gets one line.
+After userland retires, shutdown first releases unlinked files with no
+other references so their blocks can satisfy the final retry. It gives
+up pages only when all remaining write failures for that file are
+`no_space` or `unsupported`. Any other error keeps the failed pages
+and holds shutdown, even on an otherwise healthy mount. Each file that
+lost data gets one line.
 
     OK_STORAGE_LOST file="db" inode=12 bytes=4103 reason=ext4 allocation exhausted
 
 `file` is one name of the file, without its directory (`debugfs -R 'ncheck
 12'` finds the paths), and `bytes` counts the dropped pages up to the end of
-the file. The mount remembers the loss (`Ext4DurableReport::data_lost`).
-Once the mount records a loss, later barriers never clear `needs_recovery`.
-`freeze_clean` commits everything else, explicitly sets the flag and
-refuses later writes. The next mount or e2fsck goes through recovery.
+the file. After the file barrier and before reporting or dropping any
+pages, ext4 sets and flushes `needs_recovery` on the primary superblock.
+Failure to persist it holds shutdown. The mount records the loss in
+`Ext4DurableReport::data_lost`, so later barriers leave the flag set
+even if detach or freeze fails. `freeze_clean` commits everything else,
+sets the flag again and refuses later writes. The next mount or e2fsck goes through recovery.
 The lost ranges read as they did before the stores. The kernel's last
 line says `OK_SHUTDOWN clean=0`. A quarantined mount still refuses the seal.
 
 Run `python3 -B scripts/test_mapped_files.py` and repeat with `--eager`.
 These hosted checks use the VM mock and real ext4 code on 1, 2 and 4 KiB
-block images. The 4 KiB cases count descriptor reads on repeated retries,
-exercise open and unlink, allocation rollback, orphan release and device
-failure, and check recovery by the kernel and e2fsck after shutdown.
+block images. They bound descriptor reads during retries on nearly full
+32-group volumes. The 4 KiB cases also exercise unsupported mappings,
+open and unlink races, orphan release, loss before a refused freeze,
+device failure and recovery by the kernel and e2fsck after shutdown.
 These checks do not exercise guest faults or disk transports.
 
 ## A commit keeps the CPU

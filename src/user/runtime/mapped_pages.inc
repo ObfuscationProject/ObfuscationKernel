@@ -324,8 +324,8 @@ Status flush_file(File& file, Flush mode, bool targeted = false)
         if (auto status = writeback(page); !status)
         {
             mark(page);
-            // A full volume must not hide a failure that holds shutdown.
-            if (result || (result.code() == StatusCode::no_space && status.code() != StatusCode::no_space))
+            // Keep any failure that must hold shutdown.
+            if (result || (fs::mapped::can_drop(result) && !fs::mapped::can_drop(status)))
             {
                 result = status;
             }
@@ -820,7 +820,7 @@ Status shutdown_mapped_files(bool& data_lost)
         file.error = {};
         file.retry_reclaim = true;
         const auto status = disk::sync_node(*file.node);
-        if (!status && status.code() != StatusCode::no_space)
+        if (!status && (!fs::mapped::can_drop(status) || !file.dirty))
         {
             return status;
         }
@@ -829,9 +829,14 @@ Status shutdown_mapped_files(bool& data_lost)
         {
             continue;
         }
-        if (file.dirty && status.code() == StatusCode::no_space)
+        if (!status)
         {
-            disk::report_lost(file, fs::mapped::provider->data_lost(*file.node), status);
+            auto inode = fs::mapped::provider->data_lost(*file.node);
+            if (!inode)
+            {
+                return inode.status();
+            }
+            disk::report_lost(file, inode.value(), status);
             disk::drop_dirty(file);
             data_lost = true;
         }

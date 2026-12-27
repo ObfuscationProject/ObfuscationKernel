@@ -22,7 +22,7 @@ struct SyscallOriginTestAccess
 
 namespace
 {
-// A mapped file on a volume without space, over the provider contract alone.
+// The provider can reject a mapped write after admission.
 class FullNode final : public fs::Node
 {
 public:
@@ -30,6 +30,7 @@ public:
     usize lost{};
     usize size{100};
     usize fail_after{};
+    bool unsupported{};
     fs::FilePageCache cache{};
 
     std::string_view name() const override
@@ -57,7 +58,7 @@ public:
         {
             return Status::io_error("model metadata failure");
         }
-        return Status::no_space("model volume is full");
+        return unsupported ? Status::unsupported("model unsupported write") : Status::no_space("model volume is full");
     }
 
     Status sync() override
@@ -111,7 +112,8 @@ public:
 FullNode full_node;
 constexpr fs::mapped::Provider full_provider{
     [](const fs::Node& node) { return static_cast<const FullNode&>(node).references == 1; },
-    [](fs::Node& node) -> u32 { return ++static_cast<FullNode&>(node).lost + 6; }
+    [](fs::Node& node) -> Result<u32> { return ++static_cast<FullNode&>(node).lost + 6; },
+    [](fs::Node&, usize, usize) { return Status{}; }
 };
 
 void setup(Kernel& kernel)
@@ -250,12 +252,14 @@ void retire(Kernel& kernel, std::string_view mode)
         CHECK(kernel.posix().activate(1));
     }
     const bool mapped = mode.starts_with("mapped");
-    const usize pages = mode == "mapped-mixed" ? 2 : 1;
+    const bool mixed = mode == "mapped-mixed" || mode == "mapped-unsupported-mixed";
+    const usize pages = mixed ? 2 : 1;
     if (mapped)
     {
         fs::mapped::provider = &full_provider;
         mock::spaces_enabled = true;
         auto& resources = kernel.scheduler().find(1)->resources();
+        full_node.unsupported = mode.starts_with("mapped-unsupported");
         full_node.size += (pages - 1) * hw::page_size;
         const auto address = native::
             native_mmap(resources, 0, pages * hw::page_size, 3, posix::map_SHARED, 3, 0, &full_node, 0, {}, true);
@@ -326,9 +330,9 @@ void retire(Kernel& kernel, std::string_view mode)
     {
         CHECK(report.user_pages == pages && full_node.references == 1 && !full_node.lost);
     }
-    if (mode == "mapped-mixed")
+    if (mixed)
     {
-        // The first page still sees ENOSPC. The second must hold the action.
+        // A failure on the second page must hold the action.
         full_node.fail_after = 2;
         CHECK(native::shutdown_verify_drained(kernel).code() == StatusCode::io_error);
         CHECK(native::runtime_status().code() == StatusCode::io_error);

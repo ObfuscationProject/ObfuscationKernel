@@ -687,7 +687,7 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
         undo_active_ = undo_overflow_ = false;
         batch_operations_ = 1;
         batch_seconds_ = batch_pending_ = batch_freed_ = 0;
-        blocks_exhausted_ = false;
+        blocks_counted_ = false;
         batch_clock_ = clock_known_ = false;
         batch_started_ns_ = clock_ns_ = 0;
         cache_memory_ = nullptr;
@@ -1687,7 +1687,7 @@ Status Ext4FileSystem::save_inode(u32 ino, const Inode& data)
     return write_block(block, buffer);
 }
 
-Result<u32> Ext4FileSystem::map(const Inode& node, u32 logical, u32 owner) const
+Result<u32> Ext4FileSystem::map(const Inode& node, u32 logical, u32 owner, bool writing) const
 {
     if (!(r32(node.data() + 32) & extents_flag))
     {
@@ -1729,6 +1729,10 @@ Result<u32> Ext4FileSystem::map(const Inode& node, u32 logical, u32 owner) const
                 {
                     if (count > 32768)
                     {
+                        if (writing)
+                        {
+                            return Status::unsupported("write into an unwritten ext4 extent");
+                        }
                         return u32{0}; // Unwritten extent reads as zeros.
                     }
                     return physical + logical - start;
@@ -2125,12 +2129,15 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
 {
     if (durable())
     {
-        if (!is_inode && blocks_exhausted_)
+        if (!is_inode && blocks_counted_ && !blocks_left_)
         {
             return Status::no_space("ext4 allocation exhausted");
         }
-        for (u32 group = 0; group < groups_; ++group)
+        // Retry the last groups in reverse allocation order, even across a group boundary.
+        const u32 start = !is_inode && blocks_counted_ ? block_groups_[(blocks_left_ - 1) % block_groups_.size()] : 0;
+        for (u32 step = 0; step < groups_; ++step)
         {
+            const u32 group = start + step < groups_ ? start + step : start + step - groups_;
             Block buffer{};
             if (auto status = read_block(descriptor_block(group), buffer); !status.ok())
             {
@@ -2201,13 +2208,19 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
                 {
                     return status;
                 }
-                undo_allocated_ |= !is_inode;
+                if (!is_inode)
+                {
+                    const u32 slot = blocks_counted_ ? --blocks_left_ : undo_allocated_;
+                    block_groups_[slot % block_groups_.size()] = static_cast<u16>(group);
+                    ++undo_allocated_;
+                }
                 return base + bit;
             }
         }
         if (!is_inode)
         {
-            blocks_exhausted_ = true;
+            blocks_counted_ = true;
+            blocks_left_ = 0;
             return Status::no_space("ext4 allocation exhausted");
         }
         return Status::no_memory("ext4 allocation exhausted");
@@ -2310,7 +2323,7 @@ Status Ext4FileSystem::free_number(u32 number, bool is_inode, bool directory)
                 return status;
             }
             // A block allocated in this batch can be reused immediately.
-            blocks_exhausted_ = false;
+            blocks_counted_ = false;
             ++batch_freed_;
         }
         return update_group(group, is_inode, &buffer, 1, directory, bit);
@@ -3456,7 +3469,7 @@ Status Ext4Node::sync()
     const mapped::Hold hold(cache_.bound());
     const auto transfer = cache_.bound() ? mapped::flush(fs_, mapped::Flush::sync, this) : Status{};
     const auto barrier = fs_->operation(this, [&] { return fs_->sync_active(); });
-    return transfer || (!barrier && transfer.code() == StatusCode::no_space) ? barrier : transfer;
+    return transfer || (!barrier && mapped::can_drop(transfer)) ? barrier : transfer;
 }
 
 Status Ext4Node::sync_persistent()
@@ -3528,12 +3541,56 @@ bool Ext4Node::sole_reference(const Node& node)
     return self.references_ == 1;
 }
 
-u32 Ext4Node::mapped_data_lost(Node& node)
+Status Ext4Node::check_mapping_write(Node& node, usize offset, usize size)
 {
-    const auto& self = static_cast<Ext4Node&>(node);
-    smp::ScopedSpinLock guard(self.fs_->identity_lock_);
-    self.fs_->report_.data_lost = true;
-    return self.ino_;
+    auto& self = static_cast<Ext4Node&>(node);
+    auto& fs = *self.fs_;
+    return fs.operation(
+        &self,
+        [&]() -> Status
+        {
+            const auto data = fs.inode(self.ino_);
+            if (!data)
+            {
+                return data.status();
+            }
+            const auto& inode = data.value();
+            if (auto status = fs.writable(inode); !status || fs.is_inline(inode))
+            {
+                return status;
+            }
+            // Write-back includes the whole last page up to EOF.
+            for (usize at = 0; at < size && offset + at < file_size(inode.data()); at += fs.block_size_)
+            {
+                if (auto block = fs.map(inode, static_cast<u32>((offset + at) / fs.block_size_), self.ino_, true);
+                    !block)
+                {
+                    return block.status();
+                }
+            }
+            return {};
+        }
+    );
+}
+
+Result<u32> Ext4Node::mapped_data_lost(Node& node)
+{
+    auto& self = static_cast<Ext4Node&>(node);
+    auto& fs = *self.fs_;
+    return fs.operation(
+        &self,
+        [&]() -> Result<u32>
+        {
+            // The file barrier may have just cleared the on-disk flag.
+            if (auto status = fs.set_recovery_flag(true); !status)
+            {
+                return status;
+            }
+            smp::ScopedSpinLock guard(fs.identity_lock_);
+            fs.report_.data_lost = true;
+            return self.ino_;
+        }
+    );
 }
 
 Status Ext4Node::release()

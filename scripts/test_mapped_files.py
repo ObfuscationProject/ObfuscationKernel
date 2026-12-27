@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
-from test_ext4_durable import BASE, ROOT, SOURCES, debugfs, fsck_clean, mkfs
+from test_ext4_durable import BASE, ROOT, SOURCES, debugfs, fsck_clean, mkfs, run
 
 
 def needs_recovery(image):
@@ -38,7 +38,30 @@ def main():
             subprocess.run([binary, image], check=True)
             fsck_clean(image, f'mapped files/{block_size}')
             print(f'PASS hosted shared file mappings and e2fsck ({block_size})', flush=True)
+            # 32 groups put the last usable blocks well beyond the first descriptor lookup.
+            image = work / f'near-full-{block_size}.img'
+            run(['mke2fs', '-q', '-t', 'ext4', '-b', block_size, '-g', 1024 * 1024 // block_size,
+                 '-I', 256, '-O', BASE + ',dir_index,metadata_csum', '-E', 'lazy_itable_init=0,lazy_journal_init=0',
+                 '-m', 0, image, '32M'])
+            subprocess.run([binary, image, 'near-full'], check=True)
+            if not needs_recovery(image):
+                raise SystemExit('FAIL refused freeze lost the recovery flag')
+            print(f'PASS bounded mapped retries on a nearly full volume ({block_size})', flush=True)
             if block_size == 4096:
+                for mode in ('admission', 'unsupported', 'last-loss', 'flag-failure'):
+                    image = work / f'{mode}.img'
+                    mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
+                    if mode in ('admission', 'unsupported'):
+                        for command in ('write /dev/null unwritten', 'fallocate unwritten 0 0',
+                                        'set_inode_field unwritten size 8192', 'write /dev/null noatime',
+                                        'set_inode_field noatime size 4096', 'set_inode_field noatime flags 0x80080'):
+                            debugfs(image, command, write=True)
+                    subprocess.run([binary, image, mode], check=True)
+                    if mode == 'admission':
+                        fsck_clean(image, mode)
+                    if mode in ('unsupported', 'last-loss') and not needs_recovery(image):
+                        raise SystemExit(f'FAIL {mode} did not persist needs_recovery')
+                    print(f'PASS mapped {mode}', flush=True)
                 image = work / 'enospc.img'
                 mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
                 subprocess.run([binary, image, 'enospc'], check=True)

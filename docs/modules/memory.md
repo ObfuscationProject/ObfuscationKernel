@@ -270,7 +270,11 @@ on regular files, including read-only mappings. Other providers still
 refuse ordinary shared mappings. MAP_PRIVATE keeps its previous eager
 snapshot semantics, including its previous treatment of EOF. A descriptor
 must allow reading. Shared write permission, whether requested at mmap
-or later by mprotect, requires a writable description at mmap.
+or later by mprotect, requires a writable description at mmap. Ext4
+also checks the inode and the range up to EOF before granting write
+authority. Unsupported flags such as noatime on an extent inode and
+ranges containing unwritten extents prevent writable shared mappings.
+A read-only mapping of such a range stays read-only.
 
 The runtime keeps one native frame per retained node and aligned 4 KiB
 offset. Hard links, independent opens and fork share that frame. The

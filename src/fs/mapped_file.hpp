@@ -60,10 +60,16 @@ struct Provider
     bool (*sole_reference)(const Node&);
     // Mapped bytes of this linked file are dropped: no clean seal any more.
     // Returns the inode number for the report.
-    u32 (*data_lost)(Node&);
+    Result<u32> (*data_lost)(Node&);
+    Status (*check_write)(Node&, usize offset, usize size);
 };
 
 inline constinit const Provider* provider{};
+
+inline bool can_drop(Status status)
+{
+    return status.code() == StatusCode::no_space || status.code() == StatusCode::unsupported;
+}
 
 inline Status flush(const void* filesystem, Flush mode, const Node* target = nullptr)
 {

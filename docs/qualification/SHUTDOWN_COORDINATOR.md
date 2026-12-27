@@ -116,12 +116,14 @@ Backend orphan owners and previously contained cleanup errors refuse admission.
 After scheduler resource drainage, the runtime releases unlinked files
 with no other references. It retries the remaining
 [mapped file writes](../modules/ext4-storage.md#mapped-file-io) once and
-runs their barriers before checking shared and page ownership. If only
-ENOSPC remains, the runtime reports the loss (`OK_STORAGE_LOST`) and
-releases those pages. A successful `freeze_clean` ends the mount without
+runs their barriers before checking shared and page ownership. If the
+only remaining failures for a file are ENOSPC or unsupported writes,
+ext4 sets and flushes `needs_recovery` before the runtime reports the
+loss (`OK_STORAGE_LOST`) and releases those pages. Failure to persist
+the flag holds the action. A successful `freeze_clean` ends the mount without
 a clean mark and the kernel prints `OK_SHUTDOWN clean=0 action=...`
-before power dispatch. A different error on any page of the same file holds the
-action even if ENOSPC came first and the mount remains usable.
+before power dispatch. Any other write or barrier error holds the
+action even if ENOSPC or an unsupported write came first.
 Only pages in the mapping index without an alias are released, so a frame
 or pin with any other owner still refuses. A quarantined mount (device or
 metadata I/O error) still fails the seal and holds the power action.

@@ -1086,7 +1086,7 @@ Result<uptr> native_mmap_module(
 void release_address_space(sched::ProcessResources& resources);
 void drain_mapped_files();
 // After userland retired: writes what is left once more, then reports and
-// drops what a full volume still refuses. Other errors hold shutdown.
+// drops pages refused for lack of space or unsupported writes.
 Status shutdown_mapped_files(bool& data_lost);
 
 // Retirement only queues file work under mm. The outer call drains it.
