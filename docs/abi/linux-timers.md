@@ -95,8 +95,8 @@ clock changes. Without a wall sample they contribute no wake target.
 
 ## Limits
 
-- Expiry granularity is the runtime step, so the 100 Hz tick when idle; no
-  one-shot hardware deadline is programmed.
+- Expiry still runs in a runtime step. Idle hardware can wake that step
+  earlier for an armed timer. Running code and interrupt latency can delay it.
 - `ITIMER_VIRTUAL`, `ITIMER_PROF` and timers based on CPU-time clocks
   remain unsupported. Linux `clock_gettime` can read both CPU-time clocks. `CLOCK_BOOTTIME`, `CLOCK_TAI` and the
   alarm clocks are not served, like `clock_gettime`.

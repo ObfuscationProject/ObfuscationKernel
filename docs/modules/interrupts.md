@@ -187,3 +187,19 @@ the queue lock is released. Further arms share that wake. A clock setting
 also forces a new pass for realtime projections. A kick after the final
 check stays pending for the masked wait. Device waits keep their original
 watchdog and line protocol. Secondary idle ticks and user quanta are unchanged.
+
+Idle comparator counts round the remaining duration up. The following
+limits preserve the existing maintenance interval on an empty machine.
+
+| Boot CPU | Idle timer | Maximum per wait |
+| --- | --- | --- |
+| aarch64, arm32 | Physical generic timer | CNTFRQ / 100 |
+| rv64, rv32 | CLINT, split write on RV32 | 100,000 ticks |
+| loongarch64 | TCFG, rounded up to four ticks | Stable frequency / 100 rounded down to four ticks |
+| mips, mips64 | CP0 Compare, calibrated Count rate | 1,000,000 counts (6.25 ms at 160 MHz) |
+| ppc | BookE decrementer | 4,000,000 ticks |
+
+A spurious wake retains the absolute target. A missed Compare write or
+decrementer clear returns idle to normal service. User entry and driver
+waits still retry until the full watchdog is live. Without a clock and
+without a deadline, idle retains the profile's original timer setting.

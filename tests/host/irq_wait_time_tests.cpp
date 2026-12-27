@@ -1,3 +1,5 @@
+#include "arch/mips_common/compare.hpp"
+#include "arch/ppc/decrementer.hpp"
 #include "arch/x86_common/entry_pic.hpp"
 #include "interrupt/console_ring.hpp"
 #include "interrupt/idle_deadline.hpp"
@@ -922,6 +924,74 @@ static void check_console_ring()
     CHECK(!interrupt::take_event(EventSource::console) && quiet_calls == 2);
 }
 
+// An ideal counter with no intervening service time or external interrupts.
+static void check_idle_timer(const char* profile, interrupt::IdleTimer timer, u32 expected)
+{
+    using interrupt::IdleDeadline;
+    constexpr u64 second = time::nanoseconds_per_second;
+    const auto ns = [&](u64 ticks) { return (ticks * second + timer.hz - 1) / timer.hz; };
+    const auto baseline = 120 * timer.hz / timer.maximum;
+    u64 empty = 0;
+    for (u64 at = 0; at < 120 * timer.hz;)
+    {
+        IdleDeadline idle{};
+        const auto ticks = idle.ticks(ns(at), timer);
+        CHECK(ticks == timer.maximum);
+        at += ticks;
+        empty += at <= 120 * timer.hz;
+    }
+    CHECK(empty == baseline);
+    CHECK(IdleDeadline{1000000}.ticks(0, timer) == expected);
+    usize before = 0, after = 0;
+    for (const u64 us : {100, 500, 1000, 2000, 5000, 9000, 10000, 11000, 100000})
+    {
+        const u64 target = us * 1000;
+        const u64 needed = time::duration_ticks(target, timer.hz).value();
+        before += (needed + timer.maximum - 1) / timer.maximum;
+        u64 elapsed = 0;
+        while (elapsed < needed)
+        {
+            IdleDeadline idle{target};
+            const u64 count = idle.ticks(elapsed * second / timer.hz, timer);
+            CHECK(count && count <= timer.maximum && count % timer.quantum == 0);
+            elapsed += count;
+            ++after;
+        }
+        CHECK(elapsed - needed < timer.quantum + 1);
+        CHECK(IdleDeadline{target}.ticks(ns(elapsed), timer) == 0);
+    }
+    CHECK(after == before);
+    std::printf(
+        "%s model: empty 120s %llu -> %llu, sleep wakes %zu -> %zu, 1ms ticks %u -> %u\n",
+        profile,
+        static_cast<unsigned long long>(baseline),
+        static_cast<unsigned long long>(empty),
+        before,
+        after,
+        timer.maximum,
+        expected
+    );
+}
+
+static void check_one_shots()
+{
+    using interrupt::IdleTimer;
+    check_idle_timer("rv64", IdleTimer::clint(), 10000);
+    check_idle_timer("aarch64", IdleTimer::generic(62500000), 62500);
+    check_idle_timer("rv32", IdleTimer::clint(), 10000);
+    check_idle_timer("arm32", IdleTimer::generic(62500000), 62500);
+    check_idle_timer("loongarch64", IdleTimer::stable(100000000), 100000);
+    check_idle_timer("mips", IdleTimer::malta(160000000), 160000);
+    check_idle_timer("mips64", IdleTimer::malta(160000000), 160000);
+    check_idle_timer("ppc", IdleTimer::booke(), 400000);
+    CHECK(arch::mips::compare_ahead(0xfffffff0, 3, 20));
+    CHECK(!arch::mips::compare_ahead(0xfffffff0, 4, 20));
+    CHECK(!arch::ppc::decrementer_live(30, 32, 1));
+    CHECK(arch::ppc::decrementer_live(~u64{0}, 0, 2));
+    CHECK(interrupt::IdleDeadline{1000000}.ticks(0, IdleTimer::malta(159997001)) == 159998);
+    CHECK(interrupt::IdleDeadline{1000000}.ticks(0, IdleTimer::stable(100000001)) == 100004);
+}
+
 static void check_calibrated_clock()
 {
     time::ModelClockSource source(24'000'000); // 24 MHz, like the QEMU virt generic timer
@@ -1243,6 +1313,7 @@ int main()
     check_console_ring();
     // Drives the console source, which check_console_ring() expects undriven.
     check_event_consumer_ipi();
+    check_one_shots();
     check_calibrated_clock();
     check_interval_timer();
     check_timer_codec();
