@@ -378,6 +378,30 @@ void check_gate_debug()
             names.leave_shared();
             expect(names.enter_exclusive().ok() && smp::lock_debug_depth(11) == 2, "exclusive hold not recorded");
             names.leave_exclusive();
+            using Rank = smp::LockRank;
+            smp::ServingGate<Rank::signal> signals;
+            smp::ServingGate<Rank::net_service> network;
+            smp::ServingGate<Rank::storage_poll> poll;
+            smp::ServingGate<Rank::block_request> device;
+            expect(signals.enter().ok() && network.enter().ok(), "shutdown service order");
+            network.leave();
+            signals.leave();
+            expect(poll.enter().ok() && provider.enter().ok() && device.enter().ok(), "checkpoint gate order");
+            device.leave();
+            provider.leave();
+            poll.leave();
+            const auto before = smp::check_cpus[11].counts[static_cast<usize>(smp::KernelCheck::class_rule)].load();
+            {
+                smp::FineLock<Rank::window> window;
+                smp::FineLock<Rank::module_files> files;
+                const decltype(window)::Guard hold(window);
+                const decltype(files)::Guard pin(files);
+                expect(!poll.enter(), "window file pins exclude storage waits");
+            }
+            expect(
+                smp::check_cpus[11].counts[static_cast<usize>(smp::KernelCheck::class_rule)].load() == before + 1,
+                "window to poll inversion was not reported"
+            );
             big.unlock();
             expect(smp::lock_debug_depth(11) == 0 && reports == 0, "gate releases");
 

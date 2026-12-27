@@ -24,7 +24,7 @@ class B and ranks from `files` up are class A (`lock_class`,
 `first_spin_rank`).
 
 - **Class B (serving).** The holder may wait: for a device, for a user copy
-  (`copy_*_user`), for `quiesce_root`, or for a lower class B gate. A waiter
+  (`copy_*_user`), for `quiesce_root`, or for a higher-ranked class B gate. A waiter
   spins with the CPU marked `SPINNING` and serves its pending interrupts on
   every pass, so a holder waiting for a device line routed to the waiting CPU
   is not stalled behind it. Re-entry on the owning CPU returns
@@ -66,13 +66,13 @@ has them all.
 | 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller, delayed NIC IRQ binding and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | per VFS | Mount table and mount crossing, exclusive for mount changes and archive import |
 | 15 | `ram_names` | B (shared gate) | 1 | Shared for RAM, ext4 and FAT name commits, exclusive for the final attempt after four conflicts |
-| 15 | `file_io::poll_gate` | B (gate) | 1 | Registered device waits and exact ticket completion |
+| 15 | `storage_poll` | B (gate) | 1 | Registered device waits and exact ticket completion |
 | 16 | `ofd_position` | B | per description | Offset and append mode during one file slice or seek |
-| 17 | `posix::file_write_rank` | B (gate) | 127 | Chunks within a file write slice across open descriptions |
+| 17 | `file_write` | B (gate) | 127 | Chunks within a file write slice across open descriptions |
 | 18 | `mapped_file` | B (gate) | 1 | Ordinary shared mapping index, provider data I/O, size changes and write-back |
 | 19 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
-| 21 | `shm_gate` | B (gate) | 1 | Named mapping owners, mapping publication, fork, teardown and truncate invalidation |
+| 21 | `shm` | B (gate) | 1 | Named mapping owners, mapping publication, fork, teardown and truncate invalidation |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
 | 23 | `console_writer` | B (gate) | console | A whole write or writev through its last flush, and the echo around it. Input only tries it. Page resolution runs outside the gate (`tty.md`) |
 | 30 | `files` | A | per process | Descriptor table, reservations, cwd, umask |
@@ -88,7 +88,7 @@ has them all.
 | 44 | `module_maps` | A | 1 | Driver-backed user mappings: the areas of module file mappings, their generations, pins and zap counts (`module-files.md` row 15); inside it a file reference (`module_files`) and the backend's translation writers (`arch_spaces`, `page_pool`) |
 | 45 | `module_files` | A, leaf | 1 | Native modules' character regions, device nodes and module files: slots, generations, reference counts (`module-files.md`) |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
-| 47 | `file_io::lock` | A | 1 | Sleeping position and writer owners, wait registration and removal |
+| 47 | `file_requests` | A | 1 | Sleeping position and writer owners, wait registration and removal |
 | 48 | `device` | A | per driver | Driver rings and UART FIFO access, the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Kernel and module [RCU](rcu.md) membership, grace periods and callback lists |
 | 50 | `wait_hash` | A | 64 buckets, one link allocator and one lock per entry stack slot | Bucket links; page free lists of the links; pipe continuation publication. The three kinds are separate holds that never overlap. The per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
@@ -120,6 +120,15 @@ has them all.
 | 92 | `runtime_status` | A, leaf | 1 | Runtime failure snapshots and publication, including network release errors; whether the runtime failed is an atomic flag |
 | 94 | `driver_abi` | A, leaf | 1 | Driver ABI wait queue and slab internals |
 | 96 | `pci_config` | A, leaf | 1 | The PCI configuration address and data registers, taken with interrupts masked (`ok/arch/pci_config.hpp`) |
+
+The lock-debug builds in `scripts/test_smp_locks.py` check this table
+against every `LockRank` and its class. Equal ranks never nest. In
+particular, `file_io::poll_gate` and the namespace commit gate both use
+15. A checkpoint readiness probe may enter the provider and device
+gates. It drops them before completing the ticket. The file request
+lock (47) protects the ownership queue and never surrounds device I/O.
+The window lock drops before a zap, a user copy or a wake. A zap drops
+`module_maps` before waiting for CPU windows to close.
 
 Two deviations from the specification's table are in force. The signal state
 is under one global class B gate (`signal`, 12) instead of each process's

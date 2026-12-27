@@ -24,14 +24,17 @@ namespace ok::smp
 enum class LockRank : u8
 {
     big_kernel = 10,
-    signal = 12,         // The runtime's signal state (WP7b): one gate, above the kernel lock.
-    net_service = 13,    // The UDP/TCP services, their waits and the link poller (gate, WP7a).
-    vfs_namespace = 14,  // Mount table and mount crossing (shared gate).
-    ram_names = 15,      // RAM and ext4 name commits and the last attempt after contention.
-    ofd_position = 16,   // One open description's offset and flags across one I/O.
-    mapped_file = 18,    // File mapping publication and coherent provider I/O.
-    fs_provider = 19,    // A filesystem's operation gate (a hold recorded by the gate).
-    block_request = 20,  // One in-flight block device request (OS drivers).
+    signal = 12,        // The runtime's signal state (WP7b): one gate, above the kernel lock.
+    net_service = 13,   // The UDP/TCP services, their waits and the link poller (gate, WP7a).
+    vfs_namespace = 14, // Mount table and mount crossing (shared gate).
+    ram_names = 15,     // RAM and ext4 name commits and the last attempt after contention.
+    storage_poll = 15,  // Never nested with ram_names.
+    ofd_position = 16,  // One open description's offset and flags across one I/O.
+    file_write = 17,
+    mapped_file = 18,   // File mapping publication and coherent provider I/O.
+    fs_provider = 19,   // A filesystem's operation gate (a hold recorded by the gate).
+    block_request = 20, // One in-flight block device request (OS drivers).
+    shm = 21,
     mm = 22,             // One process's address space records; held across quiesce_root.
     console_writer = 23, // One console write with its echo; no user page is resolved inside.
     files = 30,          // One process's descriptor table.
@@ -47,6 +50,7 @@ enum class LockRank : u8
     module_maps = 44,         // Driver-backed user mappings: areas, zap generations (ok/user/module_mappings.hpp).
     module_files = 45,        // Leaf: native modules' character regions, device nodes and files.
     task_table = 46,
+    file_requests = 47,
     device = 48,     // A driver's rings; the lowest rank a bottom half takes.
     module_rcu = 49, // Shared RCU grace-period state (ok/smp/rcu.hpp).
     wait_hash = 50,

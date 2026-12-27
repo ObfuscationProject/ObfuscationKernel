@@ -226,7 +226,7 @@ private:
 };
 
 // Keep the request gate private to file I/O, between position and provider.
-inline constexpr smp::LockRank file_write_rank{17};
+inline constexpr auto file_write_rank = smp::LockRank::file_write;
 static_assert(smp::LockRank::ofd_position < file_write_rank && file_write_rank < smp::LockRank::fs_provider);
 
 class FileWriteGuard final : private NonCopyable

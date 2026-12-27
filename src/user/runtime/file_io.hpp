@@ -93,7 +93,7 @@ struct Request
 };
 
 inline constinit ThreadTable<Request> requests{};
-using Lock = smp::FineLock<smp::LockRank{47}>;
+using Lock = smp::FineLock<smp::LockRank::file_requests>;
 inline constinit Lock lock{};
 inline constinit Request* owners{};
 inline constinit ThreadTable<std::atomic<u32>> active{};
@@ -248,7 +248,7 @@ inline void unpublish(Request& request)
 
 // Only registered waits are visible to the step poller. Removal precedes
 // ticket reuse and the last description release, including on group exit.
-using PollGate = smp::ServingGate<smp::LockRank{15}>;
+using PollGate = smp::ServingGate<smp::LockRank::storage_poll>;
 inline constinit PollGate poll_gate{};
 inline constinit Request* polling{};
 

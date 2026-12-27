@@ -572,7 +572,7 @@ namespace
 {
 // Serialize named mapping publication, fork and exit with a truncate walk.
 // Each address space is inspected under its own mm, one at a time.
-constexpr smp::LockRank shm_rank{21};
+constexpr auto shm_rank = smp::LockRank::shm;
 static_assert(smp::LockRank::block_request < shm_rank && shm_rank < smp::LockRank::mm);
 using ShmGate = smp::ServingGate<shm_rank>;
 constinit ShmGate shm_gate{};
