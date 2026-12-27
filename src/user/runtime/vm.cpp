@@ -202,18 +202,19 @@ void emit_pool_stats()
         emit_number(copy_on_write_stats.reused.load(std::memory_order_relaxed));
         emit("\n");
     }
+    report_open_refusals();
+}
+
+void report_open_refusals()
+{
     // Only after a refusal (ENFILE): a session that fits prints nothing new.
     static usize reported{};
-    if (!runtime_kernel)
+    if (!runtime_kernel || runtime_kernel->scheduler().open_table_refusals() == reported)
     {
         return;
     }
     const auto tables = runtime_kernel->scheduler().open_tables_usage();
     const auto refused = tables.descriptions.refused + tables.unix_endpoints.refused + tables.pipes.refused;
-    if (refused == reported)
-    {
-        return;
-    }
     reported = refused;
     const auto table = [](std::string_view name, const sched::SchedulerState::OpenTableUsage& usage)
     {
@@ -1045,15 +1046,8 @@ void release_process_memory(sched::ProcessControlBlock& process)
     }
 }
 
-Status allocate(Pages& pages, uptr address, u8 flags, bool shared)
+Status allocate(Pages& pages, uptr address, u8 flags, bool shared, std::span<std::byte>* unpublished)
 {
-    for (const auto& page : pages)
-    {
-        if (page.virtual_address == address)
-        {
-            return Status::invalid_argument("ELF pages overlap");
-        }
-    }
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status)
     {
@@ -1069,10 +1063,13 @@ Status allocate(Pages& pages, uptr address, u8 flags, bool shared)
     {
         return frame.status();
     }
-    auto* bytes = reinterpret_cast<std::byte*>(frame.value().address);
-    for (usize i = 0; i < hw::page_size; ++i)
+    std::span bytes{reinterpret_cast<std::byte*>(frame.value().address), hw::page_size};
+    if (!unpublished || shared)
     {
-        bytes[i] = std::byte{};
+        for (auto& byte : bytes)
+        {
+            byte = std::byte{};
+        }
     }
     if (shared)
     {
@@ -1086,6 +1083,14 @@ Status allocate(Pages& pages, uptr address, u8 flags, bool shared)
     if (!status)
     {
         static_cast<void>(page_pool.release_reference(frame.value()));
+        if (status.code() == StatusCode::already_exists)
+        {
+            return Status::invalid_argument("ELF pages overlap");
+        }
+    }
+    else if (unpublished)
+    {
+        *unpublished = bytes;
     }
     return status;
 }
@@ -3017,21 +3022,56 @@ i64 fork_process(
     // A vfork-style clone's child stack (linux_vfork), taken before any
     // failure path so that it never outlives this call.
     const uptr vfork_stack = linux_bootstrap::take_vfork_stack();
+    // A stop won the signal gate before dispatch. SIGCONT requeues the caller.
+    if (process->job_control().stopped)
+    {
+        complete = false;
+        return 0;
+    }
     auto result = kernel.posix().fork(pid, false);
     if (!result)
     {
         return error(result.status());
     }
     const auto child_pid = result.value();
-    auto* child = kernel.scheduler().find(child_pid);
+    auto* child = kernel.scheduler().staged_fork(pid, child_pid);
+    if (!child)
+    {
+        return error(Status::fault("native fork lost its embryo"));
+    }
+    // An embryo has no waits, descendants or exit report.
+    const auto rollback = [&]
+    {
+        const SignalHold signal_hold;
+        if (child->leader().entry_stack.pool)
+        {
+            if (auto status = retire_native_thread(child->leader()); !status)
+            {
+                runtime_failure = status;
+                started = false;
+                return;
+            }
+        }
+#ifdef OK_PRIVATE_POLL_MASK
+        private_signal_retire(child_pid);
+#endif
+        release_process_memory(*child);
+        if (auto status = kernel.scheduler().discard_fork(pid, child_pid); !status)
+        {
+            runtime_failure = status;
+        }
+        if (!runtime_failure)
+        {
+            started = false;
+        }
+    };
     if (auto status = prepare_native_thread(child->leader()); !status)
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         return error(status);
     }
     // The copy runs under the parent's mm (its records and translations); a
-    // failure leaves it before the child is finished, which takes the child's.
+    // failure leaves it before rollback takes the child's mm.
     bool fatal = false;
     const auto copied = [&]() -> Status
     {
@@ -3136,14 +3176,14 @@ i64 fork_process(
     }();
     if (fatal)
     {
+        rollback();
         runtime_failure = copied;
         started = false;
         return error(copied);
     }
     if (!copied)
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         return error(copied);
     }
     // Module file mappings (module-files.md row 15): the child gets a copy of
@@ -3158,8 +3198,7 @@ i64 fork_process(
     }();
     if (!modules)
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         return error(modules);
     }
     if (vfork_stack)
@@ -3168,17 +3207,17 @@ i64 fork_process(
     }
     if (auto status = encode_result(*child, child->leader().native_frame, 0); !status.ok())
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         return error(status);
     }
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
+    // Keep the hidden signal owner reserved through publication or rollback.
+    const SignalHold signal_hold;
     if (auto status = private_signal_fork(kernel, pid, calling_tid, child_pid); !status)
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         return error(status);
     }
 #endif
@@ -3199,8 +3238,7 @@ i64 fork_process(
 #endif
     if (auto status = kernel.scheduler().publish_fork(pid, child_pid); !status)
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         if (status.code() != StatusCode::interrupted)
         {
             return error(status);

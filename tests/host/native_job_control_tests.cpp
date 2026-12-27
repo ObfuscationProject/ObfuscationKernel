@@ -5,6 +5,7 @@
 #define OK_PIPE_WRITE_SIGNAL_MODEL 1
 #include "native_child_exit_runtime_fixture.hpp"
 #include "native_pending_exit.hpp"
+#include "ok/fs/procfs.hpp"
 
 namespace
 {
@@ -738,6 +739,22 @@ void under_task(Kernel& kernel, u64 pid, Read&& read)
     expect(count() > before);
 }
 
+void proc_readers(Kernel& kernel)
+{
+    const auto pid = create(kernel);
+    const auto source = kernel_proc_source(kernel);
+    fs::ProcProcess snapshot;
+    const auto before = smp::lock_stat_total(smp::LockStat::mm, false);
+    expect(source.process(source.context, pid, snapshot));
+    expect(snapshot.state == 'R' && snapshot.threads == 1 && snapshot.resident_pages == 1);
+    expect(smp::lock_stat_total(smp::LockStat::mm, false) > before);
+    under_task(kernel, pid, [&] { expect(source.system(source.context).running > 0); });
+    CHECK(kernel.scheduler().stop_process(pid, 19));
+    expect(source.process(source.context, pid, snapshot) && snapshot.state == 'T');
+    release(kernel, pid);
+    expect(!source.process(source.context, pid, snapshot));
+}
+
 void unpublished_indexes(Kernel& kernel)
 {
     const auto pid = create(kernel);
@@ -793,6 +810,7 @@ void task_locked_readers(Kernel& kernel)
     auto& s = kernel.scheduler();
     auto& process = *s.find(pid);
     auto& thread = process.leader();
+    under_task(kernel, pid, [&] { expect(s.find_thread_by_tid(pid) == &thread); });
     thread.syscall_pending = true;
     const auto udp = s.register_current_wait(sched::ThreadWaitReason::udp_receive, 1);
     CHECK(udp);
@@ -1156,6 +1174,63 @@ void same_step_fatal(Kernel& kernel)
     release(kernel, parent);
 }
 
+// A group stop wins the signal gate before the trapped fork gets the kernel lock.
+void stopped_fork(Kernel& kernel, lu::Operation operation, u32 signal, u32 flags = 0, uptr stack = 0)
+{
+    const auto shell = create(kernel), pid = fork(kernel, shell);
+    grouped(kernel, shell, pid);
+    CHECK(kernel.posix().activate(0));
+    auto& process = *kernel.scheduler().find(pid);
+    auto& caller = process.leader();
+    auto& registers = caller.native_frame.registers;
+    registers[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(operation);
+    registers[9] = flags;
+    registers[10] = stack;
+    static u64 group;
+    static u32 stop;
+    group = pid;
+    stop = signal;
+    mock::owned_hook = [](hw::AddressSpace&, hw::UserFrame&, const hw::KernelEntryStackView&)
+    {
+        if (native::runtime_kernel->scheduler().current_pid() == group)
+        {
+            expect(native::send_kernel_group_signal(*native::runtime_kernel, group, stop).sent == 1);
+        }
+    };
+    const auto spaces = mock::space_generation;
+    mock::entry_trap = hw::Trap{hw::TrapKind::syscall};
+    for (unsigned i = 0; i < 12 && !job(kernel, pid).stopped; ++i)
+    {
+        CHECK(native::step(kernel));
+    }
+    mock::owned_hook = nullptr;
+    mock::entry_trap = hw::Trap{hw::TrapKind::timer};
+    expect(job(kernel, pid).stopped);
+    expect(process.children().empty() && caller.syscall_pending && mock::space_generation == spaces);
+    expect(user::linux_bootstrap::take_vfork_stack() == 0);
+    const auto picks = caller.dispatch_count;
+    for (unsigned i = 0; i < 12; ++i)
+    {
+        CHECK(native::step(kernel));
+    }
+    expect(caller.dispatch_count == picks && caller.syscall_pending && process.children().empty());
+    expect(native::send_kernel_group_signal(kernel, pid, OK_SIGCONT).matched == 1);
+    for (unsigned i = 0; i < 12; ++i)
+    {
+        CHECK(native::step(kernel));
+    }
+    expect(!caller.syscall_pending && process.children().size() == 1 && mock::space_generation == spaces + 1);
+    const auto child = process.children()[0];
+    const auto& created = *kernel.scheduler().find(child);
+    expect(registers[14] == child && created.process_group_id() == pid && created.leader().dispatch_count > 0);
+    expect(created.leader().native_frame.registers[14] == 0);
+    expect(created.leader().native_frame.sp == (stack ? stack : caller.native_frame.sp));
+    release(kernel, child);
+    release(kernel, pid);
+    drain(shell);
+    release(kernel, shell);
+}
+
 // Linux copy_process refuses a fork while a signal is pending (spec 4.12). A
 // SIGTERM to the group queued on a running parent (no thread was parked, so
 // it is only queued) before that parent trapped fork condemns it at the
@@ -1251,6 +1326,7 @@ int main()
     own_group_orphan(kernel, false);
     unpublished_indexes(kernel);
     task_locked_readers(kernel);
+    proc_readers(kernel);
     provisional_default(kernel);
     udp_membership_gate();
     signal_during_arm(kernel);
@@ -1258,6 +1334,10 @@ int main()
     acted_not_refused(kernel);
     timer_retry(kernel);
     same_step_fatal(kernel);
+    stopped_fork(kernel, lu::Operation::fork, OK_SIGTSTP);
+    stopped_fork(kernel, lu::Operation::clone, OK_SIGSTOP, sigchld);
+    stopped_fork(kernel, lu::Operation::vfork, OK_SIGSTOP);
+    stopped_fork(kernel, lu::Operation::clone, OK_SIGTSTP, 0x4100 | sigchld, hw::user_begin + 4096);
     fork_with_pending_fatal(kernel);
     shutdown_stopped(kernel);
     expect(native::runtime_status().ok() && kernel.scheduler().stopped_processes() == 0);

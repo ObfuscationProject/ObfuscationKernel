@@ -6,8 +6,93 @@
 #include "native_child_exit_runtime_fixture.hpp"
 #include "native_pending_exit.hpp"
 
+static char serial[8192];
+static size_t written;
+
+extern "C" void ok_platform_console_write_char(char value)
+{
+    if (written < sizeof(serial))
+    {
+        serial[written++] = value;
+    }
+}
+
 namespace
 {
+void exit_reports(Kernel& kernel)
+{
+    const auto parent = create(kernel);
+    if constexpr (smp::lock_debug_enabled)
+    {
+        // Before binding TCP and transmit state, UDP still needs its gate.
+        const auto before = smp::lock_stat_total(smp::LockStat::net_stack, false);
+        native::report_network_waits(true);
+        expect(smp::lock_stat_total(smp::LockStat::net_stack, false) == before + 1);
+    }
+    native::network_kernel = &kernel;
+    for (unsigned attempt = 0; attempt < 4; ++attempt)
+    {
+        const auto child = fork(kernel, parent);
+        const auto before = native::entry_stacks.accounting().releases;
+        const bool failure = attempt == 1 || attempt == 3;
+        if (failure)
+        {
+            const net::ServiceScope service;
+            ++native::udp_wait_counters.unqueued;
+            fs::ext4_detail::latch_record.note("test", "failed");
+        }
+        written = 0;
+        raw_exit(kernel, child, child, 0, true);
+        expect(native::entry_stacks.accounting().releases == before + 1);
+        // The private signal fixture has its own independent child record.
+        const auto report =
+            std::string_view{serial, written}.substr(0, std::string_view{serial, written}.find("OK_NATIVE_CHILD_EXIT"));
+        std::printf("exit bytes=%zu failure=%d\n", report.size(), failure);
+        expect(report.contains("OK_EXT4_LATCH") == (attempt == 1));
+#ifdef OK_NATIVE_EXIT_REPORTS
+        expect(report.contains("OK_NATIVE_FRAMES") && report.contains("OK_ENTRY_STACKS"));
+        expect(report.contains("OK_NET_WAITS") == (attempt != 0));
+#else
+        expect(report.contains("OK_NET_WAITS") == failure);
+        expect(failure || report.empty());
+#endif
+        if (failure)
+        {
+            expect(report.contains(attempt == 1 ? "udp_unqueued=1" : "udp_unqueued=2"));
+        }
+        CHECK(kernel.scheduler().wait_process(parent, child));
+    }
+    {
+        const net::ServiceScope service;
+        ++native::udp_wait_counters.unqueued;
+    }
+    for (bool full : {true, false})
+    {
+        written = 0;
+        const auto before = smp::lock_stat_total(smp::LockStat::net_stack, false);
+        if (full)
+        {
+            native::report_interrupts();
+        }
+        else
+        {
+#ifdef OK_NATIVE_EXIT_REPORTS
+            native::report_network_waits(true);
+#else
+            native::report_exit();
+#endif
+        }
+        if constexpr (smp::lock_debug_enabled)
+        {
+            // The service gate and the backlog lock share one statistics class.
+            expect(smp::lock_stat_total(smp::LockStat::net_stack, false) == before + 2);
+        }
+        const auto output = std::string_view{serial, written};
+        expect(output.contains("udp_unqueued=3") == full);
+    }
+    release(kernel, parent);
+}
+
 void actual_matrix(Kernel& kernel)
 {
     for (u64 disposition : {u64{0}, u64{1}, handler})
@@ -104,8 +189,51 @@ void actual_waits_and_rollback(Kernel& kernel)
                before_stacks = native::entry_stacks.accounting().leased_slots;
     activate(kernel, parent, parent);
     mock::spaces_enabled = false;
+    // Observe the failed fork after page insertion, before the backend refuses it.
+    static std::atomic<bool> inspect{}, inspected{};
+    static bool reached{};
+    inspect = inspected = false;
+    reached = false;
+    mock::space_hook = []
+    {
+        reached = true;
+        inspect.store(true, std::memory_order_relaxed);
+        while (!inspected.load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
+    };
+    usize visible{}, pages{}, links{};
+    std::thread reader(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            while (!inspect.load(std::memory_order_relaxed))
+            {
+                std::this_thread::yield();
+            }
+            auto& scheduler = kernel.scheduler();
+            {
+                const sched::TaskTableLock::Guard table{scheduler.task_table_lock()};
+                links = scheduler.find(parent)->children().size();
+                for (const auto& process : scheduler.processes())
+                {
+                    ++visible;
+                    if (process.parent_pid() == parent)
+                    {
+                        pages += process.resources().native_pages.size();
+                    }
+                }
+            }
+            inspected.store(true, std::memory_order_release);
+        }
+    );
     bool complete = true;
-    expect(native::dispatch(kernel, parent, {OK_SYS_FORK, {}}, complete) < 0);
+    const auto failed = native::dispatch(kernel, parent, {OK_SYS_FORK, {}}, complete);
+    mock::space_hook = nullptr;
+    inspect.store(true, std::memory_order_relaxed);
+    reader.join();
+    expect(reached && failed < 0 && visible == before_processes && !links && !pages);
     expect(
         kernel.scheduler().process_count() == before_processes
         && native::entry_stacks.accounting().leased_slots == before_stacks
@@ -259,6 +387,7 @@ int main()
     static Kernel kernel;
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
+    exit_reports(kernel);
     actual_matrix(kernel);
     actual_threads(kernel);
     actual_waits_and_rollback(kernel);

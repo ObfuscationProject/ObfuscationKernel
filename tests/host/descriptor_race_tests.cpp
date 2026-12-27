@@ -43,11 +43,6 @@ struct SchedulerIdentityTestAccess
     {
         return scheduler.pipe_locks_[index];
     }
-
-    static void clear(SchedulerState& scheduler, ProcessControlBlock& process)
-    {
-        scheduler.clear_current(process);
-    }
 };
 } // namespace ok::sched
 
@@ -308,7 +303,8 @@ void shared_observers()
     CHECK(s.close_descriptor(files, b));
     const auto other = f.process();
     CHECK(s.activate_thread(other, other, 1));
-    locked(smp::LockStat::task, [&] { SchedulerIdentityTestAccess::clear(s, *s.find(pid)); });
+    // An exit takes its own task lock and leaves the other CPU's slot alone.
+    locked(smp::LockStat::task, [&] { CHECK(s.exit_process(pid, 0)); });
     CHECK(s.current_pid(1) == other);
     s.put_prev(1);
     expect_clean_checks();

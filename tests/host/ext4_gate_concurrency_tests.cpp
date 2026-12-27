@@ -150,6 +150,38 @@ Node* child(Node& root, std::string_view name)
     return found.value();
 }
 
+void image_read(const Bytes& image)
+{
+    namespace clock = testing::ext4_clock;
+    clock::set({{1700000000, 123456789}, {12345678, 7}, 3, time::RealtimeOrigin::administrator_software});
+    Disk disk(image);
+    auto fs = std::make_unique<Ext4FileSystem>();
+    CHECK(fs->mount(disk, {true, Ext4TimestampPolicy::maintained}));
+    auto* root = fs->root();
+    CHECK(root->create("image", NodeType::regular));
+    auto* file = child(*root, "image");
+    Bytes data(8192, std::byte{0x5a});
+    data.back() = std::byte{0x33};
+    CHECK(file->write(0, data));
+    Bytes a(4095), b(4096);
+    std::span<std::byte> parts[]{a, b};
+    const auto before = clock::calls();
+    CHECK(file->read(1, a.size()) && file->read(4096, b.size()));
+    CHECK(clock::calls() == before + 2);
+#ifdef OK_EXT4_GATE_MODEL
+    std::printf("2 reads, %zu detached visits\n", fs->detached_visits_);
+    CHECK(!fs->detached_visits_);
+#endif
+    CHECK(file->read_image(1, parts));
+    CHECK(clock::calls() == before + 3);
+    CHECK(!std::memcmp(a.data(), data.data() + 1, a.size()) && !std::memcmp(b.data(), data.data() + 4096, b.size()));
+    CHECK(!file->read_image(2, parts));
+    clock::fail();
+    CHECK(!file->read_image(1, parts));
+    CHECK(file->release());
+    clock::reset();
+}
+
 void wait_for(const std::atomic<bool>& flag)
 {
     while (!flag.load())
@@ -306,6 +338,11 @@ void deferred_release(const Bytes& image)
     auto* other = child(*root, "other");
     CHECK(root->remove("victim", false));
     CHECK(victim->phase_ == Ext4Node::Phase::detached && victim->references_ == 1);
+    CHECK(fs->detached_ == 1 && !fs->ready_detached_);
+    CHECK(victim->query_metadata());
+#ifdef OK_EXT4_GATE_MODEL
+    CHECK(!fs->detached_visits_);
+#endif
     disk.inside_hook = nullptr;
     disk.hold_cpu = 5 + 1;
     std::thread owner(
@@ -322,6 +359,7 @@ void deferred_release(const Bytes& image)
         CHECK(victim->release());
         CHECK(smp::lock_debug_depth(6) == 0);
     }
+    CHECK(fs->ready_detached_ == 1);
     // Deferred: no I/O and no retirement while CPU 5 still owns the gate.
     CHECK(
         disk.writes.load() == writes && victim->references_ == 0 && victim->phase_ == Ext4Node::Phase::detached
@@ -331,6 +369,10 @@ void deferred_release(const Bytes& image)
     owner.join();
     CHECK(victim->phase_ == Ext4Node::Phase::vacant || victim->phase_ == Ext4Node::Phase::tombstone);
     CHECK(disk.writes.load() > writes && gate_open(*fs) && !fs->failed_);
+    CHECK(!fs->ready_detached_ && !fs->detached_);
+#ifdef OK_EXT4_GATE_MODEL
+    CHECK(fs->detached_visits_);
+#endif
     CHECK(other->release());
 }
 
@@ -403,6 +445,7 @@ int main(int argc, char** argv)
     CHECK(argc == 2);
     testing::ext4_clock::reset();
     const auto image = load(argv[1]);
+    image_read(image);
     concurrent_io(image);
     owner_and_waiter(image);
     deferred_release(image);

@@ -97,7 +97,10 @@ Status FileDescriptorTable::open_slot(FdLike fd)
     {
         return Status::invalid_argument("file descriptor is out of range");
     }
-    slot->used = true;
+    if (!slot->used)
+    {
+        replace(fd, {.used = true});
+    }
     return Status::success();
 }
 
@@ -112,7 +115,7 @@ Status FileDescriptorTable::close_slot(FdLike fd)
     {
         return Status::invalid_argument("managed descriptors must be closed by the scheduler");
     }
-    *slot = {};
+    replace(fd, {});
     return Status::success();
 }
 
@@ -122,7 +125,7 @@ Status FileDescriptorTable::clone_from(const FileDescriptorTable& source)
     {
         return Status::success();
     }
-    for (usize i = 0; i < entries_.size(); ++i)
+    for (auto i : SlotIndices{occupied_ | source.occupied_})
     {
         if (entries_[i].reservation || source.entries_[i].reservation
             || (entries_[i].used && entries_[i].description != invalid_description)
@@ -131,7 +134,7 @@ Status FileDescriptorTable::clone_from(const FileDescriptorTable& source)
             return Status::invalid_argument("managed descriptors must be cloned by the scheduler");
         }
     }
-    entries_ = source.entries_;
+    *this = source;
     return Status::success();
 }
 
@@ -144,9 +147,9 @@ bool FileDescriptorTable::contains(FdLike fd) const
 usize FileDescriptorTable::open_count() const
 {
     usize count = 0;
-    for (const auto& slot : entries_)
+    for (auto fd : occupied())
     {
-        if (slot.used)
+        if (entries_[fd].used)
         {
             ++count;
         }
@@ -337,6 +340,10 @@ ThreadControlBlock* ProcessControlBlock::main_thread()
 
 ProcessState ProcessControlBlock::derived_state() const
 {
+#ifdef OK_SCHEDULER_WAIT_MODEL
+    extern void observe_state_read(ProcessId);
+    observe_state_read(pid_);
+#endif
     const auto hold = observe_threads();
     if (state_ == TaskState::created || state_ == TaskState::zombie || state_ == TaskState::exited)
     {
@@ -372,6 +379,10 @@ const ThreadControlBlock* ProcessControlBlock::main_thread() const
 
 Status ProcessControlBlock::add_child(ProcessId child)
 {
+#ifdef OK_SCHEDULER_WAIT_MODEL
+    extern void observe_child_link(ProcessId);
+    observe_child_link(child);
+#endif
     for (const auto pid : children_)
     {
         if (pid == child)

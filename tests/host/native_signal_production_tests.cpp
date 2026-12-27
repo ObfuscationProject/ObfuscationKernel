@@ -312,7 +312,7 @@ void native_init_protection(Kernel& kernel)
     expect(native_kill(kernel, sender, init, OK_SIGTERM) == -1);
     expect(native_kill(kernel, sender, init, OK_SIGKILL) == -1);
     release(kernel, sender);
-    // An unpublished fork rollback need not have acquired a signal owner.
+    // A created process need not have acquired a signal owner.
     const auto unpublished = kernel.scheduler().create_user_process(
         "unpublished-adoption-control",
         kernel.arch().make_user_context({site, hw::user_begin + 8192})

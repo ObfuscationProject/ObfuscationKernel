@@ -58,11 +58,15 @@ PIDs are not reused, so a node is bound to a PID. The provider keeps 80
 process nodes (the process table holds 64); one whose process ended is given
 away only when no descriptor holds it. A held descriptor then reads ESRCH,
 and its `fstat` is ENOENT; it never shows another process. Reads run under
-the kernel lock (`concurrent_io()` is false), so each call's text is one
-moment's; two reads of one file are two moments. Path walks, `stat` and
-directory listings run without the kernel lock: the process records are read
-under the task table, and which PID a node names under the provider's gate
-(rank `fs_provider`).
+the kernel lock (`concurrent_io()` is false). Path walks, `stat` and
+directory listings run without it. The provider's gate (rank `fs_provider`)
+protects the PID a node names.
+
+A process description pins the slot before taking `mm` for the page count.
+It then rechecks visibility under the task table, which protects lineage.
+The process's task lock protects the thread count, scheduling state and
+CPU accounting. The system running count also takes each process's task
+lock in turn. Separate reads may see different values.
 
 A directory read continues by position. A process that ends between two
 `getdents64` calls of one listing can hide another from that listing.
@@ -88,6 +92,8 @@ around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting
 - `scripts/test_procfs.py --output DIR [--sanitize]`: the hosted model.
 - `scripts/test_linux_clock_set.py` checks the kernel procfs source with a
   fractional boot anchor, epoch zero, a clock setting and unavailable realtime.
+- `scripts/test_native_job_control.py` exercises the kernel source with
+  hosted mappings and task lock contention.
 - `xmake test`: `verify_procfs` in `tests/kernel/roadmap/unix_vfs_tests.cpp`
   reads the running kernel through the provider on each profile.
 - ObfuscationOS `scripts/test_desktop_clipboard.py`: the task manager on

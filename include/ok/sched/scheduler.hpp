@@ -1073,7 +1073,10 @@ public:
     Status activate_thread(ProcessId pid, ThreadId tid, smp::CpuId cpu = smp::current_cpu());
     void account_user_mode(bool entering);
     [[nodiscard]] CpuUsage cpu_usage(const ProcessControlBlock& process, i32 who);
+    // With publish=false only the builder, under the kernel lock, can address the embryo.
     Result<ProcessId> fork_process(ProcessId parent, bool publish = true);
+    [[nodiscard]] ProcessControlBlock* staged_fork(ProcessId parent, ProcessId child);
+    [[nodiscard]] Status discard_fork(ProcessId parent, ProcessId child);
     // Trusted serialized process mechanisms. Native and Linux syscall boundaries
     // authenticate the caller before entering these operations.
     [[nodiscard]] Result<ProcessId> process_group(ProcessId caller, i32 pid) const;
@@ -1144,6 +1147,13 @@ public:
     };
 
     [[nodiscard]] OpenTablesUsage open_tables_usage() const;
+
+    [[nodiscard]] usize open_table_refusals() const
+    {
+        const OfdTableLock::Guard table(ofd_table_);
+        return description_use_.refused + endpoint_use_.refused + pipe_use_.refused;
+    }
+
     Result<u16> allocate_description(OpenFileDescription description);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
@@ -1686,6 +1696,8 @@ public:
     // Sets the probe of a pending wait (spec 4.7 A5: a timed signal wait
     // reached its deadline) and queues a parked owner. Signal generators also kick an armed owner.
     bool probe_wait(WaitTicket ticket, bool kick_owner = false);
+    // Under the kernel and signal gates, select a live native TID (lowest if unnamed).
+    [[nodiscard]] ThreadId live_native_tid(const ProcessControlBlock& process, ThreadId requested = 0);
     [[nodiscard]] ThreadControlBlock* find_thread(ProcessId pid, ThreadId tid);
     [[nodiscard]] ThreadControlBlock* current_thread();
     // Spec 4.3 A2: unlinks the channel's entries a batch at a time under the
@@ -2220,7 +2232,7 @@ public:
     }
 
     [[nodiscard]] usize background_process_count() const;
-    // The [live, zombie] process `pid`: a scan of the 64 slot pid words.
+    // The [live, zombie] process `pid`: a scan of occupied slot pid words.
     // Kernel lock held; the PCB is unpinned, so a caller without the kernel
     // lock uses pin() instead. The caller's own process (the one this CPU's
     // slot names) needs no lock: its CPU-slot pin keeps it (spec 3.2 (b)), so
@@ -2236,13 +2248,13 @@ public:
     [[nodiscard]] ProcessRange processes()
     {
         check_lookup("SchedulerState::processes");
-        return {slots_.data(), slots_.size()};
+        return {slots_.data(), slots_.size(), occupied_slots()};
     }
 
     [[nodiscard]] ConstProcessRange processes() const
     {
         check_lookup("SchedulerState::processes");
-        return {slots_.data(), slots_.size()};
+        return {slots_.data(), slots_.size(), occupied_slots()};
     }
 
     // Lock-free slot tests (spec 3.2): the visible process named `pid`, and
@@ -2304,12 +2316,12 @@ private:
     // processes() without the kernel-lock check, for the scheduler's own walks.
     [[nodiscard]] ProcessRange process_range()
     {
-        return {slots_.data(), slots_.size()};
+        return {slots_.data(), slots_.size(), occupied_slots()};
     }
 
     [[nodiscard]] ConstProcessRange process_range() const
     {
-        return {slots_.data(), slots_.size()};
+        return {slots_.data(), slots_.size(), occupied_slots()};
     }
 
     // The [live, zombie] slot holding `pid`; null otherwise. Only a pin or
@@ -2380,6 +2392,13 @@ private:
 
     [[nodiscard]] bool eligible_on(ThreadHandle handle, smp::CpuId queue, smp::CpuId cpu) const;
     Result<ProcessId> create_process_with_pid(ProcessId pid, std::string_view name, arch::CpuContext initial_context);
+    Result<ProcessSlot*> prepare_process(
+        ProcessId pid,
+        std::string_view name,
+        arch::CpuContext initial_context,
+        ProcessResources* parent = nullptr
+    );
+    Status inherit_descriptors(ProcessResources& parent, FileDescriptorTable& child);
     [[nodiscard]] Result<ThreadId> pick_next_thread(ProcessControlBlock& process, ThreadId current, smp::CpuId cpu);
     [[nodiscard]] u16 configured_cpu_mask() const;
 
@@ -2387,9 +2406,10 @@ private:
     void release_resources(ProcessResources& resources);
     Status consume_resources(ProcessResources& resources);
     void record_resource_failure(Status status, i32 fd, u16 description, usize mount_id, bool cwd);
-    void clear_current(ProcessControlBlock& process);
-    Status reparent_children_on_exit(ProcessId pid);
+    Status begin_process_exit(ProcessId pid);
+    [[nodiscard]] const ProcessControlBlock* session_process(ProcessId task) const;
     Status finish_process(ProcessId pid, i32 code, u8 signal);
+    void change_process_group(ProcessControlBlock& process, ProcessId group);
     void wake_job_waiters(const ProcessControlBlock& process);
     [[nodiscard]] ProcessControlBlock* console_caller();
     void retire_console_process(ProcessId pid);
@@ -2576,6 +2596,17 @@ private:
     // Process slots never move or compact (task_table.hpp). Slot allocation
     // and release hold task_table, then the slot's task lock.
     mutable TaskTableLock task_table_{};
+    static_assert(max_processes == 64);
+    std::array<std::atomic<u32>, 2> occupied_{};
+    u64 staged_forks_{}; // Kernel lock only. Excluded from occupied_slots().
+
+    [[nodiscard]] SlotIndices occupied_slots() const
+    {
+        return SlotIndices{
+            occupied_[0].load(std::memory_order_acquire) | (u64{occupied_[1].load(std::memory_order_acquire)} << 32)
+        };
+    }
+
     std::array<ProcessSlot, max_processes> slots_{};
     usize next_slot_{};
     friend struct SchedulerIdentityTestAccess;

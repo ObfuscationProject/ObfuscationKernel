@@ -198,6 +198,9 @@ enum class DirectoryReadIntent : u8
     inspection
 };
 
+// Private destinations of one bounded executable read. Discard all on error.
+using ImageBuffers = std::span<const std::span<std::byte>>;
+
 class Node
 {
 public:
@@ -205,6 +208,34 @@ public:
     [[nodiscard]] virtual std::string_view name() const = 0;
     [[nodiscard]] virtual Metadata metadata() const = 0;
     virtual Result<FileBuffer> read(usize offset, usize count) const = 0;
+
+    virtual Status read_image(usize offset, ImageBuffers buffers) const
+    {
+        for (auto buffer : buffers)
+        {
+            while (!buffer.empty())
+            {
+                auto part = read(offset, buffer.size());
+                if (!part)
+                {
+                    return part.status();
+                }
+                const auto count = part.value().size;
+                if (!count || count > part.value().data.size() || count > buffer.size() || count > ~usize{} - offset)
+                {
+                    return Status::invalid_argument("truncated executable");
+                }
+                for (usize i = 0; i < count; ++i)
+                {
+                    buffer[i] = part.value().data[i];
+                }
+                offset += count;
+                buffer = buffer.subspan(count);
+            }
+        }
+        return {};
+    }
+
     virtual Status write(usize offset, std::span<const std::byte> data) = 0;
 
     // O_APPEND (spec 4.13): writes `data` at the end of the file as one step
@@ -669,6 +700,7 @@ public:
 
     [[nodiscard]] Metadata metadata() const override;
     Result<FileBuffer> read(usize offset, usize count) const override;
+    Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;

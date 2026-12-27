@@ -45,11 +45,11 @@ Zero siginfo clock fields remain placeholders, not CPU accounting.
 `src/user/signals/child_exit_lifecycle.hpp` owns preparation, typed commit,
 lineage inheritance/rebinding and the fail-fast completion transaction.
 `runtime.cpp` snapshots the decision before retiring private state and invokes
-commit only after successful cleanup and scheduler zombie transition. Created
-fork rollback bypasses notification/autoreap and retains its explicit cleanup
-wait. Commit re-finds owners by ID and epoch; no borrowed pointer survives it.
-Autoreap only detaches the scalar parent link. Physical PCB/TCB compaction occurs
-at the original early/end service reaper boundaries, with observable failures.
+commit only after successful cleanup and scheduler zombie transition.
+Failed forks discard their hidden embryo directly. They generate no child
+notification, wait status or autoreap work. Commit re-finds owners by ID
+and epoch. Autoreap detaches the parent link after all CPU placement mirrors
+clear. The service reaper releases the slot, subject to outstanding pins.
 Cleanup, transition, enqueue, detach and checked reap failures stop the private
 service. Failure barriers prevent later user entry or reaping after such a fault.
 
@@ -57,7 +57,7 @@ Administrative `Kernel::kill_process` now sends published Linux tasks through
 the same checked completion transaction with SIGKILL, preserving a waitable
 zombie or deferred autoreap according to parent policy. It reports cleanup
 failure before scheduler reaping or UI callbacks. Non-Linux administrative
-cleanup and unpublished rollback retain their previous policy. Synchronization,
+cleanup retains its previous policy. Synchronization,
 real CPU accounting, general orphan adoption and MIPS signal128 wait status
 remain open; stop/continue and job control have been implemented since WT2.2
 (see §9 of the [terminal contract](../modules/tty.md) and

@@ -104,10 +104,12 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   holding `task_table` and then the slot's `task` lock (`claim_free_slot`,
   `publish_slot` and `release_slot`, which the task-table model drives as
   well). A free slot that still counts a pin is never claimed; it counts
-  `pin_asserts`. `find(pid)` scans the 64 pid words under the kernel lock
-  or the task table (`check_lookup`); any other caller uses `pin(pid)`. `processes()` is a range over the
-  [live, zombie] slots in slot order, and the `SchedulerPolicy` concept takes
-  that range.
+  `pin_asserts`. Two atomic 32-bit words index occupied slots. Publication
+  sets the bit before exposing the pid. Freeing clears it after the last pin.
+  Lookups and policy walks visit the set bits in slot order and recheck the
+  slot identity or lifecycle. `find(pid)` requires the kernel lock or the
+  task table (`check_lookup`). Other callers use `pin(pid)`. The
+  `SchedulerPolicy` concept takes the [live, zombie] range from `processes()`.
 - `ProcessPin` (`SchedulerState::pin(pid)`) holds a [live, zombie] slot. Reap
   marks the slot reaped and frees it at once when no pin is held; otherwise
   the last unpin frees it. A reaped slot is invisible to lookups but keeps
@@ -143,7 +145,14 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   busy. CPU 0 still takes the kernel lock for the other sweeps.
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
   counters, written by `occupy_cpu`/`vacate_cpu_slot`; occupying a CPU takes a
-  pin on the process slot that vacating it drops. The POSIX service reads
+  pin on the process slot that vacating it drops. Exit vacates only the
+  calling CPU's binding. Before changing lineage it checks the group's
+  placement mirrors and freezes dispatch under the task lock. A remote
+  selection makes administrative exit, exec or `block_process` return
+  busy. Blocking checks placement before changing any thread and vacates
+  only the caller's slot. Reap and
+  automatic detachment require all mirrors to read `no_cpu`.
+  The POSIX service reads
   its caller from there (or from an explicit per-CPU binding,
   `bind_cpu_caller`), never by searching the table.
 
@@ -238,17 +247,17 @@ Every thread transition runs under its process slot's `task` lock (rank 52),
 with or without the big kernel lock; the queue lock nests above it. Each TCB's
 `on_cpu` and `queued_cpu` have atomic mirrors in its process slot, and the slot
 mirrors the stop flag (`run_flags`) and the process affinity mask; they are
-stored with the TCB field under the task lock and loaded without it only by
-stealing. A write without the task lock counts `queue_asserts`.
+stored with the TCB field under the task lock. Stealing and group
+quiescence checks can read the mirrors without that lock. A write without the task lock counts `queue_asserts`.
 
 A process stores only its lifecycle (created, live, zombie, exited);
 `state()` is `derived_state()`: running, runnable or blocked as its live
 threads are. No thread transition rewrites a process state. Both derived
 state and the live thread count use the process slot's `task` lock,
 including singleton checks at syscall entry, continuation dispatch and
-credential changes. Teardown uses that group's thread placements to vacate
-its CPU slots. Other CPUs can change their caller records while the kernel
-lock is held.
+credential changes. Teardown reads that group's placement mirrors, refuses a
+group another CPU still runs and vacates only its own CPU slot. Other CPUs
+can change their caller records while the kernel lock is held.
 
 Transitions queue a `user_process` thread whenever it may run and is neither
 on a CPU nor queued (`enqueue_locked`, spec 4.2): completion of a parked wait
@@ -356,10 +365,26 @@ for their own. An exit claim taken while `pending_exit` is recorded returns
 that status (`GroupClaim::owed`): a kill accepted first decides how the
 group exits. A kill never waits: `request_group_exit` sets `pending_exit`
 with its status, probes and queues the parked threads and returns the CPUs
-to kick; the group's next picked thread exits it. Fork publishes its child
-with `publish_fork`, which refuses a parent with a pending exit under the
-task table, and no thread joins a group with a pending exit or a
-transition. A syscall a frozen thread trapped stays pending with
+to kick. The group's next picked thread exits it.
+
+A group stop that wins the signal gate before native fork dispatch leaves
+the call pending without building a child. SIGCONT makes the caller
+eligible to retry from its saved frame. Linux vfork and process-form clone
+use this same path, including the child stack supplied to CLONE_VFORK.
+A thread clone stays in the same process and shares its stop flag.
+
+Fork builds an embryo outside the visible slot index. Only the builder under
+the kernel lock uses `staged_fork`. Native
+mappings, module references, entry stack and signal state are ready before
+`publish_fork`, the common commit for immediate and staged forks. Under
+the task table it checks the parent's pending exit under its task lock,
+drops that lock, links the child and publishes its runnable identity with
+the current group and session. The child is queued under its own task lock.
+Rollback releases native resources and discards the embryo without an
+exit, parent notification or wait.
+
+No thread joins a group with a pending exit or a transition. A syscall a
+frozen thread trapped stays pending with
 `syscall_deferred` (and its MIPS delay-slot exclusion in
 `syscall_delay_slot`), and its dispatch after a thaw is that trap's. `stopped_processes()` scans the slots' stop flags.
 
@@ -400,5 +425,28 @@ fork, clone, exec, exit and wait still dispatch under the lock:
 - `reap_process`.
 
 Their lineage writes also hold the task table, so the free readers
-(getppid, getpgid, getsid, kill's lookups) see a consistent tree.
+(getppid, getpgid, getsid, kill's lookups) see a consistent tree. For getpgid
+and getsid, a PID miss falls back to a live nonleader TID search. The
+reader keeps the table and takes one candidate's task lock at a time
+so retirement cannot change the slots during that check.
 
+### Child wait channels
+
+The scheduler hashes the parent's PID together with the child selector
+(specific PID, any child or process group). Exit, stop and continue wake
+matching waiters of that parent. A group change by setpgid or setsid
+wakes the parent's old group channel to recheck eligibility and the new
+one if the child carries an exit, stop or continue report. Unchanged
+membership leaves both channels alone. Explicit reparenting checks the
+destination's ancestry under the task table. A transfer to the source or
+one of its descendants fails before links or waits change. A successful
+transfer wakes the former
+parent's matching waiters to recheck eligibility. Both explicit transfer
+and adoption by init notify the new parent of a departed child or a
+pending stop or continue report. This check uses the stored lifecycle
+without scanning live threads. Native adoption and completion use the
+same lifecycle checks. Under the kernel and signal gates they validate
+the named parent thread or select the lowest live native TID under
+that process's task lock. The waiting thread retains its original
+selector for restart and status checks. A second waiter in the same parent
+may need to recheck after a sibling consumes the report.

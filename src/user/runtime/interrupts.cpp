@@ -13,6 +13,7 @@
 #include "../../fs/ram_lookup_stats.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
+#include "ok/smp/hotplug.hpp"
 #include "private.hpp"
 
 namespace ok::user::native
@@ -265,6 +266,35 @@ u64 runtime_lock_stat(smp::LockStat stat, bool contended)
     return count > base ? count - base : 0;
 }
 
+void report_lock_failures()
+{
+    // The first failure per CPU, to locate a non-zero count.
+    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+    {
+        if (first_violations[cpu].recorded.load(std::memory_order_acquire))
+        {
+            const auto& violation = first_violations[cpu].violation;
+            emit("OK_SMP_KERNEL_VIOLATION scope=hardware cpu=");
+            emit_number(cpu);
+            emit(" kind=");
+            emit_number(static_cast<u32>(violation.kind));
+            emit(" held=");
+            emit_number(static_cast<u32>(violation.held));
+            emit(" wanted=");
+            emit_number(static_cast<u32>(violation.wanted));
+            emit("\n");
+        }
+        if (const char* site = smp::kernel_cpus[cpu].first_site.load(std::memory_order_relaxed))
+        {
+            emit("OK_SMP_KERNEL_ASSERT scope=hardware cpu=");
+            emit_number(cpu);
+            emit(" site=");
+            emit(site);
+            emit("\n");
+        }
+    }
+}
+
 // Kernel work without the big kernel lock (spec 5, the WP6 format), on every
 // profile once the runtime armed its checks:
 //   OK_SMP_KERNEL               free and locked syscalls, free steps, the
@@ -389,31 +419,7 @@ void report_kernel_free()
         field(smp::kernel_family_names[family], cpus);
     }
     emit("\n");
-    // The first failure per CPU, to locate a non-zero count.
-    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
-    {
-        if (first_violations[cpu].recorded.load(std::memory_order_acquire))
-        {
-            const auto& violation = first_violations[cpu].violation;
-            emit("OK_SMP_KERNEL_VIOLATION scope=hardware cpu=");
-            emit_number(cpu);
-            emit(" kind=");
-            emit_number(static_cast<u32>(violation.kind));
-            emit(" held=");
-            emit_number(static_cast<u32>(violation.held));
-            emit(" wanted=");
-            emit_number(static_cast<u32>(violation.wanted));
-            emit("\n");
-        }
-        if (const char* site = smp::kernel_cpus[cpu].first_site.load(std::memory_order_relaxed))
-        {
-            emit("OK_SMP_KERNEL_ASSERT scope=hardware cpu=");
-            emit_number(cpu);
-            emit(" site=");
-            emit(site);
-            emit("\n");
-        }
-    }
+    report_lock_failures();
 }
 
 // The smp_hotplug_test knob: stop/restart cycles of the cycled CPU that
@@ -464,7 +470,40 @@ void report_hotplug()
 //   OK_SMP_CHECK_SITE    the first failed check per CPU.
 constexpr std::string_view check_line = "OK_SMP_KERNEL_CHECKS scope=hardware debug=";
 
-void report_kernel_checks()
+void report_check_sites()
+{
+    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+    {
+#if defined(OK_LOCK_DEBUG)
+        {
+            const auto record = smp::rcu_diagnostics(cpu);
+            if (const char* site = record.first_site)
+            {
+                emit("OK_SMP_RCU_SITE scope=hardware cpu=");
+                emit_number(cpu);
+                emit(" site=");
+                emit(site);
+                if (const auto* reader = record.first_reader)
+                {
+                    emit(" reader=");
+                    emit(reader);
+                }
+                emit("\n");
+            }
+        }
+#endif
+        if (const char* site = smp::check_cpus[cpu].first_site.load(std::memory_order_relaxed))
+        {
+            emit("OK_SMP_CHECK_SITE scope=hardware cpu=");
+            emit_number(cpu);
+            emit(" site=");
+            emit(site);
+            emit("\n");
+        }
+    }
+}
+
+void report_kernel_checks(bool failures_only = false)
 {
     if (!smp::bkl_checks_armed.load(std::memory_order_acquire))
     {
@@ -515,6 +554,11 @@ void report_kernel_checks()
 #endif
     field("max_lock_depth", depth);
     emit("\n");
+    if (failures_only)
+    {
+        report_check_sites();
+        return;
+    }
     emit_line("OK_SMP_LOCKS scope=hardware debug=");
     emit_number(smp::lock_debug_enabled ? 1 : 0);
     for (usize stat = 0; stat < smp::lock_stat_count; ++stat)
@@ -567,35 +611,7 @@ void report_kernel_checks()
     field("repairs", smp::check_total(smp::KernelCheck::audit_repairs));
     field("poll_ready", smp::check_total(smp::KernelCheck::poll_audit_ready));
     emit("\n");
-    for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
-    {
-#if defined(OK_LOCK_DEBUG)
-        {
-            const auto record = smp::rcu_diagnostics(cpu);
-            if (const char* site = record.first_site)
-            {
-                emit("OK_SMP_RCU_SITE scope=hardware cpu=");
-                emit_number(cpu);
-                emit(" site=");
-                emit(site);
-                if (const auto* reader = record.first_reader)
-                {
-                    emit(" reader=");
-                    emit(reader);
-                }
-                emit("\n");
-            }
-        }
-#endif
-        if (const char* site = smp::check_cpus[cpu].first_site.load(std::memory_order_relaxed))
-        {
-            emit("OK_SMP_CHECK_SITE scope=hardware cpu=");
-            emit_number(cpu);
-            emit(" site=");
-            emit(site);
-            emit("\n");
-        }
-    }
+    report_check_sites();
 }
 
 // The first ext4 latch since boot (OK_EXT4_LATCH), once: the site that set
@@ -652,43 +668,100 @@ void arm_kernel_checks()
 
 inline namespace runtime_detail
 {
-// How socket waits were woken (OK_NET_WAITS): waiters enlisted in their
-// socket's wait queue, readiness evaluations, and waiters that found their
-// queue full; once any socket wait was queued.
-constinit const net::TcpWaitStats* tcp_wait_stats{};
-constinit const net::TransmitBacklog<>* transmit_backlog_stats{};
-
-// How datagram sends reached the NIC (OK_NET_TX, spec 4.13 try-transmit):
-// taken at once, queued in the backlog, handed over by a later flush,
-// refused with a full backlog (ENOBUFS), dropped by the NIC, still queued;
-// once any datagram was offered. Read without net_stack at report time.
-void report_transmit_backlog()
+void report_transmit_backlog(const Kernel::TransmitStats& tx)
 {
-    const auto* backlog = transmit_backlog_stats;
-    if (!backlog || (!backlog->direct() && !backlog->queued() && !backlog->refused()))
+    if (!tx.direct && !tx.queued && !tx.refused)
     {
         return;
     }
     emit_line("OK_NET_TX scope=hardware direct=");
-    emit_number(backlog->direct());
+    emit_number(tx.direct);
     emit(" queued=");
-    emit_number(backlog->queued());
+    emit_number(tx.queued);
     emit(" flushed=");
-    emit_number(backlog->flushed());
+    emit_number(tx.flushed);
     emit(" refused=");
-    emit_number(backlog->refused());
+    emit_number(tx.refused);
     emit(" dropped=");
-    emit_number(backlog->dropped());
+    emit_number(tx.dropped);
     emit(" pending=");
-    emit_number(backlog->size());
+    emit_number(tx.pending);
     emit("\n");
 }
 
-void report_network_waits()
+void report_exit()
 {
-    report_transmit_backlog();
-    const auto tcp = tcp_wait_stats ? *tcp_wait_stats : net::TcpWaitStats{};
-    const auto udp = udp_wait_statistics();
+#ifdef OK_NATIVE_EXIT_REPORTS
+    emit_pool_stats();
+    emit_entry_stack_stats();
+#else
+    if (page_pool.quarantined_kernel_page_count())
+    {
+        emit_pool_stats();
+    }
+    else
+    {
+        report_open_refusals();
+    }
+    static u64 last_rejections{};
+    const auto rejections = entry_total(&EntryCpu::rejections);
+    if (entry_stacks.accounting().quarantined_slots || rejections != last_rejections)
+    {
+        last_rejections = rejections;
+        if (emit_entry_stack_stats())
+        {
+            return; // Already emitted the full interrupt and network reports.
+        }
+    }
+    report_ext4_latch();
+    if (smp::bkl_checks_armed.load(std::memory_order_acquire))
+    {
+        for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
+        {
+            if (first_violations[cpu].recorded.load(std::memory_order_acquire)
+#if defined(OK_LOCK_DEBUG)
+                || smp::rcu_diagnostics(cpu).first_site
+#endif
+                || smp::kernel_cpus[cpu].first_site.load(std::memory_order_relaxed)
+                || smp::check_cpus[cpu].first_site.load(std::memory_order_relaxed))
+            {
+                report_lock_failures();
+                report_kernel_checks(true);
+                break;
+            }
+        }
+    }
+#if defined(OK_SMP_HOTPLUG_TEST)
+    if (smp::hotplug_statistics().failures)
+    {
+        report_hotplug();
+    }
+#endif
+    if (smp::started_cpus() >= 2 && smp::hotplug::statistics().failures)
+    {
+        report_cpu_hotplug();
+    }
+    if (interrupt::platform_irqs_started() && interrupt::platform_irq_statistics().controller_errors)
+    {
+        report_interrupt_lines();
+    }
+    report_network_waits(true);
+#endif
+}
+
+void report_network_waits(bool failures_only)
+{
+    const auto report = network_report();
+    if (!failures_only || report.tx_changed)
+    {
+        report_transmit_backlog(report.tx);
+    }
+    const auto& tcp = report.tcp;
+    const auto& udp = report.udp;
+    if (failures_only && !report.waits_changed)
+    {
+        return;
+    }
     if (!tcp.queued && !tcp.unqueued && !udp.queued && !udp.unqueued)
     {
         return;

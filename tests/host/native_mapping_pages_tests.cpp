@@ -12,6 +12,26 @@ namespace ok::user::native
 {
 struct MappingPagesFaultProbe
 {
+    static usize comparisons(usize size, usize position)
+    {
+        struct Directory
+        {
+            mutable usize visits{};
+
+            MappingPages::Mapping operator[](usize index) const
+            {
+                ++visits;
+                return {.virtual_address = index * 4096};
+            }
+        } directory;
+
+        if (MappingPages::insertion_index(directory, size, position * 4096) != position)
+        {
+            std::abort();
+        }
+        return directory.visits;
+    }
+
     static void overstate_record_run(MappingPages& owner)
     {
         ++owner.record_pages_;
@@ -157,7 +177,11 @@ void replace_keeps_address_and_token_pairing()
     CHECK(original && copy);
     MappingPages owner;
     CHECK(owner.reserve(replacing.pool, 1, true) && owner.frame_pages() == 1 && owner.record_pages() == 1);
-    CHECK(owner.reserved() == MappingPages::frames_per_page);
+    CHECK(
+        owner.reserved()
+        == (MappingPages::frames_per_page < MappingPages::records_per_page ? MappingPages::frames_per_page
+                                                                           : MappingPages::records_per_page)
+    );
     const auto address = arch::execution::user_begin;
     CHECK(!owner.push_back({address, original.value().address, arch::execution::page_read, 1}));
     CHECK(owner.push_back({address, original.value().address, arch::execution::page_read, 1}, original.value()));
@@ -208,6 +232,18 @@ void failed_final_release_keeps_canonical_tokens()
 
 int main()
 {
+    using Probe = ok::user::native::MappingPagesFaultProbe;
+    for (usize count : {68, 128, 200, 256, 512, 1024})
+    {
+        usize visits = 0;
+        for (usize i = 0; i < count; ++i)
+        {
+            visits += Probe::comparisons(i, i);
+        }
+        CHECK(visits == count - 1);
+        CHECK(Probe::comparisons(count, 0) <= 12 && Probe::comparisons(count, count / 2) <= 12);
+        std::printf("pages=%zu ascending comparisons=%zu\n", count, visits);
+    }
     growth_moves_unpublished_runs_only();
     failed_growth_keeps_the_directory();
     replace_keeps_address_and_token_pairing();

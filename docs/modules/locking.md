@@ -146,6 +146,12 @@ checks the descriptor installation, endpoint generation and exact wait
 ticket before continuing. Accept holds no child reservation across a sleep.
 A losing waiter links a new ticket under the same gates.
 
+**Lineage lookup.** With `task_table` (46) held, a PID miss in getpgid
+or getsid tests live TIDs under each candidate's `task` (52), one at a
+time. The table protects lineage while the task lock protects retirement.
+Affinity lookup by TID also holds one task lock at a time. The kernel
+lock keeps the returned thread record in place.
+
 **Wait observation.** `wait_snapshot` takes the task lock once for thread
 identity, state, placement, class, ticket, channel and result. A completed
 ticket retains its channel for descriptor binding. Console revocation
@@ -344,9 +350,10 @@ are released before device I/O. Neither the allocator nor the identity
 lock calls back into the metadata cache. Readers cannot pass a pending
 checkpoint to inspect old home blocks.
 
-With no staging, dirty pages or undo work, an empty detached-node scan
-under `identity_lock_` can open the provider gate immediately. A last
-release therefore either precedes that scan or finds the gate open.
+With no staging, dirty pages or undo work, an empty set of ready detached
+nodes, counted under `identity_lock_`, can open the provider gate
+immediately. A last release therefore either precedes that check or finds
+the gate open.
 Operations that drain or commit still recheck under the lock.
 
 At the end of each operation or checkpoint step the gate holder copies

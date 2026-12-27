@@ -1107,8 +1107,10 @@ extern "C" int ok_platform_console_poll() __attribute__((weak));
 void emit(std::string_view text);
 void emit_number(u64 value);
 [[maybe_unused]] void emit_hex(u64 value);
-void emit_entry_stack_stats();
+bool emit_entry_stack_stats();
 void emit_pool_stats();
+void report_open_refusals();
+void report_exit();
 Status activate_pool(Kernel* kernel);
 #ifdef OK_ENABLE_TEST_POINTS
 Status check_runtime_objects();
@@ -1215,7 +1217,7 @@ Status retry_quarantined_retirement();
 void release(hw::AddressSpace& space, Pages& pages);
 // Teardown of an exiting process's memory: release() plus its seat0 retirement.
 void release_process_memory(sched::ProcessControlBlock& process);
-Status allocate(Pages& pages, uptr address, u8 flags, bool shared = false);
+Status allocate(Pages& pages, uptr address, u8 flags, bool shared = false, std::span<std::byte>* unpublished = nullptr);
 // Native VM retains allocation handles in the canonical registry. Backends only
 // receive accessible mappings; PROT_NONE retains backing without a user PTE.
 Result<hw::AddressSpace> create_page_space(const Pages& pages);
@@ -1586,12 +1588,17 @@ struct UdpWaitCounters
     u64 queued{}, evaluated{}, unqueued{};
 };
 
-UdpWaitCounters udp_wait_statistics();
-// The kernel's TCP wait counters, bound when the runtime starts.
-extern const net::TcpWaitStats* tcp_wait_stats;
-// The kernel's datagram transmit backlog (OK_NET_TX), bound when the runtime starts.
-extern const net::TransmitBacklog<>* transmit_backlog_stats;
-void report_network_waits();
+struct NetworkReport
+{
+    net::TcpWaitStats tcp{};
+    UdpWaitCounters udp{};
+    Kernel::TransmitStats tx{};
+    bool waits_changed{}, tx_changed{};
+};
+
+extern Kernel* network_kernel;
+NetworkReport network_report();
+void report_network_waits(bool failures_only = false);
 
 // A UDP socket's poll channel (udp_receive, its slot): the receive-change
 // pass wakes it for each socket whose readiness moved, and every socket when

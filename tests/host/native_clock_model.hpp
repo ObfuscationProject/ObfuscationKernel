@@ -64,6 +64,7 @@ hw::Trap entry_trap{hw::TrapKind::timer};
 void (*owned_hook)(hw::AddressSpace&, hw::UserFrame&, const hw::KernelEntryStackView&){};
 bool invalid_capture{};
 bool spaces_enabled{};
+void (*space_hook)(){};
 u32 space_generation{100};
 uptr fail_destroy_root{};
 bool fail_update{};
@@ -171,6 +172,10 @@ Status initialize()
 Result<AddressSpace> create_space(MappingView)
 {
 #ifdef OK_SYSCALL_ORIGIN_MODEL
+    if (mock::space_hook)
+    {
+        mock::space_hook();
+    }
     if (mock::spaces_enabled)
     {
         const auto generation = ++mock::space_generation;

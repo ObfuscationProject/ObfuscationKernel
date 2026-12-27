@@ -15,9 +15,22 @@ before reaping. Reaping a process that still owns native pages returns `busy`.
 
 Descriptor slots hold handles into the scheduler's open-file-description pool.
 `fork` and `dup` retain those descriptions, sharing offsets and status flags while
-keeping descriptor flags and tables independent. Each description has a
-position lock (rank `ofd_position`) held across each offset-dependent read
-or write slice, seek and directory read together with its provider call, and around
+keeping descriptor flags and tables independent. An occupancy mask tracks
+both open and reserved numbers. Public slot views are read-only. Slot
+replacement updates the mask, and `F_SETFD` changes only the close-on-exec
+flag under the files lock. Fork, close-on-exec and drain walk occupied
+slots in descriptor order. Fork starts with an empty child table, counts
+aliases by description and checks reference overflow before taking any
+references. It holds the parent's files lock and the description table lock
+across both passes. A number reserved by an open in progress stays with the
+parent and is free in the child. A prepared descriptor operation or UNIX
+receive makes fork return busy.
+If native construction or publication fails, the builder drains the
+embryo's descriptors and retained cwd before freeing its hidden slot.
+
+Each description has a position lock (rank `ofd_position`) held across each
+offset-dependent read or write slice, seek and directory read together with
+its provider call, and around
 `F_SETFL` to serialize append changes. `DescriptionFlags` holds one atomic
 word shared by all aliases. `F_GETFL` takes one snapshot. `FIONBIO` and
 `F_SETFL` update only their mutable bits. Staged reads of nodes and memfds hold
@@ -45,13 +58,12 @@ Normal exit codes and termination signals are stored separately. `wait_status()`
 encodes the low eight bits of a normal exit code, including negative input, or
 the terminating signal without interpreting a negative exit as a signal.
 
-Exit immediately reparents children to the kernel service reaper (parent zero).
-Live orphans continue running. At native-loop service boundaries,
-`reap_orphans()` removes exited parent-zero processes after their native backing
-has been released. It never consumes children whose parent is still alive, and
-it runs outside dispatch while no PCB/TCB pointers will be reused after removal.
-This bounded policy reports `getppid() == 0` for orphans; it does not implement
-init adoption or subreapers.
+When a running user parent exits, a live user init adopts its user children
+and receives wake-ups for any pending child reports. Other orphans go to the
+kernel service reaper (parent zero). Live orphans continue running. At
+native-loop service boundaries, `reap_orphans()` removes exited parent-zero
+processes other than init once their native backing has been released. It
+runs outside dispatch so no PCB or TCB pointers survive removal.
 
 `PosixService::activate(pid)` selects the executing resource context;
 `activate(0)` returns to kernel services. The runtime uses `fork`, `exec`, `exit`

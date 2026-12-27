@@ -458,7 +458,7 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
                     break;
                 }
                 ++held->references;
-                target->reservation = operation.token_;
+                resources.files.replace(number, {.reservation = operation.token_});
                 operation.fds_[operation.held_count_] = number;
                 operation.held_[operation.held_count_++] = id;
             }
@@ -481,7 +481,7 @@ void SchedulerState::cancel_unix_receive(UnixReceive& operation)
             auto* slot = resources.files.entry(operation.fds_[index]);
             if (slot && slot->reservation == operation.token_)
             {
-                *slot = {};
+                resources.files.replace(operation.fds_[index], {});
             }
         }
         --resources.unix_receive_operations;
@@ -539,12 +539,13 @@ Result<usize> SchedulerState::commit_unix_receive(UnixReceive& operation)
             {
                 for (usize index = 0; index < operation.held_count_; ++index)
                 {
-                    *resources.files.entry(operation.fds_[index]) = FileDescriptor{
-                        .used = true,
-                        .close_on_exec = operation.close_on_exec_,
-                        .description = operation.held_[index],
-                        .installation = operation.token_
-                    };
+                    resources.files.replace(
+                        operation.fds_[index],
+                        {.used = true,
+                         .close_on_exec = operation.close_on_exec_,
+                         .description = operation.held_[index],
+                         .installation = operation.token_}
+                    );
                 }
                 --resources.unix_receive_operations;
                 --active_unix_receives_;

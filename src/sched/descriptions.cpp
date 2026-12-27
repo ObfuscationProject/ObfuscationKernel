@@ -310,12 +310,15 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
         if (!slot->reservation)
         {
             previous = *slot;
-            *slot = FileDescriptor{
-                .used = true,
-                .close_on_exec = close_on_exec,
-                .description = description,
-                .installation = token.value()
-            };
+            resources.files.replace(
+                fd,
+                FileDescriptor{
+                    .used = true,
+                    .close_on_exec = close_on_exec,
+                    .description = description,
+                    .installation = token.value()
+                }
+            );
         }
         else
         {
@@ -733,7 +736,7 @@ Status SchedulerState::close_descriptor(ProcessResources& resources, i32 fd)
             return Status::invalid_argument("bad file descriptor");
         }
         description = slot->description;
-        *slot = {};
+        resources.files.replace(fd, {});
     }
     return retire_closed_slot(resources, fd, description);
 }
@@ -755,15 +758,26 @@ Status SchedulerState::close_descriptors(ProcessResources& resources, i32 first,
         RetireList<retire_batch> batch{};
         {
             const FilesGuard files(resources.files_lock.lock());
-            for (; cursor <= last && !batch.full(); ++cursor)
+            const auto pending = resources.files.occupied().from(cursor);
+            cursor = last + 1;
+            for (auto fd : pending)
             {
-                auto* slot = resources.files.entry(cursor);
-                if (!slot || !slot->used || !select(*slot))
+                if (fd > static_cast<usize>(last))
+                {
+                    break;
+                }
+                const auto* slot = resources.files.entry(fd);
+                if (!slot->used || !select(*slot))
                 {
                     continue;
                 }
-                batch.push(cursor, slot->description);
-                *slot = {};
+                batch.push(fd, slot->description);
+                resources.files.replace(fd, {});
+                if (batch.full())
+                {
+                    cursor = static_cast<i32>(fd) + 1;
+                    break;
+                }
             }
         }
         for (usize index = 0; index < batch.count; ++index)
@@ -848,7 +862,7 @@ Result<SchedulerState::DescriptorSlot> SchedulerState::reserve_descriptor_slot(P
     {
         if (!resources.files.contains(fd))
         {
-            resources.files.entry(fd)->reservation = token.value();
+            resources.files.replace(fd, {.reservation = token.value()});
             return DescriptorSlot{fd, token.value()};
         }
     }
@@ -886,12 +900,13 @@ Status SchedulerState::install_reserved_descriptor(
         const FilesGuard files(resources.files_lock.lock());
         if (!slot->used && slot->reservation == reserved.token)
         {
-            *slot = FileDescriptor{
-                .used = true,
-                .close_on_exec = close_on_exec,
-                .description = description,
-                .installation = reserved.token
-            };
+            resources.files.replace(
+                reserved.fd,
+                {.used = true,
+                 .close_on_exec = close_on_exec,
+                 .description = description,
+                 .installation = reserved.token}
+            );
             reserved = {};
             return Status::success();
         }
@@ -909,7 +924,7 @@ void SchedulerState::cancel_descriptor_slot(ProcessResources& resources, Descrip
     const FilesGuard files(resources.files_lock.lock());
     if (auto* slot = resources.files.entry(reserved.fd); slot && !slot->used && slot->reservation == reserved.token)
     {
-        *slot = {};
+        resources.files.replace(reserved.fd, {});
     }
     reserved = {};
 }
@@ -971,7 +986,7 @@ Status SchedulerState::consume_resources(ProcessResources& resources)
         return Status::busy("prepared descriptor operation still owns process resources");
     }
     Status result{};
-    for (i32 fd = 0; fd < static_cast<i32>(max_process_fds); ++fd)
+    for (auto fd : resources.files.occupied())
     {
         if (resources.files.contains(fd))
         {
@@ -1279,12 +1294,10 @@ Status SchedulerState::install_endpoints(
         open.references = 1;
         count_pipe_endpoints(open, +1);
         auto& slot = slots[i];
-        *resources.files.entry(slot.fd) = FileDescriptor{
-            .used = true,
-            .close_on_exec = close_on_exec,
-            .description = descriptions[i],
-            .installation = slot.token
-        };
+        resources.files.replace(
+            slot.fd,
+            {.used = true, .close_on_exec = close_on_exec, .description = descriptions[i], .installation = slot.token}
+        );
         slot = {};
     }
     return {};

@@ -786,7 +786,7 @@ Result<UnixAccept> SchedulerState::prepare_unix_accept(
     ++listener_open->references;
     ++child_open->references;
     endpoint->accept_token = token;
-    resources.files.entry(fd)->reservation = token;
+    resources.files.replace(fd, {.reservation = token});
     ++resources.unix_receive_operations;
     ++active_unix_receives_;
     return UnixAccept{
@@ -813,7 +813,7 @@ void SchedulerState::cancel_unix_accept(UnixAccept& operation)
         auto* slot = resources.files.entry(operation.fd_);
         if (slot && !slot->used && slot->reservation == operation.token_)
         {
-            *slot = {};
+            resources.files.replace(operation.fd_, {});
         }
         const OfdGuard table(ofd_table_);
         if (auto* endpoint = unix_endpoint(listener);
@@ -861,12 +861,13 @@ Result<i32> SchedulerState::commit_unix_accept(UnixAccept& operation)
         else
         {
             open->flags = 2u | operation.status_flags_;
-            *slot = FileDescriptor{
-                .used = true,
-                .close_on_exec = operation.close_on_exec_,
-                .description = child,
-                .installation = operation.token_
-            };
+            operation.resources_->files.replace(
+                fd,
+                {.used = true,
+                 .close_on_exec = operation.close_on_exec_,
+                 .description = child,
+                 .installation = operation.token_}
+            );
             for (usize index = 1; index < endpoint->pending_count; ++index)
             {
                 endpoint->pending[index - 1] = endpoint->pending[index];

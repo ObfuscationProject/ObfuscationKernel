@@ -11,11 +11,11 @@ def sha(path):
 
 def main():
  parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--output',type=Path,required=True)
- parser.add_argument('--arch',choices=('all',*ARCHES),default='all');parser.add_argument('--sanitize',action='store_true');parser.add_argument('--cxx',default='g++');args=parser.parse_args()
+ parser.add_argument('--arch',choices=('all',*ARCHES),default='all');san=parser.add_mutually_exclusive_group();san.add_argument('--sanitize',action='store_true');san.add_argument('--tsan',action='store_true');parser.add_argument('--cxx',default='g++');args=parser.parse_args()
  resource.setrlimit(resource.RLIMIT_CORE,(0,0))
  root=Path(__file__).resolve().parents[1];out=args.output.resolve();out.mkdir(parents=True,exist_ok=False);source=out/'source'
  arches=ARCHES if args.arch=='all' else (args.arch,)
- record=dict(status='preparing',scope='Hosted actual private child exit/runtime/scheduler and lifecycle implementation on x86_64. Mock trap/copy/mapping backends; no guest, hardware isolation, physical or SMP evidence.',sanitizer=args.sanitize,leak_detection=False,architectures=list(arches),source_sha256={},commands=[],rows=[])
+ record=dict(status='preparing',scope='Hosted actual private child exit/runtime/scheduler and lifecycle implementation on x86_64. Mock trap/copy/mapping backends; no guest, hardware isolation, physical or SMP evidence.',sanitizer=args.sanitize,thread_sanitizer=args.tsan,leak_detection=False,architectures=list(arches),source_sha256={},commands=[],rows=[])
  def save():
   p=out/'result.json.tmp';p.write_text(json.dumps(record,indent=2)+'\n');p.replace(out/'result.json')
  def run(argv,label):
@@ -42,8 +42,9 @@ def main():
   cxx=Path(shutil.which(args.cxx) or args.cxx).resolve();xmake=Path(shutil.which('xmake') or '').resolve()
   if not cxx.is_file() or not xmake.is_file():raise ValueError('xmake and compiler required')
   record['tool_sha256']={str(p):sha(p) for p in (cxx,xmake)}
-  flags=['-frtti','-Wall','-Wextra','-Wpedantic','-Werror','-ffunction-sections','-fdata-sections'];ld=['-Wl,--gc-sections']
+  flags=['-pthread','-DOK_LOCK_DEBUG','-frtti','-Wall','-Wextra','-Wpedantic','-Werror','-ffunction-sections','-fdata-sections'];ld=['-pthread','-Wl,--gc-sections']
   if args.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie'];ld+=['-fsanitize=address,undefined','-no-pie']
+  if args.tsan:flags+=['-DOK_HOSTED_LOCK_MODEL','-fsanitize=thread','-Wno-error=tsan','-fno-omit-frame-pointer','-fno-pie'];ld+=['-fsanitize=thread','-no-pie']
   lua=['set_project("hosted-child-exit-runtime")','set_languages("c++23")','set_optimize("fast")','toolchain("poll-host")','    set_kind("standalone")','    set_toolset("cxx", '+json.dumps(str(cxx))+')','    set_toolset("ld", '+json.dumps(str(cxx))+')','toolchain_end()']
   for arch in arches:
    lua += ['target("child-exit-runtime-'+arch+'")','    set_kind("binary")','    set_toolchains("poll-host")','    add_includedirs("include")','    set_targetdir("bin")','    add_defines("OK_ARCH_TARGET_'+arch.upper()+'")','    add_cxxflags('+', '.join(json.dumps(s) for s in flags)+', {force=true})','    add_ldflags('+', '.join(json.dumps(s) for s in ld)+', {force=true})','    add_files('+', '.join(json.dumps(s) for s in [*sources,f'src/arch/{arch}/ops.cpp'])+')','target_end()']

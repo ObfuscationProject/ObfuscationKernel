@@ -4,18 +4,25 @@
 // The stop flag is mirrored in the slot's run flags under its task lock.
 // Signal generation calls both under the task table (spec 4.7); each takes
 // the process's task lock and wakes waiters after releasing it.
-void SchedulerState::wake_job_waiters(const ProcessControlBlock &process)
+void SchedulerState::wake_job_waiters(const ProcessControlBlock& process)
 {
-    wake_waiters(ThreadWaitReason::child, process.pid());
-    wake_waiters(ThreadWaitReason::child, 0);
-    wake_waiters(ThreadWaitReason::child, child_group_wait_key(process.process_group_id()));
+    const auto parent = process.parent_pid();
+    if (!parent)
+    {
+        return;
+    }
+    wake_waiters(ThreadWaitReason::child, child_channel(parent, process.pid()));
+    wake_waiters(ThreadWaitReason::child, child_channel(parent, 0));
+    wake_waiters(ThreadWaitReason::child, child_channel(parent, child_group_wait_key(process.process_group_id())));
 }
 Status SchedulerState::stop_process(ProcessId pid, u8 signal)
 {
     auto *process = find(pid);
     if (!process) return Status::not_found("process not found");
-    if (process->state() == ProcessState::zombie || process->state() == ProcessState::exited)
+    if (process->departed())
+    {
         return Status::already_exists("process has already exited");
+    }
     if (!signal) return Status::invalid_argument("stop requires a signal");
     if (process->job_.stopped) return Status::success();
     u32 kick = 0;
@@ -80,15 +87,30 @@ void SchedulerState::consume_job_report(ProcessId pid, bool stop)
 }
 bool SchedulerState::process_group_orphaned(ProcessId group, ProcessId ignored) const
 {
-    return job_group_orphaned(processes(), group, ignored, user_init_pid, [](const ProcessControlBlock &process) {
-        return JobMember{process.pid(), process.parent_pid(), process.process_group_id(), process.session_id(),
-                         process.state() != ProcessState::zombie && process.state() != ProcessState::exited};
-    });
+    return job_group_orphaned(
+        processes(),
+        group,
+        ignored,
+        user_init_pid,
+        [](const ProcessControlBlock& process)
+        {
+            return JobMember{
+                process.pid(),
+                process.parent_pid(),
+                process.process_group_id(),
+                process.session_id(),
+                !process.departed()
+            };
+        }
+    );
 }
 u16 SchedulerState::stopped_processes() const
 {
     u16 stopped = 0;
-    for (const auto &slot : slots_) stopped += slot.visible() && slot.flagged(RunFlag::stopped);
+    for (auto index : occupied_slots())
+    {
+        stopped += slots_[index].visible() && slots_[index].flagged(RunFlag::stopped);
+    }
     return stopped;
 }
 bool SchedulerState::process_group_has_stopped(ProcessId group) const

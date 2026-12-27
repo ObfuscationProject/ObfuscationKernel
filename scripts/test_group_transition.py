@@ -36,7 +36,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, help='new directory for retained sources and logs (default: temporary)')
     parser.add_argument('--arch', choices=('all', *ARCHITECTURES), default='all')
-    parser.add_argument('--sanitize', action='store_true')
+    sanitizers = parser.add_mutually_exclusive_group()
+    sanitizers.add_argument('--sanitize', action='store_true')
+    sanitizers.add_argument('--tsan', action='store_true')
     parser.add_argument('--cxx', default='g++')
     args = parser.parse_args()
     if args.output is None:
@@ -53,7 +55,7 @@ def run_suite(args):
     source = out / 'source'
     architectures = ARCHITECTURES if args.arch == 'all' else (args.arch,)
     record = dict(status='preparing', scope='model: hosted group transition races on real task, task table, run queue and kernel locks; host threads model CPUs; no AP start, IPI, guest or hardware SMP evidence',
-                  sanitizer=args.sanitize, leak_detection=False, architectures=list(architectures), source_sha256={}, commands=[], rows=[])
+                  sanitizer=args.sanitize, thread_sanitizer=args.tsan, leak_detection=False, architectures=list(architectures), source_sha256={}, commands=[], rows=[])
 
     def save():
         temporary = out / 'result.json.tmp'
@@ -108,6 +110,9 @@ def run_suite(args):
         if args.sanitize:
             flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer', '-fno-pie']
             ldflags += ['-fsanitize=address,undefined', '-no-pie']
+        if args.tsan:
+            flags += ['-fsanitize=thread', '-fno-omit-frame-pointer', '-fno-pie', '-Wno-error=tsan']
+            ldflags += ['-fsanitize=thread', '-no-pie']
         lines = ['set_project("hosted-group-transition")', 'set_languages("c++23")', 'set_optimize("fast")',
                  'toolchain("group-transition-host")', '    set_kind("standalone")',
                  '    set_toolset("cxx", ' + json.dumps(str(cxx)) + ')',

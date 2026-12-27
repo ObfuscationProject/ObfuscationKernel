@@ -101,7 +101,7 @@ struct Fixture
 
     u64 fork(u64 parent)
     {
-        const auto child = scheduler.fork_process(parent, false);
+        const auto child = scheduler.fork_process(parent);
         CHECK(child);
         return child.value();
     }
