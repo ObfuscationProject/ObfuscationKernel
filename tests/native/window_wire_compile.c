@@ -1,0 +1,24 @@
+/* C clients use the same sizes on every profile. */
+#include "ok/uapi/window.h"
+
+#include <stddef.h>
+
+#define WINDOW_RECORD(name, bytes)                                                                                     \
+    _Static_assert(sizeof(struct ok_window_##name) == (bytes) && offsetof(struct ok_window_##name, size) == 0, #name)
+
+WINDOW_RECORD(create, 48);
+WINDOW_RECORD(event, 48);
+WINDOW_RECORD(desktops, 224);
+WINDOW_RECORD(reposition, 24);
+WINDOW_RECORD(output, 40);
+WINDOW_RECORD(layer, 56);
+WINDOW_RECORD(task, 16);
+WINDOW_RECORD(toplevel, 536);
+WINDOW_RECORD(text_field, 32);
+WINDOW_RECORD(return_key, 16);
+
+_Static_assert(offsetof(struct ok_window_create, flags) == 32, "creation flags");
+_Static_assert(offsetof(struct ok_window_desktop_info, activity_ns) == 16, "activity alignment");
+_Static_assert(offsetof(struct ok_window_toplevel, application) == 24, "application");
+_Static_assert(offsetof(struct ok_window_toplevel, title) == 280, "title");
+_Static_assert(sizeof(struct ok_window_scene_window) == 336, "scene entry");

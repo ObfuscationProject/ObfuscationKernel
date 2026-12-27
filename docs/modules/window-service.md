@@ -13,6 +13,8 @@ composes from (step 3), plus desktop and session requests (steps 4 and 5). The c
 | --- | --- |
 | `ok/uapi/window.h` | The records, requests, limits and errors |
 | `ok/window/service.hpp`, `src/window/service.cpp` | State, indexes and owner accounting without allocation or user copies |
+| `src/window/desktops.cpp`, `layers.cpp`, `tasks.cpp` | Session state, layer placement, work areas, task enumeration and deadlines |
+| `src/window/popups.cpp`, `method.cpp` | Popup placement, field lifetime, key return and candidates |
 | `ok/window/input.hpp` | From a device's records to the pointer and the keys |
 | `ok/window/node.hpp`, `src/window/node.cpp` | The node: memory, copies, wakes, mappings |
 
@@ -401,15 +403,14 @@ Bytes below are hosted x86_64 C++23 `sizeof` values, excluding allocator
 headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
 page size is 4,096 bytes on all ten. Only the v1 wire sizes are portable.
-Together, the service and empty mapping table dropped from 27,504 to
-14,496 B in this model. The desktop index and mapping pages are extra
+Together, the service and empty mapping table occupy 22,312 B in this model. The desktop index and mapping pages are extra
 only while allocated.
 
 | Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
 | --- | --- |
-| Service | 12,712 B resident, formerly 10,504. Includes nine desktop slots of 160 B (1,440 B), one manager and one compositor pointer. |
+| Service | 20,528 B resident, formerly 12,712. Includes nine 792 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. One shared ring of 64 × 32 B for intercepted keys. |
 | Desktop index | One 4,032 B object per created desktop, freed on desktop end. 256 pointers (2,048 B) and eight 248 B blocks for geometry, visibility, focus and stacking rank. |
-| Connection and account | One 7,496 B record per open (formerly 7,424 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
+| Connection and account | One 7,552 B record per open (formerly 7,496 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
 | Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, buttons and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 48 B = 768 B. A wake batch holds 256 file pointers (2,048 B). |
 | Input | 32 simultaneous press records × 24 B = 768 B. Eight device decoders × 32 B = 256 B. |
 | Native windows and surfaces | One 1,024 B record per window (formerly 1,000 B), including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
@@ -489,4 +490,15 @@ report RCU checkpoints for each data page outside the service lock.
   ending the desktop and completing the frame. The state model holds all
   65,535 picture numbers through retirement, frees one and reuses it.
   `--sanitize` adds the address, undefined behaviour and thread sanitizers.
-- Guest: the ObfuscationOS window probe, on the ten profiles.
+- The same runner compiles `tests/native/window_wire_compile.c` as C11.
+  `tests/host/window_shell_tests.hpp` exercises the shell, menus, desktop
+  recovery and ordered engine return. `window_shell_random.hpp` adds 20
+  sequences of 600 steps mixing panel zones, modes, tasks, keys, candidates,
+  engine restarts and switches. It checks resolved geometry, task membership,
+  pressure on the queues and release pairing. A node pass goes through
+  ioctl, poll, read and the modeled seat, including opening PID and activity.
+- Guest checks belong to the paired ObfuscationOS `tests/native/window_steps.h`
+  in the module-files gate. Exercise both personalities and the window
+  compositor on all ten profiles. Check the locked scene, engine fallback,
+  output changes, client frames and focus with real input. Hosted layout and
+  state checks do not demonstrate execution or isolation.

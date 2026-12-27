@@ -28,7 +28,10 @@ def main():
     parser.add_argument("--sanitize", action="store_true",
                         help="address and undefined behaviour; the race build gets the thread sanitizer")
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[1]
+    root = ROOT
+    subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-ffreestanding", "-fsyntax-only",
+                    "-Wall", "-Wextra", "-Werror", f"-I{root / 'include'}",
+                    str(root / "tests/native/window_wire_compile.c")], check=True)
     flags = ["-std=c++23", "-O1", "-g", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-ffunction-sections",
              "-fdata-sections", "-Wl,--gc-sections", "-DOK_ARCH_TARGET_X86_64", f"-I{root / 'include'}"]
     race = ["-DOK_HOSTED_LOCK_MODEL", "-DOK_LOCK_DEBUG", "-pthread"]

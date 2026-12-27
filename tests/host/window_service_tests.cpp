@@ -4049,7 +4049,7 @@ void race(Machine& machine)
     CHECK(machine.free() == free_before && test::lock_violations() == 0);
 }
 #endif
-#include "window_shell_tests.hpp"
+#include "window_shell_random.hpp"
 } // namespace
 
 int main()
@@ -4084,11 +4084,13 @@ int main()
     for (u32 seed = 1; seed <= 20; ++seed)
     {
         random_requests(seed);
+        random_shell_requests(seed);
     }
     auto machine = std::make_unique<Machine>();
     through_the_node(*machine);
     greeter_reserve(*machine);
     through_the_seat(*machine);
+    shell_node(*machine);
     fragmented_scene(*machine);
     picture_exhaustion();
     release_orders(*machine);
