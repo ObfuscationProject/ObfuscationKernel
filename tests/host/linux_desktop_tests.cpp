@@ -405,6 +405,47 @@ int main()
         CHECK(kernel.scheduler().open_description(epoll_id)->references == 1);
     }
 
+    // What a report consumes in a set, or a close removes from it, is no edge
+    // for the set around it (Linux reports the outer registration once).
+    {
+        const auto inner = linux_call(D::epoll_create1, 0), outer = linux_call(D::epoll_create1, 0);
+        const auto level = linux_call(D::eventfd2, 1, D::nonblock), edge = linux_call(D::eventfd2, 1, D::nonblock);
+        const auto quiet = linux_call(D::eventfd2, 0, D::nonblock);
+        const auto add = [&](i64 set, i64 fd, u32 events)
+        {
+            put_event(0, events, static_cast<u64>(fd));
+            CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, fd, ua(0)) == 0);
+        };
+        add(inner, level, D::epollin);
+        add(inner, edge, D::epollin | D::epollet);
+        add(inner, quiet, D::epollin);
+        add(outer, inner, D::epollin | D::epollet);
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, 0) == 1);
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, 0) == 0);
+        CHECK(linux_call(D::epoll_wait, inner, ua(1024), 4, 0) == 2);
+        CHECK(linux_call(D::epoll_wait, inner, ua(1024), 4, 0) == 1);
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, 0) == 0);
+        CHECK(kernel.posix().close(static_cast<i32>(quiet)));
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, 0) == 0);
+        // Another thread's report must not look like a wake the outer wait lost.
+        const auto id = [&](i64 fd) { return process->fd_table().entry(static_cast<i32>(fd))->description; };
+        const auto lost = smp::check_total(smp::KernelCheck::poll_audit_ready);
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, -1) == 0 && !done);
+        kernel.scheduler().epoll_reported_entry(id(inner), id(edge), static_cast<i32>(edge), false, true, 1);
+        native::audit_probed_poll(kernel, {pid, pid});
+        CHECK(process->state() == sched::ProcessState::blocked);
+        CHECK(smp::check_total(smp::KernelCheck::poll_audit_ready) == lost);
+        CHECK(kernel.scheduler().eventfd_write(id(edge), 1, false));
+        CHECK(process->state() != sched::ProcessState::blocked);
+        process->leader().state = sched::ProcessState::running;
+        bool complete = true;
+        CHECK(native::resume_owned_wait(kernel, *process, process->leader(), complete) == 1 && complete);
+        for (auto fd : {outer, inner, level, edge})
+        {
+            CHECK(kernel.posix().close(static_cast<i32>(fd)));
+        }
+    }
+
     // eventfd.
     CHECK(linux_call(D::eventfd2, 0, 0x7fff) == -22);
     const auto efd = linux_call(D::eventfd2, 3, D::nonblock);

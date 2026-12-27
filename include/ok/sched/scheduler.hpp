@@ -1152,6 +1152,8 @@ public:
     // A parked owner takes a reference per entry and its matching revision.
     Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output, u32* retained_revision = nullptr);
     [[nodiscard]] u32 epoll_revision(u16 epoll) const;
+    // The part of the revision that is an edge for the sets watching `epoll`.
+    [[nodiscard]] u32 epoll_edges(u16 epoll) const;
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
     // EPOLLET keeps the stamp of the reported readiness sample.
     void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u64 stamp);

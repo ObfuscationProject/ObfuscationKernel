@@ -732,8 +732,8 @@ bool desktop_readiness(Kernel& kernel, PollWait& wait, usize index, u16& events,
         // counters separate so a removed channel cannot cancel a revision.
         if (wait.epoll && !(wait.reports.epoll_stamp_now[index] & sched::epoll_edge_valid))
         {
-            const u64 revision = kernel.scheduler().epoll_revision(id);
-            wait.reports.epoll_stamp_now[index] |= (revision & 0x7fffffffu) << 32;
+            const u64 edges = kernel.scheduler().epoll_edges(id);
+            wait.reports.epoll_stamp_now[index] |= (edges & 0x7fffffffu) << 32;
         }
         return true;
     }

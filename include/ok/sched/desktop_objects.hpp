@@ -68,9 +68,16 @@ struct EpollObject
     bool used{};
     u16 description{0xffffu};
     u32 generation{};
-    u32 revision{}; // Registration changes and descendant expirations.
+    u32 revision{}; // Registration changes and descendant expirations: new edges.
+    u32 retired{};  // Entries reported or closed: an owner's copy is stale, no new edge.
     usize count{};
     std::array<EpollEntry, max_epoll_entries> entries{};
+
+    // What a parked owner compares its registrations with.
+    [[nodiscard]] u32 snapshot() const
+    {
+        return revision + retired;
+    }
 };
 
 struct EventfdObject
@@ -289,7 +296,7 @@ public:
                 if (object.entries[index].description == description)
                 {
                     remove_entry(object, index);
-                    changed(object);
+                    ++object.retired;
                 }
                 else
                 {

@@ -129,12 +129,21 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntr
             }
             ++target->references;
         }
-        *retained_revision = object->revision;
+        *retained_revision = object->snapshot();
     }
     return count;
 }
 
 u32 SchedulerState::epoll_revision(u16 epoll) const
+{
+    const OfdGuard table(ofd_table_);
+    const auto* open = open_description(epoll);
+    const auto* object =
+        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
+    return object ? object->snapshot() : 0;
+}
+
+u32 SchedulerState::epoll_edges(u16 epoll) const
 {
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(epoll);
@@ -156,8 +165,9 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
     {
         if (object->entries[index].description == target && object->entries[index].fd == fd)
         {
-            // Other parked owners must see a consumed edge or one-shot.
-            ++object->revision;
+            // Other parked owners must see a consumed edge or one-shot. It
+            // is no edge of this instance for the sets that watch it.
+            ++object->retired;
             if (oneshot)
             {
                 object->entries[index].disabled = true;

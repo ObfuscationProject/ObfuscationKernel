@@ -89,6 +89,9 @@ or a timer expiration advances it and each enabled ancestor once under
 `ofd_table`, including expirations accounted by a read or gettime. A nested
 edge combines the channel counters with that generation after evaluating
 the children. Removing a channel cannot cancel a generation change.
+An entry that a report consumed (`EPOLLET`, `EPOLLONESHOT`) or that a close
+removed is counted apart: it makes a sleeping owner's snapshot stale but is
+no edge for the sets around the instance.
 `EPOLL_CTL_ADD` of an epoll target that is, or watches, the
 instance itself, or that would nest more than four deep, is `ELOOP`.
 
@@ -98,7 +101,7 @@ instance itself, or that would nest more than four deep, is `ELOOP`.
 under the description lock. Every poll links the instance change channel,
 even for an empty set, and links nested instances too. A successful ADD,
 MOD or DEL wakes that channel after dropping the lock. The owner refreshes
-the snapshot on a generation change and rebuilds the links if it sleeps
+the snapshot when either count changes and rebuilds the links if it sleeps
 again. A change during linking forces another pass even for a quiet target.
 
 The common readiness wait (`begin_poll`) reports ready registrations
