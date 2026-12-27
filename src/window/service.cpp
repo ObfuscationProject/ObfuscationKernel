@@ -3073,6 +3073,13 @@ void Service::forget(const Window& window)
 
 // ---- Events ------------------------------------------------------------------
 
+bool Service::private_input(const Connection& connection) const
+{
+    // The program's reset follows the last decision, even across short reads.
+    return connection.role == OK_WINDOW_ROLE_INPUT_METHOD || connection.field_unread
+           || ((field_ || field_pending_) && focused_->connection == &connection);
+}
+
 Result<usize> Service::read(Connection& connection, std::span<ok_window_event> out)
 {
     usize count = 0;

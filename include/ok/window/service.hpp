@@ -474,6 +474,7 @@ public:
     // Whole events, as many as fit; would_block when none is due.
     Result<usize> read(Connection& connection, std::span<ok_window_event> out);
     [[nodiscard]] bool readable(const Connection& connection) const;
+    [[nodiscard]] bool private_input(const Connection& connection) const;
 
     // A single pass under the lock. Later changes belong to their producers.
     template <typename Collect>

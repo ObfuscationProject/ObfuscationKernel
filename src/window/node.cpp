@@ -871,10 +871,9 @@ public:
         {
             const Guard guard(lock);
             auto& connection = *static_cast<Connection*>(file.private_data);
-            if (connection.role == OK_WINDOW_ROLE_INPUT_METHOD && !connection.ended
-                && !connection.opened_by(call.pid, call.euid))
+            if (!connection.ended && service.private_input(connection) && !connection.opened_by(call.pid, call.euid))
             {
-                return Result<usize>{Status::permission("not the engine process")};
+                return Result<usize>{Status::permission("not the input endpoint")};
             }
             return service.read(connection, {events.data(), wanted});
         }();

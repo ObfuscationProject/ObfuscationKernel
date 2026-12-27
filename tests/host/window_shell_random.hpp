@@ -548,6 +548,9 @@ void shell_node(Machine& machine)
     key.serial = events[1].serial;
     key.action = OK_WINDOW_KEY_FORWARD;
     CHECK(!method(OK_WINDOW_IOC_RETURN_KEY, key));
+    program.call.pid = 9;
+    CHECK(program.read(events, sizeof(events)) == -OK_EPERM);
+    program.call.pid = 5;
     auto menu = popup(root.window);
     menu.flags = OK_WINDOW_CREATE_GRABBED;
     menu.serial = key.serial;
@@ -561,6 +564,20 @@ void shell_node(Machine& machine)
     const auto before = wakes.load();
     retire_process(grant.pid);
     CHECK(wakes.load() > before && method.poll() == module_poll_hup);
+    program.call.pid = 9;
+    CHECK(program.read(events, sizeof(events)) == -OK_EPERM);
+    program.call.pid = 5;
+    bool delivered = false;
+    do
+    {
+        CHECK(program.read(events, sizeof(events[0])) == sizeof(events[0]));
+        if (events[0].type == OK_WINDOW_EVENT_KEY && events[0].values[1])
+        {
+            CHECK(!delivered && events[0].serial == key.serial && events[0].field == field.field);
+            delivered = true;
+        }
+    } while (events[0].type != OK_WINDOW_EVENT_TEXT_FIELD);
+    CHECK(delivered && !events[0].field);
     Program replacement(machine, 1000, grant.pid);
     join.role = OK_WINDOW_ROLE_INPUT_METHOD;
     CHECK(replacement(OK_WINDOW_IOC_CONNECT, join) == -OK_EPERM);

@@ -245,8 +245,10 @@ the descriptors. A later ioctl cannot reclaim the role on this open.
    desktop number. Only one engine can connect (EBUSY for a second).
    Passing the file cannot delegate CONNECT as the engine, engine reads,
    candidate operations, field operations or key decisions to another
-   process. Ordinary programs use ROLE_PROGRAM. The engine has no
-   clipboard, ordinary window, task or scene rights.
+   process. Only the program opener can read its event stream from a
+   pending BEGIN through the last field reset. Ordinary programs use
+   ROLE_PROGRAM. The engine has no clipboard, ordinary window, task or
+   scene rights.
 4. PID zero clears the designation. A successful replacement, clearing,
    engine exit, exec, change of effective UID or desktop end revokes the
    role and field under the window lock and wakes the old file with
@@ -356,8 +358,11 @@ unless a successful new activation already superseded it.
   replayed. An unread offer is withdrawn. A release may arrive before
   the decision or be delayed behind a later press. The service matches it
   automatically. A stalled socket does not grant the client a key timeout.
-  On socket failure discard unconfirmed edits and let the kernel resolve
-  the press. The engine can pass a pending press or release its role.
+  On socket failure stop accepting proposals. Keep an acknowledged
+  proposal until the ordered decision, recovery or reset reaches the
+  program. A decision can already be queued when the socket closes.
+  Apply only a confirmed edit to its original recipient. The engine
+  can pass a pending press or release its role.
 - Explicit field replacement, END with an unanswered offer, owner exit,
   window destruction, loss of focus or seat, desktop switch, lock or end
   cancels unanswered offers. Returning to the same window never revives
