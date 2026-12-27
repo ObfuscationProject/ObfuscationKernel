@@ -581,6 +581,84 @@ void race()
     reader.join();
     assert(live->metadata().link_count == 1 && !live->references_);
 }
+
+// Replacing renames of two CPUs under an index: a refused or conflicting
+// change keeps the index, and the replaced name never goes missing.
+void replacement()
+{
+    auto fs = std::make_unique<VirtualFileSystem>();
+    assert(fs->create("/dir", NodeType::directory));
+    auto& dir = *static_cast<RamNode*>(fs->lookup("/dir"));
+    assert(fs->create("/dir/live", NodeType::regular) && fs->create("/dir/other", NodeType::regular));
+    auto* live = warm(dir, "live");
+    auto* other = lookup(dir, "other");
+    const ResolveContext stranger{.credentials = {1000, 1000}, .check_search = true};
+    auto detached = dir.detach_child("live", *other);
+    assert(detached && !detached.value() && dir.index_.load());
+    assert(!dir.detach_child("live", *live, stranger) && dir.index_.load());
+    auto moved = dir.move_child("live", *live, dir, "other", nullptr);
+    assert(moved && !moved.value() && dir.index_.load());
+    moved = dir.move_child("live", *live, dir, "other", other);
+    assert(moved && moved.value() && !dir.index_.load());
+    assert(warm(dir, "other") == live);
+    missing(dir, "live");
+    assert(fs->rename("/dir/other", "/dir/live"));
+
+    std::atomic<int> ready{};
+    std::atomic<bool> done{};
+    const auto replace = [&](const char* source)
+    {
+        assert(fs->create(source, NodeType::regular));
+        assert(fs->rename(source, "/dir/live"));
+    };
+    std::thread reader(
+        [&]
+        {
+            ScopedHostedCpu cpu(1);
+            assert(rcu_join());
+            ready.fetch_add(1);
+            do
+            {
+                // Leave the writers' window open long enough to build an index.
+                for (int i = 0; i < 16; ++i)
+                {
+                    assert(lookup(dir, "live")->type() == NodeType::regular);
+                }
+                rcu_report();
+            } while (!done.load());
+            assert(rcu_depart());
+        }
+    );
+    std::thread writer(
+        [&]
+        {
+            ScopedHostedCpu cpu(2);
+            assert(rcu_join());
+            ready.fetch_add(1);
+            do
+            {
+                replace("/dir/second");
+                rcu_report();
+            } while (!done.load());
+            assert(rcu_depart());
+        }
+    );
+    while (ready.load() != 2)
+    {
+        std::this_thread::yield();
+    }
+    for (int i = 0; i < 2000; ++i)
+    {
+        replace("/dir/first");
+        sched::run_kernel_tasks();
+    }
+    done.store(true);
+    reader.join();
+    writer.join();
+    missing(dir, "first");
+    missing(dir, "second");
+    assert(lookup(dir, "live")->metadata().link_count == 1 && dir.child_count_ == 1);
+}
 #endif
 } // namespace
 
@@ -594,6 +672,7 @@ int main()
           pressure,
           backoff,
           race,
+          replacement,
           counters,
           mutation_cost,
           useful_indexes,
