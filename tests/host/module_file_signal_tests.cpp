@@ -299,6 +299,51 @@ void unix_ready_before_binding(Kernel& kernel, bool peek)
     release(kernel, pid);
 }
 
+void resume_parked_connect(Kernel& kernel, bool reinstall)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& scheduler = kernel.scheduler();
+    auto& process = *scheduler.find(pid);
+    const auto socket = [&]
+    {
+        const auto fd = scheduler.create_unix_socket(process.resources());
+        CHECK(fd);
+        return fd.value();
+    };
+    const auto id = [&](i32 fd) { return process.fd_table().entry(fd)->description; };
+    const sched::UnixPeerCredentials peer{pid, 0, 0};
+    const std::string_view first{"\0a", 2}, second{"\0b", 2};
+    const auto listener = id(socket()), other = id(socket());
+    CHECK(scheduler.bind_unix_abstract(listener, first));
+    CHECK(scheduler.bind_unix_abstract(other, second));
+    CHECK(scheduler.listen_unix_socket(listener, 1, peer));
+    CHECK(scheduler.listen_unix_socket(other, 1, peer));
+    CHECK(scheduler.connect_unix_socket(id(socket()), nullptr, peer, first));
+    const auto fd = socket();
+    const auto alias = kernel.posix().duplicate(fd);
+    CHECK(alias);
+    const auto replacement = reinstall ? id(alias.value()) : id(socket());
+    std::memcpy(user(read_at), "\1\0\0a", 4);
+    enter(kernel, pid, pid, 42, fd, read_at, 4); // connect
+    auto& thread = process.leader();
+    CHECK(thread.syscall_pending && thread.wait_registration.active());
+    CHECK(scheduler.install_descriptor(process.resources(), fd, replacement));
+    if (!reinstall)
+    {
+        CHECK(scheduler.connect_unix_socket(id(alias.value()), nullptr, peer, second));
+        CHECK(!thread.wait_registration.active());
+    }
+    CHECK(scheduler.listen_unix_socket(listener, 2, peer));
+    resume(kernel, pid, pid);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == -9);
+    expect(!scheduler.unix_name(replacement, true));
+    // A new call can use the replacement and the room left in the queue.
+    enter(kernel, pid, pid, 42, fd, read_at, 4);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == 0);
+    release(kernel, pid);
+}
+
 // File locks share the descriptor wait binding and its signal decision.
 void parked_lock(Kernel& kernel, bool record, bool restart)
 {
@@ -759,6 +804,8 @@ int main()
     retire_parked_lock(kernel, false);
     unix_ready_before_binding(kernel, true);
     unix_ready_before_binding(kernel, false);
+    resume_parked_connect(kernel, false);
+    resume_parked_connect(kernel, true);
     restart_after_link(kernel, false);
     restart_after_link(kernel, true);
     parked_read(kernel, false);

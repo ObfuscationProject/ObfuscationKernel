@@ -112,11 +112,27 @@ i64 run_unix_path_call(
         result = run(connect_key);
         if (result == would_wait && unix_wait_channel(scheduler, operation, slot->description, connect_key) == channel)
         {
+            if (operation == abi::linux_user::UnixPathCall::connect)
+            {
+                auto& client = scheduler.current_thread()->unix_connect;
+                client = {static_cast<i32>(fd), slot->description, slot->installation};
+            }
             complete = false;
             return result;
         }
         scheduler.cancel_current_wait(ticket.value());
     }
     return result;
+}
+
+inline bool unix_connect_replaced(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+{
+    const auto& client = thread.unix_connect;
+    if (client.fd < 0)
+    {
+        return false;
+    }
+    const auto* slot = process.fd_table().entry(client.fd);
+    return !slot || !slot->used || slot->description != client.description || slot->installation != client.installation;
 }
 } // namespace ok::user::native

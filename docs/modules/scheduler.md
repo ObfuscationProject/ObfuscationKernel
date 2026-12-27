@@ -124,6 +124,10 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   slot holds that tid (`thread_at`). `WaitTicket` carries the same index, so
   `complete_wait` finds its waiter without a search; a ticket armed outside
   `register_current_wait` (no index) is still found by its identities.
+  Detached channel and deadline batches carry the PID as well as the slot,
+  TID and low 32 bits of the wait generation. Under the task lock, lookup
+  checks that the slot is live and still names that PID before reading the
+  PCB. Completion and probing repeat the check after reacquiring the lock.
   Signal interruption distinguishes a matching completion from a stale
   ticket under the task lock. See [locking](locking.md).
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch

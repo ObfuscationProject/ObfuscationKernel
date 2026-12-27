@@ -486,6 +486,9 @@ A cross-process kill sets a pending exit that a thread of the target applies
 at its next pick. Exec makes every step that can refuse it first (scheduler
 `preflight_replace_image`, the entry stack plan, VFS retirement), so a
 refused exec thaws the group and leaves siblings running.
+Another CPU can still wake a frozen sibling. Exec collects TLS from the
+live thread slots and takes one task-locked snapshot of state, ticket,
+channel and completion for each pending VFS request.
 `scripts/test_native_exec_eviction.py` and `scripts/test_group_transition.py`
 run exec and exit with siblings on modelled CPUs through the actual runtime
 (scope=model).

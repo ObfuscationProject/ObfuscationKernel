@@ -3264,6 +3264,7 @@ bool step(Kernel& kernel)
     }
     if (!running->syscall_pending)
     {
+        running->unix_connect = {};
 #if defined(OK_STEP_SIGNALS)
         if (lock.held() && ![&] {
                 const SignalHold signals;
@@ -3741,6 +3742,11 @@ bool step(Kernel& kernel)
                 )
                 {
                     result = *stored;
+                }
+                // A replacement may even route the saved connect to another socket family.
+                else if (unix_connect_replaced(*process, *running))
+                {
+                    result = -9;
                 }
                 else if (
                     (process->resources().personality == Personality::native

@@ -1525,25 +1525,22 @@ public:
         {
             auto handle = vfs_continuations.pending(pid_, thread.tid);
             const auto ticket = vfs_continuations.ticket(handle);
+            auto completion = sched::WaitCompletion::none;
             if (handle.request)
             {
                 ++requests;
-                const bool active = thread.state == sched::ProcessState::blocked
-                                    && thread.wait_reason == sched::ThreadWaitReason::vfs_operation
-                                    && thread.wait_key == handle.request && thread.wait_registration.pending(ticket);
-                const bool ready =
-                    !thread.wait_registration.active() && thread.wait_registration.ticket() == ticket
-                    && thread.wait_registration.completion() == sched::WaitCompletion::ready
-                    && thread.wait_reason == sched::ThreadWaitReason::none && thread.wait_key == 0
-                    && (thread.state == sched::ProcessState::runnable || thread.state == sched::ProcessState::running);
+                const auto wait = scheduler.wait_snapshot(process, thread);
+                completion = wait.completion;
+                const bool active = wait.active && wait.state == sched::ProcessState::blocked;
+                const bool ready = !wait.active && wait.runnable() && completion == sched::WaitCompletion::ready;
                 if (!thread.entry_stack.pool || scheduler.find_thread(pid_, thread.tid) != &thread
-                    || (!active && !ready))
+                    || wait.ticket != ticket || wait.reason != sched::ThreadWaitReason::vfs_operation
+                    || wait.key != handle.request || (!active && !ready))
                 {
                     return Status::fault("VFS image retirement lost its exact old scheduler ticket");
                 }
             }
-            records_[count_++] =
-                {thread.tid, thread.entry_stack, handle, ticket, thread.wait_registration.completion()};
+            records_[count_++] = {thread.tid, thread.entry_stack, handle, ticket, completion};
         }
         if (vfs_continuations.pending_count(pid_) != requests)
         {
@@ -1665,12 +1662,10 @@ struct ExecRetirement
     ExecRetirement(const sched::ProcessControlBlock& process, sched::ThreadId invoking)
         : caller(invoking)
     {
-        for (const auto& thread : process.thread_records())
+        // A wake can change a frozen thread's state, but not its slot membership.
+        for (const auto& thread : process.live_threads())
         {
-            if (thread.state != sched::ProcessState::exited)
-            {
-                static_cast<void>(threads.push_back({thread.tid, thread.tls}));
-            }
+            static_cast<void>(threads.push_back({thread.tid, thread.tls}));
         }
     }
 

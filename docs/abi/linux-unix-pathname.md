@@ -105,14 +105,17 @@ connect to a full queue return would-block. Otherwise they wait. The accepting
 thread parks on the listener's read channel. A connector watches both the
 listener and the client by description (`unix_connect_wait_key`). A committed
 accept, listener close or backlog increase that makes room wakes the listener
-channel. Connecting a shared client wakes its channel, so a caller waiting on
-another full listener retries and gets `EISCONN`. Each full-backlog attempt
-returns its own key, even when callers share a client description. If the retry
-selects another listener, the caller cancels the old ticket and resumes on
-its CPU before linking on the new channel. A closed listener refuses the
-connect. A wake runs the call again from its start, so one waiter succeeds
-and the others wait on. If two threads accept at once, the second waits
-for the first to finish.
+channel. A parked connect keeps the client's descriptor number, open
+description and installation token. Before redispatch, a closed or replaced
+descriptor returns `EBADF`, even if a sibling reinstalled the same description.
+Connecting a shared client wakes its channel. A caller waiting on another
+full listener with the original descriptor retries and gets `EISCONN`.
+Each full-backlog attempt returns its own key, even when callers share a
+client description. If the retry selects another listener, the caller cancels
+the old ticket and resumes on its CPU before linking on the new channel.
+A closed listener refuses the connect. A wake retries the call, so one
+waiter succeeds and the others wait on. If two threads accept at once,
+the second waits for the first to finish.
 
 A signal ends the wait with `EINTR`, or restarts the call when its handler has
 `SA_RESTART`, as for a pipe read. The same holds for a waiting `sendto` and

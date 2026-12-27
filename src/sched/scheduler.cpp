@@ -47,6 +47,12 @@ bool process_allowed_on(const ProcessControlBlock& process, smp::CpuId cpu, Proc
     return false;
 }
 
+// A detached ticket can outlive its process. Embryos build the PCB outside the task lock.
+bool live_wait_owner(const ProcessSlot& slot, ProcessId owner)
+{
+    return slot.state() == ProcessLifecycle::live && slot.pid.load(std::memory_order_acquire) == owner;
+}
+
 // Holds a slot's task lock unless this CPU holds it already: the scheduler's
 // entry points take it, and the transitions they share run inside them.
 class TaskHold final
@@ -3598,7 +3604,10 @@ bool SchedulerState::link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 k
         entry = wait_channels_.insert(
             static_cast<u8>(reason),
             key,
-            {static_cast<u32>(ticket.thread), static_cast<u32>(ticket.generation), ticket.index},
+            {static_cast<u32>(ticket.thread),
+             static_cast<u32>(ticket.generation),
+             ticket.index,
+             static_cast<u32>(ticket.owner)},
             links.head
         );
     }
@@ -3682,7 +3691,7 @@ void SchedulerState::release_wait_links(u16 index)
     }
 }
 
-std::optional<WaitTicket> SchedulerState::pending_ticket(u16 index, u32 thread, u32 generation)
+std::optional<WaitTicket> SchedulerState::pending_ticket(u16 index, u32 owner, u32 thread, u32 generation)
 {
     if (index >= max_thread_slots)
     {
@@ -3690,9 +3699,13 @@ std::optional<WaitTicket> SchedulerState::pending_ticket(u16 index, u32 thread, 
     }
     auto& slot = slots_[index / max_threads_per_process];
     TaskHold hold{slot};
+    if (!live_wait_owner(slot, owner))
+    {
+        return std::nullopt;
+    }
     const auto& tcb = slot.pcb.threads_[index % max_threads_per_process];
     const auto ticket = tcb.wait_registration.ticket();
-    if (tcb.slot_state == ThreadSlotState::free || static_cast<u32>(tcb.tid) != thread
+    if (tcb.slot_state != ThreadSlotState::live || tcb.tid != thread || ticket.owner != owner
         || !tcb.wait_registration.active() || static_cast<u32>(ticket.generation) != generation)
     {
         return std::nullopt;
@@ -3769,9 +3782,14 @@ bool SchedulerState::arm_wait_deadline(WaitTicket ticket, u64 deadline, Deadline
     const DeadlineLock::Guard guard{deadline_lock_};
     auto& entry = deadline_waits_[ticket.index];
     // One wait, one deadline: the earlier of two arms of the same wait.
-    const DeadlineEntry armed{static_cast<u32>(ticket.thread), static_cast<u32>(ticket.generation), action};
-    if (deadlines_.contains(ticket.index) && entry.thread == armed.thread && entry.generation == armed.generation
-        && deadlines_.when(ticket.index) <= deadline)
+    const DeadlineEntry armed{
+        static_cast<u32>(ticket.owner),
+        static_cast<u32>(ticket.thread),
+        static_cast<u32>(ticket.generation),
+        action
+    };
+    if (deadlines_.contains(ticket.index) && entry.owner == armed.owner && entry.thread == armed.thread
+        && entry.generation == armed.generation && deadlines_.when(ticket.index) <= deadline)
     {
         return true;
     }
@@ -3876,7 +3894,7 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
             }
             // Only the wait the key was armed for: one that completed or
             // re-armed meanwhile does not match.
-            const auto ticket = pending_ticket(item.key, item.entry.thread, item.entry.generation);
+            const auto ticket = pending_ticket(item.key, item.entry.owner, item.entry.thread, item.entry.generation);
             if (!ticket)
             {
                 continue;
@@ -3912,6 +3930,10 @@ bool SchedulerState::probe_wait(WaitTicket ticket, bool kick_owner)
     smp::CpuId placed = no_cpu, owner = no_cpu;
     {
         TaskHold hold{slot};
+        if (!live_wait_owner(slot, ticket.owner))
+        {
+            return false;
+        }
         auto& thread = slot.pcb.threads_[ticket.index % max_threads_per_process];
         if (thread.tid != ticket.thread || thread.owner != ticket.owner || thread.state != ProcessState::blocked
             || !thread.wait_registration.pending(ticket) || thread.probe)
@@ -3964,8 +3986,7 @@ bool SchedulerState::wait_pending(WaitTicket ticket)
     }
     auto& slot = slots_[ticket.index / max_threads_per_process];
     TaskHold hold{slot};
-    // An embryo builds its PCB outside the task lock.
-    if (slot.state() != ProcessLifecycle::live || slot.pid.load(std::memory_order_acquire) != ticket.owner)
+    if (!live_wait_owner(slot, ticket.owner))
     {
         return false;
     }
@@ -4022,7 +4043,6 @@ SchedulerState::WaitClaim SchedulerState::claim_wait(
     // outside register_current_wait has no slot: it is found under the
     // kernel lock.
     ProcessSlot* slot = nullptr;
-    ThreadControlBlock* thread = nullptr;
     if (ticket.index != invalid_thread_index)
     {
         if (ticket.index >= max_thread_slots)
@@ -4030,26 +4050,30 @@ SchedulerState::WaitClaim SchedulerState::claim_wait(
             return WaitClaim::stale;
         }
         slot = &slots_[ticket.index / max_threads_per_process];
-        thread = &slot->pcb.threads_[ticket.index % max_threads_per_process];
     }
-    else if (auto* process = find(ticket.owner); process && in_table(*process))
+    else
     {
         smp::check_bkl("SchedulerState::complete_wait");
-        slot = &task_slot(*process);
-        thread = find_thread(ticket.owner, ticket.thread);
-    }
-    if (!slot || !thread)
-    {
-        return WaitClaim::stale;
+        slot = visible_slot(ticket.owner);
+        if (!slot)
+        {
+            return WaitClaim::stale;
+        }
     }
     smp::CpuId placed = no_cpu;
     {
         TaskHold hold{*slot};
+        if (!live_wait_owner(*slot, ticket.owner))
+        {
+            return WaitClaim::stale;
+        }
         const auto& process = slot->pcb;
-        if (thread->slot_state == ThreadSlotState::free || thread->tid != ticket.thread || thread->owner != ticket.owner
-            || process.pid() != ticket.owner || !lifecycle_visible(slot->state())
-            || process.state_ == ProcessState::zombie || process.state_ == ProcessState::exited
-            || thread->wait_registration.ticket() != ticket)
+        auto* thread = ticket.index == invalid_thread_index
+                           ? find_thread(ticket.owner, ticket.thread)
+                           : &slot->pcb.threads_[ticket.index % max_threads_per_process];
+        if (!thread || thread->slot_state != ThreadSlotState::live || thread->tid != ticket.thread
+            || thread->owner != ticket.owner || process.pid() != ticket.owner || process.state_ == ProcessState::zombie
+            || process.state_ == ProcessState::exited || thread->wait_registration.ticket() != ticket)
         {
             return WaitClaim::stale;
         }
@@ -4120,7 +4144,8 @@ void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource s
         const auto taken = wait_channels_.take(static_cast<u8>(reason), key, batch);
         for (usize i = 0; i < taken.count; ++i)
         {
-            if (const auto ticket = pending_ticket(batch[i].index, batch[i].thread, batch[i].generation))
+            const auto& item = batch[i];
+            if (const auto ticket = pending_ticket(item.index, item.owner, item.thread, item.generation))
             {
                 static_cast<void>(complete_wait(*ticket, WaitCompletion::ready, source));
             }

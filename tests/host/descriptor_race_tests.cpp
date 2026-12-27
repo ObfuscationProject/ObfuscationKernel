@@ -1403,6 +1403,52 @@ void udp_ticket_lifetime()
     expect_clean_checks();
 }
 
+void detached_ticket_lifetime()
+{
+    Fixture f;
+    auto& scheduler = f.scheduler;
+    const auto pid = f.process();
+    f.run(pid);
+    auto pin = scheduler.pin(pid);
+    CHECK(pin);
+    auto& slot = *pin.slot();
+    for (bool embryo : {true, false})
+    {
+        const auto wait = scheduler.register_current_wait(ThreadWaitReason::pipe_write, 7);
+        CHECK(wait && scheduler.arm_wait_deadline(wait.value(), 42, DeadlineAction::probe));
+        // Leave a matching registration behind the changed slot header.
+        {
+            const TaskGuard guard{slot};
+            if (embryo)
+            {
+                slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::embryo));
+            }
+            else
+            {
+                slot.pid.store(pid + 1);
+            }
+        }
+        // Neither detached batch may reach a second hold for a claim or probe.
+        const auto holds = [] { return smp::lock_stat_total(smp::LockStat::task, false); };
+        const auto before = holds();
+        scheduler.wake_waiters(ThreadWaitReason::pipe_write, 7);
+        CHECK(holds() == before + 1);
+        std::array<u16, max_processes> due{};
+        CHECK(scheduler.expire_deadlines(42, due) == 0 && holds() == before + 2);
+        CHECK(!scheduler.complete_wait(wait.value(), WaitCompletion::ready));
+        CHECK(!scheduler.probe_wait(wait.value()));
+        {
+            const TaskGuard guard{slot};
+            slot.pid.store(pid);
+            slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::live));
+        }
+        CHECK(scheduler.wait_pending(wait.value()));
+        scheduler.cancel_current_wait(wait.value());
+    }
+    scheduler.put_prev(0);
+    expect_clean_checks();
+}
+
 // A shared client can see two full listeners between a call and its link.
 void connect_channels()
 {
@@ -1498,6 +1544,7 @@ void connect_channels()
 
 int main()
 {
+    detached_ticket_lifetime();
     connect_channels();
     udp_ticket_lifetime();
     close_versus_pinned_read();

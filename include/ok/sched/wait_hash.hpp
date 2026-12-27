@@ -24,7 +24,7 @@
 namespace ok::sched
 {
 
-// What a linked entry remembers of its wait: the waiter's TCB slot and tid,
+// What a linked entry remembers of its wait: the waiter's TCB slot, pid, tid,
 // and the low 32 bits of its registration generation. A completion turns it
 // back into the full ticket under the waiter's task lock.
 struct WaitHashTicket
@@ -32,6 +32,7 @@ struct WaitHashTicket
     u32 thread{};
     u32 generation{};
     u16 index{0xffff};
+    u32 owner{};
 
     [[nodiscard]] constexpr bool operator==(const WaitHashTicket&) const = default;
 };
@@ -43,7 +44,7 @@ struct WaitHashTicket
 template <usize Buckets, usize Entries, RunQueueLock Lock>
 class WaitHash final : private NonCopyable
 {
-    static_assert(Buckets != 0 && Buckets <= 256, "an entry names its bucket in one byte");
+    static_assert(Buckets != 0 && Buckets <= 256, "bucket indices fit in one byte");
     static_assert(Entries != 0 && Entries < 0xffff, "entry indices are u16 with 0xffff for none");
 
 public:
@@ -92,9 +93,11 @@ public:
         auto& entry = entries_[index];
         const auto bucket = static_cast<u8>(bucket_of(reason, key));
         entry.reason = reason;
-        entry.bucket = bucket;
         entry.key = key;
-        entry.ticket = ticket;
+        entry.thread = ticket.thread;
+        entry.generation = ticket.generation;
+        entry.index = ticket.index;
+        entry.owner = ticket.owner;
         entry.owner_next = owner_next;
         entry.next = none;
         auto& list = buckets_[bucket];
@@ -125,7 +128,7 @@ public:
         }
         auto& entry = entries_[index];
         owner_next = entry.owner_next;
-        auto& list = buckets_[entry.bucket];
+        auto& list = buckets_[bucket_of(entry.reason, entry.key)];
         list.lock.lock();
         const bool linked = entry.linked;
         if (linked)
@@ -179,7 +182,7 @@ public:
                 taken.more = true;
                 break;
             }
-            out[taken.count++] = entry.ticket;
+            out[taken.count++] = {entry.thread, entry.generation, entry.index, entry.owner};
             detach(list, previous, at);
             at = next;
         }
@@ -223,13 +226,13 @@ private:
     // 32 bytes: the pool sits in every scheduler instance.
     struct Entry
     {
-        std::atomic<u32> claimed{};
-        WaitHashTicket ticket{};
         u64 key{};
+        std::atomic<u32> claimed{};
+        u32 thread{}, generation{}, owner{};
+        u16 index{};
         u16 next{none};       // Bucket list, under the bucket lock.
         u16 owner_next{none}; // The owner's chain, the owner's alone.
         u8 reason{};
-        u8 bucket{};
         bool linked{}; // Under the bucket lock.
     };
 

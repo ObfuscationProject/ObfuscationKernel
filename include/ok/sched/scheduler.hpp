@@ -151,6 +151,15 @@ struct ThreadControlBlock
     bool syscall_delay_slot{false};
     DeadlineWait native_deadline{};
     WaitRegistration wait_registration{};
+
+    // A parked connect can outlive the descriptor installation.
+    struct UnixConnect
+    {
+        i32 fd{-1};
+        u16 description{invalid_description};
+        u64 installation{};
+    } unix_connect{};
+
     u32 console_wait_epoch{}; // Original input generation survives readiness wakes.
     // The process's continue generation when a console or PTY data wait was
     // armed; a continue since then re-runs the job-control check.
@@ -2341,7 +2350,7 @@ private:
     void release_wait_links(u16 index);
     void publish_earliest_locked();
     // The full ticket of the pending wait a compact one names, if still pending.
-    [[nodiscard]] std::optional<WaitTicket> pending_ticket(u16 index, u32 thread, u32 generation);
+    [[nodiscard]] std::optional<WaitTicket> pending_ticket(u16 index, u32 owner, u32 thread, u32 generation);
     void count_wake(WakeSource source);
     [[nodiscard]] bool steal_eligible(ThreadHandle handle, smp::CpuId victim, smp::CpuId cpu) const;
     // The CPU 0 fallback of select_cpu admits a thread whose affinity names no configured CPU.
@@ -2584,10 +2593,11 @@ private:
     DeadlineLock deadline_lock_{};
     DeadlineHeap<deadline_keys> deadlines_{};
 
-    // The wait a thread key belongs to (its tid and the low 32 bits of its
+    // The wait a thread key belongs to (its pid, tid and the low 32 bits of its
     // generation; the slot is the key) and what its expiry does.
     struct DeadlineEntry
     {
+        u32 owner{};
         u32 thread{};
         u32 generation{};
         DeadlineAction action{};
