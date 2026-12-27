@@ -260,6 +260,34 @@ void configuration_and_dad()
 
 void duplicate_address()
 {
+    net::EthernetInterface blocked;
+    CHECK(blocked.configure(config()) && blocked.tick(0));
+    CHECK(blocked.tick(3000) && !blocked.local(self6) && blocked.control_pending() == 1);
+    CHECK(!blocked.next_deadline());
+    take(blocked);
+    CHECK(blocked.next_deadline() == 4000 && blocked.tick(3999) && !blocked.local(self6));
+    CHECK(blocked.tick(4000) && blocked.local(self6));
+
+    net::EthernetInterface full;
+    CHECK(full.configure(config()));
+    for (usize i = 0; i < full.control_capacity; ++i)
+    {
+        CHECK(
+            full.receive(arp(1, wire::broadcast_mac, router_mac, router4, {}, self4), 0).family
+            == net::Delivery::control
+        );
+    }
+    CHECK(full.tick(0) && full.control_pending() == full.control_capacity);
+    take(full);
+    CHECK(full.tick(1000) && !full.local(self6));
+    for (usize i = 1; i < full.control_capacity; ++i)
+    {
+        take(full);
+    }
+    CHECK(full.tick(2000) && !full.local(self6));
+    CHECK(nd(icmp6(take(full))).target == self6);
+    CHECK(full.tick(3000) && full.local(self6));
+
     net::EthernetInterface nic;
     CHECK(nic.configure(config()) && nic.tick(0));
     take(nic);

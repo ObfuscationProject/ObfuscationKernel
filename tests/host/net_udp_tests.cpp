@@ -55,7 +55,9 @@ struct Fixture
     {
         CHECK(udp.attach_interface(nic));
         CHECK(udp.configure({self_mac, router_mac, self4, router4}));
-        CHECK(nic.configured() && nic.tick(0) && nic.tick(1000) && nic.local(self6));
+        CHECK(nic.configured() && nic.tick(0) && nic.control());
+        nic.pop_control();
+        CHECK(nic.tick(1000) && nic.local(self6));
         while (nic.control())
         {
             nic.pop_control();

@@ -693,7 +693,7 @@ public:
                 {
                     a.state = Ipv6AddressState::deprecated;
                 }
-                if (a.state != Ipv6AddressState::tentative || now_ < a.dad_deadline)
+                if (a.state != Ipv6AddressState::tentative || a.dad_slot != control_capacity || now_ < a.dad_deadline)
                 {
                     continue;
                 }
@@ -713,12 +713,11 @@ public:
                     a.address,
                     {}
                 );
-                if (built)
+                const auto queued = control_count_;
+                if (built && send(built.value()) && control_count_ > queued)
                 {
-                    static_cast<void>(send(built.value()));
+                    a.dad_slot = (control_head_ + queued) % control_capacity;
                 }
-                ++a.dad_sent;
-                a.dad_deadline = deadline(now_, dad_retransmit_ms);
             }
         }
         if (config_.ipv6 && solicitations_ < router_solicitations && now_ >= solicit_deadline_ && !router_seen_)
@@ -779,7 +778,7 @@ public:
         {
             if (a.used)
             {
-                if (a.state == Ipv6AddressState::tentative)
+                if (a.state == Ipv6AddressState::tentative && a.dad_slot == control_capacity)
                 {
                     take(a.dad_deadline);
                 }
@@ -821,6 +820,16 @@ public:
         if (!control_count_)
         {
             return;
+        }
+        // Only driver acceptance starts the conflict response interval.
+        for (auto& a : addresses_)
+        {
+            if (a.dad_slot == control_head_)
+            {
+                a.dad_slot = control_capacity;
+                a.dad_sent = true;
+                a.dad_deadline = deadline(now_, dad_retransmit_ms);
+            }
         }
         control_head_ = (control_head_ + 1) % control_capacity;
         --control_count_;
@@ -870,7 +879,8 @@ private:
         u8 prefix{};
         Ipv6AddressState state{};
         u64 valid_until{}, preferred_until{}, dad_deadline{};
-        u8 dad_sent{};
+        u8 dad_slot{control_capacity};
+        bool dad_sent{};
     };
 
     struct Frame
@@ -1026,7 +1036,7 @@ private:
             if (!a.used)
             {
                 ++address_count_;
-                a = {true, address, prefix, Ipv6AddressState::tentative, valid, preferred, now_, 0};
+                a = {true, address, prefix, Ipv6AddressState::tentative, valid, preferred, now_};
                 return;
             }
         }

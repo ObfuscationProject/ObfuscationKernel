@@ -246,9 +246,15 @@ void udp_clock(Kernel& kernel, Link& extension)
     CHECK(udp.configure(link));
     auto socket = udp.open();
     CHECK(socket);
+    extension.credit = 0;
     CHECK(kernel.poll_network());
     const auto address = net::wire::link_local_from_mac(link.local_mac);
-    expect(!udp.interface()->local(address));
+    mock::now = 1000000000;
+    CHECK(kernel.poll_network());
+    expect(!extension.submissions && !udp.interface()->local(address));
+    extension.credit = 8;
+    CHECK(kernel.poll_network());
+    expect(extension.submissions && !udp.interface()->local(address));
     extension.credit = 0;
     std::array<std::byte, net::NativeUdpService::frame_capacity> frame{};
     auto sent = udp.build_datagram(socket.value(), net::wire::Ipv4{192, 0, 2, 9}, 9000, {}, frame);

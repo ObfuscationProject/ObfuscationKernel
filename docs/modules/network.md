@@ -17,6 +17,8 @@ Layers:
 - `EthernetInterface` (`interface.hpp`): link filtering, ARP and neighbour
   discovery replies, ICMP echo and port unreachable, IPv6 duplicate address
   detection, router solicitation and SLAAC, routed egress with held packets.
+  An IPv6 address stays tentative until one second after the driver
+  accepts its solicitation. A full control queue retries on a later tick.
   Its IPv4 address, prefix, routes and administrative state change at run
   time (Linux devinet/FIB semantics, one address); the Linux interface and
   routing ioctls on a socket (`ok/user/linux_interface_ioctl.hpp`:
