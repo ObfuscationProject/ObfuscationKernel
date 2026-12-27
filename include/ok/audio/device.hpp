@@ -65,7 +65,8 @@ public:
     // Copy before returning. Would-block accepts nothing.
     virtual Status submit(Token token, std::span<const std::byte> pcm) = 0;
     virtual Status start() = 0;
-    // Nonblocking, including a poll of the transport. Tag XRUN with the stream epoch.
+    // Poll the transport without blocking. Tag terminal events with the epoch and zero frames.
+    // Report pending loss before XRUN and both before any overflow of the batch.
     virtual Result<u32> reap(std::span<Completion> completions) = 0;
     [[nodiscard]] virtual Position position() const = 0;
     // Success fences the old stream. Never free reachable storage on failure.

@@ -144,6 +144,42 @@ void transitions()
     assert(s.shutdown() && s.shutdown() && !s.change_session(3, true));
 }
 
+void terminal_batches()
+{
+    for (unsigned fault = 0; fault < 4; ++fault)
+    {
+        Fixture f;
+        f.run();
+        auto& d = f.device;
+        const auto token = d.tokens[0];
+        assert(d.post({token, 0, Outcome::underrun}));
+        if (fault == 1)
+        {
+            assert(d.post({token, 0, Outcome::lost}));
+        }
+        if (fault == 2)
+        {
+            assert(d.post({token, 1, Outcome::consumed}));
+        }
+        if (fault == 3)
+        {
+            assert(d.post({{token.epoch, token.serial + periods}, period_frames, Outcome::consumed}));
+        }
+        assert(d.consume() && d.post({token, period_frames, Outcome::consumed}) && d.consume());
+        assert(f.s.service().ok() == !fault);
+        const auto progress = f.s.progress();
+        assert(progress.completed == 2 * period_frames && progress.discarded == 3 * period_frames);
+        if (fault)
+        {
+            assert(f.s.state() == State::lost && !d.stops && d.resets == 1);
+        }
+        else
+        {
+            assert(f.s.state() == State::xrun && d.stops == 1 && !d.resets && progress.underruns == 1);
+        }
+    }
+}
+
 void failures()
 {
     for (unsigned i = 0; i < 8; ++i)
@@ -326,6 +362,7 @@ int main()
     p.consume();
     assert(!p.completed);
     transitions();
+    terminal_batches();
     failures();
     random_model();
     std::puts("PASS audio playback model, counted attachment and randomized queue");

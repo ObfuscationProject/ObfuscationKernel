@@ -222,6 +222,7 @@ public:
         {
             return lose();
         }
+        serial_base_ = serial_;
         transition(State::prepared);
         return {};
     }
@@ -256,7 +257,7 @@ public:
                 {
                     return lose();
                 }
-                const Token token{epoch_, ++serial_};
+                const Token token{epoch_, serial_ + 1};
                 if (auto status = device_->submit(token, pcm); !status)
                 {
                     if (status.code() != StatusCode::would_block)
@@ -266,6 +267,7 @@ public:
                     blocked_ = true;
                     return status;
                 }
+                ++serial_;
                 slot = token;
                 ++queued_;
                 progress_.submitted += period_frames;
@@ -371,6 +373,8 @@ public:
         {
             blocked_ = false;
         }
+        // Reap transfers the whole batch. Resolve terminal events only after accounting it.
+        bool lost{}, underrun{};
         for (u32 i = 0; i < count.value(); ++i)
         {
             const auto& record = batch[i];
@@ -380,27 +384,35 @@ public:
             }
             if (record.outcome == Outcome::underrun)
             {
-                ++progress_.underruns;
-                return stop(State::xrun, true);
+                underrun = true;
+                lost |= record.frames != 0;
+                continue;
             }
-            if (record.outcome != Outcome::consumed)
+            if (record.outcome != Outcome::consumed || record.frames != period_frames || state_ == State::prepared
+                || record.token.serial <= serial_base_ || record.token.serial > serial_)
             {
-                return lose();
+                lost = true;
+                continue;
             }
             for (auto& slot : slots_)
             {
                 if (slot.serial && slot == record.token)
                 {
-                    if (record.frames != period_frames || state_ == State::prepared)
-                    {
-                        return lose();
-                    }
                     slot = {};
                     --queued_;
                     progress_.consume();
                     break;
                 }
             }
+        }
+        if (lost)
+        {
+            return lose();
+        }
+        if (underrun)
+        {
+            ++progress_.underruns;
+            return stop(State::xrun, true);
         }
         if (!queued_ && state_ == State::draining)
         {
@@ -465,7 +477,7 @@ private:
     State state_{};
     Owner owner_{};
     Progress progress_{};
-    u64 generation_{}, session_{}, epoch_{}, serial_{}, changes_{};
+    u64 generation_{}, session_{}, epoch_{}, serial_{}, serial_base_{}, changes_{};
     bool admitted_{}, blocked_{}, quiesced_{};
     std::array<Token, periods> slots_{};
     u32 queued_{};
