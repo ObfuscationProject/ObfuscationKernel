@@ -1,4 +1,6 @@
 #include "../kernel/model/audio.hpp"
+#include "ok/arch/clock.hpp"
+#include "ok/arch/realtime.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/fs/module_file_table.hpp"
@@ -16,6 +18,20 @@ namespace
 Fake published;
 unsigned references{};
 } // namespace
+
+namespace ok::arch
+{
+Result<u64> monotonic_nanoseconds()
+{
+    return 1;
+}
+
+Result<time::EpochReading> read_epoch_source()
+{
+    return Status::not_initialized();
+}
+
+} // namespace ok::arch
 
 namespace ok
 {

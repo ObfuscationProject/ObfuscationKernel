@@ -14,8 +14,11 @@ There is no hot detach, recording, kernel mixer or built-in hardware driver.
 Progress and exhaustion refer to device-published completions. No speaker
 position, continuity or physical underrun can be inferred from an unpublished
 period. A refill can succeed while the last old completion is delayed. DRAIN
-can start in that interval and finish when that completion arrives. A silent
-device must still time out. Bound all device waits even with a stopped clock.
+can start in that interval and finish when that completion arrives within
+its deadline. Bound control and reset waits even with a stopped clock.
+Keep the driver watchdog for running TX. The kernel supplies an independent
+deadline for DRAIN. It does not schedule periodic checks for other silent
+IRQ-driven streams when the platform timer fails.
 
 The v1 driver changes are an appended `u32 Position::flags{}` and
 `Outcome::missed_refill` for a publication race inferred by the driver.
@@ -61,8 +64,9 @@ Reap polls for progress even without an IRQ and returns at most six records.
 A consumed record names the exact token and one full period. Tag terminal
 events with the current epoch and zero frames. Check all queues before
 returning. Include pending loss and missed refill in this batch even
-when full, giving loss priority. Current-epoch loss retires even an idle output. Fail
-reap directly for transport failure if the current epoch is unknown.
+when full, giving loss priority. Current-epoch loss retires even an idle
+output. Fail reap directly for transport failure if the current epoch is
+unknown.
 The service accounts unique consumption across the entire batch before
 resolving loss or malformed records, then published exhaustion.
 IRQ handlers synchronize with the driver independently, harvest bounded
@@ -106,10 +110,17 @@ drops the outgoing lease and opens admission only if requested and safe.
 Acquisition binds one open file, PID and nonzero lease generation. Repeating
 the same acquisition preserves the lease. Until its first successful
 PREPARE a fresh lease reports timestamp zero and latency UINT32_MAX.
-The outgoing lease retains its final timing through DROP until release. Configuration admits only the
-fixed tuple before doing arithmetic. Prepare commits it to hardware. Submit
+The outgoing lease retains its final timing through DROP until release.
+Configuration admits only the fixed tuple before doing arithmetic. Prepare commits it to hardware. Submit
 accepts a full period or nothing. Start requires at least five. Drain closes
 submission and finishes asynchronously at zero with a non-discarding stop.
+The drain budget is the queued frame count at the cutoff divided by
+48,000 frames/s plus 250 ms for scheduling and completion publication.
+It ranges from 270 to 370 ms and never restarts on partial progress.
+At expiry a final reap can still complete the drain. Otherwise the service
+marks the position uncertain, retires the device and attempts reset.
+Affected opens get POLLERR and POLLHUP and GET_STATUS returns ENXIO.
+
 Drop stops synchronously. Both normally return to configured. Release
 gives up the lease, and shutdown resets the device.
 
@@ -117,8 +128,8 @@ Stream epochs fence late completions and stale writes. A unique serial names
 each submission. A duplicate cannot return a second credit. Frame counters
 wrap modulo 2^64 under serialization and never determine occupancy. An
 exhausted running queue increments missed refills, stops the stream
-in XRUN and requires prepare and fresh PCM. No finite prefill guarantees continuity during a
-synchronous storage stall.
+in XRUN and requires prepare and fresh PCM. No finite prefill guarantees
+continuity during a synchronous storage stall.
 
 `scripts/test_audio.py` runs the hosted fake, accounting and random model.
 The debug `audio/playback-model` point uses a private fake. Neither exercises
@@ -217,6 +228,17 @@ device pinned with its shutdown callback installed. CPU 0 attempts one
 completion batch per outer pass after draining interrupts and before network
 and storage work when polled or posted. A busy gate retains a retry and
 keeps CPU 0 from entering idle. File wakes use normal scheduler channels.
+
+A drain posts return work and cancels CPU 0's idle window. Until the drain
+ends CPU 0 keeps admitting local interrupts and checking the deadline on
+each outer pass. Without a post a driven device is reaped only at expiry.
+An unavailable, regressing or stuck monotonic counter starts a check of
+the board RTC after 32 stalled passes. CPU 0 reads the hardware source
+every 32 passes, independent of software wall-clock settings. Its deadline
+allows the remaining budget plus up to one RTC tick for coarse samples.
+A limit of 1,048,576 passes bounds failure of both clocks. These checks
+require continuing CPU 0 execution and access to the playback gate.
+
 The rising running-stream POLLOUT edge gives the last successful writer a
 one-turn preference on its own CPU within the scheduler's fair granule.
 Each write still submits only one period. There is no worker task or

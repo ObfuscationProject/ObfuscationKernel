@@ -400,7 +400,7 @@ public:
     }
 
     // One batch per pass. The kernel never waits for the next period.
-    Status service()
+    Status service(bool drain_expired = false)
     {
         if (!present())
         {
@@ -471,9 +471,17 @@ public:
         {
             return stop(State::xrun, true);
         }
-        if (!queued_ && state_ == State::draining)
+        if (state_ == State::draining)
         {
-            return stop(State::configured, false);
+            // Credit the final published batch before declaring a timeout.
+            if (!queued_)
+            {
+                return stop(State::configured, false);
+            }
+            if (drain_expired)
+            {
+                return lose();
+            }
         }
         return {};
     }

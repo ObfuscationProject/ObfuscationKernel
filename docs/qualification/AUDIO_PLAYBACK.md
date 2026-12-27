@@ -9,6 +9,8 @@ stops at the kernel SDK. It supplies no hardware driver or user program.
 - `python3 -B scripts/test_audio.py` checks C layout, hosted module client
   declarations under ten profile selections, counted attachment, fake
   completions (including withheld publication), stop flags, idle loss,
+  lease timing, ignored late XRUN, deferred reset, drain expiry with a
+  frozen or missing clock, coarse RTC and a silent device,
   typed shared IRQ retirement, memory pressure, copy faults, poll races
   and randomized stream and file histories. It limits individual hosted
   node frames to 1 KiB. Profile selection alone uses the host ABI.
@@ -91,7 +93,11 @@ Check node permissions, service ownership and silence before admission.
 Exercise PCI, MMIO and forced polling. Delay publication across refill,
 DRAIN, STOP and RELEASE. Leave XRUN negotiation disabled. Inject a late
 underrun through STOP and after the next START. Check that only published
-TX exhaustion causes recovery. Verify the lower bound,
+TX exhaustion causes recovery. With outstanding TX and no notification,
+freeze or disable monotonic time after DRAIN. Verify RTC fallback,
+error wake and reset, then test a final published completion at expiry.
+Check that ordinary IRQ-driven playback needs no timeout recovery.
+Verify the lower bound,
 fresh exact PREPARE, lost interrupts, duplicate responses and shared-line
 retirement. Test committed guest shutdown with active playback, an
 unattached device, failed probe and unacknowledged reset. Verify the

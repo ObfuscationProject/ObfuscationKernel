@@ -1,10 +1,14 @@
 // Real module file table and node, fake device and user memory.
 #include "../kernel/model/audio.hpp"
 #include "hosted_race.hpp"
+#include "ok/arch/clock.hpp"
+#include "ok/arch/realtime.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/fs/module_file_table.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "ok/smp/gate.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/uapi/audio.h"
 #include "ok/uapi/syscall.h"
 
@@ -19,6 +23,10 @@ using namespace ok::audio;
 
 namespace
 {
+u64 monotonic = 1, rtc_resolution = 1;
+time::EpochTime rtc{};
+unsigned rtc_reads{};
+bool no_clock{}, no_rtc{};
 Service* output;
 auto& files = fs::kernel_module_files;
 u16 index_of_node;
@@ -386,6 +394,129 @@ void contracts()
     assert(!d.running && !d.depth);
 }
 
+void drain_deadline()
+{
+    enum Scenario
+    {
+        partial,
+        frozen,
+        coarse,
+        unavailable,
+        published,
+        regressed,
+        restarted,
+        midway,
+        both_frozen
+    };
+
+    for (auto path : {partial, frozen, coarse, unavailable, published, regressed, restarted, midway, both_frozen})
+    {
+        Fixture f;
+        File control(root, OK_O_RDONLY);
+        assert(!control.session(1, 1));
+        File a;
+        auto lease = a.acquire(1);
+        a.prepare(lease);
+        a.start(lease);
+        auto& d = f.device;
+        const auto left = path == partial ? 2U : target;
+        while (d.depth > left)
+        {
+            assert(d.consume());
+        }
+        monotonic = path == regressed ? ~u64{} - 5 : 100;
+        no_clock = path == coarse || path == unavailable;
+        no_rtc = path == unavailable;
+        rtc_resolution = path == coarse ? time::nanoseconds_per_second : 1;
+        rtc = {70, 0};
+        rtc_reads = 0;
+        smp::return_work[0].begin();
+        sched::idle_window.begin();
+        {
+            smp::ScopedHostedCpu remote(1);
+            assert(!a.control(OK_AUDIO_IOC_DRAIN, lease));
+        }
+        assert(drain_pending() && smp::return_work[0].pending() && !sched::idle_window.valid());
+        sched::idle_window.end();
+        auto status = a.status(lease);
+        assert(status.state == OK_AUDIO_DRAINING && status.queued_periods == left);
+        const u32 budget = 250000000 + left * 20000000;
+        if (path == partial || path == published || path == restarted)
+        {
+            monotonic += budget - 1;
+            assert(d.consume() && poll_device() && f.service.state() == State::draining);
+            assert(!rtc_reads && a.status(lease).queued_periods == left - 1);
+            if (path == published)
+            {
+                while (d.depth)
+                {
+                    assert(d.consume());
+                }
+            }
+            if (path == restarted)
+            {
+                assert(!a.control(OK_AUDIO_IOC_DROP, lease));
+                a.prepare(lease);
+                a.start(lease);
+                assert(!a.control(OK_AUDIO_IOC_DRAIN, lease));
+                ++monotonic;
+                assert(poll_device() && a.status(lease).state == OK_AUDIO_DRAINING);
+                monotonic += budget - 2;
+            }
+            assert(poll_device(false) && f.service.state() == State::draining);
+            ++monotonic;
+            assert(poll_device(path == restarted) && !drain_pending());
+            if (path == published)
+            {
+                assert(a.status(lease).state == OK_AUDIO_CONFIGURED && !d.resets);
+                continue;
+            }
+        }
+        else
+        {
+            const u32 elapsed = path == midway ? 100000000 : 0;
+            monotonic += elapsed;
+            if (path == regressed)
+            {
+                monotonic = 1;
+            }
+            for (unsigned i = 0; i < 128; ++i)
+            {
+                assert(poll_device(path == regressed));
+            }
+            assert(rtc_reads && f.service.state() == State::draining);
+            if (path == coarse)
+            {
+                ++rtc.seconds;
+            }
+            else if (path != both_frozen)
+            {
+                rtc.nanoseconds = budget - elapsed - 1;
+            }
+            for (unsigned i = 0; i < 128; ++i)
+            {
+                assert(poll_device(path == regressed));
+            }
+            assert(f.service.state() == State::draining);
+            if (path != both_frozen)
+            {
+                rtc = time::add_elapsed(rtc, rtc_resolution).value();
+            }
+            const unsigned bound = no_rtc || path == both_frozen ? 1U << 21 : 128U;
+            for (unsigned i = 0; f.service.present() && i < bound; ++i)
+            {
+                assert(poll_device(path == regressed));
+            }
+        }
+        assert(!drain_pending());
+        assert(f.service.state() == State::lost && d.resets == 1 && f.service.progress().uncertain);
+        assert(a.poll() == (module_poll_hup | module_poll_err));
+        assert(a.control(OK_AUDIO_IOC_GET_STATUS, status) == -OK_ENXIO);
+    }
+    no_clock = no_rtc = false;
+    monotonic = 1;
+}
+
 void lease_timing()
 {
     Fixture f;
@@ -612,6 +743,26 @@ void random_model()
 
 namespace ok
 {
+Result<u64> arch::monotonic_nanoseconds()
+{
+    if (no_clock)
+    {
+        return Status::io_error();
+    }
+    return monotonic;
+}
+
+Result<time::EpochReading> arch::read_epoch_source()
+{
+    assert(smp::current_cpu() == 0);
+    ++rtc_reads;
+    if (no_rtc)
+    {
+        return Status::io_error();
+    }
+    return time::EpochReading{rtc, time::EpochSource::goldfish, rtc_resolution};
+}
+
 NativeModuleLoader& native_module_loader()
 {
     static NativeModuleLoader loader;
@@ -674,6 +825,7 @@ int main()
     storage();
     admission_fence();
     contracts();
+    drain_deadline();
     lease_timing();
     stop_lower_bound();
     race();

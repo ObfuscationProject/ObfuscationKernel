@@ -258,7 +258,9 @@ FIFO unmasks reception. Notifications follow lock release.
 
 A playback driver can use `EventSource::audio` to coalesce completion
 notifications (see [audio](audio.md)). The outer loop retains a local retry
-if the playback gate is busy. The optional audio counters appear in
+if the playback gate is busy. DRAIN vetoes idle and checks time without
+synthesizing device posts. The loop continues to accept local IRQs. The
+optional audio counters appear in
 `OK_IRQ_EVENTS` only when driven or polled.
 
 A completion and a repost can run simultaneously on different CPUs. Each

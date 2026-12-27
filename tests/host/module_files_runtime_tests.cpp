@@ -59,6 +59,11 @@ extern "C" Status ok_boot_filesystem(fs::VirtualFileSystem& vfs)
 
 namespace ok::arch
 {
+Result<time::EpochReading> read_epoch_source()
+{
+    return Status::not_initialized();
+}
+
 Status initialize_clock()
 {
     return Status::success();

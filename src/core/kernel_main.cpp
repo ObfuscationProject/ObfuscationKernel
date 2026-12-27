@@ -160,14 +160,23 @@ namespace ok::detail
         {
             ok::smp::bkl_unlock();
         }
-        static_cast<void>(ok::interrupt::drain_platform_irqs());
+        if (!native_shutdown_pending() && ok::audio::drain_pending())
+        {
+            // Keep accepting IRQs without halting on a possibly stopped timer.
+            ok::interrupt::service_slice_interrupts();
+        }
+        else
+        {
+            static_cast<void>(ok::interrupt::drain_platform_irqs());
+        }
         if (!native_shutdown_pending())
         {
             if (ok::audio::lifecycle)
             {
-                if (ok::interrupt::take_event(ok::interrupt::EventSource::audio) || audio_pending)
+                const bool notified = ok::interrupt::take_event(ok::interrupt::EventSource::audio) || audio_pending;
+                if (notified || ok::audio::drain_pending())
                 {
-                    audio_pending = !ok::audio::poll_device();
+                    audio_pending = !ok::audio::poll_device(notified);
                 }
             }
             else
@@ -224,7 +233,8 @@ namespace ok::detail
             ok_platform_debug_exit(0x11u);
             halt_forever();
         }
-        bool did_work = audio_pending || tasks_worked || ok::sched::kernel_tasks_pending();
+        bool did_work =
+            audio_pending || ok::audio::drain_pending() || tasks_worked || ok::sched::kernel_tasks_pending();
         // A driven source is read only after its interrupt posted it; the
         // platform posts it again while bytes remain.
         using ok::interrupt::EventSource;
@@ -281,7 +291,7 @@ namespace ok::detail
             const auto target = timers < network ? timers : network;
             if (!native_shutdown_pending() && target && (!native_userland_started || ok::ok_userland_idle())
                 && !ok::sched::kernel_tasks_pending() && !ok::interrupt::events_posted() && !ok::smp::hotplug::pending()
-                && ok::sched::idle_window.valid())
+                && !ok::audio::drain_pending() && ok::sched::idle_window.valid())
             {
                 waited = ok::interrupt::idle_until_interrupt(target);
             }

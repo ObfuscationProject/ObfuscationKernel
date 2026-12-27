@@ -20,8 +20,9 @@ Status attach_playback(PlaybackDevice& device, std::string_view name);
 
 // Start after optional driver attachment, before the first user program.
 Status start_service();
-// False retains the completion indication across a busy gate.
-bool poll_device();
+// CPU 0 checks drains even without a device post. False retains a busy post.
+[[nodiscard]] bool drain_pending();
+bool poll_device(bool notified = true);
 void retire_process(u32 pid);
 void revoke();
 Status shutdown();

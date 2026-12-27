@@ -1,9 +1,13 @@
 #include "ok/audio/node.hpp"
 
+#include "ok/arch/clock.hpp"
+#include "ok/arch/realtime.hpp"
 #include "ok/audio/service.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/fs/module_file_table.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "ok/smp/gate.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/syscall/linux.hpp"
 #include "ok/uapi/audio.h"
 #include "ok/uapi/syscall.h"
@@ -30,6 +34,78 @@ static_assert(
 
 using Gate = smp::ServingGate<smp::LockRank::audio>;
 constexpr Gate& gate = service_gate;
+
+// The gate protects both clock samples. Only CPU 0 reads the board RTC.
+struct DrainDeadline
+{
+    u64 remaining{}, last{};
+    time::EpochTime limit{};
+    u32 stalled{};
+    bool started{}, fallback{};
+
+    void arm(u32 queued)
+    {
+        *this = {};
+        constexpr u64 period_ns = period_frames * time::nanoseconds_per_second / playback_format.rate;
+        constexpr u64 allowance = 250000000;
+        remaining = queued * period_ns + allowance;
+        if (auto now = arch::monotonic_nanoseconds())
+        {
+            started = true;
+            last = now.value();
+        }
+    }
+
+    bool expired()
+    {
+        if (auto now = arch::monotonic_nanoseconds(); started && now && now.value() > last)
+        {
+            const auto elapsed = now.value() - last;
+            if (elapsed >= remaining)
+            {
+                return true;
+            }
+            remaining -= elapsed;
+            last = now.value();
+            if (!fallback)
+            {
+                stalled = 0;
+                return false;
+            }
+        }
+        // Bound even two failed clocks. Space out slow CMOS and I2C reads.
+        if (++stalled == (1U << 20))
+        {
+            return true;
+        }
+        if (stalled % 32)
+        {
+            return false;
+        }
+        const auto rtc = arch::read_epoch_source();
+        if (!rtc)
+        {
+            return false;
+        }
+        const auto sample = rtc.value().time;
+        if (!fallback)
+        {
+            // A coarse first sample can precede the actual start by almost one tick.
+            auto end = time::add_elapsed(sample, remaining + rtc.value().resolution_ns - 1);
+            if (end)
+            {
+                limit = end.value();
+                fallback = true;
+            }
+            return false;
+        }
+        return sample.seconds > limit.seconds
+               || (sample.seconds == limit.seconds && sample.nanoseconds >= limit.nanoseconds);
+    }
+};
+
+constinit DrainDeadline deadline{};
+constinit std::atomic<bool> draining{};
 
 memory::ModuleMemory& heap()
 {
@@ -95,6 +171,23 @@ Open& opened(ModuleFile& file)
 // reference spanning the unlocked wake even if the last descriptor closes.
 void publish_and_leave()
 {
+    const bool active = playback().state() == State::draining;
+    if (active != draining.load(std::memory_order_relaxed))
+    {
+        if (active)
+        {
+            deadline.arm(playback().queued());
+        }
+        draining.store(active, std::memory_order_release);
+        if (active)
+        {
+            smp::return_work[0].post_before_wake();
+            if (sched::idle_window.earlier(smp::current_cpu() != 0))
+            {
+                smp::send_ipi(0, smp::ipi_kick);
+            }
+        }
+    }
     Open* wakes{};
     const bool pending = playback().state() == State::running && playback().writable();
     if (!pending && refill_tid.load(std::memory_order_relaxed))
@@ -140,16 +233,9 @@ void publish_and_leave()
 }
 
 template <typename Operation>
-Status run(Operation operation, bool polling = false)
+Status run(Operation operation)
 {
-    if (polling)
-    {
-        if (!gate.try_enter())
-        {
-            return Status::would_block();
-        }
-    }
-    else if (auto status = gate.enter(); !status)
+    if (auto status = gate.enter(); !status)
     {
         return status;
     }
@@ -623,9 +709,28 @@ Status start_service()
     return status;
 }
 
-bool poll_device()
+bool drain_pending()
 {
-    return run([] { return playback().service(); }, true).code() != StatusCode::would_block;
+    return draining.load(std::memory_order_acquire);
+}
+
+bool poll_device(bool notified)
+{
+    if (!gate.try_enter())
+    {
+        return !notified;
+    }
+    const bool expired = playback().state() == State::draining && deadline.expired();
+    if (notified || expired)
+    {
+        static_cast<void>(playback().service(expired));
+        publish_and_leave();
+    }
+    else
+    {
+        gate.leave();
+    }
+    return true;
 }
 
 void retire_process(u32 pid)
