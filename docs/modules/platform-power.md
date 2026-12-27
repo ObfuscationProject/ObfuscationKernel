@@ -52,8 +52,9 @@ ABI moves to 91, restacked over linux-desktop-abi's 90 (`modules.md`).
 Discovery runs before `ok_kernel_entry`, single-threaded, and only reads:
 FDT and ACPI parsing, the PSCI_VERSION call, Malta configuration reads. The
 requests run in `terminal_dispatch` after interrupts were disabled, at the
-coordinator's outer boundary once storage is sealed; they take no lock (the
-lock-rank table is unchanged) and write only the discovered registers. A
+coordinator's outer boundary once storage is sealed. PCI configuration
+access on Malta and the optional PIIX4 path uses the kernel's shared
+`pci_config` leaf lock. Requests write only the discovered registers. A
 request that returns (the firmware or board ignored it) leaves the CPU in the
 terminal hold, as before.
 

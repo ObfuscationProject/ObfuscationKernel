@@ -9,6 +9,7 @@
 
 #include "ok/arch/clock.hpp"
 #include "ok/arch/native.hpp"
+#include "ok/arch/pci_config.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/core/module_services.hpp"
 #include "ok/display/device.hpp"
@@ -225,6 +226,9 @@ namespace
     // AArch64 reads the CPU index inline (TPIDR_EL1).
     OK_MODULE_EXPORT(arch::detail::NativeInstructions<arch::configured_architecture()>::cpu_index);
 #endif
+    OK_MODULE_EXPORT(arch::pci_config_read);
+    OK_MODULE_EXPORT(arch::pci_config_write);
+    OK_MODULE_EXPORT(arch::pci_config_update);
     OK_MODULE_EXPORT(interrupt::platform_irqs_started);
     OK_MODULE_EXPORT(interrupt::bind_device_irq);
     OK_MODULE_EXPORT(interrupt::unbind_device_irq);

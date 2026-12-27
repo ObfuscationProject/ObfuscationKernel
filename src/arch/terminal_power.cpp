@@ -2,6 +2,7 @@
 
 #include "ok/arch/native.hpp"
 #include "ok/arch/pc8042_reset.hpp"
+#include "ok/arch/pci_config.hpp"
 #include "ok/arch/piix4_pm_poweroff.hpp"
 
 #include <bit>
@@ -211,45 +212,14 @@ struct Registers
 };
 
 #if defined(__mips__)
-// Malta: the PIIX4 power-management function behind the GT-64120 bridge
-// (KSEG1 0xbbe00cf8/cfc; the bridge swaps configuration data for a big-endian
-// CPU, so only the address word is byte-swapped, as the OS PCI helper does).
-struct MaltaPm
+// Malta: the PIIX4 power-management function behind the GT-64120 bridge.
+// PMBA (0x40) gets the installed I/O base and PMREGMISC (0x80) bit 0 enables
+// PM I/O decoding; the poweroff writes then reach PMCNTRL.
+inline void enable_malta_pm(u8 slot, u16 base) noexcept
 {
-    static uptr kseg1(u32 physical) noexcept
-    {
-        return static_cast<uptr>(static_cast<i64>(static_cast<i32>(0xa0000000u | physical)));
-    }
-
-    static u32 address(u8 slot, u8 offset) noexcept
-    {
-        const u32 value = 0x80000000u | (u32{slot} << 11) | (3u << 8) | (offset & 0xfcu);
-        return std::endian::native == std::endian::big ? __builtin_bswap32(value) : value;
-    }
-
-    static u32 read(u8 slot, u8 offset) noexcept
-    {
-        *reinterpret_cast<volatile u32*>(kseg1(0x1be00cf8)) = address(slot, offset);
-        asm volatile("sync" ::: "memory");
-        return *reinterpret_cast<volatile u32*>(kseg1(0x1be00cfc));
-    }
-
-    static void write(u8 slot, u8 offset, u32 value) noexcept
-    {
-        *reinterpret_cast<volatile u32*>(kseg1(0x1be00cf8)) = address(slot, offset);
-        asm volatile("sync" ::: "memory");
-        *reinterpret_cast<volatile u32*>(kseg1(0x1be00cfc)) = value;
-        asm volatile("sync" ::: "memory");
-    }
-
-    // PMBA (0x40) gets the installed I/O base and PMREGMISC (0x80) bit 0
-    // enables PM I/O decoding; the poweroff writes then reach PMCNTRL.
-    static void enable(u8 slot, u16 base) noexcept
-    {
-        write(slot, 0x40, u32{base} | 1u);
-        write(slot, 0x80, read(slot, 0x80) | 1u);
-    }
-};
+    pci_config_write({slot, 3}, 0x40, u32{base} | 1u);
+    pci_config_update({slot, 3}, 0x80, 0, 1u);
+}
 #endif
 
 #if defined(__aarch64__) || defined(__arm__)
@@ -342,7 +312,7 @@ struct PlatformActions
 #if defined(__mips__)
                 if (installed.malta_pm_enable)
                 {
-                    MaltaPm::enable(installed.malta_pm_slot, installed.malta_pm_base);
+                    enable_malta_pm(installed.malta_pm_slot, installed.malta_pm_base);
                 }
 #endif
                 Registers::apply_all(installed.poweroff_writes, installed.poweroff_count);
@@ -459,19 +429,7 @@ struct TerminalBackend<Architecture::x86_64>
     {
         static u32 read_configuration(u8 slot, u8 function, u8 offset) noexcept
         {
-            // Local IRQ closure serializes each CF8/CFC pair on this one-CPU profile.
-            // This does not supply a cross-CPU PCI configuration lock.
-            u64 flags;
-            asm volatile("pushfq; popq %0; cli" : "=r"(flags) : : "memory");
-            u32 previous;
-            asm volatile("inl %1, %0" : "=a"(previous) : "Nd"(u16{0xcf8}) : "memory");
-            const u32 address = 0x80000000u | (u32{slot} << 11) | (u32{function} << 8) | (offset & 0xfcu);
-            asm volatile("outl %0, %1" : : "a"(address), "Nd"(u16{0xcf8}) : "memory");
-            u32 value;
-            asm volatile("inl %1, %0" : "=a"(value) : "Nd"(u16{0xcfc}) : "memory");
-            asm volatile("outl %0, %1" : : "a"(previous), "Nd"(u16{0xcf8}) : "memory");
-            asm volatile("pushq %0; popfq" : : "r"(flags) : "memory", "cc");
-            return value;
+            return pci_config_read({slot, function}, offset & 0xfcu);
         }
     };
 
