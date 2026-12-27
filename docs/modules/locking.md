@@ -74,7 +74,7 @@ has them all.
 | 44 | `module_maps` | A | 1 | Driver-backed user mappings: the areas of module file mappings, their generations and zap counts (`module-files.md` row 15); inside it a file reference (`module_files`) and the backend's translation writers (`arch_spaces`, `page_pool`) |
 | 45 | `module_files` | A, leaf | 1 | Native modules' character regions, device nodes and module files: slots, generations, reference counts (`module-files.md`) |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
-| 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
+| 48 | `device` | A | per driver | Driver rings and UART FIFO access, the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Native modules' RCU grace-period state and callback lists (`module-services.md`) |
 | 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |

@@ -172,7 +172,9 @@ An undriven source, before the service starts or without a bound line, is
 polled on every pass. The UART receive rings are one
 `ConsoleRing` (`src/interrupt/console_ring.hpp`) on every profile: the
 handler fills it, and the console is read outside the handler only to refill
-a ring that overflowed.
+a ring that overflowed. Both paths serialize bytes, FIFO access, backlog
+and receive masking under one device lock. Whichever refill drains the
+FIFO unmasks reception. Notifications follow lock release.
 
 `sched::WaitRegistration` records the `WakeSource` that completed a wait:
 another thread, a timer (every timeout), an interrupt-driven device event, or

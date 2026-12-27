@@ -13,7 +13,7 @@ namespace ok::interrupt
 // the console again while bytes remain. A full ring leaves the rest in the
 // FIFO; take() refills from it once the ring is empty, because an edge line
 // does not fire again for bytes that were already waiting. Until the console
-// is driven take() reads the UART itself. Boot CPU, interrupts disabled.
+// is driven take() reads the UART itself. Any CPU, interrupts disabled.
 //
 // A level-triggered UART keeps its line asserted while bytes wait, so a full
 // ring would be interrupted again as soon as its line is unmasked, and a device
@@ -35,13 +35,13 @@ public:
     template <typename Read, typename Quiet = NoQuiet>
     void fill(Read read, Quiet quiet = {})
     {
-        refill(read);
-        if (backlog_ && !quiet_)
+        bool pending{};
         {
-            quiet(true);
-            quiet_ = true;
+            const Lock::Guard guard(lock_);
+            refill(read, quiet);
+            pending = head_ != tail_;
         }
-        if (head_ != tail_)
+        if (pending)
         {
             post_event(EventSource::console);
         }
@@ -50,29 +50,30 @@ public:
     template <typename Read, typename Quiet = NoQuiet>
     int take(Read read, Quiet quiet = {})
     {
-        if (head_ == tail_)
+        int value;
+        bool pending;
         {
-            if (!event_driven(EventSource::console))
-            {
-                return read();
-            }
-            if (!backlog_)
-            {
-                return -1;
-            }
-            refill(read);
-            if (!backlog_ && quiet_)
-            {
-                quiet(false);
-                quiet_ = false;
-            }
+            const Lock::Guard guard(lock_);
             if (head_ == tail_)
             {
-                return -1;
+                if (!event_driven(EventSource::console))
+                {
+                    return read();
+                }
+                if (!backlog_)
+                {
+                    return -1;
+                }
+                refill(read, quiet);
+                if (head_ == tail_)
+                {
+                    return -1;
+                }
             }
+            value = bytes_[tail_++ % Capacity];
+            pending = head_ != tail_ || backlog_;
         }
-        const int value = bytes_[tail_++ % Capacity];
-        if (head_ != tail_ || backlog_)
+        if (pending)
         {
             post_event(EventSource::console);
         }
@@ -80,8 +81,11 @@ public:
     }
 
 private:
-    template <typename Read>
-    void refill(Read read)
+    using Lock = smp::RankedSpinLock<smp::LockRank::device>;
+    Lock lock_{};
+
+    template <typename Read, typename Quiet>
+    void refill(Read read, Quiet quiet)
     {
         backlog_ = true;
         while (head_ - tail_ < Capacity)
@@ -90,9 +94,14 @@ private:
             if (value < 0)
             {
                 backlog_ = false;
-                return;
+                break;
             }
             bytes_[head_++ % Capacity] = static_cast<u8>(value);
+        }
+        if (backlog_ != quiet_)
+        {
+            quiet(backlog_);
+            quiet_ = backlog_;
         }
     }
 

@@ -962,6 +962,49 @@ static void check_console_ring()
     );
     CHECK(interrupt::take_event(EventSource::console) && ring.take(read, set_quiet) == 'F');
     CHECK(!interrupt::take_event(EventSource::console) && quiet_calls == 2);
+
+    // A shared-line handler can be the one to finish a quiet refill.
+    for (int i = 0; i < 5; ++i)
+    {
+        uart.receive(i);
+    }
+    ring.fill(read, set_quiet);
+    CHECK(quiet);
+    for (int i = 0; i < 4; ++i)
+    {
+        CHECK(ring.take(read, set_quiet) == i);
+    }
+    ring.fill(read, set_quiet);
+    CHECK(!quiet && ring.take(read, set_quiet) == 4);
+    interrupt::discard_event(EventSource::console);
+
+    constexpr unsigned count = 12000;
+    unsigned next{};
+    std::atomic<bool> done{};
+    const auto fifo = [&] { return next == count ? -1 : static_cast<int>((next++) % 251); };
+    std::thread handler(
+        [&]
+        {
+            const smp::ScopedHostedCpu remote{1};
+            while (!done.load())
+            {
+                ring.fill(fifo);
+            }
+        }
+    );
+    for (unsigned i = 0; i < count;)
+    {
+        const int value = ring.take(fifo);
+        if (value >= 0)
+        {
+            CHECK(value == static_cast<int>(i % 251));
+            ++i;
+        }
+    }
+    done = true;
+    handler.join();
+    CHECK(ring.take(fifo) == -1 && next == count);
+    interrupt::discard_event(EventSource::console);
 }
 
 static void check_calibrated_clock()
