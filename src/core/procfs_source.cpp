@@ -135,11 +135,21 @@ fs::ProcSystem describe_system(void* context)
     auto& scheduler = kernel.scheduler();
     const auto& frames = kernel.memory().frames();
     fs::ProcSystem out{};
-    const auto now = arch::monotonic_nanoseconds();
-    out.uptime_ns = now ? now.value() : 0;
-    if (const auto realtime = arch::realtime(); realtime)
+    if (const auto sample = arch::realtime_sample(); sample)
     {
-        out.boot_epoch_seconds = static_cast<u64>(realtime.value().seconds) - out.uptime_ns / 1000000000;
+        out.uptime_ns = sample.value().monotonic.nanoseconds;
+        const auto wall = sample.value().value;
+        // The two clocks need not cross a second together.
+        const auto seconds = static_cast<i64>(out.uptime_ns / time::nanoseconds_per_second);
+        const bool borrow = wall.nanoseconds < out.uptime_ns % time::nanoseconds_per_second;
+        if (wall.seconds > seconds)
+        {
+            out.boot_epoch_seconds = static_cast<u64>(wall.seconds - seconds - borrow);
+        }
+    }
+    else if (const auto now = arch::monotonic_nanoseconds(); now)
+    {
+        out.uptime_ns = now.value();
     }
     out.page_size = arch::execution::page_size;
     out.total_memory = static_cast<u64>(frames.total_frames()) * out.page_size;

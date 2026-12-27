@@ -22,6 +22,10 @@ protocol, slice plan and evidence are in
 this page describes the **legacy** profile, which a volume without a journal
 keeps unchanged.
 
+The separate bounded writer selected by `--journal_root=mounted-metadata`
+accepts wall-clock seconds from 0 through 2147483647 (2038-01-19 03:14:07 UTC).
+Outside that range it refuses timestamped data writes and mode or owner changes.
+
 ## Supported on-disk format (legacy profile)
 
 The initial writer deliberately supports a bounded, non-journalled ext4 subset:
