@@ -508,6 +508,16 @@ i64 module_file_vector_io(
             }
             else if ((moved = transfer(vectors[index])) == eagain)
             {
+                // Link before testing for a close, bypassing the syscall binding.
+                const auto current = kernel.scheduler().pin_descriptor(process.resources(), fd, true);
+                if (!caller || !current || current->module_file != target.module_file)
+                {
+                    kernel.scheduler().cancel_current_wait(ticket.value());
+                    static_cast<void>(fs::kernel_module_files.put(file.value()));
+                    return -OK_EBADF;
+                }
+                caller->module_read = target.module_file;
+                caller->module_fd = fd;
                 // A Linux read binds each wait of its re-dispatched call, so a
                 // caught signal interrupts or restarts it (module-files.md).
                 if (caller && process.resources().personality == sched::UserPersonality::linux)

@@ -702,10 +702,16 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
 {
     OwedWakeBatch owed{owed_wakes_};
     u64 released{};
+    u64 module{};
     {
         const OfdGuard table(ofd_table_);
         if (const auto* open = open_description(description))
         {
+            if (open->module_file)
+            {
+                module = fs::module_file_wait_key(open->module_file);
+                owed.owe(static_cast<u8>(ThreadWaitReason::device_read), module);
+            }
             const auto key = lock_file_key(description, *open);
             owed.owe(static_cast<u8>(ThreadWaitReason::device_read), record_wait_key(key));
             if (record_locks_.close(resources, key))
@@ -713,6 +719,11 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
                 released = record_wait_key(key);
             }
         }
+    }
+    if (module)
+    {
+        // The slot went away even if a duplicate keeps the file alive.
+        wake_waiters(ThreadWaitReason::device_read, module);
     }
     if (released)
     {

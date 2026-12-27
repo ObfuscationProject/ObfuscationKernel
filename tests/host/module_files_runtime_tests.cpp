@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <string>
 
 using namespace ok;
@@ -731,6 +732,45 @@ void window_waits(Kernel& kernel)
         put(0,
             ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_PROGRAM, number, {}});
         CHECK(native_call(syscall::Number::ioctl, fd, OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
+        std::mt19937 orders(number);
+        for (unsigned trial = 0; trial < 12; ++trial)
+        {
+            const bool replace = trial < 2 ? trial : orders() % 2;
+            const auto original = posix.duplicate(fd);
+            CHECK(original);
+            if (!replace)
+            {
+                CHECK(posix.close(original.value()));
+            }
+            const auto result = epoll ? linux_call(O::read, fd, ua(128), sizeof(ok_window_event))
+                                      : native_call(syscall::Number::read, fd, ua(128), sizeof(ok_window_event));
+            CHECK(result == -OK_EAGAIN && !done && thread.wait_registration.active());
+            if (replace)
+            {
+                const auto next = posix.open("/dev/windows", posix::o_RDWR);
+                CHECK(next && posix.duplicate_to(next.value(), fd) && posix.close(next.value()));
+            }
+            else
+            {
+                CHECK(posix.close(fd));
+                const auto next = posix.open("/dev/windows", posix::o_RDWR);
+                CHECK(next && next.value() == fd);
+            }
+            CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+            scheduler.settle_wait_links(0);
+            CHECK(scheduler.resume_current(0));
+            native::SyscallRoute retry;
+            CHECK(!native::resume_module_read(kernel, process, thread, retry));
+            thread.module_read = {};
+            if (replace)
+            {
+                CHECK(posix.duplicate_to(original.value(), fd) && posix.close(original.value()));
+            }
+            else
+            {
+                CHECK(native_call(syscall::Number::ioctl, fd, OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
+            }
+        }
         if (epoll)
         {
             process.resources().personality = sched::UserPersonality::linux;

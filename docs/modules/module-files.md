@@ -192,6 +192,11 @@ kernel lock on the paths a process uses (`locking.md`):
   slot`) and asks again: a wake between the first `-EAGAIN` and the link is
   seen by the second read (spec 4.3 A3), which either parks the caller or
   cancels the wait and returns. A read that finds data costs no wait.
+  Close and replacement wake the old channel at descriptor retirement,
+  even when a duplicate survives. After linking and again on redispatch
+  the read checks the file slot and generation. A changed file gives
+  `EBADF`. An unchanged file can park again. The thread stores only the
+  identity, so interruption and exit retain no file reference.
   `native_module_file_wake(file)` wakes the channel; it takes the wait hash
   buckets (`wait_hash`, 50) and task locks, so it may be called from any
   context except an interrupt top half, holding no lock ranked at or above

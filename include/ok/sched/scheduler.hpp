@@ -153,6 +153,10 @@ struct ThreadControlBlock
     DeadlineWait native_deadline{};
     WaitRegistration wait_registration{};
 
+    // A parked module read borrows no reference across a wait.
+    ModuleFileHandle module_read{};
+    i32 module_fd{-1};
+
     // A parked connect can outlive the descriptor installation.
     struct UnixConnect
     {

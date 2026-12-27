@@ -2481,6 +2481,20 @@ void drop_route_pin(SyscallRoute& route)
     route.pinned.reset();
 }
 
+// Revalidate once, then bind the checked pin through dispatch.
+bool resume_module_read(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    SyscallRoute& route
+)
+{
+    route.fd = thread.module_fd;
+    route.family = smp::KernelFamily::fd;
+    auto& pin = route.pinned.emplace(kernel.scheduler().pin_descriptor(process.resources(), route.fd, true));
+    return pin && pin->module_file == thread.module_read;
+}
+
 // The single-threaded caller rule of the mm rows: a sibling thread's syscall
 // origin record follows a replaced address space (SMP_SCALING_WP6.md).
 void route_space(const sched::ProcessControlBlock& process, SyscallRoute& route)
@@ -3548,6 +3562,7 @@ bool step(Kernel& kernel)
     if (!running->syscall_pending)
     {
         running->unix_connect = {};
+        running->module_read = {};
 #if defined(OK_STEP_SIGNALS)
         if (lock.held() && ![&] {
                 const SignalHold signals;
@@ -3892,7 +3907,9 @@ bool step(Kernel& kernel)
             put_prev();
             return runtime_failure.ok();
         }
-        if (!fresh && !route.free)
+        const bool module_retry = static_cast<bool>(running->module_read);
+        const bool module_closed = module_retry && !resume_module_read(kernel, *process, *running, route);
+        if (!module_retry && !fresh && !route.free)
         {
             refine_held_route(
                 kernel,
@@ -4049,7 +4066,7 @@ bool step(Kernel& kernel)
                     result = *stored;
                 }
                 // A replacement may even route the saved connect to another socket family.
-                else if (unix_connect_replaced(*process, *running))
+                else if (module_closed || unix_connect_replaced(*process, *running))
                 {
                     result = -9;
                 }
