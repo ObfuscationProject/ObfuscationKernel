@@ -570,7 +570,7 @@ private:
         rx_head_ = (rx_head_ + count) % ReceiveCapacity;
         rx_size_ -= count;
         receive_consumed_ += count;
-        if (!eof_ && state_ != State::closed
+        if (!eof_ && state_ != State::closed && window() > advertised_
             && (!can_delay_ack() || window() >= advertised_ + (ReceiveCapacity + 1) / 2))
         {
             pending_ack_ = true;
@@ -1261,7 +1261,10 @@ private:
 
     u16 window() const
     {
-        return static_cast<u16>(ReceiveCapacity - rx_size_);
+        // Keep the right edge fixed until the receiver can offer a useful increment.
+        const usize free = ReceiveCapacity - rx_size_;
+        const usize threshold = min(local_mss(), (ReceiveCapacity + 1) / 2);
+        return static_cast<u16>(free >= advertised_ + threshold ? free : advertised_);
     }
 
     u32 segment() const
@@ -1707,7 +1710,7 @@ private:
         {
             rx_[(rx_head_ + rx_size_ + offset + i) % ReceiveCapacity] = data[i];
         }
-        const bool closes = fin && count == data.size();
+        const bool closes = fin && count == data.size() && offset + count < free;
         if (offset)
         {
             remember(sequence, sequence + static_cast<u32>(count), closes);
@@ -1742,7 +1745,7 @@ private:
                 break;
             }
         }
-        if (final && window())
+        if (final)
         {
             ++rcv_nxt_;
             eof_ = true;

@@ -231,16 +231,24 @@ void acknowledgments()
     CHECK(piggyback.payload.size() == 1 && piggyback.fields.acknowledgment == seq + 1460);
     CHECK(!next(c, now + 40));
 
+    // FIN consumes space too, even when attached to the last byte.
+    Connection<32, 8, 8> filled;
+    establish(filled);
+    input(filled, peer({0, 0, irs + 1, iss + 1, tcp_ack | tcp_fin, 60000}, Bytes{data}.first(8)), 101);
+    CHECK(!filled.snapshot().eof && seen(take(filled, 101)).fields.acknowledgment == irs + 9);
+
     Connection<32, 8, 8> small;
     establish(small);
     input(small, peer({0, 0, irs + 1, iss + 1, tcp_ack, 60000}, Bytes{data}.first(8)), 101);
     CHECK(seen(take(small, 101)).fields.window == 0);
     CHECK(small.read(std::span{output}.first(1)).value() == 1);
-    CHECK(seen(take(small, 102)).fields.window == 1);
+    CHECK(!next(small, 102));
     input(small, peer({0, 0, irs + 9, iss + 1, tcp_ack, 60000}, one), 103);
-    CHECK(seen(take(small, 103)).fields.window == 0);
+    auto withheld = seen(take(small, 103));
+    CHECK(!withheld.fields.window && withheld.fields.acknowledgment == irs + 9);
+    CHECK(small.write(one) && !seen(take(small, 103)).fields.window);
     CHECK(small.read(std::span{output}.first(3)).value() == 3);
-    CHECK(seen(take(small, 103)).fields.window == 3);
+    CHECK(seen(take(small, 103)).fields.window == 4);
 
     // A read after an ACK has not yet extended the edge the sender sees.
     Connection<32, 28, 8> edge;

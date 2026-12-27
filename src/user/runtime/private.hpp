@@ -3684,8 +3684,7 @@ private:
                     if (t.receive_buffered <= skipped)
                     {
                         if (t.eof || t.state == State::closed || t.state == State::time_wait
-                            || (io.done && !io.wait_all)
-                            || skipped == net::NativeTcpStreamService::Table::receive_bytes)
+                            || (io.done && !io.wait_all) || (skipped && !t.receive_window))
                         {
                             break;
                         }

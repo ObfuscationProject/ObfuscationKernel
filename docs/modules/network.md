@@ -125,14 +125,16 @@ Layers:
   Only untimed calls can restart with `SA_RESTART`. A signal, timeout or
   stream error after progress returns the count. A reset leaves queued
   data readable before the pending error is reported once.
-- TCP delays an ACK or window update only while the peer can still send
+- TCP delays an ACK only while the peer can still send
   another full segment within the last window advertised. The sender
   gets a prompt ACK for a short segment, a second segment, a gap or gap
   fill, a FIN or a zero-window probe. Other in-order data waits at most
-  40 ms. A read that reopens a closed or small window requests an update
-  immediately, even for one byte. This lets a blocking peek wait for a
-  refill. Otherwise reads can wait for the next ACK or half a buffer of
-  new space. Every ACK carries the current free space. Only a successful
+  40 ms. Reads accumulate space until the smaller of one local MSS
+  and half the buffer is free beyond the last advertised edge (RFC 9293
+  §3.8.6.2.2). Until then even an immediate ACK holds that edge fixed.
+  A blocking peek returns its contiguous prefix if the window stays
+  closed. Reads request a standalone update when the old window is
+  small or half a buffer has opened. Only a successful
   submission advances the advertised edge and cancels the delay.
   In a receive batch, targeted replies leave the last credit and packet
   attempt for interface controls, resolved frames and round-robin TCP.

@@ -1915,15 +1915,20 @@ void blocking_streams(Kernel& kernel)
             CHECK(service.read(accepted, competing).value() == arriving);
         }
     }
-    // Fill the ring, reopen less than an MSS and peek through the refill.
+    // A peek cannot wait for a refill in withheld window space.
     constexpr usize capacity = net::NativeTcpStreamService::Table::receive_bytes;
     constexpr uptr buffer = hw::user_begin + 4096;
-    expect(invoke(kernel, group, 1, {client, buffer, capacity}) == capacity);
-    expect(service.readiness(accepted).value().readable_bytes == capacity);
-    expect(invoke(kernel, group, 0, {child, buffer, 1024}) == 1024);
+    const usize offered = service.endpoints().state(ep).value().transport.receive_window;
+    expect(offered > capacity - 1024);
+    expect(invoke(kernel, group, 1, {client, buffer, offered}) == static_cast<i64>(offered));
+    expect(service.readiness(accepted).value().readable_bytes == offered);
+    const usize consume = offered - (capacity - 1024);
+    expect(invoke(kernel, group, 0, {child, buffer, consume}) == static_cast<i64>(consume));
+    expect(invoke(kernel, group, 45, {child, buffer, capacity, 0x102}) == capacity - 1024);
+    expect(invoke(kernel, group, 0, {child, buffer, 436}) == 436);
     invoke(kernel, group, 45, {child, buffer, capacity, 0x102}, true);
-    expect(poll_wait(group.pid)->transfer.done == capacity - 1024);
-    std::array<std::byte, 1024> refill{};
+    expect(poll_wait(group.pid)->transfer.done == capacity - 1460);
+    std::array<std::byte, 1460> refill{};
     CHECK(service.write(peer, refill).value() == refill.size());
     CHECK(kernel.poll_network());
     expect(service.readiness(accepted).value().readable_bytes == capacity);
