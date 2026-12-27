@@ -85,7 +85,7 @@ struct EpollCursor
     bool more{};
 };
 
-struct EpollObject : private NonCopyable
+struct EpollObject
 {
     static constexpr u16 none = 0xffff;
     static constexpr usize width = 32;
@@ -105,6 +105,12 @@ struct EpollObject : private NonCopyable
     u64 sequence{};
     std::array<Page*, (max_epoll_entries + width - 1) / width> pages{};
     std::array<EpollRegistration*, 64> buckets{};
+
+    // Not a private base: hosted tests that open private members would turn
+    // the type into an aggregate over it.
+    EpollObject() = default;
+    EpollObject(const EpollObject&) = delete;
+    EpollObject& operator=(const EpollObject&) = delete;
 
     ~EpollObject()
     {
