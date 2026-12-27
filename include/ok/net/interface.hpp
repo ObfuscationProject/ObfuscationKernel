@@ -390,6 +390,18 @@ public:
         if (!up)
         {
             flush_routes4();
+            // A conflict could go unheard during the administrative outage.
+            control_head_ = control_count_ = 0;
+            dad_needs_rx_ = false;
+            for (auto& a : addresses_)
+            {
+                a.dad_slot = control_capacity;
+                if (a.used && a.state == Ipv6AddressState::tentative)
+                {
+                    a.dad_sent = a.dad_clock_pending = false;
+                    a.dad_deadline = now_;
+                }
+            }
             return Status::success();
         }
         return connect_ipv4();
@@ -672,7 +684,7 @@ public:
     Status tick(u64 now, bool receive_drained = true)
     {
         advance(now);
-        if (!configured_)
+        if (!up())
         {
             return Status::success();
         }
@@ -774,6 +786,10 @@ public:
 
     [[nodiscard]] std::optional<u64> next_deadline() const
     {
+        if (!up())
+        {
+            return {};
+        }
         std::optional<u64> next;
         const auto take = [&next](std::optional<u64> value)
         {
@@ -814,7 +830,7 @@ public:
     // Frames this interface originated, oldest first.
     [[nodiscard]] std::optional<wire::Bytes> control() const
     {
-        if (!control_count_)
+        if (!up() || !control_count_)
         {
             return {};
         }

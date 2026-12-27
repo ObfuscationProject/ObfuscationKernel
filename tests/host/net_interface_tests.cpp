@@ -258,6 +258,24 @@ void configuration_and_dad()
     CHECK(nic.tick(13000) && !nic.control());
 }
 
+void dad_link_change()
+{
+    for (bool sent : {false, true})
+    {
+        net::EthernetInterface nic;
+        CHECK(nic.configure(config()) && nic.tick(0));
+        if (sent)
+        {
+            take(nic);
+        }
+        CHECK(nic.set_up(false) && nic.tick(2000) && !nic.control() && !nic.local(self6));
+        CHECK(nic.set_up(true) && nic.tick(3000) && !nic.local(self6));
+        CHECK(nd(icmp6(take(nic))).target == self6);
+        CHECK(nic.tick(3999) && !nic.local(self6));
+        CHECK(nic.tick(4000) && nic.local(self6));
+    }
+}
+
 void duplicate_address()
 {
     net::EthernetInterface blocked;
@@ -627,6 +645,7 @@ void filtering()
 int main()
 {
     configuration_and_dad();
+    dad_link_change();
     duplicate_address();
     arp_and_routed_output();
     ipv4_delivery_and_errors();
