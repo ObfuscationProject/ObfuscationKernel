@@ -1160,6 +1160,10 @@ Result<usize> PosixService::write(Fd fd, std::span<const std::byte> in)
 
 Result<usize> PosixService::write_node(FileDescriptor& entry, std::span<const std::byte> in)
 {
+    if (in.empty())
+    {
+        return usize{0};
+    }
     if ((entry.flags & o_APPEND) != 0)
     {
         // Atomic O_APPEND (spec 4.13): the provider reads the end of file and

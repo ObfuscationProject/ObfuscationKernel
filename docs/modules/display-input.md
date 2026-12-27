@@ -42,6 +42,9 @@ nodes by major 226, which now belongs to the module character devices under
 numbers did not change. Opening is the ordinary
 devfs open; ioctl, read and mmap on these descriptors go to
 `src/user/runtime/display.cpp` before the terminal and file paths.
+The ioctl argument copies and event reads use `uaccess` so a regrown
+[named mapping](memory.md#linux-file-mappings) can supply a buffer on
+its first kernel access.
 
 | Node | Call | Behavior |
 | --- | --- | --- |

@@ -339,7 +339,7 @@ public:
         return usize{descriptor->pins};
     }
 
-    Status mark_shared(const memory::PhysicalFrame& frame)
+    Status mark_shared(const memory::PhysicalFrame& frame, bool placeholder = false)
     {
         const Guard guard(lock_);
         auto* descriptor = state(frame, memory::PageKind::native_user);
@@ -348,6 +348,10 @@ public:
             return Status::invalid_argument("shared frame classification requires one live owner");
         }
         descriptor->flags |= shared_flag;
+        if (placeholder)
+        {
+            descriptor->flags |= placeholder_flag;
+        }
         return Status::success();
     }
 
@@ -360,7 +364,9 @@ public:
         {
             return Status::invalid_argument("shared frame is foreign, stale or pending release");
         }
-        if (descriptor->references == max_count)
+        // One inaccessible frame can stand for an entire user window, including fork copies.
+        const u32 limit = descriptor->flags & placeholder_flag ? ~u32{0} : max_count;
+        if (descriptor->references == limit)
         {
             return Status::overflow("shared frame reference count exhausted");
         }
@@ -386,10 +392,10 @@ public:
         return Status::success();
     }
 
-    Status release_reference(const memory::PhysicalFrame& frame)
+    Status release_reference(const memory::PhysicalFrame& frame, bool named = false)
     {
         const Guard guard(lock_);
-        return release_reference_locked(frame);
+        return release_reference_locked(frame, named);
     }
 
     Status release(uptr address)
@@ -483,6 +489,11 @@ public:
         return read(pending_count_);
     }
 
+    [[nodiscard]] usize pending_mount_pages() const
+    {
+        return read(pending_mount_pages_);
+    }
+
     [[nodiscard]] usize reference_count(uptr address) const
     {
         const Guard guard(lock_);
@@ -523,7 +534,8 @@ private:
     friend struct NativePagePoolFaultProbe;
 #endif
     static constexpr u8 quarantined_flag = 1, pending_flag = 2, shared_flag = 4;
-    // Reference and pin counts keep the established 16-bit bound.
+    static constexpr u8 mount_flag = 8, placeholder_flag = 16;
+    // Pins and ordinary frame references keep the established 16-bit bound.
     static constexpr u32 max_count = 65535;
 
     template <typename T>
@@ -660,7 +672,7 @@ private:
         return frame.value();
     }
 
-    Status release_reference_locked(const memory::PhysicalFrame& frame)
+    Status release_reference_locked(const memory::PhysicalFrame& frame, bool named = false)
     {
         auto* descriptor = state(frame, memory::PageKind::native_user);
         if (!descriptor || !descriptor->references)
@@ -689,6 +701,11 @@ private:
             descriptor->references = 0;
             descriptor->flags |= pending_flag;
             ++pending_count_;
+            if (named)
+            {
+                descriptor->flags |= mount_flag;
+                ++pending_mount_pages_;
+            }
             return Status::success();
         }
         // Keep the last reference intact if the allocator rejects its
@@ -760,6 +777,10 @@ private:
         {
             --pending_count_;
         }
+        if (descriptor.flags & mount_flag)
+        {
+            --pending_mount_pages_;
+        }
         if (descriptor.pins)
         {
             --pinned_count_;
@@ -780,7 +801,7 @@ private:
     usize refuse_unpins_{};
 #endif
     usize kernel_reserve_{}, user_limit_{}, user_count_{}, object_count_{}, peak_{};
-    usize pinned_count_{}, pending_count_{}, quarantined_count_{};
+    usize pinned_count_{}, pending_count_{}, pending_mount_pages_{}, quarantined_count_{};
     u64 allocations_{}, releases_{};
 };
 } // namespace ok::user::native

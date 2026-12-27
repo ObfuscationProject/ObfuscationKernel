@@ -387,8 +387,20 @@ enum class FutexKeyAccess : u8
 
 namespace
 {
+// Restoring a revoked page takes shm_gate before mm. The lookup under mm
+// still checks access and the exact frame after any intervening change.
+void prepare_futex_word(sched::ProcessControlBlock& process, uptr address)
+{
+    auto& resources = process.resources();
+    if (!resources.mm.owned_by_current_cpu() && !(address % sizeof(u32))
+        && !hw::user_range(resources.native_space, address, sizeof(u32), false))
+    {
+        static_cast<void>(resolve_shm_fault(resources, address));
+    }
+}
+
 Result<FutexWait::Key> resolve_futex_key(
-    const sched::ProcessControlBlock& process,
+    sched::ProcessControlBlock& process,
     uptr address,
     FutexKeyDomain domain,
     FutexKeyAccess access = FutexKeyAccess::retained_write
@@ -413,43 +425,56 @@ Result<FutexWait::Key> resolve_futex_key(
     // The page records under the process's mm: FUTEX_WAIT and WAKE run
     // without the kernel lock (WP6), and a sibling's mmap or munmap rewrites
     // them under mm (a held mm, WAKE_OP's or REQUEUE's, is reused).
-    const sched::AddressSpaceGate::Hold records(const_cast<sched::ProcessResources&>(process.resources()).mm);
-    if (!uaccess::user_range(
-            process.resources().native_space,
-            address,
-            sizeof(u32),
-            access == FutexKeyAccess::retained_write
-        ))
+    auto& resources = process.resources();
+    for (bool retry = false;; retry = true)
     {
-        return Status::fault("ordinary futex word has invalid access");
-    }
-    for (const auto& page : process.resources().native_pages)
-    {
-        if (address < page.virtual_address || address - page.virtual_address > hw::page_size - sizeof(u32))
+        if (retry)
         {
+            static_cast<void>(resolve_shm_fault(resources, address));
+        }
+        const bool nested = resources.mm.owned_by_current_cpu();
+        const sched::AddressSpaceGate::Hold records(resources.mm);
+        if (!uaccess::user_range(
+                resources.native_space,
+                address,
+                sizeof(u32),
+                access == FutexKeyAccess::retained_write
+            ))
+        {
+            if (nested || retry)
+            {
+                return Status::fault("ordinary futex word has invalid access");
+            }
             continue;
         }
-        const auto* frame = owned_frame(process.resources().native_pages, page);
-        if (!frame || !frame->owner || !frame->generation || frame->address != page.physical_address)
+        for (const auto& page : resources.native_pages)
         {
-            return Status::fault("ordinary futex backing lost canonical owner");
+            if (address < page.virtual_address || address - page.virtual_address > hw::page_size - sizeof(u32))
+            {
+                continue;
+            }
+            const auto* frame = owned_frame(resources.native_pages, page);
+            if (!frame || !frame->owner || !frame->generation || frame->address != page.physical_address)
+            {
+                return Status::fault("ordinary futex backing lost canonical owner");
+            }
+            if (shared_pool_page(resources.native_pages, page))
+            {
+                key.shared = true;
+                key.frame = *frame;
+                key.word_offset = address - page.virtual_address;
+            }
+            else if (
+                access == FutexKeyAccess::read
+                && !uaccess::user_range(resources.native_space, address, sizeof(u32), true)
+            )
+            {
+                return Status::fault("ordinary private anonymous futex backing is read-only");
+            }
+            return key;
         }
-        if (shared_pool_page(process.resources().native_pages, page))
-        {
-            key.shared = true;
-            key.frame = *frame;
-            key.word_offset = address - page.virtual_address;
-        }
-        else if (
-            access == FutexKeyAccess::read
-            && !uaccess::user_range(process.resources().native_space, address, sizeof(u32), true)
-        )
-        {
-            return Status::fault("ordinary private anonymous futex backing is read-only");
-        }
-        return key;
+        return Status::fault("ordinary futex word has no native mapping record");
     }
-    return Status::fault("ordinary futex word has no native mapping record");
 }
 
 i64 wake_futex(Kernel& kernel, sched::ProcessId pid, uptr address, FutexKeyDomain domain, u32 limit);
@@ -521,6 +546,7 @@ struct RobustUserAccess
         }
         // The resolved pointer is used under the owner's mm (spec 4.11): a
         // sibling's copy-on-write fault or munmap runs without the kernel lock.
+        prepare_futex_word(process, pointer);
         const FutexMmHold hold{process};
         return futex_word_load(FutexUserWords{process.resources().native_space}, pointer, big_endian);
     }
@@ -532,6 +558,7 @@ struct RobustUserAccess
         {
             return Status::fault("robust owner word is not writable and aligned");
         }
+        prepare_futex_word(process, pointer);
         const FutexMmHold hold{process};
         return futex_word_compare_exchange(
             FutexUserWords{process.resources().native_space},
@@ -594,6 +621,7 @@ void clear_child_tid(Kernel& kernel, sched::ProcessControlBlock& process, sched:
         // wake below resolves the key itself, outside it.
         if (address % sizeof(u32) == 0)
         {
+            prepare_futex_word(process, address);
             const FutexMmHold hold{process};
             static_cast<void>(futex_word_store(FutexUserWords{space}, address, 0, RobustUserAccess::big_endian));
         }
@@ -790,6 +818,8 @@ i64 futex_wake_operation(Kernel& kernel, sched::ProcessId pid, const FutexWakeOp
         return -14;
     }
     const auto operation = lu::FutexWakeOperation::decode(request.encoded_operation);
+    prepare_futex_word(*process, request.first_address);
+    prepare_futex_word(*process, request.second_address);
     const FutexMmHold mm{*process};
     const auto first = resolve_futex_key(*process, request.first_address, request.domain);
     if (!first)
@@ -892,6 +922,8 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
     {
         return -22;
     }
+    prepare_futex_word(*process, request.source_address);
+    prepare_futex_word(*process, request.destination_address);
     const FutexMmHold mm{*process};
     const auto source = resolve_futex_key(*process, request.source_address, request.domain, FutexKeyAccess::read);
     if (!source)

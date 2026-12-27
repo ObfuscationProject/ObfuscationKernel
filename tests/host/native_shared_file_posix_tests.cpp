@@ -126,6 +126,8 @@ void named_files(Fixture& f)
     CHECK(service.set_identity(1200, 1300));
     auto second = service.open(path, o_RDWR | o_APPEND);
     CHECK(second);
+    CHECK(service.write(second.value(), {}).value() == 0);
+    CHECK(service.seek(second.value(), 0, SeekWhence::current).value() == 0);
     std::array<std::byte, 6> data{};
     CHECK(service.read(second.value(), data).value() == 6 && !std::memcmp(data.data(), "one", 3));
     CHECK(service.pread(second.value(), data, 4093).value() == 6 && !std::memcmp(data.data(), "across", 6));
@@ -165,7 +167,12 @@ void named_files(Fixture& f)
     auto fresh = service.open(path, create, 0600);
     CHECK(fresh && service.ftruncate(fresh.value(), 31 * 4096).code() == StatusCode::no_space);
     CHECK(!service.fstat(fresh.value()).value().size && f.store.mount_usage().used == 2);
-    CHECK(f.store.release_alias(frame.value()) && !f.store.valid(handle));
+    CHECK(f.store.retain_mapping(handle, 1) && f.pool.pin(frame.value()) && f.pool.pin(frame.value()));
+    CHECK(f.store.release_alias(frame.value()) && f.store.release_mapping(handle.slot) && !f.store.valid(handle));
+    CHECK(service.statfs(fresh.value(), "").value().free_blocks == 31 && f.pool.pending_count() == 1);
+    CHECK(f.pool.unpin(frame.value()));
+    CHECK(service.ftruncate(fresh.value(), 32 * 4096).code() == StatusCode::no_space);
+    CHECK(f.pool.unpin(frame.value()) && service.statfs(fresh.value(), "").value().free_blocks == 32);
     CHECK(service.ftruncate(fresh.value(), 32 * 4096) && service.close(fresh.value()));
     CHECK(f.vfs.detach_shm() && !f.pool.user_count() && !f.store.mount_usage().used);
 }

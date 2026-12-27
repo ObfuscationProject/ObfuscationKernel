@@ -150,11 +150,16 @@ lock into wait registration.
 stable. RAM nodes release their leaf locks before entering the store,
 including on last close and unlink. Directory listing on this mount holds
 `ram_topology` while looking up the sizes of linked files. Truncation holds
-`shm_gate` across the mapping walk and resize. It takes one process's `mm`
-at a time and drops it before moving to another.
+`shm_gate` across the mapping walk, resize and any rollback. It takes one
+process's `mm` at a time and drops it before moving to another. Rollback
+checks the space and translation sequences under `mm` before reusing a
+saved directory.
 File faults release `mm` after the first lookup, take `shm_gate`, then
-recheck the record under `mm`. No shared file spin lock spans a translation
-update or wait. The file table reserves mount capacity under `shared_files`
+recheck the record under `mm`. Shared futex lookup drops its own `mm`
+hold for this recovery and rechecks access before taking a key. Operations
+on two words prepare both before holding `mm` across the pair.
+No shared file spin lock spans a translation update or wait.
+The file table reserves mount capacity under `shared_files`
 before the allocator stages new frames outside that lock.
 
 **File writes.** The descriptor lookup releases `files` and `ofd_table`

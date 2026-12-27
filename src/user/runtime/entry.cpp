@@ -1578,6 +1578,45 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
 #if defined(OK_ENABLE_TEST_POINTS) && defined(OK_PRIVATE_FUTEX_PEER_FIXTURE)
 #include "../../../tests/native/private_futex_peer_fixture.hpp"
 #endif
+namespace
+{
+Status start_boot_services(Kernel& kernel)
+{
+    // Allocation becomes possible only after supervisor mappings are established.
+    if (auto status = activate_pool(&kernel); !status)
+    {
+        return status;
+    }
+    kernel.scheduler().bind_pipe_pages(page_pool);
+    if (auto status = shared_files.bind(page_pool); !status)
+    {
+        return status;
+    }
+    if (auto status = kernel.scheduler().set_shared_memory_files(shared_files); !status)
+    {
+        return status;
+    }
+    auto shm = shared_files.storage();
+    shm.resize = resize_shm;
+    if (auto status = kernel.vfs().mount_shm(shm); !status)
+    {
+        return status;
+    }
+    if (!kernel.vfs().shm_mounted())
+    {
+        emit("OK_SHM skipped: selected filesystem has no /dev/shm mount point\n");
+    }
+    if (ok_boot_entropy != nullptr)
+    {
+        if (auto status = ok_boot_entropy(kernel.posix()); !status.ok())
+        {
+            return status;
+        }
+    }
+    return {};
+}
+} // namespace
+
 Status start(Kernel& kernel, fs::BootArchive archive)
 {
 #ifdef OK_KERNEL_FREESTANDING
@@ -1641,22 +1680,9 @@ Status start(Kernel& kernel, fs::BootArchive archive)
             return status;
         }
     }
-    auto shm = shared_files.storage();
-    shm.resize = resize_shm;
-    if (auto status = kernel.vfs().mount_shm(shm); !status)
+    if (auto status = start_boot_services(kernel); !status)
     {
         return status;
-    }
-    if (!kernel.vfs().shm_mounted())
-    {
-        emit("OK_SHM skipped: selected filesystem has no /dev/shm mount point\n");
-    }
-    if (ok_boot_entropy != nullptr)
-    {
-        if (auto status = ok_boot_entropy(kernel.posix()); !status.ok())
-        {
-            return status;
-        }
     }
     // Root selection can cover the directory retained by early diagnostics.
     // Kernel GUI/services must start in the selected root as well as /init.
@@ -1665,20 +1691,6 @@ Status start(Kernel& kernel, fs::BootArchive archive)
         return status;
     }
     if (auto status = kernel.posix().chdir("/"); !status.ok())
-    {
-        return status;
-    }
-    // Allocation becomes possible only after supervisor mappings are established.
-    if (auto status = activate_pool(&kernel); !status)
-    {
-        return status;
-    }
-    kernel.scheduler().bind_pipe_pages(page_pool);
-    if (auto status = shared_files.bind(page_pool); !status)
-    {
-        return status;
-    }
-    if (auto status = kernel.scheduler().set_shared_memory_files(shared_files); !status)
     {
         return status;
     }

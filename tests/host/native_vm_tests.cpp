@@ -101,6 +101,9 @@ constexpr usize slot_count = 16;
 std::array<Space, slot_count> spaces;
 bool fail_create{};
 bool fail_update{};
+uptr fail_update_root{};
+memory::PhysicalFrame pin_on_update{};
+bool refuse_restore{};
 usize updates{};
 bool fail_all_retirement{};
 uptr fail_destroy_root{};
@@ -160,7 +163,7 @@ Result<AddressSpace> create_space(MappingView mappings)
 // says they were, and pages that change must not be driver-backed ones.
 Status update_space(const AddressSpace& space, MappingView previous, MappingView next)
 {
-    if (mock::fail_update)
+    if (mock::fail_update || mock::fail_update_root == space.root)
     {
         return Status::no_memory("injected leaf-table allocation failure");
     }
@@ -172,6 +175,12 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     for (usize index = 1; index < next.count; ++index)
     {
         CHECK(next.records[index - 1].virtual_address < next.records[index].virtual_address);
+    }
+    if (mock::pin_on_update.owner)
+    {
+        CHECK(native::page_pool.pin(mock::pin_on_update));
+        mock::pin_on_update = {};
+        mock::fail_update = mock::refuse_restore;
     }
     storage.pages = next;
     ++mock::updates;
@@ -2791,23 +2800,75 @@ void check_named_shared_file()
     CHECK(files.info(file).value().size == size && mock::page(resources.native_space, address));
     *reinterpret_cast<std::byte*>(copy->physical_address) = std::byte{77};
     const auto pinned = files.page(file, 1).value();
+    const auto private_address = snapshot.value() + hw::page_size;
+    const auto users = mock::used_frames();
+    auto unchanged = [&]
+    {
+        CHECK(files.info(file).value().size == size && files.info(file).value().aliases == 4);
+        CHECK(mock::used_frames() == users && !native::quarantine_live.load());
+        CHECK(hw::user_range(resources.native_space, address, 4, true));
+        CHECK(mock::page(resources.native_space, address)->physical_address == original_frame);
+        CHECK(hw::user_range(resources.native_space, private_address, 4, true));
+        CHECK(
+            *reinterpret_cast<std::byte*>(mock::page(resources.native_space, private_address)->physical_address)
+            == std::byte{77}
+        );
+        CHECK(hw::user_range(resources.native_space, readonly.value() + hw::page_size, 4, false));
+        CHECK(!hw::user_range(resources.native_space, readonly.value() + hw::page_size, 4, true));
+    };
+    const auto updates = mock::updates;
     CHECK(native::page_pool.pin(pinned));
     CHECK(native::resize_shm(files, file, 123).code() == StatusCode::busy);
+    CHECK(mock::updates == updates);
+    unchanged();
     CHECK(native::page_pool.unpin(pinned));
-    const auto private_address = snapshot.value() + hw::page_size;
-    CHECK(native::resolve_shm_fault(resources, private_address) == native::ModuleFaultResult::resolved);
-    CHECK(
-        *reinterpret_cast<std::byte*>(mock::page(resources.native_space, private_address)->physical_address)
-        == std::byte{77}
-    );
-    CHECK(native::resolve_shm_fault(resources, address) == native::ModuleFaultResult::resolved);
+    // A waiter obtains its pin after preflight, before the final size check.
+    mock::pin_on_update = pinned;
+    CHECK(native::resize_shm(files, file, 123).code() == StatusCode::busy);
+    unchanged();
+    CHECK(native::page_pool.unpin(pinned));
+
+    // Even a second backend refusal must leave the original private data recoverable.
+    mock::pin_on_update = pinned;
+    mock::refuse_restore = true;
+    CHECK(native::resize_shm(files, file, 123).code() == StatusCode::busy);
+    mock::fail_update = mock::refuse_restore = false;
+    CHECK(native::page_pool.unpin(pinned));
+    for (auto base : {shared.value(), readonly.value(), snapshot.value()})
+    {
+        CHECK(native::resolve_shm_fault(resources, base + hw::page_size) == native::ModuleFaultResult::resolved);
+    }
+    unchanged();
+
+    // The owner table visits the most recently registered space first.
+    sched::ProcessResources peer;
+    CHECK(native::allocate(peer.native_pages, hw::user_begin, hw::page_read));
+    peer.native_space = native::create_page_space(peer.native_pages).value();
+    CHECK(native::page_memory_map(peer.native_pages, peer.memory));
+    const auto other = native::native_mmap(peer, 0, size, 3, posix::map_SHARED, 3, 0, nullptr, size, file, true);
+    CHECK(other);
+    mock::fail_update_root = resources.native_space.root;
+    const auto before = mock::updates;
+    CHECK(!native::resize_shm(files, file, 123));
+    mock::fail_update_root = 0;
+    CHECK(mock::updates == before + 2 && files.info(file).value().aliases == 6);
+    CHECK(hw::user_range(peer.native_space, other.value() + hw::page_size, 4, true));
+    CHECK(mock::page(peer.native_space, other.value() + hw::page_size)->physical_address == original_frame);
+    native::release_address_space(peer);
+    unchanged();
+
     native::NativePagePoolFaultProbe::exact_release(native::page_pool, pinned, 1);
     CHECK(!native::resize_shm(files, file, 123));
+    unchanged();
+    // A failed placeholder release must not stop the restored process.
+    native::NativePagePoolFaultProbe::all_releases(native::page_pool, true);
+    CHECK(!native::resize_shm(files, file, 123));
+    native::NativePagePoolFaultProbe::all_releases(native::page_pool, false);
+    CHECK(native::runtime_failure && native::quarantine_live.load() == 1);
+    CHECK(hw::user_range(resources.native_space, address, 4, true));
     CHECK(native::retry_quarantined_retirement());
-    native::NativePagePoolFaultProbe::exact_release(native::page_pool, pinned, 1);
+    unchanged();
     CHECK(native::resize_shm(files, file, 123));
-    CHECK(files.mount_usage().used == 2);
-    CHECK(files.retry_retirement());
     CHECK(!mock::page(resources.native_space, address) && mock::page(resources.native_space, shared.value()));
     CHECK(files.mount_usage().used == 1);
     CHECK(native::native_mprotect(resources, address, hw::page_size, 3));
@@ -2830,11 +2891,71 @@ void check_named_shared_file()
     CHECK(files.valid(file));
     CHECK(native::native_munmap(resources, snapshot.value(), size));
     CHECK(!files.valid(file) && !files.mount_usage().used);
+    const auto tail = storage.create(files, "tail", 12, 34).value();
+    CHECK(native::resize_shm(files, tail, size));
+    native::NativePagePoolFaultProbe::exact_release(native::page_pool, files.page(tail, 1).value(), 1);
+    CHECK(native::resize_shm(files, tail, 123) && files.info(tail).value().size == 123);
+    CHECK(files.mount_usage().used == 2 && files.retry_retirement() && files.mount_usage().used == 1);
+    CHECK(files.release_description(tail));
     native::release_address_space(resources);
 }
 
-int main(int argc, char**)
+void check_large_revocation()
 {
+    // Two file pages, each well below the alias limit, fill 65536 virtual pages.
+    constexpr usize frames = 4096, count = 65536;
+    alignas(4096) static std::array<std::byte, frames * hw::page_size> backing;
+    static memory::FrameMetadataStorage<frames> metadata;
+    const memory::MemoryRegion region{
+        reinterpret_cast<uptr>(backing.data()),
+        backing.size(),
+        memory::RegionType::usable
+    };
+    CHECK(native::native_frames.initialize({&region, 1}, hw::page_size, metadata.bytes));
+    CHECK(
+        native::page_pool
+            .activate(native::native_frames, native::NativePagePool::Source::qualified_firmware, frames - 16)
+    );
+    auto& files = native::shared_files;
+    CHECK(files.bind(native::page_pool));
+    const auto file = files.storage().create(files, "many", 0, 0).value();
+    CHECK(native::resize_shm(files, file, 2 * hw::page_size));
+    sched::ProcessResources owner;
+    auto& pages = owner.native_pages;
+    CHECK(pages.reserve(native::page_pool, count, true) && files.retain_mapping(file, count));
+    for (usize i = 0; i < count; ++i)
+    {
+        const auto frame = files.page(file, i % 2).value();
+        CHECK(files.retain_alias(frame));
+        hw::PageMapping page{hw::user_begin + i * hw::page_size, frame.address, hw::page_read};
+        page.shm = native::shm_named | native::shm_shared;
+        page.shm_slot = file.slot;
+        page.shm_page = i % 2;
+        CHECK(pages.push_back(page, frame));
+    }
+    owner.native_space = native::create_page_space(pages).value();
+    CHECK(native::page_memory_map(pages, owner.memory) && native::remember_shm(owner));
+    mock::fail_update = true;
+    CHECK(native::resize_shm(files, file, 0).code() == StatusCode::no_memory);
+    mock::fail_update = false;
+    CHECK(mock::used_frames() == 2 && files.info(file).value().aliases == count);
+    CHECK(native::resize_shm(files, file, 0));
+    CHECK(!files.info(file).value().aliases && !files.mount_usage().used);
+    CHECK(!pages[0].flags && !pages[count - 1].flags);
+    CHECK(files.release_description(file));
+    native::release_address_space(owner);
+    CHECK(!native::page_pool.used_count() && !files.ledger().files);
+    std::puts("PASS hosted 65536-page named revocation and rollback");
+}
+
+int main(int argc, char** argv)
+{
+    if (argc > 1 && std::string_view{argv[1]} == "--large-revocation")
+    {
+        check_large_revocation();
+        return 0;
+    }
+
     if (argc > 1)
     {
         // A host-owned RAM array models already-qualified backing. Firmware

@@ -170,19 +170,26 @@ slot through creation and attachment. A failed attachment removes the new
 directory. Shutdown detaches the mount after draining process resources.
 
 When the native runtime mounts /dev/shm, each new regular file in its tree
-gets a shared-memory file from the native memfd store. The RAM inode supplies the
-name, owner, mode, fixed timestamps and link count. Directory listing,
+gets a shared-memory file from the native memfd store. The runtime binds
+the page pool and registers the store with the scheduler before mounting.
+The boot entropy hook can create and size files on the mounted tree.
+The RAM inode supplies the name, owner, mode, fixed timestamps and link
+count. Directory listing,
 exclusive creation, sticky-directory checks, hard links and rename use the
 usual RAM paths. All opens share the same contents and size. Truncation,
 positioned I/O and append operate on the backing file. F_GET_SEALS returns
 F_SEAL_SEAL (1), as on Linux tmpfs. Further seals are refused.
 
 An empty file uses no payload frames. Growth allocates a zeroed frame per
-additional page. The allocated count in stat uses 512-byte units. Statfs
+additional page and clears newly exposed bytes in the old partial page,
+even if a mapping wrote past EOF. A positioned write beyond EOF leaves a
+zero-filled gap. A zero-length append leaves the description offset unchanged.
+The allocated count in stat uses 512-byte units. Statfs
 reports a mount budget of half the managed native frames in 4096-byte
 blocks, with the existing RAM node limits. Unlink or rename over the last
 name preserves the data and its charge through the last open reference and
-[mapping](memory.md#linux-file-mappings). Recreating the name creates a
+[mapping](memory.md#linux-file-mappings). A pinned frame still counts
+against the mount until the pool frees it. Recreating the name creates a
 different file. Shutdown detaches the mount before checking the shared
 file ledger.
 

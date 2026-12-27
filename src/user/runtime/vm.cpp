@@ -282,6 +282,7 @@ Status check_runtime_objects()
     usize count{};
     Status result{};
     const auto users_before = page_pool.user_count();
+    const auto objects_before = page_pool.object_count();
     for (; count < handles.size(); ++count)
     {
         auto created = poll_objects.create();
@@ -321,7 +322,7 @@ Status check_runtime_objects()
         {
             result = excess.status();
         }
-        if (page_pool.object_count() != poll_object_pages || page_pool.user_count() != users_before)
+        if (page_pool.object_count() != objects_before + poll_object_pages || page_pool.user_count() != users_before)
         {
             result = Status::fault("kernel object page accounting failed");
         }
@@ -350,7 +351,7 @@ Status check_runtime_objects()
     {
         result = status;
     }
-    if (page_pool.object_count())
+    if (page_pool.object_count() != objects_before)
     {
         result = Status::fault("kernel object test retained backing");
     }
@@ -363,7 +364,7 @@ Status check_runtime_objects()
     emit(" slots_per_page=");
     emit_number(PollObjects::slots_per_page);
     emit(" remaining=");
-    emit_number(page_pool.object_count());
+    emit_number(page_pool.object_count() - objects_before);
     emit("\n");
     return result;
 }
@@ -1691,27 +1692,103 @@ Result<usize> grow_stack(sched::ProcessResources& resources, uptr address)
 
 namespace
 {
-// Replace translations before releasing their aliases. A single inaccessible
-// user frame supplies exact tokens for the revoked records in this space.
-Status revoke_shm(sched::ProcessResources& resources, u16 slot, usize first)
+// Keep the old directory until every space and the store accept the shrink.
+// Its retirement bytes track the aliases that still need to be returned.
+struct ShmRevocation
+{
+    QuarantinedSpace* saved{};
+    u32 space{}, translations{};
+
+    // Revocation and rollback change neither the areas nor their intended access.
+    Status exchange(sched::ProcessResources& resources)
+    {
+        check_translation_writer(resources, "named file revocation");
+        auto& current = resources.native_pages;
+        auto& candidate = saved->pages;
+        if (auto status = hw::update_space(resources.native_space, current.view(), candidate.view()); !status)
+        {
+            return status;
+        }
+        // The outgoing directory owns the displaced aliases or placeholders.
+        for (usize i = 0; i < candidate.size(); ++i)
+        {
+            current.retirement(i) = candidate.retirement(i);
+            candidate.retirement(i) = 0;
+        }
+        current.swap(candidate);
+        resources.mm.translations_changed();
+        return {};
+    }
+
+    Status drop_aliases()
+    {
+        using Ownership = QuarantinedSpace::Ownership;
+        for (usize i = 0; i < saved->pages.size(); ++i)
+        {
+            if (saved->ownership(i) == Ownership::pending)
+            {
+                if (auto status = shared_files.release_alias(*saved->pages.frame(i)); !status)
+                {
+                    return status;
+                }
+                saved->ownership(i) = Ownership::discharged;
+            }
+        }
+        return {};
+    }
+
+    void rollback(sched::ProcessResources& resources)
+    {
+        // Never undo a sibling's intervening change. Faults can still reload
+        // shared pages and recover the private copies in the current directory.
+        if (space != resources.mm.space_sequence.load(std::memory_order_relaxed)
+            || translations != resources.mm.translation_sequence.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+        using Ownership = QuarantinedSpace::Ownership;
+        auto& original = saved->pages;
+        for (usize i = 0; i < original.size(); ++i)
+        {
+            if (saved->ownership(i) == Ownership::discharged)
+            {
+                if (!shared_files.retain_alias(*original.frame(i)))
+                {
+                    return;
+                }
+                saved->ownership(i) = Ownership::pending;
+            }
+        }
+        // A backend refusal leaves the fault recovery path in place.
+        static_cast<void>(exchange(resources));
+    }
+
+    void finish()
+    {
+        for (usize i = 0; i < saved->pages.size(); ++i)
+        {
+            // The live directory keeps the mapping reference.
+            saved->pages[i].shm = 0;
+        }
+        publish_quarantine(*saved, {}, true, true);
+        // A refused release stays in this slot for the housekeeping retry.
+        static_cast<void>(finish_quarantine(*saved));
+        unclaim_quarantine(*saved);
+    }
+};
+
+Status revoke_shm(sched::ProcessResources& resources, u16 slot, usize first, ShmRevocation& change)
 {
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     const auto& pages = resources.native_pages;
     auto selected = [&](const hw::PageMapping& page)
     { return page.shm && !(page.shm & shm_revoked) && page.shm_slot == slot && page.shm_page >= first; };
-    usize begin = pages.size(), end{};
-    for (usize i = 0; i < pages.size(); ++i)
+    usize begin = 0;
+    while (begin < pages.size() && !selected(pages[begin]))
     {
-        if (selected(pages[i]))
-        {
-            if (!end)
-            {
-                begin = i;
-            }
-            end = i + 1;
-        }
+        ++begin;
     }
-    if (!end)
+    if (begin == pages.size())
     {
         return {};
     }
@@ -1720,16 +1797,17 @@ Status revoke_shm(sched::ProcessResources& resources, u16 slot, usize first)
     {
         return cloned.status();
     }
-    auto retirement = PageRetirementReservation::reserve();
-    if (!retirement)
+    auto* saved = reserve_quarantine();
+    if (!saved)
     {
-        return retirement.status();
+        return Status::no_memory("native range retirement bookkeeping is full");
     }
-    auto& candidate = cloned.value();
+    saved->pages = std::move(cloned.value());
+    saved->pinned_count = 0;
+    auto& candidate = saved->pages;
     memory::PhysicalFrame frame{};
     Status status{};
-    usize acquired{};
-    for (usize i = begin; status && i < end; ++i)
+    for (usize i = begin; status && i < pages.size(); ++i)
     {
         auto page = pages[i];
         if (!selected(page))
@@ -1740,69 +1818,50 @@ Status revoke_shm(sched::ProcessResources& resources, u16 slot, usize first)
         page.flags = page.copy_on_write = 0;
         if (!(page.shm & shm_shared))
         {
-            // A later space or a pin can still refuse the shrink. Preserve private writes.
             page.shm |= shm_pending;
             candidate[i] = page;
             continue;
         }
-        if (!acquired)
+        if (!frame.owner)
         {
             auto spare = page_pool.allocate_frame();
             if (!spare)
             {
-                return spare.status();
+                status = spare.status();
+                break;
             }
             frame = spare.value();
-            ++acquired;
-            if (!(status = page_pool.mark_shared(frame)))
-            {
-                break;
-            }
+            status = page_pool.mark_shared(frame, true);
         }
-        else
+        else if (!(status = page_pool.retain_shared(frame)))
         {
-            if (!(status = page_pool.retain_shared(frame)))
-            {
-                break;
-            }
-            ++acquired;
+            break;
         }
         page.physical_address = frame.address;
-        status = candidate.replace(i, page, frame);
+        if (auto replaced = candidate.replace(i, page, frame); !replaced)
+        {
+            static_cast<void>(page_pool.release_reference(frame));
+            status = replaced;
+            break;
+        }
+        saved->ownership(i) = QuarantinedSpace::Ownership::pending;
     }
+    ShmRevocation staged{saved};
     if (status)
     {
-        status = replace_native_pages(
-            resources,
-            candidate,
-            pages[begin].virtual_address,
-            pages[end - 1].virtual_address + hw::page_size
-        );
+        status = staged.exchange(resources);
     }
     if (!status)
     {
-        for (usize i = 0; i < acquired; ++i)
-        {
-            static_cast<void>(page_pool.release_reference(frame));
-        }
+        staged.finish();
         return status;
     }
-    const uptr start = candidate[begin].virtual_address;
-    return retirement.value().release_selected(
-        candidate,
-        start,
-        candidate[end - 1].virtual_address + hw::page_size - start,
-        [&](auto& page)
-        {
-            if (!selected(page) || !(page.shm & shm_shared))
-            {
-                return false;
-            }
-            // The revoked record keeps the mapping reference. Only the alias retires.
-            page.shm = 0;
-            return true;
-        }
-    );
+    change = {
+        saved,
+        resources.mm.space_sequence.load(std::memory_order_relaxed),
+        resources.mm.translation_sequence.load(std::memory_order_relaxed)
+    };
+    return {};
 }
 } // namespace
 
@@ -1819,28 +1878,48 @@ Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size)
         return Status::bad_descriptor("truncate requires a named shared file");
     }
     const usize first = size / hw::page_size + (size % hw::page_size != 0);
-    if (first < info.value().pages)
+    if (first >= info.value().pages)
     {
-        for (auto* owner : shm_owners)
+        return files.resize(handle, size);
+    }
+    if (auto status = files.check_shrink_pins(handle, first); !status)
+    {
+        return status;
+    }
+    std::array<ShmRevocation, sched::max_processes> changes{};
+    Status status{};
+    for (usize i = 0; status && i < shm_owners.size(); ++i)
+    {
+        if (auto* owner = shm_owners[i])
         {
-            if (owner)
-            {
-                if (auto status = revoke_shm(*owner, handle.slot, first); !status)
-                {
-                    return status;
-                }
-            }
+            status = revoke_shm(*owner, handle.slot, first, changes[i]);
         }
     }
-    auto status = files.resize(handle, size);
-    if (status && first < info.value().pages)
+    for (auto& change : changes)
     {
-        // From this point a fault after regrowth must reload even a private copy.
-        for (auto* owner : shm_owners)
+        if (status && change.saved)
         {
-            if (owner)
+            status = change.drop_aliases();
+        }
+    }
+    if (status)
+    {
+        status = files.resize(handle, size);
+    }
+    for (usize i = 0; i < shm_owners.size(); ++i)
+    {
+        auto* owner = shm_owners[i];
+        auto& change = changes[i];
+        if (owner && (status || change.saved))
+        {
+            const sched::AddressSpaceGate::Hold hold(owner->mm);
+            if (!status)
             {
-                const sched::AddressSpaceGate::Hold hold(owner->mm);
+                change.rollback(*owner);
+            }
+            else
+            {
+                // A private fault after regrowth must take a fresh snapshot.
                 for (auto& page : owner->native_pages)
                 {
                     if (page.shm_slot == handle.slot && page.shm_page >= first)
@@ -1849,6 +1928,10 @@ Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size)
                     }
                 }
             }
+        }
+        if (change.saved)
+        {
+            change.finish();
         }
     }
     return status;

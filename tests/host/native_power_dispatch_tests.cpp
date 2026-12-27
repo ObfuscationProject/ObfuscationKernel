@@ -89,14 +89,24 @@ public:
 
 NetworkExtension network;
 
-void setup(Kernel& kernel, KernelExtension* extension = nullptr)
+bool entropy_called{};
+
+void setup(Kernel& kernel, KernelExtension* extension, bool named)
 {
     KernelConfig config{};
     config.extension = extension;
     CHECK(kernel.boot(config));
-    CHECK(native::activate_pool());
-    CHECK(native::shared_files.bind(native::page_pool));
-    CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
+    if (named)
+    {
+        CHECK(!native::shared_files.ready() && native::start_boot_services(kernel));
+        CHECK(entropy_called && native::check_runtime_objects());
+    }
+    else
+    {
+        CHECK(native::activate_pool());
+        CHECK(native::shared_files.bind(native::page_pool));
+        CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
+    }
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     auto made = kernel.scheduler().create_init_process(
         kernel.arch().make_user_context({hw::user_begin, hw::user_begin + 4096})
@@ -448,9 +458,7 @@ i64 call(Kernel& kernel, syscall::Number number, std::array<uptr, 6> arguments)
 void named_memory(Kernel& kernel)
 {
     mock::spaces_enabled = true;
-    auto storage = native::shared_files.storage();
-    storage.resize = native::resize_shm;
-    CHECK(kernel.vfs().mount_shm(storage) && kernel.vfs().shm_mounted());
+    CHECK(kernel.vfs().shm_mounted());
     const auto file = kernel.posix().open("/dev/shm/halt", posix::o_CREAT | posix::o_RDWR, 0600);
     CHECK(file && kernel.posix().ftruncate(file.value(), 8192));
     const auto address =
@@ -459,6 +467,28 @@ void named_memory(Kernel& kernel)
     const auto child = call(kernel, syscall::Number::fork, {});
     CHECK(child > 1 && native::shared_files.ledger().aliases == 4);
     ++mock::shutdown_backend_owners;
+
+    auto& parent = *kernel.scheduler().find(1);
+    auto& waiter = *kernel.scheduler().find(child);
+    const uptr word = address + 4096;
+    auto request = native::FutexRequest{native::FutexOperation::wait, word};
+    request.domain = native::FutexKeyDomain::anonymous_shared_operation;
+    bool complete = true;
+    CHECK(kernel.scheduler().activate_thread(child, waiter.leader().tid));
+    waiter.leader().syscall_pending = true;
+    CHECK(native::futex(kernel, child, request, complete) == 0 && !complete);
+    CHECK(native::page_pool.pinned_count() == 1);
+    CHECK(kernel.scheduler().activate_thread(1, parent.leader().tid));
+    CHECK(kernel.posix().ftruncate(file.value(), 4096).code() == StatusCode::busy);
+    request.operation = native::FutexOperation::wake;
+    request.value = 1;
+    complete = true;
+    CHECK(native::futex(kernel, 1, request, complete) == 1 && complete);
+    CHECK(kernel.scheduler().activate_thread(child, waiter.leader().tid));
+    CHECK(native::resume_futex(kernel, waiter, waiter.leader(), native::futex_object(child, waiter.leader().tid)) == 0);
+    waiter.leader().syscall_pending = false;
+    CHECK(kernel.scheduler().activate_thread(1, parent.leader().tid));
+    CHECK(!native::page_pool.pinned_count());
     CHECK(kernel.posix().ftruncate(file.value(), 4096));
     CHECK(native::shared_files.ledger().aliases == 2);
     for (auto pid : {i64{1}, child})
@@ -466,9 +496,32 @@ void named_memory(Kernel& kernel)
         auto& resources = kernel.scheduler().find(pid)->resources();
         CHECK(native::resolve_shm_fault(resources, address + 4096) == native::ModuleFaultResult::bus_error);
     }
+    CHECK(native::futex(kernel, 1, request, complete) == -14);
+    CHECK(kernel.posix().ftruncate(file.value(), 8192));
+    CHECK(native::futex(kernel, 1, request, complete) == 0);
+    CHECK(native::shared_files.ledger().aliases == 3);
+
+    // The display ioctl's first copy must restore a regrown argument.
+    ok_seat_lease lease{sizeof(lease), OK_SEAT_UAPI_VERSION, 0, 0, 0};
+    CHECK(kernel.posix().pwrite(file.value(), std::as_bytes(std::span{&lease, 1}), 4096).value() == sizeof(lease));
+    CHECK(native::seat_control(kernel, waiter, OK_SEAT_IOC_ACQUIRE, word) == 0);
+    CHECK(
+        kernel.posix().pread(file.value(), std::as_writable_bytes(std::span{&lease, 1}), 4096).value() == sizeof(lease)
+    );
+    CHECK(lease.generation && native::seat_control(kernel, waiter, OK_SEAT_IOC_RELEASE, 0) == 0);
+    CHECK(kernel.posix().ftruncate(file.value(), 4096) && kernel.posix().ftruncate(file.value(), 8192));
+    CHECK(native::store_display(parent.resources().native_space, word, lease));
+
+    const uptr first = static_cast<uptr>(address);
+    CHECK(kernel.posix().ftruncate(file.value(), 0) && kernel.posix().ftruncate(file.value(), 8192));
+    CHECK(native::futex_wake_operation(kernel, 1, {first, word, 1, 1, 0, false, request.domain}) == 0);
+    CHECK(kernel.posix().ftruncate(file.value(), 0) && kernel.posix().ftruncate(file.value(), 8192));
+    CHECK(native::futex_requeue(kernel, 1, {first, word, 1, 1, 0, true, false, request.domain}) == 0);
+    CHECK(kernel.posix().ftruncate(file.value(), 4096));
     native::finish(kernel, child, 0);
     CHECK(kernel.posix().wait(1, child));
     CHECK(native::shared_files.ledger().aliases == 1);
+    mock::copies = mock::outputs = 0;
     CHECK(kernel.posix().close(file.value()));
 }
 
@@ -573,6 +626,14 @@ namespace ok::detail
 }
 } // namespace ok::detail
 
+extern "C" ok::Status ok_boot_entropy(ok::posix::PosixService& service)
+{
+    const auto file = service.open("/dev/shm/boot", posix::o_CREAT | posix::o_RDWR, 0600);
+    CHECK(file && service.ftruncate(file.value(), 1) && service.close(file.value()));
+    entropy_called = true;
+    return {};
+}
+
 extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem&, ok::SystemPowerAction action)
 {
     CHECK(action == SystemPowerAction::halt || action == SystemPowerAction::reboot);
@@ -593,7 +654,7 @@ int main(int argc, char** argv)
     static Kernel kernel;
     const std::string_view mode{argv[1]};
     const bool networked = mode.starts_with("udp-") || mode == "tcp-owner" || mode == "link-retired";
-    setup(kernel, networked ? &network : nullptr);
+    setup(kernel, networked ? &network : nullptr, mode == "halt");
     if (mode == "wire")
     {
         wire(kernel);

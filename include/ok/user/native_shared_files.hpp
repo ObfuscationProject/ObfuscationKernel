@@ -300,7 +300,14 @@ public:
     [[nodiscard]] ShmStorage::Usage mount_usage() const
     {
         const Guard guard(lock_);
-        return {pool_ ? pool_->total_count() / 2 : 0, mount_pages_};
+        return pool_ ? ShmStorage::Usage{pool_->total_count() / 2, charged_pages()} : ShmStorage::Usage{};
+    }
+
+    [[nodiscard]] Status check_shrink_pins(SharedFileHandle handle, usize first) const
+    {
+        const Guard guard(lock_);
+        const auto* file = live(handle);
+        return file ? check_pins(*file, first) : Status::bad_descriptor("shared file handle is foreign or stale");
     }
 
     // A mapping record keeps its slot live even for a private snapshot or
@@ -697,6 +704,26 @@ public:
     }
 
 private:
+    [[nodiscard]] usize charged_pages() const
+    {
+        return mount_pages_ + pool_->pending_mount_pages();
+    }
+
+    // A shared mapping can dirty the rest of the old partial page past EOF.
+    static void clear_extension(File& file, usize size)
+    {
+        if (!file.named || size <= file.size || !(file.size % page_size))
+        {
+            return;
+        }
+        auto* bytes = reinterpret_cast<std::byte*>(file.frames[file.pages - 1].address);
+        const usize end = size < file.pages * page_size ? size % page_size : page_size;
+        for (usize offset = file.size % page_size; offset < end; ++offset)
+        {
+            bytes[offset] = std::byte{};
+        }
+    }
+
     // One size change. `plan` checks the file and gives the new size (possibly
     // the old one); `commit` runs with the size in effect, under the same hold
     // of the lock that published it. Added pages are zero.
@@ -733,7 +760,12 @@ private:
                 const usize pages = (size + page_size - 1) / page_size;
                 if (pages <= file->pages)
                 {
-                    if (size != file->size)
+                    if (size > file->size)
+                    {
+                        clear_extension(*file, size);
+                        file->size = size;
+                    }
+                    else if (size < file->size)
                     {
                         if (auto status = shrink(*file, size, pages); !status)
                         {
@@ -743,7 +775,7 @@ private:
                     commit(*file);
                     return Status::already_exists();
                 }
-                if (file->named && pages - file->pages > pool_->total_count() / 2 - mount_pages_)
+                if (file->named && pages - file->pages > pool_->total_count() / 2 - charged_pages())
                 {
                     return Status::no_space("shared memory mount is full");
                 }
@@ -820,6 +852,7 @@ private:
             reservation.discard();
             return failure;
         }
+        clear_extension(*file, size);
         reservation.publish(*file, size);
         commit(*file);
         return {};
@@ -1314,7 +1347,7 @@ private:
             {
                 continue;
             }
-            if (auto released = pool_->release_reference(frame); !released)
+            if (auto released = pool_->release_reference(frame, file.named); !released)
             {
                 if (first_cleanup_failure_)
                 {
@@ -1333,17 +1366,10 @@ private:
         return result;
     }
 
-    // The caller holds the lock. Pages from `pages` on go back to the pool
-    // only if nobody maps or pins them; the cut part of the last kept page is
-    // zeroed (Linux truncate_pagecache_range).
-    Status shrink(File& file, usize size, usize pages)
+    Status check_pins(const File& file, usize pages) const
     {
         for (usize index = pages; index < file.pages; ++index)
         {
-            if (file.page_aliases[index])
-            {
-                return Status::busy("shared file shrink would drop a mapped page");
-            }
             auto pins = pool_->pin_count(file.frames[index]);
             if (!pins)
             {
@@ -1353,6 +1379,23 @@ private:
             {
                 return Status::busy("shared file shrink would drop a pinned page");
             }
+        }
+        return {};
+    }
+
+    Status shrink(File& file, usize size, usize pages)
+    {
+        for (usize index = pages; index < file.pages; ++index)
+        {
+            if (file.page_aliases[index])
+            {
+                return Status::busy("shared file shrink would drop a mapped page");
+            }
+        }
+        // A pin may have arrived while the named mappings were being revoked.
+        if (auto status = check_pins(file, pages); !status)
+        {
+            return status;
         }
         file.pending_end = file.pages;
         file.pages = pages;
@@ -1388,9 +1431,9 @@ private:
 #if defined(OK_ENABLE_TEST_POINTS)
                 const auto released = refuse_final_release_
                                           ? Status::fault("injected shared file final release refusal")
-                                          : pool_->release_reference(file.frames[index]);
+                                          : pool_->release_reference(file.frames[index], file.named);
 #else
-                const auto released = pool_->release_reference(file.frames[index]);
+                const auto released = pool_->release_reference(file.frames[index], file.named);
 #endif
                 if (released)
                 {

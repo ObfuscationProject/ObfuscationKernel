@@ -218,7 +218,9 @@ resource limits still apply.
 The boot /dev/shm mount and memfds share the native file store. File growth
 allocates whole user frames on demand at resize or write time. The mount
 reserves its share before staging frames, including concurrent growth and
-frames awaiting retirement. Its limit is half the managed frame count.
+frames awaiting retirement. If the last reference goes away while a frame
+is pinned, the pool carries the mount charge through the final unpin.
+The mount limit is half the managed frame count.
 The native user page quota still applies, preserving the kernel reserve.
 The charge belongs to the mount across changes of owner. Aliases share a
 canonical frame. Private copies and inaccessible mapping records use the
@@ -230,18 +232,32 @@ MAP_PRIVATE takes a snapshot. Fork inherits both kinds and each mapping
 keeps the file alive independently of its name and descriptors. Extending
 a named mapping with mremap is unsupported.
 
-Named-file shrink removes translations for whole pages beyond the new end
-under each address space's mm gate before dropping their aliases. The tail
-of the last partial file page is zeroed. A whole page beyond EOF, including
+Named-file shrink checks for pins on whole pages beyond the new end before
+changing translations. It revokes those pages under each address space's
+mm gate, drops the aliases and checks pins again before committing.
+Shared futex waiters pin their exact frames, so a shrink across a waiter
+returns EBUSY. A successful shrink zeroes the tail of the last partial
+file page. A whole page beyond EOF, including
 one mapped there initially, stays inaccessible. A user fault there takes
 the kernel's file-fault SIGBUS termination path (signal 10 on Linux MIPS,
 7 on the other Linux profiles). After regrowth a fault installs the new
-page or a fresh private snapshot. A pin can still refuse shrink with EBUSY.
-A failed shrink preserves private writes. If an alias or file frame cannot
-be released, its exact token stays in quarantine or the file index for
-retirement retry. Invalidation needs mapping
-metadata and a user frame per affected space with shared translations.
-It can fail under memory pressure.
+page or a fresh private snapshot. A kernel copy or futex lookup can restore
+the page without a preceding user access.
+
+Until commit, the runtime keeps the old directories for rollback. A later
+space, an alias release or a new pin can refuse the shrink. The runtime
+then restores the original translations and aliases. If a sibling changed
+the directory or the backend refuses restoration, the next fault can
+restore the shared page or the original private contents. A refused
+release during rollback stays in the retirement quarantine for retry.
+After commit a failed canonical release stays charged in the old file
+index for retry.
+
+Invalidation needs a directory and a retirement slot for each affected
+space, plus one inaccessible frame per space with shared translations.
+Only these placeholders use the full 32-bit reference count, so a space
+can revoke more than 65,535 virtual pages together. Allocation pressure
+can still refuse a shrink.
 
 Memfds retain their previous rules. Mapping a whole page past EOF is
 refused, and ftruncate returns EBUSY if it would drop an aliased or pinned
