@@ -391,13 +391,14 @@ void scheduler_exhaustion()
     f.run(pid);
     auto poll = f.scheduler.register_current_wait(ThreadWaitReason::poll, 0);
     CHECK(poll);
-    for (usize i = 0; i < max_wait_links; ++i)
+    constexpr usize watches = 300;
+    for (usize i = 0; i < watches; ++i)
     {
         CHECK(f.scheduler.watch_channel(poll.value(), ThreadWaitReason::pipe_read, 100 + i));
         CHECK(f.linked(100 + i) == 1);
     }
-    CHECK(channels.claimed() == wait_hash_entries + max_wait_links && f.scheduler.earliest_deadline() == never);
-    f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, 99 + max_wait_links);
+    CHECK(channels.claimed() == wait_hash_entries + watches && f.scheduler.earliest_deadline() == never);
+    f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, 99 + watches);
     CHECK(!f.thread(pid).wait_registration.pending(poll.value()));
     f.scheduler.settle_wait_links(0);
     f.scheduler.put_prev(0);

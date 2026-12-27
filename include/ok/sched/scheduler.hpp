@@ -155,7 +155,7 @@ struct WaitLinks
 {
     WaitLinkPage* pages{};
     u16 head{0xffff};
-    u8 count{};
+    u32 count{};
 };
 
 // Deadlines (spec 4.6): one active tree over a key per thread slot (its
@@ -836,10 +836,6 @@ using WaitHashLock = smp::RankedSpinLock<smp::LockRank::wait_hash>;
 inline constexpr usize wait_hash_buckets = 64;
 inline constexpr usize wait_hash_entries = 256;
 using WaitChannels = WaitHash<wait_hash_buckets, wait_hash_entries, WaitHashLock>;
-// The channel entries one wait may hold: a poll links at most two channels
-// (read and write side) per descriptor, so no poll runs out of them.
-inline constexpr usize max_wait_links = 2 * max_process_fds;
-
 // The tree's earliest deadline, read without the lock: an atomic word on the
 // 64-bit profiles; a plain one on the 32-bit ones, which run one CPU and have
 // no 64-bit atomics.
@@ -1732,7 +1728,7 @@ public:
 
     // Links the caller's pending wait on one more channel (spec 4.3 A3: a
     // poll links every watched channel, then checks readiness). False when
-    // the caller exceeds its limit or cannot grow its poll. A wait that completed
+    // the poll cannot grow. A wait that completed
     // meanwhile needs no entry (true); a ticket that is not the caller's is
     // refused (false).
     bool watch_channel(WaitTicket ticket, ThreadWaitReason reason, u64 key);

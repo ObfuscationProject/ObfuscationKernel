@@ -143,9 +143,11 @@ once, a negative timeout waits indefinitely, and expiry returns zero if
 nothing is ready.
 
 The any-child channel uses the caller's own links. Wide polls can also
-use shared entries and charged overflow pages. Failure to allocate a
-poll object or an overflow page returns ENOMEM without consuming a child
-status. Only sources without a channel need periodic readiness checks.
+use shared entries and charged overflow pages. Nested channel collection
+uses temporary charged pages for both blocking waits and immediate edge
+checks. Failure to allocate a poll object, scratch page or link page
+returns ENOMEM without consuming a child status. Only sources without a
+channel need periodic readiness checks.
 Use [procfs](procfs.md#native-shutdown-enumeration) for live shutdown targets.
 
 ## Hosted coverage

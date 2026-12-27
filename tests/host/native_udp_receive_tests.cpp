@@ -504,9 +504,11 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
         expect(channels.channels[1].key == native::udp_poll_channel(g.endpoint));
         bool timer{};
         expect(channels.channels[2].key == native::udp_credit_channel);
-        expect(!native::nested_epoll_events(kernel, outer, id, timer));
+        auto quiet = native::nested_epoll_events(kernel, outer, id, timer);
+        expect(quiet && !quiet.value());
         CHECK(observer.observe_shared_link(1, 0, 0, ++returns));
-        expect(native::nested_epoll_events(kernel, outer, id, timer) == OK_POLLIN && !timer);
+        auto ready = native::nested_epoll_events(kernel, outer, id, timer);
+        expect(ready && ready.value() == OK_POLLIN && !timer);
         CHECK(observer.observe_shared_link(0, 0, 0, returns));
     }
     auto* wait = arm_poll(OK_POLLIN);

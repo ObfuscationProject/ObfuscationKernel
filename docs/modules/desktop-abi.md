@@ -106,6 +106,12 @@ MOD or DEL wakes that channel after dropping the lock. The owner refreshes
 the snapshot when either count changes and rebuilds the links if it sleeps
 again. A change during linking forces another pass even for a quiet target.
 
+Channel collection deduplicates the whole nested set. Small scans stay on
+the stack. Wider scans borrow charged native object pages and release them
+after linking or sampling an edge. If a scan or link cannot grow, the call
+returns ENOMEM and releases its pins and links. This also applies to
+immediate waits and to edge checks inside another instance.
+
 The common readiness wait (`begin_poll`) reports ready registrations
 as `epoll_event` records in registration order, at most
 `maxevents`, and returns how many it wrote. Events are poll's bits plus

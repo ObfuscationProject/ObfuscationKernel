@@ -4057,7 +4057,7 @@ bool SchedulerState::link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 k
     {
         local = &thread.channels[links.count];
     }
-    else if (links.count < max_wait_links)
+    else if (links.count < ~u32{0})
     {
         entry = wait_channels_.insert(channel, key, identity, links.head);
         if (entry == WaitChannels::none)

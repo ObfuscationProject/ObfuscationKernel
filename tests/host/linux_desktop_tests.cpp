@@ -450,6 +450,104 @@ int main()
         }
     }
 
+    // Two shared instances collect 100 sockets across two descriptor tables.
+    {
+        auto& scheduler = kernel.scheduler();
+        const auto outer = linux_call(D::epoll_create1, 0);
+        const auto first = linux_call(D::epoll_create1, 0), second = linux_call(D::epoll_create1, 0);
+        const auto id = [&](i64 fd) { return process->fd_table().entry(static_cast<i32>(fd))->description; };
+        const auto root = id(outer);
+        for (auto fd : {first, second})
+        {
+            CHECK(scheduler.epoll_control(root, 1, id(fd), fd, D::epollin | D::epollet, fd));
+        }
+        std::array<sched::ProcessResources, 2> owners{};
+        std::array<i32, 100> sockets{};
+        u16 early{}, late{};
+        for (usize i = 0; i < sockets.size(); i += 2)
+        {
+            auto& owner = owners[i / 50];
+            const auto pair = scheduler.create_unix_socketpair(owner);
+            CHECK(pair);
+            for (usize j = 0; j < 2; ++j)
+            {
+                const auto fd = sockets[i + j] = pair.value()[j];
+                const auto target = owner.files.entry(fd)->description;
+                CHECK(scheduler.epoll_control(id(i < 64 ? first : second), 1, target, fd, D::epollin, i + j));
+                if (i + j == 63)
+                {
+                    early = scheduler.open_description(target)->pipe;
+                }
+                if (i + j == 99)
+                {
+                    late = scheduler.open_description(target)->pipe;
+                }
+            }
+        }
+        const auto wait = [&](i64 timeout) { return linux_call(D::epoll_wait, outer, ua(1024), 4, timeout); };
+        const auto pages = native::page_pool.object_count();
+        CHECK(scheduler.write_pipe(early, {&byte, 1}, true));
+        CHECK(wait(0) == 1 && done && get<u64>(1028) == static_cast<u64>(first));
+        CHECK(wait(0) == 0 && done);
+        std::byte data{};
+        CHECK(scheduler.read_pipe(early, {&data, 1}, true));
+        CHECK(wait(-1) == 0 && !done);
+        CHECK(process->leader().wait_links.count == 203);
+        CHECK(scheduler.write_pipe(late, {&byte, 1}, true));
+        CHECK(process->state() != sched::ProcessState::blocked);
+        process->leader().state = sched::ProcessState::running;
+        bool complete = true;
+        CHECK(native::resume_owned_wait(kernel, *process, process->leader(), complete) == 1 && complete);
+        CHECK(get<u64>(1028) == static_cast<u64>(second) && wait(0) == 0);
+        CHECK(native::page_pool.object_count() == pages);
+        const auto wrapper = linux_call(D::epoll_create1, 0);
+        CHECK(wrapper >= 3 && scheduler.epoll_control(id(wrapper), 1, root, outer, D::epollin, outer));
+        const auto collect = [](native::ChannelScan& scan)
+        {
+            for (usize i = 0; i < 600; ++i)
+            {
+                scan.add(sched::ThreadWaitReason::pipe_read, i);
+                scan.add(sched::ThreadWaitReason::pipe_read, i / 2);
+            }
+        };
+        {
+            native::ChannelScan scan{};
+            collect(scan);
+            CHECK(scan.status && scan.channels.size() == 600 && scan.channels[599].key == 599);
+            CHECK(native::page_pool.object_count() > pages + 1);
+        }
+        CHECK(native::page_pool.object_count() == pages);
+        // Leave only the poll object. Neither a failed stamp nor an arm may lose coverage.
+        const auto held = native::page_pool.kernel_reserve_count() - pages - 1;
+        const auto pressure = native::page_pool.allocate_object_run(held, 4096, false);
+        CHECK(pressure);
+        {
+            native::ChannelScan scan{};
+            collect(scan);
+            CHECK(scan.status.code() == StatusCode::no_memory && !scan.unwatched);
+        }
+        CHECK(wait(0) == -12 && done);
+        CHECK(linux_call(D::epoll_wait, wrapper, ua(1024), 4, 0) == -12 && done);
+        CHECK(kernel.posix().close(wrapper));
+        CHECK(scheduler.epoll_control(root, 3, id(first), first, D::epollin, first));
+        CHECK(scheduler.epoll_control(root, 3, id(second), second, D::epollin, second));
+        CHECK(scheduler.read_pipe(late, {&data, 1}, true));
+        CHECK(wait(-1) == -12 && done);
+        process->leader().state = sched::ProcessState::running;
+        CHECK(!process->leader().wait_registration.active() && !scheduler.wait_channels().claimed());
+        CHECK(scheduler.open_description(root)->references == 1);
+        CHECK(native::page_pool.release_object_run(pressure.value(), held));
+        CHECK(native::page_pool.object_count() == pages);
+        for (usize i = 0; i < sockets.size(); ++i)
+        {
+            CHECK(scheduler.close_descriptor(owners[i / 50], sockets[i]));
+        }
+        for (auto fd : {first, second, outer})
+        {
+            CHECK(kernel.posix().close(fd));
+        }
+    }
+
     // eventfd.
     CHECK(linux_call(D::eventfd2, 0, 0x7fff) == -22);
     const auto efd = linux_call(D::eventfd2, 3, D::nonblock);
