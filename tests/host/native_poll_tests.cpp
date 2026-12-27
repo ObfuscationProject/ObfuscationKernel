@@ -254,6 +254,25 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         CHECK(result == -OK_EFAULT && display::seat().holds(process.pid()));
     }
     CHECK(native::display_service(kernel, 2) && sequence() == wakes);
+    {
+        const auto epfd = static_cast<i32>(native::desktop_epoll_create(kernel, process.pid(), false));
+        CHECK(
+            epfd >= 0 && native::desktop_epoll_control(kernel, process.pid(), epfd, 1, input.value(), OK_POLLIN, 1) == 0
+        );
+        const ok_pollfd probe{epfd, OK_POLLIN, 0};
+        native::PollRequest request{};
+        request.output = hw::user_begin;
+        request.descriptors = {&probe, 1};
+        request.immediate = true;
+        {
+            smp::FreeSyscallScope free;
+            CHECK(native::begin_poll(kernel, process.pid(), request, complete) == 0);
+            CHECK(smp::take_locked_retry() && !process.leader().wait_registration.active());
+            free.retried();
+        }
+        CHECK(native::begin_poll(kernel, process.pid(), request, complete) == 0 && complete);
+        CHECK(kernel.posix().close(epfd));
+    }
     CHECK(interrupt::start_platform_irqs());
     static Keyboard foreign;
     static interrupt::InputIrq binding(

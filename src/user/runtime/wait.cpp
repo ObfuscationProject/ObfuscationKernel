@@ -1713,17 +1713,21 @@ static i64 begin_readiness_wait(
     }
     // The console's readiness reads the console lease leader's process
     // record (another process), and seat0's is kernel lock state: a free
-    // poll of a console or a display, input or seat node runs again under
+    // poll of an epoll set (indirect readers), console or seat node retries under
     // the kernel lock, before anything changed (WP7a).
     if (smp::in_kernel_free())
     {
+        if (request.epoll.epoll != sched::invalid_description && smp::request_locked_retry())
+        {
+            return 0;
+        }
         for (const auto& descriptor : request.descriptors)
         {
             if (const auto* slot = process->fd_table().entry(descriptor.fd); slot && slot->used)
             {
                 if (const auto* open = kernel.scheduler().open_description(slot->description);
                     open
-                    && (open->console || open->input_console
+                    && (open->console || open->input_console || open->desktop.kind == sched::DesktopKind::epoll
                         || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
                     && smp::request_locked_retry())
                 {

@@ -133,7 +133,8 @@ monotonic. Idle ticks still serve polled controllers and software vblank.
 
 Locking (`docs/modules/locking.md`): seat0's state (the lease, dumb buffers,
 present and vblank, the input queues, the revocation record) is big kernel
-lock state. A free ioctl or poll that names a display, input or seat node
+lock state. A free poll of an epoll set (including nested readers), or a free ioctl
+or poll that names a display, input or seat node
 bails out to the lock (the route, and `begin_poll` before any side effect);
 read and file mmap of these nodes bail out as for any provider without
 concurrent I/O; the service pass runs under the lock in housekeeping, and
