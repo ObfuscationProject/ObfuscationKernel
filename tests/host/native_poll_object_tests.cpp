@@ -424,6 +424,39 @@ void pressure_and_cleanup(Kernel& kernel)
     CHECK(!denied_user && denied_user.status().code() == StatusCode::no_memory);
     CHECK(native::page_pool.user_count() == quota && native::page_pool.object_count() == 0);
     CHECK(native::page_pool.free_count() == native::kernel_reserve_pages);
+    {
+        native::PollWait large{};
+        large.epoll = true;
+        CHECK(large.reserve(1024) && !large.reserve(1025));
+        large.fds[1023].fd = 1023;
+        CHECK(large.fds[1023].fd == 1023 && native::page_pool.object_count() > 1);
+    }
+    CHECK(!native::page_pool.object_count());
+    {
+        std::array<uptr, native::kernel_reserve_pages> held{};
+        usize n = 0;
+        while (n + 1 < held.size())
+        {
+            auto page = native::page_pool.allocate_object_run(1);
+            CHECK(page);
+            held[n++] = page.value();
+        }
+        {
+            native::PollWait partial{};
+            CHECK(!partial.reserve(1024));
+            native::runtime_detail::ChannelScan scan{};
+            for (usize i = 0; i < 9; ++i)
+            {
+                native::runtime_detail::add_channel(scan.channels, scan.count, sched::ThreadWaitReason::pipe_read, i);
+            }
+            CHECK(scan.count == 8 && scan.channels.exhausted && !scan.unwatched);
+        }
+        CHECK(native::page_pool.object_count() == n);
+        while (n)
+        {
+            CHECK(native::page_pool.release_object_run(held[--n], 1));
+        }
+    }
     const auto baseline = native::poll_objects.accounting();
     CHECK(baseline.live_objects == 0 && baseline.backing_pages == 0);
     std::array<Owner, owner_count + 1> owners{};

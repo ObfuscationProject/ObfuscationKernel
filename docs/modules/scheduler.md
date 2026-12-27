@@ -316,7 +316,7 @@ The scheduler's state is split across the locks of [locking](locking.md):
 | Slot allocation, ids, lineage, group enumeration, snapshots, the audit | `task_table` (46) |
 | A process's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity | that slot's `task` (52) |
 | One CPU's run queue | its `run_queue` (56) |
-| Wait channels | `wait_hash` (50), 64 buckets |
+| Wait channels | `wait_hash` (50), 64 buckets, 4096 links shared across waits, 128 inline and further pages on demand |
 | Deadlines | `deadline` (54) |
 | The broken-affinity ring | `affinity_report` (86) |
 | The online mask | an atomic word with one writer, CPU 0 |

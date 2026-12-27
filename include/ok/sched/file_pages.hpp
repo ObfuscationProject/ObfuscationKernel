@@ -47,4 +47,55 @@ void release_file_page(FilePages* pool, T* page)
     }
 #endif
 }
+
+// Small requests stay inline. Extra pages belong to the operation and unwind
+// with it, including a partially admitted request.
+template <class T, usize Capacity, usize Local>
+class FileBuffer final : private NonCopyable
+{
+    static constexpr usize width = FilePages::page_size / sizeof(T);
+    using Page = std::array<T, width>;
+    std::array<T, Local> local_{};
+    std::array<Page*, (Capacity - Local + width - 1) / width> pages_{};
+    FilePages* pool_{};
+    usize allocated_{};
+
+public:
+    ~FileBuffer()
+    {
+        while (allocated_)
+        {
+            release_file_page(pool_, pages_[--allocated_]);
+        }
+    }
+
+    bool ensure(FilePages* pool, usize count)
+    {
+        if (count > Capacity)
+        {
+            return false;
+        }
+        while (Local + allocated_ * width < count)
+        {
+            auto* page = acquire_file_page<Page>(pool);
+            if (!page)
+            {
+                return false;
+            }
+            pool_ = pool;
+            pages_[allocated_++] = page;
+        }
+        return true;
+    }
+
+    T& operator[](usize index)
+    {
+        return index < Local ? local_[index] : (*pages_[(index - Local) / width])[(index - Local) % width];
+    }
+
+    const T& operator[](usize index) const
+    {
+        return const_cast<FileBuffer&>(*this)[index];
+    }
+};
 } // namespace ok::sched

@@ -425,10 +425,10 @@ Status SchedulerState::release_description(u16 id)
             // A callback cannot resurrect this old OFD or erase a newly reused slot.
             retired = *open;
             last = true;
-            descriptions_.retire(id);
             // Linux drops a released file from every epoll set and releases
             // its flock locks; its own epoll instance or eventfd goes too.
-            unlocked = desktop_objects_.purge_description(id, unlocked_keys);
+            unlocked = desktop_objects_.purge_description(id, descriptions_.watches(id), unlocked_keys);
+            descriptions_.retire(id);
             for (usize index = 0; index < unlocked; ++index)
             {
                 owed.owe(static_cast<u8>(ThreadWaitReason::device_read), flock_wait_key(unlocked_keys[index]));

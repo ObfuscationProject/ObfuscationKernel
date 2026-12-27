@@ -28,7 +28,7 @@ namespace lu = ok::abi::linux_user;
 
 namespace mock
 {
-alignas(16) std::array<std::byte, 4096> memory{};
+alignas(16) std::array<std::byte, 16384> memory{};
 u64 now = 3000000042;
 } // namespace mock
 
@@ -344,6 +344,22 @@ int main()
         "close purge"
     );
 
+    if constexpr (sched::max_process_fds == 1024)
+    {
+        const auto refs = kernel.scheduler().open_description(writer)->references;
+        for (i32 i = 0; i < 1024; ++i)
+        {
+            CHECK(kernel.scheduler().epoll_control(epoll_id, 1, writer, i, D::epollout | D::epolloneshot, i));
+        }
+        CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1024, 0) == 1024);
+        CHECK(get<u64>(1028 + 1023 * 12) == 1023);
+        CHECK(linux_call(D::epoll_wait, epfd, ua(1024), 1024, 0) == 0);
+        for (i32 i = 0; i < 1024; ++i)
+        {
+            CHECK(kernel.scheduler().epoll_control(epoll_id, 2, writer, i, 0, 0));
+        }
+        CHECK(kernel.scheduler().open_description(writer)->references == refs);
+    }
     // eventfd.
     CHECK(linux_call(D::eventfd2, 0, 0x7fff) == -22);
     const auto efd = linux_call(D::eventfd2, 3, D::nonblock);

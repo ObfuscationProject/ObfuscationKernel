@@ -216,7 +216,7 @@ void publication(Kernel& kernel, unsigned kind, bool timed, bool restart, unsign
     auto* p = kernel.scheduler().find(group.pid);
     auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
     const auto object = native::poll_object(group.pid, group.waiter);
-    const auto wait = *native::poll_objects.resolve(object).value();
+    const auto& wait = *native::poll_objects.resolve(object).value();
     const auto frame = thread->native_frame;
     const auto description = wait.descriptions[0];
     expect(kernel.scheduler().open_description(description)->references == 2);
@@ -524,7 +524,7 @@ void eligibility(Kernel& kernel, unsigned mode)
     auto* p = kernel.scheduler().find(group.pid);
     auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
     const auto object = native::poll_object(group.pid, group.waiter);
-    const auto wait = *native::poll_objects.resolve(object).value();
+    const auto& wait = *native::poll_objects.resolve(object).value();
     if (mode == 0)
     {
         thread->native_signal_mask.set(10);
@@ -604,7 +604,7 @@ void recipient_step(Kernel& kernel, unsigned mode)
     enqueue(kernel, group);
     auto* p = kernel.scheduler().find(group.pid);
     auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
-    const auto wait = *native::poll_objects.resolve(native::poll_object(group.pid, group.waiter)).value();
+    const auto& wait = *native::poll_objects.resolve(native::poll_object(group.pid, group.waiter)).value();
     if (mode == 1)
     {
         leader(kernel, group);

@@ -6,6 +6,7 @@
 #include "ok/memory/memory.hpp"
 #include "ok/net/tcp_stream_handle.hpp"
 #include "ok/sched/desktop_objects.hpp"
+#include "ok/sched/file_limits.hpp"
 #include "ok/sched/module_file_handle.hpp"
 #include "ok/sched/raw_pty_transport.hpp"
 #include "ok/smp/gate.hpp"
@@ -29,9 +30,6 @@ inline constexpr usize max_process_children = 64;
 // loader, RELRO splits, the heap, dlopen'ed objects and, per thread, a stack
 // and its guard page; a compositor adds client pools and shared buffers.
 inline constexpr usize max_memory_areas = 128;
-// Descriptors per process. libwayland duplicates the descriptor of every event
-// source, so a compositor holds two per input device and client connection.
-inline constexpr usize max_process_fds = 64;
 inline constexpr usize max_elf_load_segments = 8;
 
 struct SignalState

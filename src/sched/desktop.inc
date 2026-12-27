@@ -34,19 +34,14 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
     {
         return Status::bad_descriptor("epoll_ctl target is not open");
     }
-    usize index = 0;
-    while (index < object->count && !(object->entries[index].description == target && object->entries[index].fd == fd))
-    {
-        ++index;
-    }
-    const bool found = index < object->count;
+    auto* found = object->find(target, fd);
     if (operation == 2)
     {
         if (!found)
         {
             return Status::not_found("epoll_ctl target is not registered");
         }
-        DesktopObjects::remove_entry(*object, index);
+        object->remove(*found);
         return {};
     }
     if (operation == 1)
@@ -55,7 +50,7 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
         {
             return Status::already_exists("epoll_ctl target is already registered");
         }
-        if (object->count == object->entries.size())
+        if (object->count == max_epoll_entries)
         {
             return Status::no_space("epoll instance registration table is full");
         }
@@ -63,8 +58,7 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
         {
             return Status{StatusCode::too_many_symlinks, "epoll_ctl would close a loop or nest too deep"};
         }
-        object->entries[object->count++] = {target, fd, events, data, false, false, 0};
-        return {};
+        return object->add(pipe_pages_, descriptions_.watches(target), {target, fd, events, data});
     }
     if (operation == 3)
     {
@@ -72,16 +66,16 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
         {
             return Status::not_found("epoll_ctl target is not registered");
         }
-        object->entries[index].events = events;
-        object->entries[index].data = data;
-        object->entries[index].disabled = false;
-        object->entries[index].edge_valid = false; // Linux re-checks and reports a ready target.
+        found->entry.events = events;
+        found->entry.data = data;
+        found->entry.disabled = false;
+        found->entry.edge_valid = false; // Linux re-checks and reports a ready target.
         return {};
     }
     return Status::invalid_argument("unknown epoll_ctl operation");
 }
 
-Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output) const
+Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output, u16* cursor) const
 {
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(epoll);
@@ -92,12 +86,24 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntr
         return Status::invalid_argument("epoll_wait descriptor is not an epoll instance");
     }
     usize count = 0;
-    for (usize index = 0; index < object->count && count < output.size(); ++index)
+    auto at = cursor && *cursor != EpollObject::none ? *cursor : object->head;
+    while (at != EpollObject::none && count < output.size())
     {
-        if (!object->entries[index].disabled)
+        auto* node = object->at(at);
+        if (!node)
         {
-            output[count++] = object->entries[index];
+            at = EpollObject::none;
+            break;
         }
+        if (!node->entry.disabled)
+        {
+            output[count++] = node->entry;
+        }
+        at = node->next;
+    }
+    if (cursor)
+    {
+        *cursor = at;
     }
     return count;
 }
@@ -111,19 +117,16 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
     {
         return;
     }
-    for (usize index = 0; index < object->count; ++index)
+    if (auto* found = object->find(target, fd))
     {
-        if (object->entries[index].description == target && object->entries[index].fd == fd)
+        if (oneshot)
         {
-            if (oneshot)
-            {
-                object->entries[index].disabled = true;
-            }
-            if (edge)
-            {
-                object->entries[index].edge_valid = true;
-                object->entries[index].edge_stamp = stamp;
-            }
+            found->entry.disabled = true;
+        }
+        if (edge)
+        {
+            found->entry.edge_valid = true;
+            found->entry.edge_stamp = stamp;
         }
     }
 }
@@ -148,11 +151,11 @@ bool SchedulerState::epoll_reaches_locked(u16 from, u16 epoll, usize depth) cons
     {
         return false;
     }
-    for (usize index = 0; index < object->count; ++index)
+    for (auto* found = object->at(object->head); found; found = object->at(found->next))
     {
-        const auto* watched = open_description(object->entries[index].description);
+        const auto* watched = open_description(found->entry.description);
         if (watched && watched->references && watched->desktop.kind == DesktopKind::epoll
-            && epoll_reaches_locked(object->entries[index].description, epoll, depth + 1))
+            && epoll_reaches_locked(found->entry.description, epoll, depth + 1))
         {
             return true;
         }

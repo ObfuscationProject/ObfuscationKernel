@@ -82,6 +82,10 @@ readable while one would report; its waits link the channels of everything
 it watches. `EPOLL_CTL_ADD` of an epoll target that is, or watches, the
 instance itself, or that would nest more than four deep, is `ELOOP`.
 
+Registrations live on demand-allocated pages with separate registration
+order, lookup by description and fd, and reverse links for final close.
+The wait scans eight entries at a time, including at each nesting level.
+
 ## epoll_wait
 
 `epoll_wait` reads the instance's enabled registrations and runs the common

@@ -2166,7 +2166,7 @@ i64 dispatch(
                 return failed_select(-14);
             }
             request.sets.interests[set] =
-                Select::mask(std::span<const u8>{bytes}.first(bytes_count)) & Select::valid_bits(request.sets.count);
+                Select::mask(std::span<const u8>{bytes}.first(bytes_count), request.sets.count);
         }
         return native::begin_select(kernel, pid, request, complete);
     }
@@ -2272,19 +2272,31 @@ i64 dispatch(
         {
             return failed_poll(-22);
         }
-        std::array<u8, Poll::record_size * sched::max_process_fds> bytes{};
-        if (!uaccess::copy_from_user(space, bytes.data(), request.output, nfds * Poll::record_size))
+        sched::FileBuffer<ok_pollfd, sched::descriptor_ceiling, 16> input;
+        if (!input.ensure(kernel.scheduler().file_pages(), nfds))
         {
-            return failed_poll(-14);
+            return failed_poll(-12);
         }
-        std::array<ok_pollfd, sched::max_process_fds> descriptors{};
-        for (usize i = 0; i < nfds; ++i)
+        constexpr usize chunk = 16;
+        std::array<u8, Poll::record_size * chunk> bytes{};
+        for (usize offset = 0; offset < nfds; offset += chunk)
         {
-            descriptors[i] = Poll::decode(
-                std::span<const u8, Poll::record_size>{bytes.data() + i * Poll::record_size, Poll::record_size}
-            );
+            const auto n = nfds - offset < chunk ? nfds - offset : chunk;
+            const auto address = request.output + offset * Poll::record_size;
+            if (address < request.output
+                || !uaccess::copy_from_user(space, bytes.data(), address, n * Poll::record_size))
+            {
+                return failed_poll(-14);
+            }
+            for (usize i = 0; i < n; ++i)
+            {
+                input[offset + i] = Poll::decode(
+                    std::span<const u8, Poll::record_size>{bytes.data() + i * Poll::record_size, Poll::record_size}
+                );
+            }
         }
-        request.descriptors = {descriptors.data(), nfds};
+        request.input = &input;
+        request.input_count = nfds;
         return native::begin_poll(kernel, pid, request, complete);
     }
     if ((is(Operation::nanosleep) || is(Operation::nanosleep_time32))

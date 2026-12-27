@@ -1618,8 +1618,29 @@ void description_capacity()
     CHECK(slots.claim(nullptr, false, {}).value() == 4000);
 }
 
+void poll_link_capacity()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    f.run(pid);
+    auto& scheduler = f.scheduler;
+    auto armed = scheduler.register_current_wait(ThreadWaitReason::poll, 0);
+    CHECK(armed);
+    for (usize i = 0; i < max_wait_links; ++i)
+    {
+        CHECK(scheduler.watch_channel(armed.value(), ThreadWaitReason::pipe_read, i));
+    }
+    CHECK(scheduler.wait_channels().claimed() == max_wait_links);
+    CHECK(scheduler.complete_wait(armed.value(), WaitCompletion::cancelled));
+    scheduler.release_wait_links(*scheduler.find(pid), f.thread(pid));
+    CHECK(!scheduler.wait_channels().claimed());
+    expect_clean_checks();
+}
+
 int main()
 {
+    poll_link_capacity();
     description_capacity();
     description_pages();
     detached_ticket_lifetime();

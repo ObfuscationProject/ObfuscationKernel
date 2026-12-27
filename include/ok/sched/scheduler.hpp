@@ -743,16 +743,10 @@ using SchedulerQueueLock = smp::RankedSpinLock<smp::LockRank::run_queue>;
 using SchedulerRunQueue = CpuRunQueue<max_thread_slots, SchedulerQueueLock, ThreadHandle>;
 static_assert(RunQueue<SchedulerRunQueue>);
 
-// Wait channels (wait_hash.hpp; spec 4.3): 64 buckets under the wait_hash
-// rank, 1024 entries on the SMP-capable profiles and 256 on the others. A
-// spin lock on every profile for the reason the task locks are.
+// Waits share a paged link pool. One full poll can link both directions.
 using WaitHashLock = smp::RankedSpinLock<smp::LockRank::wait_hash>;
 inline constexpr usize wait_hash_buckets = 64;
-#if defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
-inline constexpr usize wait_hash_entries = 1024;
-#else
-inline constexpr usize wait_hash_entries = 256;
-#endif
+inline constexpr usize wait_hash_entries = 4096;
 using WaitChannels = WaitHash<wait_hash_buckets, wait_hash_entries, WaitHashLock>;
 // The channel entries one wait may hold: a poll links at most two channels
 // (read and write side) per descriptor, so no poll runs out of them.
@@ -763,7 +757,7 @@ inline constexpr usize max_wait_links = 2 * max_process_fds;
 struct WaitLinks
 {
     u16 head{0xffff};
-    u8 count{};
+    u16 count{};
 };
 
 // Deadlines (spec 4.6): one indexed heap over a key per thread slot (its
@@ -1143,7 +1137,7 @@ public:
     // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
     Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
     // The enabled registrations of an epoll description, in order.
-    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output) const;
+    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output, u16* cursor = nullptr) const;
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
     // EPOLLET keeps `stamp`, the target's wake stamp read before the check.
     void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp);
@@ -1450,9 +1444,15 @@ public:
 
     [[nodiscard]] usize open_description_count() const;
 
+    FilePages* file_pages() const
+    {
+        return pipe_pages_;
+    }
+
     void bind_pipe_pages(user::native::NativePagePool& pool)
     {
         pipe_pages_ = &pool;
+        wait_channels_.bind(pool);
     }
 
     Result<usize> pipe_size(u16 pipe, std::optional<u32> requested = {});

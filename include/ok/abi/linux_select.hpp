@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ok/abi/linux_poll.hpp"
-#include "ok/sched/resources.hpp"
+#include "ok/user/native_select.hpp"
 
 namespace ok::abi::linux_user
 {
@@ -11,12 +11,11 @@ struct SelectCodec
 {
     using C = Codec<Selected>;
     using Poll = PollCodec<Selected>;
-    static_assert(sched::max_process_fds <= 64, "Select bitmap capacity must follow descriptor table growth");
     static constexpr usize word_bytes = C::profile.word_bytes;
     static constexpr bool old_select = Selected == Profile::i386 || Selected == Profile::ppc;
     static constexpr usize old_argument_bytes = 5 * word_bytes;
     static constexpr usize signal_argument_bytes = 2 * word_bytes;
-    static constexpr usize max_mask_bytes = 8;
+    static constexpr usize max_mask_bytes = user::native::SelectMask::bytes;
 
     // Whole words, as Linux's FDS_BYTES.
     static constexpr usize mask_bytes(usize count)
@@ -24,17 +23,21 @@ struct SelectCodec
         return (count + 8 * word_bytes - 1) / (8 * word_bytes) * word_bytes;
     }
 
-    static constexpr u64 valid_bits(usize count)
+    static user::native::SelectMask mask(std::span<const u8> bytes, usize count)
     {
-        return count == 64 ? ~u64{0} : (u64{1} << count) - 1;
-    }
-
-    static u64 mask(std::span<const u8> bytes)
-    {
-        u64 result{};
-        for (usize at = 0; at < bytes.size(); at += word_bytes)
+        user::native::SelectMask result{};
+        for (usize at = 0; at + word_bytes <= bytes.size() && at < max_mask_bytes; at += word_bytes)
         {
-            result |= Poll::word(bytes.subspan(at, word_bytes)) << (8 * at);
+            auto word = Poll::word(bytes.subspan(at, word_bytes));
+            while (word)
+            {
+                const auto fd = 8 * at + std::countr_zero(word);
+                if (fd < count)
+                {
+                    result.set(fd);
+                }
+                word &= word - 1;
+            }
         }
         return result;
     }

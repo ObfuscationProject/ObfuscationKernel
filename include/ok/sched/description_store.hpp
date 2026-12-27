@@ -21,6 +21,7 @@ class DescriptionStore final : private NonCopyable
         std::array<OpenFileDescription, width> records{};
         std::array<DescriptionPositionLock, width> positions{};
         std::array<u16, width> provider_next{};
+        std::array<EpollRegistration*, width> watches{};
         std::array<u16, width> pending{};
         u32 marked{};
         FilePages* pool{};
@@ -247,6 +248,11 @@ public:
         open.references = 0;
         publish(id, open);
         return id;
+    }
+
+    auto& watches(u16 id)
+    {
+        return pages_[id / width]->watches[id % width];
     }
 
     void retire(u16 id)
