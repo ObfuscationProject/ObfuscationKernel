@@ -2254,6 +2254,22 @@ void random_requests(u32 seed)
         CHECK(buttons.back().serial == serial && !buttons.back().values[1]);
         desk.finish();
     }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        const auto top = desk.shown(desk.program, 100, 100);
+        const auto menu = desk.window(desk.program, popup(top)).value();
+        desk.draw(desk.program, menu, 100, 50);
+        desk.go(110, 130);
+        desk.press(left_button);
+        const auto press = desk.only(desk.program, OK_WINDOW_EVENT_BUTTON).at(0);
+        CHECK(press.window == menu && desk.act(desk.program, top, OK_WINDOW_ACTION_MOVE, press.serial));
+        CHECK(desk.destroy_window(desk.program, menu));
+        desk.go(150 + random() % 50, 140);
+        CHECK(state.focused()->number == top && desk.at(top).x == 100);
+        desk.release(left_button);
+        desk.finish();
+    }
     Model model;
     auto& service = model.service;
     Connection manager;

@@ -2321,7 +2321,8 @@ void Service::begin_drag(Window& window, Part part, u32 edges)
         window.y,
         window.content ? window.content->width : window.width,
         window.content ? window.content->height : window.height,
-        grab_.device
+        grab_.device,
+        grab_.window->number
     };
     if (part == Part::edge)
     {
@@ -2750,7 +2751,7 @@ void Service::forget(const Window& window)
             down.window = down.desktop = 0;
         }
     }
-    if (grab_.window == &window)
+    if (grab_.window == &window || grab_.origin == window.number)
     {
         grab_ = {};
     }

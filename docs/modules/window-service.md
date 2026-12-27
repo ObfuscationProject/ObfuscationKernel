@@ -117,6 +117,7 @@ the device that began it is lost, whatever other devices hold.
 - **Asking for attention.** `ACT` needs the serial of the newest press, and that
   press must have gone to the same connection. So no program comes to the front,
   or moves its window, by itself. Switching desktops cancels that permission.
+  Destroying the popup that started a parent drag ends the drag.
   Starting a move or resize also notifies the compositor of the cursor change.
 - **The frame.** The compositor draws it and says how large its parts are
   (`SET_SCREEN`); the service knows from that what a press hits. The title bar

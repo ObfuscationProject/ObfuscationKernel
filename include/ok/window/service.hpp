@@ -492,6 +492,7 @@ private:
         u32 width{};
         u32 height{};
         u32 device{}; // The bit of the device whose press began it.
+        u32 origin{}; // A popup can start a drag of its parent.
     };
 
     struct Pressed
