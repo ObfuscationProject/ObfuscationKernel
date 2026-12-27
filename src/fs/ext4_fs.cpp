@@ -109,16 +109,12 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
     // busy; a waiter spins SPINNING and serves its interrupts, since the
     // holder may wait for a device line routed to it. The identity checks
     // run once this CPU holds the gate.
-    for (;;)
+    if (!gate_.enter())
     {
-        if (!gate_.enter())
-        {
-            return Status::busy("ext4 backend operation is active");
-        }
-        if (checkpoint_.phase == Phase::idle)
-        {
-            break;
-        }
+        return Status::busy("ext4 backend operation is active");
+    }
+    if (checkpoint_.phase != Phase::idle)
+    {
         // Captured calls have not touched the mount yet. Retry admission
         // after helping the owner, even when the arriving call is fsync.
         if (auto* ticket = SyncScope::current(node); ticket && ticket->joins < SyncTicket::join_limit)
@@ -128,9 +124,7 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
             gate_.leave();
             return Status::would_block("ext4 checkpoint owns the batch");
         }
-        // An operation already in progress cannot restart its path walk, and
-        // one passed by too often waits no more.
-        // Help the older batch to completion before touching its buffers.
+        // Keep the gate through admission so a fresh checkpoint cannot pass us.
         if (auto status = finish_checkpoint(nullptr); !status)
         {
             return status;
@@ -208,7 +202,7 @@ Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
 Status Ext4FileSystem::finish_checkpoint(SyncTicket* ticket)
 {
     auto status = advance_checkpoint(ticket && ticket->draining ? nullptr : ticket);
-    const auto finished = finish_operation(status.ok());
+    const auto finished = finish_operation(status.ok(), nullptr, status && !ticket);
     // Last-close cleanup may fail after the caller's mutation is durable.
     if (status && ticket && ticket->mutation)
     {
@@ -276,7 +270,7 @@ Status Ext4FileSystem::drain_detached()
     }
 }
 
-Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket)
+Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool keep_gate)
 {
     // Publish under both locks so diagnostics never wait for the provider.
     const auto open_gate = [this]
@@ -315,7 +309,10 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket)
         if (!ready_detached_)
         {
             undo_active_ = false;
-            open_gate();
+            if (!keep_gate)
+            {
+                open_gate();
+            }
             return {};
         }
     }
@@ -352,7 +349,10 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket)
             continue;
         }
         // Release cannot add a ready orphan between this check and flag clear.
-        open_gate();
+        if (!keep_gate)
+        {
+            open_gate();
+        }
         return {};
     }
 }

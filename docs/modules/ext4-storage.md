@@ -503,8 +503,8 @@ One transaction image stays frozen across turns. Before touching that
 image, an arriving captured call joins the active generation. It can help
 advance the checkpoint, then retries its own operation. An arriving fsync
 must still perform the explicit sync tail. After eight checkpoints of
-others without progress, a captured call drains the next one in place and
-runs, so callers that commit without a pause cannot hold it off. A path walk
+others without progress, a captured call drains the next one and keeps
+the provider gate through cleanup, identity checks and undo setup. A path walk
 or mutation that cannot restart safely drains synchronously. Last release can leave a
 detached inode for the checkpoint finisher. Reclaiming it after the
 checkpoint counts as a new mutation and starts the next batch's age

@@ -654,6 +654,33 @@ void bounded(const std::vector<std::byte>& image)
     CHECK_OK(volume.sync());
 }
 
+void handoff(const std::vector<std::byte>& image)
+{
+    DelayedDisk disk(image);
+    fs::Ext4FileSystem volume;
+    auto config = options(true);
+    config.batch_operations = 1;
+    config.submission = &disk;
+    CHECK_OK(volume.mount(disk, config));
+    auto file = make(*volume.root(), "handoff");
+    fs::SyncTicket owner{}, waiter{};
+    {
+        const fs::SyncScope scope(file.node, owner);
+        usize offset{};
+        CHECK(file->write_some(offset, bytes("X"), false).status().code() == StatusCode::would_block);
+    }
+    static usize leaves{};
+    waiter.joins = fs::SyncTicket::join_limit;
+    smp::detail::hosted_gate_leaving = [](smp::LockRank rank) { leaves += rank == smp::LockRank::fs_provider; };
+    {
+        const fs::SyncScope scope(file.node, waiter);
+        CHECK(file->query_metadata());
+    }
+    smp::detail::hosted_gate_leaving = nullptr;
+    CHECK(leaves == 1 && !waiter.mount && !disk.pending);
+    CHECK_OK(owner.poll());
+}
+
 void automatic(const std::vector<std::byte>& image)
 {
     const auto run = [](DelayedDisk& disk, bool submit, usize fault, usize pages)
@@ -2125,6 +2152,11 @@ int main(int argc, char** argv)
     if (mode == "bounded")
     {
         bounded(load(argv[1]));
+        return 0;
+    }
+    if (mode == "handoff")
+    {
+        handoff(load(argv[1]));
         return 0;
     }
     if (mode == "short-log")

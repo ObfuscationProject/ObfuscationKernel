@@ -632,7 +632,7 @@ def main():
                '--cxx', args.cxx]).stdout.strip(), flush=True)
     app = tmp / 'ext4-durable-test'
     flags = ['-std=c++23', '-O1' if args.sanitize else '-O2', '-g', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
-             '-DOK_ARCH_TARGET_X86_64', '-I' + str(ROOT / 'include')]
+             '-DOK_ARCH_TARGET_X86_64', '-DOK_HOSTED_LOCK_MODEL', '-I' + str(ROOT / 'include')]
     if args.sanitize:
         flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
     else:
@@ -647,6 +647,7 @@ def main():
     run([app, image, 'prefix'], mode='batched')
     run([app, image, 'late'], mode='batched')
     run([app, image, 'bounded'], mode='batched')
+    run([app, image, 'handoff'], mode='batched')
     run([app, image, 'reservations'], mode='batched')
     fsck_clean(image, 'journal reservations')
     image = tmp / 'short-log.img'

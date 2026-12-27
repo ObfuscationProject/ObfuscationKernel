@@ -446,7 +446,7 @@ private:
     Status prepare_mapped(const Ext4Node* node);
     Status begin_operation(const Ext4Node* node, bool mounting = false);
     // Drop the provider gate even when a ticket keeps the batch frozen.
-    Status finish_operation(bool succeeded = true, SyncTicket* ticket = nullptr);
+    Status finish_operation(bool succeeded = true, SyncTicket* ticket = nullptr, bool keep_gate = false);
     Status drain_detached();
     void detach(Ext4Node& node);
     [[nodiscard]] bool owns(const Node& node) const;
