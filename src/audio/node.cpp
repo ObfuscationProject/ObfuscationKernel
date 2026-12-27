@@ -35,7 +35,7 @@ struct Open
     Open* next{};
     const void* space{};
     u32 pid{}, euid{};
-    u64 session{}, acknowledged{};
+    u64 session{}, acknowledged{}, notified{};
     bool exited{};
     std::atomic<u32> ready{};
 
@@ -96,15 +96,18 @@ void publish_and_leave()
     {
         const auto mask = entry->mask();
         const auto old = entry->ready.load(std::memory_order_relaxed);
-        if (mask != old)
+        // EPOLLET uses the wake sequence even if POLLIN stays set across a status copy.
+        const bool changed = (mask & module_poll_in) && entry->notified != playback().changes();
+        if (mask != old || changed)
         {
             if (pending && ((mask & ~old) & module_poll_out))
             {
                 refill_tid.store(writer_tid, std::memory_order_relaxed);
             }
             entry->ready.store(mask, std::memory_order_release);
-            if ((mask & ~old) && fs::kernel_module_files.reference(entry->file))
+            if (((mask & ~old) || changed) && fs::kernel_module_files.reference(entry->file))
             {
+                entry->notified = playback().changes();
                 wakes[count++] = entry->file;
             }
         }
@@ -422,7 +425,7 @@ public:
                 entry.euid = call.euid;
                 entry.exited = false;
                 entry.session = playback().session();
-                entry.acknowledged = playback().changes();
+                entry.acknowledged = entry.notified = playback().changes();
                 entry.ready.store(0, std::memory_order_relaxed);
                 entry.next = opens;
                 opens = &entry;

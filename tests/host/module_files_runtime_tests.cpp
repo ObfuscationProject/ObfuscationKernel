@@ -44,6 +44,7 @@ alignas(16) std::array<std::byte, 4096> memory{};
 u64 now = 3000000042;
 bool fail_copy{};
 audio::model::Fake output;
+bool finish_drain{};
 sched::AddressSpaceGate* fork_parent{};
 } // namespace mock
 
@@ -178,6 +179,15 @@ Status copy_from_user(const AddressSpace& space, void* out, uptr address, usize 
 
 Status copy_to_user(const AddressSpace& space, uptr address, const void* in, usize size)
 {
+    if (mock::finish_drain && size == sizeof(ok_audio_status))
+    {
+        mock::finish_drain = false;
+        while (mock::output.depth)
+        {
+            CHECK(mock::output.consume());
+        }
+        CHECK(audio::poll_device());
+    }
     if (mock::fail_copy || !user_range(space, address, size, true))
     {
         return Status::fault();
@@ -901,9 +911,27 @@ void audio_waits(Kernel& kernel)
     process.resources().personality = sched::UserPersonality::linux;
     using D = lu::DesktopCodec<lu::Profile::x86_64>;
     const auto epfd = desktop(D::epoll_create1, 0, 0, 0);
-    put<u32>(0, D::epollin);
+    const auto lease = get<ok_audio_lease>(0);
+    put<u32>(0, D::epollin | D::epollet);
     put<u64>(4, 42);
     CHECK(epfd >= 0 && desktop(D::epoll_ctl, epfd, D::epoll_ctl_add, fd, ua(0)) == 0);
+    put(0, lease);
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_DRAIN, ua(0)));
+    CHECK(desktop(D::epoll_wait, epfd, ua(128), 1, 0) == 1 && get<u32>(128) == D::epollin);
+    mock::finish_drain = true;
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_GET_STATUS, ua(64)));
+    CHECK(!mock::finish_drain && get<ok_audio_status>(64).state == OK_AUDIO_DRAINING);
+    CHECK(desktop(D::epoll_wait, epfd, ua(128), 1, 0) == 1 && get<u32>(128) == D::epollin);
+    CHECK(audio::poll_device() && desktop(D::epoll_wait, epfd, ua(128), 1, 0) == 0);
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_GET_STATUS, ua(64)));
+    CHECK(get<ok_audio_status>(64).state == OK_AUDIO_CONFIGURED);
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_PREPARE, ua(0)));
+    for (u32 i = 0; i < audio::target; ++i)
+    {
+        CHECK(native_call(N::write, fd, ua(256), 3840) == 3840);
+    }
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_START, ua(0)));
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_GET_STATUS, ua(64)));
     CHECK(desktop(D::epoll_wait, epfd, ua(128), 1, -1) == 0 && !done);
     scheduler.put_prev(0);
     activate(manager.value());

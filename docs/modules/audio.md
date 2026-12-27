@@ -103,8 +103,11 @@ target even though readiness clears above three. POLLIN reports pending
 state changes, POLLERR signals recovery and POLLHUP signals revoked opens
 or device loss. Loss also sets POLLERR. Read status with GET_STATUS.
 The runtime registers channels before rechecking. The node publishes a
-32-bit mask, pins each file gaining readiness, leaves its serving gate and
-wakes the file. No user copy, driver lock or 64-bit atomic is needed in poll.
+32-bit mask, pins each file gaining readiness and wakes it outside the gate.
+Each new pending status generation also causes one wake, even while POLLIN
+stays set. Edge-triggered clients can observe the end of a drain racing a
+status copy. Polling the same generation causes no further status wakes.
+No user copy, driver lock or 64-bit atomic is needed in poll.
 The node reserves one record per possible kernel file and a stack period
 per write. The hosted node test includes lock diagnostics, copy faults,
 completion racing registration, last close during a wake and random file

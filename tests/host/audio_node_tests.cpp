@@ -226,6 +226,7 @@ void contracts()
     bad_write = true;
     assert(a.control(OK_AUDIO_IOC_GET_STATUS, status) == -OK_EFAULT && a.poll() == module_poll_in);
     bad_write = false;
+    const auto draining = wakes.load();
     during_store = [&]
     {
         while (d.depth)
@@ -235,6 +236,8 @@ void contracts()
         poll_device();
     };
     assert(a.status(lease).state == OK_AUDIO_DRAINING && a.poll() == module_poll_in);
+    assert(wakes == draining + 1);
+    assert(poll_device() && wakes == draining + 1);
     status = a.status(lease);
     assert(!a.poll() && status.completed_frames == periods * period_frames && !status.error && !d.last_discard);
     assert(!a.control(OK_AUDIO_IOC_PREPARE, lease));
