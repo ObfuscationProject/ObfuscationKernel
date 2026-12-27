@@ -1271,6 +1271,48 @@ static void check_network_binding()
     CHECK(violations.load() == before + 2);
 }
 
+static void check_concurrent_events()
+{
+    using namespace interrupt;
+    constexpr auto input = EventSource::input, network = EventSource::network;
+    constexpr usize rounds = 20000;
+    const auto before = event_statistics(network);
+    CHECK(before.driven && !event_driven(input));
+    const auto produce = [&](smp::CpuId cpu)
+    {
+        const smp::ScopedHostedCpu hosted{cpu};
+        drive_events(input);
+        for (usize n = 0; n < rounds; ++n)
+        {
+            post_event(input);
+            post_event(network);
+        }
+    };
+    std::thread keyboard(produce, 1);
+    std::thread pointer(produce, 2);
+    usize served = 0;
+    for (usize n = 0; n < rounds; ++n)
+    {
+        // The network executor reposts its backlog while handlers post.
+        post_event(network);
+        CHECK(take_event(network));
+        if (event_driven(input))
+        {
+            served += take_event(input);
+        }
+        const auto snapshot = event_statistics(input);
+        CHECK(snapshot.posted <= 2 * rounds && snapshot.served == served);
+    }
+    keyboard.join();
+    pointer.join();
+    served += take_event(input);
+    static_cast<void>(take_event(network));
+    const auto keys = event_statistics(input);
+    const auto frames = event_statistics(network);
+    CHECK(keys.driven && keys.posted == 2 * rounds && keys.served == served);
+    CHECK(frames.posted == before.posted + 3 * rounds && !events_posted());
+}
+
 static void check_final_flush()
 {
     using namespace interrupt;
@@ -1312,6 +1354,7 @@ int main()
     check_timer_records();
     check_latency_histogram();
     check_network_binding();
+    check_concurrent_events();
     check_final_flush();
     std::puts("OK_HOST irq_wait_time model=pass");
     return 0;
