@@ -2464,27 +2464,34 @@ Status Kernel::shutdown_preflight_producers(bool revalidating)
     {
         return Status::busy("kernel producer boundary is unavailable");
     }
+    // One hold from the owner checks to the extension's answer: no socket can
+    // open between them. PREPARE runs on PID 1's deadline and only tries; the
+    // drained inspection waits.
+    const net::ServiceScope net_service(revalidating ? net::ServiceEntry::wait : net::ServiceEntry::attempt);
+    if (!net_service.held())
     {
-        const net::ServiceScope net_service;
-        if (network_poll_active_)
-        {
-            return Status::busy("kernel producer boundary is unavailable");
-        }
-        // A configured link, an activated observer, the network clock and idle
-        // UDP endpoints are state, not work: closing admission stops the
-        // poller, native retirement and the resource drain close endpoints
-        // (shutdown_verify_producers_stopped), and the extension answers for
-        // its NIC in its own preflight.
-        if (!native_udp_.status() || !native_udp_executor_.status() || native_ethernet_executor_.state().retired)
-        {
-            return Status::unsupported("a retired network link is not shutdown-qualified");
-        }
-        const auto tcp = native_tcp_.endpoints().pools();
-        if (native_tcp_.active_streams() || native_tcp_waits_.records() || tcp.connections || tcp.listeners
-            || tcp.prepared || tcp.retired)
-        {
-            return Status::unsupported("active TCP owners are not shutdown-qualified");
-        }
+        return Status::busy("a network call is still in service");
+    }
+    if (network_poll_active_)
+    {
+        return Status::busy("kernel producer boundary is unavailable");
+    }
+    // A configured link, an activated observer, the network clock and idle
+    // UDP endpoints are state, not work: closing admission stops the
+    // poller, native retirement and the resource drain close endpoints
+    // (shutdown_verify_producers_stopped), and the extension answers for
+    // its NIC in its own preflight.
+    if (!native_udp_.status() || !native_udp_executor_.status() || native_ethernet_executor_.state().retired)
+    {
+        return Status::unsupported("a retired network link is not shutdown-qualified");
+    }
+    const auto tcp = native_tcp_.endpoints().pools();
+    if (native_tcp_.active_streams() || native_tcp_waits_.records() || tcp.connections || tcp.listeners || tcp.prepared
+        || tcp.retired)
+    {
+        return Status::unsupported("active TCP owners are not shutdown-qualified");
+    }
+    {
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
         if (!transmit_backlog_.empty())
         {
@@ -2519,7 +2526,6 @@ Status Kernel::shutdown_preflight_producers(bool revalidating)
         return status;
     }
     // The extension inspects link state that the unlocked poller can change.
-    const net::ServiceScope net_service;
     if (auto status = native_module_loader().shutdown_preflight(revalidating); !status)
     {
         return status;

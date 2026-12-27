@@ -19,17 +19,43 @@ namespace ok::net
 {
 inline constinit smp::ServingGate<smp::LockRank::net_service> service_gate{};
 
+// How a scope meets a holder on another CPU. A holder may wait for a device
+// (the entropy of a TCP sequence number), so a caller with a deadline of its
+// own only tries: about as long as a short pass of the link poller.
+enum class ServiceEntry : u8
+{
+    wait,
+    attempt,
+};
+
 // Holds the gate for a scope; nested scopes on the holding CPU take nothing.
 class ServiceScope final
 {
 public:
-    ServiceScope() noexcept
+    static constexpr usize attempts = 4096;
+
+    explicit ServiceScope(ServiceEntry entry = ServiceEntry::wait) noexcept
     {
         if (service_gate.owned_by_current_cpu())
         {
             return;
         }
-        entered_ = service_gate.enter().ok();
+        if (entry == ServiceEntry::wait)
+        {
+            entered_ = service_gate.enter().ok();
+            return;
+        }
+        for (usize left = attempts; !(entered_ = service_gate.try_enter()) && left; --left)
+        {
+            smp::serve_while_spinning();
+            arch::ArchOperations::spin_pause();
+        }
+    }
+
+    // False only for an attempt that another CPU's hold outlasted.
+    [[nodiscard]] bool held() const noexcept
+    {
+        return service_gate.owned_by_current_cpu();
     }
 
     ~ServiceScope()

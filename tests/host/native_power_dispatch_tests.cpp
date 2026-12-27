@@ -9,6 +9,7 @@
 #include "ok/core/module_loader.hpp"
 #include "ok/core/shutdown_storage.hpp"
 
+#include <chrono>
 #include <csetjmp>
 #include <string_view>
 
@@ -1070,6 +1071,63 @@ void udp_open(Kernel& kernel)
     network_halt(kernel);
 }
 
+// A built-in module's inspection falls between the owner checks and the
+// extension's: no other CPU may open a socket there.
+struct GateWitness final : KernelModule
+{
+    [[nodiscard]] ModuleManifest manifest() const override
+    {
+        return {"gate-witness"};
+    }
+
+    [[nodiscard]] Status shutdown_preflight() const override
+    {
+        CHECK(net::service_gate.owned_by_current_cpu());
+        ++inspected;
+        return {};
+    }
+
+    mutable usize inspected{};
+};
+
+// PREPARE runs on PID 1's deadline. A network call that waits for entropy on
+// another CPU refuses the inspection (EBUSY), which does not wait for it. The
+// request is made past the dispatch, whose own socket lookups do wait.
+void udp_gate(Kernel& kernel)
+{
+    static_cast<void>(udp_socket(kernel));
+    CHECK(kernel.poll_network());
+    std::atomic<bool> holding{}, done{}, released{};
+    std::thread caller(
+        [&]
+        {
+            const smp::ScopedHostedCpu remote{1};
+            const net::ServiceScope service;
+            holding = true;
+            for (usize pass = 0; pass < 3000 && !done; ++pass)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            released = true;
+        }
+    );
+    while (!holding)
+    {
+        std::this_thread::yield();
+    }
+    const auto refused = prepare_native_power(kernel, OK_POWER_HALT);
+    const bool waited = released;
+    done = true;
+    caller.join();
+    CHECK(refused.status().code() == StatusCode::busy && !waited && commit(kernel) == -22);
+    unchanged(kernel, 0);
+    static GateWitness witness;
+    CHECK(kernel.kernel_modules().register_module(witness));
+    CHECK(prepare(kernel) == 1 && witness.inspected == 1);
+    network_halt(kernel);
+    CHECK(witness.inspected > 1);
+}
+
 // Accepted frames the NIC has not taken yet, and the poller's own pass, are
 // in-flight work: PREPARE is refused (EBUSY) until the backlog drained.
 void udp_inflight(Kernel& kernel)
@@ -1285,6 +1343,10 @@ int main(int argc, char** argv)
     else if (mode == "udp-closed")
     {
         udp_closed(kernel);
+    }
+    else if (mode == "udp-gate")
+    {
+        udp_gate(kernel);
     }
     else if (mode == "udp-fault")
     {
