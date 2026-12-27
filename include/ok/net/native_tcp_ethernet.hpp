@@ -119,6 +119,11 @@ public:
         {
             return Status::busy("TCP external packet ticket must complete first");
         }
+        const auto sync_mtu = [&] { return tcp.endpoints().set_interface_mtu(nic->config().mtu, nic->ipv6_mtu()); };
+        if (auto status = sync_mtu(); !status)
+        {
+            return status;
+        }
         if (auto drained = tcp.drain_closes(); !drained)
         {
             return drained;
@@ -153,16 +158,8 @@ public:
         std::array<bool, NativeTcpStreamService::Table::connection_slots> skipped{};
         const auto transmit = [&](std::optional<usize> reply) -> Result<bool>
         {
-            auto prepared = tcp.endpoints().prepare_packet(
-                std::span{outgoing_}.subspan(14),
-                now,
-                false,
-                false,
-                reply,
-                skipped,
-                nic->config().mtu,
-                nic->ipv6_mtu()
-            );
+            auto prepared =
+                tcp.endpoints().prepare_packet(std::span{outgoing_}.subspan(14), now, false, false, reply, skipped);
             if (!prepared)
             {
                 return retire(tcp, waits, prepared.status());
@@ -236,7 +233,16 @@ public:
                 return retire(tcp, waits, Status::io_error("Ethernet copied RX length is invalid"));
             }
             add(received_);
+            const auto mtu = nic->ipv6_mtu();
             const auto packet = nic->receive(wire::Bytes{incoming_.data(), received.value()}, now);
+            // A router advertisement can change the MTU before the next frame.
+            if (mtu != nic->ipv6_mtu())
+            {
+                if (auto status = sync_mtu(); !status)
+                {
+                    return status;
+                }
+            }
             if (packet.family == Delivery::control)
             {
                 continue;

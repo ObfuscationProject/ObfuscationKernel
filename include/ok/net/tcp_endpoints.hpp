@@ -315,6 +315,37 @@ public:
         return Status::no_memory("TCP listener pool is exhausted");
     }
 
+    Status set_interface_mtu(u16 mtu, u16 ipv6_mtu)
+    {
+        if (auto s = command(); !s)
+        {
+            return s;
+        }
+        if (prepared())
+        {
+            return Status::busy("TCP endpoint ticket is outstanding");
+        }
+        if (mtu < 576 || mtu > 1500 || (ipv6_mtu && (ipv6_mtu < 1280 || ipv6_mtu > mtu)))
+        {
+            return Status::invalid_argument("invalid TCP interface MTU");
+        }
+        if (mtu_ == mtu && ipv6_mtu_ == ipv6_mtu)
+        {
+            return {};
+        }
+        mtu_ = mtu;
+        ipv6_mtu_ = ipv6_mtu;
+        for (auto& slot : connections_)
+        {
+            if (slot.used && !slot.terminal && !slot.core->local().address.loopback())
+            {
+                const auto local = slot.core->local();
+                slot.core->update_mss(Core::payload_limit(local, interface_mtu(local)));
+            }
+        }
+        return {};
+    }
+
     Result<Handle> connect(Endpoint local, Endpoint peer, u32 iss, u64 now, u32 uid = 0)
     {
         if (auto s = command_time(now); !s)
@@ -340,7 +371,7 @@ public:
         {
             return status;
         }
-        auto opened = slot.core->active_open(local, peer, iss, now);
+        auto opened = slot.core->active_open(local, peer, iss, now, interface_mtu(local));
         if (!opened)
         {
             release_core(slot);
@@ -1058,7 +1089,7 @@ private:
         {
             return IngressResult{true, false, true};
         }
-        auto opened = slot.core->passive_open(local, iss.value(), now);
+        auto opened = slot.core->passive_open(local, iss.value(), now, interface_mtu(local));
         if (!opened)
         {
             release_core(slot);
@@ -1228,9 +1259,7 @@ private:
         std::optional<bool> local,
         bool advance_timers,
         std::optional<usize> reply = {},
-        std::span<const bool> skipped = {},
-        u16 mtu = 1500,
-        u16 ipv6_mtu = 0
+        std::span<const bool> skipped = {}
     )
     {
         if (auto s = command_time(now); !s)
@@ -1272,8 +1301,7 @@ private:
                 continue;
             }
             const auto before = slot.core->snapshot();
-            const auto limit = ipv6_mtu && slot.core->peer().address.v6() ? ipv6_mtu : mtu;
-            auto prepared = slot.core->prepare(output, now, 1, limit);
+            auto prepared = slot.core->prepare(output, now);
             if (!prepared)
             {
                 return prepared.status();
@@ -1416,6 +1444,11 @@ private:
         }
         const uptr owner = reinterpret_cast<uptr>(this), source = reinterpret_cast<uptr>(bytes.data());
         return source >= owner ? source - owner < sizeof(*this) : owner - source < bytes.size();
+    }
+
+    u16 interface_mtu(Endpoint local) const
+    {
+        return local.address.v6() && ipv6_mtu_ ? ipv6_mtu_ : mtu_;
     }
 
     Status command() const
@@ -1855,6 +1888,7 @@ private:
     std::optional<u64> timed_{};
     u64 now_{}, transmit_serial_{}, accept_serial_{}, accept_operation_serial_{};
     u16 round_robin_{}, local_round_robin_{};
+    u16 mtu_{1500}, ipv6_mtu_{1500};
     usize local_count_{}, connection_count_{}, accept_holds_{};
     TransmitTicket ticket_{};
     bool pending_{}, retired_{}, callback_{}, changed_{};

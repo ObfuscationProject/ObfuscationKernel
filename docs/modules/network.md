@@ -217,10 +217,12 @@ Layers:
   64 including standard I/O, the listener and any other open files.
   Each connection takes 16 KiB per direction on demand. TCP advertises
   a 1460-byte MSS for IPv4 and 1440 for IPv6 on a 1500-byte MTU.
-  Ethernet limits the MSS offer and each data segment, including retries,
-  to the current interface MTU less 40 bytes for IPv4 or 60 for IPv6.
-  IPv6 uses the smaller router-advertised MTU when present. Peer and
-  path limits still apply. Frame overflow spends no routing retries.
+  Active and passive opens derive the local MSS from the interface MTU
+  less 40 bytes for IPv4 or 60 for IPv6. IPv6 follows changes to the
+  router-advertised MTU. IPv4 loopback keeps its 1460-byte MSS.
+  TCP offers the local MSS and uses the smallest of that value, the
+  peer's offer and any learned path limit for NewReno, data and retries.
+  Frame overflow spends no routing retries.
 - `NetworkStack`/`SocketTable` (`net.hpp`) remain the loopback debug stack of
   the rescue shell and task manager.
 - Shutdown (`Kernel::shutdown_preflight_producers`): a configured link, an

@@ -1016,13 +1016,14 @@ void icmp_errors()
         CHECK(r.error.kind == K::mtu && r.error.mtu == 1000);
         auto taken = c.icmp_error(r.error, r.quote.sequence, 110);
         CHECK(taken && taken.value());
-        CHECK(c.snapshot().peer_mss == 960 && c.snapshot().state == State::established);
+        CHECK(c.snapshot().peer_mss == 1460 && c.snapshot().state == State::established);
         const auto resent = seen(take(c, 111));
         CHECK(resent.fields.sequence == iss + 1 && resent.payload.size() == 960);
         // A report below the IPv4 minimum is clamped to 576.
         taken = c.icmp_error({K::mtu, false, 68}, iss + 1, 112);
         CHECK(taken && taken.value());
-        CHECK(c.snapshot().peer_mss == 536);
+        CHECK(c.snapshot().peer_mss == 1460);
+        CHECK(seen(take(c, 113)).payload.size() == 536);
     }
     // A path MTU learned during the handshake survives the SYN-ACK's MSS option.
     {
@@ -1051,7 +1052,10 @@ void icmp_errors()
         synack.length = n.value();
         input(c, synack, 100);
         take(c, 100);
-        CHECK(c.snapshot().state == State::established && c.snapshot().peer_mss == 960);
+        CHECK(c.snapshot().state == State::established && c.snapshot().peer_mss == 1460);
+        CHECK(c.snapshot().congestion_window == 3840);
+        CHECK(c.write(pattern(1460)));
+        CHECK(seen(take(c, 101)).payload.size() == 960);
     }
     // IPv6: port unreachable refuses the handshake; parameter problem is hard too.
     {

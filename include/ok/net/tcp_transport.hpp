@@ -198,7 +198,7 @@ public:
 
     // ISS is supplied by the caller. This core provides no entropy and must not
     // be exposed to an untrusted network with a predictable sequence source.
-    Status active_open(Endpoint local, Endpoint peer, u32 iss, u64 now)
+    Status active_open(Endpoint local, Endpoint peer, u32 iss, u64 now, u16 mtu = 1500)
     {
         if (plan_.active || state_ != State::closed || rx_size_ || reset_pending_)
         {
@@ -212,8 +212,12 @@ public:
         {
             return Status::invalid_argument("TCP clock moved backward");
         }
-        reset_fields();
-        local_ = local;
+        const auto limit = payload_limit(local, mtu);
+        if (!limit)
+        {
+            return Status::overflow("TCP interface MTU cannot fit a SYN");
+        }
+        reset_fields(local, limit);
         peer_ = peer;
         start_sequence(iss);
         state_ = State::syn_sent;
@@ -222,7 +226,7 @@ public:
         return Status::success();
     }
 
-    Status passive_open(Endpoint local, u32 iss, u64 now)
+    Status passive_open(Endpoint local, u32 iss, u64 now, u16 mtu = 1500)
     {
         if (plan_.active || state_ != State::closed || rx_size_ || reset_pending_)
         {
@@ -236,8 +240,12 @@ public:
         {
             return Status::invalid_argument("TCP clock moved backward");
         }
-        reset_fields();
-        local_ = local;
+        const auto limit = payload_limit(local, mtu);
+        if (!limit)
+        {
+            return Status::overflow("TCP interface MTU cannot fit a SYN");
+        }
+        reset_fields(local, limit);
         start_sequence(iss);
         state_ = State::listen;
         passive_ = true;
@@ -865,13 +873,14 @@ public:
             // The path limit is kept apart from the peer's MSS option, so a
             // report during the handshake survives the SYN-ACK (Linux pmtu).
             const u16 limit = static_cast<u16>(mtu - header < 0xffffU ? mtu - header : 0xffffU);
+            const auto previous = segment();
             if (!path_mss_ || limit < path_mss_)
             {
                 path_mss_ = limit;
             }
-            if (limit < peer_mss_)
+            if (segment() < previous)
             {
-                peer_mss_ = limit;
+                adjust_window(previous);
                 retransmit_head_ = sending() && outstanding() && rtx_.persist == Persist::off;
             }
             return true;
@@ -943,7 +952,7 @@ public:
         std::span<std::byte> output,
         u64 now,
         u16 identification = 1,
-        u16 mtu = 1500
+        std::optional<u16> mtu = {}
     )
     {
         if (plan_.active)
@@ -954,10 +963,19 @@ public:
         {
             return Status::invalid_argument("TCP packet output aliases control-block storage");
         }
+        const auto limit = mtu ? payload_limit(local_, *mtu) : local_mss_;
+        if (!limit)
+        {
+            return Status::overflow("TCP interface MTU cannot fit a SYN");
+        }
         const auto status = tick(now);
         if (!status)
         {
             return status;
+        }
+        if (limit != local_mss_)
+        {
+            update_mss(limit);
         }
         if (next_token_ == std::numeric_limits<u64>::max())
         {
@@ -970,14 +988,6 @@ public:
         {
             return std::optional<PreparedPacket>{};
         }
-        // The link MTU can change between a submission and its retry.
-        const usize headers = local_.address.v6() ? 60 : 40;
-        if (mtu < headers + 4)
-        {
-            return Status::overflow("TCP interface MTU cannot fit a SYN");
-        }
-        const auto advertised = min(local_mss(), mtu - headers);
-        next.payload = min(next.payload, advertised);
         next.fields.source_port = local_.port;
         next.fields.destination_port = next.destination.port;
         next.fields.acknowledgment = (next.fields.flags & tcp_ack) ? rcv_nxt_ : 0;
@@ -989,8 +999,8 @@ public:
         const std::array<std::byte, 4> mss{
             std::byte{2},
             std::byte{4},
-            std::byte{static_cast<u8>(advertised >> 8)},
-            std::byte{static_cast<u8>(advertised)}
+            std::byte{static_cast<u8>(local_mss_ >> 8)},
+            std::byte{static_cast<u8>(local_mss_)}
         };
         const Bytes options = (next.fields.flags & tcp_syn) ? Bytes{mss} : Bytes{};
         auto built = local_.address.v6() ? wire::build_tcp<wire::Ipv6Family>(
@@ -1132,6 +1142,7 @@ public:
             rtt_timing_ = false;
             return Status::success();
         }
+        data_sent_ = data_sent_ || sent.payload != 0;
         const bool fresh = !before(sent.fields.sequence, snd_max_);
         snd_nxt_ = end;
         if (after(end, snd_max_))
@@ -1264,9 +1275,42 @@ private:
         return static_cast<u16>(free >= advertised_ + threshold ? free : advertised_);
     }
 
+    static u16 payload_limit(Endpoint local, u16 mtu)
+    {
+        const usize headers = local.address.v6() ? 60 : 40;
+        const usize packet = local.address.loopback() ? 1500 : min(mtu, 1500);
+        return packet < headers + 4 ? 0 : static_cast<u16>(min(SegmentCapacity, packet - headers));
+    }
+
     u32 segment() const
     {
-        return static_cast<u32>(min(local_mss(), peer_mss_));
+        const auto limit = min(local_mss_, peer_mss_);
+        return static_cast<u32>(path_mss_ ? min(limit, path_mss_) : limit);
+    }
+
+    void adjust_window(u32 previous)
+    {
+        if (!data_sent_)
+        {
+            cc_.start(segment());
+        }
+        else if constexpr (requires { cc_.reduce_mss(previous, segment()); })
+        {
+            if (segment() < previous)
+            {
+                cc_.reduce_mss(previous, segment());
+            }
+        }
+    }
+
+    void update_mss(u16 limit)
+    {
+        const auto previous = segment();
+        local_mss_ = limit;
+        if (segment() != previous)
+        {
+            adjust_window(previous);
+        }
     }
 
     u32 outstanding() const
@@ -1383,10 +1427,11 @@ private:
         }
     }
 
-    // SND.MAX can include an earlier flight. Retry only the live one.
     bool head(Plan& next)
     {
-        const usize data = min(sent_data(), min(segment(), peer_window_));
+        // A larger MTU can fit more of the original flight in one timeout retry.
+        const usize sent = next.kind == Kind::retry ? min(tx_size_, snd_max_ - snd_una_) : sent_data();
+        const usize data = min(sent, min(segment(), peer_window_));
         if (data)
         {
             next.payload = data;
@@ -1595,10 +1640,6 @@ private:
                     break;
                 }
             }
-        }
-        if (path_mss_ && path_mss_ < peer_mss_)
-        {
-            peer_mss_ = path_mss_;
         }
         cc_.start(segment());
     }
@@ -1908,17 +1949,18 @@ private:
 
     void return_to_listen()
     {
-        const Endpoint saved = local_;
         const u32 iss = iss_;
-        reset_fields();
-        local_ = saved;
+        reset_fields(local_, local_mss_);
         start_sequence(iss);
         state_ = State::listen;
         passive_ = true;
     }
 
-    void reset_fields()
+    void reset_fields(Endpoint local, u16 limit)
     {
+        local_ = local;
+        local_mss_ = limit;
+        data_sent_ = false;
         route_ = {};
         advertised_ = 0;
         receive_consumed_ = 0;
@@ -1955,8 +1997,8 @@ private:
     State state_{State::closed};
     Failure failure_{Failure::none}, soft_error_{Failure::none};
     Endpoint local_{}, peer_{}, reset_peer_{};
-    bool error_reported_{};
-    u16 path_mss_{};
+    bool error_reported_{}, data_sent_{};
+    u16 local_mss_{SegmentCapacity}, path_mss_{};
     std::array<std::byte, SendCapacity> tx_{};
     std::array<std::byte, ReceiveCapacity> rx_{};
     usize tx_head_{}, tx_size_{}, rx_head_{}, rx_size_{};

@@ -179,6 +179,12 @@ public:
         {
             return configured;
         }
+        if (auto status = native_tcp_.endpoints()
+                              .set_interface_mtu(network_interface_.config().mtu, network_interface_.ipv6_mtu());
+            !status)
+        {
+            return status;
+        }
         // Neighbour, address and protocol timers run on the network clock from
         // the first pass on, whichever socket family brought the link up.
         auto now = native_tcp_now();
