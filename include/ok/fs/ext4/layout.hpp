@@ -786,7 +786,7 @@ private:
     Ext4Node* evict_locked();
     Ext4Node* node(u32 ino, std::string_view name);
     Metadata metadata(const Inode& inode) const;
-    Status writable(const Inode& inode) const;
+    Status writable(const Inode& inode, bool recovering = false) const;
     // A socket inode the durable writer accepts: no flags, size, blocks or
     // block map (what Linux and e2fsck expect of a special inode).
     [[nodiscard]] static bool socket_inode(const Inode& inode);

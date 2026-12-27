@@ -2163,7 +2163,7 @@ bool Ext4FileSystem::socket_inode(const Inode& node)
     return true;
 }
 
-Status Ext4FileSystem::writable(const Inode& node) const
+Status Ext4FileSystem::writable(const Inode& node, bool recovering) const
 {
     if (failed_)
     {
@@ -2194,7 +2194,8 @@ Status Ext4FileSystem::writable(const Inode& node) const
             return Status::success();
         }
         // Any extent tree depth; the traversal validates each block it visits.
-        const auto flags = r32(node.data() + 32);
+        // Linux noatime changes access policy only. Keep all layout checks.
+        const auto flags = r32(node.data() + 32) & ~(recovering ? 0x80u : 0u);
         const bool directory = (r16(node.data()) & mode_type_mask) == mode_directory;
         if (!(flags & extents_flag) || (flags & ~(extents_flag | (directory ? index_flag : 0u)))
             || r16(node.data() + 40) != extent_magic || r16(node.data() + 44) != 4 || r16(node.data() + 42) > 4

@@ -427,6 +427,21 @@ def foreign_orphans(app, tmp):
     # the noatime flag, one block-mapped. Neither may keep the volume from mounting.
     data = tmp / 'foreign-data'
     data.write_bytes(b'x' * 20000)
+    for via_file in (False, True):
+        image = tmp / f'noatime-unlinked-{via_file}.img'
+        mkfs(image, '1024', PROFILES['modern'], '16M', 512)
+        debugfs(image, f'write {data} victim', write=True)
+        ino = int(re.search(r'Inode: (\d+)', debugfs(image, 'stat /victim'))[1])
+        debugfs(image, 'sif /victim flags 0x80080', write=True)
+        debugfs(image, 'unlink /victim', write=True)
+        debugfs(image, f'sif <{ino}> links_count 0', write=True)
+        if via_file:
+            put_orphans(image, '1024', [ino])
+        else:
+            debugfs(image, f'ssv last_orphan {ino}', write=True)
+        assert 'orphans=1' in run([app, image, 'replay']).stdout
+        assert 'orphans=0' in run([app, image, 'replay']).stdout
+        fsck_clean(image, 'noatime last close')
     for kind in ('noatime', 'block-mapped'):
         image = tmp / f'foreign-{kind}.img'
         mkfs(image, '1024', PROFILES['csum-htree'], '16M', 512)

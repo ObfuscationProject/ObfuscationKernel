@@ -1904,7 +1904,7 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode& record)
     }
     else
     {
-        if (auto status = writable(record); !status.ok())
+        if (auto status = writable(record, !mounted_ && type == mode_regular); !status.ok())
         {
             return status;
         }
