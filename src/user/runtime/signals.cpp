@@ -1011,12 +1011,7 @@ struct SignalDequeue
 
     bool consume(const Delivery& selected)
     {
-        if (!queue.consume(selected.ticket))
-        {
-            return false;
-        }
-        private_timer_dequeued(pid, selected.info, selected.ticket.from_shared);
-        return true;
+        return consume_signal(pid, queue, selected.ticket, selected.ticket.from_shared, &selected.info);
     }
 };
 
@@ -1034,6 +1029,52 @@ PrivateSignalView private_signal_pending(
     return {private_signal_queue(thread), private_signal_shared(kernel, process.pid())};
 }
 } // namespace
+
+void discard_signals(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    PrivateProcessQueue& shared,
+    u32 signal,
+    SignalDiscard reason
+)
+{
+    const auto pid = process.pid();
+    private_jobctl_discard_owed(pid, signal);
+    if (reason == SignalDiscard::ignored)
+    {
+        // Park periodic timers while their records are still identifiable.
+        private_timer_discard(kernel, pid, signal);
+    }
+    else
+    {
+        private_timer_discard_owed(pid, signal);
+    }
+    sched::SignalMask blocked{{~u64{0}, ~u64{0}}};
+    blocked.set(signal, false);
+    const auto flush = [&]<typename Queue>(Queue& queue, bool from_shared)
+    {
+        typename Queue::Delivery ticket;
+        while (queue.peek(blocked, ticket))
+        {
+            if (!consume_signal(pid, queue, ticket, from_shared))
+            {
+                fail_runtime(Status::fault("signal discard lost its queue ticket"));
+                return;
+            }
+        }
+    };
+    flush(shared, true);
+    for (auto& thread : process.live_threads())
+    {
+        if (thread.native_active)
+        {
+            if (auto* queue = private_signal_queue(thread))
+            {
+                flush(*queue, false);
+            }
+        }
+    }
+}
 
 sched::SignalAltstack* private_signal_altstack(const sched::ThreadControlBlock& thread)
 {
@@ -1221,9 +1262,9 @@ void private_signal_exec(
     // POSIX timers die with the old image (Linux exit_itimers) and so do their
     // queued records; ITIMER_REAL and its SIGALRM survive.
     private_timer_exec(process.pid());
-    previous->discard_timers();
-    next->discard_timers();
-    owner->shared.discard_timers();
+    cancel_timer_records(process.pid(), *previous, false);
+    cancel_timer_records(process.pid(), *next, false);
+    cancel_timer_records(process.pid(), owner->shared, true);
     auto* stack = private_signal_altstack(process.leader());
     if (!stack)
     {
@@ -1258,7 +1299,7 @@ void private_signal_exec(
         const auto moved = info.signal == 8 && info.code == 128 && !info.sender_pid && !info.sender_uid
                                ? next->enqueue_kernel(8)
                                : next->enqueue(info);
-        if (moved != PrivateSignalQueue::Enqueue::queued || !previous->consume(ticket))
+        if (moved != PrivateSignalQueue::Enqueue::queued || !consume_signal(process.pid(), *previous, ticket, false))
         {
             runtime_failure = Status::fault("private signal exec queue transfer");
             started = false;
@@ -3949,19 +3990,7 @@ bool private_signal_call(
             a[3],
             read,
             write,
-            [&](u32 signal) noexcept
-            {
-                private_timer_discard(kernel, process.pid(), signal);
-                private_jobctl_discard_owed(process.pid(), signal);
-                shared->discard(signal);
-                for (auto& peer : process.thread_records())
-                {
-                    if (auto* pending = private_signal_queue(peer))
-                    {
-                        pending->discard(signal);
-                    }
-                }
-            }
+            [&](u32 signal) noexcept { discard_signals(kernel, process, *shared, signal, SignalDiscard::ignored); }
         );
         return true;
     }

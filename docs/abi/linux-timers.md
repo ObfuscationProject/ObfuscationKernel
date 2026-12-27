@@ -86,7 +86,14 @@ keep the original queue ticket for validation. Successful consumption
 rearms the interval timer past that sample and publishes its next deadline
 on the consuming CPU. The same accounting applies when `sigsuspend`
 drains an ignored occurrence or init drops a queued default-fatal
-signal. Neither path builds a handler frame for that occurrence.
+signal. Job control uses the same dequeue path for a default stop and
+for opposite-family signals flushed by a stop or continue. Even an expiry
+still owed to a full queue advances on its original grid at the flush.
+A disposition change to ignore parks the affected timers before removing
+their records. Cancelling a POSIX timer removes its record without
+rearming it. If an interval timer shared that pending SIGALRM, it rearms
+at the removal time.
+
 The kernel reports `OK_TIMERS scope=hardware
 armed=… expired=… signalled=… rearmed=… retried=…` with its interrupt report
 once a timer was armed.

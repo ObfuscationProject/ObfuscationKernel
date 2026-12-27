@@ -59,7 +59,7 @@ u32 jobctl_take_stop(PrivateSignalActions& state, sched::ThreadControlBlock& thr
         {
             return 0;
         }
-        return view.consume(next) ? signal : 0;
+        return consume_signal(state.pid, view, next, next.from_shared) ? signal : 0;
     }
     return 0;
 }
@@ -148,25 +148,6 @@ bool jobctl_owe(const PrivateSignalActions& state, u32 signal)
         }
     }
     return false;
-}
-
-// Linux flush_sigqueue_mask for one signal: shared, every thread, owed kernel
-// signals and owed timer expiries (Linux queued their records at expiry).
-void jobctl_discard(PrivateSignalActions& state, sched::ProcessControlBlock& process, u32 signal)
-{
-    state.shared.discard(signal);
-    for (auto& thread : process.thread_records())
-    {
-        if (jobctl_live(thread))
-        {
-            if (auto* queue = private_signal_queue(thread))
-            {
-                queue->discard(signal);
-            }
-        }
-    }
-    private_jobctl_discard_owed(process.pid(), signal);
-    private_timer_discard_owed(process.pid(), signal);
 }
 
 // CLD_STOPPED/CLD_CONTINUED to a Linux parent; `status` carries the signal in
@@ -561,14 +542,14 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
         // 2. Any stop discards a pending SIGCONT, whatever its action.
         if (job::stop_family(numbering, signal))
         {
-            jobctl_discard(*state, recipient, numbering.cont);
+            discard_signals(kernel, recipient, state->shared, numbering.cont, SignalDiscard::job_control);
         }
         // 3. SIGCONT discards pending stops and continues, even ignored or blocked.
         else if (signal == numbering.cont)
         {
             for (const auto stop : {numbering.stop, numbering.tstp, numbering.ttin, numbering.ttou})
             {
-                jobctl_discard(*state, recipient, stop);
+                discard_signals(kernel, recipient, state->shared, stop, SignalDiscard::job_control);
             }
             if (scheduler.continue_process(pid))
             {

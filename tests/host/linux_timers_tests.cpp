@@ -712,6 +712,74 @@ void secondary_retry(Kernel& kernel)
     retire(kernel, g);
 }
 
+void cancel_shared_alarm(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    for (auto& t : kernel.scheduler().find(g.pid)->live_threads())
+    {
+        t.native_signal_mask.set(14);
+    }
+    mock::now = 17000 * ms;
+    expect(call(kernel, g, g.pid, Op::timer_create, {1, 0, id_out}) == 0);
+    itimerspec(spec, ms, ms);
+    expect(call(kernel, g, g.pid, Op::timer_settime, {0, 0, spec, 0}) == 0);
+    itimerval(scratch, 1000, 2000);
+    expect(call(kernel, g, g.pid, Op::setitimer, {0, scratch, 0}) == 0);
+    service(kernel, 17001 * ms);
+    // ITIMER_REAL coalesces into the existing POSIX timer's SIGALRM.
+    service(kernel, 17002 * ms);
+    expect(pending(kernel, g, 14));
+    sigevent(0, 0, lu::sigev_none);
+    expect(call(kernel, g, g.pid, Op::timer_create, {1, event, id_out}) == 0);
+    expect(call(kernel, g, g.pid, Op::timer_delete, {1}) == 0 && pending(kernel, g, 14));
+    mock::now += 2 * ms + ms / 10;
+    expect(call(kernel, g, g.pid, Op::timer_delete, {0}) == 0);
+    expect(!pending(kernel, g, 14) && kernel.scheduler().earliest_deadline() == 17005 * ms);
+    retire(kernel, g);
+}
+
+void job_timer_dequeue(Kernel& kernel, bool flush)
+{
+    const auto g = create(kernel);
+    auto& process = *kernel.scheduler().find(g.pid);
+    mock::now = 18000 * ms;
+    for (auto& t : process.live_threads())
+    {
+        t.native_signal_mask.set(20);
+    }
+    // Two shared timers contend for one legacy slot. A third is directed.
+    const unsigned count = flush ? 3 : 1;
+    for (unsigned i = 0; i < count; ++i)
+    {
+        sigevent(i, 20, i == 2 ? 4 : 0, g.peer);
+        expect(call(kernel, g, g.pid, Op::timer_create, {1, event, id_out}) == 0);
+        itimerspec(spec, ms, ms);
+        expect(call(kernel, g, g.pid, Op::timer_settime, {i, 0, spec, 0}) == 0);
+    }
+    service(kernel, 18001 * ms + ms / 10);
+    expect(pending(kernel, g, 20));
+    mock::now += 2 * ms;
+    if (flush)
+    {
+        expect(native::private_generate_signal(kernel, process, {{18}}) == native::JobSignalOutcome::ignored);
+    }
+    else
+    {
+        process.leader().native_signal_mask = {};
+        const native::SignalHold hold;
+        expect(native::jobctl_take_stop(*native::private_signal_find(g.pid), process.leader()) == 20);
+    }
+    expect(!pending(kernel, g, 20));
+    expect(kernel.scheduler().earliest_deadline() == 18004 * ms);
+    for (unsigned i = 0; i < count; ++i)
+    {
+        expect(call(kernel, g, g.pid, Op::timer_getoverrun, {i}) == 2);
+    }
+    service(kernel, mock::now);
+    expect(!pending(kernel, g, 20));
+    retire(kernel, g);
+}
+
 void stop_before_interrupt(Kernel& kernel, bool poll)
 {
     auto& scheduler = kernel.scheduler();
@@ -970,6 +1038,9 @@ int main()
     stop_before_interrupt(kernel, false);
     stop_before_interrupt(kernel, true);
     interrupted_sleep(kernel);
+    cancel_shared_alarm(kernel);
+    job_timer_dequeue(kernel, true);
+    job_timer_dequeue(kernel, false);
     realtime_timers(kernel);
     lifecycle(kernel);
     ignored_dequeue(kernel, false);

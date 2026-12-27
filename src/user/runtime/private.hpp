@@ -1867,6 +1867,59 @@ bool private_timer_service(Kernel& kernel, u64 now);
 bool private_timer_review_pending();
 void private_timer_preview(sched::ProcessId pid, sched::PendingSignalInfo& info);
 void private_timer_dequeued(sched::ProcessId pid, const sched::PendingSignalInfo& info, bool shared);
+
+// Keep the original ticket for validation even when the reported overrun changed.
+template <typename Queue>
+bool consume_signal(
+    sched::ProcessId pid,
+    Queue& queue,
+    const typename Queue::Delivery& ticket,
+    bool shared,
+    const sched::PendingSignalInfo* prepared = nullptr
+)
+{
+    auto info = prepared ? *prepared : ticket.info;
+    if (!prepared)
+    {
+        private_timer_preview(pid, info);
+    }
+    if (!queue.consume(ticket))
+    {
+        return false;
+    }
+    private_timer_dequeued(pid, info, shared);
+    return true;
+}
+
+// Cancelling the POSIX timer leaves only a coalesced ITIMER_REAL to settle.
+template <typename Queue>
+void cancel_timer_records(sched::ProcessId pid, Queue& queue, bool shared, u32 signal = 0, i32 timer = -1)
+{
+    typename Queue::Delivery ticket;
+    while (queue.peek_timer(ticket, signal, timer))
+    {
+        const sched::PendingSignalInfo occurrence{ticket.info.signal};
+        if (!consume_signal(pid, queue, ticket, shared, &occurrence))
+        {
+            fail_runtime(Status::fault("timer cancellation lost its queue ticket"));
+            return;
+        }
+    }
+}
+
+enum class SignalDiscard : u8
+{
+    ignored,
+    job_control
+};
+void discard_signals(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    PrivateProcessQueue& shared,
+    u32 signal,
+    SignalDiscard reason
+);
+
 // The timers of the process slots whose deadline key expired (spec 4.6);
 // each one's key is set to its next expiry again.
 void private_timer_service_due(Kernel& kernel, u64 now, std::span<const u16> slots);

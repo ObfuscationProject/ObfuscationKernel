@@ -174,7 +174,7 @@ void discard_record(Kernel& kernel, sched::ProcessId pid, const PosixTimer& time
         timer,
         [&](auto& queue)
         {
-            queue.discard_timer(timer.signal, timer.id);
+            cancel_timer_records(pid, queue, !timer.thread, timer.signal, timer.id);
             return true;
         }
     ));
@@ -838,7 +838,7 @@ void private_timer_preview(sched::ProcessId pid, sched::PendingSignalInfo& info)
         return;
     }
     auto* timer = find_posix(find_timers(pid), info.timer);
-    if (timer && timer->timer.state() == TimerState::signalled)
+    if (timer && !timer->parked && timer->timer.state() == TimerState::signalled)
     {
         const auto now = timer->realtime ? realtime_now() : arch::monotonic_nanoseconds();
         if (now)
@@ -871,7 +871,7 @@ void private_timer_dequeued(sched::ProcessId pid, const sched::PendingSignalInfo
     if (info.code == timer_code)
     {
         auto* timer = find_posix(timers, info.timer);
-        if (timer && timer->timer.state() == TimerState::signalled)
+        if (timer && !timer->parked && timer->timer.state() == TimerState::signalled)
         {
             timer->timer.dequeued();
             ++timer_counters.dequeued;
@@ -996,8 +996,7 @@ void private_timer_discard(Kernel& kernel, sched::ProcessId pid, u32 signal)
     schedule_timers(*timers);
 }
 
-// Like a queued record flushed by the opposite CONT/stop: an interval timer
-// rearms at the next settle, as for a record that left its queue.
+// The opposite CONT/stop also flushes occurrences awaiting a queue slot.
 void private_timer_discard_owed(sched::ProcessId pid, u32 signal)
 {
     if (auto* timers = find_timers(pid))
@@ -1007,9 +1006,11 @@ void private_timer_discard_owed(sched::ProcessId pid, u32 signal)
             if (timer.used && timer.owed && timer.signal == signal)
             {
                 timer.owed = timer.replay = false;
+                sched::PendingSignalInfo info{signal, timer_code, 0, 0, 0, timer.id};
+                private_timer_preview(pid, info);
+                private_timer_dequeued(pid, info, !timer.thread);
             }
         }
-        schedule_timers(*timers);
     }
 }
 
