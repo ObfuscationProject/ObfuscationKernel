@@ -141,8 +141,10 @@ counters. The following checks exercise the wall clock separately.
 | loongarch64 | `virt -m 2G` | `ls7a` | 3 |
 | ppc | `ppce500 -m 256M` | `ds1338` | 5 |
 
-The standalone debug runner requires `description=fdt available=1` and
-numeric `epoch_seconds` on the device line before `OK_TEST_PASS`. To check
+For profiles with an RTC marker the standalone debug runner checks the
+last `OK_RTC_PLATFORM` line before the first `OK_TEST_PASS`. It ignores
+later clock lines. The two FDT clocks above require `description=fdt`,
+`available=1` and numeric `epoch_seconds` on that line. To check
 the value, add each of these options in turn to the normal launch command
 for each board, replacing any existing `-rtc` option.
 

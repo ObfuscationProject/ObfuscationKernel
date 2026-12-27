@@ -395,6 +395,18 @@ class QemuRunnerValidationTests(unittest.TestCase):
                     code = qemu_test.validate_output(arch, make_output(arch, rtc_platform=line), 0, False)
                 self.assertEqual(code, 15, line)
 
+    def test_clock_must_precede_the_first_pass(self) -> None:
+        for arch in ("loongarch64", "ppc", "x86_64"):
+            success = rtc_platform_line(arch) + "\n"
+            failure = "OK_RTC_PLATFORM device=none available=0\n"
+            missing = make_output(arch, rtc_platform="")
+            late = missing + success
+            with self.subTest(arch=arch):
+                self.assertEqual(self.validate(arch, late)[0], 15)
+                self.assertEqual(self.validate(arch, late + missing)[0], 15)
+                self.assertEqual(self.validate(arch, make_output(arch, rtc_platform=failure) + success)[0], 15)
+                self.assertEqual(self.validate(arch, make_output(arch) + failure)[0], 0)
+
     def test_module_loader_marker_must_pass_every_check_on_this_profile(self) -> None:
         for line in (module_loader_line("rv64", live_refusal="fail"), module_loader_line("rv64", frames="leaked"),
                      module_loader_line("rv64", shared_state=""), module_loader_line("rv64", credentials=""),
