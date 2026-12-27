@@ -71,7 +71,7 @@ def main():
         run(['debugfs','-w','-f',script,budget],'prepare-inode-budget',cwd=out)
         run(['e2fsck','-fn',budget],'inode-budget-readonly-e2fsck')
         print(run([binary,budget,out/'budget-model','budget'],'hosted-budget'),end='',flush=True)
-        report['budget_cases']=1
+        report['budget_cases']=2
         control=out/'e2fsprogs-recovery.img';shutil.copyfile(out/'model/published.img',control)
         run(['e2fsck','-fy','-E','journal_only',control],'independent-journal-recovery',(0,1))
         run(['e2fsck','-fn',control],'independent-readonly-e2fsck')

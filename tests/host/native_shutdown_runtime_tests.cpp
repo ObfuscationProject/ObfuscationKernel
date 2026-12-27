@@ -24,7 +24,6 @@ void setup(Kernel& kernel)
 {
     CHECK(kernel.boot({}));
     CHECK(native::activate_pool());
-    CHECK(kernel.vfs().mount_shm());
     CHECK(native::shared_files.bind(native::page_pool));
     CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
@@ -143,18 +142,17 @@ void authority(Kernel& kernel)
 
 void retire(Kernel& kernel, std::string_view mode)
 {
-    usize retained_objects{};
     if (mode == "shared")
     {
         CHECK(kernel.posix().activate(0));
-        const auto before = native::page_pool.object_count();
+        const auto objects = native::page_pool.object_count();
         auto fd = kernel.posix().memfd_create("boot-shared-owner", posix::mfd_ALLOW_SEALING);
         CHECK(fd);
+        CHECK(native::page_pool.object_count() == objects + 1);
         CHECK(kernel.posix().ftruncate(fd.value(), 4096));
+        CHECK(native::page_pool.object_count() == objects + 2);
         const std::byte byte{42};
         CHECK(kernel.posix().pwrite(fd.value(), {&byte, 1}, 0));
-        // The memfd owns its frame index and retirement bookkeeping.
-        retained_objects = native::page_pool.object_count() - before;
         CHECK(kernel.posix().activate(1));
     }
     CHECK(native::shutdown_close_admission(kernel));
@@ -204,11 +202,12 @@ void retire(Kernel& kernel, std::string_view mode)
     CHECK(kernel.scheduler().find(1)->state() == sched::ProcessState::zombie);
     if (mode == "shared")
     {
-        CHECK(report.shared_files == 1 && report.user_pages == 1 && report.pool_pages == 1 + retained_objects);
+        // The boot descriptor retains the file table and frame index beside its data page.
+        CHECK(report.shared_files == 1 && report.user_pages == 1 && native::page_pool.object_count() == 2);
+        CHECK(report.pool_pages == 3 && !report.shared_frames && !report.shared_aliases && !report.shared_reservations);
         CHECK(report.failure);
     }
     CHECK(kernel.scheduler().drain_all_resources());
-    CHECK(kernel.vfs().detach_shm());
     CHECK(native::shutdown_verify_drained(kernel));
     CHECK(!native::shutdown_retire(kernel));
     CHECK(native::shutdown_verify_drained(kernel));

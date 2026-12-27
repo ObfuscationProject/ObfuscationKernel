@@ -2950,8 +2950,11 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         const net::ServiceScope net;
         native_tcp_service_->cancel_process(pid);
     }
-    // Cleared under the files lock a batch at a time, released after it (spec 4.12).
-    static_cast<void>(close_on_exec_descriptors(process->resources()));
+    // The native exec claimer closes these after retiring the old VM's futex words.
+    if (transition(pid) != GroupTransition::exec)
+    {
+        static_cast<void>(close_on_exec_descriptors(process->resources()));
+    }
     process->memory_map() = memory;
     // Ordinary successful exec retains effective IDs and refreshes saved IDs.
     // Executable set-ID bits and secure-exec are not enabled by this transition.

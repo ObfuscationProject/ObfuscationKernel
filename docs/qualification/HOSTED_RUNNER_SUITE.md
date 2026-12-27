@@ -43,37 +43,55 @@ Shared causes, fixed in the runner scripts and test fixtures:
 
 | Class | Count | Runs |
 | --- | --- | --- |
-| self | 124 | always |
-| toolchain | 16 | with `--toolchain-root` (ten SysToolchain `<triple>/` trees) |
-| fixture | 5 | with `--ext4-fixture`: `scripts/make_clean_ext4_fixture.py` builds the clean journalled image with e2fsprogs (debugfs `jo -c -v 3` gives the CRC32C v3 journal a first Linux mount used to) |
+| self | 193 | always |
+| toolchain | 17 | with `--toolchain-root` (ten SysToolchain `<triple>/` trees) |
+| fixture | 8 | with `--ext4-fixture`: `scripts/make_clean_ext4_fixture.py` builds the clean journalled image with e2fsprogs (debugfs `jo -c -v 3` gives the CRC32C v3 journal a first Linux mount used to) |
 | inputs | 42 | never; `--list` names the images, oracles, OS-built ELFs or SDKs each needs |
-| quarantine | 11 | with `--quarantined`; each has a recorded reason |
+| quarantine | 0 | with `--quarantined`; each has a recorded reason |
 
-Quarantined on this branch:
+### Restored coverage
 
-| Runner | Reason |
-| --- | --- |
-| `native_signal_exec` | fatal modes: exec retires robust lists and clear-TID only after the close-on-exec descriptors retire; Linux runs `mm_release` before `do_close_on_exec` |
-| `native_poll_objects` | mapping records require their exact pool frame; the kernel-page admission case must be rebuilt on frame tokens |
-| `native_shutdown_runtime` | shared mode: hosted memfd `ftruncate` fails since shared memory files use the page pool object reserve |
-| `linux_select` | assumes console descriptors 0–2; the hosted process opens its model file as fd 0 |
-| `linux_udp_sockname`, `linux_udp_signal` | capture/decode model checks fail |
-| `ext4_directory_mode`, `ext4_journalled_mode`, `ext4_transaction` | fail against the generated clean image; not yet compared with the Linux-mounted `baseline-clean.img` |
+- `native_signal_exec` observes atomic futex access in addition to user copies.
+  Its close callback verifies robust-list and clear-TID retirement in the old
+  address space before injecting a stack fault. See [robust lists](NATIVE_ROBUST_LISTS.md).
+- `native_poll_objects` checks frame-token matching at insertion and rejects a
+  corrupted mapping before the backend. A pipe wake completes eight tickets.
+  Each owner copies out on its next pick. A surviving exec leader settles its
+  cancelled ticket without copying out.
+- `native_shutdown_runtime` counts the boot memfd's file table and frame index
+  as kernel objects alongside the data page until the descriptor drain.
+- `linux_udp_signal` distinguishes TCP accept and UNIX message selectors from
+  UDP candidates. It checks the two-word TCP probe separately from the UDP
+  argument copy. `linux_udp_sockname` already accounted for both copies.
+- `ext4_journalled_mode` and `ext4_directory_mode` give the seed on their private
+  image to the test owner (UID 1000, GID 1001). The shared image keeps root
+  ownership. `ext4_transaction` derives publication and recovery sequences from
+  the input journal, which debugfs and a Linux mount can leave at different
+  starting values. It verifies publication and checkpoint past 128 allocated
+  inodes, then checks that a bad checksum on the last added inode prevents
+  every write and flush. See [ext4 node cache eviction](EXT4_NODE_CACHE.md).
+- `native_signal_production` takes `--mode debug` or `--mode release`. It models
+  delivery of a running parent's pending exit before reaping and checks group
+  signals, stop/continue and native fatal delivery.
 
-`native_child_wait_signal` and `native_process_signal_waits` left this list
+`native_child_wait_signal` and `native_process_signal_waits` left quarantine
 (`fix/ds-followups-2`). Their failure was the test's own: the all-profile section
 entered a thread that no CPU ran, and a capture is taken only for the running
 one. Every case that drives the runtime itself passed before and after: `wait4`
 and `waitid` ended or restarted by a caught signal, a child that exits at the
 same moment, `SIGCHLD` and teardown.
 
-`native_futex_origin` runs its origin model without inputs; only its publication
-model needs the PPC ELF. That one builds again but stops at its first n64
-capture (`readiness.capture`); this is open, and was hidden while the runner did
-not compile. On real mips64 traps, restarting and interrupting a call by a
-signal is covered by ObfuscationOS `scripts/test_unix_waits.py`. `native_shared_file_owners` and `unix_pathname_models`
-run suites that had no working runner. The counts above are those of the branch
-that introduced the suite; `scripts/hosted_suite.py --list` prints today's.
+`native_futex_origin` runs the origin model by default. Pass a Linux PPC ELF
+and its hash with `--ppc-elf` and `--ppc-elf-sha256` to include publication.
+`native_restart_regressions` and `linux_udp_restart` take a pinned SYSV PPC
+source ELF and derive Linux metadata. The hosted n64 and PPC backends rebind
+their observations from the temporary entry frame to the matching saved
+frame. These checks cover restart publication with synthetic traps. They
+do not execute the ELF or exercise a guest trap return.
+
+`native_shared_file_owners` and `unix_pathname_models` run suites that
+previously had no working runner. Use `scripts/hosted_suite.py --list` for
+the current classifications.
 
 CI (`.github/workflows/kernel.yml`): job `hosted-suite` runs the self and
 fixture classes in eight shards; every `build-and-test` job runs
@@ -84,7 +102,7 @@ workspace lane.
 
 ## Results
 
-Host g++ 13.3, SysToolchain 0.1.0 (GCC 14.2.0, QEMU 10.2.0), this branch:
+At suite introduction with host g++ 13.3 and SysToolchain 0.1.0 (GCC 14.2.0, QEMU 10.2.0),
 self 124/124 and toolchain 16/16 pass (`--jobs 16`, 25 minutes), fixture 5/5
 pass. Baseline at `6b5c37f` in a fresh worktree: 73 pass, 73 fail, 52 need
 inputs (a fresh worktree also lacks the ignored `toolchains/` directory and

@@ -2084,7 +2084,6 @@ i64 exec_image(
     }
     // The point of no return: replacement releases the siblings' leases.
     thaw.disarm();
-    bool vfs_retired{};
     const auto replaced = commit_entry_stacks(
         entry_stacks,
         *process,
@@ -2113,7 +2112,6 @@ i64 exec_image(
                 return linux_udp_retired;
             }
             const auto status = vfs_retirement.consume(kernel.scheduler(), *process);
-            vfs_retired = status.ok();
             if (!status)
             {
                 return status;
@@ -2135,13 +2133,13 @@ i64 exec_image(
             for (usize i = 0; i < previous_signal_count; ++i)
                 private_ppc_revoke_slot(previous_signal_slots[i]);
 #endif
+            // Close callbacks may invalidate an escrowed lease. Retire the
+            // old image's robust lists and clear-TID words before any close.
+            retirement.consume(kernel, *process);
+            static_cast<void>(kernel.scheduler().close_on_exec_descriptors(process->resources()));
             return status;
         }
     );
-    if (replaced.committed && vfs_retired)
-    {
-        retirement.consume(kernel, *process);
-    }
     if (!replaced)
     {
         if (!replaced.committed)

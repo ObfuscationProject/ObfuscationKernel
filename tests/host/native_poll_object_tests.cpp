@@ -291,25 +291,27 @@ void provider_mapping_and_lifetime()
     CHECK(!native::page_pool.owns(address) && !native::page_pool.handle(address));
     CHECK(!native::page_pool.pin(address) && !native::page_pool.release(address));
     native::Pages pages;
-    CHECK(pages.bind(native::page_pool));
-    CHECK(pages.push_back({hw::user_begin, address, hw::page_read}));
+    CHECK(pages.reserve(native::page_pool, 1, true));
+    auto user = native::page_pool.allocate_frame();
+    CHECK(user);
+    const auto mismatch = pages.push_back({hw::user_begin, address, hw::page_read}, user.value());
+    CHECK(!mismatch && mismatch.code() == StatusCode::invalid_argument && pages.empty());
+    CHECK(pages.push_back({hw::user_begin, user.value().address, hw::page_read}, user.value()));
+    // Corrupt only the address to exercise the independent backend admission check.
+    pages[0].physical_address = address;
     const auto calls = mock::create_space_calls;
     auto denied = native::create_page_space(pages);
     CHECK(!denied && denied.status().code() == StatusCode::fault && mock::create_space_calls == calls);
     pages[0].flags = 0;
     denied = native::create_page_space(pages);
     CHECK(!denied && denied.status().code() == StatusCode::fault && mock::create_space_calls == calls);
-    auto user = native::page_pool.allocate();
-    CHECK(user);
-    CHECK(pages.clear());
-    CHECK(pages.reserve(native::page_pool, 1, true));
-    const auto frame = native::page_pool.handle(user.value());
-    CHECK(frame && pages.push_back({hw::user_begin, user.value(), hw::page_read}, frame.value()));
+    pages[0].physical_address = user.value().address;
+    pages[0].flags = hw::page_read;
     auto admitted = native::create_page_space(pages);
     CHECK(admitted && mock::create_space_calls == calls + 1 && mock::mapped_pages == 1);
     CHECK(hw::destroy_space(admitted.value()));
     CHECK(pages.clear());
-    CHECK(native::page_pool.release(user.value()));
+    CHECK(native::page_pool.release_reference(user.value()));
     CHECK(native::page_pool.release_kernel_page(lease.value()));
     CHECK(!native::page_pool.release_kernel_page(lease.value()));
     CHECK(native::page_pool.used_count() == 0);
@@ -390,7 +392,6 @@ ObjectHandle wait(Kernel& kernel, const Owner& owner, usize thread_index)
     CHECK(native::begin_poll(kernel, owner.pid, request, complete) == 0 && !complete);
     auto* thread = kernel.scheduler().find_thread(owner.pid, owner.tids[thread_index]);
     CHECK(thread && thread->state == sched::ProcessState::blocked);
-    thread->syscall_pending = true;
     CHECK(thread->wait_registration.active());
     for (const auto& entry : native::poll_waits)
     {
@@ -498,16 +499,7 @@ void pressure_and_cleanup(Kernel& kernel)
     // Closing the last writer completes each of eight independent thread waits.
     const auto ready_outputs = mock::outputs;
     CHECK(kernel.scheduler().close_descriptor(kernel.scheduler().find(owners[1].pid)->resources(), owners[1].write_fd));
-    native::started = true;
-    native::runtime_kernel = &kernel;
-    // Each resumed owner publishes its own result on dispatch.
-    for (usize i = 0; i < 64 && mock::outputs < ready_outputs + 8; ++i)
-    {
-        CHECK(native::step(kernel));
-    }
-    CHECK(mock::outputs == ready_outputs + 8);
-    CHECK(native::poll_objects.accounting().live_objects == 49);
-    CHECK(kernel.scheduler().open_description(owners[1].read_description)->references == 1);
+    CHECK(mock::outputs == ready_outputs);
     for (auto tid : owners[1].tids)
     {
         CHECK(
@@ -516,8 +508,21 @@ void pressure_and_cleanup(Kernel& kernel)
         );
     }
 
-    // Raw scheduler exit releases descriptor ownership; the runtime later drops
-    // the eight pins even if the PCB is reaped and the vector compacted first.
+    // Each owner copies out on its own pick. The eight cancelled peers are runnable too.
+    native::started = true;
+    for (usize pick = 0; pick < 16 && mock::outputs < ready_outputs + 8; ++pick)
+    {
+        CHECK(native::step(kernel));
+    }
+    CHECK(mock::outputs == ready_outputs + 8);
+    CHECK(native::poll_objects.accounting().live_objects == 49);
+    CHECK(kernel.scheduler().open_description(owners[1].read_description)->references == 1);
+    for (auto tid : owners[1].tids)
+    {
+        CHECK(!native::poll_object(owners[1].pid, tid).pool);
+    }
+
+    // Runtime cleanup drops all eight pins even after the PCB is reaped.
     CHECK(native::retire_group_stacks(*kernel.scheduler().find(owners[2].pid)));
     CHECK(kernel.scheduler().exit_process(owners[2].pid, 0));
     CHECK(kernel.scheduler().open_description(owners[2].read_description)->references == 8);
@@ -538,9 +543,17 @@ void pressure_and_cleanup(Kernel& kernel)
             [&] { return kernel.scheduler().replace_image(owners[3].pid, exec_owner->leader().context, memory); }
         )
     );
-    native::cancel_poll(kernel, owners[3].pid); // As loader.cpp does after commit.
-    CHECK(native::step(kernel));
-    CHECK(mock::outputs == exec_outputs);
+    CHECK(exec_owner->leader().wait_registration.completion() == sched::WaitCompletion::cancelled);
+    // The surviving leader retains its cancelled ticket until its next pick.
+    for (usize pick = 0; pick < 17 && native::poll_object(exec_owner->pid(), exec_owner->pid()).pool; ++pick)
+    {
+        CHECK(native::step(kernel));
+        CHECK(mock::outputs == exec_outputs);
+    }
+    for (auto tid : owners[3].tids)
+    {
+        CHECK(!native::poll_object(owners[3].pid, tid).pool);
+    }
     CHECK(native::poll_objects.accounting().live_objects == 33);
     CHECK(kernel.scheduler().open_description(owners[3].read_description)->references == 1);
 

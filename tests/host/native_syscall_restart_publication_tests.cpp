@@ -68,6 +68,7 @@ struct ModelAccess
 static n64::detail::ModelAccess n64_issuer;
 static auto ppc_issuer = ppc::detail::ModelAccess::make();
 static Profile selected;
+static const hw::UserFrame* canonical_frame;
 static bool delay_slot{}, code_access = true;
 static hw::AddressSpace live_space{0x1000, 1, 7};
 static constexpr uptr site = hw::user_begin + 0x1000;
@@ -100,6 +101,9 @@ Status hw::copy_from_user(const AddressSpace&, void* target, uptr address, usize
 Result<hw::Trap> hw::enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& view)
 {
     CHECK(view.valid());
+    // The host backend has no frame-bound capture hook. Rebind the
+    // observation while the entry copy and its unchanged owner are live.
+    CHECK(canonical_frame && canonical_frame != &frame);
     hw::Trap trap{
         hw::TrapKind::syscall,
         8,
@@ -111,10 +115,12 @@ Result<hw::Trap> hw::enter_owned(AddressSpace& space, UserFrame& frame, const Ke
     {
         n64_issuer.tracker.invalidate();
         n64_issuer.tracker.publish_owned(frame, space, view, trap);
+        n64_issuer.tracker.rebind(frame, *canonical_frame);
     }
     else
     {
         ppc::detail::ModelAccess::capture(ppc_issuer, frame, space, view, trap);
+        ppc_issuer.rebind(frame, *canonical_frame);
     }
     return trap;
 }
@@ -307,7 +313,9 @@ struct Fixture
         const auto view = pool.activate_entry(t.entry_stack, {1, 1}, 0);
         CHECK(view);
         CHECK(readiness.begin_entry(id, f, live_space, view.value(), cap()));
+        canonical_frame = &f;
         CHECK(origins.enter(process, t, view.value(), scheduler));
+        canonical_frame = nullptr;
         if constexpr (is_n64)
         {
             CHECK(readiness.capture(id, f, live_space, view.value(), n64_issuer.tracker.query(f), cap()));

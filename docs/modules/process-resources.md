@@ -28,6 +28,10 @@ remove the slot while the transfer finishes on the original description.
 The last reference releases it. [Locking](locking.md) describes how
 writes also serialize across independent opens.
 `exec` closes only CLOEXEC descriptors and preserves cwd/identity.
+For native exec the thread that claimed the group closes them after retiring
+the old image's robust lists and clear-TID words. A file release callback can
+therefore observe the completed updates even if entry-stack release later fails.
+Standalone scheduler replacement closes the descriptors itself.
 Legacy descriptor-table metadata helpers reject copying or closing live
 descriptions; those operations must go through the scheduler to maintain counts.
 ELF/map validation completes before any existing image is replaced. Exit records

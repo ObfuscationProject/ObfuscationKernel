@@ -53,11 +53,18 @@ public:
         return tracker.query(frame);
     }
 
-    void entered(AddressSpace space, UserFrame& frame, const KernelEntryStackView& view, Trap& trap)
+    void entered(
+        AddressSpace space,
+        UserFrame& frame,
+        const KernelEntryStackView& view,
+        Trap& trap,
+        const UserFrame& canonical
+    )
     {
         trap.kernel_stack_pointer = view.top() - sizeof(UserFrame) - 16;
         tracker.invalidate();
         tracker.publish_owned(frame, space, view, trap);
+        tracker.rebind(frame, canonical);
     }
 };
 } // namespace ok::arch::execution::mips64_n64_private::detail
@@ -86,11 +93,18 @@ public:
         return tracker.query(frame);
     }
 
-    void entered(AddressSpace space, UserFrame& frame, const KernelEntryStackView& view, Trap& trap)
+    void entered(
+        AddressSpace space,
+        UserFrame& frame,
+        const KernelEntryStackView& view,
+        Trap& trap,
+        const UserFrame& canonical
+    )
     {
         trap.kernel_stack_pointer = view.top() - entry_extent;
         tracker.invalidate();
         tracker.publish_owned(frame, space, view, trap);
+        tracker.rebind(frame, canonical);
     }
 };
 } // namespace ok::arch::execution::ppc32_private::detail
@@ -102,6 +116,7 @@ n64::detail::ModelAccess n64_issuer;
 ppc::detail::ModelAccess ppc_issuer;
 lu::Profile selected_profile;
 hw::AddressSpace selected_space{};
+const hw::UserFrame* canonical_frame;
 usize commits{}, cancels{}, refusals{}, typed_captures{};
 std::vector<std::byte> linux_elf, sysv_elf;
 
@@ -113,14 +128,16 @@ void backend_entered(
 )
 {
     expect(native::BackendCapture::same_space(space, selected_space));
+    // The hosted entry copy is unchanged, so the tracker can rebind it here.
+    expect(canonical_frame && canonical_frame != &frame);
     if (selected_profile == lu::Profile::mips64)
     {
-        n64_issuer.entered(space, frame, view, trap);
+        n64_issuer.entered(space, frame, view, trap, *canonical_frame);
     }
     else
     {
         expect(selected_profile == lu::Profile::ppc);
-        ppc_issuer.entered(space, frame, view, trap);
+        ppc_issuer.entered(space, frame, view, trap, *canonical_frame);
     }
 }
 
@@ -211,12 +228,14 @@ public:
 
         void begin(const hw::KernelEntryStackView& view)
         {
+            canonical_frame = &fixture.thread().native_frame;
             CHECK(fixture.readiness
                       .begin_entry(fixture.id, fixture.thread().native_frame, selected_space, view, fixture.cap()));
         }
 
         void captured(const hw::KernelEntryStackView& view)
         {
+            canonical_frame = nullptr;
             auto& f = fixture;
             auto& frame = f.thread().native_frame;
             if constexpr (is_n64)

@@ -513,13 +513,27 @@ void exercise()
             const auto before = reads;
             f.observe(*Constants::socketcall_number(), {selector, hw::user_begin + 128, 0, 0, 0, 0});
             auto access = f.acquire();
+            if (selector == 5 || selector == 18)
+            {
+                // accept and accept4 belong to TCP even before copying the arguments.
+                CHECK(!access && f.origins.has_tcp_immediate(f.thread()) && reads == before);
+                continue;
+            }
             if (selector == 8 || selector == 16 || selector == 17)
             {
-                // UNIX pair/message selectors never acquire UDP authority or copy user memory.
-                CHECK(!access && reads == before);
+                // sendmsg and recvmsg first look whether a TCP stream owns the descriptor.
+                CHECK(!access && !f.origins.has_tcp_immediate(f.thread()) && reads == before + (selector == 8 ? 0 : 1));
                 continue;
             }
             CHECK(access);
+            // Stream dispatch probes the first two words before UDP decoding.
+            const bool probe = (selector >= 3 && selector <= 15);
+            CHECK(reads == before + probe);
+            if (probe)
+            {
+                CHECK(model::context.last_address == hw::user_begin + 128 && model::context.last_size == 8);
+            }
+            const auto captured = reads;
             auto request = native::linux_udp::decode_captured<P>(f.thread().native_frame, access.value());
             if (selector == 3 || selector == 6 || selector == 7)
             {
@@ -527,7 +541,7 @@ void exercise()
                 const auto expected = selector == 3   ? lu::UdpCall::connect
                                       : selector == 6 ? lu::UdpCall::getsockname
                                                       : lu::UdpCall::getpeername;
-                CHECK(request && request.value().call == expected && reads == before + 1 && access.value().live());
+                CHECK(request && request.value().call == expected && reads == captured + 1 && access.value().live());
                 CHECK(
                     model::context.last_address == hw::user_begin + 128
                     && model::context.last_size == 3 * lu::Codec<P>::profile.word_bytes
@@ -535,7 +549,7 @@ void exercise()
             }
             else
             {
-                CHECK(!request && reads == before && access.value().live());
+                CHECK(!request && reads == captured && access.value().live());
                 CHECK(
                     request.status().code()
                     == (selector == 0 || selector > 20 ? StatusCode::invalid_argument : StatusCode::unsupported)

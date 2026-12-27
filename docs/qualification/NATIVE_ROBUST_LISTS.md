@@ -46,12 +46,12 @@ nonleader-owned word can remain unmatched. The new image starts unregistered.
 The caller is the final old-MM user in the currently supported clone model, so
 its clear-child-TID pointer is reset without a user store.
 
-Cleanup follows scheduler commit within one serialized boundary, including
-close-on-exec descriptor release. This ordering is bounded to the current CPU0,
-private-mapping implementation. Before observable file-release callbacks,
-cross-group shared MMs or SMP are supported, split exec into validated
-preparation and destructive commit with retirement hooks at the sibling-exit
-and caller-MM-release points.
+The native exec claim defers CLOEXEC release past scheduler replacement.
+After cancelling old waits and retiring VFS continuations, the runtime consumes
+the saved records before closing descriptors and releasing escrowed stacks.
+The hosted close callback reads the old words before corrupting a stack canary.
+This checks ordering within a quiesced group, without modelling a separate
+group sharing the same address space or simultaneous execution on other CPUs.
 
 ## Walker and memory contract
 
