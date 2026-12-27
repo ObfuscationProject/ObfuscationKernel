@@ -561,6 +561,31 @@ Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
     return status;
 }
 
+Status text_field(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_text_field record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    const bool activating = !record.generation && record.flags == OK_WINDOW_FIELD_ENABLED;
+    if (activating && !native_module_user_range(call, argument, sizeof(record), true))
+    {
+        return Status::fault("field answer");
+    }
+    if (auto status = run([&](Retired&) { return service.set_text_field(connection, record, true); }); !status)
+    {
+        return status;
+    }
+    const auto stored = store(call, argument, record);
+    if (!activating || !record.generation)
+    {
+        return stored;
+    }
+    const auto finished = run([&](Retired&) { return service.finish_field(connection, record, stored.ok()); });
+    return stored ? finished : stored;
+}
+
 template <typename Record, typename Query>
 i64 answer(const ModuleCall& call, uptr argument, Record record, Query&& query)
 {
@@ -683,12 +708,7 @@ public:
                     }
                 );
             case OK_WINDOW_IOC_SET_TEXT_FIELD:
-                return answer(
-                    call,
-                    argument,
-                    ok_window_text_field{},
-                    [&](auto& record) { return service.set_text_field(connection, record); }
-                );
+                return result(text_field(connection, call, argument));
             case OK_WINDOW_IOC_RETURN_KEY:
                 return with(
                     ok_window_return_key{},

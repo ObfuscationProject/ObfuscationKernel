@@ -113,7 +113,7 @@ Status Service::set_layer(Connection& connection, const ok_window_layer& request
             entry.options = request;
             window->layer = request.layer;
             window->keyboard = request.keyboard;
-            if (field_ == window && window->layer == OK_WINDOW_LAYER_LOCK)
+            if (focused_ == window && window->layer == OK_WINDOW_LAYER_LOCK)
             {
                 end_field(false);
             }

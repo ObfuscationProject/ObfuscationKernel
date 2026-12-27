@@ -193,6 +193,11 @@ and a lock layer bypass interception. A coalesced `TEXT_FIELD` tells the
 engine the active window, generation in serial and caret x, y, width and
 height in values. Window and generation zero reset the engine and notify
 the former owner. The current field is offered when an engine joins.
+For a new activation the node reserves the generation before copyout.
+Interception begins only after the reply succeeds and is still current.
+A failed reply leaves direct input. A focus change or a newer activation
+during copyout makes the older call fail. Ignore its returned generation.
+Disabling a field takes effect immediately, even if the reply cannot be stored.
 
 The engine reads KEY with the generation in values[2]. Answer each press
 once with `RETURN_KEY` in read order, choosing FORWARD or CONSUME. A return
@@ -403,12 +408,12 @@ Bytes below are hosted x86_64 C++23 `sizeof` values, excluding allocator
 headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
 page size is 4,096 bytes on all ten. Only the v1 wire sizes are portable.
-Together, the service and empty mapping table occupy 22,312 B in this model. The desktop index and mapping pages are extra
-only while allocated.
+Together, the service and empty mapping table occupy 22,320 B in this model.
+The desktop index and mapping pages are extra only while allocated.
 
 | Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
 | --- | --- |
-| Service | 20,528 B resident, formerly 12,712. Includes nine 792 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. One shared ring of 64 × 32 B for intercepted keys. |
+| Service | 20,536 B resident, formerly 12,712. Includes nine 792 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. One shared ring of 64 × 32 B for intercepted keys. |
 | Desktop index | One 4,032 B object per created desktop, freed on desktop end. 256 pointers (2,048 B) and eight 248 B blocks for geometry, visibility, focus and stacking rank. |
 | Connection and account | One 7,552 B record per open (formerly 7,496 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
 | Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, buttons and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 48 B = 768 B. A wake batch holds 256 file pointers (2,048 B). |

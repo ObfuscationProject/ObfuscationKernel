@@ -357,7 +357,8 @@ public:
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
-    Status set_text_field(Connection& connection, ok_window_text_field& request);
+    Status set_text_field(Connection& connection, ok_window_text_field& request, bool defer = false);
+    Status finish_field(const Connection& connection, const ok_window_text_field& request, bool copied);
     Status return_key(Connection& method, const ok_window_return_key& request);
     Status reposition(Connection& connection, const ok_window_reposition& request);
     Status get_toplevel(const Connection& shell, ok_window_toplevel& request) const;
@@ -576,6 +577,7 @@ private:
     void place_candidate();
     void dismiss_candidate();
     u32 generation_{};
+    bool field_pending_{};
     ok_window_rectangle caret_{};
     std::array<Intercept, OK_WINDOW_MAX_INTERCEPTED> intercepted_{};
     u32 first_key_{};

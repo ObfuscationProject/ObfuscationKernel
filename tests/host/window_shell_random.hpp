@@ -202,7 +202,20 @@ void shell_node(Machine& machine)
     auto field = sized<ok_window_text_field>();
     field.window = root.window;
     field.flags = OK_WINDOW_FIELD_ENABLED;
-    CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) && field.generation);
+    read_only_record = reinterpret_cast<uptr>(&field);
+    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_EFAULT && !method.poll());
+    read_only_record = 0;
+    stores_until_fault = 0;
+    during_copy = [&] { CHECK(!method.poll()); };
+    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_EFAULT && !method.poll());
+    auto next = field;
+    during_copy = [&]
+    {
+        CHECK(!method.poll());
+        CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, next) && next.generation);
+    };
+    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_ENXIO && field.generation != next.generation);
+    field = next;
     keyboard.type(30, 1);
     keyboard.type(30, 0);
     CHECK(!seat.service(120'000'000'000ULL));

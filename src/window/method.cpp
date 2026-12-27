@@ -8,7 +8,7 @@ void Service::field_changed(Connection& connection)
     notify(connection);
 }
 
-Status Service::set_text_field(Connection& connection, ok_window_text_field& request)
+Status Service::set_text_field(Connection& connection, ok_window_text_field& request, bool defer)
 {
     if (connection.ended)
     {
@@ -45,8 +45,9 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
         {
             ++generation_;
         }
-        field_ = focused_;
         request.generation = generation_;
+        field_pending_ = true;
+        return defer ? Status::success() : finish_field(connection, request, true);
     }
     caret_ = caret;
     if (candidate_)
@@ -54,6 +55,32 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
         place_candidate();
         rehover();
     }
+    if (auto* method = connection.desktop->method)
+    {
+        field_changed(*method);
+    }
+    return Status::success();
+}
+
+// Focus or a newer field can supersede a reply while it is being copied.
+Status Service::finish_field(const Connection& connection, const ok_window_text_field& request, bool copied)
+{
+    if (!field_pending_ || !focused_ || focused_->connection != &connection || focused_->number != request.window
+        || request.generation != generation_)
+    {
+        return Status::no_device("old activation");
+    }
+    field_pending_ = false;
+    if (!copied)
+    {
+        return Status::fault("field reply");
+    }
+    if (focused_->layer == OK_WINDOW_LAYER_LOCK)
+    {
+        return Status::permission("lock layer");
+    }
+    field_ = focused_;
+    caret_ = request.caret;
     if (auto* method = connection.desktop->method)
     {
         field_changed(*method);
@@ -184,6 +211,7 @@ void Service::check_method()
 
 void Service::end_field(bool recover)
 {
+    field_pending_ = false;
     if (!field_)
     {
         return;

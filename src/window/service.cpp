@@ -2985,7 +2985,7 @@ void Service::rehover()
 // The window's record goes away.
 void Service::forget(const Window& window)
 {
-    if (field_ == &window)
+    if (focused_ == &window)
     {
         end_field(false);
     }
