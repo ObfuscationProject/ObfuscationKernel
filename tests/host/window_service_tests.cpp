@@ -486,7 +486,7 @@ void roles_and_desktops()
     CHECK(events.size() == 1 && events[0].type == OK_WINDOW_EVENT_DESKTOP_ENDED && events[0].window == 0);
     CHECK(!service.readable(alice));
     CHECK(code(model.window(alice, toplevel()).status()) == StatusCode::no_device);
-    CHECK(code(service.connect(alice, 1000, role(OK_WINDOW_ROLE_PROGRAM, home))) == StatusCode::busy);
+    CHECK(code(service.connect(alice, 1000, role(OK_WINDOW_ROLE_PROGRAM, home))) == StatusCode::no_device);
     CHECK(!numbers.contains(model.desktop(manager, 1000))); // A number is not used again at once.
 
     // The desktops outlive their manager.
@@ -2537,6 +2537,63 @@ void random_requests(u32 seed)
         CHECK(!state.readable(desk.compositor));
         hide.state = 0;
         CHECK(state.set_window(desk.program, hide) && state.readable(desk.compositor));
+        desk.finish();
+    }
+    {
+        // Whatever a connection asks after its end, the answer is the same.
+        Desk desk;
+        auto& state = desk.service;
+        const auto window = desk.shown(desk.program, 100, 100);
+        const bool seat = seed % 2;
+        auto& gone = seat ? desk.compositor : desk.program;
+        if (seat)
+        {
+            state.seat_lost();
+        }
+        else
+        {
+            CHECK(desk.end(desk.manager, desk.desktop_number) && desk.events(gone).size() == 1);
+        }
+        Retired retired{};
+        WindowIndex index{};
+        Window record{};
+        Buffer pages{};
+        auto desktop = sized<ok_window_desktop>();
+        auto create = toplevel();
+        auto set = sized<ok_window_set>();
+        auto image = picture(window);
+        auto clip = item(1, 1);
+        auto title = sized<ok_window_title>();
+        auto view = sized<ok_window_scene>();
+        u64 generation{};
+        ok_window_event event{};
+        for (const auto& answer :
+             {state.connect(gone, 0, role(1 + random() % 4)),
+              state.create_desktop(gone, desktop, index),
+              state.end_desktop(gone, desk.greeter, retired),
+              state.show_desktop(gone, desk.greeter),
+              state.lock_desktop(gone, desk.greeter, 0),
+              state.unlock_desktop(gone, desk.greeter),
+              state.create_window(gone, create, record),
+              state.destroy_window(gone, window, retired),
+              state.set_window(gone, set),
+              state.reserve_buffer(gone, image, pages),
+              state.attach_buffer(gone, image, pages),
+              state.destroy_buffer(gone, 1, retired),
+              state.present(gone, show(window, 1)),
+              state.map_buffer(gone, 1U << buffer_offset_shift, 1, false).status(),
+              desk.act(gone, window, OK_WINDOW_ACTION_ACTIVATE, 1),
+              state.reserve_clipboard(gone, clip, pages),
+              state.prepare_clipboard(gone, clip, &pages),
+              state.read_clipboard(gone, clip).status(),
+              state.set_screen(gone, Desk::screen(800, 600)),
+              state.take_scene(gone, view, {}, generation),
+              state.frame_done(gone, sized<ok_window_frame>()),
+              state.read_title(gone, title),
+              state.read(gone, {&event, 1}).status()})
+        {
+            CHECK(code(answer) == StatusCode::no_device);
+        }
         desk.finish();
     }
     Model model;

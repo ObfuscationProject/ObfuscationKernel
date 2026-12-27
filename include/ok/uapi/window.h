@@ -40,9 +40,9 @@
  * that received it may use. Switching desktops ends that permission.
  *
  * Errors: EPERM a role or uid the caller does not have; ENXIO no such desktop,
- * window or buffer, or the connection has ended; EBUSY a role that is taken or a
- * buffer in use; EINVAL a malformed record; ENOSPC a limit below; ENOMEM no
- * memory; EACCES a writable mapping of a picture by the compositor.
+ * window or buffer, and any request of a connection that has ended; EBUSY a role
+ * that is taken or a buffer in use; EINVAL a malformed record; ENOSPC a limit
+ * below; ENOMEM no memory; EACCES a writable mapping of a picture by the compositor.
  */
 
 #include <stdint.h>

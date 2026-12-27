@@ -478,6 +478,8 @@ public:
     }
 
 private:
+    [[nodiscard]] Status check_manager(const Connection& connection) const;
+
     // What the pointer is on: a window's content or a part of its frame.
     enum class Part : u8
     {

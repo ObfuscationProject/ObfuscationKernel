@@ -199,12 +199,18 @@ void restack(Desktop& desktop, Window& toplevel, Window* below)
     (above ? above->below : desktop.top) = &last;
 }
 
+// A connection whose desktop or seat has gone answers nothing else any more.
+Status ended(const Connection& connection)
+{
+    return connection.ended ? Status::no_device("the connection has ended") : Status::success();
+}
+
 // Whether the connection may ask for windows at all.
 Status usable(const Connection& connection)
 {
-    if (connection.ended)
+    if (auto status = ended(connection); !status)
     {
-        return Status::no_device("the desktop has ended");
+        return status;
     }
     if (!connection.role)
     {
@@ -550,6 +556,10 @@ void Service::release_account(Account& account, Retired& retired)
 
 Status Service::connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat)
 {
+    if (auto status = ended(connection); !status)
+    {
+        return status;
+    }
     if (request.version != OK_WINDOW_UAPI_VERSION || !zero(request.reserved))
     {
         return Status::invalid_argument("window service version");
@@ -618,11 +628,20 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     return Status::success();
 }
 
+Status Service::check_manager(const Connection& connection) const
+{
+    if (auto status = ended(connection); !status)
+    {
+        return status;
+    }
+    return manager_ == &connection ? Status::success() : Status::permission("not the manager");
+}
+
 Status Service::create_desktop(const Connection& manager, ok_window_desktop& request, WindowIndex& index)
 {
-    if (manager_ != &manager)
+    if (auto status = check_manager(manager); !status)
     {
-        return Status::permission("not the manager");
+        return status;
     }
     if (request.flags & ~OK_WINDOW_DESKTOP_GREETER)
     {
@@ -659,9 +678,9 @@ Status Service::create_desktop(const Connection& manager, ok_window_desktop& req
 
 Status Service::end_desktop(const Connection& manager, uptr number, Retired& retired)
 {
-    if (manager_ != &manager)
+    if (auto status = check_manager(manager); !status)
     {
-        return Status::permission("not the manager");
+        return status;
     }
     auto* desktop = find_desktop(number);
     if (!desktop)
@@ -701,9 +720,9 @@ Status Service::end_desktop(const Connection& manager, uptr number, Retired& ret
 
 Status Service::show_desktop(const Connection& manager, uptr number)
 {
-    if (manager_ != &manager)
+    if (auto status = check_manager(manager); !status)
     {
-        return Status::permission("not the manager");
+        return status;
     }
     auto* desktop = find_desktop(number);
     if (number && !desktop)
@@ -720,9 +739,9 @@ Status Service::show_desktop(const Connection& manager, uptr number)
 
 Status Service::lock_desktop(const Connection& manager, uptr number, u64 nanoseconds)
 {
-    if (manager_ != &manager)
+    if (auto status = check_manager(manager); !status)
     {
-        return Status::permission("not the manager");
+        return status;
     }
     auto* desktop = find_desktop(number);
     Desktop* greeter{};
@@ -772,9 +791,9 @@ Status Service::lock_desktop(const Connection& manager, uptr number, u64 nanosec
 
 Status Service::unlock_desktop(const Connection& manager, uptr number)
 {
-    if (manager_ != &manager)
+    if (auto status = check_manager(manager); !status)
     {
-        return Status::permission("not the manager");
+        return status;
     }
     auto* desktop = find_desktop(number);
     if (!desktop)
@@ -1366,9 +1385,9 @@ void Service::dismiss_popup(Window& popup)
 
 Status Service::check_compositor(const Connection& connection) const
 {
-    if (connection.ended)
+    if (auto status = ended(connection); !status)
     {
-        return Status::no_device("connection ended");
+        return status;
     }
     return compositor_ == &connection ? Status::success() : Status::permission("not the compositor");
 }
