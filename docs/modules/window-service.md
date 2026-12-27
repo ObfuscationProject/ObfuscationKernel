@@ -78,6 +78,10 @@ Ordinary program files without private input retain their usual lifetime.
   A toplevel CLOSE follows the input and confirmed edits already queued
   at its first request, even with a full queue. Repeated requests coalesce.
   An overlay outside CLOSE still precedes its click.
+  Each pass first visits the engine field, output and task list once.
+  A program reset waits for all earlier decisions, even if they joined
+  a previous pass late. New input cannot defer it beyond that pass.
+  Manager reads rotate through lock slots and desktop notifications.
   A refilled field waits for the next pass. Each pass preserves focus before
   press, dismissal before its click and queued history before `SYNC_LOST`.
   History queued meanwhile starts the next pass at once, so no pointer place

@@ -346,6 +346,7 @@ struct Connection
 
     u32 queue_head{};
     u32 queue_count{};
+    u16 reset_after{};
     u8 closes{};
     bool queue_lost{}; // An event found no room: SYNC_LOST comes after the queue.
     u8 recovery_modifiers{};

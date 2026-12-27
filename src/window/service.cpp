@@ -3267,6 +3267,10 @@ void Service::rehover()
 // A close has its own slot even when the input queue is full.
 static void remove_ordered(Connection& connection, u32 position)
 {
+    if (connection.reset_after > position)
+    {
+        --connection.reset_after;
+    }
     if (connection.closes)
     {
         for (auto* at = connection.windows; at; at = at->next)
@@ -3373,14 +3377,21 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event_v2
     }
     if (connection.role == OK_WINDOW_ROLE_MANAGER)
     {
-        for (auto& desktop : desktops_)
+        auto& next = connection.pass.state;
+        for (usize i = 0; i <= desktops_.size() && count < out.size(); ++i)
         {
+            if (next == desktops_.size())
+            {
+                next = 0;
+                put(connection.desktops_unread, event_of(OK_WINDOW_EVENT_DESKTOPS_CHANGED, 0));
+                continue;
+            }
+            auto& desktop = desktops_[next++];
             auto locked = event_of(OK_WINDOW_EVENT_LOCKED, 0);
             locked.values[0] = static_cast<i32>(desktop.number);
             locked.values[1] = desktop.blanked;
             put(desktop.locked_unread, locked);
         }
-        put(connection.desktops_unread, event_of(OK_WINDOW_EVENT_DESKTOPS_CHANGED, 0));
         return count ? Result<usize>{count} : Status::would_block("no event");
     }
     if (auto status = usable(connection); !status)
@@ -3603,6 +3614,10 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event_v2
         }
         if (connection.queue_count)
         {
+            if (connection.role == OK_WINDOW_ROLE_PROGRAM && !connection.reset_after)
+            {
+                put(connection.field_unread, event_of(OK_WINDOW_EVENT_TEXT_FIELD, 0));
+            }
             pass = {}; // News of the windows may belong before what was queued since.
             continue;
         }

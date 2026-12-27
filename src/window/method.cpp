@@ -468,6 +468,7 @@ void Service::end_field(bool recover)
         watch_queue(*method);
         field_changed(*method);
     }
+    owner.reset_after = owner.queue_count;
     field_changed(owner);
 }
 

@@ -1126,8 +1126,61 @@ void withdraw_pictures()
     desk.finish_typing();
 }
 
+void short_state_reads()
+{
+    Typing desk;
+    auto& s = desk.service;
+    auto& p = desk.program;
+    auto& e = desk.engine;
+    ok_window_event_v2 event{};
+    const auto read = [&](Connection& connection)
+    {
+        CHECK(s.read(connection, {&event, 1}).value() == 1);
+        return event.type;
+    };
+    CHECK(s.set_text_field(p, desk.field));
+    desk.press(30);
+    CHECK(read(e) == OK_WINDOW_EVENT_TEXT_FIELD && event.field == desk.field.field);
+    desk.field.action = OK_WINDOW_FIELD_UPDATE;
+    CHECK(s.set_text_field(p, desk.field));
+    CHECK(read(e) == OK_WINDOW_EVENT_KEY && desk.answer(event.serial));
+    CHECK(desk.operation(p, OK_WINDOW_FIELD_END));
+    CHECK(read(p) == OK_WINDOW_EVENT_KEY);
+    desk.release(30);
+    CHECK(read(p) == OK_WINDOW_EVENT_TEXT_FIELD && !event.field);
+    CHECK(read(p) == OK_WINDOW_EVENT_KEY && !event.values[1]);
+
+    auto output = sized<ok_window_output>();
+    CHECK(s.get_output(desk.shell, output));
+    auto layer = desk.layer(OK_WINDOW_LAYER_OVERLAY, OK_WINDOW_KEYBOARD_EXCLUSIVE);
+    CHECK(s.set_layer(desk.shell, layer));
+    desk.paint(desk.shell, layer.window);
+    desk.events(desk.shell);
+    desk.press(31);
+    bool key = false;
+    for (u32 i = 0; i < 6 && !key; ++i)
+    {
+        CHECK(s.set_screen(desk.compositor, Desk::screen(600 + i, 450)));
+        auto set = sized<ok_window_set>();
+        set.window = desk.field.window;
+        set.fields = OK_WINDOW_SET_TITLE;
+        CHECK(s.set_window(p, set));
+        key = read(desk.shell) == OK_WINDOW_EVENT_KEY;
+    }
+    CHECK(key);
+    auto list = sized<ok_window_desktops>();
+    CHECK(s.get_desktops(desk.manager, list));
+    s.seat_lost();
+    CHECK(s.lock_desktop(desk.manager, desk.desktop_number, 1));
+    CHECK(read(desk.manager) == OK_WINDOW_EVENT_LOCKED);
+    CHECK(s.lock_desktop(desk.manager, desk.desktop_number, 2));
+    CHECK(read(desk.manager) == OK_WINDOW_EVENT_DESKTOPS_CHANGED);
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    short_state_reads();
     withdraw_pictures();
     stale_popup();
     popup_versions();
