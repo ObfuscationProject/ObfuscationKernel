@@ -62,6 +62,12 @@ periodic `commit_due` also release the entire cache when free frames fall
 to the atomic reserve plus 1/32 of managed frames. Reclaim runs under the
 provider gate, never from an allocator callback.
 
+Recovery treats a torn trailing descriptor as the end of the log. A device
+read error in any pass, including payload verification or the final read of
+the recovered superblock, stops mount with the log and recovery marker
+available for retry. A replayed superblock keeps the marker set until
+the home writes and journal retirement are durable.
+
 ## Durable journal reservations
 
 Under the provider gate each mutation reserves its worst case before its
@@ -99,6 +105,12 @@ whose contents are themselves journalled.
 | Shrink, last close, immediate reclamation after removal or replacement, classic orphan or orphan-file recovery | 56 per step |
 | Clear the orphan-file feature marker after cleanup | 1 |
 
+Before binding the file cache the mount checks the empty journal against
+one full page, including conversion on an inline-data volume. A shorter
+ring keeps write-through I/O and exposes no page cache for disk mappings.
+On 1 KiB blocks the minimum usable ring for write-back is 124 blocks
+or 128 with inline data.
+
 The old write-back reservation was 24 per page. Write-through asked for
 16 only when allocating. Namespace and single-inode changes relied on
 batch headroom or an inner conversion check. Free-count correction,
@@ -123,8 +135,10 @@ staged images to forget. Writable admission checks that one such step fits.
 After the first commit the truncate has the transaction to itself, so later
 steps stop at 72 slots unless the log is too short for 96. Neighbouring
 blocks of a scattered file otherwise reach 32 slots after a few blocks each
-time. Each step runs under the provider gate. A captured truncate can
-park at a commit barrier or home write. The mount keeps one checkpoint
+time. A captured walk also stops after 256 frees, even within one extent,
+plus up to three tree blocks on unwind or collapse. It yields after the
+home barrier before starting another walk, even on a synchronous device.
+It can also park at a commit barrier or home write. The mount keeps one checkpoint
 generation across the steps, so no other operation can use the batch
 between them. After each home flush the finisher reads the saved inode,
 reserves the next step and walks the remaining tree from the right.
@@ -136,9 +150,11 @@ tree and a classic orphan link in one transaction. A file unlinked while
 open stays at its existing place on the chain. Each step saves the updated
 tree, checksums, block counts and allocation state before checkpointing.
 After replay, writable mount resumes a linked regular file at its recorded
-size and frees an unlinked inode completely. Inode flags that refuse writes
-(chattr +A) do not stop it. A linked file without a plain extent tree keeps
-its blocks and only leaves the list. Only the final step retires
+size and frees an unlinked inode completely. Both orphan formats accept
+the Linux noatime flag on regular files during recovery. Ordinary extent
+writes still reject that flag. Writable recovery refuses an unsupported linked layout, including
+a block-mapped inode, with its chain entry or orphan-file slot intact.
+Linux or an offline recovery tool can then finish the shrink. Only the final step retires
 the marker. A cut during recovery can repeat this process. Truncates that
 fit one step need no new orphan link.
 
@@ -251,6 +267,9 @@ share the same inode and retain it until the last name and open reference are
 released. Rename handles files, directories, replacement, same-inode no-ops and
 cross-parent `..` updates. VFS rejects cross-mount moves and mount-point changes;
 directory moves reject cycles and non-empty replacement targets.
+
+Truncate invalidates the admitted node’s cache, including after unlink. A
+retired borrowed node can still carry the same inode number after reuse.
 
 Every node operation passes one per-filesystem operation gate. It covers
 synchronous I/O, checkpoint transitions and the drain of detached inodes.
@@ -373,6 +392,13 @@ allocator returns ENOSPC without reading another group descriptor.
 This covers partial pages and extent tree growth. Inode allocation
 and writes to existing blocks still proceed.
 
+Namespace changes check pending frees before their first mutation. Space
+for up to three directory mappings includes tree growth, with additional
+blocks for a child or inline conversions. If committed ownership could
+prevent those allocations, the preceding batch checkpoints first. A
+partial cached write counts only the blocks it touches and their possible
+tree growth, so a small append need not force a full-page allocation.
+
 - All explicit block frees go through `free_number`. `extent_truncate`
   frees data and tree blocks on shrink and orphan reclamation.
   `release_inode` also handles long symlinks and calls `attribute_release`
@@ -410,6 +436,9 @@ example after space is freed and write-back succeeds.
 
 Detach and freeze_clean refuse live mappings, pins and unwritten pages
 while the system runs. The caller can free space and try again.
+Before closing root admission, the clean seal drains ready orphans and
+returns busy if an unlinked file still has a reference. Last close can
+then reclaim the inode before the caller retries the seal.
 
 After userland retires, shutdown first releases unlinked files with no
 other references so their blocks can satisfy the final retry. It gives
@@ -486,8 +515,8 @@ One transaction image stays frozen across turns. Before touching that
 image, an arriving captured call joins the active generation. It can help
 advance the checkpoint, then retries its own operation. An arriving fsync
 must still perform the explicit sync tail. After eight checkpoints of
-others without progress, a captured call drains the next one in place and
-runs, so callers that commit without a pause cannot hold it off. A path walk
+others without progress, a captured call drains the next one and keeps
+the provider gate through cleanup, identity checks and undo setup. A path walk
 or mutation that cannot restart safely drains synchronously. Last release can leave a
 detached inode for the checkpoint finisher. Reclaiming it after the
 checkpoint counts as a new mutation and starts the next batch's age
@@ -500,9 +529,10 @@ it. The runtime completes exact scheduler tickets after releasing the
 provider and device gates. It rechecks after registration and keeps a 1 ms
 retry deadline for lost interrupts. Late polls cannot advance another
 checkpoint. The mount advances its checkpoint serial only on success.
-A late writer, including one being cancelled, counts a chunk from a
-retired generation even if a later device request failed. The failure
-still reaches sync waiters and subsequent operations.
+A write or truncate ticket records ownership independently of its byte
+count. Successful retirement survives a later device or last-close error,
+including during cancellation. Admission joiners, explicit sync waiters
+and subsequent operations still see the failure.
 
 CPU 0 advances a periodic ticket on each housekeeping pass and starts new
 age checks at most once per second. Without a submission companion the same
@@ -519,8 +549,9 @@ PREPARE and refused COMMIT leave housekeeping running.
 Group exit drains a captured write, truncate or sync before releasing its
 original references and claims. Cancellation drops an unpublished open
 slot even when the truncate itself committed. A successful pending sequential write publishes
-its resolved end offset even if the caller exits. Failure of the chunk's
-own commit leaves it out of both the count and position.
+its resolved end offset even if the caller exits. If the final batch fails, the count and position
+still include the chunk’s prefix checkpointed under cache, space or
+journal pressure. This also applies when the next page fill fails.
 
 ### Driver and SDK boundary
 
@@ -550,8 +581,8 @@ place. If a later block fails and the batch is lost, the count still
 includes the contiguous prefix overwritten through committed mappings
 inside the committed file size. It stops at the first byte that needs a
 discarded allocation or size change.
-A failed batch commit takes precedence over the allocation error. The
-description position still reflects any earlier completed chunks. An accepted
+When a batch fails, the description position includes earlier completed
+chunks and any checkpointed prefix within the current chunk. An accepted
 write can still require a later sync for durability.
 Module ABI 103 includes the changed mount options, durable report and
 filesystem layout. Rebuild the paired ObfuscationOS consumers with the

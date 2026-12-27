@@ -216,7 +216,7 @@ struct Ext4MountOptions
     Ext4TimestampPolicy timestamps{Ext4TimestampPolicy::unqualified};
     // Durable profile only. A memory manager enables write-back of file data
     // through per-node FilePageCache pages (at most `cache_pages` frames);
-    // null keeps file data write-through.
+    // Missing memory or a short journal keeps file data write-through.
     memory::MemoryManager* page_memory{nullptr};
     u32 cache_pages{1024};
     // Batching: the running transaction commits after this many mutating
@@ -350,7 +350,23 @@ private:
     };
     Result<Metadata> query_metadata_active() const;
     Result<FileBuffer> read_active(usize offset, usize count) const;
-    Status write_active(usize offset, std::span<const std::byte> data, usize* accepted = nullptr);
+
+    struct WritePrefix
+    {
+        usize accepted{}, committed{}, visible{};
+        u64 commits{};
+
+        void observe(u64 count)
+        {
+            if (commits != count)
+            {
+                committed = visible = accepted;
+                commits = count;
+            }
+        }
+    };
+
+    Status write_active(usize offset, std::span<const std::byte> data, WritePrefix* prefix = nullptr);
     Status truncate_active(usize size);
     Result<Node*> lookup_active(std::string_view child, bool retained, bool exposed);
     Result<Node*> create_active(std::string_view name, const InitialNodeAttributes& attributes, bool retained);
@@ -430,7 +446,7 @@ private:
     Status prepare_mapped(const Ext4Node* node);
     Status begin_operation(const Ext4Node* node, bool mounting = false);
     // Drop the provider gate even when a ticket keeps the batch frozen.
-    Status finish_operation(bool succeeded = true, SyncTicket* ticket = nullptr);
+    Status finish_operation(bool succeeded = true, SyncTicket* ticket = nullptr, bool keep_gate = false);
     Status drain_detached();
     void detach(Ext4Node& node);
     [[nodiscard]] bool owns(const Node& node) const;
@@ -567,6 +583,7 @@ private:
         home,
         overwrites,
         home_flush,
+        prune,
         empty_log,
         empty_flush,
         clear_recovery,
@@ -650,7 +667,7 @@ private:
         Inode& inode,
         usize offset,
         std::span<const std::byte> in,
-        usize* accepted
+        Ext4Node::WritePrefix* prefix
     );
 
     // The overwrite pass retires fresh whole pages without a second write.
@@ -671,7 +688,7 @@ private:
     Status cache_reclaim();
     Status journal_quiesce(SyncTicket* ticket = nullptr);
     void journal_abort();
-    Status journal_reserve(usize blocks);
+    Status journal_reserve(usize blocks, u32 allocations = 0);
     // Blocks freed by the batch are reusable only after it commits: commits
     // first when only they could satisfy `count` more allocations.
     Status reserve_blocks(u32 count);
@@ -707,7 +724,7 @@ private:
     Result<usize> inline_bytes(const Inode& record, std::span<std::byte> out) const;
     Result<DirectoryBlock> inline_directory_block(u32 ino, const Inode& directory, Block& out) const;
     // Converts an inline inode to an extent inode before its data changes.
-    Status inline_expand(u32 ino, Inode& record);
+    Status inline_expand(u32 ino, Inode& record, bool discard = false);
     // Reclaims the inodes Linux recorded in the orphan file (orphan_file
     // feature) and clears orphan_present.
     Status reclaim_orphan_file();
@@ -764,12 +781,12 @@ private:
     Result<u32> symlink_block(const Inode& inode) const;
     Result<FileBuffer> read_symlink(const Inode& inode, usize offset, usize count) const;
     Status zero_tail(const Inode& inode);
-    Status resize(u32 ino, Inode& inode, usize size, SyncTicket* ticket = nullptr);
+    Status resize(Ext4Node& owner, Inode& inode, usize size, SyncTicket* ticket = nullptr);
     Status destroy(u32 ino);
     Ext4Node* evict_locked();
     Ext4Node* node(u32 ino, std::string_view name);
     Metadata metadata(const Inode& inode) const;
-    Status writable(const Inode& inode) const;
+    Status writable(const Inode& inode, bool recovering = false) const;
     // A socket inode the durable writer accepts: no flags, size, blocks or
     // block map (what Linux and e2fsck expect of a special inode).
     [[nodiscard]] static bool socket_inode(const Inode& inode);

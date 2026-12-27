@@ -71,8 +71,9 @@ journalled disks to this writer. See the OS `docs/STORAGE.md`.
   `system.data` value) are read directly; an inline directory is read as one
   synthesized block (`.`, `..`, its records). The first change to an inline
   inode's data (a write, a truncate, an insert or removal in a directory, a
-  moved directory's `..`) converts it to an extent inode with one block, as
-  Linux does when data outgrows the inode: `system.data` leaves the in-inode
+  moved directory's `..`) converts it to an extent inode. Truncation to
+  zero builds an empty extent root without allocating a data block.
+  The `system.data` entry leaves the in-inode
   attribute area (other in-inode attributes keep their bytes and hashes) and
   the flag is cleared. Metadata changes (mode, owner, times, links) keep the
   inode inline. Inline symlinks are refused. The writer never creates inline
@@ -126,14 +127,18 @@ and a classic orphan link along with the tail and the first frees. Open
 unlinked files already have a link. Subsequent commits update the tree and
 allocation accounting while leaving the orphan reachable. The final step
 removes the link for a named file or retires the inode on last close.
-A captured shrink can suspend between device operations. The mount owns
+A captured shrink limits each walk to 256 frees plus tree unwind and
+yields between walks. It can also suspend between device operations. The mount owns
 the inode number and the frozen transaction until the home flush. A
 helper can then reserve the next step from the committed inode, even if
 the initiating thread is exiting.
 
 ## File data: write-back and ordering
 
-With `page_memory`, each regular file's 4 KiB pages are cached in kernel
+Write-back requires `page_memory` and space for the full page reservation
+in an empty journal, including any inline conversion. Otherwise the mount
+uses write-through and refuses shared disk mappings.
+With write-back, each regular file's 4 KiB pages are cached in kernel
 frames charged to the mount (`cache_pages`, 1024 by default). A page is filled
 from disk when it enters the cache. A failed fill evicts the file's clean
 pages, including the incomplete frame. After an I/O failure, reads return
@@ -172,10 +177,10 @@ failure reaches the shutdown coordinator. `freeze_clean()` runs in the
 shutdown seal under the BKL with every other CPU stopped, and takes the
 gate after it.
 
-A failed write-back is an I/O error: the mount is quarantined, the call that
-triggered it (a commit at the end of an operation, sync, fsync, freeze) and
-every later call fail, dirty data not yet written is lost, and the last
-committed transaction stays consistent on disk for recovery.
+A failed write-back quarantines the mount. Barriers and subsequent I/O
+fail. A counted write still reports its prefix from earlier successful
+checkpoints, including those forced by reclaim or reservations. Unwritten
+dirty data can be lost. The last committed transaction remains recoverable.
 
 ## Durability points
 
@@ -196,8 +201,8 @@ directory node: it returns only after the checked commit, checkpoint, empty
 log and final device FLUSH, so nothing it covers is written after its last
 FLUSH. A read-only durable mount and the non-journalled writer refuse it with
 EOPNOTSUPP without a write (`fs::Node::sync_persistent`: an ordinary sync is
-never turned into persistent-storage admission). `freeze_clean()` does the same once no root reference is
-held and then refuses writes. If shutdown gives up mapped data for lack of
+never turned into persistent-storage admission). `freeze_clean()` does the same once no root lease or
+detached inode reference remains and then refuses writes. If shutdown gives up mapped data for lack of
 space or an unsupported write, ext4 flushes `needs_recovery` before the
 pages are dropped. The shutdown seal leaves that flag set
 ([mapped file I/O](../modules/ext4-storage.md#mapped-file-io)). Mount replays when `needs_recovery` is set (writable mounts only;
@@ -233,7 +238,9 @@ Kept separate; none of them is physical power loss on hardware.
     `e2fsck -fyD` re-indexing, then the writer extends e2fsprogs-built indexes.
   - Foreign replay: debugfs `jo/jw/jc` transactions (checksum v3 and none, with a
     revoke) are refused read-only, replayed writable, and the replayed blocks
-    equal e2fsck's own replay.
+    equal e2fsck's own replay. A one-shot error at each recovery read
+    must preserve the log and marker, even when replay writes the primary
+    superblock. A second mount must reproduce the fault-free image.
   - Own log, independent recovery: images cut right after a commit FLUSH are
     recovered by the writer and by `e2fsck -fy`; both trees agree, both clean.
   - Power-cut matrix: every device operation of the workload is a cut point
@@ -258,8 +265,8 @@ Kept separate; none of them is physical power loss on hardware.
     again after a commit and check the tree, tail and `e2fsck -fn`. Check
     last close behind another orphan, mount cleanup, 100 victims in one
     orphan-file block, a linked orphan-file entry and short-log refusal.
-    Check linked noatime and block-mapped orphans. Shrink 9,000 scattered
-    blocks in at most two commits on the normal ring and repeat on a
+    Check noatime recovery and refusal of block-mapped orphans without writes. Shrink 9,000 scattered
+    blocks in at most 40 bounded commits on the normal ring and repeat on a
     116-block ring with smaller steps.
   - Two steady batches of 32 aligned 4 KiB appends in one initialized group
     with inline extents each issue 9 reads, 43 writes and 3 flushes. The
@@ -274,8 +281,9 @@ Kept separate; none of them is physical power loss on hardware.
     forced commit; `e2fsck -fn` clean afterwards. With one free block, a
     fifth disjoint extent fails with `no_space` when tree growth needs
     another block. The data block remains available for reuse.
-  - Clean seal: `freeze_clean()` refused while a root reference is held, then a
-    clean volume (journal start 0, no needs_recovery) and refused writes.
+  - A root reference or an open unlinked inode prevents `freeze_clean()`.
+    After last close the journal is empty, the recovery marker is clear
+    and the sealed mount refuses writes.
   - Age (D12): through the housekeeping hook, an idle batch stays staged
     before 5 s and commits after; an overwrite with nothing staged goes home;
     a failing hook is reported once and dropped.

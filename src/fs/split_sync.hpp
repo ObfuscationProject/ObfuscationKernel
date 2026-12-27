@@ -20,7 +20,8 @@ struct SyncTicket
     u64 started{};
     bool waiting{};
     bool draining{};
-    bool retry{}; // Joined before admission. The original operation still has to run.
+    bool mutation{}; // Owns the write or truncate in this generation.
+    bool retry{};    // Joined before admission. The original operation still has to run.
     // Checkpoints of others met since the call last moved data. Callers that
     // commit without a pause could pass it by for ever: at the limit it drains
     // the one it meets and is admitted in the same gate turn.
@@ -29,7 +30,7 @@ struct SyncTicket
     u64 request{};
     bool (*ready)(void*, u64, u64){};
     // A pending write already copied the input and resolved append.
-    usize offset{}, accepted{}, length{};
+    usize offset{}, accepted{}, length{}, committed{};
 
     Status poll(bool drain = false)
     {
@@ -39,6 +40,12 @@ struct SyncTicket
         if (status.code() != StatusCode::would_block)
         {
             mount = nullptr;
+            if (!status && mutation && length && committed)
+            {
+                // A failed final batch cannot revoke an earlier checkpoint.
+                accepted = committed;
+                return {};
+            }
         }
         return status;
     }
@@ -54,6 +61,8 @@ public:
         , ticket_(ticket)
         , previous_(std::exchange(current_[smp::current_cpu()], this))
     {
+        ticket_.mutation = false;
+        ticket_.length = ticket_.committed = 0;
     }
 
     ~SyncScope()

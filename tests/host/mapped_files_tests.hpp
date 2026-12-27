@@ -269,6 +269,38 @@ int main(int argc, char** argv)
     auto mount = vfs.mount_owned("/tmp", std::move(root_reference.value()));
     CHECK(mount);
     auto* root = volume.root();
+    const std::string_view mode = argc == 3 ? argv[2] : "";
+    if (mode == "short" || mode == "fits")
+    {
+        Fixture fixture;
+        auto& r = fixture.resources;
+        auto file = root->lookup_child_retained("db");
+        CHECK(file);
+        auto* db = file.value();
+        const auto mapping = native::native_mmap(r, 0, size, 3, posix::map_SHARED, 3, 0, db, 0, {}, true);
+        if (mode == "short")
+        {
+            CHECK(mapping.status().code() == StatusCode::unsupported && !native::disk::find(*db));
+        }
+        else
+        {
+            CHECK(mapping);
+            hw::Trap trap{};
+            trap.kind = hw::TrapKind::page_fault;
+            trap.fault_address = mapping.value();
+            CHECK(native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()));
+            auto* page = mock::page(r.native_space, mapping.value());
+            CHECK(page && (page->flags & hw::page_write));
+            reinterpret_cast<std::byte*>(page->physical_address)[0] = std::byte{91};
+            CHECK(native::native_msync(r, mapping.value(), size, 4));
+            CHECK(native::native_munmap(r, mapping.value(), size));
+            CHECK(db->read(0, 1).value().data[0] == std::byte{91});
+        }
+        native::release_address_space(r);
+        CHECK(db->release() && vfs.detach(mount.value()) && volume.freeze_clean());
+        CHECK(!std::fclose(device.image));
+        return 0;
+    }
     auto* node = root->create_child_retained("db", {}).value();
     CHECK(node && node->page_cache() && node->truncate(size * 2 + 7));
     CHECK(root->link("link", *node));
@@ -279,7 +311,6 @@ int main(int argc, char** argv)
     auto shared = [&](fs::Node* file, usize offset, usize length, u8 access, bool writable)
     { return native::native_mmap(r, 0, length, access, posix::map_SHARED, 3, offset, file, 0, {}, writable); };
     const auto initial = mock::used_frames();
-    const std::string_view mode = argc == 3 ? argv[2] : "";
     if (mode == "admission" || mode == "unsupported")
     {
         for (auto name : {"unwritten", "noatime"})
@@ -499,6 +530,8 @@ int main(int argc, char** argv)
             {
                 CHECK(owner.poll().code() == StatusCode::would_block);
             }
+            CHECK(!owner.waiting && !device.pending && !fs::mapped::gate.held());
+            CHECK(owner.poll().code() == StatusCode::would_block);
             CHECK(device.pending && !record(tail) && !file->dirty && file->size == size + 4);
         }
         CHECK(owner.poll(true) && !device.pending);
@@ -628,9 +661,11 @@ int main(int argc, char** argv)
         auto* other = root->create_child_retained("other", {}).value();
         const auto end = fill(*other, 0);
         CHECK(other->sync() && other->truncate(end - size));
-        // A staged free is still owned on disk. The commit releases it.
-        CHECK(root->create("dir", fs::NodeType::directory).code() == StatusCode::no_space);
-        CHECK(other->sync());
+        // The directory needs the block still owned on disk.
+        const auto commits = volume.durable_report().commits;
+        CHECK(root->create("dir", fs::NodeType::directory));
+        CHECK(volume.durable_report().commits == commits + 1);
+        CHECK(root->remove("dir", true) && other->sync());
         // The fifth extent needs a tree block too. Undo returns the data block.
         CHECK(temp->write(8 * size, {&byte, 1}).code() == StatusCode::no_space);
         CHECK(root->create("dir", fs::NodeType::directory));

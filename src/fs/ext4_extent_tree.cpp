@@ -356,6 +356,8 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep, bool capt
     {
         return Status::unsupported("ext4 extent root layout");
     }
+    // Repeated frees in one group consume no extra journal images.
+    u32 remaining = captured ? 256u : ~u32{0};
     const auto release = [&](u32 block, u32 count) -> Status
     {
         for (u32 i = 0; i < count; ++i)
@@ -365,6 +367,7 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep, bool capt
                 return status;
             }
         }
+        remaining = remaining > count ? remaining - count : 0;
         put_le32(node.data() + 28, le32(node.data() + 28) - count * sectors);
         return Status::success();
     };
@@ -375,7 +378,7 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep, bool capt
     {
         for (usize i = le16(h + 2); i-- > 0;)
         {
-            if (transaction_count_ >= limit)
+            if (!remaining || transaction_count_ >= limit)
             {
                 more = true;
                 break;
@@ -392,11 +395,15 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep, bool capt
                 const u32 retain = key < keep ? keep - key : 0;
                 u32 left = length;
                 // One extent can span more groups than the transaction can hold.
-                while (left > retain && transaction_count_ < limit)
+                while (left > retain && remaining && transaction_count_ < limit)
                 {
                     const u32 group = (start + left - 1 - first_data_) / blocks_per_group_;
                     const u32 begin = group_layout_[group].begin;
-                    const u32 first = begin > start + retain ? begin - start : retain;
+                    u32 first = begin > start + retain ? begin - start : retain;
+                    if (left - first > remaining)
+                    {
+                        first = left - remaining;
+                    }
                     if (auto status = release(start + first, left - first); !status)
                     {
                         return status;

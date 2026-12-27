@@ -14,9 +14,8 @@
 //   - when the page account is exhausted (then clean pages are evicted) and
 //     before a truncation drops pages, through the same commit.
 // A page's blocks past EOF and its holes are never written. A failed
-// write-back is an I/O error: the mount is quarantined, the triggering call and
-// every later one fail, unwritten dirty data is lost, and the last committed
-// transaction stays consistent on disk.
+// write-back quarantines the mount. A counted write still reports the
+// prefix that earlier checkpoints made durable.
 
 #include "ext4/credits.hpp"
 #include "mapped_file.hpp"
@@ -192,7 +191,7 @@ Status Ext4FileSystem::cache_write(
     Inode& inode,
     usize offset,
     std::span<const std::byte> in,
-    usize* accepted
+    Ext4Node::WritePrefix* prefix
 )
 {
     for (usize done = 0; done < in.size();)
@@ -207,11 +206,10 @@ Status Ext4FileSystem::cache_write(
         }
         // A commit here exposes nothing of this page yet: reserve room for
         // all of its allocations before the first one.
-        if (auto status = journal_reserve(ext4_detail::credits::write(page_bytes / block_size_)); !status)
-        {
-            return status;
-        }
-        if (auto status = reserve_blocks(8); !status)
+        const u32 first = static_cast<u32>(position / block_size_);
+        const u32 last = static_cast<u32>((position + length - 1) / block_size_);
+        const u32 allocations = 4 * (last - first + 1);
+        if (auto status = journal_reserve(ext4_detail::credits::write(page_bytes / block_size_), allocations); !status)
         {
             return status;
         }
@@ -220,8 +218,6 @@ Status Ext4FileSystem::cache_write(
         {
             return frame.status();
         }
-        const u32 first = static_cast<u32>((position) / block_size_);
-        const u32 last = static_cast<u32>((position + length - 1) / block_size_);
         for (u32 logical = first; logical <= last; ++logical)
         {
             auto mapped = map(inode, logical, ino);
@@ -272,9 +268,10 @@ Status Ext4FileSystem::cache_write(
         }
         // This page is part of the batch now; only later pages can be undone.
         undo_checkpoint();
-        if (accepted)
+        if (prefix)
         {
-            *accepted = done;
+            prefix->observe(report_.commits);
+            prefix->accepted = done;
         }
         if (mapped::operations)
         {

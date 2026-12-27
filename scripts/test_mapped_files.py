@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
-from test_ext4_durable import BASE, ROOT, SOURCES, debugfs, fsck_clean, mkfs, run
+from test_ext4_durable import BASE, ROOT, SOURCES, debugfs, fsck_clean, mkfs, run, shorten_log
 
 
 def needs_recovery(image):
@@ -32,6 +32,15 @@ def main():
                         '-DOK_ENABLE_TEST_POINTS', '-DOK_HOSTED_EXT4_MAPPINGS', '-DOK_HOSTED_LOCK_MODEL',
                         *([] if args.eager else ['-DOK_NATIVE_COW_FORK']),
                         '-I', ROOT / 'include', *(ROOT / source for source in sources), '-o', binary], check=True)
+        for ring in (116, 123, 124):
+            image = work / f'ring-{ring}.img'
+            mkfs(image, 1024, BASE, '32M')
+            debugfs(image, 'write /dev/null db', write=True)
+            debugfs(image, 'sif /db size 4096', write=True)
+            shorten_log(image, ring)
+            subprocess.run([binary, image, 'fits' if ring == 124 else 'short'], check=True)
+            fsck_clean(image, f'mapped ring/{ring}')
+        print('PASS shared mapping admission and msync at the journal boundary', flush=True)
         for block_size in (1024, 2048, 4096):
             image = work / f'mapped-{block_size}.img'
             mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
