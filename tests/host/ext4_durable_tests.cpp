@@ -700,7 +700,7 @@ void append_batch(const char* path)
             disk.writes() - writes,
             disk.flushes() - flushes
         );
-        CHECK(disk.reads() - reads == 71);
+        CHECK(disk.reads() - reads == 9);
         CHECK(disk.writes() - writes == 75);
         CHECK(disk.flushes() - flushes == 3);
     }

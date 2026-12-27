@@ -984,11 +984,13 @@ Status Ext4FileSystem::journal_commit(SyncTicket* ticket, bool quiesce)
     {
         return fail(Status::io_error("ext4 durable transaction cannot commit"));
     }
+    Block payload{};
     // Ordered mode: the data of blocks this batch allocated reaches its home
     // before the commit exposing it; overwrites follow the commit.
     if (write_back())
     {
-        if (auto status = cache_writeback_all(true); !status)
+        HomeBitmap home{payload};
+        if (auto status = cache_writeback_all(&home); !status)
         {
             return fail(status);
         }
@@ -1038,7 +1040,7 @@ Status Ext4FileSystem::journal_commit(SyncTicket* ticket, bool quiesce)
     }
     const u32 sequence = journal_.sequence;
     const auto next = [&](u32 position) { return position + 1 == journal_.last ? journal_.first : position + 1; };
-    Block block{}, payload{};
+    Block block{};
     // The journal superblock names this transaction as the log start.
     if (auto status = journal_read(0, block); !status)
     {

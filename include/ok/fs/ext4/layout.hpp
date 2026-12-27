@@ -606,11 +606,19 @@ private:
         std::span<const std::byte> in,
         usize* accepted
     );
+
     // fresh_only: write just the blocks allocated by the running batch and
     // keep the pages dirty (before a commit); otherwise write and clean all.
-    Status cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, bool fresh_only = false);
-    Status cache_writeback_all(bool fresh_only = false);
-    Result<bool> allocated_in_batch(u32 block);
+    struct HomeBitmap
+    {
+        Block& data;
+        u32 group{~u32{0}};
+        bool uninitialized{};
+    };
+
+    Status cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, HomeBitmap* ordered);
+    Status cache_writeback_all(HomeBitmap* ordered = nullptr);
+    Result<bool> allocated_in_batch(u32 block, HomeBitmap& home);
     // Commits a staged batch (which orders the data), else writes pages home.
     Status data_flush();
     Status cache_truncate(Ext4Node& node, u32 ino, const Inode& inode, usize size);

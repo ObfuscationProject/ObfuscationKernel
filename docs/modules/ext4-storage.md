@@ -31,6 +31,12 @@ After a free, candidates in staged bitmaps still require the home descriptor
 and, for initialized groups, the home bitmap. Undo restores staging and can
 only overcount frees. Whole-batch abort discards staging with the count.
 
+Ordered write-back tests freshness against home ownership. It borrows the
+journal payload buffer for the last group's home descriptor flag and bitmap.
+The provider gate excludes mutations and checkpoint writes have yet to start,
+so the home image stays fixed. A group change replaces the snapshot. Return
+or error ends its lifetime before the journal uses the buffer.
+
 ## Supported on-disk format (legacy profile)
 
 The initial writer deliberately supports a bounded, non-journalled ext4 subset:
