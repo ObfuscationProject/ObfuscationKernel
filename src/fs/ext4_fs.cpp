@@ -2239,7 +2239,7 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
                 return base + bit;
             }
         }
-        return Status::no_memory("ext4 allocation exhausted");
+        return Status::no_space("ext4 allocation exhausted");
     }
     for (u32 group = 0; group < groups_; ++group)
     {
@@ -2707,8 +2707,7 @@ Status Ext4FileSystem::zero_tail(const Inode& node)
     {
         return Status::success();
     }
-    // The zeros land in place: a shrink still staged in the batch must be on
-    // disk first, or they would appear inside the old, committed end.
+    // Commit earlier writes before reading and clearing the gap in place.
     if (durable() && transaction_count_)
     {
         if (auto status = data_flush(); !status)
@@ -2787,9 +2786,6 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
     }
     if (size < old && durable())
     {
-        // The bytes past the new end of a partial block stay on disk: zeroing
-        // them now would be an ordered data write visible under the old size
-        // if the transaction never commits. Every extension zeroes them first.
         const auto keep = static_cast<u32>((static_cast<u64>(size) + block_size_ - 1) / block_size_);
         if (auto status = extent_truncate(ino, node, keep); !status)
         {
@@ -2829,33 +2825,45 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
             }
         }
         w16(header + 2, count);
-        if (size % block_size_)
+    }
+    bool staged_tail = false;
+    if (size < old && size % block_size_)
+    {
+        auto block = map(node, static_cast<u32>(size / block_size_), ino);
+        if (!block)
         {
-            auto block = map(node, static_cast<u32>(size / block_size_));
-            if (!block)
+            return block.status();
+        }
+        if (block.value())
+        {
+            if (transaction_slot(block.value()) < transaction_count_)
             {
-                return block.status();
+                return io_status(corrupt());
             }
-            if (block.value())
+            Block data{};
+            if (auto status = read_block(block.value(), data); !status.ok())
             {
-                Block data{};
-                if (auto status = read_block(block.value(), data); !status.ok())
-                {
-                    return status;
-                }
-                for (usize i = size % block_size_; i < block_size_; ++i)
-                {
-                    data[i] = std::byte{0};
-                }
-                if (auto status = write_block(block.value(), data); !status.ok())
-                {
-                    return status;
-                }
+                return status;
             }
+            for (usize i = size % block_size_; i < block_size_; ++i)
+            {
+                data[i] = std::byte{0};
+            }
+            // Journal the tail with the shrink so the old size never exposes zeros.
+            if (auto status = write_block(block.value(), data); !status.ok())
+            {
+                return status;
+            }
+            staged_tail = durable();
         }
     }
     w32(node.data() + 4, static_cast<u32>(size));
-    return save_inode(ino, node);
+    if (auto status = save_inode(ino, node); !status)
+    {
+        return status;
+    }
+    // Retire the staged block before a later append can overwrite it.
+    return staged_tail ? journal_commit() : Status::success();
 }
 
 Status Ext4FileSystem::destroy(u32 ino)
@@ -3378,9 +3386,7 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
             auto allocation = fs_->allocate(false);
             if (!allocation)
             {
-                return allocation.status().code() == StatusCode::no_memory
-                           ? Status::no_space(allocation.status().message())
-                           : allocation.status();
+                return allocation.status();
             }
             physical = allocation.value();
             if (auto status = fs_->extent_insert(ino_, node, logical, physical); !status.ok())

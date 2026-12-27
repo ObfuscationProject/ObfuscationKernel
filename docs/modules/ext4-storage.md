@@ -45,11 +45,18 @@ again. Dirtying a page clears its submission flag. An ordered I/O error
 quarantines the mount before commit. Overwrites still wait for commit and
 1 and 2 KiB filesystems retain both passes because one page can mix owners.
 
+When a shrink ends inside a mapped block, the writer journals the block
+with its discarded tail zeroed alongside the shorter inode and checkpoints
+both before returning. Recovery keeps the old contents or the shorter file
+with a cleared tail. A later append at EOF can expose zeros before its
+overwrite reaches home. Ordinary appends keep their existing batching.
+
 Durable block allocation starts just past the last allocation, skips full
 bitmap bytes and wraps through the skipped prefix before reporting no space.
 The hint conveys no ownership. Frees and undo may leave it stale. Every
 candidate still needs a clear bit, a valid data address and the same
-committed-owner check.
+committed-owner check. Exhausting the volume returns `no_space` for both
+file data and the blocks needed to grow or split the extent tree.
 
 An initialized inline extent can grow in place when the logical and
 physical blocks are contiguous and the resulting length fits the 32,768

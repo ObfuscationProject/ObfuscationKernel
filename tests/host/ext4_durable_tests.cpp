@@ -746,6 +746,23 @@ void append_batch(const char* path)
     write_all(*stream.node, block, contents);
     CHECK_OK(filesystem.sync());
     CHECK(sector_of_last_append() == start + block / 512);
+    write_all(*stream.node, 2 * block, "x");
+    CHECK_OK(filesystem.sync());
+    const auto reads = disk.reads(), writes = disk.writes(), flushes = disk.flushes();
+    for (usize i = 0; i < 32; ++i)
+    {
+        auto result = stream->append(bytes("y"));
+        CHECK(result && result.value() == 2 * block + 1 + i);
+    }
+    std::printf(
+        "append 32 bytes: %zu reads, %zu writes, %zu flushes\n",
+        disk.reads() - reads,
+        disk.writes() - writes,
+        disk.flushes() - flushes
+    );
+    CHECK(disk.reads() - reads == 5);
+    CHECK(disk.writes() - writes == 7);
+    CHECK(disk.flushes() - flushes == 4);
     save(path, disk.image());
 }
 
@@ -955,6 +972,17 @@ std::vector<std::function<void(fs::Ext4FileSystem&)>> mixed_steps(u32 b)
     steps.push_back([b](fs::Ext4FileSystem& f) { CHECK_OK(find(*f.root(), "stream")->truncate(b)); });
     steps.push_back([b](fs::Ext4FileSystem& f)
                     { CHECK_OK(find(*f.root(), "victim")->write(0, bytes(pattern(b, 9)))); });
+    steps.push_back([](fs::Ext4FileSystem& f) { CHECK_OK(f.sync()); });
+    steps.push_back([b](fs::Ext4FileSystem& f) { CHECK_OK(find(*f.root(), "victim")->truncate(b / 2 - 1)); });
+    steps.push_back([](fs::Ext4FileSystem& f) { CHECK_OK(f.sync()); });
+    // Append zeros so even the cut before overwrite must match the final bytes.
+    steps.push_back(
+        [b](fs::Ext4FileSystem& f)
+        {
+            auto result = find(*f.root(), "victim")->append(bytes(std::string(b / 2, '\0')));
+            CHECK(result && result.value() == b / 2 - 1);
+        }
+    );
     steps.push_back([](fs::Ext4FileSystem& f) { CHECK_OK(f.sync()); });
     return steps;
 }
@@ -1880,6 +1908,13 @@ int main(int argc, char** argv)
         auto big = make(*root, "big");
         usize written = 0;
         const auto chunk = pattern(block_size, 3);
+        auto sparse = make(*root, "sparse");
+        for (usize i = 0; i < 4; ++i)
+        {
+            write_all(*sparse.node, 2 * i * block_size, chunk);
+        }
+        auto reserve = make(*root, "reserve");
+        write_all(*reserve.node, 0, chunk);
         Status failure{};
         for (;;)
         {
@@ -1895,6 +1930,16 @@ int main(int argc, char** argv)
         CHECK(big->metadata().size == written);
         CHECK(!root->create_symlink("name-too-big", std::string(block_size - 1, 'x'), 0, 0));
         CHECK(!root->create_child("before", {fs::NodeType::regular, 0644, 0, 0}));
+        // The fifth extent needs both the last data block and a new tree block.
+        CHECK_OK(reserve->truncate(0));
+        CHECK_OK(filesystem.sync());
+        const auto stats = root->filesystem_statistics();
+        CHECK(stats && stats.value().free_blocks == 1);
+        usize offset = 8 * block_size;
+        auto result = sparse->write_some(offset, bytes(chunk), false);
+        CHECK(!result && result.status().code() == StatusCode::no_space);
+        CHECK(sparse->metadata().size == 7 * block_size);
+        write_all(*reserve.node, 0, chunk);
         CHECK_OK(big->truncate(written / 2));
         {
             auto after = make(*root, "after");

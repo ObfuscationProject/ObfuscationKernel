@@ -111,10 +111,11 @@ image is dropped so it never reaches the home block again. Revoke records are
 never needed for this writer's own log. When only blocks freed by the batch
 could satisfy an allocation, the batch commits first. Long writes commit their
 prefix at a page or block boundary instead of overflowing the transaction.
-Truncation leaves the bytes past a new end inside a partial block in place
-(zeroing them would be a data write visible under the old size); an extension
-zeroes them first, after committing a staged batch, so the zeros never land
-inside a shrink that is not yet on disk.
+When a shrink retains part of a mapped block, the writer zeros the discarded
+bytes in a journal image of that block and commits it with the shorter inode.
+This keeps the old bytes intact until commit. The checkpoint completes before
+another write can reuse the block, so an append at the new end needs no
+extra I/O. A hole at the new end needs no block.
 
 ## File data: write-back and ordering
 
@@ -215,14 +216,19 @@ Kept separate; none of them is physical power loss on hardware.
     by an extension past the partial block. A second batched trace fills a
     nearly full volume with a stream of appends, an overwrite and a truncate,
     exercises ENOSPC, undo and reuse, and checks every surviving image after
-    replay against the reference tree and with `e2fsck -fn`.
+    replay against the reference tree and with `e2fsck -fn`. It also syncs
+    an unaligned shrink and appends zeros at exactly that end. Even a cut
+    between the append commit and overwrite must hide the discarded bytes.
   - Two steady batches of 32 aligned 4 KiB appends in one initialized group
     with inline extents each issue 9 reads, 43 writes and 3 flushes. The
     recorder checks each data address and injects an ordered write failure
-    in a separate transaction to check quarantine.
+    in a separate transaction to check quarantine. After sync, 32 one-byte
+    appends within a cached block issue 5 reads, 7 writes and 4 flushes.
   - ENOSPC inside a batch: the failing write is undone, the batch's earlier
     operations and completed pages stay, freed blocks become reusable after a
-    forced commit; `e2fsck -fn` clean afterwards.
+    forced commit; `e2fsck -fn` clean afterwards. With one free block, a
+    fifth disjoint extent fails with `no_space` when tree growth needs
+    another block. The data block remains available for reuse.
   - Clean seal: `freeze_clean()` refused while a root reference is held, then a
     clean volume (journal start 0, no needs_recovery) and refused writes.
   - Age (D12): through the housekeeping hook, an idle batch stays staged

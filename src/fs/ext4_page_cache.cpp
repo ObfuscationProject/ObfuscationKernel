@@ -213,9 +213,7 @@ Status Ext4FileSystem::cache_write(
             auto allocation = allocate(false);
             if (!allocation)
             {
-                return allocation.status().code() == StatusCode::no_memory
-                           ? Status::no_space(allocation.status().message())
-                           : allocation.status();
+                return allocation.status();
             }
             if (auto status = extent_insert(ino, inode, logical, allocation.value()); !status.ok())
             {
