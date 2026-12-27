@@ -326,6 +326,10 @@ All providers read and change shared open-description reference counts
 under `ofd_table`. A pin keeps the description alive across slot replacement.
 It does not serialize count reads. Retained POSIX and PTY operations use
 `referenced_description` before taking the pipe or terminal lock.
+File open finishes the pending description under `ofd_table` before
+publishing the descriptor. It preserves the existing references and
+provider holds. A failed first retain discards the unused entry under
+the same lock.
 TCP open rollback checks ownership and the zero count in the same hold
 before discarding an unpublished description.
 

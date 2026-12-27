@@ -1159,6 +1159,25 @@ void SchedulerState::unclaim_pipe(u16 pipe)
     }
 }
 
+Status SchedulerState::finish_file_description(u16 id, const OpenFileDescription& file)
+{
+    const OfdGuard table(ofd_table_);
+    auto* open = open_description(id);
+    if (!open || !open->references || open->reservation || !file.node || open->node != file.node)
+    {
+        return Status::bad_descriptor("pending file description lost its node");
+    }
+    // Keep the canonical counts and the provider holds acquired during open.
+    open->readable = file.readable;
+    open->writable = file.writable;
+    open->large_file = file.large_file;
+    open->flags = file.flags;
+    open->mount_id = file.mount_id;
+    open->control = file.control;
+    open->path = file.path;
+    return {};
+}
+
 void SchedulerState::discard_description(u16 id)
 {
     static_cast<void>(discard_description(id, {}));

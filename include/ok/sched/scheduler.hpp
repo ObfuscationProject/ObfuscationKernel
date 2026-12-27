@@ -1173,6 +1173,8 @@ public:
 
     [[nodiscard]] OpenTablesUsage open_tables_usage() const;
     Result<u16> allocate_description(OpenFileDescription description);
+    // Finish an open after the pending description has acquired its node.
+    Status finish_file_description(u16 id, const OpenFileDescription& file);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
     // A failed publication may already have released and recycled the slot.

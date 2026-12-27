@@ -150,7 +150,7 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     auto* reserved = scheduler_->open_description(description.value());
     if (auto status = scheduler_->retain_description(description.value()); !status.ok())
     {
-        *reserved = {};
+        scheduler_->discard_description(description.value());
         return status;
     }
     PendingDescription pending(*scheduler_, description.value());
@@ -330,22 +330,19 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     }
 
     FileDescriptor entry{};
-    entry.references = 1;
-    entry.used = true;
     entry.readable = is_readable(flags);
     entry.writable = is_writable(flags);
     entry.large_file = max_regular_size > 0x7fff'ffffu;
     entry.flags = flags & ~(o_CLOEXEC | o_NOCTTY);
-    // Append changes each write's destination, never the initial read position.
-    // write() obtains the current EOF immediately before every append write.
-    entry.offset = 0;
     entry.node = node;
     entry.mount_id = mount_id;
     entry.control = control; // A cpu_online write goes to the hotplug service.
-    entry.module_file = module_file;
     // Diagnostic only: identity is carried by the retained node and mount.
     static_cast<void>(entry.path.assign(path));
-    *reserved = entry;
+    if (auto status = scheduler_->finish_file_description(description.value(), entry); !status)
+    {
+        return status;
+    }
     const auto number = fd.fd();
     if (auto status = fd.publish(description.value(), (flags & o_CLOEXEC) != 0); !status.ok())
     {
