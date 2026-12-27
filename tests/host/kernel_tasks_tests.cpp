@@ -1115,10 +1115,11 @@ void delayed_lifetime()
     struct Chain
     {
         ModuleWorkQueue* queue;
+        ModuleWorkQueue* open;
         DelayedWork* later;
         WorkItem next{};
         unsigned calls{};
-    } chain{queue, &later};
+    } chain{queue, make_queue(WorkQueueKind::ordered, 1), &later};
 
     WorkItem head{};
     head.data = chain.next.data = &chain;
@@ -1127,6 +1128,11 @@ void delayed_lifetime()
         auto& run = *static_cast<Chain*>(item->data);
         tasks.yield(); // The stop is waiting by now.
         CHECK(!tasks.queue_delayed(*run.queue, *run.later, 1, 3));
+        // Pending elsewhere, it stays there with its deadline.
+        CHECK(tasks.queue_delayed(*run.open, *run.later, wait_forever, 3));
+        CHECK(!tasks.modify_delayed(*run.queue, *run.later, 1, 3));
+        CHECK(run.later->target == run.open && run.later->timer.deadline == wait_forever);
+        CHECK(tasks.cancel_delayed(*run.later));
         CHECK(tasks.queue_work(*run.queue, run.next));
         CHECK(tasks.stop_work_queue(*run.queue).code() == StatusCode::invalid_argument);
         ++run.calls;
@@ -1134,6 +1140,7 @@ void delayed_lifetime()
     chain.next.function = [](WorkItem* item) { ++static_cast<Chain*>(item->data)->calls; };
     CHECK(tasks.queue_work(*queue, head));
     destroy_queue(queue);
+    destroy_queue(chain.open);
     CHECK(chain.calls == 2 && later.work.state == WorkState::idle && tasks.armed_timers(3) == 0);
 
     // Nothing left of a queue that is gone.

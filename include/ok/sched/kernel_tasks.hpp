@@ -1164,16 +1164,17 @@ public:
     }
 
     // Re-arms pending delayed work for a new delay, or queues it like
-    // queue_delayed. True when it was pending before.
+    // queue_delayed. True when it was pending before; false also when `queue`
+    // takes nothing, and the item stays as it was.
     bool modify_delayed(ModuleWorkQueue& queue, DelayedWork& work, u64 delay_ns, u8 owner)
     {
         WorkQueueGuard guard(work_lock_);
-        const bool was = work.work.state == WorkState::pending;
-        if (admits(queue, work.work, delay_ns != 0))
+        if (!admits(queue, work.work, delay_ns != 0))
         {
-            static_cast<void>(remove_pending(work.work, &work));
-            submit_delayed(queue, work, delay_ns, owner);
+            return false;
         }
+        const bool was = remove_pending(work.work, &work);
+        submit_delayed(queue, work, delay_ns, owner);
         return was;
     }
 
