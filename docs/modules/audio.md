@@ -76,8 +76,8 @@ returns EPIPE and requires recovery.
 A refill must preserve exhaustion racing the poll and publication. Check
 through publication even without hardware XRUN support. Return
 `Status::broken_pipe()` without accepting data on a missed refill, or
-latch a current-epoch `Outcome::missed_refill` for the next reap and repost if driven.
-Never clear that indication on submit. Base the decision on
+latch a current-epoch `Outcome::missed_refill` for the next reap and repost
+if driven. Never clear that indication on submit. Base the decision on
 published progress. A pending terminal error takes precedence.
 
 After configure the service samples `position().completed` as a baseline.
@@ -93,7 +93,8 @@ reads after observing progress, validate descriptor identity, lengths and
 status, and recycle event buffers. Synchronize interrupts before reset and
 keep DMA charged and listed for shutdown until acknowledged reset. Never
 free or reuse that allocation while reset is uncertain. A failed
-control call retires the output even if reset succeeds. Downstream latency and an audible tail may remain.
+control call retires the output even if reset succeeds. Downstream latency
+and an audible tail may remain.
 
 ## Stream model
 
@@ -186,14 +187,20 @@ state changes, POLLERR signals recovery and POLLHUP signals revoked opens
 or device loss. Loss also sets POLLERR. Read status with GET_STATUS.
 The runtime registers channels before rechecking. The node publishes a
 32-bit mask, pins each file gaining readiness and wakes it outside the gate.
-Each new pending status generation also causes one wake, even while POLLIN
-stays set. Edge-triggered clients can observe the end of a drain racing a
-status copy. Polling the same generation causes no further status wakes.
+Each new pending status generation requests a wake even while POLLIN stays
+set. Changes coalesce until the node takes the wake off the list.
+Edge-triggered clients can observe the end of a drain racing a status
+copy. Polling the same generation causes no further status wakes.
 No user copy, driver lock or 64-bit atomic is needed in poll.
-The node reserves one record per possible kernel file and a stack period
-per write. The hosted node test includes lock diagnostics, copy faults,
-completion racing registration, last close during a wake and random file
-lifetimes.
+The node charges the kernel heap for one record (at most 64 bytes) per
+live open and one temporary period per in-flight write (one 4 KiB page).
+Open or write can fail with ENOMEM before publication. Last put frees the
+record. Each write frees its scratch space even after a failed copy.
+The pinned records link pending wakes, so neither the file capacity nor
+the period size determines the kernel stack frame. Without an open there
+is no node heap charge. The hosted node test includes lock diagnostics,
+copy faults, completion racing registration, last close during a wake and
+random file lifetimes.
 
 ## Runtime
 

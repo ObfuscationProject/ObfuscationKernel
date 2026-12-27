@@ -1,12 +1,14 @@
 #include "ok/audio/node.hpp"
 
 #include "ok/audio/service.hpp"
+#include "ok/core/module_loader.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/smp/gate.hpp"
 #include "ok/syscall/linux.hpp"
 #include "ok/uapi/audio.h"
 #include "ok/uapi/syscall.h"
 
+#include <new>
 #include <type_traits>
 
 namespace ok::audio
@@ -29,15 +31,24 @@ static_assert(
 using Gate = smp::ServingGate<smp::LockRank::audio>;
 constinit Gate gate{};
 
+memory::ModuleMemory& heap()
+{
+    return native_module_loader().module_memory();
+}
+
+// Only the current lease holder receives status edges.
+constinit u64 acknowledged{}, notified{};
+
 struct Open
 {
     ModuleFile* file{};
     Open* next{};
+    Open* wake_next{};
     const void* space{};
     u32 pid{}, euid{};
-    u64 session{}, acknowledged{}, notified{};
+    u64 session{};
     bool retired{};
-    std::atomic<u32> ready{};
+    std::atomic<u32> ready{}, waking{};
 
     [[nodiscard]] bool caller(const ModuleCall& call) const
     {
@@ -70,8 +81,7 @@ struct Open
     }
 };
 
-// Each live kernel file can consume at most one record. Last put unlinks it.
-constinit std::array<Open, fs::ModuleFileTable::kernel_file_capacity> records{};
+static_assert(sizeof(Open) <= 64);
 constinit Open* opens{};
 // Start requires fresh writes by the current owner.
 constinit u32 writer_tid{};
@@ -85,8 +95,7 @@ Open& opened(ModuleFile& file)
 // reference spanning the unlocked wake even if the last descriptor closes.
 void publish_and_leave()
 {
-    std::array<ModuleFile*, records.size()> wakes;
-    usize count = 0;
+    Open* wakes{};
     const bool pending = playback().state() == State::running && playback().writable();
     if (!pending && refill_tid.load(std::memory_order_relaxed))
     {
@@ -97,7 +106,7 @@ void publish_and_leave()
         const auto mask = entry->mask();
         const auto old = entry->ready.load(std::memory_order_relaxed);
         // EPOLLET uses the wake sequence even if POLLIN stays set across a status copy.
-        const bool changed = (mask & module_poll_in) && entry->notified != playback().changes();
+        const bool changed = (mask & module_poll_in) && notified != playback().changes();
         if (mask != old || changed)
         {
             if (pending && ((mask & ~old) & module_poll_out))
@@ -105,18 +114,28 @@ void publish_and_leave()
                 refill_tid.store(writer_tid, std::memory_order_relaxed);
             }
             entry->ready.store(mask, std::memory_order_release);
-            if (((mask & ~old) || changed) && fs::kernel_module_files.reference(entry->file))
+            if (changed)
             {
-                entry->notified = playback().changes();
-                wakes[count++] = entry->file;
+                notified = playback().changes();
+            }
+            if (((mask & ~old) || changed) && !entry->waking.exchange(1, std::memory_order_acq_rel)
+                && fs::kernel_module_files.reference(entry->file))
+            {
+                entry->wake_next = wakes;
+                wakes = entry;
             }
         }
     }
     gate.leave();
-    for (usize i = 0; i < count; ++i)
+    while (wakes)
     {
-        native_module_file_wake(wakes[i]);
-        static_cast<void>(fs::kernel_module_files.put(wakes[i]));
+        auto* entry = wakes;
+        wakes = entry->wake_next;
+        auto* file = entry->file;
+        // Pick up coalesced changes. A later edge takes a fresh pin.
+        entry->waking.exchange(0, std::memory_order_acq_rel);
+        native_module_file_wake(file);
+        static_cast<void>(fs::kernel_module_files.put(file));
     }
 }
 
@@ -237,7 +256,18 @@ Status acquire(Open& open, const ModuleCall& call, uptr address, ok_audio_lease&
     {
         return status;
     }
-    return run([&] { return open.hung_up() ? Status::no_device() : s.acquire(candidate, lease.session); });
+    return run(
+        [&]
+        {
+            const auto before = s.changes();
+            auto status = open.hung_up() ? Status::no_device() : s.acquire(candidate, lease.session);
+            if (status && s.changes() != before)
+            {
+                acknowledged = notified = before;
+            }
+            return status;
+        }
+    );
 }
 
 Status snapshot(Open& open, const ModuleCall& call, uptr address)
@@ -290,7 +320,7 @@ Status snapshot(Open& open, const ModuleCall& call, uptr address)
         {
             if (changes == s.changes())
             {
-                open.acknowledged = changes;
+                acknowledged = changes;
             }
             return Status::success();
         }
@@ -423,25 +453,21 @@ public:
         {
             return Status::no_device();
         }
-        for (auto& entry : records)
+        auto storage = heap().allocate(memory::kernel_memory_slot, sizeof(Open), memory::AllocationContext::kernel);
+        if (!storage)
         {
-            if (!entry.file)
-            {
-                entry.file = &file;
-                entry.space = call.space;
-                entry.pid = call.pid;
-                entry.euid = call.euid;
-                entry.retired = false;
-                entry.session = playback().session();
-                entry.acknowledged = entry.notified = playback().changes();
-                entry.ready.store(0, std::memory_order_relaxed);
-                entry.next = opens;
-                opens = &entry;
-                file.private_data = &entry;
-                return {};
-            }
+            return Status::no_memory("playback open");
         }
-        return Status::system_file_limit();
+        auto* entry = new (storage.value()) Open{};
+        entry->file = &file;
+        entry->space = call.space;
+        entry->pid = call.pid;
+        entry->euid = call.euid;
+        entry->session = playback().session();
+        entry->next = opens;
+        opens = entry;
+        file.private_data = entry;
+        return {};
     }
 
     void release(ModuleFile& file) override
@@ -456,11 +482,16 @@ public:
                     link = &(*link)->next;
                 }
                 *link = entry.next;
-                entry.file = nullptr;
+                file.private_data = nullptr;
                 auto& s = playback();
                 return s.owner().file == &file ? s.release(s.owner()) : Status::success();
             }
         ));
+        if (!file.private_data)
+        {
+            entry.~Open();
+            static_cast<void>(heap().free(memory::kernel_memory_slot, &entry, sizeof(Open)));
+        }
     }
 
     i64 ioctl(ModuleFile& file, const ModuleCall& call, u32 command, uptr argument) override
@@ -499,22 +530,28 @@ public:
             }
             epoch = s.epoch();
         }
-        std::array<std::byte, period_bytes> pcm;
-        if (auto status = native_module_copy_from_user(call, pcm.data(), address, count); !status)
+        // Copies may overlap, including across lease replacement.
+        auto pcm = heap().allocate(memory::kernel_memory_slot, period_bytes, memory::AllocationContext::kernel);
+        if (!pcm)
         {
-            return result(status);
+            return -OK_ENOMEM;
         }
-        const auto status = run(
-            [&]
-            {
-                auto submitted = s.write(owner, epoch, pcm);
-                if (submitted)
+        auto status = native_module_copy_from_user(call, pcm.value(), address, count);
+        if (status)
+        {
+            status = run(
+                [&]
                 {
-                    writer_tid = call.tid;
+                    auto submitted = s.write(owner, epoch, {static_cast<const std::byte*>(pcm.value()), period_bytes});
+                    if (submitted)
+                    {
+                        writer_tid = call.tid;
+                    }
+                    return submitted;
                 }
-                return submitted;
-            }
-        );
+            );
+        }
+        static_cast<void>(heap().free(memory::kernel_memory_slot, pcm.value(), period_bytes));
         return status ? static_cast<i64>(count) : result(status);
     }
 

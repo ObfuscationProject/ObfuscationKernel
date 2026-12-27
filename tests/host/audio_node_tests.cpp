@@ -2,6 +2,7 @@
 #include "../kernel/model/audio.hpp"
 #include "hosted_race.hpp"
 #include "ok/audio/node.hpp"
+#include "ok/core/module_loader.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/smp/gate.hpp"
 #include "ok/uapi/audio.h"
@@ -147,6 +148,69 @@ struct Fixture
         output = nullptr;
     }
 };
+
+void storage()
+{
+    auto& heap = native_module_loader().module_memory();
+    constexpr auto slot = memory::kernel_memory_slot;
+    assert(!files.open_node(index_of_node, OK_O_WRONLY, mixer) && !files.statistics().files);
+    constexpr usize pages = 32;
+    alignas(65536) static std::byte ram[pages * 4096];
+    static memory::FrameMetadataStorage<pages> metadata;
+    static memory::FrameAllocator frames;
+    static memory::SlabAllocator slab;
+    const memory::MemoryRegion region{reinterpret_cast<uptr>(ram), sizeof(ram), memory::RegionType::usable};
+    assert(frames.initialize({&region, 1}, 4096, metadata.bytes) && slab.initialize(frames, 16, 0));
+    assert(heap.bind(frames, &slab, 0) && heap.clean(slot));
+    Fixture f;
+    {
+        std::array<sched::ModuleFileHandle, fs::ModuleFileTable::kernel_file_capacity> handles;
+        for (auto& handle : handles)
+        {
+            auto file = files.open_node(index_of_node, OK_O_WRONLY, mixer);
+            assert(file);
+            handle = file.value();
+        }
+        assert(heap.usage(slot).heap_objects == handles.size());
+        auto before = wakes.load();
+        revoke();
+        assert(wakes == before + handles.size());
+        for (auto handle : handles)
+        {
+            assert(files.put(handle));
+        }
+    }
+    assert(heap.clean(slot));
+    File control(root, 0);
+    assert(!control.session(2, 1));
+    File a;
+    auto lease = a.acquire(2);
+    a.prepare(lease);
+    const auto bytes = heap.usage(slot).heap_bytes;
+    std::array<void*, pages> pressure{};
+    for (auto& address : pressure)
+    {
+        auto page = heap.allocate(slot, period_bytes, memory::AllocationContext::kernel);
+        if (!page)
+        {
+            break;
+        }
+        address = page.value();
+    }
+    assert(a.write() == -OK_ENOMEM && !f.device.depth);
+    for (auto* address : pressure)
+    {
+        if (address)
+        {
+            assert(heap.free(slot, address, period_bytes));
+        }
+    }
+    during_load = [&] { assert(heap.usage(slot).heap_bytes == bytes + 4096); };
+    assert(a.write() == period_bytes && heap.usage(slot).heap_bytes == bytes);
+    bad_read = true;
+    assert(a.write() == -OK_EFAULT && heap.usage(slot).heap_bytes == bytes);
+    bad_read = false;
+}
 
 void admission_fence()
 {
@@ -519,6 +583,12 @@ void random_model()
 
 namespace ok
 {
+NativeModuleLoader& native_module_loader()
+{
+    static NativeModuleLoader loader;
+    return loader;
+}
+
 audio::Service& audio::playback()
 {
     return *output;
@@ -572,11 +642,13 @@ int main()
     assert(empty.attach(device, "fake") && start_service());
     index_of_node = *files.find_node(-1, "audio0");
     assert(files.node(index_of_node).mode == 0600);
+    storage();
     admission_fence();
     contracts();
     stop_lower_bound();
     race();
     random_model();
     assert(!test::lock_violations());
+    assert(native_module_loader().module_memory().clean(memory::kernel_memory_slot));
     std::puts("PASS audio node, copy faults, poll race, revocation and random file lifecycle");
 }

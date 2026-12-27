@@ -29,9 +29,13 @@ def main():
                             f"-DOK_AUDIO_BIG_ENDIAN={big}", "tests/host/audio_driver_compile.cpp"],
                            cwd=root, check=True)
         print("PASS audio C layout and hosted driver declarations for ten profiles", flush=True)
-        run("service", "tests/host/audio_tests.cpp", "src/core/audio_attach.cpp", "src/audio/node.cpp", "src/syscall/linux.cpp",
+        memory = ["src/memory/module_memory.cpp", "src/memory/slab.cpp", "src/memory/memory.cpp"]
+        node = Path(directory) / "node.o"
+        subprocess.run([*shlex.split(os.getenv("CXX", "g++")), *flags, "-DOK_ARCH_TARGET_X86_64",
+                        "-Wframe-larger-than=1024", "-c", "src/audio/node.cpp", "-o", node], cwd=root, check=True)
+        run("service", *memory, "tests/host/audio_tests.cpp", "src/core/audio_attach.cpp", node, "src/syscall/linux.cpp",
             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections")
-        run("node", "tests/host/audio_node_tests.cpp", "src/audio/node.cpp", "src/syscall/linux.cpp",
+        run("node", *memory, "tests/host/audio_node_tests.cpp", "src/audio/node.cpp", "src/syscall/linux.cpp",
             "-DOK_HOSTED_LOCK_MODEL", "-DOK_LOCK_DEBUG", "-pthread", "-ffunction-sections",
             "-fdata-sections", "-Wl,--gc-sections")
 
