@@ -368,6 +368,7 @@ extern std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active;
 // finds it set returns at once.
 extern std::atomic<bool> steps_closed;
 bool any_step_active();
+bool run_step(Kernel& kernel, bool direct);
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
 Status require_cpu_service_stack();

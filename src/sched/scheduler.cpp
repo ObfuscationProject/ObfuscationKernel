@@ -811,7 +811,7 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock&
         if (run_queues_.get(cpu).push(handle, thread.fair_lag_ns))
         {
             set_queued_locked(slot, thread, cpu);
-            if (cpu != 0 && (allowed & 1))
+            if (cpu != 0 && (allowed & 1) && thread.on_cpu == no_cpu)
             {
                 smp::return_work[0].post();
             }
@@ -1702,8 +1702,13 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
             {
                 thread->fair_slept_ns = now;
             }
-            // The last write to the thread: another CPU may pick it now.
+            const bool peer = placed != no_cpu && placed != 0 && thread_admits(*process, *thread, 0);
+            // A steal requires both the queue entry and the off-CPU mirror.
             set_on_cpu_locked(slot, *thread, no_cpu);
+            if (peer)
+            {
+                smp::return_work[0].post();
+            }
         }
         // The CPU-slot pin taken by occupy; the last one of a reaped slot frees it.
         if (slot.pins == 0)
@@ -2193,9 +2198,9 @@ void SchedulerState::store_thread_affinity(
     }
     auto& slot = slots_[index / max_threads_per_process];
     slot.thread_affinity[index % max_threads_per_process].store(mask, std::memory_order_relaxed);
-    smp::return_work[0].post();
     // The process mask's mirror follows too: exec sets the PCB mask directly.
     slot.affinity.store(process.cpu_affinity_mask(), std::memory_order_release);
+    smp::return_work[0].post();
 }
 
 ThreadControlBlock* SchedulerState::thread_at(ThreadHandle handle)

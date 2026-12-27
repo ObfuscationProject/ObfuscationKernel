@@ -475,7 +475,7 @@ bool step_from_kernel_loop(Kernel& kernel)
     {
         smp::bkl_unlock();
     }
-    const bool stepped = step(kernel);
+    const bool stepped = run_step(kernel, true);
     if (held)
     {
         interrupt::lock_kernel_serving_interrupts();

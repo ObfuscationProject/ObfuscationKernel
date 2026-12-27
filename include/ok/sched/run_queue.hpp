@@ -77,10 +77,8 @@ concept RunQueue = requires(Q& queue, const Q& view, typename Q::Entry ref, AnyT
     { view.size() } -> std::same_as<usize>;
 };
 
-// CPU time is shared by time, not by turns. A turn ends at every trap, so with
-// plain FIFO turns a thread that computes for its whole 10 ms quantum paid one
-// turn for it, and a thread beside it one turn per system call or fault: a
-// program that needs a thousand of them to start took ten seconds and more.
+// With competition, each trap ends a turn. Plain FIFO would give a full
+// 10 ms quantum to a computing thread for each short call by its peer.
 //
 // Each queue has a virtual clock that advances by the CPU time its threads
 // use, divided among them. A thread's position is its lag from that clock: it

@@ -493,7 +493,10 @@ holds the lock (the `smp_unlocked=n` arm, the hosted step models) has it
 released for user mode and taken again, serving its interrupts while it
 waits. Secondaries step only once the runtime admitted them, each through
 `ok_smp_secondary_step` from `ok_smp_secondary_main`, and CPU 0's kernel loop
-releases the lock around its userland step (`step_from_kernel_loop`).
+releases the lock around its userland step (`step_from_kernel_loop`). The
+unlocked CPU 0 step can [retain the slot](scheduler.md#bounded-return-on-cpu-0)
+for a bounded run of completed calls. Each user entry still opens and
+closes its own user window.
 
 A CPU never retires a thread running elsewhere. Exec and exit_group claim
 their group under its `task` lock and quiesce it: the claim freezes the

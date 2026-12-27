@@ -56,3 +56,48 @@ The native queue has no per-user priority ordering (S1200–1241 and
 pick even before the 2 ms FIFO granule expires. Reusing the slot must
 preserve the existing kernel policy, the real elapsed debit and all
 trap-specific dispatch, capture and entry checks.
+
+## Hosted operation counts
+
+Run `python3 -B scripts/test_loop_cost.py`. It builds one x86_64 hosted
+model and starts two fresh processes. The control follows the original
+loop handoff with the one-trap `step`. The second uses
+`step_from_kernel_loop`. Both have the same accounting and publication
+hooks. The fixture exercises real native dispatch with synthetic traps,
+an occupied entry stack and a stepped clock. A pass counts one handoff
+from a locked caller through the step and back. Picks count successful
+slot occupations. The lock count includes the fixture's acquisition and
+the hosted resume check. The clock handler itself runs unlocked.
+
+| Work | Passes before → after | Picks | Big kernel lock acquisitions | Monotonic reads |
+| --- | ---: | ---: | ---: | ---: |
+| 8 completed clock_gettime calls | 8 → 1 | 8 → 1 | 32 → 4 | 48 → 35 |
+| Blocking nanosleep | 1 → 1 | 1 → 1 | 4 → 4 | 6 → 6 |
+| Computing thread, timer trap | 1 → 1 | 1 → 1 | 4 → 4 | 5 → 5 |
+| Empty queue, idle decision | 1 → 1 | 0 → 0 | 3 → 3 | 2 → 2 |
+
+Each synthetic entry advances time by 250 µs, giving exactly 2 ms in
+the clock row. Both produce eight user outputs. Per clock call, picks
+fall from 1 to 0.125, acquisitions from 4 to 0.5 and clock reads from
+6 to 4.375. The extra admission sample is included. These are selected
+operation counts. The control shares the new split CPU accounting.
+The bounded step also resets a work word per pass, checks old work once
+and reads the word on each successful repeat. Posters write the word even
+when a repeat is impossible.
+
+These counts exclude outer-loop services, hardware entry, IRQ service and
+the halt itself. A real idle wait takes two additional timestamps. The
+test also covers stopped time, a due and a newly posted deadline, waiting
+and newly runnable peers, signal delivery, stop, kill, exec freeze, affinity,
+events, a top half and a grace-period callback. See the
+[return ordering argument](../modules/scheduler.md#publication-and-return-ordering).
+
+## Guest checks still required
+
+Build all profiles, boot the standalone images and consume their exported
+SDKs in the paired OS. Repeat the clock and arithmetic measurements on
+one and four CPUs, with and without contention. Compare CPU and PID splits
+during work, actual idle and hotplug. Check real preemption, IRQs and IPIs,
+deadlines, signals, group transitions and shutdown under a syscall flood.
+Observe network, root storage, module-task and RCU progress. Repeat idle
+and wake tests with the deadline branch merged.

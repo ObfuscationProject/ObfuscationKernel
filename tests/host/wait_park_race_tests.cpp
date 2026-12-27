@@ -640,6 +640,19 @@ void return_notifications()
     Fixture f;
     auto& s = f.scheduler;
     auto& work = smp::return_work[0];
+    {
+        Fixture remote;
+        const smp::ScopedHostedCpu cpu{1};
+        const auto peer = remote.process();
+        CHECK(remote.scheduler.pick(1));
+        work.begin();
+        remote.scheduler.put_prev(1);
+        CHECK(remote.scheduler.has_peer(0) && work.pending());
+        CHECK(remote.scheduler.pick(1) && remote.scheduler.set_cpu_affinity(peer, 2));
+        work.begin();
+        remote.scheduler.put_prev(1);
+        CHECK(!remote.scheduler.has_peer(0) && !work.pending());
+    }
     work.begin();
     const auto pid = f.process();
     CHECK(work.pending() && s.pick(0));

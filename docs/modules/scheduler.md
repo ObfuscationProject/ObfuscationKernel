@@ -166,10 +166,9 @@ flag: the queue of an offline CPU refuses pushes.
 
 ### Time fairness
 
-A step ends at every trap, so FIFO turns alone gave a thread that computes a
-10 ms quantum for each single system call or fault of a thread beside it: a
-program making a thousand of them to start took ten seconds. The queues share
-CPU time instead. Each has a virtual clock that advances by the time its CPU
+Under contention each trap ends a turn. Plain FIFO would give a computing
+thread a 10 ms quantum for each short call or fault of a peer. The queues
+share CPU time. Each has a virtual clock that advances by the time its CPU
 gives to threads, divided among those waiting; a thread's `fair_lag_ns` grows
 by the time it runs (system calls and device waits inside them included) and
 shrinks while it sleeps. `pop` takes the thread furthest behind; threads within
@@ -182,6 +181,80 @@ others' work, so no thread that spins, sleeps and wakes, or forks starves
 another. A steal takes the entry the victim would run next and carries its lag
 over. Without an accounting clock (the hosted models) the order is plain FIFO.
 There is no weight or priority: `priority` still orders kernel records only.
+
+### Bounded return on CPU 0
+
+Only the unlocked CPU 0 kernel loop can keep a picked thread across
+completed syscalls. The public single step, secondary CPUs and forced
+kernel-lock builds still yield at the first trap. The first repeat requires
+an empty local queue and no eligible steal. Any competitor ends the turn,
+even inside the FIFO granule. The next pick uses the same policy and the
+entire occupied interval is debited once at `put_prev`. A CPU with work
+pinned elsewhere can still repeat.
+
+A fresh syscall must complete, encode its result and keep the same active
+thread and slot. Yield and affinity, signal operations, locked process
+operations, unclassified calls, delay-slot exclusions and continuations take
+the full boundary. A wait arm also ends the turn, even if already satisfied.
+Interrupts, ticks, faults and file slices keep their old exits. Each repeat
+drops dispatch gates, pins and bindings, keeps the slot pin and active step,
+takes a fresh entry-stack lease and repeats the ABI, address-space, user
+accounting and RCU transitions. A frozen trap still defers before dispatch.
+
+The turn starts at the clock sample before housekeeping. Admission to
+another entry stops at 2 ms, at 32 entries even on a stalled clock, or at
+the earlier of the scheduler and kernel task deadlines. A missing or
+backwards sample ends the turn. These are checks between calls. One call
+or user interval can run longer, as can a single file chunk. A timer trap
+always returns to the outer loop. Thus even an uninterrupted stream of
+short calls gives CPU 0 regular passes for shutdown, hotplug, network
+polling, storage, tasks, RCU, housekeeping and input within the usual
+10 ms tick. Pass-count diagnostics still count passes.
+
+### Publication and return ordering
+
+`smp::return_work[cpu]` is a coalescing word. Only CPU 0 currently uses
+it to repeat. It resets once before checking step admission, housekeeping
+and pick. The first repeat also looks for pre-existing peers, pending
+signals, events, bottom halves, hotplug, ready tasks and RCU work, and
+samples the module timer. Subsequent decisions use the time and entry
+bounds and a final word load. The word neither consumes the source nor
+replaces its lock, notification or wake IPI.
+
+- Producers publish state first. Queue placement posts to the destination.
+  A remote entry that CPU 0 can steal also posts to CPU 0 after both the
+  queue and off-CPU mirrors are visible. Affinity changes, earlier deadlines,
+  signal generation, deferred stops, IRQs, events, timers, ready tasks,
+  RCU requests, hotplug and shutdown invalidate CPU 0's decision.
+- Stop, exit and freeze publish run flags and inspect owners under the
+  same task lock as pick and vacate. A new owner sees the flag at pick,
+  or the writer sees its owner and posts. A signal queued before reset
+  is covered by the normal resume and signal gate checks. The active step
+  stays published throughout. Shutdown closes admission before scanning
+  active steps, paired with active-before-close-check, both sequentially
+  consistent.
+- On the SMP profiles (x86_64, aarch64 and rv64) reset and post are
+  sequentially consistent exchanges. Each reads the preceding modification
+  and carries earlier publications through overlapping posters. A post
+  ordered before reset therefore happens before the source checks. A
+  later post ordered before the final sequentially consistent load leaves
+  the word set, since no reset intervenes. This excludes the store-buffering
+  outcome in which both the source and notification are missed. That load
+  commits the return. A post ordered after it belongs to the next trap,
+  with the existing kicks for running CPUs. No producer waits on this word.
+- i386, arm32, rv32, loongarch64, mips, mips64 and ppc run one CPU.
+  The check runs with interrupts masked. Local ordered 32-bit stores,
+  a compiler barrier and an acquire load suffice without an atomic RMW.
+  The hosted concurrent model selects the SMP protocol.
+- Sleep retains separate paired fences. The scheduler publishes idle,
+  fences and checks the queue. The waker pushes, fences and checks idle.
+  Likewise a device waiter publishes the line, fences and checks pending,
+  while a top half publishes pending, fences and checks waiting lines.
+  Each pair rules out two stale reads. An IPI arriving before the halt
+  remains pending. The address-space entry and shootdown handshake also
+  runs on every entry.
+
+See [the line-by-line audit and hosted counts](../qualification/ASTRA_LOOP_COST.md).
 
 ### File syscall continuations
 

@@ -27,6 +27,7 @@ def main():
                         '-Wpedantic', '-Werror', '-pthread', '-ffunction-sections', '-fdata-sections',
                         '-Wl,--gc-sections', '-DOK_ARCH_TARGET_X86_64', '-DOK_LOCK_DEBUG',
                         '-I', root / 'include', *sources, '-o', binary], check=True)
+        subprocess.run([binary, 'single'], check=True)
         subprocess.run([binary], check=True)
 
 
