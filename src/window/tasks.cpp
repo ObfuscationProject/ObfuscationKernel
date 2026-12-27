@@ -117,6 +117,10 @@ void Service::watch_queue(Connection& connection)
     if (connection.unresponsive != slow)
     {
         connection.unresponsive = slow;
+        if (connection.desktop && connection.desktop->shell == &connection)
+        {
+            desktops_changed();
+        }
         if (connection.desktop && connection.window_count)
         {
             list_changed(*connection.desktop);

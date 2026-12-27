@@ -34,7 +34,7 @@ void client_frame()
 
 void manager_state()
 {
-    static_assert(sizeof(ok_window_desktops) == 224 && offsetof(ok_window_desktop_info, activity_ns) == 16);
+    static_assert(sizeof(ok_window_desktops) == 296 && offsetof(ok_window_desktop_info, activity_ns) == 16);
     Desk desk;
     auto& service = desk.service;
     auto list = sized<ok_window_desktops>();
@@ -1178,8 +1178,45 @@ void short_state_reads()
     desk.finish_typing();
 }
 
+void exclusive_retirement()
+{
+    ShellDesk desk;
+    auto& s = desk.service;
+    const auto root = desk.shown(desk.program, 45, 55);
+    auto& shell = desk.shell;
+    auto& manager = desk.manager;
+    desk.close(shell);
+    desk.close(manager);
+    shell = {};
+    manager = {};
+    Account shell_account{.pid = 20}, manager_account{.pid = 22};
+    CHECK(s.open(manager, 0, nullptr, &manager_account) && s.connect(manager, 0, role(OK_WINDOW_ROLE_MANAGER)));
+    CHECK(s.open(shell, 1000, nullptr, &shell_account));
+    const auto join = role(OK_WINDOW_ROLE_SHELL, desk.desktop_number);
+    CHECK(s.connect(shell, 1000, join));
+    auto overlay = desk.layer(OK_WINDOW_LAYER_OVERLAY, OK_WINDOW_KEYBOARD_EXCLUSIVE);
+    CHECK(s.set_layer(shell, overlay));
+    desk.paint(shell, overlay.window);
+    CHECK(s.focused()->number == overlay.window);
+    Retired retired{};
+    s.retire_process(20, retired);
+    desk.collect(retired);
+    CHECK(shell.ended && !s.readable(shell) && s.focused()->number == root);
+    CHECK(s.lock_desktop(manager, desk.desktop_number, 1));
+    s.retire_process(22, retired);
+    CHECK(manager.ended && !s.readable(manager) && !s.show_desktop(manager, desk.greeter));
+    Connection successor{};
+    CHECK(s.open(successor, 0, nullptr) && s.connect(successor, 0, role(OK_WINDOW_ROLE_MANAGER)));
+    s.seat_lost();
+    CHECK(desk.only(successor, OK_WINDOW_EVENT_LOCKED).size() == 1);
+    desk.close(successor);
+    desk.close(shell);
+    desk.finish();
+}
+
 void shell_tests()
 {
+    exclusive_retirement();
     short_state_reads();
     withdraw_pictures();
     stale_popup();

@@ -4,9 +4,9 @@ namespace ok::window
 {
 Status Service::designate(const Connection& manager, const ok_window_input_method& request, Retired& retired)
 {
-    if (manager_ != &manager)
+    if (auto status = check_manager(manager); !status)
     {
-        return Status::permission("not the manager");
+        return status;
     }
     if (request.reserved)
     {

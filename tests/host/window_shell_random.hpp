@@ -592,6 +592,18 @@ void shell_node(Machine& machine)
     CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD, grant));
     CHECK(replacement.poll() == module_poll_hup);
     replacement.close();
+    CHECK(!manager(OK_WINDOW_IOC_GET_DESKTOPS, info));
+    CHECK(info.entries[0].shell_pid == 4 && info.entries[0].shell);
+    ok_window_retire_shell retire{sizeof(retire), desktop.desktop, info.entries[0].shell};
+    manager.call.pid = 11;
+    CHECK(manager(OK_WINDOW_IOC_RETIRE_SHELL, retire) == -OK_EPERM);
+    manager.call.pid = 1;
+    CHECK(!manager(OK_WINDOW_IOC_RETIRE_SHELL, retire) && shell.poll() == module_poll_hup);
+    Program fresh(machine, 1000, 4);
+    join = role(OK_WINDOW_ROLE_SHELL, desktop.desktop);
+    CHECK(!fresh(OK_WINDOW_IOC_CONNECT, join));
+    CHECK(manager(OK_WINDOW_IOC_RETIRE_SHELL, retire) == -OK_ENXIO && !fresh.poll());
+    fresh.close();
     CHECK(!manager.number(OK_WINDOW_IOC_END_DESKTOP, desktop.desktop));
     CHECK(shell(OK_WINDOW_IOC_GET_TOPLEVEL, task) == -OK_ENXIO && method(OK_WINDOW_IOC_RETURN_KEY, key) == -OK_ENXIO);
     CHECK(seat.release(7));

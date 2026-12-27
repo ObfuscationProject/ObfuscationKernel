@@ -242,6 +242,7 @@ struct Desktop
     WindowIndex* index{};
     Window* popups{};
     Connection* shell{};
+    u64 shell_generation{};
     Account* designated{};
     Connection* method{};
     Connection* observers{};
@@ -391,6 +392,7 @@ public:
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
+    Status retire_shell(const Connection& manager, const ok_window_retire_shell& request, Retired& retired);
     Status designate(const Connection& manager, const ok_window_input_method& request, Retired& retired);
     Status set_text_field(Connection& connection, ok_window_text_field& request, bool defer = false);
     Status finish_field(Connection& connection, const ok_window_text_field& request, bool copied);

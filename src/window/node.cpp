@@ -716,14 +716,34 @@ public:
                     ok_window_connect{},
                     [&](const auto& record)
                     {
-                        if (record.role == OK_WINDOW_ROLE_INPUT_METHOD && !connection.opened_by(call.pid, call.euid))
+                        if ((record.role == OK_WINDOW_ROLE_INPUT_METHOD || record.role == OK_WINDOW_ROLE_MANAGER
+                             || record.role == OK_WINDOW_ROLE_SHELL)
+                            && !connection.opened_by(call.pid, call.euid))
                         {
-                            return Status::permission("not the engine opener");
+                            return Status::permission("not the role opener");
                         }
                         const bool seat = !revoking && call.pid && display::seat().recent_holder() == call.pid;
                         return service.connect(connection, call.euid, record, seat);
                     }
                 );
+            case OK_WINDOW_IOC_RETIRE_SHELL:
+            {
+                ok_window_retire_shell record{};
+                if (auto status = load(call, argument, record); !status)
+                {
+                    return result(status);
+                }
+                return result(run(
+                    [&](Retired& retired)
+                    {
+                        if (!connection.ended && (call.euid || !connection.opened_by(call.pid, call.euid)))
+                        {
+                            return Status::permission("not the manager process");
+                        }
+                        return service.retire_shell(connection, record, retired);
+                    }
+                ));
+            }
             case OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD:
             {
                 ok_window_input_method record{};
@@ -734,7 +754,7 @@ public:
                 return result(run(
                     [&](Retired& retired)
                     {
-                        if (call.euid || !connection.opened_by(call.pid, call.euid))
+                        if (!connection.ended && (call.euid || !connection.opened_by(call.pid, call.euid)))
                         {
                             return Status::permission("not the manager process");
                         }

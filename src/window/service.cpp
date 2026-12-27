@@ -540,7 +540,17 @@ void Service::retire_process(u32 pid, Retired& retired)
         if (at->account && at->account->pid == pid)
         {
             at->opener_retired = true;
-            if (at->desktop && at->role == OK_WINDOW_ROLE_PROGRAM && private_input(*at))
+            if (at == manager_)
+            {
+                manager_ = nullptr;
+                at->ended = true;
+                at->desktops_unread = false;
+                notify(*at);
+            }
+            else if (
+                at->desktop
+                && (at->role == OK_WINDOW_ROLE_SHELL || (at->role == OK_WINDOW_ROLE_PROGRAM && private_input(*at)))
+            )
             {
                 hang_up(*at, retired);
             }
@@ -559,6 +569,11 @@ void Service::retire_process(u32 pid, Retired& retired)
 void Service::hang_up(Connection& connection, Retired& retired)
 {
     auto& desktop = *connection.desktop;
+    if (desktop.shell == &connection)
+    {
+        desktop.shell = nullptr;
+    }
+    desktops_changed();
     remove_all(connection, retired);
     // A pending copy still owns its record and opening PID charge.
     for (auto* at = connection.reservations; at; at = at->next)
@@ -607,6 +622,7 @@ void Service::close(Connection& connection, Retired& retired)
         if (connection.desktop->shell == &connection)
         {
             connection.desktop->shell = nullptr;
+            desktops_changed();
         }
         --connection.desktop->connections;
     }
@@ -671,6 +687,10 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     if (connection.role)
     {
         return Status::busy("the connection has a role");
+    }
+    if ((request.role == OK_WINDOW_ROLE_MANAGER || request.role == OK_WINDOW_ROLE_SHELL) && connection.opener_retired)
+    {
+        return Status::permission("retired opener");
     }
     if (request.role == OK_WINDOW_ROLE_MANAGER)
     {
@@ -740,7 +760,13 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         {
             return Status::busy("the desktop has a shell");
         }
+        if (desktop->shell_generation == ~u64{0})
+        {
+            return Status::no_space("shell generations");
+        }
+        ++desktop->shell_generation;
         desktop->shell = &connection;
+        desktops_changed();
     }
     if (request.role == OK_WINDOW_ROLE_INPUT_METHOD)
     {
@@ -758,6 +784,7 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
             return Status::permission("not the designated engine");
         }
         desktop->method = &connection;
+        desktops_changed();
     }
     connection.extended = request.version == OK_WINDOW_UAPI_VERSION_2;
     connection.role = request.role;
@@ -3649,9 +3676,12 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event_v2
 
 bool Service::readable(const Connection& connection) const
 {
-    if (connection.ended_unread || connection.field_unread || connection.desktops_unread || connection.list_unread
-        || connection.output_unread || connection.queue_count || connection.queue_lost || connection.clipboard_unread
-        || connection.scene_unread)
+    if (connection.ended)
+    {
+        return connection.ended_unread;
+    }
+    if (connection.field_unread || connection.desktops_unread || connection.list_unread || connection.output_unread
+        || connection.queue_count || connection.queue_lost || connection.clipboard_unread || connection.scene_unread)
     {
         return true;
     }

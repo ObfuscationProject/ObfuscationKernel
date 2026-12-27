@@ -106,14 +106,25 @@ struct ok_window_input_method
 #define OK_WINDOW_DESKTOP_LOCK_PENDING 8U
 #define OK_WINDOW_DESKTOP_READY 16U
 #define OK_WINDOW_DESKTOP_BLANKED 32U
+#define OK_WINDOW_DESKTOP_SHELL_UNRESPONSIVE 64U
+#define OK_WINDOW_DESKTOP_INPUT_METHOD 128U /* connected, not a readiness handshake */
+
+/* Manager: withdraw only the shell observed in GET_DESKTOPS. */
+struct ok_window_retire_shell
+{
+    uint32_t size;
+    uint32_t desktop;
+    uint64_t shell;
+};
 
 struct ok_window_desktop_info
 {
     uint32_t desktop;
     uint32_t uid;
     uint32_t flags; /* OK_WINDOW_DESKTOP_* */
-    uint32_t reserved;
+    uint32_t shell_pid;
     uint64_t activity_ns; /* monotonic, 0 until input */
+    uint64_t shell;       /* connection generation, zero when absent */
 };
 
 struct ok_window_desktops
@@ -555,5 +566,6 @@ struct ok_window_title
 #define OK_WINDOW_IOC_SET_TEXT_FIELD 0x6f57001aU
 #define OK_WINDOW_IOC_RETURN_KEY 0x6f57001bU
 #define OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD 0x6f57001cU
+#define OK_WINDOW_IOC_RETIRE_SHELL 0x6f57001dU
 
 #endif

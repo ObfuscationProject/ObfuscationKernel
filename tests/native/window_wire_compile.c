@@ -9,7 +9,9 @@
 WINDOW_RECORD(create, 48);
 WINDOW_RECORD(event, 48);
 WINDOW_RECORD(event_v2, 56);
-WINDOW_RECORD(desktops, 224);
+WINDOW_RECORD(desktops, 296);
+WINDOW_RECORD(retire_shell, 16);
+_Static_assert(offsetof(struct ok_window_desktop_info, shell) == 24, "shell generation");
 WINDOW_RECORD(input_method, 16);
 WINDOW_RECORD(reposition, 24);
 WINDOW_RECORD(output, 40);

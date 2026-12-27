@@ -528,8 +528,19 @@ a kernel blank during this lock. READY means at least one unminimized
 root has presented a picture, even on a hidden desktop. It clears when the
 last goes away. It makes no claim about scanout or application startup.
 
+A manager and each shell connect on their own opens. Retirement of the
+opening image hangs up either role even if a file or mapping survives.
+A new manager inherits pending locks. Desktop lifetime is independent.
+Each 32-byte desktop entry reports the shell opener PID and a 64-bit
+shell generation (zero if absent). SHELL_UNRESPONSIVE tracks its ordered
+queue. INPUT_METHOD indicates an attached engine. Use a separate service
+handshake to establish readiness. A live root manager opener can send
+RETIRE_SHELL with desktop number and observed generation to withdraw a
+stalled shell including exclusive layers. A stale generation gets ENXIO.
+Existing mappings retain their charges. Reopen for the replacement.
+
 The first query subscribes that manager to coalesced `DESKTOPS_CHANGED`
-on membership, visibility, lock and readiness changes. Read the event
+on membership, visibility, lock, role, shell responsiveness and readiness changes. Read the event
 and query again. `LOCKED` stays separate. Key, button and pointer reports
 advance only the shown desktop's `activity_ns` on the monotonic seat clock,
 without a wake on each input. Zero means no recorded input. Session policy

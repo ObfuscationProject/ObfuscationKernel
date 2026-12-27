@@ -4,9 +4,9 @@ namespace ok::window
 {
 Status Service::get_desktops(Connection& manager, ok_window_desktops& request)
 {
-    if (&manager != manager_)
+    if (auto status = check_manager(manager); !status)
     {
-        return Status::permission("not the manager");
+        return status;
     }
     request = {};
     request.size = sizeof(request);
@@ -23,10 +23,32 @@ Status Service::get_desktops(Connection& manager, ok_window_desktops& request)
                           | (desktop.cover_wanted || desktop.retiring ? OK_WINDOW_DESKTOP_LOCK_PENDING : 0U)
                           | (desktop.locked && desktop.blanked ? OK_WINDOW_DESKTOP_BLANKED : 0U)
                           | (desktop.ready ? OK_WINDOW_DESKTOP_READY : 0U);
+            if (desktop.shell)
+            {
+                entry.shell_pid = desktop.shell->account ? desktop.shell->account->pid : 0;
+                entry.shell = desktop.shell_generation;
+                entry.flags |= desktop.shell->unresponsive ? OK_WINDOW_DESKTOP_SHELL_UNRESPONSIVE : 0U;
+            }
+            entry.flags |= desktop.method ? OK_WINDOW_DESKTOP_INPUT_METHOD : 0U;
             entry.activity_ns = desktop.activity_ns;
         }
     }
     manager.watch_desktops = true;
+    return Status::success();
+}
+
+Status Service::retire_shell(const Connection& manager, const ok_window_retire_shell& request, Retired& retired)
+{
+    if (auto status = check_manager(manager); !status)
+    {
+        return status;
+    }
+    auto* desktop = find_desktop(request.desktop);
+    if (!desktop || !desktop->shell || request.shell != desktop->shell_generation)
+    {
+        return Status::no_device("old shell");
+    }
+    hang_up(*desktop->shell, retired);
     return Status::success();
 }
 
