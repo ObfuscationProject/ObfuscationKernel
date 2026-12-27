@@ -46,20 +46,18 @@ struct IdleArm
         return ticks > ~u64{0} - origin ? 0 : origin + ticks;
     }
 
-    // A relative timer can lose the CPU even between its last read and
-    // the load. Bound that uncertainty to ten microseconds.
+    // A slow load is safe until the original end, even on BookE where
+    // the status clear can erase a decrementer expiry.
     bool countdown(IdleTimer timer, auto read, auto load) const
     {
-        const u64 start = read();
-        const u64 elapsed = start - origin;
+        const u64 elapsed = read() - origin;
         if (elapsed >= ticks)
         {
             return false;
         }
-        const auto count = ticks - static_cast<u32>(elapsed) / timer.quantum * timer.quantum;
-        load(count);
-        const u64 end = read();
-        return end - origin < ticks && end - start <= timer.hz / 100000;
+        const auto remaining = ticks - static_cast<u32>(elapsed);
+        load((remaining + timer.quantum - 1) / timer.quantum * timer.quantum);
+        return read() - origin < ticks;
     }
 };
 
@@ -102,8 +100,7 @@ struct IdleDeadline
         {
             return maximum;
         }
-        const auto rounded = (count.value() + quantum - 1) / quantum * quantum;
-        return static_cast<u32>(rounded);
+        return static_cast<u32>(count.value());
     }
 };
 

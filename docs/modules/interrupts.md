@@ -197,8 +197,9 @@ ARM writes the absolute physical compare register, RISC-V writes
 `mtimecmp` and Malta writes the low 32 bits of the target to CP0 Compare.
 The BookE and LoongArch countdowns subtract elapsed counter ticks just
 before loading. LoongArch uses the architecture interrupt save and restore
-operations on every exit. Counts round up to the timer quantum. The
-following limits preserve the maintenance interval on an empty machine.
+operations on every exit. Only the hardware load rounds up to the timer
+quantum. The expiry check uses the original end. The following limits
+preserve the maintenance interval on an empty machine.
 
 | Boot CPU | Idle timer | Maximum per wait |
 | --- | --- | --- |
@@ -208,13 +209,13 @@ following limits preserve the maintenance interval on an empty machine.
 | mips, mips64 | CP0 Compare, calibrated Count rate | 1,000,000 counts (6.25 ms at 160 MHz) |
 | ppc | BookE decrementer | 4,000,000 ticks |
 
-A spurious wake retains the absolute target. A missed Compare write or
-decrementer clear returns idle to normal service. For the relative timers
-(BookE, LoongArch and PIT), idle also abandons the halt if more than
-10 µs elapse between the final count calculation and the post-write
-sample. User entry and driver waits still retry missed writes until the
-full watchdog is live. Without a clock and without a deadline, idle
-retains the profile's original timer setting.
+A spurious wake retains the absolute target. BookE, LoongArch and
+Malta read the counter once after programming and return to service if
+the original count has elapsed. A slow write alone never cancels the
+halt. This check covers a missed Compare match or a decrementer expiry
+erased by the status clear. User entry and driver waits still retry missed
+writes until the full watchdog is live. Without a clock and without a
+deadline, idle retains the profile's original timer setting.
 
 On i386 and x86_64, CPU 0 normally leaves PIT channel 0 in mode 2 with
 divisor 11,932. For a shorter deadline it first admits pending interrupts,

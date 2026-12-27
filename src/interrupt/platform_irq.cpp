@@ -219,6 +219,12 @@ smp::CpuId spread_target(IrqLine line, u32 allowed)
     return interrupt::idle_arm(idle, timer, arch::detail::monotonic_at_counter, arch::detail::read_clock_counter);
 }
 
+bool idle_clear()
+{
+    return sched::idle_window.valid() && !router.pending() && !events_posted()
+           && !local_interrupts().woken.load(std::memory_order_relaxed);
+}
+
 [[maybe_unused]] bool admit_halt(const IdleDeadline* idle)
 {
     if (!idle)
@@ -233,8 +239,7 @@ smp::CpuId spread_target(IrqLine line, u32 allowed)
             return false;
         }
     }
-    return sched::idle_window.valid() && !router.pending() && !events_posted()
-           && !local_interrupts().woken.load(std::memory_order_relaxed);
+    return idle_clear();
 }
 #endif
 
@@ -465,7 +470,7 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     bool sleep = true;
     if (idle)
     {
-        sleep = arm.countdown(timer, arch::detail::read_clock_counter, load) && admit_halt(idle);
+        sleep = arm.countdown(timer, arch::detail::read_clock_counter, load) && idle_clear();
     }
     else
     {
@@ -514,8 +519,7 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     }
     else if (
         const auto arm = idle_arm(idle, timer);
-        !arm.ticks || !arch::mips::try_arm_compare(static_cast<u32>(arm.origin), arm.ticks, compare)
-        || !admit_halt(idle)
+        !arm.ticks || !arch::mips::try_arm_compare(static_cast<u32>(arm.origin), arm.ticks, compare) || !idle_clear()
     )
     {
         asm volatile("mtc0 %0, $11\n\tehb" : : "r"(u32{0}) : "memory");
@@ -561,7 +565,7 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     {
         deadline = arch::ppc::arm_decrementer(timer.maximum);
     }
-    else if (!arm.countdown(timer, timebase, arch::ppc::load_decrementer) || !admit_halt(idle))
+    else if (!arm.countdown(timer, timebase, arch::ppc::load_decrementer) || !idle_clear())
     {
         asm volatile("mtspr 336, %0\n\tmtspr 1008, %1\n\tisync" : : "r"(dis), "r"(hid0) : "memory");
         return false;
@@ -865,16 +869,6 @@ bool wait_here(u32 waits, IdleDeadline* idle = nullptr)
         {
             break;
         }
-#if defined(OK_PLATFORM_IRQ_WAIT)
-        if (idle && idle->target != IdleDeadline::never)
-        {
-            const auto now = arch::monotonic_nanoseconds();
-            if (!now || idle->due(now.value()))
-            {
-                break;
-            }
-        }
-#endif
         if (!halt_until_interrupt(idle))
         {
             break;

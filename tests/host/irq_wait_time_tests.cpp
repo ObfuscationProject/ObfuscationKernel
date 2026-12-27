@@ -1144,8 +1144,9 @@ static void check_idle_timer(const char* profile, interrupt::IdleTimer timer, u3
     u32 loaded{};
     CHECK(arm.countdown(timer, read, [&](u32 count) { loaded = count; }));
     CHECK(counter + loaded >= end && counter + loaded - end < timer.quantum);
-    CHECK(!arm.countdown(timer, read, [&](u32) { counter += timer.hz / 2000; }));
-    counter = end;
+    // A slow write still leaves a live countdown. A missed expiry must return.
+    CHECK(arm.countdown(timer, read, [&](u32) { counter += timer.hz / 2000; }));
+    CHECK(!arm.countdown(timer, read, [&](u32) { counter = end; }));
     CHECK(!arm.countdown(timer, read, [](u32) { CHECK(false); }));
     usize before = 0, after = 0;
     for (const u64 us : {100, 500, 1000, 2000, 5000, 9000, 10000, 11000, 100000})
@@ -1181,6 +1182,28 @@ static void check_idle_timer(const char* profile, interrupt::IdleTimer timer, u3
 static void check_one_shots()
 {
     using interrupt::IdleTimer;
+    for (auto timer : {IdleTimer::booke(), IdleTimer::stable(100000000)})
+    {
+        interrupt::IdleDeadline maintenance{};
+        const interrupt::IdleArm arm{0, maintenance.ticks(0, timer)};
+        u64 counter{};
+        unsigned reads{};
+        const auto read = [&]
+        {
+            ++reads;
+            return counter;
+        };
+        CHECK(arm.countdown(
+            timer,
+            read,
+            [&](u32 count)
+            {
+                CHECK(count == timer.maximum);
+                counter += 12 * timer.hz / 1000000;
+            }
+        ));
+        CHECK(reads == 2);
+    }
     check_idle_timer("rv64", IdleTimer::clint(), 10000);
     check_idle_timer("aarch64", IdleTimer::generic(62500000), 62500);
     check_idle_timer("rv32", IdleTimer::clint(), 10000);
@@ -1195,7 +1218,16 @@ static void check_one_shots()
     CHECK(!arch::ppc::decrementer_live(30, 32, 1));
     CHECK(arch::ppc::decrementer_live(~u64{0}, 0, 2));
     CHECK(interrupt::IdleDeadline{1000000}.ticks(0, IdleTimer::malta(159997001)) == 159998);
-    CHECK(interrupt::IdleDeadline{1000000}.ticks(0, IdleTimer::stable(100000001)) == 100004);
+    // TCFG rounds the load, but admission ends at the requested tick.
+    const auto stable = IdleTimer::stable(100000001);
+    const interrupt::IdleArm arm{0, interrupt::IdleDeadline{1000000}.ticks(0, stable)};
+    u64 now{};
+    const auto load = [&](u32 count)
+    {
+        CHECK(count == 100004);
+        now = 100001;
+    };
+    CHECK(!arm.countdown(stable, [&] { return now; }, load));
 }
 
 static void check_calibrated_clock()
@@ -1223,7 +1255,7 @@ static void check_calibrated_clock()
     CHECK(IdleDeadline{10}.ticks(10, 1000, 10) == 0);
     CHECK(IdleDeadline{9}.ticks(10, 1000, 10) == 0);
     CHECK(IdleDeadline{11}.ticks(10, 1000, 10) == 1);
-    CHECK(IdleDeadline{51}.ticks(10, 100000000, 1000000, 4) == 8);
+    CHECK(IdleDeadline{51}.ticks(10, 100000000, 1000000, 4) == 5);
     CHECK(IdleDeadline{~u64{0} - 1}.ticks(0, 10000000, 100000) == 100000);
     IdleDeadline maintenance{};
     CHECK(maintenance.ticks(0, 10000000, 100000) == 100000);
