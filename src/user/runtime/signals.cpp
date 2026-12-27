@@ -4513,8 +4513,7 @@ bool private_linux_udp_signal_complete(
     sched::ThreadControlBlock& thread
 )
 {
-    // Network service state (net/service_gate.hpp).
-    const net::ServiceScope net_service;
+    std::optional<net::ServiceScope> net_service{std::in_place};
     PrivateLinuxUdpSignal selected;
     if (!private_linux_udp_signal_select(kernel, process, thread, selected))
     {
@@ -4522,6 +4521,8 @@ bool private_linux_udp_signal_complete(
     }
     if (selected.action.handler == sched::SignalAction::default_handler)
     {
+        // Group quiescence may drop and retake the kernel and signal locks.
+        net_service.reset();
         finish(kernel, process.pid(), 0, static_cast<u8>(selected.pending.info.signal));
         return false;
     }

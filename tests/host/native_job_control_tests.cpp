@@ -837,17 +837,25 @@ void task_locked_readers(Kernel& kernel)
     release(kernel, pid);
 }
 
+void udp_membership_gate()
+{
+    const auto holds = [] { return smp::lock_stat_total(smp::LockStat::net_stack, false); };
+    const auto before = holds();
+    expect(!native::linux_udp_receive_object(1, 1).pool);
+    const auto lookup = holds();
+    expect(lookup > before);
+    CHECK(native::prepare_linux_udp_receives_for_exec(1));
+    expect(holds() > lookup);
+}
+
 void provisional_default(Kernel& kernel)
 {
     auto& scheduler = kernel.scheduler();
-    for (unsigned mode = 0; mode < 5; ++mode)
+    for (unsigned mode = 0; mode < 6; ++mode)
     {
         const auto pid = create(kernel);
         auto& process = *scheduler.find(pid);
-        if (mode == 1 || mode == 2)
-        {
-            static_cast<void>(peer(kernel, pid));
-        }
+        const auto sibling = mode == 1 || mode == 2 || mode == 5 ? peer(kernel, pid) : 0;
         activate(kernel, pid, pid);
         auto& thread = process.leader();
         thread.syscall_pending = true;
@@ -882,6 +890,22 @@ void provisional_default(Kernel& kernel)
         }
         expect(thread.wait_class == sched::WaitClass::none);
         expect(scheduler.exit_pending(pid) == (mode == 0 || mode == 2));
+        native::private_jobctl_settle(kernel);
+        expect(scheduler.exit_pending(pid) == (mode == 0 || mode == 2));
+        if (mode == 1 || mode == 5)
+        {
+            if (mode == 1)
+            {
+                raw_exit(kernel, pid, sibling, 0);
+            }
+            else
+            {
+                scheduler.find_thread(pid, sibling)->native_signal_mask.set(15);
+            }
+            native::private_jobctl_settle(kernel);
+            const auto exit = scheduler.pending_exit(pid);
+            expect(exit && exit->signal == 15);
+        }
         if (mode == 4)
         {
             static_cast<void>(native::private_generate_signal(kernel, process, {{18}}));
@@ -1210,6 +1234,7 @@ int main()
     unpublished_indexes(kernel);
     task_locked_readers(kernel);
     provisional_default(kernel);
+    udp_membership_gate();
     signal_during_arm(kernel);
     owed(kernel);
     acted_not_refused(kernel);

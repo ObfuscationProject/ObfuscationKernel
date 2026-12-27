@@ -53,10 +53,13 @@ Layers:
   Distinct specific addresses can share a port. Delivery chooses the most
   specific matching local address and peer. Changes in local writability
   wake poll waiters even when the NIC has no transmit credit.
-- UDP receive queues retain only tickets. Notification and pruning check
-  each ticket under its owner's task lock, so a stale entry cannot inspect
-  a reused registration directly. If a Linux receive deadline and packet
-  arrival race, the same ready ticket permits one retry for queued data.
+- UDP receive queues retain only tickets. Under the task lock, notification
+  and pruning check the live process slot and PID before reading the thread
+  registration. Exec resets the leader's wait under the same lock. Linux
+  receive membership lookups and exec preflight take the network service
+  gate, which also protects publication and retirement. If a Linux receive
+  deadline and packet arrival race, the same ready ticket permits one retry
+  for queued data.
 - Linux blocking TCP connect waits for the retained endpoint's handshake
   to finish, even if another writer fills the send buffer. A nonzero
   `SO_SNDTIMEO` limits this wait. The deadline saturates at the maximum

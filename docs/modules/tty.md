@@ -330,9 +330,11 @@ password.
   blocking read, which returns 0 when it runs out; below VMIN the timer starts
   with the first byte and restarts whenever a byte is received, and the read
   returns the bytes it has when the timer runs out. The read keeps the VTIME
-  in force when it first waited, as Linux `n_tty_read` does, so a TCSETS during
-  the wait neither restarts nor shortens its timer; VMIN is re-read on every
-  wakeup (a consequence of item 8 in §14). The timer belongs to the read: a
+  in force when it first waited, as Linux `n_tty_read` does. Each retry reads
+  VMIN under the terminal lock (§14, item 8). A saved expiry applies only if
+  the timer mode still matches. When TCSETS changes VMIN from zero to a
+  positive value, a short read starts an interbyte timer if input is buffered
+  and otherwise waits for the first byte. The timer belongs to the read: a
   caught signal interrupts the wait (§9.9). The running timer is the waiting
   thread's key in the scheduler's deadline heap (smp-scaling WP4b), whose
   expiry completes the wait as timed out; the read then retries with the
@@ -464,6 +466,8 @@ handler runs under it after the continue.
   also when a timer or an owed kernel signal decided it. When an armed wait
   proves uninterruptible, its owner checks queued defaults again under the
   signal gate. A shared signal can still go to an eligible unmasked peer.
+  The settle pass repeats the check for blocked survivors in case that peer
+  exited or masked the signal.
   A directed signal can go only to its target. A stopped group defers the
   decision until continue.
 - TSTP/TTIN/TTOU in an orphaned group are discarded when they would apply: at

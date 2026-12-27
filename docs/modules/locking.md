@@ -111,7 +111,9 @@ updates (`SMP_SCALING_WP7B.md`). The network services are under one class B
 gate (`net_service`, 13) instead of `net_stack` alone (`SMP_SCALING_WP7A.md`).
 A signal gate holder may tear down socket state, and no network gate holder
 takes the signal gate: a free call's SIGPIPE is owed to a per-CPU word and
-raised after the call released its gates.
+raised after the call released its gates. A terminating default on a Linux
+UDP receive keeps the selected signal under the signal gate and leaves
+`net_service` before group exit can drop and retake the BKL and signal gate.
 
 Loopback delivery stays inside `net_service`. UDP copies into the destination
 queue directly. TCP completes the transmit ticket before processing the

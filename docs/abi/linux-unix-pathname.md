@@ -102,10 +102,12 @@ operation to the replacement description.
 
 On a socket with `O_NONBLOCK`, an accept without a queued connection and a
 connect to a full queue return would-block. Otherwise they wait. The accepting
-thread parks on the listener's read channel. The connecting one parks on the
-listener's own channel (`unix_connect_wait_key`), which an accept that commits
-and the closing listener wake. Each full-backlog attempt returns its own key
-to the caller, even when callers share a client description. If the retry
+thread parks on the listener's read channel. A connector watches both the
+listener and the client by description (`unix_connect_wait_key`). A committed
+accept, listener close or backlog increase that makes room wakes the listener
+channel. Connecting a shared client wakes its channel, so a caller waiting on
+another full listener retries and gets `EISCONN`. Each full-backlog attempt
+returns its own key, even when callers share a client description. If the retry
 selects another listener, the caller cancels the old ticket and resumes on
 its CPU before linking on the new channel. A closed listener refuses the
 connect. A wake runs the call again from its start, so one waiter succeeds

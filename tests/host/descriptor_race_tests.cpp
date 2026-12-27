@@ -1358,6 +1358,51 @@ void poll_watch_versus_wake()
     );
 }
 
+void udp_ticket_lifetime()
+{
+    Fixture f;
+    const auto pid = f.process();
+    f.run(pid);
+    auto& scheduler = f.scheduler;
+    const auto ticket = scheduler.register_current_wait(ThreadWaitReason::udp_receive, 1);
+    CHECK(ticket);
+    scheduler.put_prev(0);
+    auto pin = scheduler.pin(pid);
+    CHECK(pin);
+    auto& slot = *pin.slot();
+    {
+        // Leave the old PCB intact while modelling a slot being reused.
+        const TaskGuard guard{slot};
+        slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::embryo));
+        CHECK(!scheduler.wait_pending(ticket.value()));
+        slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::live));
+        slot.pid.store(pid + 1);
+        CHECK(!scheduler.wait_pending(ticket.value()));
+        slot.pid.store(pid);
+    }
+    // Exec must wait for a ticket reader before cancelling the leader.
+    std::thread exec;
+    {
+        const TaskGuard guard{slot};
+        const auto before = smp::lock_stat_total(smp::LockStat::task, true);
+        exec = std::thread(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                CHECK(scheduler.replace_image(pid, f.context, {}));
+            }
+        );
+        while (smp::lock_stat_total(smp::LockStat::task, true) == before)
+        {
+            std::this_thread::yield();
+        }
+        CHECK(scheduler.wait_pending(ticket.value()));
+    }
+    exec.join();
+    CHECK(!scheduler.wait_pending(ticket.value()));
+    expect_clean_checks();
+}
+
 // A shared client can see two full listeners between a call and its link.
 void connect_channels()
 {
@@ -1428,7 +1473,22 @@ void connect_channels()
         const auto wait = scheduler.wait_snapshot(*scheduler.find(pid), f.thread(pid));
         CHECK(calls == (change ? 3u : 2u));
         CHECK(!complete && wait.active && wait.key == SchedulerState::unix_connect_wait_key(change ? b : a));
-        scheduler.wake_waiters(ThreadWaitReason::pipe_write, wait.key);
+        CHECK(scheduler.listen_unix_socket(a, 1, peer));
+        CHECK(scheduler.wait_pending(wait.ticket));
+        CHECK(scheduler.listen_unix_socket(a, change ? 3 : 2, peer));
+        if (change)
+        {
+            // B is still full, but a peer connected the shared client to A.
+            CHECK(scheduler.wait_pending(wait.ticket));
+            CHECK(scheduler.connect_unix_socket(client, nullptr, peer, first));
+            CHECK(!scheduler.wait_pending(wait.ticket));
+            CHECK(scheduler.connect_unix_socket(client, nullptr, peer, second).code() == StatusCode::busy);
+        }
+        else
+        {
+            CHECK(!scheduler.wait_pending(wait.ticket));
+            CHECK(scheduler.connect_unix_socket(f.description(pid, socket()), nullptr, peer, first));
+        }
         CHECK(scheduler.resume_current(0));
     }
     scheduler.put_prev(0);
@@ -1439,6 +1499,7 @@ void connect_channels()
 int main()
 {
     connect_channels();
+    udp_ticket_lifetime();
     close_versus_pinned_read();
     close_versus_pin_drop();
     two_thread_openat();

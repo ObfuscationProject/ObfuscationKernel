@@ -282,17 +282,17 @@ Status update_pty_timer(PtyWait& wait, const sched::SchedulerState::PtyReadState
     if (!value.timer_deciseconds)
     {
         // A readiness hint reserves no input. Keep the absolute expiry.
-        if (value.wait == PtyReadWait::none && !wait.interbyte)
+        if (value.wait == PtyReadWait::none && !wait.vtime.interbyte)
         {
             return {};
         }
         wait.deadline = 0;
         wait.timer = 0;
-        wait.interbyte = false;
+        wait.vtime.interbyte = false;
         return {};
     }
     const bool interbyte = value.wait == PtyReadWait::interbyte;
-    if (wait.deadline && wait.timer == value.timer_deciseconds && wait.interbyte == interbyte
+    if (wait.deadline && wait.timer == value.timer_deciseconds && wait.vtime.interbyte == interbyte
         && (!interbyte || value.received == wait.received_mark))
     {
         return {};
@@ -308,7 +308,7 @@ Status update_pty_timer(PtyWait& wait, const sched::SchedulerState::PtyReadState
         wait.deadline = 1;
     }
     wait.timer = value.timer_deciseconds;
-    wait.interbyte = interbyte;
+    wait.vtime.interbyte = interbyte;
     wait.received_mark = value.received;
     return {};
 }
@@ -575,7 +575,7 @@ i64 resume_pty_io(Kernel& kernel, sched::ProcessControlBlock& process, memory::O
     const auto completion = *cause;
     // A VTIME expiry retries the read with the timer expired (n_tty_read).
     bool timer_expired = completion == sched::WaitCompletion::timeout && !wait.writing && wait.deadline;
-    if (completion == sched::WaitCompletion::ready && wait.deadline && !wait.interbyte)
+    if (completion == sched::WaitCompletion::ready && wait.deadline && !wait.vtime.interbyte)
     {
         const auto now = arch::monotonic_nanoseconds();
         timer_expired = now && now.value() >= wait.deadline;

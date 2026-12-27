@@ -2153,10 +2153,10 @@ public:
         return (u64{1} << 16) | description;
     }
 
-    // The pipe_write channel of the connects that found this listener's queue full.
-    [[nodiscard]] static constexpr u64 unix_connect_wait_key(u16 listener)
+    // A connect watches both the full listener and the shared client.
+    [[nodiscard]] static constexpr u64 unix_connect_wait_key(u16 description)
     {
-        return (u64{2} << 16) | listener;
+        return (u64{2} << 16) | description;
     }
 
     // No-argument native services act for the thread of the calling CPU.

@@ -859,6 +859,7 @@ bool tcp_immediate_frame(
 
 [[maybe_unused]] memory::ObjectHandle linux_udp_receive_object(sched::ProcessId pid, sched::ThreadId tid)
 {
+    const net::ServiceScope net_service;
     for (const auto& entry : linux_udp_receive_waits)
     {
         if (entry.pid == pid && entry.tid == tid)
@@ -1154,6 +1155,7 @@ UdpWaitCounters udp_wait_statistics()
 
 [[maybe_unused]] Status prepare_linux_udp_receives_for_exec(sched::ProcessId pid)
 {
+    const net::ServiceScope net_service;
     // The checks retire_linux_udp_receive makes before it detaches anything.
     for (const auto& entry : linux_udp_receive_waits)
     {

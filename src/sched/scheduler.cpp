@@ -3015,14 +3015,18 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
     }
     thread.context = context;
     thread.tls = {};
-    thread.native_deadline.cancel();
-    thread.wait_registration.cancel();
-    thread.console_wait_epoch = 0;
-    thread.wait_reason = ThreadWaitReason::none;
-    thread.wait_key = 0;
-    thread.probe = false;
-    thread.state = ProcessState::runnable;
-    thread.slot_state = ThreadSlotState::live;
+    {
+        // A shared socket can still have the old image's ticket queued.
+        TaskHold hold{task_slot(*process)};
+        thread.native_deadline.cancel();
+        thread.wait_registration.cancel();
+        thread.console_wait_epoch = 0;
+        thread.wait_reason = ThreadWaitReason::none;
+        thread.wait_key = 0;
+        thread.probe = false;
+        thread.state = ProcessState::runnable;
+        thread.slot_state = ThreadSlotState::live;
+    }
     process->set_execution(
         context.mode == arch::PrivilegeMode::user ? ProcessExecution::user_process : ProcessExecution::kernel_thread
     );
@@ -3960,6 +3964,11 @@ bool SchedulerState::wait_pending(WaitTicket ticket)
     }
     auto& slot = slots_[ticket.index / max_threads_per_process];
     TaskHold hold{slot};
+    // An embryo builds its PCB outside the task lock.
+    if (slot.state() != ProcessLifecycle::live || slot.pid.load(std::memory_order_acquire) != ticket.owner)
+    {
+        return false;
+    }
     const auto& thread = slot.pcb.threads_[ticket.index % max_threads_per_process];
     return thread.slot_state != ThreadSlotState::free && thread.tid == ticket.thread && thread.owner == ticket.owner
            && thread.wait_registration.pending(ticket);

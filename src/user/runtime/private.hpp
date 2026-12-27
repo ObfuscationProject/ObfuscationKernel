@@ -941,7 +941,6 @@ struct PtyWait : IoOwner
     u64 deadline{};                        // VTIME expiry (monotonic ns), 0 when no timer runs.
     u64 received_mark{};                   // Slave bytes received when the interbyte timer was last armed.
     u8 timer{};                            // Armed VTIME length in deciseconds.
-    bool interbyte{};                      // The timer restarts on new input (VMIN > 0).
     sched::private_pty::ReadTimer vtime{}; // VTIME captured when the read first waited.
 };
 

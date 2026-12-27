@@ -212,8 +212,9 @@ every OS object is rebuilt against this SDK.
   arm and `prune_poll_waits` run only in the full runtime harness, which has
   no multi-CPU mode; the fix is qualified by the 4-vCPU gate repeats above.
 - **The UDP receive owner store's lookups** (`linux_udp_receive_object`)
-  read its identity words without the gate from the route of another
-  thread; they can only match the caller's own entry.
+  originally read identity words without the gate during syscall routing.
+  Routing and exec preflight now take the network service gate because
+  another CPU can publish or retire a member during the scan.
 - **Housekeeping on CPU 0 sends the terminal outbox** for free callers, so a
   PTY ISIG signal or SIGWINCH arrives at CPU 0's next pass (a tick at most).
 - **The spec row is not met in full**: the console and the native VFS

@@ -99,6 +99,15 @@ i64 run_unix_path_call(
         {
             return result;
         }
+        if (operation == abi::linux_user::UnixPathCall::connect)
+        {
+            // A peer can connect this client to a different listener.
+            static_cast<void>(scheduler.watch_channel(
+                ticket.value(),
+                channel.reason,
+                sched::SchedulerState::unix_connect_wait_key(slot->description)
+            ));
+        }
         connect_key = 0;
         result = run(connect_key);
         if (result == would_wait && unix_wait_channel(scheduler, operation, slot->description, connect_key) == channel)

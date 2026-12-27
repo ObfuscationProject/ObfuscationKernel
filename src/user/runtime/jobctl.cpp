@@ -481,6 +481,8 @@ void private_jobctl_settle(Kernel& kernel)
             const auto signal = jobctl_take_stop(*state, thread);
             if (!signal || private_jobctl_discard_stop(kernel, process, signal))
             {
+                // The last eligible peer may have exited or blocked the signal.
+                private_park_condemn(kernel, process, thread);
                 continue;
             }
             private_jobctl_stop(kernel, process, signal);

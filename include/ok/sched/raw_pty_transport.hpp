@@ -88,6 +88,7 @@ struct ReadTimer
 {
     std::uint8_t deciseconds{};
     bool captured{};
+    bool interbyte{}; // Timer mode when armed, before a possible VMIN change.
 };
 
 struct Audit
@@ -375,7 +376,8 @@ private:
         }
         const auto& terminal = pair.slave;
         const auto termios = read_termios(terminal, timer);
-        result = terminal.ldisc.plan_read(termios, count, nonblocking, timer_expired);
+        const bool same_mode = !timer.captured || timer.interbyte == (termios[tty::Cc::min] != 0);
+        result = terminal.ldisc.plan_read(termios, count, nonblocking, timer_expired && same_mode);
         if (result.wait == Ldisc::ReadWait::none)
         {
             return result;

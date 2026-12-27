@@ -849,6 +849,21 @@ void vtime(Kernel& kernel)
     resume(kernel, pid, reader);
     expect(!pending(kernel, pid, reader) && result_of(kernel, pid, reader) == 1);
 
+    // TCSETS wakes an absolute read, but the new VMIN needs an interbyte timer.
+    enter(kernel, pid, reader, linux_read, fds[1], read_at, 10);
+    mock::now += 180000000ULL;
+    auto changed = terminal.termios;
+    changed[tty::Cc::min] = 4;
+    expect(set_termios(kernel, pid, fds[1], changed) == 0);
+    mock::now += 15000000ULL;
+    put_master(kernel, pid, fds[0], "x");
+    mock::now += 10000000ULL;
+    resume(kernel, pid, reader);
+    expect(pending(kernel, pid, reader) && heap_deadline(kernel, pid, reader) == mock::now + 200000000ULL);
+    mock::now += 200000000ULL;
+    resume(kernel, pid, reader);
+    expect(!pending(kernel, pid, reader) && result_of(kernel, pid, reader) == 1);
+
     // Interbyte: VMIN 5, VTIME 1. No timer before the first byte.
     terminal.termios[tty::Cc::min] = 5;
     terminal.termios[tty::Cc::time] = 1;

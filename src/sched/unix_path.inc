@@ -407,26 +407,41 @@ Status SchedulerState::shutdown_unix(u16 description, u32 how)
 
 Status SchedulerState::listen_unix_socket(u16 description, usize backlog, UnixPeerCredentials credentials)
 {
-    const OfdGuard table(ofd_table_);
-    auto* endpoint = unix_endpoint(description);
-    if (!unix_socket_locked(description) || !endpoint)
+    bool room = false;
+    OwedWakeBatch owed{owed_wakes_};
     {
-        return Status::bad_descriptor("listen requires a pathname UNIX socket");
+        const OfdGuard table(ofd_table_);
+        auto* endpoint = unix_endpoint(description);
+        if (!unix_socket_locked(description) || !endpoint)
+        {
+            return Status::bad_descriptor("listen requires a pathname UNIX socket");
+        }
+        if (endpoint->state != UnixEndpointState::bound && endpoint->state != UnixEndpointState::listening)
+        {
+            return Status::invalid_argument("UNIX listen requires a bound socket");
+        }
+        if (!credentials.pid || credentials.pid > static_cast<u64>(__INT32_MAX__))
+        {
+            return Status::overflow("UNIX peer PID exceeds the signed credential record");
+        }
+        if (endpoint->state == UnixEndpointState::bound)
+        {
+            endpoint->listen_credentials = credentials;
+        }
+        const auto limit = !backlog ? 1 : backlog < max_unix_backlog ? backlog : max_unix_backlog;
+        room = endpoint->state == UnixEndpointState::listening && endpoint->pending_count >= endpoint->backlog
+               && endpoint->pending_count < limit;
+        if (room)
+        {
+            owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), unix_connect_wait_key(description));
+        }
+        endpoint->backlog = limit;
+        endpoint->state = UnixEndpointState::listening;
     }
-    if (endpoint->state != UnixEndpointState::bound && endpoint->state != UnixEndpointState::listening)
+    if (room)
     {
-        return Status::invalid_argument("UNIX listen requires a bound socket");
+        wake_waiters(ThreadWaitReason::pipe_write, unix_connect_wait_key(description));
     }
-    if (!credentials.pid || credentials.pid > static_cast<u64>(__INT32_MAX__))
-    {
-        return Status::overflow("UNIX peer PID exceeds the signed credential record");
-    }
-    if (endpoint->state == UnixEndpointState::bound)
-    {
-        endpoint->listen_credentials = credentials;
-    }
-    endpoint->backlog = !backlog ? 1 : backlog < max_unix_backlog ? backlog : max_unix_backlog;
-    endpoint->state = UnixEndpointState::listening;
     return {};
 }
 
@@ -589,6 +604,7 @@ Status SchedulerState::connect_unix_socket(
             client_open->pipe = buffers[0];
             client_open->unix_write_pipe = buffers[1];
             count_pipe_endpoints(*client_open, +1);
+            owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), unix_connect_wait_key(description));
             client->state = UnixEndpointState::connected;
             client->peer_credentials = listener->listen_credentials;
             client->peer_name = listener->local_name;
@@ -630,6 +646,7 @@ Status SchedulerState::connect_unix_socket(
     }
     // A poll on the listener watches this channel (its readiness: pending_count).
     wake_waiters(ThreadWaitReason::pipe_read, unix_listener_wait_key(listener_description));
+    wake_waiters(ThreadWaitReason::pipe_write, unix_connect_wait_key(description));
     return {};
 }
 
