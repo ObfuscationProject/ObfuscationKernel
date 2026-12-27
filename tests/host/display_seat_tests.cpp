@@ -683,13 +683,23 @@ void device_nodes(FakeScanout& scanout, FakeInput& input)
 }
 } // namespace
 
+static bool rescue_post{};
+
+extern "C" usize ok_platform_input_handoff(bool lent)
+{
+    CHECK(display::rescue_input_lent());
+    rescue_post = !lent;
+    return 4;
+}
+
 int main()
 {
     CHECK(constant_seat.scanout_count() == 0 && constant_seat.generation() == 0);
     CHECK(!display::rescue_input_lent());
-    display::lend_rescue_input(true);
+    CHECK(display::lend_rescue_input(true) == 4 && !rescue_post);
     CHECK(display::rescue_input_lent());
     display::lend_rescue_input(false);
+    CHECK(rescue_post && !display::rescue_input_lent());
     display::Seat seat;
     FakeScanout scanout(100, 40, 448); // Pitch wider than the row: rows are placed by pitch.
     FakeInput input;

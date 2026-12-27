@@ -107,6 +107,12 @@ call `binding.post_records(keys, pointer)` with successful insertions only.
 For Virtio count staged records separately from recycled buffers, which
 include drops when full. Drivers without an IRQ continue to use periodic service.
 
+The PC loan and return run under the BKL with the module pump excluded.
+`lend_rescue_input(true)` returns the boot mouse packet length. The driver
+must preserve the controller settings and consume that length. On return
+the platform resets decoder state and posts rescue work synchronously,
+even for a quiet loan. No reinitialization reads or flushes pending bytes.
+
 The first remote post sends CPU 0 a device IPI. CPU 0 checks the mark
 before idling and clears it before polling, so a handler racing the poll
 leaves work for another pass. Housekeeping samples

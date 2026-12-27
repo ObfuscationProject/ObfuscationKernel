@@ -6,8 +6,6 @@
 #include "ok/display/device.hpp"
 #include "ok/driver/qemu_virt/ramfb.hpp"
 
-#include <atomic>
-
 namespace
 {
 
@@ -558,13 +556,10 @@ void com1_interrupt(void*, ok::interrupt::IrqLine)
 
 // PS/2 keyboard (line 1) and mouse (line 12) bytes: the loop reads the 8042
 // only after one of them interrupted, until its output buffer is empty.
-constinit std::atomic<bool> lent_before{};
-
 void ps2_interrupt(void*, ok::interrupt::IrqLine)
 {
     if (ok::display::rescue_input_lent())
     {
-        lent_before.store(true, std::memory_order_release);
         return;
     }
     ok::interrupt::post_event(ok::interrupt::EventSource::input);
@@ -606,29 +601,27 @@ extern "C" int ok_platform_console_poll()
     return com1_ring.take(read_com1);
 }
 
+// Preserve the boot protocol. A command reply or a flush could eat a new key.
+extern "C" ok::usize ok_platform_input_handoff(bool lent)
+{
+    if (!lent)
+    {
+        ps2_extended_scancode = false;
+        left_shift = right_shift = left_control = right_control = false;
+        ps2_mouse_packet_index = 0;
+        pending_input_cursor = pending_input_size = 0;
+        ok::interrupt::post_event(ok::interrupt::EventSource::input);
+    }
+    return ps2_mouse_packet_size;
+}
+
 // Runs when the loop serves the input source; posts it again until the
 // pending sequence and the 8042 output buffer are empty.
 extern "C" int ok_platform_input_poll()
 {
-    // A seat lease holder reads the 8042 through a driver module meanwhile.
-    // The module may reprogram the mouse (standard packets): set it up again
-    // once the controller comes back.
     if (ok::display::rescue_input_lent())
     {
-        lent_before = true;
         return -1;
-    }
-    if (lent_before.exchange(false, std::memory_order_acq_rel))
-    {
-        ps2_extended_scancode = false;
-        ps2_mouse_init();
-        // ps2_mouse_init masks the auxiliary line; ok_platform_bind_irqs had both on.
-        if (ok::u8 config = 0; ps2_read_config(config))
-        {
-            static_cast<void>(
-                ps2_write_config(static_cast<ok::u8>(config | ps2_config_keyboard_irq | ps2_config_aux_irq))
-            );
-        }
     }
     if (const int pending = pop_pending_input(); pending >= 0)
     {
