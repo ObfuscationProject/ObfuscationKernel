@@ -53,6 +53,7 @@ public:
     Result<FixedString<96>> directory_path(const Node& root) const override;
 
 private:
+    Metadata metadata_active() const;
     Result<DirectoryListing> list_entries(usize start, bool paged) const;
     friend class FatFileSystem;
     FatFileSystem* fs_{};

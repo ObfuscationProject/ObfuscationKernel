@@ -29,6 +29,7 @@ class Disk final : public driver::BlockDevice
 public:
     usize writes{}, fail_at{}, fail_read{};
     bool model{};
+    fs::Node* probe{};
 
     explicit Disk(const char* path)
     {
@@ -53,6 +54,13 @@ public:
         if (sector >= size_ / 512 || bytes.size() % 512 || bytes.size() > size_ - sector * 512)
         {
             return Status::invalid_argument();
+        }
+        if (probe)
+        {
+            auto* node = probe;
+            probe = nullptr;
+            CHECK(node->query_metadata().status().code() == StatusCode::busy);
+            CHECK(node->metadata().size == fs::Metadata{}.size);
         }
         if (fail_read && !--fail_read)
         {
@@ -239,6 +247,24 @@ int main(int argc, char** argv)
     }
     auto* root = volume.root();
     CHECK(root);
+    if (std::strcmp(argv[2], "metadata") == 0)
+    {
+        disk.model = true;
+        auto child = root->create_child_retained("file", {fs::NodeType::regular, 0644, 0, 0});
+        CHECK(child);
+        auto* node = child.value();
+        CHECK(node->truncate(123));
+        disk.probe = node;
+        CHECK(node->read(0, 1) && !disk.probe);
+        CHECK(node->metadata().size == 123);
+        auto listing = root->list();
+        CHECK(listing && listing.value().count == 1 && listing.value().entries[0].metadata.size == 123);
+        CHECK(root->remove("file", false));
+        CHECK(node->metadata().link_count == 0 && node->metadata().size == 123);
+        CHECK(node->release());
+        CHECK(volume.sync());
+        return 0;
+    }
     if (std::strcmp(argv[2], "aliases") == 0)
     {
         disk.model = true;

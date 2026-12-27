@@ -61,14 +61,15 @@ def run_model(output, root, names, args):
         subprocess.run([checker, '-n', disk], check=True)
     else:
         print('SKIP fsck.fat (not installed)')
-    disk = output / 'aliases.img'
-    sparse_fat32(disk)
-    subprocess.run([binary, disk, 'aliases'], env=env, check=True)
+    for check in ('aliases', 'metadata'):
+        disk = output / (check + '.img')
+        sparse_fat32(disk)
+        subprocess.run([binary, disk, check], env=env, check=True)
     disk = output / 'partial.img'
     for seed in range(1, 17):
         sparse_fat32(disk)
         subprocess.run([binary, disk, 'partial', str(seed)], env=env, check=True)
-    print('FAT32 hosted orphan model passed')
+    print('FAT32 hosted orphan, mount alias and metadata checks passed')
 
 
 def main():

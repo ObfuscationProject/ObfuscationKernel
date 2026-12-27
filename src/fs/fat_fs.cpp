@@ -2018,6 +2018,12 @@ Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_dir
 
 Metadata FatNode::metadata() const
 {
+    auto result = query_metadata();
+    return result ? result.value() : Metadata{};
+}
+
+Metadata FatNode::metadata_active() const
+{
     Metadata m;
     m.type = directory_ ? NodeType::directory : NodeType::regular;
     m.mode = mode_for(m.type, readonly_ ? (directory_ ? 0555u : 0444u) : (directory_ ? 0755u : 0644u));
@@ -2039,7 +2045,7 @@ Result<Metadata> FatNode::query_metadata() const
     {
         return guard.status;
     }
-    return live_ || references_ ? Result<Metadata>{metadata()} : Result<Metadata>{Status::not_found()};
+    return live_ || references_ ? Result<Metadata>{metadata_active()} : Result<Metadata>{Status::not_found()};
 }
 
 Result<FileBuffer> FatNode::read(usize offset, usize count) const
@@ -2338,7 +2344,7 @@ Result<DirectoryListing> FatNode::list_entries(usize start, bool paged) const
         }
         auto& e = out.entries[out.count++];
         static_cast<void>(e.name.assign(child.name_.view()));
-        e.metadata = child.metadata();
+        e.metadata = child.metadata_active();
     }
     return checked;
 }

@@ -42,8 +42,11 @@ once the last reference and cluster are gone. Borrowed raw-node
 identities remain tombstones for the provider lifetime. The 128-node bound counts
 live nodes, retained or pending unlinked nodes and borrowed tombstones. Pure VFS
 retained create/delete loops can exceed 128 total operations. Operations serialize
-through a bounded busy gate; concurrent admission may return `busy`. This is not
-SMP filesystem qualification.
+through the volume gate. Another CPU waits, while re-entry on the owning CPU
+returns `busy`. Checked metadata queries and directory listings take snapshots
+under this gate. The raw `metadata()` accessor returns default metadata if
+the checked query fails. Use `query_metadata()` to distinguish errors.
+This is not SMP filesystem qualification.
 
 ## Sync and failure policy
 
