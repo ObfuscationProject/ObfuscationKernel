@@ -10,6 +10,7 @@
 // OK_SMP_WAKE, OK_SMP_MM, OK_SMP_AUDIT), then the user CPU hotplug requests
 // (OK_SMP_HOTPLUG_USER, hotplug.cpp).
 #include "../../fs/ext4/latch.hpp"
+#include "../../fs/ram_lookup_stats.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
 #include "private.hpp"
@@ -526,6 +527,19 @@ void report_kernel_checks()
         emit(":");
         emit_number(runtime_lock_stat(which, true));
     }
+#if defined(OK_LOCK_DEBUG)
+    const auto ram = fs::ram_lookup_totals();
+    emit("\nOK_SMP_RAM_LOOKUP scope=hardware");
+#if defined(OK_RAM_DIRECTORY_INDEX)
+    field("indexed", 1);
+#else
+    field("indexed", 0);
+#endif
+    field("components", ram.components);
+    field("ram_topology", ram.topology);
+    field("eligible", ram.eligible);
+    field("eligible_topology", ram.eligible_topology);
+#endif
     emit("\nOK_SMP_WAKE scope=hardware");
     field("remote", smp::evidence_total(&smp::EvidenceCpu::remote_wakes));
     field("ipis", smp::evidence_total(&smp::EvidenceCpu::wake_ipis));

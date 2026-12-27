@@ -85,6 +85,25 @@ the retirement head and are bounded by 4096 bytes each.
 CPU identities, forced interleavings, concurrent writers and readers,
 mount retirement and exhaustion with a held reader.
 
+### Measuring RAM lookup
+
+The xmake option `--ram_directory_index=n` selects the locked comparison
+build. The default is `y`. Both use the same node layout and admission.
+After runtime checks are armed, debug builds count ordinary retained RAM
+components per CPU. The runtime interrupt report prints cumulative
+`OK_SMP_RAM_LOOKUP` totals and the `indexed` setting.
+
+| Fields | Population |
+| --- | --- |
+| `components`, `ram_topology` | Ordinary RAM lookups and their topology acquisitions, including misses |
+| `eligible`, `eligible_topology` | Successful non-symlink components and their topology acquisitions, including cold and refused indexes |
+
+A fallback takes one topology hold across node retries. Neither pair counts
+dot components, borrowed lookup or mutation locks. Compare deltas of
+`eligible_topology / eligible` for matching warm runs. The separate
+`OK_SMP_LOCKS` total includes non-lookup acquisitions. Compare throughput
+and mutation cost in release builds without lookup counters.
+
 ## Names, directory pages and sockets
 
 Pathname components and directory entries hold up to 255 bytes

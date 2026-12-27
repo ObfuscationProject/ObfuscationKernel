@@ -1,5 +1,6 @@
 // Simulated CPUs. Private access lets the model stop a lookup after its acquire load.
 #include "../../src/fs/ram_directory.hpp"
+#include "../../src/fs/ram_lookup_stats.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
 
 #include <cassert>
@@ -27,6 +28,7 @@ RamNode* lookup(RamNode& directory, std::string_view name)
     return node;
 }
 
+#if defined(OK_RAM_DIRECTORY_INDEX)
 RamNode* warm(RamNode& directory, std::string_view name)
 {
     for (int i = 0; i < 8; ++i)
@@ -40,6 +42,8 @@ RamNode* warm(RamNode& directory, std::string_view name)
     return node;
 }
 
+#endif
+
 void missing(RamNode& parent, std::string_view name)
 {
     const auto before = locks();
@@ -47,6 +51,35 @@ void missing(RamNode& parent, std::string_view name)
     assert(locks() == before + 1);
 }
 
+void counters()
+{
+    auto fs = std::make_unique<VirtualFileSystem>();
+    auto& root = *fs->root_;
+    arm_bkl_checks();
+    const auto before = locks();
+    for (int i = 0; i < 100; ++i)
+    {
+        lookup(root, "tmp");
+    }
+    const auto positive = locks() - before;
+    {
+        ScopedHostedCpu other(2);
+        missing(root, "unknown");
+    }
+    const auto acquired = locks() - before;
+    lookup(root, ".");
+    const auto totals = ram_lookup_totals();
+    assert(totals.components == 101 && totals.topology == acquired);
+    assert(totals.eligible == 100 && totals.eligible_topology == positive);
+#if defined(OK_RAM_DIRECTORY_INDEX)
+    assert(positive == 8 && acquired == 9);
+#else
+    assert(positive == 100 && acquired == 101);
+#endif
+    std::printf("RAM lookup model: eligible=100 topology=%llu\n", static_cast<unsigned long long>(positive));
+}
+
+#if defined(OK_RAM_DIRECTORY_INDEX)
 void mutations()
 {
     auto fs = std::make_unique<VirtualFileSystem>();
@@ -256,20 +289,25 @@ void race()
     reader.join();
     assert(live->metadata().link_count == 1 && !live->references_);
 }
+#endif
 } // namespace
 
 int main()
 {
-    for (auto test : {mutations, validation, reconfiguration, exhaustion, race})
+#if defined(OK_RAM_DIRECTORY_INDEX)
+    for (auto test : {mutations, validation, reconfiguration, exhaustion, race, counters})
     {
         test();
         assert(rcu_barrier() && !directory_indexes.charged_bytes());
     }
-    assert(!lock_violation_count(0) && !lock_violation_count(1));
     std::printf(
         "RAM directory model: node=%zu index=%zu pool=%zu pass\n",
         sizeof(RamNode),
         sizeof(RamDirectoryIndex),
         32 * sizeof(RamDirectoryIndex)
     );
+#else
+    counters();
+#endif
+    assert(!lock_violation_count(0) && !lock_violation_count(1) && !lock_violation_count(2));
 }

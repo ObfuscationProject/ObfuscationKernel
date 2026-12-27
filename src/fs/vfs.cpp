@@ -4,6 +4,7 @@
 #include "ok/fs/mode_policy.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ram_directory.hpp"
+#include "ram_lookup_stats.hpp"
 
 #include <utility>
 
@@ -891,21 +892,25 @@ Result<Node*> RamNode::lookup_child_retained(std::string_view child)
     {
         return Status::name_too_long("RAM name exceeds 31 bytes");
     }
+    [[maybe_unused]] const bool ordinary = owner_ && child != "." && child != "..";
 #if defined(OK_RAM_DIRECTORY_INDEX)
-    const bool eligible = owner_ && child != "." && child != "..";
-    if (eligible && index_.load(std::memory_order_relaxed) && smp::rcu_reader_available())
+    if (ordinary && index_.load(std::memory_order_relaxed) && smp::rcu_reader_available())
     {
         smp::RcuReadGuard guard;
         if (auto* index = guard.load(index_))
         {
             if (auto* found = index->try_retain(*this, child))
             {
+#if defined(OK_LOCK_DEBUG)
+                record_ram_lookup(&RamLookupCpu::hits);
+#endif
                 return found;
             }
         }
     }
 #endif
-    return with_child_identity(
+    [[maybe_unused]] bool positive = false;
+    auto result = with_child_identity(
         child,
         [&](RamNode& node) -> Result<Node*>
         {
@@ -913,8 +918,9 @@ Result<Node*> RamNode::lookup_child_retained(std::string_view child)
             {
                 return status;
             }
+            positive = ordinary && node.metadata_.type != NodeType::symlink;
 #if defined(OK_RAM_DIRECTORY_INDEX)
-            if (eligible && node.metadata_.type != NodeType::symlink)
+            if (positive)
             {
                 RamDirectoryIndex::remember(*this, node);
             }
@@ -922,6 +928,14 @@ Result<Node*> RamNode::lookup_child_retained(std::string_view child)
             return static_cast<Node*>(&node);
         }
     );
+#if defined(OK_LOCK_DEBUG)
+    // with_child_identity holds topology once across all its node retries.
+    if (ordinary)
+    {
+        record_ram_lookup(positive ? &RamLookupCpu::positive_locked : &RamLookupCpu::other_locked);
+    }
+#endif
+    return result;
 }
 
 Status RamNode::create(std::string_view, NodeType)
