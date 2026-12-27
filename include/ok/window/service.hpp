@@ -619,6 +619,7 @@ private:
         ScenePhase phase{};
         u32 black{}; // Displays still showing a substitute for this scene.
         bool lock_eligible{};
+        u32 cursor{};
     };
 
     Scene scene_{};

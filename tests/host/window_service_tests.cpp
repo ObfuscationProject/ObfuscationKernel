@@ -2517,6 +2517,28 @@ void random_requests(u32 seed)
         desk.close(login);
         desk.finish();
     }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        const auto top = desk.shown(desk.program, 100, 100);
+        static_cast<void>(desk.look());
+        CHECK(desk.done(desk.scene.serial));
+        const auto key = 30 + random() % 5;
+        desk.press(key);
+        desk.release(key);
+        CHECK(!state.readable(desk.compositor) && desk.only(desk.program, OK_WINDOW_EVENT_KEY).size() == 2);
+        auto hide = sized<ok_window_set>();
+        hide.fields = OK_WINDOW_SET_STATE;
+        hide.window = top;
+        hide.state = OK_WINDOW_STATE_MINIMIZED;
+        CHECK(state.set_window(desk.program, hide) && state.readable(desk.compositor));
+        CHECK(desk.look().empty());
+        desk.draw(desk.program, top, 180, 100);
+        CHECK(!state.readable(desk.compositor));
+        hide.state = 0;
+        CHECK(state.set_window(desk.program, hide) && state.readable(desk.compositor));
+        desk.finish();
+    }
     Model model;
     auto& service = model.service;
     Connection manager;

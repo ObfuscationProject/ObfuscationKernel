@@ -947,7 +947,9 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
     {
         window->cursor = request.cursor;
     }
-    if (connection.desktop->number == shown_)
+    if (connection.desktop->number == shown_ && visible(*window)
+        && ((request.fields & OK_WINDOW_SET_TITLE)
+            || ((request.fields & OK_WINDOW_SET_CURSOR) && cursor() != scene_.cursor)))
     {
         scene_changed();
     }
@@ -1332,6 +1334,10 @@ Status Service::dismiss(u32 number)
 
 void Service::dismiss_one(Window& popup, u32 serial)
 {
+    if (popup.connection->desktop->number == shown_ && visible(popup))
+    {
+        scene_changed();
+    }
     unlink_popup(popup);
     popup.dismissed = true;
     popup.dismissed_serial = serial;
@@ -1454,7 +1460,7 @@ Status Service::take_scene(
     request.serial = scene_.serial;
     request.desktop = shown_;
     request.count = static_cast<u32>(count);
-    request.cursor = cursor();
+    request.cursor = scene_.cursor = cursor();
     request.pointer_x = pointer_x_;
     request.pointer_y = pointer_y_;
     return Status::success();
@@ -1656,7 +1662,7 @@ void Service::picture_changed(Window& window, const ok_window_present& request, 
             window.damage[window.damage_count++] = request.damage[i];
         }
     }
-    if (window.connection->desktop->number == shown_)
+    if (window.connection->desktop->number == shown_ && visible(window))
     {
         scene_changed();
     }
@@ -1786,6 +1792,7 @@ Status Service::set_screen(const Connection& compositor, const ok_window_screen&
     }
     const bool first = !screen_.width;
     screen_ = request;
+    scene_changed();
     if (first)
     {
         pointer_x_ = static_cast<i32>(request.width / 2);
@@ -2594,6 +2601,10 @@ void Service::activate(Window& toplevel)
     }
     if (&group_end(toplevel) != desktop.top)
     {
+        if (desktop.number == shown_ && visible(toplevel))
+        {
+            scene_changed();
+        }
         restack(desktop, toplevel, desktop.top);
     }
     desktop.focus = &toplevel;
@@ -2621,6 +2632,11 @@ void Service::appear(Window& toplevel)
 
 void Service::set_state(Window& toplevel, u32 state)
 {
+    if (toplevel.connection->desktop->number == shown_ && toplevel.content
+        && !((toplevel.state & state) & OK_WINDOW_STATE_MINIMIZED))
+    {
+        scene_changed();
+    }
     const u32 changed = toplevel.state ^ state;
     toplevel.state = state;
     if (!(changed & OK_WINDOW_STATE_MAXIMIZED))
@@ -2690,6 +2706,7 @@ void Service::show(Desktop* desktop)
                 down.desktop = 0;
             }
         }
+        scene_changed();
         ++input_generation_;
         shown_ = number;
         grab_ = {};
@@ -2700,7 +2717,6 @@ void Service::show(Desktop* desktop)
 
 void Service::settle()
 {
-    scene_changed();
     auto* desktop = find_desktop(shown_);
     for (auto& each : desktops_)
     {
@@ -2712,6 +2728,7 @@ void Service::settle()
     auto* const focus = desktop ? desktop->focus : nullptr;
     if (focus != focused_)
     {
+        scene_changed();
         QueuedEvent event{};
         event.type = OK_WINDOW_EVENT_FOCUS;
         if (auto* const old = focused_)
@@ -2734,6 +2751,10 @@ void Service::settle()
             send(*focus, event);
             offer_clipboard();
         }
+    }
+    if (compositor_ && !compositor_->scene_unread && cursor() != scene_.cursor)
+    {
+        scene_changed();
     }
     const bool grabbed = grab_.part == Part::content;
     if (!compositor_ || (!grabbed && (grab_.window || button_down())))
@@ -3072,6 +3093,10 @@ Window* Service::find_window(u32 number)
 // it comes before it in the list, and one pass takes the popups first.
 void Service::remove_window(Window& target, Retired& retired)
 {
+    if (target.connection->desktop->number == shown_ && visible(target))
+    {
+        scene_changed();
+    }
     auto& connection = *target.connection;
     auto** link = &connection.windows;
     for (bool last = false; !last;)

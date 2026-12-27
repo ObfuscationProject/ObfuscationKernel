@@ -166,7 +166,9 @@ The compositor keeps nothing that a window needs. It asks for the scene,
 composes it and reports completion. Another compositor can take over at any
 time and find every window as it was.
 
-1. `SCENE` is readable when anything it can see has changed.
+1. `SCENE` is readable when visible state changes or a frame or cover
+   requires work. Delivering ordinary keys alone, changing hidden desktops
+   or replacing a minimized picture does not request a scene.
 2. `GET_SCENE` copies the shown desktop as it is at one moment: its visible
    windows from the bottom up with place, state, picture and focus, the pointer
    and its shape, and which parts of each picture changed since the scene before.
