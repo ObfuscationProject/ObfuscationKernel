@@ -28,6 +28,37 @@ static usize checks{};
 
 namespace
 {
+void rescue_dma()
+{
+    using namespace driver::qemu_virt;
+    alignas(8) u32 halves[]{0xabcdef01, 0};
+    fw_cfg_notify_mmio(reinterpret_cast<uptr>(halves), u32{0x12345678});
+    CHECK(halves[0] == 0xabcdef01 && halves[1] == 0x78563412);
+    u64 whole{};
+    fw_cfg_notify_mmio(reinterpret_cast<uptr>(&whole), u64{0x1122334455667788});
+    CHECK(whole == 0x8877665544332211);
+
+    static usize barriers{};
+    using Transfer = FwCfgTransfer<+[]() noexcept { ++barriers; }>;
+    Transfer item;
+    item.describe(0x29, 0x12345678, 28);
+    Transfer::Access* held{};
+    const auto submit = [&](Transfer::Access* access)
+    {
+        CHECK(barriers == 1 && access->control == std::byteswap(u32{0x290018}));
+        held = access;
+    };
+    CHECK(item.restore(submit).code() == StatusCode::busy && barriers == 2);
+    held->control = 0;
+    CHECK(item.inspect() && barriers == 3);
+    const auto complete = [](Transfer::Access* access)
+    {
+        CHECK(barriers == 4);
+        access->control = 0;
+    };
+    CHECK(item.restore(complete) && barriers == 6);
+}
+
 // A firmware device that keeps a descriptor until told otherwise.
 void rescue_transfer()
 {
@@ -755,6 +786,7 @@ extern "C" void ok_platform_ps2_handoff(bool lent, display::Ps2Framing& framing)
 int main()
 {
     CHECK(constant_seat.scanout_count() == 0 && constant_seat.generation() == 0);
+    rescue_dma();
     rescue_transfer();
     CHECK(!display::rescue_input_lent());
     display::Ps2Framing framing{};

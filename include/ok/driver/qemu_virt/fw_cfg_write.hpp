@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/dma.hpp"
 #include "ok/core/types.hpp"
 
 #include <bit>
@@ -7,12 +8,22 @@
 namespace ok::driver::qemu_virt
 {
 
+template <std::unsigned_integral Address>
+requires(sizeof(Address) == 4 || sizeof(Address) == 8)
+inline void fw_cfg_notify_mmio(uptr dma, Address address)
+{
+    // The big-endian register resets to zero. Its low half triggers DMA.
+    constexpr uptr offset = sizeof(Address) == 4 ? 4 : 0;
+    *reinterpret_cast<volatile Address*>(dma + offset) = std::byteswap(address);
+}
+
 // One firmware configuration item the kernel writes again and again through
 // fw_cfg's DMA interface, and the one descriptor it uses. The device owns the
 // descriptor until it clears the control word (or leaves only the error bit):
 // a write that did not finish in time is remembered, never overwritten, and
 // can be asked for later. `Submit` hands the device the descriptor's address.
-class FwCfgWrite final
+template <void (*Barrier)() noexcept>
+class FwCfgTransfer final
 {
 public:
     static constexpr usize attempts = 1000000;
@@ -61,8 +72,9 @@ public:
         access_.address = std::byteswap(data_);
         outstanding_ = true;
         request_ = Request::submitted;
-        asm volatile("" ::: "memory");
+        Barrier(); // Publish both the item and its descriptor before notification.
         submit(&access_);
+        Barrier(); // Order the notification before polling.
         if (!wait(attempts))
         {
             return Status::busy("fw_cfg still owns the rescue console's transfer");
@@ -99,10 +111,10 @@ private:
     {
         for (; outstanding_ && left; --left)
         {
-            asm volatile("" ::: "memory");
             const auto control = std::byteswap(u32{access_.control});
             if (!(control & ~error))
             {
+                Barrier(); // The device returned the descriptor. It may now be reused.
                 outstanding_ = false;
                 if (request_ == Request::submitted)
                 {
@@ -120,5 +132,7 @@ private:
     bool outstanding_{};
     Request request_{};
 };
+
+using FwCfgWrite = FwCfgTransfer<arch::dma_barrier>;
 
 } // namespace ok::driver::qemu_virt

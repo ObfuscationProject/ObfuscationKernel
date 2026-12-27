@@ -328,11 +328,6 @@ private:
         return *reinterpret_cast<volatile u16*>(address);
     }
 
-    static volatile u64& mmio64(uptr address)
-    {
-        return *reinterpret_cast<volatile u64*>(address);
-    }
-
     static void initialize()
     {
         if (initialized_)
@@ -606,7 +601,7 @@ private:
         }
         else
         {
-            mmio64(FwCfgBase + 16) = bswap64(address);
+            fw_cfg_notify_mmio(FwCfgBase + 16, address);
         }
     }
 

@@ -181,6 +181,12 @@ on `activate`; when the lease ends `ok_platform_display_reclaim` points it
 back. `FwCfgWrite` remembers an unfinished transfer and waits for the device
 to return its descriptor before reusing it.
 
+DMA barriers order the item and descriptor before notification, notification
+before polling, and terminal completion before reuse. For MMIO, arm32 and
+rv32 write only the low half of the big-endian DMA register at offset 4.
+The 64-bit MMIO boards write the whole register. PC port I/O writes the high
+half then the low half.
+
 `settle_rescue_console(false)` inspects the descriptor once.
 `settle_rescue_console(true)` waits for a bounded time and repeats a failed
 reclaim. Either call can observe a late success. It completes only the
