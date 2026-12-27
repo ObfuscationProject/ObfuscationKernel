@@ -3,6 +3,7 @@
 #include "ok/arch/terminal_power.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/core/kernel.hpp"
+#include "ok/core/module_loader.hpp"
 #include "ok/core/shutdown_storage.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/smp/kernel_work.hpp"
@@ -55,6 +56,10 @@ public:
         {
             return status;
         }
+        if (auto status = native_module_loader().shutdown_preflight(native_shutdown_pending()); !status)
+        {
+            return status;
+        }
         return ok_shutdown_storage_preflight(kernel->vfs(), action);
     }
 
@@ -100,7 +105,11 @@ public:
                 return status;
             }
         }
-        return kernel->shutdown_stop_producers();
+        if (auto status = kernel->shutdown_stop_producers(); !status)
+        {
+            return status;
+        }
+        return native_module_loader().shutdown_stop();
     }
 
     Status retire_native()

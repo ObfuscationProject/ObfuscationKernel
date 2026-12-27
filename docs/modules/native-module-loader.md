@@ -185,6 +185,25 @@ issued, further allocations return `overflow` without reusing an identity.
 All calls are serialized under the kernel lock. Module code may run on any
 CPU once its device is acquired.
 
+## Shutdown inventory
+
+Register one `native_module_register_shutdown` callback in each module's
+init, before starting devices. The loader checks every occupied slot,
+including drivers without a published device or an attached consumer.
+A defunct, transitional or unregistered owner prevents clean shutdown.
+For example, a failed probe with an unacknowledged reset leaves coherent
+pages charged to the defunct slot even if it published no device.
+
+The callback receives `ModuleShutdownPhase::capability` during preparation
+and `preflight` at the committed outer boundary. Both inspect state only.
+The loader refuses recursive checks and module or publication changes
+during inspection. Successful final inspection seals the inventory. The
+producer phase stops attached playback first, then kernel producers and
+then the native callbacks in reverse slot order. A callback handles every
+device owned by its module, tolerates an already stopped service and
+returns failure if quiescence cannot be confirmed. Any failure prevents
+the storage seal and clean action. Shutdown does not unload modules.
+
 ## Kernel exports
 
 `src/core/module_exports.cpp` is the whole import surface:
