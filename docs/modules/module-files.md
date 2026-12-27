@@ -510,9 +510,10 @@ the module keeps a frame it answered until it zapped it or the object's last
   object pages it moves the zap count and clears the translations
   (`hw::clear_device_pages`, under the backend's page-table lock where
   other CPUs run). The entire scan holds the lock so a split cannot place
-  a tail behind the cursor. The scan collects distinct roots, at most one
-  per process slot. After dropping the lock it runs `quiesce_root` for each
-  root. A fault callback runs without `mm` or `module_maps`. A commit
+  a tail behind the cursor. The scan collects up to eight distinct roots.
+  After dropping the lock it runs `quiesce_root` for each, or one
+  `quiesce_root(0)` covering every CPU window if there were more.
+  No allocation or process-sized array is needed during revocation. A fault callback runs without `mm` or `module_maps`. A commit
   after a zap sees the changed count and asks again. A zap may wait, so
   no spin lock may be held across it.
 - **Teardown, fork, exec, mprotect.** `munmap` (and `MAP_FIXED`) trims an

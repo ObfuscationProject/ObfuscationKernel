@@ -619,6 +619,35 @@ void mapping_allowances()
     CHECK(table.detach(parent) && table.detach(child) && !recording.references);
 }
 
+// All owners must lose the translation before the first wait, even at capacity.
+void shared_view_zap()
+{
+    Table table;
+    Buffer buffer;
+    ModuleFile file{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+    constexpr uptr base = 0x40000000;
+    std::array<int, sched::max_processes> owners{};
+    for (auto& owner : owners)
+    {
+        CHECK(table.backend().reference(&file));
+        CHECK(table.add(&owner, base, 1, &file, &buffer, 0, 1));
+        CHECK(fault(table, &owner, base) == user::ModuleCommit::installed);
+    }
+    auto late = table.prepare(&owners.back(), base);
+    CHECK(late);
+    recording.quiesced.clear();
+    table.backend().fail_growth = true;
+    table.backend().on_quiesce = [&] { CHECK(recording.installed.empty()); };
+    CHECK(table.zap(&buffer, 0, 0).value() == owners.size());
+    CHECK(recording.quiesced.size() == 1 && recording.quiesced[nullptr] == 1);
+    CHECK(table.commit(*late, {}) == user::ModuleCommit::stale && table.finish(*late));
+    for (auto& owner : owners)
+    {
+        CHECK(table.detach(&owner));
+    }
+    CHECK(!recording.references && !table.backend().pages_in_use);
+}
+
 void split_during_zap()
 {
     Table table;
@@ -865,6 +894,7 @@ int main()
     owner_lookup();
     mapping_allowances();
     split_during_zap();
+    shared_view_zap();
     fault_pins();
 #if defined(OK_HOSTED_LOCK_MODEL)
     fault_during_last_unmap();

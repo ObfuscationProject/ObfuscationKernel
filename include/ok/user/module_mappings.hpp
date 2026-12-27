@@ -62,7 +62,7 @@ inline constexpr usize module_mapping_pages =
 //   insert(owner, page): install one translation (the caller holds the
 //     owner's mm). Under module_maps.
 //   quiesce(root): wait until no CPU or kernel window uses a translation of
-//     the root cleared before. With no lock held.
+//     the root cleared before. Zero waits for all roots. With no lock held.
 //   reference(file) / put(file): the module file table's get_file and fput.
 template <typename B>
 concept ModuleMappingBackend = requires(
@@ -168,6 +168,18 @@ public:
     template <ModuleMappingBackend Backend>
     Status run(ModuleMappingTable<Backend>& table)
     {
+        // A zap cannot drop the lock and resume past a concurrent split.
+        // With many address spaces a single wait covers all their windows.
+        if constexpr (N == 0)
+        {
+            if (overflow_)
+            {
+                table.backend().quiesce(0);
+                roots_count_ = 0;
+                overflow_ = false;
+                return {};
+            }
+        }
         Status result{};
         for (usize index = 0; index < roots_count_; ++index)
         {
@@ -481,7 +493,7 @@ public:
         usize touched = 0;
         const u64 last = pages == 0 || first_page + pages < first_page ? ~u64{0} : first_page + pages;
         // A split can put a tail behind a cursor as soon as the lock drops.
-        ModulePendingCalls<0, sched::max_processes> pending;
+        ModulePendingCalls<0> pending;
         {
             const Guard guard(lock_);
             ++statistics_.zaps;
