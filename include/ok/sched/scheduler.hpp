@@ -1420,9 +1420,9 @@ public:
     // wakes follow, then the unlocked phase: provider, socket path, TCP, UDP
     // and shared-file releases, with no scheduler lock held.
     Status release_description(u16 id);
-    // Drops one reference of `id` only when it is not the last one (the
-    // locked phase alone, under ofd_table); false, keeping the reference,
-    // when a release would be the last, which the caller then runs through
+    // Drops one reference of `id` only when it is not the last one outside the
+    // UNIX queues (the locked phase alone, under ofd_table); false, keeping the
+    // reference, when a release would be that, which the caller then runs through
     // the pin's reset() (WP6 left that release to the kernel lock; since WP7a
     // it needs none).
     [[nodiscard]] bool release_unless_last(u16 id);

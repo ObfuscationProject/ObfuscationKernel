@@ -1641,6 +1641,41 @@ void description_capacity()
     CHECK(slots.claim(nullptr, false, {}).value() == 4000);
 }
 
+// A release walks the open descriptions for stranded rights only when it can
+// strand some.
+void rights_collection_cost()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    auto& resources = f.resources(f.process());
+    for (usize i = 0; i < 400; ++i)
+    {
+        CHECK(s.allocate_description({}));
+    }
+    auto pair = s.create_unix_socketpair(resources, false, 0, {1, 0, 0});
+    CHECK(pair);
+    const auto sender = pair.value()[0], receiver = pair.value()[1];
+    const std::byte payload{1};
+    const std::array<i32, 1> rights{receiver};
+    CHECK(s.send_unix_rights(resources, sender, {&payload, 1}, rights, true, {1, 0, 0}));
+    lookup_counts = {};
+    for (usize i = 0; i < 16; ++i)
+    {
+        auto pin = s.pin_descriptor(resources, receiver, true);
+        CHECK(pin && pin.referenced() && pin.reset());
+    }
+    CHECK(lookup_counts.descriptions < 16 * 16);
+    // The queue of the closed receiver holds the receiver: the pin was its
+    // last reference from outside, so dropping it collects the pair's cycle.
+    const auto count = s.open_description_count();
+    auto pin = s.pin_descriptor(resources, receiver, true);
+    CHECK(pin && s.close_descriptor(resources, receiver));
+    CHECK(s.open_description_count() == count);
+    CHECK(!pin.release_unless_last() && pin.reset());
+    CHECK(s.open_description_count() == count - 1);
+}
+
 void descriptor_leaves()
 {
     static_assert(sizeof(FileDescriptorTable) < 1024);
@@ -1773,6 +1808,7 @@ int main()
     poll_link_capacity();
     description_capacity();
     description_pages();
+    rights_collection_cost();
     detached_ticket_lifetime();
     connect_channels();
     udp_ticket_lifetime();
