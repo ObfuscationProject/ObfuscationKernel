@@ -202,6 +202,12 @@ its group is frozen (see group transitions below). After the unlock the waker
 fences and wakes the chosen CPU with a reschedule IPI if that CPU published
 itself idle.
 
+When Linux `rt_sigaction` changes a non-interrupting disposition to an
+interrupting one, the signal gate also covers a fresh probe of eligible
+waits. A shared occurrence retained for a blocked thread can now interrupt
+an unmasked sibling. The probe follows the committed action even if copying
+the previous action back to the caller fails.
+
 - `pick(cpu)` takes the next entry from the CPU's own queue (bounded by the
   count it found plus one), then steals the oldest entry another online queue
   holds for this CPU, try-locking victims in order of length; the steal

@@ -3982,6 +3982,9 @@ bool private_signal_call(
                 return true;
             }
         }
+        const auto signal = static_cast<u32>(a[0]);
+        const auto* action = a[1] ? actions->find(signal) : nullptr;
+        const bool was_interrupting = action && Codec::interrupts(signal, *action);
         result = update_signal_action<private_signal_profile>(
             *actions,
             static_cast<i32>(a[0]),
@@ -3990,8 +3993,13 @@ bool private_signal_call(
             a[3],
             read,
             write,
-            [&](u32 signal) noexcept { discard_signals(kernel, process, *shared, signal, SignalDiscard::ignored); }
+            [&](u32 number) noexcept { discard_signals(kernel, process, *shared, number, SignalDiscard::ignored); }
         );
+        // The disposition commits even if copying the old action out fails.
+        if (action && !was_interrupting && Codec::interrupts(signal, *action))
+        {
+            private_signal_probe(kernel, process);
+        }
         return true;
     }
     if (returning)
