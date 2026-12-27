@@ -424,14 +424,13 @@ bool module_file_ioctl(
     return true;
 }
 
-bool module_file_io(
+i64 module_file_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
-    const sched::OpenFileDescription& open,
     const std::array<uptr, 6>& a,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     bool positioned
 )
 {
@@ -439,12 +438,11 @@ bool module_file_io(
     return module_file_vector_io(
         kernel,
         process,
-        open,
-        a[0],
+        static_cast<i32>(a[0]),
         {&vector, 1},
         writing,
         complete,
-        result,
+        target,
         positioned ? std::optional<u64>{a[3]} : std::nullopt
     );
 }
@@ -454,34 +452,32 @@ bool module_file_io(
 // do_loop_readv_writev; the position starts at the pread/pwrite offset (0
 // for the stream calls) and advances by what the module transferred. A
 // blocking read can park until the first byte moves, even after empty vectors.
-bool module_file_vector_io(
+i64 module_file_vector_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
-    const sched::OpenFileDescription& open,
-    uptr fd,
+    i32 fd,
     std::span<const PipeVector> vectors,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     std::optional<u64> offset
 )
 {
-    if (!open.module_file || (writing ? !open.writable : !open.readable))
+    i64 result{};
+    if (!target.module_file || (writing ? !target.writable : !target.readable))
     {
-        result = -OK_EBADF;
-        return true;
+        return -OK_EBADF;
     }
-    auto file = fs::kernel_module_files.acquire(open.module_file);
+    auto file = fs::kernel_module_files.acquire(target.module_file);
     if (!file)
     {
-        result = -OK_EBADF;
-        return true;
+        return -OK_EBADF;
     }
-    const auto call = module_call(kernel, process, open);
+    const auto call = module_call(kernel, process, target);
     auto* const caller = kernel.scheduler().current_thread();
     const ModuleCallScope scope{&process, caller};
-    const u64 key = fs::module_file_wait_key(open.module_file);
-    const bool park = !writing && !(open.flags & posix::o_NONBLOCK);
+    const u64 key = fs::module_file_wait_key(target.module_file);
+    const bool park = !writing && !(target.flags & posix::o_NONBLOCK);
     u64 position = offset ? *offset : 0;
     auto& operations = *file.value()->operations;
     const auto transfer = [&](const PipeVector& vector)
@@ -500,7 +496,7 @@ bool module_file_vector_io(
             continue;
         }
         i64 moved = transfer(vectors[index]);
-        if (total == 0 && park && moved == eagain)
+        if (!total && park && moved == eagain)
         {
             // Link the wait, then ask again: a wake between the module's first
             // -EAGAIN and the link is seen by the second read (spec 4.3 A3).
@@ -511,6 +507,16 @@ bool module_file_vector_io(
             }
             else if ((moved = transfer(vectors[index])) == eagain)
             {
+                // Link before testing for a close, bypassing the syscall binding.
+                const auto current = kernel.scheduler().pin_descriptor(process.resources(), fd, true);
+                if (!caller || !current || current->module_file != target.module_file)
+                {
+                    kernel.scheduler().cancel_current_wait(ticket.value());
+                    static_cast<void>(fs::kernel_module_files.put(file.value()));
+                    return -OK_EBADF;
+                }
+                caller->module_read = target.module_file;
+                caller->module_fd = fd;
                 // A Linux read binds each wait of its re-dispatched call, so a
                 // caught signal interrupts or restarts it (module-files.md).
                 if (caller && process.resources().personality == sched::UserPersonality::linux)
@@ -531,7 +537,7 @@ bool module_file_vector_io(
                 complete = false; // The re-dispatched call replaces it.
                 result = eagain;
                 static_cast<void>(fs::kernel_module_files.put(file.value()));
-                return true;
+                return result;
             }
             else
             {
@@ -564,7 +570,7 @@ bool module_file_vector_io(
         }
     }
     static_cast<void>(fs::kernel_module_files.put(file.value()));
-    return true;
+    return result;
 }
 
 // mmap of a module file (row 15): MAP_SHARED only; the module validates the
@@ -641,7 +647,7 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
         flags,
         mapping.read_only,
         call.euid,
-        mapping.greeter
+        mapping.service_picture
     );
     if (!placed)
     {
@@ -659,7 +665,7 @@ u64 module_file_wait_key(const sched::OpenFileDescription& description)
     return description.module_file ? fs::module_file_wait_key(description.module_file) : 0;
 }
 
-bool module_file_poll_events(Kernel& kernel, u16 description_id, u16& events)
+bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description_id, u16& events)
 {
     const auto* description = kernel.scheduler().referenced_description(description_id);
     if (!description || !description->module_file)
@@ -672,7 +678,17 @@ bool module_file_poll_events(Kernel& kernel, u16 description_id, u16& events)
         events = OK_POLLERR | OK_POLLHUP;
         return true;
     }
-    const u32 mask = file.value()->operations->poll(*file.value(), nullptr);
+    // A rescan can run on behalf of a different task.
+    ModuleCall identity{};
+    if (file.value()->major == fs::window_major && file.value()->minor == fs::window_minor)
+    {
+        if (const auto* owner = kernel.scheduler().find(pid))
+        {
+            identity.pid = static_cast<u32>(pid);
+            identity.euid = owner->credentials().euid;
+        }
+    }
+    const u32 mask = file.value()->operations->poll(*file.value(), identity.pid ? &identity : nullptr);
     static_cast<void>(fs::kernel_module_files.put(file.value()));
     events = static_cast<u16>(mask & (OK_POLLIN | OK_POLLOUT | OK_POLLERR | OK_POLLHUP | module_poll_pri));
     return true;
@@ -685,6 +701,12 @@ bool module_file_poll_events(Kernel& kernel, u16 description_id, u16& events)
 ok::Status ok::user::native::zap_module_mappings(const void* object, u64 first_page, u64 pages)
 {
     auto zapped = module_mappings.zap(object, first_page, pages);
+    return zapped ? Status::success() : zapped.status();
+}
+
+ok::Status ok::user::native::zap_module_file_mappings(const ModuleFile* file)
+{
+    auto zapped = module_mappings.zap_file(file);
     return zapped ? Status::success() : zapped.status();
 }
 

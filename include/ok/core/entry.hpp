@@ -62,6 +62,7 @@ Status ok_gui_key_event(int key);
 Status ok_gui_close_debug_surfaces();
 Status ok_start_boot_extension();
 Status ok_start_userland(fs::BootArchive archive);
+Status ok_start_userland(fs::BootArchive archive, sched::IdentityRetirement retirement);
 class NativeShutdownBoundary;
 Result<SystemPowerAction> ok_advance_native_shutdown(const NativeShutdownBoundary&);
 bool ok_step_userland();

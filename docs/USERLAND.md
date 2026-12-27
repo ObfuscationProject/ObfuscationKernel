@@ -22,8 +22,28 @@ This header is C-compatible and exposes:
   `ok_rlimit`, and `ok_sysinfo`.
 
 The [window service](modules/window-service.md) uses `ok/uapi/window.h`.
-Its version 1 requests on `/dev/windows` include `GET_SCENE`, `FRAME_DONE`
-and `GET_TITLE`. The child event syscall is separate from these ioctls.
+All roles must CONNECT with `OK_WINDOW_UAPI_VERSION` (3). Other versions
+fail with EOPNOTSUPP. Read whole 56-byte `ok_window_event` records.
+Popup and candidate CONFIGURE events include fitted coordinates.
+Service roles stay with the live opening process. The root manager
+designates the shell and input method separately. Designate the next
+open before the child opens the node to use the service reserve.
+The shell owns layers and task requests. The program and engine authenticate their private socket
+peers against a 64-bit field. The kernel offers one press at a time and
+orders engine decisions and program dispatch by serial. See the
+[field contract and example](modules/window-service.md#text-fields-and-keys).
+Terminals can opt into [PTY fields](modules/window-service.md#pty-fields)
+of window interface version 3. Use `BEGIN_PTY_FIELD` on the window
+connection with the master's descriptor and `WRITE_PTY_TEXT`
+with the returned generation for every conversion, including retries.
+Keep private and unsupported terminals on direct input.
+The manager can inspect picture readiness, shell ownership, engine
+connection and activity with `GET_DESKTOPS`. `RETIRE_SHELL` withdraws
+the observed shell generation without ending the desktop. Use
+`GET_BUDGET` before sizing pictures. CREATE_BUFFER rejects ordinary
+pictures above the permanent two-picture limit with EOVERFLOW. Shell
+layers and candidates have a share of their own for two pictures. The child event syscall
+is separate from these ioctls.
 
 The roadmap tests compile this header into the kernel test path and assert that
 the constants and native struct layouts match the C++ kernel implementation.

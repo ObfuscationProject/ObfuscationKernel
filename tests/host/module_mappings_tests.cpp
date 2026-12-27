@@ -10,12 +10,15 @@
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/user/module_mappings.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <random>
 #include <utility>
 
 #include <sys/mman.h>
@@ -260,6 +263,38 @@ void mappings()
     // Another object's zap touches nothing.
     int unrelated = 0;
     CHECK(table.zap(&unrelated, 0, 0).value() == 0);
+
+    // A file's zap clears all of its objects in every space, waits once for each
+    // space, and leaves another file's mapping of the same object.
+    {
+        ModuleFile second{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+        const uptr far = base + 64 * page;
+        const auto map = [&](const void* owner, uptr address, ModuleFile& by, void* shown)
+        {
+            CHECK(table.backend().reference(&by));
+            CHECK(table.add(owner, address, 1, &by, shown, 0, 1));
+            CHECK(fault(table, owner, address) == user::ModuleCommit::installed);
+        };
+        for (usize i = 0; i < 6; ++i)
+        {
+            map(i % 2 ? child : parent, far + i * page, second, &buffer.frames[i]);
+        }
+        map(parent, far + 6 * page, file, &buffer.frames[0]);
+        recording.quiesced.clear();
+        CHECK(table.zap_file(&second).value() == 6);
+        for (usize i = 0; i < 6; ++i)
+        {
+            CHECK(!installed(i % 2 ? child : parent, far + i * page));
+        }
+        CHECK(installed(parent, far + 6 * page) && installed(parent, base) && installed(child, base));
+        CHECK(recording.quiesced[parent] == 1 && recording.quiesced[child] == 1);
+        for (const auto* owner : {parent, child})
+        {
+            CHECK(table.drain([&](Table::Pending& pending, usize& cursor)
+                              { return table.remove(owner, far, far + 7 * page, pending, cursor); }));
+        }
+        buffer.closes = 0;
+    }
 
     // A fault racing a zap: the module answered before the zap, the commit
     // sees the zap count moved and the fault asks again.
@@ -591,30 +626,31 @@ void mapping_allowances()
         CHECK(table.add(&compositor, base + i * page, 1, &file, &buffer, 0, 1, true, uid, true));
     }
     CHECK(!table.reserve(&compositor, base - page, base, uid, true));
-    // Both users and the compositor are full. Only direct greeter grants qualify.
-    int greeter{}, forked{};
-    for (usize i = 0; i < user::module_mapping_greeter_reserve; ++i)
+    // Both users and the compositor are full. Only direct service picture grants qualify.
+    int service_picture{}, forked{};
+    for (usize i = 0; i < user::module_mapping_service_picture_reserve; ++i)
     {
         CHECK(table.backend().reference(&file));
-        CHECK(table.add(&greeter, base + i * page, 1, &file, &buffer, 0, 1, false, uid, false, true));
+        CHECK(table.add(&service_picture, base + i * page, 1, &file, &buffer, 0, 1, false, uid, false, true));
     }
-    CHECK(!table.reserve(&greeter, base - page, base, uid, false, true));
-    CHECK(!table.reserve(&greeter, base, base + page, uid));
-    CHECK(!table.drain([&](auto& calls, usize& at) { return table.copy(&greeter, &forked, calls, at); }));
-    auto fixed = table.reserve(&greeter, base, base + page, uid, false, true);
+    CHECK(!table.reserve(&service_picture, base - page, base, uid, false, true));
+    CHECK(!table.reserve(&service_picture, base, base + page, uid));
+    CHECK(!table.drain([&](auto& calls, usize& at) { return table.copy(&service_picture, &forked, calls, at); }));
+    auto fixed = table.reserve(&service_picture, base, base + page, uid, false, true);
     CHECK(fixed);
     table.cancel(fixed.value());
-    auto held = table.prepare(&greeter, base);
+    auto held = table.prepare(&service_picture, base);
     CHECK(
         held
-        && table.drain([&](auto& calls, usize& at) { return table.remove(&greeter, base, base + page, calls, at); })
+        && table.drain([&](auto& calls, usize& at)
+                       { return table.remove(&service_picture, base, base + page, calls, at); })
     );
-    CHECK(!table.reserve(&greeter, base, base + page, uid, false, true));
+    CHECK(!table.reserve(&service_picture, base, base + page, uid, false, true));
     CHECK(table.finish(*held));
-    auto again = table.reserve(&greeter, base, base + page, uid, false, true);
+    auto again = table.reserve(&service_picture, base, base + page, uid, false, true);
     CHECK(again);
     table.cancel(again.value());
-    CHECK(table.detach(&greeter));
+    CHECK(table.detach(&service_picture));
     CHECK(table.detach(&compositor) && table.detach(&peer) && table.detach(other));
     CHECK(table.detach(parent) && table.detach(child) && !recording.references);
 }
@@ -646,6 +682,72 @@ void shared_view_zap()
         CHECK(table.detach(&owner));
     }
     CHECK(!recording.references && !table.backend().pages_in_use);
+}
+
+// First fit among areas whose slots say nothing about their order.
+void placement()
+{
+    Table table;
+    Buffer buffer;
+    ModuleFile file{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+    constexpr uptr base = 0x40000000;
+    const auto add = [&](const void* owner, uptr address, usize pages)
+    {
+        CHECK(table.backend().reference(&file));
+        CHECK(table.add(owner, address, pages, &file, &buffer, 0, 1));
+    };
+    usize passes = 0;
+    const auto place = [&](const void* owner, uptr from, usize size)
+    {
+        for (;; ++passes)
+        {
+            const uptr next = table.past(owner, from, size);
+            if (next == from)
+            {
+                return from;
+            }
+            CHECK(next > from);
+            from = next;
+        }
+    };
+    // A dense run, filled from its end: one area a pass before.
+    constexpr usize run = 1000;
+    for (usize i = run; i--;)
+    {
+        add(parent, base + i * page, 1);
+    }
+    add(child, base + 2 * run * page, 1); // Another space's areas do not matter.
+    CHECK(place(parent, base, page) == base + run * page && passes <= run / 32 + 1);
+    CHECK(place(parent, base - page, page) == base - page && place(parent, base - page, 2 * page) == base + run * page);
+    CHECK(place(child, base, page) == base);
+    CHECK(table.detach(parent) && table.detach(child));
+
+    std::mt19937 random(9);
+    for (usize round = 0; round < 200; ++round)
+    {
+        std::array<bool, 400> taken{};
+        for (usize tries = 0; tries < 150; ++tries)
+        {
+            const usize at = random() % 390, pages = 1 + random() % 4;
+            if (std::none_of(&taken[at], &taken[at + pages], [](bool used) { return used; }))
+            {
+                std::fill(&taken[at], &taken[at + pages], true);
+                add(parent, base + at * page, pages);
+            }
+        }
+        for (const usize pages : {usize{1}, usize{2}, usize{5}, usize{20}})
+        {
+            const usize from = random() % 100;
+            usize expected = from;
+            for (usize at = from; at < expected + pages && at < taken.size(); ++at)
+            {
+                expected = taken[at] ? at + 1 : expected;
+            }
+            CHECK(place(parent, base + from * page, pages * page) == base + expected * page);
+        }
+        CHECK(table.detach(parent));
+    }
+    CHECK(!recording.references);
 }
 
 void split_during_zap()
@@ -893,6 +995,7 @@ int main()
     shared_slots();
     owner_lookup();
     mapping_allowances();
+    placement();
     split_during_zap();
     shared_view_zap();
     fault_pins();

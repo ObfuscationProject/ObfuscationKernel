@@ -273,6 +273,7 @@ Result<ProcessSlot*> SchedulerState::prepare_process(
     auto& process = slot->block();
     process.children_.bind(children_);
     process.task_lock_ = &slot->task;
+    process.retirement_ = retirement_;
     process.process_slot_ = static_cast<u16>(slot - slots_.data());
     process.start_ns_ = accounting_now();
     process.threads_[0] = ThreadControlBlock{
@@ -385,6 +386,32 @@ Result<ThreadId> SchedulerState::create_thread(ProcessId pid, arch::CpuContext i
     return create_thread_prepared(pid, initial_context, [](ThreadControlBlock&) { return Status::success(); });
 }
 
+// Only a watched departure needs tty. Re-enter in rank order and keep
+// tty through the mutation so a new watch cannot slip in after revocation.
+struct SchedulerState::PtyDeparture
+{
+    PtyNotification notice;
+    std::optional<TtyLock::Guard> tty;
+
+    template <typename Hold, typename Resource>
+    void prepare(
+        SchedulerState& scheduler,
+        const ProcessControlBlock& process,
+        std::optional<Hold>& hold,
+        Resource& resource
+    )
+    {
+        if (!scheduler.pty_field_.watches(process.process_group_id()))
+        {
+            return;
+        }
+        hold.reset();
+        tty.emplace(scheduler.tty_lock_);
+        scheduler.leave_pty_group(process, notice);
+        hold.emplace(resource);
+    }
+};
+
 Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuId cpu)
 {
     smp::check_bkl("SchedulerState::exit_thread");
@@ -399,8 +426,9 @@ Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuI
         return Status::not_found("thread retirement identity not found");
     }
     {
+        PtyDeparture departure;
         auto& slot = task_slot(*process);
-        TaskHold hold{slot};
+        std::optional<TaskHold> hold{std::in_place, slot};
         if (process->departed() || thread->state == ProcessState::exited)
         {
             return Status::already_exists("thread is already retired");
@@ -412,6 +440,14 @@ Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuI
         if (thread->entry_stack.pool || thread->kernel_stack_top)
         {
             return Status::busy("thread-owned kernel stack must be retired first");
+        }
+        if (pty_field_.watches(process->process_group_id()) && process->live_threads().size() == 1)
+        {
+            departure.prepare(*this, *process, hold, slot);
+            if (thread_running_on_other_cpu(*thread, cpu))
+            {
+                return Status::busy("thread selected during retirement");
+            }
         }
         thread->wait_registration.cancel();
         thread->native_deadline.cancel();
@@ -437,6 +473,7 @@ Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuI
     // before the lease retires, as in finish_process.
     if (!live)
     {
+        process->retire_identity();
         hangup_exiting_leader(*process);
         retire_console_process(pid);
     }
@@ -3212,7 +3249,12 @@ Status SchedulerState::set_process_group(ProcessId caller, i32 pid, i32 pgid)
         }
     }
     {
-        const TableHold table{task_table_};
+        PtyDeparture departure;
+        std::optional<TableHold> table{std::in_place, task_table_};
+        if (process->process_group_id() != static_cast<ProcessId>(pgid))
+        {
+            departure.prepare(*this, *process, table, task_table_);
+        }
         change_process_group(*process, static_cast<ProcessId>(pgid));
     }
     {
@@ -3249,7 +3291,9 @@ Result<ProcessId> SchedulerState::create_session(ProcessId caller)
         }
     }
     {
-        const TableHold table{task_table_};
+        PtyDeparture departure;
+        std::optional<TableHold> table{std::in_place, task_table_};
+        departure.prepare(*this, *process, table, task_table_);
         process->session_.id = caller;
         change_process_group(*process, caller);
     }
@@ -3323,6 +3367,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         const net::ServiceScope net;
         native_tcp_service_->cancel_process(pid);
     }
+    process->retire_identity();
     // The native exec claimer closes these after retiring the old VM's futex words.
     if (transition(pid) != GroupTransition::exec)
     {
@@ -3471,6 +3516,7 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
     {
         return status;
     }
+    process->retire_identity();
     // The terminal hangup is queued before the lease retires (its signals are
     // drained before the orphan pass of the exit commit, as in Linux do_exit).
     hangup_exiting_leader(*process);
@@ -3484,7 +3530,9 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
     process->set_termination_signal(signal);
     if (auto* slot = visible_slot(pid))
     {
-        TaskGuard guard{*slot};
+        PtyDeparture departure;
+        std::optional<TaskHold> hold{std::in_place, *slot};
+        departure.prepare(*this, *process, hold, *slot);
         process->set_state(ProcessState::zombie);
         process->job_ = {};
         slot->set_flag(RunFlag::stopped, false);
@@ -4766,6 +4814,63 @@ usize SchedulerState::probe_poll_waiters()
         }
     }
     return probed;
+}
+
+bool SchedulerState::live_recipient(ProcessId session, ProcessId group, ProcessId leaving)
+{
+    const TableHold table{task_table_};
+    for (const auto& member : process_range())
+    {
+        if (member.pid() != leaving && member.session_id() == session && member.process_group_id() == group
+            && member.live_count())
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+PtyField* SchedulerState::watch_pty(private_pty::Handle master, u64 generation, PtyField::Revoke revoke)
+{
+    smp::check_held(tty_lock_, "SchedulerState::watch_pty");
+    const auto* target = pty_transport_.terminal(master.slot, master.generation);
+    const private_pty::Handle slave{master.slot, master.generation, private_pty::Side::slave};
+    if (!target || !pty_transport_.open_count(slave) || !target->session || !target->foreground
+        || tty::hides_line(target->termios))
+    {
+        return nullptr;
+    }
+    // Publish before sampling membership under task_table and task. A
+    // departing member either sees the watch or is gone from this sample.
+    pty_field_.foreground.store(static_cast<u32>(target->foreground), std::memory_order_relaxed);
+    if (!live_recipient(target->session, target->foreground))
+    {
+        pty_field_.foreground.store(0, std::memory_order_relaxed);
+        return nullptr;
+    }
+    pty_field_.terminal = {static_cast<u16>(master.slot + 1), master.generation};
+    pty_field_.session = target->session;
+    pty_field_.generation = generation;
+    pty_field_.revoke = revoke;
+    return &pty_field_;
+}
+
+void SchedulerState::revoke_pty(TerminalRef ref, PtyNotification& notice)
+{
+    if (pty_field_.terminal == ref && pty_field_.foreground.load(std::memory_order_relaxed))
+    {
+        notice.wake = pty_field_.revoke(pty_field_.generation);
+        pty_field_.foreground.store(0, std::memory_order_relaxed);
+    }
+}
+
+void SchedulerState::leave_pty_group(const ProcessControlBlock& process, PtyNotification& notice)
+{
+    if (pty_field_.watches(process.process_group_id())
+        && !live_recipient(pty_field_.session, process.process_group_id(), process.pid()))
+    {
+        revoke_pty(pty_field_.terminal, notice);
+    }
 }
 
 // clang-format off: the order of these includes matters

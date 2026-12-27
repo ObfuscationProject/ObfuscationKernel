@@ -5,6 +5,7 @@
 #include "ok/tty/n_tty.hpp"
 
 #include <array>
+#include <atomic>
 
 // Terminal objects (docs/modules/tty.md section 1). The console is terminal 0;
 // PTY slaves follow as 1 + slot. A terminal owns its termios, window, N_TTY
@@ -44,6 +45,38 @@ struct TerminalRef
 };
 
 inline constexpr TerminalRef console_terminal_ref{0, 0};
+
+// One focused field per seat. Only the group is observed outside tty.
+// Zero disarms the watch, including when the window ends the field.
+struct PtyField
+{
+    using Wake = void (*)();
+    using Revoke = Wake (*)(u64 generation);
+
+    TerminalRef terminal{};
+    ProcessId session{};
+    u64 generation{};
+    Revoke revoke{};
+    std::atomic<u32> foreground{};
+
+    [[nodiscard]] bool watches(ProcessId group) const
+    {
+        return group && foreground.load(std::memory_order_relaxed) == group;
+    }
+};
+
+struct PtyNotification
+{
+    PtyField::Wake wake{};
+
+    ~PtyNotification()
+    {
+        if (wake)
+        {
+            wake();
+        }
+    }
+};
 
 // A terminal open file description as an ioctl subject, keyed by the OFD.
 struct TerminalSubject

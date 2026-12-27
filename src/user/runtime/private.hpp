@@ -1439,7 +1439,7 @@ Result<uptr> native_mmap_module(
     u8 flags,
     bool read_only = false,
     u32 uid = 0,
-    bool greeter = false
+    bool service_picture = false
 );
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.
@@ -1728,26 +1728,24 @@ bool module_file_ioctl(
     i64& result
 );
 // read/write, or pread64/pwrite64 (`positioned`: the offset is arguments[3]).
-bool module_file_io(
+i64 module_file_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
-    const sched::OpenFileDescription& open,
     const std::array<uptr, 6>& arguments,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     bool positioned = false
 );
 // readv/writev (and the single-vector calls above): one module call per segment.
-bool module_file_vector_io(
+i64 module_file_vector_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
-    const sched::OpenFileDescription& open,
-    uptr fd,
+    i32 fd,
     std::span<const PipeVector> vectors,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     std::optional<u64> offset
 );
 bool module_file_mmap(
@@ -1759,7 +1757,7 @@ bool module_file_mmap(
 // The device_read channel a poll of a module file watches; 0 for another description.
 [[nodiscard]] u64 module_file_wait_key(const sched::OpenFileDescription& description);
 // The module's ready mask for a description; false when it names no module file.
-bool module_file_poll_events(Kernel& kernel, u16 description, u16& events);
+bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, u16& events);
 // Native terminal ioctls (struct ok_termios); Linux uses TtyIoctlCodec in linux_bootstrap.hpp.
 i64 tty_terminal_control(
     Kernel& kernel,

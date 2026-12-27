@@ -51,10 +51,10 @@ its first kernel access.
 | seat0 | `OK_SEAT_IOC_ACQUIRE` | The lease; `EBUSY` while another live process holds it. A dead holder's lease is reclaimed. Acquiring discards input queued while nobody held it. |
 | seat0 | `OK_SEAT_IOC_RELEASE` | Ends the lease and starts blanking and deactivating each active scanout. Reports a driver failure even though the lease has ended. |
 | displayN | `GET_INFO` | The driver's modes (up to 8) and the active one, the name, buffer counts, `OK_DISPLAY_MODE_SOFTWARE_VBLANK` unless the driver has a hardware vblank. |
-| displayN | `SET_MODE` | Lease holder only: switches to a listed mode (`ScanoutDevice::set_mode`), keeps buffers (present clips), queues `MODE_CHANGED` with the index. A retiring scanout returns `EAGAIN`. |
+| displayN | `SET_MODE` | Lease holder only: switches to a listed mode (`ScanoutDevice::set_mode`), keeps buffers (present clips), queues `MODE_CHANGED` with the index. That event always arrives: it replaces the flip events before it, unread or outstanding, so their `VBLANK` does not come any more. A retiring scanout returns `EAGAIN`. |
 | displayN | `CREATE_BUFFER` / `DESTROY_BUFFER` | XRGB8888 dumb buffers up to the mode size and 1920x1080; 16 in the system. Storage is a sealed shared-memory file of the native page pool (which draws from the kernel frame allocator); pitch is width * 4, length whole pages, mmap offset handle * 16 MiB. |
 | displayN | `mmap(MAP_SHARED, offset)` | Only the creating process, only within the buffer; the memfd mapping path (aliases keep pages alive after destroy or exit). |
-| displayN | `PRESENT` | Requires the lease. The first present returns `EBUSY` during firmware reclaim. Otherwise it clears and flushes the whole scanout before activation. Then the buffer is copied into the driver's framebuffer and flushed; the flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event. If the scanout is retiring or an event is requested with all 16 slots full, `EAGAIN` precedes activation, copying and presentation accounting. |
+| displayN | `PRESENT` | Requires the lease. A window compositor supplies the current delivered scene serial in `scene` (formerly reserved). Other users supply zero. A stale submission gets `EAGAIN` before pixel copying, or black while covered. The first present returns `EBUSY` during firmware reclaim. Otherwise it clears and flushes the whole scanout before activation. Then the buffer is copied into the driver's framebuffer and flushed; the flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event. If the scanout is retiring or an event is requested with all 16 slots full, `EAGAIN` precedes activation, copying and presentation accounting. |
 | displayN | `WAIT_VBLANK` | Blocks until the given sequence starts (zero selects the next). Returns `EOVERFLOW` before copying out or sleeping if the timestamp exceeds 64 bits. |
 | displayN | `read` | Whole `ok_display_event` records whose vblank has started; blocks until one is due (`EAGAIN` with `O_NONBLOCK`). A former holder reads one pending `LEASE_REVOKED` per display even after another acquisition, then `EACCES` while unleased. |
 | displayN, eventN | `poll`/`select` | `POLLIN` for a readable event, including an unread revocation on that display. Otherwise `POLLERR` without the lease or device. |
@@ -164,8 +164,8 @@ ends. Both readiness and the read path consult the current owner. A raw read
 that drains records during that interval hands them to the service after
 checking the rescue chord. Both paths sample the collection clock under
 the kernel lock and select the oldest queue head, with the lower device
-number first on ties. A span ends at the ring boundary or when another
-device would win. Each handover queries each contributing device's axes
+number first on ties. A span ends after 16 records, at the ring boundary or when
+another device would win, whichever comes first. Each handover queries each contributing device's axes
 once and collects wakes once for all accepted spans and losses. A declined
 span stays queued for the raw reader. The seat takes the window lock
 under the kernel lock. No path takes the kernel lock under the window lock.

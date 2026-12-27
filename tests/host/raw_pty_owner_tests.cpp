@@ -910,6 +910,57 @@ void write_progress_and_read_state()
     empty(table);
 }
 
+void atomic_text()
+{
+    RawPtyTable<1, 64> table;
+    const auto pair = make(table);
+    auto& terminal = *table.terminal(pair.master.slot, pair.master.generation);
+    auto& mode = terminal.termios;
+    mode.lflag |= tty::lflag::echo;
+    const auto word = text("\xe4\xb8\xad");
+    std::array<std::byte, 62> fill{};
+    fill.fill(std::byte{'q'});
+    put(table, pair.master, fill);
+    const auto revision = terminal.ldisc.revision();
+    CHECK(table.write_text(pair.master, word).status().code() == StatusCode::would_block);
+    CHECK(terminal.ldisc.revision() == revision && terminal.ldisc.buffered() == fill.size());
+    take(table, pair.slave, fill);
+    take(table, pair.master, fill);
+    const auto result = table.write_text(pair.master, word);
+    CHECK(result && result.value().bytes == 3);
+    CHECK(result.value().change.wakes == (wake_slave_read | wake_master_read));
+    CHECK(drain(table, pair.slave) == "\xe4\xb8\xad" && drain(table, pair.master) == "\xe4\xb8\xad");
+
+    // Raw mode interprets nothing itself, the program there does.
+    mode = tty::raw_pair_termios();
+    for (const std::string_view command : {"a\r", "\n", "\tb", "\x1b[A", "\x7f"})
+    {
+        CHECK(
+            table.write_text(pair.master, std::as_bytes(std::span{command})).status().code()
+            == StatusCode::invalid_argument
+        );
+    }
+    CHECK(!terminal.ldisc.buffered());
+    mode = tty::linux_pty_termios();
+    mode[tty::Cc::intr] = 'z';
+    CHECK(table.write_text(pair.master, text("abz")).status().code() == StatusCode::invalid_argument);
+    CHECK(!terminal.outbox_count && !terminal.ldisc.buffered() && !table.readiness(pair.master).value().readable);
+    mode.iflag |= tty::iflag::istrip;
+    CHECK(!table.write_text(pair.master, word));
+    mode.iflag &= ~tty::iflag::istrip;
+    put(table, pair.master, fill);
+    CHECK(table.write_text(pair.master, word).status().code() == StatusCode::would_block);
+    CHECK(table.write_text(pair.master, text("x")));
+    CHECK(!table.write_text(pair.master, text("y")));
+    CHECK(table.write(pair.master, text("\n")));
+    CHECK(drain(table, pair.slave) == std::string(62, 'q') + "x\n");
+    CHECK(!table.write_text(pair.slave, word));
+    finish(table, pair);
+    const auto again = make(table);
+    CHECK(!table.write_text(pair.master, word));
+    finish(table, again);
+}
+
 // ptmx-style pairs: dormant, locked, counted opens, N_TTY between the ends,
 // slave reopen keeping input and session, and the master's hangup.
 void multiplexed_terminal_semantics()
@@ -1124,6 +1175,7 @@ int main()
     run("checked-read-preview-identity-commit", checked_read_preview_identity_and_commit);
     run("checked-read-preview-saturation-closure", checked_read_preview_saturation_and_peer_retirement);
     run("raw-termios-and-open-counts", raw_termios_and_open_counts);
+    run("atomic-text", atomic_text);
     run("multiplexed-terminal-semantics", multiplexed_terminal_semantics);
     run("slave-vmin-nonblocking-and-drain", [] { slave_vmin_nonblocking_and_drain(0); });
     run("slave-vtime-nonblocking-and-drain", [] { slave_vmin_nonblocking_and_drain(5); });

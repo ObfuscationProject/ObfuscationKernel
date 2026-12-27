@@ -120,6 +120,21 @@ void test_identity_rearm_and_completion_order()
     CHECK(!thread->wait_registration.pending(administrative));
 }
 
+void test_identity_retirement()
+{
+    Fixture f;
+    static ProcessId retired;
+    f.scheduler.set_identity_retirement([](ProcessId pid) { retired = pid; });
+    const auto owner = f.create();
+    CHECK(f.scheduler.set_credentials(owner, user::default_user_credentials()));
+    CHECK(!retired);
+    CHECK(f.scheduler.set_credentials(owner, user::root_credentials()) && retired == owner);
+    retired = 0;
+    CHECK(f.scheduler.replace_image(owner, f.context, {}) && retired == owner);
+    retired = 0;
+    CHECK(f.scheduler.terminate_process(owner, 9) && retired == owner);
+}
+
 void test_stable_slots_and_lifecycle()
 {
     Fixture f;
@@ -1187,9 +1202,106 @@ void test_model_teardown()
     tests::task_frames = nullptr;
 }
 
+void test_pty_field()
+{
+    using Op = ConsoleControlOperation;
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto pid = f.create();
+    CHECK(s.activate(pid));
+    auto& owner = *s.find(pid);
+    owner.set_execution(ProcessExecution::user_process);
+    owner.leader().native_active = true;
+    auto& resources = owner.resources();
+    auto pair = s.prepare_pty_pair(pid, 0);
+    CHECK(pair && pair.value().validate());
+    const auto fds = pair.value().descriptors();
+    pair.value().publish_checked();
+    const auto master = resources.files.entry(fds[0])->description;
+    const auto slave = resources.files.entry(fds[1])->description;
+    const auto subject = s.terminal_subject(slave).value();
+    const auto endpoint = s.open_description(master)->pty_endpoint;
+    static u64 revoked{}, woken{};
+    static SchedulerState* current{};
+    current = &s;
+    const auto bind = [&](u64 generation)
+    {
+        const TtyLock::Guard tty(s.tty_lock());
+        return s.watch_pty(
+                   endpoint,
+                   generation,
+                   [](u64 old) -> PtyField::Wake
+                   {
+                       CHECK(current->tty_lock().owned_by_current_cpu());
+                       revoked = old;
+                       return []
+                       {
+                           CHECK(!current->tty_lock().owned_by_current_cpu());
+                           ++woken;
+                       };
+                   }
+               )
+               != nullptr;
+    };
+    constexpr u32 hidden = tty::lflag::icanon, line = hidden | tty::lflag::echo, drawn = 0;
+    const auto read_as = [&](u32 flags)
+    {
+        auto mode = tty::raw_pair_termios();
+        mode.lflag |= flags;
+        CHECK(s.terminal_control(subject, {.operation = Op::set_now, .termios = mode}));
+    };
+    const auto group = [&](ProcessId id)
+    { CHECK(s.terminal_control(subject, {.operation = Op::set_foreground, .scalar = static_cast<i32>(id)})); };
+    CHECK(!bind(1));
+    read_as(line);
+    CHECK(s.terminal_control(subject, {.operation = Op::acquire}) && bind(1));
+    group(pid);
+    read_as(line);
+    CHECK(!revoked);
+    read_as(hidden);
+    CHECK(revoked == 1 && woken == 1 && !bind(2));
+    read_as(drawn);
+    CHECK(bind(2));
+    const auto child = s.fork_process(pid).value();
+    CHECK(s.set_process_group(pid, child, child) && revoked == 1);
+    group(child);
+    CHECK(revoked == 2 && bind(3));
+    // A stopped group keeps its terminal until somebody else takes it.
+    CHECK(s.stop_process(child, 19) && revoked == 2 && bind(3));
+    CHECK(s.continue_process(child) && revoked == 2);
+    const auto other = s.fork_process(pid).value();
+    CHECK(s.set_process_group(pid, other, child));
+    CHECK(s.exit_process(child, 0) && revoked == 2);
+    CHECK(s.create_session(other) && revoked == 3 && !bind(4));
+    // A retained zombie can reserve a number but cannot receive text.
+    group(child);
+    CHECK(!bind(4));
+    const auto moved = s.fork_process(pid).value();
+    CHECK(s.set_process_group(pid, moved, child) && bind(4));
+    CHECK(s.set_process_group(pid, moved, pid) && revoked == 4 && !bind(5));
+    CHECK(s.set_process_group(pid, moved, child) && bind(5));
+    CHECK(s.exit_thread(moved, s.find(moved)->leader().tid).value() == 0 && revoked == 5 && !bind(6));
+    group(pid);
+    CHECK(bind(6));
+    CHECK(s.terminal_control(subject, {.operation = Op::detach}) && revoked == 6 && !bind(7));
+    CHECK(s.terminal_control(subject, {.operation = Op::acquire}) && bind(7));
+    const auto last = s.fork_process(pid).value();
+    CHECK(s.set_process_group(pid, last, last));
+    group(last);
+    CHECK(revoked == 7 && bind(8));
+    CHECK(s.exit_process(last, 0) && revoked == 8 && !bind(9));
+    group(pid);
+    CHECK(bind(9));
+    CHECK(s.exit_process(moved, 0) && s.exit_process(other, 0));
+    CHECK(s.close_descriptor(resources, fds[1]) && revoked == 9 && woken == 9 && !bind(10));
+    CHECK(s.close_descriptor(resources, fds[0]) && !bind(10));
+    CHECK(s.drain_all_resources());
+}
+
 int main()
 {
     test_model_teardown();
+    test_pty_field();
     test_resource_visits();
     test_sparse_slots();
     test_exiting_slice();
@@ -1200,6 +1312,7 @@ int main()
     test_queue_path_exec_from_sibling();
     test_signal_termination_range();
     test_identity_rearm_and_completion_order();
+    test_identity_retirement();
     test_stable_slots_and_lifecycle();
     test_current_thread_exec_and_fork();
     test_pipe_readiness_and_peer_exit();

@@ -1306,10 +1306,9 @@ uptr first_fit(const sched::ProcessResources& resources, usize size)
                 break;
             }
         }
-        if (const auto area_end = module_mappings.occupied(&resources, address, address + size);
-            area_end && *area_end > next)
+        if (const uptr past = module_mappings.past(&resources, address, size); past > address && past > next)
         {
-            next = *area_end;
+            next = past;
         }
         if (address < resources.stack_end && address + size > stack_floor(resources) - stack_gap
             && resources.stack_end > next)
@@ -2835,7 +2834,7 @@ Result<uptr> native_mmap_module(
     u8 flags,
     bool read_only,
     u32 uid,
-    bool greeter
+    bool service_picture
 )
 {
     if (!size || (size & (hw::page_size - 1)))
@@ -2863,10 +2862,10 @@ Result<uptr> native_mmap_module(
     static_assert(module_mapping_compositor_reserve >= OK_WINDOW_MAX_DESKTOP_WINDOWS);
     const bool window = file->major == fs::window_major && file->minor == fs::window_minor;
     const bool compositor = window && read_only;
-    greeter = window && !read_only && greeter;
+    service_picture = window && !read_only && service_picture;
     if (fixed)
     {
-        const auto slot = module_mappings.reserve(&resources, hint, hint + size, uid, compositor, greeter);
+        const auto slot = module_mappings.reserve(&resources, hint, hint + size, uid, compositor, service_picture);
         if (!slot)
         {
             return slot.status();
@@ -2908,7 +2907,7 @@ Result<uptr> native_mmap_module(
         read_only,
         uid,
         compositor,
-        greeter
+        service_picture
     );
     if (!added)
     {

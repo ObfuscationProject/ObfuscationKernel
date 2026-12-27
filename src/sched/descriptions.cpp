@@ -54,7 +54,7 @@ Result<i32> SchedulerState::create_child_events(ProcessId pid)
     return slot.value().publish_checked({.child_events = true}, true);
 }
 
-Result<u16> SchedulerState::allocate_description(OpenFileDescription description)
+Result<u16> SchedulerState::allocate_description(OpenFileDescription description, bool window_service)
 {
     // The table under ofd_table, the providers under their own locks (WP7a:
     // free calls of several CPUs allocate at once).
@@ -142,14 +142,14 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
     {
         OK_PATH_COUNT(duplicate_slots);
     }
-    return claim_description_locked(description);
+    return claim_description_locked(description, window_service);
 }
 
-Result<u16> SchedulerState::claim_description_locked(OpenFileDescription description)
+Result<u16> SchedulerState::claim_description_locked(OpenFileDescription description, bool window_service)
 {
     smp::check_held(ofd_table_, "SchedulerState::claim_description_locked");
     OK_PATH_COUNT(description_slots);
-    auto id = descriptions_.claim(pipe_pages_, user::is_system_uid(caller_uid()), description);
+    auto id = descriptions_.claim(pipe_pages_, window_service || user::is_system_uid(caller_uid()), description);
     if (!id)
     {
         if (id.status().code() != StatusCode::already_exists)
@@ -499,7 +499,13 @@ Status SchedulerState::release_description(u16 id)
             const bool master = pty_endpoint.side == private_pty::Side::master;
             const auto retired_pty = [&]
             {
+                PtyNotification notice;
                 const TtyLock::Guard tty(tty_lock_);
+                if (pty_field_.foreground.load(std::memory_order_relaxed)
+                    && pty_transport_.open_count(pty_endpoint) == 1)
+                {
+                    revoke_pty({static_cast<u16>(pty_endpoint.slot + 1), pty_endpoint.generation}, notice);
+                }
                 auto retired = pty_transport_.retire(pty_endpoint);
                 if (retired)
                 {
@@ -699,10 +705,16 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
 {
     OwedWakeBatch owed{owed_wakes_};
     u64 released{};
+    u64 module{};
     {
         const OfdGuard table(ofd_table_);
         if (const auto* open = open_description(description))
         {
+            if (open->module_file)
+            {
+                module = fs::module_file_wait_key(open->module_file);
+                owed.owe(static_cast<u8>(ThreadWaitReason::device_read), module);
+            }
             const auto key = lock_file_key(description, *open);
             owed.owe(static_cast<u8>(ThreadWaitReason::device_read), record_wait_key(key));
             if (record_locks_.close(resources, key))
@@ -710,6 +722,11 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
                 released = record_wait_key(key);
             }
         }
+    }
+    if (module)
+    {
+        // The slot went away even if a duplicate keeps the file alive.
+        wake_waiters(ThreadWaitReason::device_read, module);
     }
     if (released)
     {
@@ -1720,6 +1737,31 @@ Result<usize> SchedulerState::write_pipe_fragment(
     // and the wake is owed from there (spec 4.10).
     wake_waiters(ThreadWaitReason::pipe_read, pipe);
     return count;
+}
+
+Result<u8> SchedulerState::enqueue_pty_text(
+    private_pty::Handle master,
+    u64 generation,
+    std::span<const std::byte> text,
+    OwedWakeBatch& owed
+)
+{
+    smp::check_held(tty_lock_, "SchedulerState::enqueue_pty_text");
+    const TerminalRef ref{static_cast<u16>(master.slot + 1), master.generation};
+    // Every change of the recipient has cleared the watch before it happened.
+    if (generation != pty_field_.generation || ref != pty_field_.terminal
+        || !pty_field_.foreground.load(std::memory_order_relaxed))
+    {
+        return Status::no_device("PTY recipient changed");
+    }
+    auto result = pty_transport_.write_text(master, text);
+    if (!result)
+    {
+        return result.status();
+    }
+    const auto wakes = result.value().change.wakes;
+    owe_pty(owed, master, wakes);
+    return wakes;
 }
 
 // clang-format off: the order of these includes matters

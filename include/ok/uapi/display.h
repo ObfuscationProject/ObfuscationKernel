@@ -92,10 +92,10 @@ struct ok_display_buffer_request
 
 struct ok_display_present
 {
-    uint32_t size;   /* sizeof(struct ok_display_present) */
-    uint32_t handle; /* buffer to scan out */
-    uint32_t flags;  /* OK_DISPLAY_PRESENT_* */
-    uint32_t reserved;
+    uint32_t size;     /* sizeof(struct ok_display_present) */
+    uint32_t handle;   /* buffer to scan out */
+    uint32_t flags;    /* OK_DISPLAY_PRESENT_* */
+    uint32_t scene;    /* window compositor: GET_SCENE serial, otherwise zero. Stale scene: EAGAIN. */
     uint64_t sequence; /* out: vblank sequence the flip is latched on */
 };
 
@@ -112,6 +112,8 @@ struct ok_display_vblank
 
 #define OK_DISPLAY_EVENT_VBLANK 1U
 #define OK_DISPLAY_EVENT_LEASE_REVOKED 2U
+/* The display shows another mode. No VBLANK follows for a present before it, and
+ * an unread event before it is gone: present again, with a buffer of the new size. */
 #define OK_DISPLAY_EVENT_MODE_CHANGED 3U
 
 /* read() on a display descriptor returns whole events; EAGAIN when none is due. */
@@ -121,7 +123,7 @@ struct ok_display_event
     uint32_t type; /* OK_DISPLAY_EVENT_* */
     uint64_t sequence;
     uint64_t timestamp_ns; /* CLOCK_MONOTONIC */
-    uint32_t data;         /* VBLANK: the presented buffer handle */
+    uint32_t data;         /* VBLANK: the presented buffer handle; MODE_CHANGED: the mode's index */
     uint32_t reserved;
 };
 

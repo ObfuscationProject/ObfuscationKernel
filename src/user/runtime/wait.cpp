@@ -1018,7 +1018,7 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
                 }
                 continue;
             }
-            if (u16 module_events{}; module_file_poll_events(kernel, wait.descriptions[i], module_events))
+            if (u16 module_events{}; module_file_poll_events(kernel, wait.pid, wait.descriptions[i], module_events))
             {
                 // A module file: its module's poll answers (module_files.cpp).
                 u16 result = module_events & (OK_POLLERR | OK_POLLHUP);

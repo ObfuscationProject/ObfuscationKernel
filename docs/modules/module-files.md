@@ -44,7 +44,11 @@ bounded by the capacities above.
 The kernel's own services use the same table and page runs for their nodes
 (`window-service.md`). They own slot 16 (`kernel_file_slot`,
 `kernel_memory_slot`), which no module context can name, with files of their
-own, so neither side can use up the other's.
+own, so neither side can use up the other's. The window node refuses
+ordinary opens once 220 of its 256 files are open, its services' included. Root and manager-designated
+service opens can reach the reserve. The node checks authorization
+again before taking a reserved file. Poll and epoll pass the waiting
+process's identity to the window node even on a rescan from another task.
 
 ### The operations (a runtime boundary)
 
@@ -169,12 +173,14 @@ fresh module transfers and ioctls run without the big kernel lock
 - **The route.** Fresh `ioctl`, `read`, `write`, `pread64`, `pwrite64`,
   `readv` and `writev` calls run free even beside sibling threads. The route
   pins the description with a reference when a sibling could close the slot.
-  Scalar and vectored transfers use that description throughout. The device
-  node's `concurrent_io()` does not apply to the module's callbacks, which
-  can wait for work on CPU 0. Linux ioctl forwarding and native handlers
-  borrow the route pin through `PosixService::FileBinding`. A parked poll
-  retains its own references and links channels before checking readiness.
-  Epoll waits enter under the kernel lock because the set can change.
+  Scalar and vectored transfers pass that description straight to the module
+  handler, and held file routes keep the same pin. A missing description
+  gives `EBADF`. The device node's `concurrent_io()` does not apply to the
+  module's callbacks, which can wait for work on CPU 0. Linux ioctl
+  forwarding and native handlers borrow the route pin through
+  `PosixService::FileBinding`. A parked poll retains its own references and
+  links channels before checking readiness. Epoll waits enter under the
+  kernel lock because the set can change.
 - **The handlers** take a reference on the file (under `module_files`), drop
   the lock and call the module with no kernel lock held: no BKL, no class A
   lock, no class B gate. The module serializes itself with its own mutexes
@@ -201,6 +207,11 @@ fresh module transfers and ioctls run without the big kernel lock
   slot`) and asks again: a wake between the first `-EAGAIN` and the link is
   seen by the second read (spec 4.3 A3), which either parks the caller or
   cancels the wait and returns. A read that finds data costs no wait.
+  Close and replacement wake the old channel at descriptor retirement,
+  even when a duplicate survives. After linking and again on redispatch
+  the read checks the file slot and generation. A changed file gives
+  `EBADF`. An unchanged file can park again. The thread stores only the
+  identity, so interruption and exit retain no file reference.
   `native_module_file_wake(file)` wakes the channel; it takes the wait hash
   buckets (`wait_hash`, 50) and task locks, so it may be called from any
   context except an interrupt top half, holding no lock ranked at or above
@@ -433,7 +444,8 @@ the module keeps a frame it answered until it zapped it or the object's last
   personality may ask `PROT_EXEC` (not with `PROT_WRITE`). The module's
   `mmap` runs with no table lock held; then the kernel places an area
   (`native_mmap_module`, `src/user/runtime/vm.cpp`): the first fit that no
-  record and no other area occupies, or the `MAP_FIXED` range after an
+  record and no other area occupies (`past` sorts the 32 nearest areas in each
+  pass, since slots have no order), or the `MAP_FIXED` range after an
   unmap of what was there, under one hold of `mm`. The new area's slot is
   taken before the unmap (`reserve`, `fill`): a few spare slots serve a
   replacement in a full table while a fault keeps the old area's slot.
@@ -452,9 +464,9 @@ the module keeps a frame it answered until it zapped it or the object's last
   immediately and each removed area stays charged through its last pin.
   Two pools remain available when ordinary slots fill. The kernel window
   node's permanently read-only grants have 256 slots for compositor views,
-  enough for one full scene. The node marks direct mappings of a greeter
-  desktop's own buffers with `ModuleMapping::greeter`. These have eight
-  slots regardless of UID. Both reserves apply to mmap and MAP_FIXED.
+  enough for one full scene. The node marks the first direct mapping of a
+  protected service picture with `ModuleMapping::service_picture`. These
+  have 34 slots regardless of UID, two per shell and engine. Both reserves apply to mmap and MAP_FIXED.
   Further grants, split tails and fork copies use ordinary slots. Retained
   mappings still occupy their slots across restarts. All three pools
   share eight temporary slots for replacing whole areas in the same account.
@@ -513,8 +525,10 @@ the module keeps a frame it answered until it zapped it or the object's last
   a tail behind the cursor. The scan collects up to eight distinct roots.
   After dropping the lock it runs `quiesce_root` for each, or one
   `quiesce_root(0)` covering every CPU window if there were more.
-  No allocation or process-sized array is needed during revocation. A fault callback runs without `mm` or `module_maps`. A commit
-  after a zap sees the changed count and asks again. A zap may wait, so
+  No allocation or process-sized array is needed during revocation. A fault
+  callback runs without `mm` or `module_maps`. A commit after a zap sees the
+  changed count and asks again. `zap_file` does the same for everything one
+  file maps, in one traversal. A zap may wait, so
   no spin lock may be held across it.
 - **Teardown, fork, exec, mprotect.** `munmap` (and `MAP_FIXED`) trims an
   area, splits it in two (the tail is a new area: `map_open`) or removes it
@@ -582,7 +596,7 @@ Hosted models (scope=model):
   a zap (the commit is stale and the fault asks again), `munmap` trimming
   and splitting an area (`map_open` for the tail), `fork`, `mprotect`, exit
   and exec closing every mapping once, sparse pages shared across owners,
-  owner, UID and system exhaustion, compositor and greeter capacity, failed
+  owner, UID and system exhaustion, compositor and service picture capacity, failed
   growth at a page boundary and balanced file references. Guarded pages
   detect scans of unrelated owners and recounts within a fork batch.
   A split during the first quiescence puts the ninth root's tail into

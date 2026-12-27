@@ -43,13 +43,13 @@ inline constexpr usize module_mapping_capacity = 4096;
 inline constexpr usize module_mapping_owner_limit = 1024;
 inline constexpr usize module_mapping_user_limit = 2048;
 inline constexpr usize module_mapping_compositor_reserve = 256;
-inline constexpr usize module_mapping_greeter_reserve = 8;
+inline constexpr usize module_mapping_service_picture_reserve = 34; // Two per shell and engine.
 inline constexpr usize module_mapping_chunk = 64;
 // Slots that only a replacement of an area takes, while a fault still keeps the
 // slot of the old one.
 inline constexpr usize module_mapping_spares = 8;
 inline constexpr usize module_mapping_pages =
-    (module_mapping_capacity + module_mapping_compositor_reserve + module_mapping_greeter_reserve
+    (module_mapping_capacity + module_mapping_compositor_reserve + module_mapping_service_picture_reserve
      + module_mapping_spares + module_mapping_chunk - 1)
     / module_mapping_chunk;
 
@@ -246,7 +246,7 @@ public:
     {
         ordinary,
         compositor_view,
-        greeter_buffer
+        service_buffer
     };
 
     struct Area
@@ -303,7 +303,7 @@ public:
         bool read_only = false,
         u32 uid = 0,
         bool compositor = false,
-        bool greeter = false
+        bool service_picture = false
     )
     {
         if (!owner || !file || !pages || (begin & (hw::page_size - 1)) || pages > (~uptr{0} - begin) / hw::page_size)
@@ -315,7 +315,7 @@ public:
         {
             return Status::already_exists("module mapping areas overlap");
         }
-        const auto slot = allocate_locked(owner, uid, pool_locked(compositor, greeter));
+        const auto slot = allocate_locked(owner, uid, pool_locked(compositor, service_picture));
         if (slot == capacity)
         {
             return Status::no_memory("module mapping table is full");
@@ -333,18 +333,18 @@ public:
         uptr end,
         u32 uid = 0,
         bool compositor = false,
-        bool greeter = false
+        bool service_picture = false
     )
     {
         const Guard guard(lock_);
-        auto reserved = pool_locked(compositor, greeter);
+        auto reserved = pool_locked(compositor, service_picture);
         bool replacing = false;
         for (usize slot = 0; next_locked(slot, owner); ++slot)
         {
             const auto& area = at(slot);
             // A replacement may borrow only against the account it will refund.
             const bool eligible = area.reserved == ordinary || (area.reserved == compositor_view && compositor)
-                                  || (area.reserved == greeter_buffer && greeter);
+                                  || (area.reserved == service_buffer && service_picture);
             if (area.used && area.uid == uid && eligible && area.begin >= begin && area.end() <= end)
             {
                 reserved = area.reserved;
@@ -400,6 +400,46 @@ public:
             }
         }
         return last;
+    }
+
+    // A step of a first fit: from `begin` on, the place after the areas that leave
+    // less than `size` bytes before or between them. `begin` itself when none is
+    // in the way, otherwise ask again from the answer. Slots are in no order, so
+    // one pass sorts the nearest few: a dense run of n areas takes about n / 32
+    // passes and not one for each area.
+    [[nodiscard]] uptr past(const void* owner, uptr begin, usize size) const
+    {
+        struct Extent
+        {
+            uptr begin;
+            uptr end;
+        };
+
+        std::array<Extent, 32> nearest;
+        usize count = 0;
+        {
+            const Guard guard(lock_);
+            for (usize slot = 0; next_locked(slot, owner); ++slot)
+            {
+                const auto& area = at(slot);
+                if (!area.used || area.end() <= begin
+                    || (count == nearest.size() && area.begin > nearest[count - 1].begin))
+                {
+                    continue;
+                }
+                usize to = count < nearest.size() ? count++ : count - 1;
+                for (; to && nearest[to - 1].begin > area.begin; --to)
+                {
+                    nearest[to] = nearest[to - 1];
+                }
+                nearest[to] = {area.begin, area.end()};
+            }
+        }
+        for (usize i = 0; i < count && (nearest[i].begin <= begin || nearest[i].begin - begin < size); ++i)
+        {
+            begin = nearest[i].end;
+        }
+        return begin;
     }
 
     // Count whole areas' pages and check permanent restrictions before staging changes.
@@ -490,38 +530,14 @@ public:
     // the number of areas it touched.
     Result<usize> zap(const void* object, u64 first_page, u64 pages)
     {
-        usize touched = 0;
-        const u64 last = pages == 0 || first_page + pages < first_page ? ~u64{0} : first_page + pages;
-        // A split can put a tail behind a cursor as soon as the lock drops.
-        ModulePendingCalls<0> pending;
-        {
-            const Guard guard(lock_);
-            ++statistics_.zaps;
-            for (usize cursor = 0; next_locked(cursor); ++cursor)
-            {
-                auto& area = at(cursor);
-                if (!area.used || area.object != object)
-                {
-                    continue;
-                }
-                const u64 area_last = area.first_page + area.pages;
-                const u64 from = first_page > area.first_page ? first_page : area.first_page;
-                const u64 to = last < area_last ? last : area_last;
-                if (from >= to)
-                {
-                    continue;
-                }
-                ++area.zap;
-                ++touched;
-                ++statistics_.zapped_areas;
-                clear_locked(area, area.begin + (from - area.first_page) * hw::page_size, to - from, pending);
-            }
-        }
-        if (auto status = pending.run(*this); !status)
-        {
-            return status;
-        }
-        return touched;
+        return zap_areas([object](const Area& area) { return area.object == object; }, first_page, pages);
+    }
+
+    // The same for all that `file` maps, whatever the objects: one traversal
+    // and one quiesce of each space. The pointer is only compared.
+    Result<usize> zap_file(const ModuleFile* file)
+    {
+        return zap_areas([file](const Area& area) { return area.file == file; }, 0, 0);
     }
 
     // munmap and MAP_FIXED: the areas of `owner` lose [begin, end). An area
@@ -915,13 +931,13 @@ private:
         ++statistics_.made;
     }
 
-    Pool pool_locked(bool compositor, bool greeter) const
+    Pool pool_locked(bool compositor, bool service_picture) const
     {
         if (compositor && reserved_ < module_mapping_compositor_reserve)
         {
             return compositor_view;
         }
-        return greeter && greeter_ < module_mapping_greeter_reserve ? greeter_buffer : ordinary;
+        return service_picture && service_picture_ < module_mapping_service_picture_reserve ? service_buffer : ordinary;
     }
 
     usize user_charges_locked(u32 uid) const
@@ -966,17 +982,19 @@ private:
         const auto remaining = [extra](usize limit, usize count)
         { return count < limit + extra ? limit + extra - count : 0; };
         usize space = remaining(module_mapping_owner_limit, local);
-        const usize regular = taken_ - reserved_ - greeter_;
+        const usize regular = taken_ - reserved_ - service_picture_;
         const usize limit = reserved == compositor_view  ? module_mapping_compositor_reserve
-                            : reserved == greeter_buffer ? module_mapping_greeter_reserve
+                            : reserved == service_buffer ? module_mapping_service_picture_reserve
                                                          : module_mapping_capacity;
-        const usize used = reserved == compositor_view ? reserved_ : reserved == greeter_buffer ? greeter_ : regular;
+        const usize used = reserved == compositor_view  ? reserved_
+                           : reserved == service_buffer ? service_picture_
+                                                        : regular;
         // Replacements in different pools share the same eight spares.
         if (replacing && used >= limit)
         {
             const auto excess = [](usize count, usize bound) { return count > bound ? count - bound : 0; };
             if (excess(regular, module_mapping_capacity) + excess(reserved_, module_mapping_compositor_reserve)
-                    + excess(greeter_, module_mapping_greeter_reserve)
+                    + excess(service_picture_, module_mapping_service_picture_reserve)
                 >= module_mapping_spares)
             {
                 return 0;
@@ -1034,7 +1052,7 @@ private:
                 selected->charge(owner, reserved == ordinary ? uid : 0);
                 ++taken_;
                 reserved_ += reserved == compositor_view;
-                greeter_ += reserved == greeter_buffer;
+                service_picture_ += reserved == service_buffer;
                 area.owner = owner;
                 area.uid = uid;
                 area.reserved = reserved;
@@ -1049,7 +1067,7 @@ private:
     {
         auto& chunk = chunks_[slot / module_mapping_chunk];
         reserved_ -= at(slot).reserved == compositor_view;
-        greeter_ -= at(slot).reserved == greeter_buffer;
+        service_picture_ -= at(slot).reserved == service_buffer;
         at(slot) = {};
         --taken_;
         if (!--chunk.charged)
@@ -1068,6 +1086,43 @@ private:
         return generation_;
     }
 
+    template <typename Shows>
+    Result<usize> zap_areas(Shows shows, u64 first_page, u64 pages)
+    {
+        usize touched = 0;
+        const u64 last = pages == 0 || first_page + pages < first_page ? ~u64{0} : first_page + pages;
+        // A split can put a tail behind a cursor as soon as the lock drops.
+        ModulePendingCalls<0> pending;
+        {
+            const Guard guard(lock_);
+            ++statistics_.zaps;
+            for (usize cursor = 0; next_locked(cursor); ++cursor)
+            {
+                auto& area = at(cursor);
+                if (!area.used || !shows(area))
+                {
+                    continue;
+                }
+                const u64 area_last = area.first_page + area.pages;
+                const u64 from = first_page > area.first_page ? first_page : area.first_page;
+                const u64 to = last < area_last ? last : area_last;
+                if (from >= to)
+                {
+                    continue;
+                }
+                ++area.zap;
+                ++touched;
+                ++statistics_.zapped_areas;
+                clear_locked(area, area.begin + (from - area.first_page) * hw::page_size, to - from, pending);
+            }
+        }
+        if (auto status = pending.run(*this); !status)
+        {
+            return status;
+        }
+        return touched;
+    }
+
     template <typename Calls>
     void clear_locked(const Area& area, uptr address, usize pages, Calls& pending)
     {
@@ -1081,7 +1136,7 @@ private:
 
     mutable Lock lock_{};
     std::array<Chunk, module_mapping_pages> chunks_{};
-    usize taken_{}, reserved_{}, greeter_{};
+    usize taken_{}, reserved_{}, service_picture_{};
     u32 generation_{};
     Statistics statistics_{};
     Backend backend_{};
@@ -1094,4 +1149,6 @@ namespace ok::user::native
 // The kernel's table's zap (src/user/runtime/module_files.cpp), linked only
 // where the native runtime is: native_module_unmap_mapping_range calls it.
 Status zap_module_mappings(const void* object, u64 first_page, u64 pages) __attribute__((weak));
+// Everything one file maps: a revoked window compositor's pictures.
+Status zap_module_file_mappings(const ModuleFile* file) __attribute__((weak));
 } // namespace ok::user::native

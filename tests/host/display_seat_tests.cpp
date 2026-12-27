@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <vector>
 
 using namespace ok;
@@ -858,6 +859,7 @@ struct Leaving final : display::InputTaker
 
     bool input(u32, std::span<const ok_input_event> events, const std::array<display::InputAxis, 2>&) override
     {
+        CHECK(events.size() <= display::input_drain_batch);
         if (accept)
         {
             --accept;
@@ -895,12 +897,12 @@ struct Leaving final : display::InputTaker
     {
     }
 
-    bool begin_present(u32) override
+    Result<bool> begin_present(u32, u32) override
     {
         return true;
     }
 
-    void presented(u32) override
+    void presented(u32, u32) override
     {
     }
 };
@@ -927,6 +929,12 @@ void merged_spans()
     CHECK(!seat.service(40) && taker.connected && !taker.accept && taker.batches == 1);
     CHECK((taker.codes == std::vector<u16>{30, 31, 32, 42, 33, 34, 35}));
     CHECK(first.queries == 2 && second.queries == 2);
+    send_keys(first, 0, 100);
+    second.key(42, 1);
+    taker.accept = 14;
+    CHECK(!seat.service(41) && taker.connected && !taker.accept && taker.batches == 2);
+    CHECK(taker.codes.size() == 108 && taker.codes.back() == 42);
+    CHECK(first.queries == 4 && second.queries == 4);
     CHECK(seat.release(42));
 }
 
@@ -1079,6 +1087,35 @@ void modes()
     put(*reserved.value(), 31, 15, 0x00abcdefu);
     CHECK(seat.present(40, 0, reserved.value()->handle, 0, 1'000'000'000, page_of));
     CHECK(scanout.large_[15 * 32 + 31] == 0x00abcdefu);
+
+    // A change ends the flips before it, due or not, and is told even after
+    // more of them than the queue holds.
+    std::mt19937 random(15);
+    u64 now = 2'000'000'000;
+    const auto flip = [&]
+    {
+        now += random() % 20'000'000;
+        return seat.present(40, 0, reserved.value()->handle, OK_DISPLAY_PRESENT_EVENT, now, page_of);
+    };
+    for (u32 round = 0; round < 200; ++round)
+    {
+        for (u32 left = random() % 40; left; --left)
+        {
+            if (!flip() || random() % 8 == 0)
+            {
+                static_cast<void>(seat.read_display_events(40, 0, now + 40'000'000, {events.data(), 1}));
+            }
+        }
+        const u32 mode = seat.display_info(0).value().active_mode ^ 1;
+        CHECK(seat.set_mode(40, 0, mode, now));
+        const auto later = flip();
+        CHECK(later);
+        now = later.value().deadline_ns;
+        read = seat.read_display_events(40, 0, now, events);
+        CHECK(read && read.value() == 2 && events[0].type == OK_DISPLAY_EVENT_MODE_CHANGED && events[0].data == mode);
+        CHECK(events[1].type == OK_DISPLAY_EVENT_VBLANK && events[1].sequence == later.value().sequence);
+        CHECK(seat.read_display_events(40, 0, now, events).status().code() == StatusCode::would_block);
+    }
     CHECK(seat.retire(40, release));
 }
 

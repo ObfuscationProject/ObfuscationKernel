@@ -85,8 +85,8 @@ public:
     virtual u64 blanks(u64 now_ns) = 0;
     virtual void blanked(u64 generation, bool performed) = 0;
     // False substitutes black. Report only a successful full-screen update.
-    virtual bool begin_present(u32 display) = 0;
-    virtual void presented(u32 display) = 0;
+    virtual Result<bool> begin_present(u32 display, u32 serial) = 0;
+    virtual void presented(u32 display, u32 serial) = 0;
 
 protected:
     ~InputTaker() = default;
@@ -755,7 +755,15 @@ public:
     // vblank sequence the flip is latched on (the next one). `page(storage,
     // index)` returns the kernel address of one 4 KiB page of the buffer.
     template <typename Page>
-    Result<PresentResult> present(SeatPid pid, u32 display, u32 handle, u32 flags, u64 now_ns, Page&& page)
+    Result<PresentResult> present(
+        SeatPid pid,
+        u32 display,
+        u32 handle,
+        u32 flags,
+        u64 now_ns,
+        Page&& page,
+        u32 scene = 0
+    )
     {
         if (!has_scanout(display))
         {
@@ -817,7 +825,12 @@ public:
         }
         const u32 rows = buffer.height < slot.mode.height ? buffer.height : slot.mode.height;
         const u32 row_bytes = (buffer.width < slot.mode.width ? buffer.width : slot.mode.width) * 4u;
-        const bool outdated = taker_ && !taker_->begin_present(display);
+        const auto allowed = taker_ ? taker_->begin_present(display, scene) : Result<bool>{true};
+        if (!allowed)
+        {
+            return allowed.status();
+        }
+        const bool outdated = !allowed.value();
         for (u32 row = 0; row < rows && !outdated; ++row)
         {
             usize source = usize{row} * buffer.pitch;
@@ -851,7 +864,7 @@ public:
         }
         if (taker_ && !outdated && rows == slot.mode.height && row_bytes == slot.mode.width * 4u)
         {
-            taker_->presented(display);
+            taker_->presented(display, scene);
         }
         ++slot.presents;
         if (flags & OK_DISPLAY_PRESENT_EVENT)
@@ -1042,7 +1055,8 @@ public:
 
     // The lease holder switches the display to one of its modes. Buffers keep
     // their size (present clips to the mode); the holder reads
-    // OK_DISPLAY_EVENT_MODE_CHANGED with the new mode index.
+    // OK_DISPLAY_EVENT_MODE_CHANGED with the new mode index and no VBLANK of
+    // an earlier present.
     Status set_mode(SeatPid pid, u32 display, u64 mode, u64 now_ns)
     {
         if (!has_scanout(display))
@@ -1081,19 +1095,18 @@ public:
         {
             slot.mode.refresh_mhz = default_refresh_mhz;
         }
+        // It ends every flip before it, told or not, so the queue has room for it.
         slot.pending_count = 0;
-        if (slot.event_count < slot.events.size())
-        {
-            push_event(
-                slot,
-                {sizeof(ok_display_event),
-                 OK_DISPLAY_EVENT_MODE_CHANGED,
-                 sequence_at(display, now_ns),
-                 now_ns,
-                 static_cast<u32>(mode),
-                 0}
-            );
-        }
+        slot.event_head = slot.event_count = 0;
+        push_event(
+            slot,
+            {sizeof(ok_display_event),
+             OK_DISPLAY_EVENT_MODE_CHANGED,
+             sequence_at(display, now_ns),
+             now_ns,
+             static_cast<u32>(mode),
+             0}
+        );
         return Status::success();
     }
 
@@ -1348,9 +1361,9 @@ private:
                 delivered = true;
                 continue;
             }
-            // Stop only at the ring boundary or when another device wins.
+            // Bound one window-lock hold without changing the next winning head.
             usize count = 1;
-            while (count < slot.count && slot.head + count < slot.queue.size()
+            while (count < input_drain_batch && count < slot.count && slot.head + count < slot.queue.size()
                    && Head{slot.queue[slot.head + count].timestamp_ns, index} < next)
             {
                 ++count;

@@ -206,6 +206,10 @@ struct ThreadControlBlock
     DeadlineWait native_deadline{};
     WaitRegistration wait_registration{};
 
+    // A parked module read borrows no reference across a wait.
+    ModuleFileHandle module_read{};
+    i32 module_fd{-1};
+
     // A parked connect can outlive the descriptor installation.
     struct UnixConnect
     {
@@ -289,6 +293,8 @@ struct ScheduleRequest
     bool background{true};
     ProcessCpuAccounting cpu_accounting{ProcessCpuAccounting::accounted};
 };
+
+using IdentityRetirement = void (*)(ProcessId);
 
 class ProcessControlBlock
 {
@@ -509,6 +515,10 @@ public:
     // lock, replaces them.
     void set_credentials(user::Credentials credentials)
     {
+        if (credentials.euid != credentials_.euid && !credentials_.kernel_space)
+        {
+            retire_identity();
+        }
         if (charges_ && credentials_.uid != credentials.uid)
         {
             charges_->transfer(credentials_.uid, credentials.uid);
@@ -744,6 +754,16 @@ private:
     }
     friend class SchedulerState;
     friend struct ProcessTestAccess; // Tests only.
+    IdentityRetirement retirement_{};
+
+    void retire_identity() const
+    {
+        if (retirement_)
+        {
+            retirement_(pid_);
+        }
+    }
+
     ProcessId pid_{0};
     u32 console_epoch_{}; // Only the scheduler may issue or inherit membership.
     ProcessId parent_pid_{0};
@@ -1236,6 +1256,13 @@ public:
     [[nodiscard]] DescriptionPositionLock* position_lock(const OpenFileDescription* description);
     // The process whose resources these are; 0 for the boot resources.
     [[nodiscard]] ProcessId resources_owner(const ProcessResources& resources) const;
+
+    // Bound once before starting userland. Descriptors can outlive their opener.
+    void set_identity_retirement(IdentityRetirement retirement)
+    {
+        retirement_ = retirement;
+    }
+
     // Rebinding is allowed only after every UDP description, including an
     // unpublished zero-reference reservation, has been retired.
     Status set_native_udp_service(net::NativeUdpService& service);
@@ -1272,7 +1299,7 @@ public:
         return description_use_.refused + endpoint_use_.refused + pipe_use_.refused;
     }
 
-    Result<u16> allocate_description(OpenFileDescription description);
+    Result<u16> allocate_description(OpenFileDescription description, bool window_service = false);
     // Finish an open after the pending description has acquired its node.
     Status finish_file_description(u16 id, const OpenFileDescription& file);
     // Frees an allocated description that never got a reference.
@@ -1963,6 +1990,18 @@ public:
         return console_terminal_;
     }
 
+    // Null unless somebody reads there and shows what is typed. Under tty and
+    // the window lock: from here on every change calls `revoke` first.
+    [[nodiscard]] PtyField* watch_pty(private_pty::Handle master, u64 generation, PtyField::Revoke revoke);
+    // Enqueue under both locks, then deliver the returned wakes outside them.
+    Result<u8> enqueue_pty_text(
+        private_pty::Handle master,
+        u64 generation,
+        std::span<const std::byte> text,
+        OwedWakeBatch& owed
+    );
+    void wake_pty(private_pty::Handle endpoint, u8 wakes);
+
     [[nodiscard]] Result<TerminalSubject> terminal_subject(u16 description) const;
     [[nodiscard]] std::optional<TerminalRef> controlling_terminal(const ProcessControlBlock& process) const;
     [[nodiscard]] TerminalJobFacts terminal_job_facts(ProcessId pid, TerminalRef ref) const;
@@ -2619,9 +2658,13 @@ private:
     void hangup_console(u32 epoch);
     void hangup_exiting_leader(ProcessControlBlock& process);
     void remember_hangup(ProcessId leader, ProcessId foreground, u16 terminal);
-    void clear_association(TerminalRef ref, Terminal& target);
+    void clear_association(TerminalRef ref, Terminal& target, PtyNotification& notice);
+    bool live_recipient(ProcessId session, ProcessId group, ProcessId leaving = 0);
+    struct PtyDeparture;
+    void leave_pty_group(const ProcessControlBlock& process, PtyNotification& notice);
+    void revoke_pty(TerminalRef ref, PtyNotification& notice);
+    PtyField pty_field_{};
     [[nodiscard]] tty::Termios console_read_termios() const;
-    void wake_pty(private_pty::Handle endpoint, u8 wakes);
     // Under the tty lock: owes the channels wake_pty(endpoint, wakes) wakes.
     static void owe_pty(OwedWakeBatch& owed, private_pty::Handle endpoint, u8 wakes);
     Status pty_terminal_check(const TerminalSubject& subject, ConsoleControlOperation operation);
@@ -2642,7 +2685,7 @@ private:
     friend class UnixAccept;
     friend class DescriptorReservation;
     friend class PreparedPtyPair;
-    Result<u16> claim_description_locked(OpenFileDescription description);
+    Result<u16> claim_description_locked(OpenFileDescription description, bool window_service = false);
     Result<u64> next_descriptor_token();
     Status validate_descriptor_reservation(const DescriptorReservation& operation);
     Status cancel_descriptor_reservation(DescriptorReservation& operation);
@@ -2785,6 +2828,7 @@ private:
     usize active_unix_receives_{};   // Shutdown admission waits for prepared resource owners.
     usize active_descriptor_reservations_{};
     bool collecting_unix_rights_{};
+    IdentityRetirement retirement_{};
     net::NativeUdpService* native_udp_service_{};
     net::NativeTcpStreamService* native_tcp_service_{};
     user::native::SharedMemoryFiles* shared_memory_files_{};

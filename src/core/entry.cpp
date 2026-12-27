@@ -2,6 +2,7 @@
 
 #include "ok/core/native_shutdown.hpp"
 #include "ok/user/runtime.hpp"
+#include "ok/window/node.hpp"
 
 namespace ok
 {
@@ -524,6 +525,12 @@ Status ok_start_boot_extension()
 
 Status ok_start_userland(fs::BootArchive archive)
 {
+    return ok_start_userland(archive, window::retire_process);
+}
+
+Status ok_start_userland(fs::BootArchive archive, sched::IdentityRetirement retirement)
+{
+    kernel_instance().scheduler().set_identity_retirement(retirement);
     return user::native::start(kernel_instance(), archive);
 }
 
