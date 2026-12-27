@@ -1016,6 +1016,8 @@ struct Disk final
     std::vector<std::byte> image;
     std::vector<u64> trace;
     std::span<const driver::BlockWrite> borrowed{};
+    const fs::Ext4FileSystem* observe{};
+    fs::Ext4DurableReport observed{};
     usize submits{}, barriers{}, fail_at{};
     bool active{}, delayed{}, refuse_writes{}, fail_journal{}, fail_inode{}, failed_read{}, fail_after_write{};
     u64 inode_sector{~u64{0}};
@@ -1066,6 +1068,12 @@ struct Disk final
     Status flush() override
     {
         CHECK(!active);
+        if (observe)
+        {
+            // A diagnostic on another CPU cannot wait for this flush.
+            const smp::ScopedHostedCpu other(1);
+            observed = observe->durable_report();
+        }
         trace.push_back(~u64{0});
         return {};
     }
@@ -1198,7 +1206,19 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
     {
         auto fs = std::make_unique<fs::Ext4FileSystem>();
         CHECK(fs->mount(baseline));
-        CHECK(populate(*fs)->sync());
+        auto* node = populate(*fs);
+        const auto before = fs->durable_report();
+        baseline.observe = fs.get();
+        CHECK(node->sync());
+        baseline.observe = nullptr;
+        const auto after = fs->durable_report();
+        CHECK(before.staged_blocks && after.commits == before.commits + 1 && !after.staged_blocks);
+        CHECK(baseline.observed.profile == before.profile && baseline.observed.commits == before.commits);
+        CHECK(
+            baseline.observed.next_sequence == before.next_sequence
+            && baseline.observed.staged_blocks == before.staged_blocks
+        );
+        CHECK(after.next_sequence == before.next_sequence + 1 && after.batched_operations > before.batched_operations);
     }
     {
         // A synchronous driver still yields between checkpoint operations.
@@ -1264,6 +1284,12 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
             for (usize turns = 0; t.syscall_pending && turns < 128; ++turns)
             {
                 CHECK(disk.active && t.wait_registration.active() && s.open_description(id.value()));
+                if (disk.barriers == 3)
+                {
+                    // Home flush completed. Empty-log flush is still pending.
+                    const auto report = volume->durable_report();
+                    CHECK(report.commits == 1 && !report.staged_blocks);
+                }
                 mock::now += 2'000'000;
                 CHECK(native::step(kernel));
             }
@@ -1404,14 +1430,36 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
         release(kernel, pid);
         CHECK(plain ? mount->sync() : mount->freeze_clean());
     }
+    const auto age = [](void* mount, u64 now) { return static_cast<fs::Ext4FileSystem*>(mount)->commit_due(now); };
+    for (const bool failure : {false, true})
+    {
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(
+            volume->mount(disk, fs::Ext4MountOptions{.page_memory = failure ? nullptr : &memory, .submission = &disk})
+        );
+        populate(*volume);
+        fs::set_storage_housekeeping(age, volume.get());
+        CHECK(fs::run_storage_housekeeping(1) && fs::run_storage_housekeeping(6'000'000'001) && disk.active);
+        if (failure)
+        {
+            disk.fail_at = disk.barriers;
+            const auto status = fs::stop_storage_housekeeping();
+            CHECK(status.code() == StatusCode::io_error && status.message() == "failed barrier");
+            CHECK(!disk.active && !volume->freeze_clean());
+            continue;
+        }
+        CHECK(fs::run_storage_housekeeping(6'000'000'002) && !disk.borrowed.empty());
+        CHECK(fs::stop_storage_housekeeping() && !disk.active && disk.borrowed.empty());
+        const auto report = volume->durable_report();
+        CHECK(report.commits == 1 && !report.staged_blocks && !report.dirty_pages && report.written_back_pages);
+        CHECK(volume->freeze_clean() && volume->durable_report().frozen);
+    }
     Disk disk(image);
     auto volume = std::make_unique<fs::Ext4FileSystem>();
     CHECK(volume->mount(disk, fs::Ext4MountOptions{.page_memory = &memory, .cache_pages = 2, .submission = &disk}));
     auto* node = populate(*volume);
-    fs::set_storage_housekeeping(
-        [](void* mount, u64 now) { return static_cast<fs::Ext4FileSystem*>(mount)->commit_due(now); },
-        volume.get()
-    );
+    fs::set_storage_housekeeping(age, volume.get());
     CHECK(fs::run_storage_housekeeping(1) && fs::run_storage_housekeeping(6'000'000'001));
     CHECK(disk.active && volume->durable_report().commits == 0);
     CHECK(fs::run_storage_housekeeping(6'000'000'002) && !disk.borrowed.empty());
@@ -1431,10 +1479,7 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
     // A failed periodic request disables the hook and quarantines the mount.
     CHECK(node->write(3 * page, {user(input), page}));
     disk.fail_at = disk.barriers + 1;
-    fs::set_storage_housekeeping(
-        [](void* mount, u64 now) { return static_cast<fs::Ext4FileSystem*>(mount)->commit_due(now); },
-        volume.get()
-    );
+    fs::set_storage_housekeeping(age, volume.get());
     CHECK(fs::run_storage_housekeeping(15'000'000'000) && disk.active);
     CHECK(!fs::run_storage_housekeeping(15'000'000'001) && !disk.active);
     CHECK(!node->sync() && fs::run_storage_housekeeping(25'000'000'000));

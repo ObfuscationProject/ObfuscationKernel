@@ -231,11 +231,20 @@ Status Ext4FileSystem::drain_detached()
 
 Status Ext4FileSystem::finish_operation(bool succeeded)
 {
-    // Run by the owning CPU; the gate opens with the identity lock held.
-    const auto open_gate = [this] { gate_.leave(); };
+    // Publish under both locks so diagnostics never wait for the provider.
+    const auto open_gate = [this]
+    {
+        published_report_ = report_;
+        published_report_.next_sequence = journal_.sequence;
+        published_report_.write_back = cache_memory_ != nullptr;
+        published_report_.staged_blocks = static_cast<u32>(transaction_count_);
+        published_report_.cached_pages = static_cast<u32>(cache_account_.used());
+        gate_.leave();
+    };
     if (checkpoint_.phase != Phase::idle)
     {
         // Undo state and detached nodes still belong to this checkpoint.
+        smp::ScopedSpinLock guard(identity_lock_);
         open_gate();
         return {};
     }
@@ -1012,7 +1021,7 @@ Result<MountedRootReference> Ext4FileSystem::retain_root()
     }
     {
         smp::ScopedSpinLock guard(identity_lock_);
-        if (!mounted_ || frozen_)
+        if (!mounted_ || published_report_.frozen)
         {
             return Status::not_initialized("ext4 root is not mounted or is sealed");
         }
@@ -1049,7 +1058,6 @@ Status Ext4FileSystem::freeze_clean()
                 return status;
             }
             writable_ = false;
-            frozen_ = true;
             report_.frozen = true;
             return Status::success();
         }
@@ -1059,12 +1067,7 @@ Status Ext4FileSystem::freeze_clean()
 Ext4DurableReport Ext4FileSystem::durable_report() const
 {
     smp::ScopedSpinLock guard(identity_lock_);
-    auto report = report_;
-    report.next_sequence = journal_.sequence;
-    report.write_back = cache_memory_ != nullptr;
-    report.staged_blocks = static_cast<u32>(transaction_count_);
-    report.cached_pages = static_cast<u32>(cache_account_.used());
-    return report;
+    return published_report_;
 }
 
 Status Ext4FileSystem::commit_due(u64 now_ns)

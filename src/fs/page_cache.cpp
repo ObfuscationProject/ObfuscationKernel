@@ -1,6 +1,7 @@
 #include "ok/fs/page_cache.hpp"
 
 #include "ok/arch/clock.hpp"
+#include "ok/smp/lock.hpp"
 #include "split_sync.hpp"
 
 namespace ok::fs
@@ -39,6 +40,31 @@ void set_storage_housekeeping(StorageHousekeeping hook, void* context)
     housekeeping_hook = hook;
     housekeeping_context = context;
     housekeeping_ran = false;
+}
+
+Status stop_storage_housekeeping()
+{
+    housekeeping_hook = nullptr;
+    housekeeping_context = nullptr;
+    if (!periodic.mount)
+    {
+        return {};
+    }
+    // Poll without waiting for the gate so the limit covers contention too.
+    periodic.yield = nullptr;
+    const smp::SpinningScope spinning;
+    constexpr usize poll_limit = 1u << 26;
+    for (usize attempt = 0; attempt < poll_limit; ++attempt)
+    {
+        const auto status = periodic.poll();
+        if (!periodic.mount)
+        {
+            return status;
+        }
+        smp::serve_while_spinning();
+    }
+    // Keep the ticket: the device may still borrow the batch.
+    return Status::io_error("storage housekeeping drain timed out");
 }
 
 Status run_storage_housekeeping(u64 now_ns)

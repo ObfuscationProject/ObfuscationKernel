@@ -101,5 +101,7 @@ using StorageHousekeeping = Status (*)(void* context, u64 now_ns);
 inline constexpr u64 storage_housekeeping_interval_ns = 1'000'000'000u;
 void set_storage_housekeeping(StorageHousekeeping hook, void* context);
 [[nodiscard]] Status run_storage_housekeeping(u64 now_ns);
+// Committed shutdown only. Stop age checks and finish the current checkpoint.
+[[nodiscard]] Status stop_storage_housekeeping();
 
 } // namespace ok::fs

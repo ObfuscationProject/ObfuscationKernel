@@ -31,7 +31,13 @@ caller references remain live. A noncopyable `NativeShutdownBoundary` can only
 be minted in the actual desktop loop. The loop checks before polling and again
 immediately after the entire native step returns, before input or GUI work.
 
-Advancement checks the boundary, revalidates capabilities, closes admission,
+At the committed outer boundary, once native steps have left, the native
+adapter stops periodic storage housekeeping and drains its checkpoint
+through the filesystem before the driver's second preflight. A drain error
+or exhausted poll budget fails the boundary and prevents seal and dispatch.
+An uncommitted reservation or refused request leaves housekeeping active.
+
+Advancement then revalidates capabilities, closes admission,
 stops producers, retires native owners, drains scheduler/VFS resources and seals
 storage, in that order. Each callback must be bounded and consume its owners at
 most once. Any advancement failure records its exact phase and first status,
@@ -88,6 +94,8 @@ The hosted coordinator model includes identity/credential refusals, foreign and
 stale tickets, reconstruction at the same address, unsupported preflight,
 commit enqueue/idempotence, callback reentrancy, exact ordering and every failure
 phase. Its successful fake callbacks certify only mechanism behavior. The
+hosted native power dispatch model also checks pending, failed and stalled
+periodic tickets against a storage preflight that refuses outstanding I/O. The
 reachable Debug refusal point tests the actual legacy Kernel request without
 retiring the test kernel. The exact product desktop loop is also executed with
 hosted stubs and the old loop is retained as a failing negative control.

@@ -403,6 +403,7 @@ public:
     [[nodiscard]] Node* root();
     Status sync();
     [[nodiscard]] Result<FilesystemStatistics> statistics() const;
+    // Last operation or checkpoint step, even while the provider waits for I/O.
     [[nodiscard]] Ext4DurableReport durable_report() const;
     // The periodic driver (fs::run_storage_housekeeping): commits the running
     // batch, or writes dirty pages home, once it is due by age on the
@@ -807,8 +808,8 @@ private:
     memory::MemoryManager* cache_memory_{nullptr};
     memory::ChargeAccount cache_account_{};
     MountedRootRetentionDomain root_retention_{};
-    bool frozen_{false};
     Ext4DurableReport report_{};
+    Ext4DurableReport published_report_{};
     std::array<Ext4Node, 128> nodes_{};
     mutable smp::SpinLock identity_lock_{};
     // The operation gate (rank fs_provider): one operation at a time across

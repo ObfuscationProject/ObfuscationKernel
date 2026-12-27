@@ -175,6 +175,18 @@ mount returns an error to late polls too. Exit drains an outstanding
 submission before dropping the pin. No caller runs another thread from a
 device wait or keeps a gate across a scheduler turn.
 
+After COMMIT, CPU 0 waits for native steps to leave, stops the age hook
+and polls its ticket through the filesystem before storage revalidation.
+Only the filesystem can consume the completion and advance the journal.
+An error stops shutdown. If the poll limit expires, the mount keeps its
+outstanding batch and the driver stays live. PREPARE and refused COMMIT
+leave housekeeping running.
+
+The other split ticket belongs to a file call. Group exit drains even a
+parked fsync before the child can be reaped. Page-cache write-back uses
+synchronous block writes. Native shared file mappings use shared memory
+and cannot map an ext4 file.
+
 ### Driver and SDK boundary
 
 `ok/block/submission.hpp` adds the optional `driver::BlockSubmission`
@@ -208,9 +220,9 @@ leaves the description position unchanged for that operation. An accepted
 write can still require a later sync for durability.
 The exported mount options and filesystem layout change. Apply the
 worktree's single module ABI bump at merge and rebuild the paired
-ObfuscationOS SDK consumers. The OS virtio-blk module and root mount
-still need to provide and select the companion. The kernel RAM model
-does not exercise that transport.
+ObfuscationOS SDK consumers. The paired OS mount passes the virtio-blk
+companion when available. The kernel RAM model does not exercise that
+transport.
 
 ### Remaining work for fully sleeping commits
 
@@ -239,7 +251,9 @@ does not exercise that transport.
 
 `python3 scripts/test_split_file_io.py` compares delayed and synchronous
 write and flush traces and final images, injects failed barriers and
-exercises an arriving writer with a two-page cache. It is a hosted model.
+exercises an arriving writer with a two-page cache. It also checks report
+visibility during a flush and drains a periodic checkpoint before sealing.
+These are hosted models.
 
 `python3 scripts/test_ext4_fs.py` builds a hosted file-backed block adapter,
 mutates/reopens images at all three block sizes and checks each with `e2fsck -fn`.

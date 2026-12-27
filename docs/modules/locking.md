@@ -303,6 +303,12 @@ CPU executes user code. A pending [checkpoint](ext4-storage.md#split-checkpoints
 releases the gate with the transaction frozen. An arriving operation can
 finish that generation synchronously before touching the buffers.
 
+At the end of each operation or checkpoint step the gate holder copies
+the durable report, journal sequence, staged block count and cache state
+under `identity_lock_` before releasing the gate. `durable_report()` takes
+only that leaf lock and returns the last published snapshot. A diagnostic
+can read it during a device wait without entering the gate.
+
 **Unranked.** These are outside the order and the lock-debug record:
 
 - The try-only tokens `hotplug_turn` and `housekeeping` (an atomic flag and an

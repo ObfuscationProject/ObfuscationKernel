@@ -7,6 +7,7 @@
 #include "native_clock_model.hpp"
 #include "native_power_backend_model.hpp"
 #include "ok/core/shutdown_storage.hpp"
+#include "ok/fs/page_cache.hpp"
 
 #include <csetjmp>
 #include <string_view>
@@ -14,6 +15,7 @@
 namespace
 {
 Status storage_status{};
+bool storage_pending{};
 usize storage_preflights{}, storage_seals{};
 SystemPowerAction sealed_action{};
 Kernel* boundary_kernel{};
@@ -278,6 +280,15 @@ void policy(Kernel& kernel)
 
 void preflight(Kernel& kernel)
 {
+    usize passes{};
+    fs::set_storage_housekeeping(
+        [](void* context, u64)
+        {
+            ++*static_cast<usize*>(context);
+            return Status{};
+        },
+        &passes
+    );
     for (const auto status :
          {Status::unsupported("hosted inventory refusal"),
           Status::busy("hosted preflight refusal"),
@@ -290,10 +301,59 @@ void preflight(Kernel& kernel)
         CHECK(prepare(kernel) == expected);
         CHECK(commit(kernel) == -22);
         unchanged(kernel, storage_preflights);
+        CHECK(fs::run_storage_housekeeping(storage_preflights * fs::storage_housekeeping_interval_ns));
+        CHECK(passes == storage_preflights);
     }
     storage_status = {};
     CHECK(prepare(kernel) == 1 && storage_preflights == 4);
     CHECK(!native_shutdown_pending());
+    fs::set_storage_housekeeping(nullptr, nullptr);
+}
+
+void periodic_shutdown(Kernel& kernel, std::string_view mode)
+{
+    const bool stalled = mode == "periodic-timeout";
+    Status completion = stalled                      ? Status::would_block()
+                        : mode == "periodic-failure" ? Status::io_error("periodic flush failed")
+                                                     : Status{};
+    fs::set_storage_housekeeping(
+        [](void* context, u64)
+        {
+            auto* ticket = fs::SyncScope::take(nullptr);
+            CHECK(ticket && !storage_pending);
+            storage_pending = true;
+            ticket->mount = context;
+            ticket->advance = [](void* mount, u64, fs::SyncTicket*)
+            {
+                CHECK(native::steps_closed.load() && storage_pending);
+                const auto status = *static_cast<Status*>(mount);
+                storage_pending = status.code() == StatusCode::would_block;
+                return status;
+            };
+            return Status::would_block();
+        },
+        &completion
+    );
+    CHECK(prepare(kernel) == 1 && commit(kernel, 2) == -22);
+    CHECK(fs::run_storage_housekeeping(1) && storage_pending);
+    CHECK(commit(kernel) == 0 && storage_pending);
+    advance(kernel);
+    CHECK(storage_pending == stalled);
+    if (!completion)
+    {
+        CHECK(boundary_status.code() == StatusCode::io_error);
+        CHECK(boundary_status.message() == (stalled ? "storage housekeeping drain timed out" : completion.message()));
+        CHECK(storage_preflights == 1 && !storage_seals && boundary_action == SystemPowerAction::none);
+    }
+    else
+    {
+        CHECK(boundary_status && boundary_action == SystemPowerAction::halt);
+        CHECK(storage_preflights == 2 && storage_seals == 1);
+    }
+    completion = {};
+    CHECK(fs::run_storage_housekeeping(1 + fs::storage_housekeeping_interval_ns) && storage_pending == stalled);
+    fs::set_storage_housekeeping(nullptr, nullptr);
+    CHECK(!storage_pending);
 }
 
 void pending(Kernel& kernel)
@@ -947,7 +1007,7 @@ extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem&, 
 {
     CHECK(action == SystemPowerAction::halt || action == SystemPowerAction::reboot);
     ++storage_preflights;
-    return storage_status;
+    return storage_pending ? Status::busy("outstanding storage request") : storage_status;
 }
 
 extern "C" ok::Status ok_shutdown_storage_seal(ok::fs::VirtualFileSystem&, const ok::ShutdownStorageBarrier& barrier)
@@ -980,6 +1040,10 @@ int main(int argc, char** argv)
     else if (mode == "pending")
     {
         pending(kernel);
+    }
+    else if (mode == "periodic" || mode == "periodic-failure" || mode == "periodic-timeout")
+    {
+        periodic_shutdown(kernel, mode);
     }
     else if (mode == "console")
     {
