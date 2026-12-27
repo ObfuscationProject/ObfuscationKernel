@@ -664,17 +664,29 @@ void post_input_records(const InputIrq& binding, usize added, usize auxiliary)
     {
         return;
     }
-    for (const auto& input : seat_inputs)
+    bool wake = false;
     {
-        const auto* device = input.load(std::memory_order_acquire);
-        if (device && ((added && device == &binding.device_) || (auxiliary && device == binding.auxiliary_)))
+        const SeatPostLock::Guard guard(seat_post_lock);
+        u32 mask{};
+        for (usize index = 0; index < seat_inputs.size(); ++index)
         {
-            if (!seat_work_pending.exchange(true, std::memory_order_acq_rel) && smp::current_cpu() != event_consumer)
+            const auto* device = seat_inputs[index];
+            if (device && ((added && device == &binding.device_) || (auxiliary && device == binding.auxiliary_)))
             {
-                smp::send_ipi(event_consumer, smp::ipi_device);
+                mask |= u32{1} << index;
             }
+        }
+        if (!mask)
+        {
             return;
         }
+        const auto previous = seat_work_pending.load(std::memory_order_relaxed);
+        seat_work_pending.store(previous | mask, std::memory_order_release);
+        wake = !previous && smp::current_cpu() != event_consumer;
+    }
+    if (wake)
+    {
+        smp::send_ipi(event_consumer, smp::ipi_device);
     }
 }
 

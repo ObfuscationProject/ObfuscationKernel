@@ -200,9 +200,10 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         }
     };
 
-    static Keyboard keyboard;
+    static Keyboard keyboard, other;
     static fs::DeviceFileSystem devfs;
     CHECK(display::seat().add_input(keyboard, "keyboard"));
+    CHECK(display::seat().add_input(other, "other"));
     CHECK(kernel.vfs().mount("/dev", devfs.root()));
     const auto seat = kernel.posix().open("/dev/seat0", OK_O_RDWR);
     const auto input = kernel.posix().open("/dev/input/event0", OK_O_RDONLY);
@@ -321,6 +322,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     CHECK(smp::cpu_record(0).ipi_pending.exchange(0) & smp::ipi_device);
     CHECK(native::display_service(kernel, 1) && sequence() == ++wakes);
     CHECK(!interrupt::events_posted() && !keyboard.key_ready);
+    CHECK(process.leader().wait_registration.source() == sched::WakeSource::interrupt);
     CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
     CHECK(kernel.posix().activate(process.pid()));
     read_input();
@@ -362,6 +364,26 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     CHECK(native::display_service(kernel, 2) && sequence() == ++wakes);
     CHECK(interrupt::unbind_ps2_irqs(ps2));
 #endif
+    read_input();
+    CHECK(complete && result == sizeof(ok_input_event));
+    read_input();
+    CHECK(!complete);
+    interrupt::drive_events(interrupt::EventSource::input);
+    interrupt::InputIrq second(
+        other,
+        +[](interrupt::InputIrq& self)
+        {
+            other.key_ready = true;
+            self.post_records(1);
+        }
+    );
+    CHECK(interrupt::bind_input_irq(second, 8, interrupt::IrqTrigger::level));
+    deliver(8);
+    keyboard.key_ready = true;
+    CHECK(native::display_service(kernel, 2) && sequence() == ++wakes);
+    CHECK(process.leader().wait_registration.source() == sched::WakeSource::poll);
+    CHECK(kernel.posix().activate(process.pid()));
+    CHECK(interrupt::unbind_input_irq(second));
     const auto before_release = kicks;
     control(OK_SEAT_IOC_RELEASE);
     deliver();
@@ -380,6 +402,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     CHECK(!complete && process.leader().wait_registration.active());
     CHECK(native::retire_display_owner(process.pid()));
     CHECK(!native::display_service(kernel, 4) && sequence() == ++wakes);
+    CHECK(process.leader().wait_registration.source() == sched::WakeSource::thread);
     CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
     CHECK(kernel.posix().activate(process.pid()));
     CHECK(!native::display_service(kernel, 5) && sequence() == wakes);

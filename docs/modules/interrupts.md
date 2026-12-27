@@ -101,9 +101,11 @@ lock while it waits. An x86_64 boot left on the 8259 fallback polls there. The b
 secondary CPU drains the lines it took in its next runtime step (before the
 runtime admits it, whenever the kernel lock is free), and the event posts of
 those bottom halves reach CPU 0 as IPIs. Only a bottom half reporting new
-records from a leased input device with `post_input_records` posts seat work. The first remote
-post of a burst sends a device IPI. CPU 0 checks for pending seat work before
-halting and consumes it at the next seat service pass
+records from a leased input device through its own binding posts seat work.
+The first remote post of a burst sends a device IPI. CPU 0 checks for
+pending seat work before halting. The next seat service pass takes the
+per-device marks and attributes reader wakes to posted work, polling
+or a lease change
 ([display and input](display-input.md)).
 
 Construct a `DeviceCompletion` from the device binding for each request.

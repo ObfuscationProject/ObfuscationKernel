@@ -113,9 +113,11 @@ must preserve the controller settings and consume that length. On return
 the platform resets decoder state and posts rescue work synchronously,
 even for a quiet loan. No reinitialization reads or flushes pending bytes.
 
-The first remote post sends CPU 0 a device IPI. CPU 0 checks the mark
-before idling and clears it before polling, so a handler racing the poll
-leaves work for another pass. Housekeeping samples
+The first remote post sends CPU 0 a device IPI. CPU 0 checks the mask
+before idling. The CPU servicing the seat takes the mask before polling,
+so a handler racing the poll leaves work for another pass. A posted
+device's reader wake counts as interrupt, an unmarked input as poll,
+and a lease change as thread. The rescue controller mode is independent. Housekeeping samples
 the service clock after taking its turn and keeps the readiness time
 monotonic. Idle ticks still serve polled controllers and software vblank.
 

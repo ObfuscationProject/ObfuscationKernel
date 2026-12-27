@@ -123,10 +123,15 @@ bool store_display(const hw::AddressSpace& space, uptr address, const T& value)
 
 void publish_seat_inputs(bool active)
 {
+    const interrupt::SeatPostLock::Guard guard(interrupt::seat_post_lock);
+    if (!active)
+    {
+        interrupt::seat_work_pending.store(0, std::memory_order_release);
+    }
     for (u32 index = 0; index < display::max_inputs; ++index)
     {
         const auto* device = active ? display::seat().input_device(index) : nullptr;
-        interrupt::seat_inputs[index].store(device, std::memory_order_release);
+        interrupt::seat_inputs[index] = device;
     }
 }
 
@@ -378,7 +383,7 @@ bool node_readable(display::SeatPid pid, fs::DisplayNode node, u64 now)
 
 // Wakes the readers and polls of one node. `all`: every node with a device
 // (a lease change), otherwise only the readable ones.
-void wake_node(Kernel& kernel, fs::DisplayNode node, bool all)
+void wake_node(Kernel& kernel, fs::DisplayNode node, bool all, sched::WakeSource source)
 {
     const auto& seat = display::seat();
     const bool present =
@@ -392,15 +397,12 @@ void wake_node(Kernel& kernel, fs::DisplayNode node, bool all)
         return;
     }
     auto& scheduler = kernel.scheduler();
-    const auto source = node.kind == fs::DisplayNodeKind::input
-                            ? interrupt::event_wake_source(interrupt::EventSource::input)
-                            : sched::WakeSource::timer;
     sched::OwedWakeBatch owed{scheduler.owed_wakes()};
     owed.owe(static_cast<u8>(sched::ThreadWaitReason::device_read), node_key(node));
     scheduler.wake_waiters(sched::ThreadWaitReason::device_read, node_key(node), source);
 }
 
-void wake_nodes(Kernel& kernel)
+void wake_nodes(Kernel& kernel, u32 posted = 0)
 {
     // Retirement and read-side revocation can end a lease between passes.
     static constinit display::SeatPid last_holder{};
@@ -419,11 +421,19 @@ void wake_nodes(Kernel& kernel)
     last_generation = seat.generation();
     for (u32 index = 0; index < display::max_scanouts; ++index)
     {
-        wake_node(kernel, {fs::DisplayNodeKind::display, index}, all);
+        wake_node(
+            kernel,
+            {fs::DisplayNodeKind::display, index},
+            all,
+            all ? sched::WakeSource::thread : sched::WakeSource::timer
+        );
     }
     for (u32 index = 0; index < display::max_inputs; ++index)
     {
-        wake_node(kernel, {fs::DisplayNodeKind::input, index}, all);
+        const auto source = all                            ? sched::WakeSource::thread
+                            : (posted & (u32{1} << index)) ? sched::WakeSource::interrupt
+                                                           : sched::WakeSource::poll;
+        wake_node(kernel, {fs::DisplayNodeKind::input, index}, all, source);
     }
 }
 
@@ -458,10 +468,12 @@ bool display_service(Kernel& kernel, u64 now)
 {
     smp::check_bkl("display.service");
     auto& seat = display::seat();
-    // A handler racing the poll must leave work for another pass.
-    if (smp::current_cpu() == interrupt::event_consumer)
+    // The CPU servicing the seat takes the marks. Racing posts survive for the next pass.
+    u32 posted;
     {
-        interrupt::seat_work_pending.exchange(false, std::memory_order_acq_rel);
+        const interrupt::SeatPostLock::Guard guard(interrupt::seat_post_lock);
+        posted = interrupt::seat_work_pending.load(std::memory_order_relaxed);
+        interrupt::seat_work_pending.store(0, std::memory_order_release);
     }
     if (now < serviced_ns)
     {
@@ -470,7 +482,7 @@ bool display_service(Kernel& kernel, u64 now)
     seat.service(now);
     serviced_ns = now;
     report_revocation(seat.take_revocation());
-    wake_nodes(kernel);
+    wake_nodes(kernel, posted);
     // Polled controllers and vblank still need periodic service.
     const bool due = seat.holder() != 0;
     service_due.store(due, std::memory_order_relaxed);
