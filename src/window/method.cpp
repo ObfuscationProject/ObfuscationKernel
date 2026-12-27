@@ -133,6 +133,15 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
     }
     if (begin)
     {
+        // The program must dispatch earlier input before selecting a widget.
+        for (u32 i = 0; i < owner.queue_count; ++i)
+        {
+            const auto& event = owner.queue[(owner.queue_head + i) % OK_WINDOW_MAX_QUEUED];
+            if (event.type == OK_WINDOW_EVENT_BUTTON || (event.type == OK_WINDOW_EVENT_KEY && event.on))
+            {
+                return Status::busy("dispatch earlier input");
+            }
+        }
         if (generation_ == ~u64{0})
         {
             return Status::no_space("field generations");
@@ -153,7 +162,7 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
 }
 
 // Focus or a newer field can supersede a reply while it is being copied.
-Status Service::finish_field(const Connection& connection, const ok_window_text_field& request, bool copied)
+Status Service::finish_field(Connection& connection, const ok_window_text_field& request, bool copied)
 {
     if (!field_pending_ || !focused_ || focused_->connection != &connection || focused_->number != request.window
         || request.field != generation_)
@@ -165,6 +174,7 @@ Status Service::finish_field(const Connection& connection, const ok_window_text_
     {
         return Status::fault("field reply");
     }
+    connection.field_unread = false;
     field_ = focused_;
     caret_ = request.caret;
     field_changed(*connection.desktop->method);
@@ -199,10 +209,9 @@ bool Service::intercept(Pressed& pressed, QueuedEvent event)
     }
     if (offer)
     {
-        auto copy = event;
-        copy.x = static_cast<i32>(generation_);
-        copy.y = static_cast<i32>(generation_ >> 32);
-        queue(method, copy);
+        event.x = static_cast<i32>(generation_);
+        event.y = static_cast<i32>(generation_ >> 32);
+        queue(method, event);
         notify(method);
     }
     if (!event.on && (!key_count_ || pressed.route == Route::consumed))

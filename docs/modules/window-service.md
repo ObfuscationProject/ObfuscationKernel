@@ -225,6 +225,13 @@ restores direct input. Re-enable to resume composition. Changing field,
 focus, desktop or seat cancels unanswered offers. Already forwarded
 presses still receive releases. Reset discards unread offers.
 
+Tab (including Shift+Tab) and buttons delivered to the field owner resolve
+pending presses first, then end interception. The transition and subsequent
+keys go directly to the program. Owner wheel input also ends interception.
+A returned or recovered press carries the original field. Dispatch only to
+its original widget. Process the whole batch before a new BEGIN, which can
+return EBUSY for queued input. Program resets follow queued input.
+
 Use a user-space channel for preedit, commits, deletion and surrounding
 text. Bind messages to the window and generation, reject obsolete edits
 and never send secret content. The kernel exchanges no text for these

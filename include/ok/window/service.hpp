@@ -368,7 +368,7 @@ public:
 
     Status designate(const Connection& manager, const ok_window_input_method& request, Retired& retired);
     Status set_text_field(Connection& connection, ok_window_text_field& request, bool defer = false);
-    Status finish_field(const Connection& connection, const ok_window_text_field& request, bool copied);
+    Status finish_field(Connection& connection, const ok_window_text_field& request, bool copied);
     Status return_key(Connection& method, const ok_window_return_key& request);
     Status reposition(Connection& connection, const ok_window_reposition& request);
     Status get_toplevel(const Connection& shell, ok_window_toplevel& request) const;

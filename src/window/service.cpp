@@ -121,6 +121,7 @@ bool zero(const u32 (&words)[Count])
 }
 
 // The keys a modifier mask is made of; the locks are kept apart.
+constexpr u32 key_tab = 15;
 constexpr u32 key_caps_lock = 58;
 constexpr u32 key_num_lock = 69;
 
@@ -2136,6 +2137,11 @@ void Service::press(u32 code, u32 milliseconds, u32 devices)
     }
     else if (focused_)
     {
+        // The next key may already belong to a password entry.
+        if (code == key_tab || field_pending_)
+        {
+            end_field(true);
+        }
         slot->window = focused_->number;
         QueuedEvent event{};
         event.type = OK_WINDOW_EVENT_KEY;
@@ -2342,6 +2348,10 @@ void Service::wheel(i32 up, i32 right, u32 milliseconds)
     {
         return;
     }
+    if (focused_ && focused_->connection == window->connection)
+    {
+        end_field(true);
+    }
     constexpr i32 far = 1 << 20;
     window->wheel_up = bounded(i64{window->wheel_up} + up, -far, far);
     window->wheel_right = bounded(i64{window->wheel_right} + right, -far, far);
@@ -2431,6 +2441,10 @@ void Service::queue(Connection& connection, const QueuedEvent& event)
 
 void Service::send(Window& window, const QueuedEvent& event)
 {
+    if (event.type == OK_WINDOW_EVENT_BUTTON && focused_ && focused_->connection == window.connection)
+    {
+        end_field(true);
+    }
     auto sent = event;
     sent.window = window.number;
     sent.modifiers = modifiers(*window.connection->desktop);
@@ -3091,11 +3105,10 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
     {
         return status;
     }
-    if (connection.field_unread)
+    if (connection.field_unread && connection.role == OK_WINDOW_ROLE_INPUT_METHOD)
     {
         auto field = event_of(OK_WINDOW_EVENT_TEXT_FIELD, 0);
-        if (field_ && connection.desktop == field_->connection->desktop
-            && (&connection == connection.desktop->method || &connection == field_->connection))
+        if (field_ && connection.desktop == field_->connection->desktop && &connection == connection.desktop->method)
         {
             field.window = field_->number;
             field.field = generation_;
@@ -3181,6 +3194,11 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
     }
     if (!connection.queue_count)
     {
+        // A recovered press belongs to the old widget, even in a one-event read.
+        if (connection.role == OK_WINDOW_ROLE_PROGRAM)
+        {
+            put(connection.field_unread, event_of(OK_WINDOW_EVENT_TEXT_FIELD, 0));
+        }
         put(connection.clipboard_unread, event_of(OK_WINDOW_EVENT_CLIPBOARD, 0));
     }
     // The pointer is where it is after every button above.

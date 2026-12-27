@@ -612,8 +612,59 @@ void lost_field()
     desk.finish_typing();
 }
 
+void widget_boundaries()
+{
+    for (bool tab : {false, true})
+    {
+        Typing desk;
+        auto& p = desk.program;
+        desk.enable();
+        desk.press(30);
+        const auto offer = desk.only(desk.engine, OK_WINDOW_EVENT_KEY).front();
+        if (tab)
+        {
+            desk.press(15);
+        }
+        else
+        {
+            desk.go(80, 80);
+            desk.press(left_button);
+        }
+        desk.press(31);
+        CHECK(!desk.operation(p, OK_WINDOW_FIELD_CHECK, 19));
+        CHECK(!desk.answer(offer.serial));
+        CHECK(desk.only(desk.engine, OK_WINDOW_EVENT_KEY).empty());
+        auto next = desk.field;
+        next.field = 0;
+        CHECK(code(desk.service.set_text_field(p, next)) == StatusCode::busy);
+        CHECK(desk.designate(0));
+        const auto events = desk.events(p);
+        CHECK(events.size() >= 4);
+        CHECK(
+            events[0].type == OK_WINDOW_EVENT_KEY && events[0].field == offer.field && events[0].serial == offer.serial
+        );
+        CHECK(events[1].type == (tab ? OK_WINDOW_EVENT_KEY : OK_WINDOW_EVENT_BUTTON) && !events[1].field);
+        CHECK(events[2].type == OK_WINDOW_EVENT_KEY && events[2].values[0] == 31 && !events[2].field);
+        CHECK(events[3].type == OK_WINDOW_EVENT_TEXT_FIELD && !events[3].field);
+        desk.release(30);
+        desk.release(tab ? 15 : left_button);
+        desk.release(31);
+        CHECK(desk.only(p, OK_WINDOW_EVENT_KEY).size() == (tab ? 3 : 2));
+        desk.finish_typing();
+    }
+    Typing next;
+    CHECK(next.service.set_text_field(next.program, next.field, true));
+    next.press(15);
+    next.release(15);
+    CHECK(!next.service.finish_field(next.program, next.field, true));
+    next.press(31);
+    CHECK(next.only(next.engine, OK_WINDOW_EVENT_KEY).empty());
+    next.finish_typing();
+}
+
 void shell_tests()
 {
+    widget_boundaries();
     lost_field();
     field_peers();
     engine_lifetime();
