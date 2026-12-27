@@ -111,7 +111,9 @@ Layers:
   NIC in its own `shutdown_preflight`. One hold of the service gate covers the
   owner checks and the module and extension inspection. PREPARE only tries the
   gate for a moment (EBUSY), because a holder may wait for entropy longer than
-  PID 1's deadline. The drained inspection waits for the gate. COMMIT validates
+  PID 1's deadline. After a failed first try, the bounded wait counts one
+  contention and marks the CPU `SPINNING` while it serves pending interrupts
+  and retries. The drained inspection waits for the gate. COMMIT validates
   ownership under the BKL before taking `net_service` (see locking.md).
   The gate covers publication of pending and up to 65536 TX-only samples.
   Each reaps completions and reports the outstanding count.

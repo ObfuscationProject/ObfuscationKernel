@@ -45,10 +45,18 @@ public:
             entered_ = service_gate.enter().ok();
             return;
         }
-        for (usize left = attempts; !(entered_ = service_gate.try_enter()) && left; --left)
+        entered_ = service_gate.try_enter();
+        if (entered_)
+        {
+            return;
+        }
+        smp::count_lock_contended(service_gate.rank, smp::current_cpu());
+        const smp::SpinningScope spinning;
+        for (usize left = attempts; left && !entered_; --left)
         {
             smp::serve_while_spinning();
             arch::ArchOperations::spin_pause();
+            entered_ = service_gate.try_enter();
         }
     }
 
