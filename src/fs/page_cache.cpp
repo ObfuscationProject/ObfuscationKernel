@@ -246,8 +246,25 @@ Status FilePageCache::mark_dirty(u64 index)
     {
         return Status::invalid_argument("only an uptodate page can become dirty");
     }
-    descriptor->flags |= dirty_flag;
+    descriptor->flags = static_cast<u8>((descriptor->flags | dirty_flag) & ~submitted_flag);
     return Status::success();
+}
+
+Status FilePageCache::mark_submitted(u64 index)
+{
+    auto* descriptor = memory_ ? state(index) : nullptr;
+    if (!descriptor || !(descriptor->flags & dirty_flag))
+    {
+        return Status::invalid_argument("only a dirty page can be submitted");
+    }
+    descriptor->flags |= submitted_flag;
+    return Status::success();
+}
+
+bool FilePageCache::submitted(u64 index) const
+{
+    const auto* descriptor = memory_ ? state(index) : nullptr;
+    return descriptor && (descriptor->flags & submitted_flag);
 }
 
 Status FilePageCache::mark_clean(u64 index)
@@ -257,7 +274,7 @@ Status FilePageCache::mark_clean(u64 index)
     {
         return Status::not_found("file page is not cached");
     }
-    descriptor->flags &= static_cast<u8>(~dirty_flag);
+    descriptor->flags &= static_cast<u8>(~(dirty_flag | submitted_flag));
     return Status::success();
 }
 

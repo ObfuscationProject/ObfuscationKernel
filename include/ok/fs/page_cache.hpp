@@ -18,7 +18,7 @@ struct PageCacheAccounting
 // kind `page_cache` from the kernel allocator, charged to the cache's page
 // account; the sorted page index lives in kernel objects charged to the same
 // owner in bytes. Per-page state is the frame's PageDescriptor: `flags` holds
-// uptodate/dirty, `pins` counts mappings and in-flight I/O.
+// uptodate/dirty/submitted, `pins` counts mappings and in-flight I/O.
 //
 // This is the skeleton later shared file mappings and storage write-back build
 // on: it never reads or writes the backing store itself. A page is created
@@ -48,6 +48,9 @@ public:
     );
     Status mark_uptodate(u64 index);
     Status mark_dirty(u64 index);
+    // A successful submission keeps the page dirty until the checkpoint.
+    Status mark_submitted(u64 index);
+    [[nodiscard]] bool submitted(u64 index) const;
     Status mark_clean(u64 index);
     [[nodiscard]] Result<u64> next_dirty(u64 from) const;
     Status pin(u64 index);
@@ -69,7 +72,7 @@ private:
         memory::PhysicalFrame frame{};
     };
 
-    static constexpr u8 uptodate_flag = 1, dirty_flag = 2;
+    static constexpr u8 uptodate_flag = 1, dirty_flag = 2, submitted_flag = 4;
 
     [[nodiscard]] usize position(u64 index) const;
     [[nodiscard]] memory::PageDescriptor* state(u64 index) const;

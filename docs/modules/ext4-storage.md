@@ -37,6 +37,14 @@ The provider gate excludes mutations and checkpoint writes have yet to start,
 so the home image stays fixed. A group change replaces the snapshot. Return
 or error ends its lifetime before the journal uses the buffer.
 
+For a 4 KiB block, successful ordered submission covers the entire dirty
+page. The page stays dirty and ineligible for eviction. The first flush
+makes the data durable before a commit can expose it. After the commit
+barrier, the overwrite pass retires this submission once without writing
+again. Dirtying a page clears its submission flag. An ordered I/O error
+quarantines the mount before commit. Overwrites still wait for commit and
+1 and 2 KiB filesystems retain both passes because one page can mix owners.
+
 ## Supported on-disk format (legacy profile)
 
 The initial writer deliberately supports a bounded, non-journalled ext4 subset:

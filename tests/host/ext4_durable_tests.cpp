@@ -159,7 +159,7 @@ public:
 
     Status write_blocks(u64 first, std::span<const std::byte> in) override
     {
-        if (!writable_ || in.size() % 512 || first * 512 + in.size() > image_.size())
+        if (writes_ == fail_at_ || !writable_ || in.size() % 512 || first * 512 + in.size() > image_.size())
         {
             return Status::fault("write");
         }
@@ -207,6 +207,11 @@ public:
         return flushes_;
     }
 
+    void fail_write_after(usize successful)
+    {
+        fail_at_ = writes_ + successful;
+    }
+
     void set_writable(bool value)
     {
         writable_ = value;
@@ -219,6 +224,7 @@ private:
     bool writable_{true};
     bool fail_reads_{};
     usize reads_{}, writes_{}, flushes_{};
+    usize fail_at_{~usize{0}};
 };
 
 std::span<const std::byte> bytes(std::string_view text)
@@ -686,6 +692,7 @@ void append_batch(const char* path)
     {
         const auto before = filesystem.durable_report();
         CHECK(!before.staged_blocks && !before.dirty_pages && before.commits);
+        const usize first = disk.log().size();
         const auto reads = disk.reads(), writes = disk.writes(), flushes = disk.flushes();
         for (usize i = 0; i < 32; ++i)
         {
@@ -701,10 +708,46 @@ void append_batch(const char* path)
             disk.flushes() - flushes
         );
         CHECK(disk.reads() - reads == 9);
-        CHECK(disk.writes() - writes == 75);
+        CHECK(disk.writes() - writes == 43);
         CHECK(disk.flushes() - flushes == 3);
+        for (usize i = first; i < first + 32; ++i)
+        {
+            const auto& data = disk.log()[i];
+            CHECK(data.data.size() == block && !std::memcmp(data.data.data(), contents.data(), block));
+            CHECK(
+                std::none_of(
+                    disk.log().begin() + i + 1,
+                    disk.log().end(),
+                    [&](const auto& op) { return op.sector == data.sector; }
+                )
+            );
+        }
     }
     CHECK_OK(filesystem.sync());
+    save(path, disk.image());
+}
+
+void ordered_failure(const char* path)
+{
+    RecordingDevice disk(load(path));
+    {
+        fs::Ext4FileSystem filesystem;
+        CHECK_OK(filesystem.mount(disk, options(true)));
+        auto file = make(*filesystem.root(), "failed");
+        write_all(*file.node, 0, pattern(3 * 4096, 7));
+        const auto writes = disk.writes(), flushes = disk.flushes();
+        disk.fail_write_after(1);
+        CHECK(filesystem.sync().code() == StatusCode::io_error);
+        const auto report = filesystem.durable_report();
+        CHECK(!report.commits && !report.written_back_pages && report.dirty_pages == 3);
+        disk.fail_write_after(100);
+        CHECK(filesystem.sync().code() == StatusCode::io_error);
+        CHECK(disk.writes() == writes + 1 && disk.flushes() == flushes);
+    }
+    fs::Ext4FileSystem recovered;
+    CHECK_OK(recovered.mount(disk, options(true)));
+    CHECK(!find(*recovered.root(), "failed"));
+    CHECK_OK(recovered.sync());
     save(path, disk.image());
 }
 
@@ -1236,6 +1279,7 @@ int main(int argc, char** argv)
     if (mode == "append")
     {
         append_batch(argv[1]);
+        ordered_failure(argv[1]);
         return 0;
     }
     if (mode == "crash" || mode == "mixed")

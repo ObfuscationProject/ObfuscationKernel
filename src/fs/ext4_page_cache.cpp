@@ -325,7 +325,8 @@ Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& ino
         {
             return frame.status();
         }
-        for (u32 k = 0; k < per; ++k)
+        const bool submitted = !ordered && node.cache_.submitted(index);
+        for (u32 k = 0; !submitted && k < per; ++k)
         {
             const u64 logical = index * per + k;
             if (logical * block_size_ >= size)
@@ -360,6 +361,14 @@ Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& ino
             if (auto status = write_data_block(physical.value(), block); !status.ok())
             {
                 return status;
+            }
+            // The pre-commit flush covers a whole page here. A new dirty mark cancels submission.
+            if (ordered && per == 1)
+            {
+                if (auto status = node.cache_.mark_submitted(index); !status)
+                {
+                    return status;
+                }
             }
         }
         if (ordered)

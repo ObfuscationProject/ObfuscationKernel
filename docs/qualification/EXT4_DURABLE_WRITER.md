@@ -123,7 +123,10 @@ the batch and copies its bytes into the page, marking it dirty. Dirty pages
 go home at every commit: blocks the batch allocated before the log (ordered
 mode), overwrites of blocks committed earlier after the commit block, so a
 crash never pairs new data with metadata older than the write that produced
-it. With nothing staged, sync and fsync write pages home directly. Page
+it. A 4 KiB page submitted in full before the log stays dirty through the
+commit barrier. The overwrite pass retires it without another write unless
+it was dirtied again. Smaller blocks retain both passes. With nothing
+staged, sync and fsync write pages home directly. Page
 account exhaustion commits and evicts clean pages; a truncation commits before
 it drops pages. Without `page_memory` data is written through; an overwrite of
 a committed block then commits the batch first, for the same guarantee.
@@ -207,6 +210,10 @@ Kept separate; none of them is physical power loss on hardware.
     nearly full volume with a stream of appends, an overwrite and a truncate,
     exercises ENOSPC, undo and reuse, and checks every surviving image after
     replay against the reference tree and with `e2fsck -fn`.
+  - Two steady batches of 32 aligned 4 KiB appends in one initialized group
+    with inline extents each issue 9 reads, 43 writes and 3 flushes. The
+    recorder checks each data address and injects an ordered write failure
+    in a separate transaction to check quarantine.
   - ENOSPC inside a batch: the failing write is undone, the batch's earlier
     operations and completed pages stay, freed blocks become reusable after a
     forced commit; `e2fsck -fn` clean afterwards.
