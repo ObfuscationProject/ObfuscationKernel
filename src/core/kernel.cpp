@@ -779,11 +779,25 @@ Status Kernel::transmit_datagram(std::span<const std::byte> frame)
         // Try-transmit under net_stack: the NIC's ring takes the frame now or
         // it waits in the backlog, behind any older one (spec 4.13).
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+        const bool full = transmit_backlog_.full();
         const auto offered = transmit_backlog_.offer(
             frame,
             [&](std::span<const std::byte> bytes)
             { return native_ethernet_executor_.datagram_submission(owner->network_try_transmit(*this, bytes)); }
         );
+        // Record exhaustion even if the queue drains before the next poll.
+        if (full != transmit_backlog_.full() && native_udp_executor_.state().active)
+        {
+            const auto state = native_ethernet_executor_.state();
+            static_cast<void>(native_udp_executor_.observe_shared_link(
+                state.credit,
+                state.controls,
+                state.dropped_control,
+                state.credit_returns,
+                {},
+                !transmit_backlog_.full()
+            ));
+        }
         // Sent, refused by the NIC for good, or the backlog full: nothing waits.
         if (!offered || !transmit_backlog_.size())
         {
@@ -934,12 +948,14 @@ Status Kernel::poll_network()
     {
         interrupt::post_event(EventSource::network);
     }
+    bool backlog_space;
     {
         // The pass reaped finished transmits: the backlog gets the freed
         // ring slots now. Frames the ring still refuses wait for the next
         // pass (a transmit completion or the idle tick), not a busy loop.
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
         static_cast<void>(flush_transmit_backlog_locked());
+        backlog_space = !transmit_backlog_.full();
     }
     const auto state = native_ethernet_executor_.state();
     if (network_probe_.armed() && !state.retired)
@@ -966,7 +982,8 @@ Status Kernel::poll_network()
         state.controls,
         state.dropped_control,
         state.credit_returns,
-        state.retired ? Status{state.cause, "common Ethernet link is retired"} : Status{}
+        state.retired ? Status{state.cause, "common Ethernet link is retired"} : Status{},
+        backlog_space
     );
     if (!observed)
     {

@@ -70,10 +70,11 @@ Layers:
   specific matching local address and peer. Changes in local writability
   wake poll waiters even when the NIC has no transmit credit. Only output
   watches link the shared transmit-credit channel, including EPOLLWRNORM
-  inside an epoll descriptor watched by select or poll. It wakes when credit
-  returns from zero, even between notification passes. Direct sends and
-  both backlog flushes debit the same ledger as TCP. The driver reap
-  counts recoveries and UDP sees remaining credit after the final flush.
+  inside an epoll descriptor watched by select or poll. A datagram is
+  writable with NIC credit or room in the four-frame backlog. A return
+  to writable wakes the channel even if the final flush spent the last
+  NIC credit. Direct sends record backlog exhaustion between polls.
+  They and both flushes debit the same NIC ledger as TCP.
   Link failure wakes all socket polls and blocked receivers.
 - By default the 16 UDP sockets share 64 datagram slots. Each socket retains two
   guaranteed slots (the SDK queue capacity) and can hold eight in total

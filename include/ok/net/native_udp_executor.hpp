@@ -25,6 +25,12 @@ struct NativeUdpExecutorState
     u64 dropped_control{};
     StatusCode failure_cause{StatusCode::ok};
     u64 readiness_sequence{}, credit_sequence{};
+    bool backlog_space{};
+
+    [[nodiscard]] bool can_transmit() const
+    {
+        return active && !failed && (transmit_credit || backlog_space);
+    }
 };
 
 struct NativeUdpReceiveReadiness
@@ -89,7 +95,8 @@ public:
             dropped_control_,
             failure_cause_,
             readiness_sequence_.value(),
-            credit_sequence_
+            credit_sequence_,
+            backlog_space_
         };
     }
 
@@ -119,7 +126,14 @@ public:
         return {};
     }
 
-    Status observe_shared_link(usize credit, usize controls, u64 dropped, u64 credit_returns, Status outcome = {})
+    Status observe_shared_link(
+        usize credit,
+        usize controls,
+        u64 dropped,
+        u64 credit_returns,
+        Status outcome = {},
+        bool backlog_space = false
+    )
     {
         if (!shared_link_)
         {
@@ -136,7 +150,14 @@ public:
             outcome = Status::io_error("shared Ethernet ledger exceeds its contract");
         }
         credit_ = credit;
-        credit_sequence_ = credit_returns;
+        backlog_space_ = backlog_space;
+        // A full queue can reopen even when the flush spends the last NIC credit.
+        const bool returned = credit_returns != credit_returns_ && !before.backlog_space;
+        credit_returns_ = credit_returns;
+        if (outcome && state().can_transmit() && (!before.can_transmit() || returned))
+        {
+            ++credit_sequence_;
+        }
         count_ = controls;
         dropped_control_ = dropped;
         if (!outcome)
@@ -144,7 +165,8 @@ public:
             static_cast<void>(retire(outcome));
         }
         if (before.active != active_ || before.failed != !failure_.ok() || before.transmit_credit != credit_
-            || before.failure_cause != failure_cause_ || before.credit_sequence != credit_sequence_)
+            || before.backlog_space != backlog_space_ || before.failure_cause != failure_cause_
+            || before.credit_sequence != credit_sequence_)
         {
             if (!readiness_sequence_.advance())
             {
@@ -280,6 +302,7 @@ private:
         failure_cause_ = failure.code();
         failure_ = Status::io_error("native UDP link is retired");
         active_ = false;
+        backlog_space_ = false;
         credit_ = 0;
         return failure_;
     }
@@ -289,7 +312,8 @@ private:
     Status failure_{};
     StatusCode failure_cause_{StatusCode::ok};
     usize head_{}, count_{}, credit_{};
-    u64 dropped_control_{}, credit_sequence_{};
+    u64 dropped_control_{}, credit_sequence_{}, credit_returns_{};
+    bool backlog_space_{};
     bool active_{}, shared_link_{};
     NativeUdpReadinessSequence<> readiness_sequence_{};
 };

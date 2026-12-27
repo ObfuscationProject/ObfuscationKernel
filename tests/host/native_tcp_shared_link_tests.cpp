@@ -313,6 +313,33 @@ void udp_clock(Kernel& kernel, Link& extension)
         CHECK(kernel.transmit_datagram(frame));
     }
     expect(kernel.transmit_datagram(frame).code() == StatusCode::no_space);
+    CHECK(kernel.poll_network());
+    CHECK(native::notify_udp_receives(kernel));
+    expect(!kernel.native_udp_executor().state().transmit_credit);
+    const auto full = stamp();
+    const auto writable_now = [&]
+    {
+        auto ready = net::native_udp_descriptor_readiness(
+            kernel.native_udp_executor().readiness(udp, socket.value()),
+            false,
+            true,
+            posix::ReadyEvents::writable
+        );
+        CHECK(ready);
+        return ready.value().events == posix::ReadyEvents::writable;
+    };
+    expect(!writable_now());
+    extension.returned = 1;
+    CHECK(kernel.poll_network());
+    expect(!extension.credit && !kernel.native_udp_executor().state().transmit_credit);
+    expect(writable_now() && native::udp_executor_wake_owed(kernel, true));
+    CHECK(native::notify_udp_receives(kernel));
+    expect(stamp() != full);
+    const auto reopened = stamp();
+    CHECK(kernel.poll_network() && native::notify_udp_receives(kernel));
+    expect(writable_now() && stamp() == reopened);
+    CHECK(kernel.transmit_datagram(frame));
+    expect(kernel.transmit_datagram(frame).code() == StatusCode::no_space);
     extension.returned = 5;
     CHECK(kernel.poll_network());
     auto after = kernel.native_udp_executor().state();
@@ -320,7 +347,7 @@ void udp_clock(Kernel& kernel, Link& extension)
     expect(extension.credit == 1 && after.transmit_credit == 1);
     CHECK(native::notify_udp_receives(kernel));
     const auto writable = stamp();
-    expect(writable != exhausted);
+    expect(writable != exhausted && writable != reopened);
     extension.credit = 4;
     CHECK(kernel.poll_network());
     expect(kernel.native_udp_executor().state().credit_sequence == after.credit_sequence);

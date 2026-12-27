@@ -1722,7 +1722,7 @@ bool udp_executor_wake_owed(Kernel& kernel, bool credit)
     const auto state = kernel.native_udp_executor().state();
     const bool failed = state.failed || !kernel.native_udp().status();
     return failed != udp_executor_failed_seen
-           || (credit && state.transmit_credit && state.credit_sequence != udp_credit_seen);
+           || (credit && state.can_transmit() && state.credit_sequence != udp_credit_seen);
 }
 
 Status notify_udp_receives(Kernel& kernel)
@@ -1731,7 +1731,7 @@ Status notify_udp_receives(Kernel& kernel)
     const auto state = kernel.native_udp_executor().state();
     const bool failed = state.failed || !kernel.native_udp().status();
     const bool all = failed != udp_executor_failed_seen;
-    const bool credit = state.transmit_credit && state.credit_sequence != udp_credit_seen;
+    const bool credit = state.can_transmit() && state.credit_sequence != udp_credit_seen;
     udp_credit_seen = state.credit_sequence;
     udp_executor_failed_seen = failed;
     Status failure{};
