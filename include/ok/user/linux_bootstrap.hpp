@@ -2614,7 +2614,8 @@ i64 dispatch(
     if (is(Operation::renameat2))
     {
         // The fifth Linux argument is an unsigned int, including the O32
-        // stack word. Only zero has the ordinary renameat semantics below.
+        // stack word. No file system here can exchange names or leave a
+        // whiteout.
         const u32 flags = static_cast<u32>(a[4]);
         constexpr u32 no_replace = 1, exchange = 2, whiteout = 4;
         if (flags & ~(no_replace | exchange | whiteout))
@@ -2625,15 +2626,16 @@ i64 dispatch(
         {
             return -22;
         }
-        if (flags)
+        if (flags & ~no_replace)
         {
             return -95;
         }
-        hw::Syscall call{static_cast<uptr>(syscall::Number::renameat), {}};
+        hw::Syscall call{static_cast<uptr>(syscall::Number::renameat2), {}};
         for (usize i = 0; i < 4; ++i)
         {
             call.arguments[i] = static_cast<uptr>(a[i]);
         }
+        call.arguments[4] = flags;
         return native(call, complete);
     }
     if (is(Operation::readlink) || is(Operation::readlinkat))

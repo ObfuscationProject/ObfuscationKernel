@@ -1325,9 +1325,10 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             complete
         );
     }
-    if (number == N::rename || number == N::link || number == N::renameat || number == N::linkat)
+    if (number == N::rename || number == N::link || number == N::renameat || number == N::renameat2
+        || number == N::linkat)
     {
-        const bool relative = number == N::renameat || number == N::linkat;
+        const bool relative = number == N::renameat || number == N::renameat2 || number == N::linkat;
         FixedString<256> source, destination;
         if (auto status = pathname_from_user(space, a[relative ? 1 : 0], source); !status.ok())
         {
@@ -1346,10 +1347,15 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         {
             result = kernel.posix().link(source.view(), destination.view());
         }
-        else if (number == N::renameat)
+        else if (number == N::renameat || number == N::renameat2)
         {
-            result = kernel.posix()
-                         .renameat(static_cast<i32>(a[0]), source.view(), static_cast<i32>(a[2]), destination.view());
+            result = kernel.posix().renameat(
+                static_cast<i32>(a[0]),
+                source.view(),
+                static_cast<i32>(a[2]),
+                destination.view(),
+                number == N::renameat2 ? static_cast<u32>(a[4]) : 0
+            );
         }
         else
         {

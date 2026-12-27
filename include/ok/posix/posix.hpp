@@ -468,7 +468,9 @@ public:
     Status link(std::string_view oldpath, std::string_view newpath);
     Status linkat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath, u32 flags = 0);
     Status rename(std::string_view oldpath, std::string_view newpath);
-    Status renameat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath);
+    // With rename_NOREPLACE an existing newpath is EEXIST, decided together
+    // with the rename itself.
+    Status renameat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath, u32 flags = 0);
     Status unlink(std::string_view path);
     Status unlinkat(Fd dirfd, std::string_view path, u32 flags = 0);
     Status rmdir(std::string_view path);

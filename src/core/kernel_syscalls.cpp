@@ -741,6 +741,25 @@ Status Kernel::register_builtin_syscalls(posix::PosixService& posix)
         return status;
     }
     if (auto status =
+            add(syscall::Number::renameat2,
+                "renameat2",
+                [](void* context, const syscall::Request& request)
+                {
+                    return status_response(
+                        static_cast<posix::PosixService*>(context)->renameat(
+                            static_cast<posix::Fd>(request.args[0]),
+                            bounded_c_string(request.args[1]),
+                            static_cast<posix::Fd>(request.args[2]),
+                            bounded_c_string(request.args[3]),
+                            static_cast<u32>(request.args[4])
+                        )
+                    );
+                });
+        !status.ok())
+    {
+        return status;
+    }
+    if (auto status =
             add(syscall::Number::linkat,
                 "linkat",
                 [](void* context, const syscall::Request& request)

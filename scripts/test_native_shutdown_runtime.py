@@ -28,7 +28,7 @@ def main():
  try:
   sources=['tests/host/native_power_dispatch_tests.cpp' if args.power else 'tests/host/native_shutdown_runtime_tests.cpp']
   if args.power:
-   sources.extend(['src/window/node.cpp','src/window/service.cpp'])
+   sources.extend(str(p.relative_to(root)) for p in sorted((root/'src/window').glob('*.cpp')))
   for directory in DIRECTORIES:
    sources.extend(str(p.relative_to(root)) for p in sorted((root/'src'/directory).rglob('*.cpp')) if p.name not in ('entry.cpp','kernel_main.cpp','runtime.cpp') and p.parent.name != 'runtime')
   sources.extend(['src/arch/arch.cpp', 'tests/host/native_power_backend_model.cpp' if args.power else 'src/arch/terminal_power.cpp'])

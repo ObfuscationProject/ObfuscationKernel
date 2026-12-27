@@ -482,6 +482,7 @@ inline constexpr std::array converted_families{
         case N::newfstatat_v2:
         case N::rename:
         case N::renameat:
+        case N::renameat2:
         case N::link:
         case N::linkat:
         case N::symlink:

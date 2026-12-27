@@ -7,6 +7,7 @@ namespace
 {
 
 inline constexpr u32 at_REMOVEDIR = 0x0200;
+inline constexpr u32 rename_NOREPLACE = 1;
 
 FileStatus file_status(const fs::Metadata& metadata)
 {
@@ -153,8 +154,12 @@ Status PosixService::rename(std::string_view oldpath, std::string_view newpath)
     return renameat(at_FDCWD, oldpath, at_FDCWD, newpath);
 }
 
-Status PosixService::renameat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath)
+Status PosixService::renameat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath, u32 flags)
 {
+    if (flags & ~rename_NOREPLACE)
+    {
+        return Status::invalid_argument("unsupported rename flags");
+    }
     auto source = path_context(olddirfd, oldpath);
     if (!source)
     {
@@ -165,7 +170,7 @@ Status PosixService::renameat(Fd olddirfd, std::string_view oldpath, Fd newdirfd
     {
         return target.status();
     }
-    return vfs_->rename(source.value(), oldpath, target.value(), newpath);
+    return vfs_->rename(source.value(), oldpath, target.value(), newpath, (flags & rename_NOREPLACE) != 0);
 }
 
 Status PosixService::unlink(std::string_view path)

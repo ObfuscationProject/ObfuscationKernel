@@ -135,6 +135,7 @@ enum class Number : u64
     dup3 = 292,
     pipe2 = 293,
     prlimit64 = 302,
+    renameat2 = 316,
     getrandom = 318,
     memfd_create = 319,
     getcpu = 309,

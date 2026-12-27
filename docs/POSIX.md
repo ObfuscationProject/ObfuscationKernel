@@ -40,7 +40,7 @@ otherwise.
 - `unlink`
 - `unlinkat`
 - `rmdir`
-- `rename`, `renameat`
+- `rename`, `renameat`, `renameat2` with `RENAME_NOREPLACE`
 - `link`, `linkat`
 - `chdir`
 - `fchdir`
@@ -155,6 +155,10 @@ Renaming two names of the same inode succeeds without removing either name.
 Replacing a file keeps its old open descriptions usable until final close.
 Directory rename supports cross-parent moves and empty-directory replacement,
 and rejects ancestry cycles. Cross-mount operations return `EXDEV`.
+`RENAME_NOREPLACE` gives `EEXIST` for every existing name, including another
+name of the same inode and an empty directory. The provider confirms in the
+commit itself that the name is still free, so a name created meanwhile on
+another CPU is never replaced. Exchange and whiteout are not supported.
 
 Cwd and directory descriptors retain directory objects and their mount identity, so relative operations,
 `fchdir` and `getcwd` follow a renamed directory, including after fork. Two mounts

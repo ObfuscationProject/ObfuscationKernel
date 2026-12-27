@@ -3157,7 +3157,8 @@ Status VirtualFileSystem::rename(
     const ResolveContext& source_context,
     std::string_view oldpath,
     const ResolveContext& target_context,
-    std::string_view newpath
+    std::string_view newpath,
+    bool no_replace
 )
 {
     OperationGuard operation(*this);
@@ -3165,8 +3166,10 @@ Status VirtualFileSystem::rename(
     {
         return operation.status();
     }
-    return retry_name([&](bool& changed)
-                      { return rename_unlocked(source_context, oldpath, target_context, newpath, changed); });
+    return retry_name(
+        [&](bool& changed)
+        { return rename_unlocked(source_context, oldpath, target_context, newpath, no_replace, changed); }
+    );
 }
 
 Status VirtualFileSystem::rename_unlocked(
@@ -3174,6 +3177,7 @@ Status VirtualFileSystem::rename_unlocked(
     std::string_view oldpath,
     const ResolveContext& target_context,
     std::string_view newpath,
+    bool no_replace,
     bool& changed
 )
 {
@@ -3242,6 +3246,12 @@ Status VirtualFileSystem::rename_unlocked(
                                 || old_parent.node->filesystem_identity() != new_parent.node->filesystem_identity())
                             {
                                 return Status::cross_device("rename crosses mounts");
+                            }
+                            // Without a target rename_checked confirms that the name is still
+                            // free. A name taken since then retries, and is refused here.
+                            if (target && no_replace)
+                            {
+                                return Status::already_exists("rename destination exists");
                             }
                             if (auto status = parent_access(source_context, old_parent, source); !status.ok())
                             {

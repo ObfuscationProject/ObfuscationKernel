@@ -1100,11 +1100,14 @@ public:
         const ResolveContext& target_context,
         std::string_view target
     );
+    // With no_replace an existing target is refused, and one another CPU
+    // creates meanwhile is never replaced either.
     Status rename(
         const ResolveContext& source_context,
         std::string_view source,
         const ResolveContext& target_context,
-        std::string_view target
+        std::string_view target,
+        bool no_replace = false
     );
     Status remove(const ResolveContext& context, std::string_view path, bool directory);
     Status create(std::string_view path, NodeType type);
@@ -1326,6 +1329,7 @@ private:
         std::string_view oldpath,
         const ResolveContext& target_context,
         std::string_view newpath,
+        bool no_replace,
         bool& changed
     );
     Status remove_unlocked(const ResolveContext& context, std::string_view path, bool directory, bool& changed);
