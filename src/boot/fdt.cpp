@@ -1369,7 +1369,7 @@ private:
         bool whole_block
     ) const
     {
-        if (child_cells > 2 || parent_cells > 2 || size_cells > 2)
+        if ((whole_block || !ranges.empty()) && (child_cells > 2 || parent_cells > 2 || size_cells > 2))
         {
             return malformed();
         }
@@ -1403,9 +1403,12 @@ private:
             {
                 continue;
             }
-            const PhysicalRange mapped{host.value(), window.size};
-            if (whole_block ? !fits(window, child_cells) || !fits(mapped, parent_cells)
-                            : !validate_range(window) || !validate_range(mapped))
+            // Power uses the first matching address, regardless of the rest of the window.
+            if (!whole_block)
+            {
+                return host.value() + (reg.address - window.address);
+            }
+            if (!fits(window, child_cells) || !fits({host.value(), window.size}, parent_cells))
             {
                 return Status::overflow("FDT bus range wraps");
             }
@@ -1425,10 +1428,6 @@ private:
                 const u64 delta = reg.address - window.address;
                 candidate = host.value() + delta;
                 covered |= reg.size <= window.size - delta;
-            }
-            if (!whole_block)
-            {
-                return candidate;
             }
             if (found && translated != candidate)
             {

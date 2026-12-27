@@ -82,6 +82,30 @@ std::optional<u64> model(const std::vector<Bus>& buses, Wide start, Wide size)
     return static_cast<u64>(start);
 }
 
+// Power follows the first window containing the address alone.
+std::optional<u64> power_model(const std::vector<Bus>& buses, u64 address)
+{
+    for (usize i = buses.size(); i-- > 0;)
+    {
+        const auto& ranges = buses[i].ranges;
+        if (ranges.empty())
+        {
+            continue;
+        }
+        const auto match = std::find_if(
+            ranges.begin(),
+            ranges.end(),
+            [address](Window w) { return w.child <= address && address < Wide{w.child} + w.size; }
+        );
+        if (match == ranges.end())
+        {
+            return {};
+        }
+        address = static_cast<u64>(Wide{match->parent} + address - match->child);
+    }
+    return address;
+}
+
 void append(Bytes& bytes, u64 value, u32 width)
 {
     if (width == 2)
@@ -95,6 +119,11 @@ Bytes clock_tree(const std::vector<Bus>& buses, u64 address, u64 size)
 {
     Tree tree;
     tree.root(buses.front().addresses, buses.front().sizes);
+    tree.begin("poweroff");
+    tree.prop("compatible", string("syscon-poweroff"));
+    tree.prop("regmap", cells({1}));
+    tree.prop("value", cells({1}));
+    tree.end();
     for (usize i = 1; i < buses.size(); ++i)
     {
         const auto& bus = buses[i];
@@ -111,6 +140,7 @@ Bytes clock_tree(const std::vector<Bus>& buses, u64 address, u64 size)
         tree.prop("ranges", ranges);
     }
     tree.begin("rtc");
+    tree.prop("phandle", cells({1}));
     tree.prop("compatible", string("loongson,ls7a-rtc"));
     Bytes reg;
     append(reg, address, buses.back().addresses);
@@ -184,8 +214,17 @@ void random_buses()
             std::shuffle(bus.ranges.begin(), bus.ranges.end(), random);
             at = host;
         }
+        const auto blob = clock_tree(buses, start, size);
+        const auto power = power_model(buses, start);
+        boot::FdtPowerMap map{};
+        if (boot::parse_fdt_power(blob, map).ok() != power.has_value()
+            || (power && (!map.syscon_poweroff.present || map.syscon_poweroff.address != *power)))
+        {
+            std::fprintf(stderr, "FDT power mismatch seed=%x trial=%u\n", seed, trial);
+            std::abort();
+        }
         const auto expected = model(buses, start, size);
-        const auto actual = boot::parse_fdt_rtc(clock_tree(buses, start, size), boot::FdtRtc::ls7a);
+        const auto actual = boot::parse_fdt_rtc(blob, boot::FdtRtc::ls7a);
         if (expected.has_value() != actual.ok()
             || (expected && (actual.value().address != *expected || actual.value().size != size)))
         {
@@ -194,7 +233,7 @@ void random_buses()
         }
         accepted += expected.has_value();
     }
-    std::printf("PASS 10000 generated FDT translations (%u accepted)\n", accepted);
+    std::printf("PASS 10000 generated FDT power and RTC translations (%u clocks accepted)\n", accepted);
 }
 } // namespace
 

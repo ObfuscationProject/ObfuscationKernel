@@ -255,6 +255,29 @@ CASES.update({
 })
 
 
+def power_case(device, expected, **widths):
+    off = ('poweroff', [('compatible', text('syscon-poweroff')), ('regmap', cells(7)), ('value', cells(1))], [])
+    return (root(device, off, **widths),
+            f'status=ok psci=none poweroff={expected:#x}:0x1:0xffffffff:4 reboot=none gpio=none guts=none')
+
+
+def syscon(*reg):
+    return ('syscon', [('reg', cells(*reg)), ('phandle', cells(7))], [])
+
+
+CASES.update({
+    'power-last-child-byte': power_case(bus(syscon(0xffffffff, 0xfffff000, 4),
+                                            (0xffffffff, 0xfffff000, 0, 0x100000, 0x1000), address=2), 0x100000),
+    'power-last-parent-byte': power_case(bus(syscon(0x10, 4), (0, 0xffffffff, 0xfffff000, 0x1000)),
+                                         0xfffffffffffff010),
+    'power-first-match': power_case(bus(syscon(4), (0, 0, 0x1000, 8, 0, 0, 0x2000, 8)), 0x1004),
+    'power-address-only': power_case(bus(syscon(0xffffffff, 0x100), (0xfffffffe, 0, 0x1000, 8)), 0x1001),
+    'power-window-past-top': power_case(bus(syscon(4), (0, 0xffffffff, 0xfffffff0, 0x100)), 0xfffffffffffffff4),
+    'power-identity-unused-widths': power_case(bus(syscon(0x4000), (), size=3), 0x4000, address=3),
+    'power-narrow-identity': power_case(bus(syscon(1, 4), (), address=2), 0x100000004, address=1),
+})
+
+
 BOARDS = {
     'aarch64': ('aarch64-elf', 'qemu-system-aarch64', ['-M', 'virt', '-cpu', 'cortex-a57', '-m', '512M'],
                 'psci=hvc poweroff=none reboot=none gpio=none guts=none'),
