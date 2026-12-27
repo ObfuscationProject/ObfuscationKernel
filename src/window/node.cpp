@@ -568,20 +568,26 @@ Status text_field(Connection& connection, const ModuleCall& call, uptr argument)
     {
         return status;
     }
-    const bool activating = !record.generation && record.flags == OK_WINDOW_FIELD_ENABLED;
+    const bool activating = record.action == OK_WINDOW_FIELD_BEGIN;
     if (activating && !native_module_user_range(call, argument, sizeof(record), true))
     {
         return Status::fault("field answer");
     }
-    if (auto status = run([&](Retired&) { return service.set_text_field(connection, record, true); }); !status)
+    const auto status = run(
+        [&](Retired&)
+        {
+            if (!connection.ended && !connection.opened_by(call.pid, call.euid))
+            {
+                return Status::permission("not the field opener");
+            }
+            return service.set_text_field(connection, record, true);
+        }
+    );
+    if (!status || !activating)
     {
         return status;
     }
     const auto stored = store(call, argument, record);
-    if (!activating || !record.generation)
-    {
-        return stored;
-    }
     const auto finished = run([&](Retired&) { return service.finish_field(connection, record, stored.ok()); });
     return stored ? finished : stored;
 }

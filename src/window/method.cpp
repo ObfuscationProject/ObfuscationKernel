@@ -84,38 +84,61 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
     {
         return Status::no_device("the desktop has ended");
     }
-    if (!focused_ || focused_->connection != &connection || focused_->number != request.window)
+    const auto action = request.action;
+    const bool begin = action == OK_WINDOW_FIELD_BEGIN;
+    const bool check = action == OK_WINDOW_FIELD_CHECK;
+    const auto& caret = request.caret;
+    if (action < OK_WINDOW_FIELD_BEGIN || action > OK_WINDOW_FIELD_CHECK || !request.window || begin != !request.field
+        || check != (request.peer_pid != 0)
+        || ((!begin && action != OK_WINDOW_FIELD_UPDATE) && (caret.x || caret.y || caret.width || caret.height))
+        || caret.x > OK_WINDOW_MAX_EDGE || caret.y > OK_WINDOW_MAX_EDGE || caret.width > OK_WINDOW_MAX_EDGE - caret.x
+        || caret.height > OK_WINDOW_MAX_EDGE - caret.y)
     {
-        return Status::permission("only the focused window has a field");
+        return Status::invalid_argument("field record");
     }
-    if (request.flags & ~(OK_WINDOW_FIELD_ENABLED | OK_WINDOW_FIELD_SECRET))
+    auto* desktop = connection.desktop;
+    if (!desktop || desktop->greeter || !connection.account || connection.account->retired
+        || connection.owner != desktop->uid
+        || (connection.role != OK_WINDOW_ROLE_PROGRAM && !(check && desktop->method == &connection)))
     {
-        return Status::invalid_argument("field flags");
+        return Status::permission("field endpoint");
     }
-    if (request.generation && (!field_ || request.generation != generation_))
+    if (!begin && (!field_ || field_->number != request.window || request.field != generation_))
     {
         return Status::no_device("old field");
     }
-    if (request.flags != OK_WINDOW_FIELD_ENABLED || focused_->layer == OK_WINDOW_LAYER_LOCK)
+    if (!focused_ || focused_->kind != OK_WINDOW_KIND_TOPLEVEL || focused_->number != request.window
+        || focused_->connection->role != OK_WINDOW_ROLE_PROGRAM || focused_->connection->desktop != desktop
+        || (desktop->method != &connection && focused_->connection != &connection))
+    {
+        return Status::permission("only the focused program has a field");
+    }
+    auto& owner = *focused_->connection;
+    auto* method = desktop->method;
+    if (!method || !compositor_ || desktop->locked || shown_ != desktop->number || owner.queue_lost
+        || method->queue_lost)
+    {
+        return Status::no_device("no live field endpoints");
+    }
+    if (check)
+    {
+        auto& peer = &owner == &connection ? *method : owner;
+        return peer.opened_by(request.peer_pid, desktop->uid) ? Status::success()
+                                                              : Status::permission("wrong field peer");
+    }
+    if (action == OK_WINDOW_FIELD_END)
     {
         end_field(false);
-        request.generation = 0;
         return Status::success();
     }
-    const auto& caret = request.caret;
-    if (caret.x > OK_WINDOW_MAX_EDGE || caret.y > OK_WINDOW_MAX_EDGE || caret.width > OK_WINDOW_MAX_EDGE - caret.x
-        || caret.height > OK_WINDOW_MAX_EDGE - caret.y)
+    if (begin)
     {
-        return Status::invalid_argument("field caret");
-    }
-    if (!request.generation)
-    {
-        end_field(false);
-        if (!++generation_)
+        if (generation_ == ~u64{0})
         {
-            ++generation_;
+            return Status::no_space("field generations");
         }
-        request.generation = generation_;
+        end_field(false);
+        request.field = ++generation_;
         field_pending_ = true;
         return defer ? Status::success() : finish_field(connection, request, true);
     }
@@ -125,10 +148,7 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
         place_candidate();
         rehover();
     }
-    if (auto* method = connection.desktop->method)
-    {
-        field_changed(*method);
-    }
+    field_changed(*method);
     return Status::success();
 }
 
@@ -136,7 +156,7 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
 Status Service::finish_field(const Connection& connection, const ok_window_text_field& request, bool copied)
 {
     if (!field_pending_ || !focused_ || focused_->connection != &connection || focused_->number != request.window
-        || request.generation != generation_)
+        || request.field != generation_)
     {
         return Status::no_device("old activation");
     }
@@ -145,16 +165,9 @@ Status Service::finish_field(const Connection& connection, const ok_window_text_
     {
         return Status::fault("field reply");
     }
-    if (focused_->layer == OK_WINDOW_LAYER_LOCK)
-    {
-        return Status::permission("lock layer");
-    }
     field_ = focused_;
     caret_ = request.caret;
-    if (auto* method = connection.desktop->method)
-    {
-        field_changed(*method);
-    }
+    field_changed(*connection.desktop->method);
     return Status::success();
 }
 
@@ -188,6 +201,7 @@ bool Service::intercept(Pressed& pressed, QueuedEvent event)
     {
         auto copy = event;
         copy.x = static_cast<i32>(generation_);
+        copy.y = static_cast<i32>(generation_ >> 32);
         queue(method, copy);
         notify(method);
     }
@@ -254,11 +268,11 @@ Status Service::return_key(Connection& method, const ok_window_return_key& reque
     {
         return Status::permission("not the input method");
     }
-    if (!field_ || field_->connection->desktop != method.desktop || request.generation != generation_)
+    if (!field_ || field_->connection->desktop != method.desktop || request.field != generation_)
     {
         return Status::no_device("old field");
     }
-    if (!offered_ || !key_count_ || intercepted_[first_key_].event.serial != request.serial
+    if (request.reserved || !offered_ || !key_count_ || intercepted_[first_key_].event.serial != request.serial
         || (request.action != OK_WINDOW_KEY_FORWARD && request.action != OK_WINDOW_KEY_CONSUME))
     {
         return Status::invalid_argument("not the oldest offered key");
@@ -371,7 +385,7 @@ void Service::dismiss_candidate()
     candidate_ = nullptr;
     window.dismissed = true;
     window.dismissed_unread = true;
-    window.dismissed_serial = generation_;
+    window.dismissed_serial = 0;
     if (window.content)
     {
         give_back(window, *window.content);

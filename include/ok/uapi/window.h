@@ -50,6 +50,7 @@
 #include <stdint.h>
 
 #define OK_WINDOW_UAPI_VERSION 1
+#define OK_WINDOW_INPUT_METHOD_VERSION 1
 
 #define OK_WINDOW_MAX_DESKTOPS 9U      /* the greeter's included */
 #define OK_WINDOW_MAX_CONNECTIONS 224U /* programs per desktop */
@@ -124,7 +125,7 @@ struct ok_window_desktops
 #define OK_WINDOW_KIND_TOPLEVEL 1U
 #define OK_WINDOW_KIND_LAYER 3U     /* shell: zero extent until SET_LAYER */
 #define OK_WINDOW_KIND_POPUP 2U     /* bound to a parent, above it, gone with it */
-#define OK_WINDOW_KIND_CANDIDATE 4U /* input method, serial names the active field */
+#define OK_WINDOW_KIND_CANDIDATE 4U /* input method, field names the activation */
 
 #define OK_WINDOW_CREATE_UNDECORATED 1U /* toplevel with client-side decorations */
 #define OK_WINDOW_CREATE_GRABBED 2U     /* popup: serial of opening press required */
@@ -149,8 +150,8 @@ struct ok_window_create
     int32_t y;
     uint32_t window; /* out: its number, never 0 */
     uint32_t flags;  /* OK_WINDOW_CREATE_* */
-    uint32_t serial; /* GRABBED: press; candidate: generation; else zero */
-    uint32_t reserved[2];
+    uint32_t serial; /* GRABBED: press, else zero */
+    uint64_t field;  /* candidate only */
 };
 
 #define OK_WINDOW_SET_TITLE 1U
@@ -256,19 +257,21 @@ struct ok_window_present
 
 #define OK_WINDOW_EVENT_LIST_CHANGED 18U /* shell: enumerate again */
 
-/* TEXT_FIELD serial: generation, values: caret x, y, width, height. Zero ends it.
- * Engine KEY values[2] carries the generation. Decide only presses, in order. */
+/* TEXT_FIELD: window, field, caret x/y/width/height. All zero on reset. */
 #define OK_WINDOW_EVENT_TEXT_FIELD 19U
-#define OK_WINDOW_FIELD_ENABLED 1U
-#define OK_WINDOW_FIELD_SECRET 2U
+#define OK_WINDOW_FIELD_BEGIN 1U
+#define OK_WINDOW_FIELD_UPDATE 2U
+#define OK_WINDOW_FIELD_END 3U
+#define OK_WINDOW_FIELD_CHECK 4U
 
 struct ok_window_text_field
 {
     uint32_t size;
     uint32_t window;
-    uint32_t flags;
-    uint32_t generation;              /* in: zero activates, current updates; out: zero if inactive */
-    struct ok_window_rectangle caret; /* window coordinates */
+    uint64_t field; /* BEGIN: zero in, fresh generation out. Others: exact generation. */
+    uint32_t action;
+    uint32_t peer_pid;                /* CHECK only, from SO_PEERCRED */
+    struct ok_window_rectangle caret; /* BEGIN and UPDATE only, content coordinates */
 };
 
 #define OK_WINDOW_KEY_FORWARD 1U
@@ -278,9 +281,10 @@ struct ok_window_text_field
 struct ok_window_return_key
 {
     uint32_t size;
-    uint32_t generation;
     uint32_t serial;
+    uint64_t field;
     uint32_t action;
+    uint32_t reserved;
 };
 
 #define OK_WINDOW_MODIFIER_SHIFT 1U
@@ -300,7 +304,7 @@ struct ok_window_event
     int32_t values[4];
     uint32_t modifiers;    /* OK_WINDOW_MODIFIER_* at the event, after a KEY */
     uint32_t milliseconds; /* KEY, BUTTON, POINTER, WHEEL: when, modulo 2^32 */
-    uint32_t reserved[2];
+    uint64_t field;        /* TEXT_FIELD and intercepted KEY, else zero */
 };
 
 /* The compositor's: the screen and what it draws around a toplevel. */

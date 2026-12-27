@@ -199,21 +199,19 @@ may connect as `ROLE_INPUT_METHOD`, once. Clear with PID zero. Replacement
 or clearing, process retirement and desktop end hang up the old connection
 even with outstanding references. Final release also clears the designation.
 
-Only the window
-with keyboard focus calls `SET_TEXT_FIELD`. ENABLED with generation zero
-starts a field and returns a nonzero generation. Use it to update the
-window-relative caret. An old generation fails. A disabled or SECRET field
-and a lock layer bypass interception. A coalesced `TEXT_FIELD` tells the
-engine the active window, generation in serial and caret x, y, width and
-height in values. Window and generation zero reset the engine and notify
-the former owner. The current field is offered when an engine joins.
+Use `OK_WINDOW_INPUT_METHOD_VERSION == 1`. Only the opening program can
+BEGIN on its own focused toplevel with a live engine. Check both peers
+using `FIELD_CHECK`, the exact window and 64-bit field, and the PID
+from SO_PEERCRED. UPDATE moves the caret. END needs that exact field.
+Secret widgets never BEGIN. TEXT_FIELD reports window, field and caret,
+or zero on reset.
 For a new activation the node reserves the generation before copyout.
 Interception begins only after the reply succeeds and is still current.
 A failed reply leaves direct input. A focus change or a newer activation
 during copyout makes the older call fail. Ignore its returned generation.
-Disabling a field takes effect immediately, even if the reply cannot be stored.
+Only BEGIN copies an answer.
 
-The engine reads KEY with the generation in values[2]. Answer each press
+The engine reads KEY with the generation in field. Answer each press
 once with `RETURN_KEY` in read order, choosing FORWARD or CONSUME. A return
 names an offered serial and generation, never an invented key. Releases
 follow the same decision automatically. Until a decision, later keys wait.
@@ -232,7 +230,7 @@ operations. Keymaps, repetition and engine selection stay in user space.
 ### Candidates
 
 Only the engine can create a `KIND_CANDIDATE`, with the active generation
-in `serial`, no parent or offsets and the desired extent. One can be live.
+in `field`, no parent or offsets and the desired extent. One can be live.
 It uses the ordinary buffer protocol. It follows the caret below or above,
 fits the work rectangle, stacks above overlays and below lock, takes
 pointer input and never takes focus. The engine cannot create application

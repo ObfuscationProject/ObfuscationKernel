@@ -52,10 +52,16 @@ void random_shell_requests(u32 seed)
                 CHECK(s.show_desktop(desk.manager, below(3) ? desk.desktop_number : desk.greeter));
                 break;
             case 5:
-                desk.field.generation = 0;
-                desk.field.flags = below(2) ? OK_WINDOW_FIELD_ENABLED : OK_WINDOW_FIELD_SECRET;
-                desk.field.caret.x = below(200);
-                CHECK(s.set_text_field(desk.program, desk.field).ok() == (s.focused() != nullptr));
+                if (below(2))
+                {
+                    desk.field.field = 0;
+                    desk.field.caret.x = below(200);
+                    CHECK(s.set_text_field(desk.program, desk.field).ok() == (s.focused() != nullptr));
+                }
+                else if (desk.operation(desk.program, OK_WINDOW_FIELD_END))
+                {
+                    desk.field.field = 0;
+                }
                 break;
             case 6:
                 desk.close(engine);
@@ -71,7 +77,7 @@ void random_shell_requests(u32 seed)
                 }
                 auto menu = toplevel(80, 40);
                 menu.kind = OK_WINDOW_KIND_CANDIDATE;
-                menu.serial = desk.field.generation;
+                menu.field = desk.field.field;
                 if (auto result = desk.window(engine, menu))
                 {
                     candidate = result.value();
@@ -91,9 +97,9 @@ void random_shell_requests(u32 seed)
                 {
                     if (key.values[1])
                     {
-                        CHECK(desk.field.flags != OK_WINDOW_FIELD_SECRET && key.window == root);
+                        CHECK(desk.field.field && desk.field.field == key.field && key.window == root);
                         auto answer = sized<ok_window_return_key>();
-                        answer.generation = static_cast<u32>(key.values[2]);
+                        answer.field = key.field;
                         answer.serial = key.serial;
                         answer.action = 1 + below(2);
                         CHECK(s.return_key(engine, answer));
@@ -210,7 +216,10 @@ void shell_node(Machine& machine)
     CHECK(!shell(OK_WINDOW_IOC_SET_LAYER, options));
     auto field = sized<ok_window_text_field>();
     field.window = root.window;
-    field.flags = OK_WINDOW_FIELD_ENABLED;
+    field.action = OK_WINDOW_FIELD_BEGIN;
+    program.call.pid = 9;
+    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_EPERM);
+    program.call.pid = 5;
     read_only_record = reinterpret_cast<uptr>(&field);
     CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_EFAULT && !method.poll());
     read_only_record = 0;
@@ -221,10 +230,22 @@ void shell_node(Machine& machine)
     during_copy = [&]
     {
         CHECK(!method.poll());
-        CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, next) && next.generation);
+        CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, next) && next.field);
     };
-    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_ENXIO && field.generation != next.generation);
+    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_ENXIO && field.field != next.field);
     field = next;
+    auto check = field;
+    check.action = OK_WINDOW_FIELD_CHECK;
+    check.peer_pid = grant.pid;
+    CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, check));
+    program.call.pid = 9;
+    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, check) == -OK_EPERM);
+    program.call.pid = 5;
+    check.peer_pid = 5;
+    CHECK(!method(OK_WINDOW_IOC_SET_TEXT_FIELD, check));
+    method.call.pid = 9;
+    CHECK(method(OK_WINDOW_IOC_SET_TEXT_FIELD, check) == -OK_EPERM);
+    method.call.pid = grant.pid;
     keyboard.type(30, 1);
     keyboard.type(30, 0);
     CHECK(!seat.service(120'000'000'000ULL));
@@ -235,7 +256,7 @@ void shell_node(Machine& machine)
     CHECK(method.read(events, sizeof(events)) == 3 * sizeof(events[0]));
     CHECK(events[0].type == OK_WINDOW_EVENT_TEXT_FIELD && events[1].type == OK_WINDOW_EVENT_KEY);
     auto key = sized<ok_window_return_key>();
-    key.generation = field.generation;
+    key.field = field.field;
     key.serial = events[1].serial;
     key.action = OK_WINDOW_KEY_FORWARD;
     CHECK(!method(OK_WINDOW_IOC_RETURN_KEY, key));

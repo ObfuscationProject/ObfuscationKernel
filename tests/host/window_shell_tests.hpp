@@ -305,14 +305,19 @@ void menus()
 
 struct Typing : ShellDesk
 {
+    Account client{.pid = 17};
     Account engine_account{};
     Connection engine{};
     ok_window_text_field field = sized<ok_window_text_field>();
 
     Typing()
     {
+        close(program);
+        program = {};
+        CHECK(service.open(program, 1000, nullptr, &client));
+        CHECK(service.connect(program, 1000, role(OK_WINDOW_ROLE_PROGRAM, desktop_number)));
         field.window = shown(program, 50, 60);
-        field.flags = OK_WINDOW_FIELD_ENABLED;
+        field.action = OK_WINDOW_FIELD_BEGIN;
         field.caret = {12, 15, 1, 16};
         connect_engine();
     }
@@ -336,17 +341,27 @@ struct Typing : ShellDesk
 
     void enable()
     {
-        field.generation = 0;
-        field.flags = OK_WINDOW_FIELD_ENABLED;
-        CHECK(service.set_text_field(program, field) && field.generation);
+        field.field = 0;
+        field.action = OK_WINDOW_FIELD_BEGIN;
+        CHECK(service.set_text_field(program, field) && field.field);
         auto fields = only(engine, OK_WINDOW_EVENT_TEXT_FIELD);
-        CHECK(fields.size() == 1 && fields[0].serial == field.generation && fields[0].window == field.window);
+        CHECK(fields.size() == 1 && fields[0].field == field.field && fields[0].window == field.window);
         CHECK(fields[0].values[0] == 12 && fields[0].values[3] == 16);
+    }
+
+    Status operation(Connection& endpoint, u32 action, u32 peer = 0)
+    {
+        auto request = sized<ok_window_text_field>();
+        request.window = field.window;
+        request.field = field.field;
+        request.action = action;
+        request.peer_pid = peer;
+        return service.set_text_field(endpoint, request);
     }
 
     Status answer(u32 serial, u32 action = OK_WINDOW_KEY_FORWARD)
     {
-        return service.return_key(engine, {sizeof(ok_window_return_key), field.generation, serial, action});
+        return service.return_key(engine, {sizeof(ok_window_return_key), serial, field.field, action, 0});
     }
 
     void finish_typing()
@@ -359,7 +374,7 @@ struct Typing : ShellDesk
 
 void input_method()
 {
-    static_assert(sizeof(ok_window_text_field) == 32 && sizeof(ok_window_return_key) == 16);
+    static_assert(sizeof(ok_window_text_field) == 40 && sizeof(ok_window_return_key) == 24);
     Typing desk;
     auto& s = desk.service;
     auto& engine = desk.engine;
@@ -379,7 +394,7 @@ void input_method()
     desk.release(31);
     CHECK(desk.only(program, OK_WINDOW_EVENT_KEY).empty());
     const auto keys = desk.only(engine, OK_WINDOW_EVENT_KEY);
-    CHECK(keys.size() == 4 && keys[0].values[2] == static_cast<i32>(desk.field.generation));
+    CHECK(keys.size() == 4 && keys[0].field == desk.field.field);
     CHECK(!desk.answer(keys[1].serial) && desk.answer(keys[0].serial));
     CHECK(!desk.answer(keys[0].serial));
     CHECK(desk.only(program, OK_WINDOW_EVENT_KEY).size() == 1);
@@ -389,8 +404,7 @@ void input_method()
     desk.press(32);
     const auto old = desk.only(engine, OK_WINDOW_EVENT_KEY).front().serial;
     auto stale = desk.field;
-    desk.field.flags |= OK_WINDOW_FIELD_SECRET;
-    CHECK(s.set_text_field(program, desk.field) && !desk.field.generation);
+    CHECK(desk.operation(program, OK_WINDOW_FIELD_END));
     CHECK(!s.set_text_field(program, stale));
     desk.release(32);
     desk.press(33);
@@ -399,7 +413,7 @@ void input_method()
     auto direct = desk.only(program, OK_WINDOW_EVENT_KEY);
     CHECK(direct.size() == 2 && direct.front().values[0] == 33);
     desk.enable();
-    CHECK(stale.generation != desk.field.generation && !desk.answer(old));
+    CHECK(stale.field != desk.field.field && !desk.answer(old));
     desk.press(34);
     desk.press(35);
     auto offers = desk.only(engine, OK_WINDOW_EVENT_KEY);
@@ -443,7 +457,7 @@ void candidate_popup()
     candidate.kind = OK_WINDOW_KIND_CANDIDATE;
     CHECK(!desk.window(engine, candidate));
     desk.enable();
-    candidate.serial = desk.field.generation;
+    candidate.field = desk.field.field;
     CHECK(!desk.window(desk.program, candidate));
     auto number = desk.window(engine, candidate).value();
     CHECK(!desk.window(engine, candidate));
@@ -452,18 +466,18 @@ void candidate_popup()
     CHECK(view.size() == 2 && view.back().window == number && view.back().x == 62 && view.back().y == 91);
     desk.click(65, 95);
     CHECK(s.focused()->number == desk.field.window && desk.only(engine, OK_WINDOW_EVENT_BUTTON).size() == 2);
+    desk.field.action = OK_WINDOW_FIELD_UPDATE;
     desk.field.caret = {750, 530, 1, 10};
-    CHECK(s.set_text_field(desk.program, desk.field) && desk.field.generation == candidate.serial);
+    CHECK(s.set_text_field(desk.program, desk.field) && desk.field.field == candidate.field);
     view = desk.look();
     CHECK(view.back().x == 700 && view.back().y == 540);
-    desk.field.flags = OK_WINDOW_FIELD_SECRET;
-    CHECK(s.set_text_field(desk.program, desk.field));
+    CHECK(desk.operation(desk.program, OK_WINDOW_FIELD_END));
     CHECK(desk.look().size() == 1 && desk.only(engine, OK_WINDOW_EVENT_DISMISSED).size() == 1);
     CHECK(!desk.window(engine, candidate));
     CHECK(desk.destroy_window(engine, number));
     desk.field.caret = {12, 15, 1, 16};
     desk.enable();
-    candidate.serial = desk.field.generation;
+    candidate.field = desk.field.field;
     number = desk.window(engine, candidate).value();
     desk.paint(engine, number);
     CHECK(desk.destroy_window(desk.program, desk.field.window));
@@ -514,8 +528,59 @@ void engine_lifetime()
     desk.finish_typing();
 }
 
+void field_peers()
+{
+    Typing desk;
+    auto& s = desk.service;
+    auto& p = desk.program;
+    auto& e = desk.engine;
+    auto& f = desk.field;
+    const auto verified = [&]
+    { return desk.operation(p, OK_WINDOW_FIELD_CHECK, 19) && desk.operation(e, OK_WINDOW_FIELD_CHECK, 17); };
+    desk.enable();
+    CHECK(verified());
+    CHECK(!desk.operation(e, OK_WINDOW_FIELD_CHECK, 19));
+    CHECK(!desk.operation(p, OK_WINDOW_FIELD_CHECK, 17));
+    CHECK(!desk.operation(desk.other, OK_WINDOW_FIELD_CHECK, 19));
+    CHECK(!desk.operation(e, OK_WINDOW_FIELD_END));
+    CHECK(!desk.operation(p, OK_WINDOW_FIELD_CHECK));
+    CHECK(!desk.operation(p, OK_WINDOW_FIELD_END, 19));
+    f.field += u64{1} << 32;
+    CHECK(!verified() && !desk.operation(p, OK_WINDOW_FIELD_END));
+    f.field -= u64{1} << 32;
+    CHECK(verified());
+    const auto old = f;
+    desk.enable();
+    auto newer = f;
+    f = old;
+    CHECK(!verified() && !desk.operation(p, OK_WINDOW_FIELD_END));
+    f.field = 0;
+    CHECK(!desk.operation(p, OK_WINDOW_FIELD_END));
+    f = newer;
+    CHECK(verified());
+    auto foreign = f;
+    foreign.field = 0;
+    foreign.window = desk.window(p, popup(f.window)).value();
+    CHECK(!s.set_text_field(p, foreign) && verified());
+    CHECK(s.show_desktop(desk.manager, desk.greeter) && !verified());
+    CHECK(s.show_desktop(desk.manager, desk.desktop_number) && !verified());
+    desk.enable();
+    Retired retired{};
+    s.retire_process(desk.client.pid, retired);
+    CHECK(!verified());
+    f.field = 0;
+    CHECK(!s.set_text_field(p, f));
+    desk.finish_typing();
+
+    Typing absent;
+    CHECK(absent.designate(0));
+    CHECK(!absent.service.set_text_field(absent.program, absent.field));
+    absent.finish_typing();
+}
+
 void shell_tests()
 {
+    field_peers();
     engine_lifetime();
     opening_identity();
     candidate_popup();

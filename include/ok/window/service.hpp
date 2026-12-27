@@ -586,7 +586,7 @@ private:
     Window* candidate_{};
     void place_candidate();
     void dismiss_candidate();
-    u32 generation_{};
+    u64 generation_{};
     bool field_pending_{};
     ok_window_rectangle caret_{};
     std::array<Intercept, OK_WINDOW_MAX_INTERCEPTED> intercepted_{};

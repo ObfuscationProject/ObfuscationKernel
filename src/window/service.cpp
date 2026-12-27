@@ -893,7 +893,7 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     {
         return Status::permission("candidate rights");
     }
-    if (candidate && (!field_ || field_->connection->desktop != connection.desktop || request.serial != generation_))
+    if (candidate && (!field_ || field_->connection->desktop->method != &connection || request.field != generation_))
     {
         return Status::no_device("old field");
     }
@@ -911,7 +911,7 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
             & ~(top     ? OK_WINDOW_CREATE_UNDECORATED
                 : popup ? OK_WINDOW_CREATE_GRABBED | OK_WINDOW_CREATE_PASSIVE
                         : 0U))
-        || (passive && grabbed) || ((grabbed || candidate) != (request.serial != 0)) || !zero(request.reserved)
+        || (passive && grabbed) || (grabbed != (request.serial != 0)) || (!candidate && request.field)
         || (!popup && (request.parent || request.x || request.y)) || request.x < -far || request.x > far
         || request.y < -far || request.y > far)
     {
@@ -3096,7 +3096,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
             && (&connection == connection.desktop->method || &connection == field_->connection))
         {
             field.window = field_->number;
-            field.serial = generation_;
+            field.field = generation_;
             field.values[0] = static_cast<i32>(caret_.x);
             field.values[1] = static_cast<i32>(caret_.y);
             field.values[2] = static_cast<i32>(caret_.width);
@@ -3154,8 +3154,15 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         {
             event.values[0] = queued.code;
             event.values[1] = queued.on;
-            event.values[2] = queued.x;
-            event.values[3] = queued.y;
+            if (queued.type == OK_WINDOW_EVENT_KEY)
+            {
+                event.field = static_cast<u32>(queued.x) | (u64{static_cast<u32>(queued.y)} << 32);
+            }
+            else
+            {
+                event.values[2] = queued.x;
+                event.values[3] = queued.y;
+            }
         }
         out[count++] = event;
     }

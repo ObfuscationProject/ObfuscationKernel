@@ -15,8 +15,15 @@ WINDOW_RECORD(output, 40);
 WINDOW_RECORD(layer, 56);
 WINDOW_RECORD(task, 16);
 WINDOW_RECORD(toplevel, 536);
-WINDOW_RECORD(text_field, 32);
-WINDOW_RECORD(return_key, 16);
+WINDOW_RECORD(text_field, 40);
+WINDOW_RECORD(return_key, 24);
+
+_Static_assert(OK_WINDOW_INPUT_METHOD_VERSION == 1, "field version");
+_Static_assert(offsetof(struct ok_window_text_field, field) == 8, "generation");
+_Static_assert(offsetof(struct ok_window_text_field, caret) == 24, "caret");
+_Static_assert(offsetof(struct ok_window_return_key, field) == 8, "key generation");
+_Static_assert(offsetof(struct ok_window_create, field) == 40, "candidate generation");
+_Static_assert(offsetof(struct ok_window_event, field) == 40, "event generation");
 
 _Static_assert(offsetof(struct ok_window_create, flags) == 32, "creation flags");
 _Static_assert(offsetof(struct ok_window_desktop_info, activity_ns) == 16, "activity alignment");
