@@ -329,7 +329,8 @@ So does every syscall whose `bkl_required` row is `unlocked`
    and reboot or poweroff. PREPARE reads only the caller's native state.
    COMMIT checks child quiescence before the native ownership report, since
    a running service updates its backend frame outside the BKL.
-   COMMIT publishes a one-way pending flag with release ordering. Unlocked
+   COMMIT publishes a one-way pending flag with release ordering under
+   `net_service`. The poller tests it inside the same gate. Unlocked
    steps read it with acquire ordering before dispatch or secondary IRQ
    draining. CPU 0 closes steps and waits for empty slots, then stops the
    secondaries through hotplug. Both waits drop the BKL. Park acknowledges

@@ -105,6 +105,14 @@ public:
         return Status::would_block();
     }
 
+    usize tx_samples{}, busy_samples{};
+
+    Status shutdown_transmit_idle(Kernel&) override
+    {
+        CHECK(net::service_gate.owned_by_current_cpu() && native_shutdown_pending());
+        return ++tx_samples <= busy_samples ? Status::would_block() : Status{};
+    }
+
     Status shutdown_preflight(Kernel& kernel) override
     {
         CHECK(rng.available == rng.used);
@@ -969,6 +977,7 @@ i32 udp_socket(Kernel& kernel)
 void network_halt(Kernel& kernel)
 {
     CHECK(commit(kernel) == 0 && native_shutdown_pending() && !storage_seals);
+    CHECK(kernel.poll_network().code() == StatusCode::denied);
     advance(kernel);
     CHECK(boundary_status && boundary_action == SystemPowerAction::halt);
     CHECK(storage_seals == 1 && sealed_action == SystemPowerAction::halt && network.stops == 1);
@@ -988,8 +997,9 @@ void udp_closed(Kernel& kernel)
     CHECK(kernel.shutdown_preflight_producers());
     rng.during([&] { CHECK(prepare(kernel) == 1); });
     CHECK(network.preflights == 2 && !network.revalidations);
+    network.busy_samples = 3;
     network_halt(kernel);
-    CHECK(network.revalidations == 1);
+    CHECK(network.tx_samples == 4 && network.revalidations == 1);
 }
 
 // An idle endpoint of the original init is closed by native retirement and
@@ -1147,6 +1157,15 @@ int main(int argc, char** argv)
     else if (mode == "udp-closed")
     {
         udp_closed(kernel);
+    }
+    else if (mode == "udp-stuck")
+    {
+        static_cast<void>(udp_socket(kernel));
+        CHECK(prepare(kernel) == 1 && commit(kernel) == 0);
+        network.busy_samples = ~usize{};
+        advance(kernel);
+        CHECK(boundary_status.code() == StatusCode::busy && network.tx_samples && !network.revalidations);
+        CHECK(!network.stops && !storage_seals);
     }
     else if (mode == "udp-open")
     {

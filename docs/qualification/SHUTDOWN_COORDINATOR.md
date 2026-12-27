@@ -31,6 +31,11 @@ caller references remain live. A noncopyable `NativeShutdownBoundary` can only
 be minted in the actual desktop loop. The loop checks before polling and again
 immediately after the entire native step returns, before input or GUI work.
 
+COMMIT publishes pending under the network service gate. A poll already
+inside finishes first. The next poll refuses under that gate. The loop
+checks pending again at storage housekeeping and kernel task admission.
+The boot CPU finishes any admitted work before reaching the boundary.
+
 Advancement checks the boundary, revalidates capabilities, closes admission,
 stops producers, retires native owners, drains scheduler/VFS resources and seals
 storage, in that order. Each callback must be bounded and consume its owners at

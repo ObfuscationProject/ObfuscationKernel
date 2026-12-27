@@ -76,6 +76,12 @@ public:
         return Status::unsupported("distribution shutdown capability is unqualified");
     }
 
+    // Sample only submitted TX. would_block requests another bounded sample.
+    virtual Status shutdown_transmit_idle(Kernel&)
+    {
+        return Status::unsupported("distribution TX drain is unqualified");
+    }
+
     // Revalidate the inventory and idle queues after native steps drain.
     virtual Status shutdown_preflight(Kernel&)
     {

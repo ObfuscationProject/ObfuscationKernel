@@ -3,6 +3,7 @@
 #include "ok/arch/terminal_power.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/core/shutdown_storage.hpp"
+#include "ok/net/service_gate.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/uapi/syscall.h"
 #include "ok/user/native_power_profile.hpp"
@@ -200,6 +201,8 @@ Status commit_native_shutdown(Kernel& kernel, ShutdownTicket ticket)
     auto status = coordinator.commit(caller.value(), ticket);
     if (status)
     {
+        // Finish any admitted poll before publishing the cut to the next one.
+        const net::ServiceScope service;
         pending.store(true, std::memory_order_release);
     }
     return status;

@@ -7,6 +7,7 @@
 #include "ok/arch/terminal_power.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/module_loader.hpp"
+#include "ok/core/native_shutdown.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/net/native_udp_sdk_profile.hpp"
@@ -798,7 +799,7 @@ Status Kernel::poll_network()
     // The link poller is network service work (net/service_gate.hpp): it runs
     // without the kernel lock once native userland started (WP7a).
     const net::ServiceScope net_service;
-    if (shutdown_admission_closed_)
+    if (native_shutdown_pending() || shutdown_admission_closed_)
     {
         return Status::denied("kernel shutdown admission is closed");
     }
@@ -2449,7 +2450,34 @@ Status Kernel::shutdown_preflight_producers(bool revalidating)
     {
         return {};
     }
-    return revalidating ? active->shutdown_preflight(*this) : active->shutdown_capability(*this);
+    if (!revalidating)
+    {
+        return active->shutdown_capability(*this);
+    }
+    if (native_udp_.configured())
+    {
+        // Observe device progress without processing RX or starting another TX.
+        constexpr usize samples = 65536;
+        for (usize attempt = 0;; ++attempt)
+        {
+            const auto status = active->shutdown_transmit_idle(*this);
+            if (status)
+            {
+                break;
+            }
+            if (status.code() != StatusCode::would_block)
+            {
+                return status;
+            }
+            if (attempt + 1 == samples)
+            {
+                return Status::busy("NIC transmit drain timed out");
+            }
+            smp::serve_while_spinning();
+            arch::ArchOperations::spin_pause();
+        }
+    }
+    return active->shutdown_preflight(*this);
 }
 
 Status Kernel::shutdown_close_admission()

@@ -103,12 +103,15 @@ Layers:
   the rescue shell and task manager.
 - Shutdown (`Kernel::shutdown_preflight_producers`): a configured link, an
   activated observer, the network clock and idle UDP sockets, open or closed,
-  do not refuse a halt. Closing admission stops the link poller; native
+  do not refuse a halt. COMMIT stops new link polls under the service gate; native
   retirement and the resource drain close the sockets, and the drained check
   refuses a UDP endpoint that outlived them. In-flight work refuses PREPARE:
   the poller's own pass and datagrams still queued for the NIC (EBUSY), any
   TCP owner and a retired link (EOPNOTSUPP). The distribution answers for its
-  NIC in its own `shutdown_preflight` and stops it in `shutdown_stop_producers`.
+  NIC in its own `shutdown_preflight`. Before that final check a configured
+  link has up to 65536 `shutdown_transmit_idle` samples for submitted TX
+  to complete. Only would_block is transient. No RX, new submissions or
+  other preflight retries are allowed. The distribution retains the NIC and stops it in `shutdown_stop_producers`.
 
 Limits: no dual-stack (IPv4-mapped addresses are refused), no IPv6 flow
 labels or scope selection (one interface), no fragmentation, no forwarding. TCP sends a sliding window
