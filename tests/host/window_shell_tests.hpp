@@ -268,7 +268,7 @@ void shell_tasks()
 
 void menus()
 {
-    static_assert(sizeof(ok_window_reposition) == 24);
+    static_assert(sizeof(ok_window_reposition) == 28);
     ShellDesk desk;
     auto& s = desk.service;
     const auto id = desk.shown(desk.program, 690, 550, 100, 50);
@@ -295,6 +295,8 @@ void menus()
     move.x = move.y = -8192;
     move.width = 8192;
     move.height = 70;
+    CHECK(!s.reposition(desk.program, move));
+    move.token = 0xfedcba98;
     CHECK(!s.reposition(desk.other, move) && s.reposition(desk.program, move));
     CHECK(desk.at(number).width == 800 && desk.at(number).x == -690 && desk.at(number).y == -550);
     CHECK(desk.at(child).x == 100 && desk.at(child).y == 100);
@@ -306,6 +308,11 @@ void menus()
     CHECK(desk.at(number).y == -530);
     CHECK(s.set_screen(desk.compositor, Desk::screen(500, 400)));
     CHECK(desk.at(number).width == 500);
+    CHECK(code(s.reposition(desk.program, move)) == StatusCode::busy);
+    changes = desk.only(desk.program, OK_WINDOW_EVENT_CONFIGURE);
+    CHECK(changes.back().window == number && changes.back().token == move.token && changes.back().values[0] == 500);
+    CHECK(s.reposition(desk.program, move));
+    CHECK(desk.only(desk.program, OK_WINDOW_EVENT_CONFIGURE).front().token == move.token);
     desk.click(400, 350);
     CHECK(!s.reposition(desk.program, move));
     CHECK(desk.only(desk.program, OK_WINDOW_EVENT_DISMISSED).size() == 2);
@@ -1082,6 +1089,49 @@ void stale_popup()
     desk.finish_typing();
 }
 
+void terminal_frames()
+{
+    for (bool engine : {false, true})
+    {
+        Typing desk;
+        desk.enable();
+        auto& c = engine ? desk.engine : desk.program;
+        auto menu = popup(desk.field.window);
+        if (engine)
+        {
+            menu = toplevel(100, 60);
+            menu.kind = OK_WINDOW_KIND_CANDIDATE;
+            menu.field = desk.field.field;
+        }
+        const auto id = desk.window(c, menu).value();
+        desk.paint(c, id);
+        desk.look();
+        auto& window = *c.windows;
+        CHECK(window.frame_composed);
+        if (engine)
+        {
+            CHECK(desk.operation(desk.program, OK_WINDOW_FIELD_END));
+        }
+        else
+        {
+            CHECK(desk.service.dismiss(id));
+        }
+        CHECK(!window.frame_composed && !window.frame_wanted);
+        CHECK(desk.only(c, OK_WINDOW_EVENT_DISMISSED).size() == 1);
+        desk.look();
+        CHECK(!window.frame_wanted && desk.only(c, OK_WINDOW_EVENT_BUFFER_RELEASED).size() == 1);
+        desk.finish_typing();
+    }
+    Desk desk;
+    const auto id = desk.shown(desk.program, 50, 50);
+    desk.look();
+    Retired retired{};
+    CHECK(desk.service.destroy_window(desk.program, id, retired));
+    CHECK(retired.windows && !retired.windows->frame_composed && !retired.windows->frame_wanted);
+    desk.collect(retired);
+    desk.finish();
+}
+
 void withdraw_pictures()
 {
     for (bool captured : {false, true})
@@ -1101,7 +1151,7 @@ void withdraw_pictures()
         {
             CHECK(desk.look().size() == 3);
         }
-        CHECK(s.reposition(p, {sizeof(ok_window_reposition), parent, 700, 0, 40, 30}));
+        CHECK(s.reposition(p, {sizeof(ok_window_reposition), parent, 700, 0, 40, 30, 1}));
         CHECK(!desk.at(parent).content && !desk.at(child).shown && s.readable(desk.compositor));
         const auto events = desk.events(p);
         unsigned frames = 0, cancellations = 0;
@@ -1362,6 +1412,7 @@ void shell_tests()
     exclusive_retirement();
     repeated_notifications();
     short_state_reads();
+    terminal_frames();
     withdraw_pictures();
     stale_popup();
     private_retirement();

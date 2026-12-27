@@ -532,6 +532,7 @@ void Service::dismiss_candidate()
     {
         scene_changed();
     }
+    window.cancel_frame();
     window.dismissed = true;
     window.dismissed_unread = true;
     window.dismissed_serial = 0;

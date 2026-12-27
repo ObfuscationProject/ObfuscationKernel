@@ -19,11 +19,16 @@ Status Service::reposition(Connection& connection, const ok_window_reposition& r
         return Status::no_device("no such popup");
     }
     constexpr i32 far = OK_WINDOW_MAX_EDGE;
-    if (request.x < -far || request.x > far || request.y < -far || request.y > far || !request.width || !request.height
-        || request.width > OK_WINDOW_MAX_EDGE || request.height > OK_WINDOW_MAX_EDGE)
+    if (!request.token || request.x < -far || request.x > far || request.y < -far || request.y > far || !request.width
+        || !request.height || request.width > OK_WINDOW_MAX_EDGE || request.height > OK_WINDOW_MAX_EDGE)
     {
         return Status::invalid_argument("popup placement");
     }
+    if (window->token)
+    {
+        return Status::busy("reposition pending");
+    }
+    window->token = request.token;
     window->popup_x = request.x;
     window->popup_y = request.y;
     window->popup_width = request.width;

@@ -173,6 +173,13 @@ struct Window
     bool close_unread{};
     bool dismissed_unread{};
     bool frame_unread{};
+    u32 token{};
+
+    void cancel_frame()
+    {
+        frame_wanted = frame_composed = frame_unread = false;
+    }
+
     u32 dismissed_serial{}; // DISMISSED for popups, outside CLOSE for overlays.
     bool pointer_unread{};
     bool pointer_inside{};

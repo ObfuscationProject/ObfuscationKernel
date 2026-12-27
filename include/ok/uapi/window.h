@@ -151,6 +151,7 @@ struct ok_window_reposition
     uint32_t window;
     int32_t x, y;
     uint32_t width, height;
+    uint32_t token; /* nonzero, EBUSY until CONFIGURE returns it */
 };
 
 struct ok_window_create
@@ -276,7 +277,8 @@ struct ok_window_present
 
 /* Draw the next picture. A scene with this window's picture was shown
  * or its turn passed. FRAME does not prove the picture was visible.
- * A scene replaced with black leaves the request for a later scene. */
+ * A scene replaced with black leaves the request for a later scene.
+ * DISMISSED or destruction cancels the wait without a final FRAME. */
 #define OK_WINDOW_EVENT_FRAME 13U
 #define OK_WINDOW_EVENT_SCENE 14U  /* compositor, window 0: GET_SCENE has something new */
 #define OK_WINDOW_EVENT_LOCKED 15U /* manager, window 0; values: the desktop, 1 when the kernel blanked the screen */
@@ -346,8 +348,8 @@ struct ok_window_event
     uint32_t modifiers;    /* OK_WINDOW_MODIFIER_* at the event, after a KEY */
     uint32_t milliseconds; /* KEY, BUTTON, POINTER, WHEEL: when, modulo 2^32 */
     uint32_t flags;        /* OK_WINDOW_RELEASE_*, otherwise 0 */
-    uint32_t reserved;
-    uint64_t field; /* TEXT_FIELD, engine keys, decisions and recovered offers */
+    uint32_t token;        /* CONFIGURE after REPOSITION, otherwise zero */
+    uint64_t field;        /* TEXT_FIELD, engine keys, decisions and recovered offers */
 };
 
 /* The compositor's: the screen and what it draws around a toplevel. */

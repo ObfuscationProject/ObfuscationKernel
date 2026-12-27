@@ -1771,6 +1771,7 @@ void Service::dismiss_one(Window& popup, u32 serial)
         scene_changed();
     }
     unlink_popup(popup);
+    popup.cancel_frame();
     popup.dismissed = true;
     popup.dismissed_serial = serial;
     popup.dismissed_unread = true;
@@ -3589,7 +3590,12 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
                 const bool positioned = (window->parent || window->kind == OK_WINDOW_KIND_CANDIDATE);
                 size.values[2] = positioned ? window->x : static_cast<i32>(window->state);
                 size.values[3] = positioned ? window->y : 0;
+                size.token = window->token;
                 emit(window->configure_unread, size);
+                if (!window->configure_unread)
+                {
+                    window->token = 0;
+                }
                 for (auto* buffer : window->buffers)
                 {
                     if (buffer)
@@ -3875,6 +3881,7 @@ void Service::remove_window(Window& target, Retired& retired)
         {
             --connection.account->windows;
         }
+        window.cancel_frame();
         if (window.scene_link)
         {
             *window.scene_link = window.scene_next;

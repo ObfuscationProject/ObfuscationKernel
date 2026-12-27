@@ -332,6 +332,7 @@ void random_shell_requests(u32 seed)
                 break;
             }
             case 8:
+                move.token = step + 1;
                 move.x = static_cast<i32>(below(16385)) - 8192;
                 move.y = static_cast<i32>(below(16385)) - 8192;
                 move.width = 1 + below(1000);
@@ -581,6 +582,7 @@ void shell_node(Machine& machine)
     auto move = sized<ok_window_reposition>();
     move.window = menu.window;
     move.width = move.height = 30;
+    move.token = 42;
     CHECK(!program(OK_WINDOW_IOC_REPOSITION, move));
     CHECK(!manager(OK_WINDOW_IOC_GET_DESKTOPS, info) && (info.entries[0].flags & OK_WINDOW_DESKTOP_READY));
     CHECK(info.entries[0].activity_ns == 120'000'000'000ULL);

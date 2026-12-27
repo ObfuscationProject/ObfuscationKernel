@@ -184,7 +184,11 @@ the device that began it is lost, whatever other devices hold.
   `REPOSITION`. `CONFIGURE` values are width, height, resolved x and y. The
   service slides each axis into the work area, reducing an oversized extent.
   A move, new work area or screen can change that answer. The original
-  preference survives. Serialize REPOSITION requests. Wait for CONFIGURE
+  preference survives. Supply a nonzero token to REPOSITION. Until read,
+  its CONFIGURE retains that token through refits, even for unchanged
+  geometry. Another request gets EBUSY. Unsolicited configurations use
+  zero. Dismissal or destruction ends outstanding placement and frame
+  waits without requiring a final FRAME. Wait for CONFIGURE
   before drawing, including the first picture. A picture exceeding the
   current extent returns EAGAIN on an older or zero serial and EINVAL
   on the current serial. The client keeps the buffer on failure.
