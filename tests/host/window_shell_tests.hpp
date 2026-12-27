@@ -1214,8 +1214,31 @@ void exclusive_retirement()
     desk.finish();
 }
 
+void one_popup_fit()
+{
+    ShellDesk desk;
+    auto& s = desk.service;
+    auto layer = desk.layer(OK_WINDOW_LAYER_PANEL);
+    layer.anchors = OK_WINDOW_EDGE_RIGHT | OK_WINDOW_EDGE_TOP;
+    layer.width = 150;
+    layer.height = 100;
+    CHECK(s.set_layer(desk.shell, layer));
+    desk.paint(desk.shell, layer.window);
+    auto menu = popup(layer.window);
+    menu.x = 0;
+    menu.flags = OK_WINDOW_CREATE_PASSIVE;
+    const auto child = desk.window(desk.shell, menu).value();
+    desk.paint(desk.shell, child);
+    desk.events(desk.shell);
+    CHECK(s.set_screen(desk.compositor, Desk::screen(1100, 600)));
+    CHECK(desk.shell.windows->shown_x == 950 && desk.shell.windows->serial == 1);
+    desk.close(desk.shell);
+    desk.finish();
+}
+
 void shell_tests()
 {
+    one_popup_fit();
     exclusive_retirement();
     short_state_reads();
     withdraw_pictures();

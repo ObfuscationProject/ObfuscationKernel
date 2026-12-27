@@ -1297,9 +1297,9 @@ private:
                 delivered = true;
                 continue;
             }
-            // Stop only at the ring boundary or when another device wins.
+            // Bound one window-lock hold without changing the next winning head.
             usize count = 1;
-            while (count < slot.count && slot.head + count < slot.queue.size()
+            while (count < input_drain_batch && count < slot.count && slot.head + count < slot.queue.size()
                    && Head{slot.queue[slot.head + count].timestamp_ns, index} < next)
             {
                 ++count;

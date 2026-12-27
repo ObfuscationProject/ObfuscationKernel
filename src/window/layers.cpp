@@ -127,7 +127,11 @@ Status Service::set_layer(Connection& connection, const ok_window_layer& request
             }
             raise_root(*window);
             layout_layer(entry);
-            update_work(desktop);
+            index_window(*window);
+            if (!update_work(desktop) && window->above && window->above->parent)
+            {
+                index_group(*window->above);
+            }
             settle();
             return Status::success();
         }
@@ -155,7 +159,6 @@ void Service::layout_layer(Layer& entry)
     window.x = x.start;
     window.y = y.start;
     configure(window, x.extent, y.extent);
-    index_group(window);
 }
 
 void Service::remove_layer(Window& window)
@@ -187,11 +190,11 @@ Window* Service::keyboard_focus(Desktop& desktop)
     return best ? best : desktop.focus;
 }
 
-void Service::update_work(Desktop& desktop, bool screen_changed)
+bool Service::update_work(Desktop& desktop, bool screen_changed)
 {
     if (!screen_.width)
     {
-        return;
+        return false;
     }
     u32 left{}, right{}, top{}, bottom{};
     for (const auto& entry : desktop.layers)
@@ -220,7 +223,7 @@ void Service::update_work(Desktop& desktop, bool screen_changed)
     auto& work = desktop.work;
     if (!screen_changed && work.x == left && work.y == top && work.width == width && work.height == height)
     {
-        return;
+        return false;
     }
     work = {left, top, width, height};
     for (auto* observer = desktop.observers; observer; observer = observer->observer_next)
@@ -233,7 +236,7 @@ void Service::update_work(Desktop& desktop, bool screen_changed)
     }
     if (screen_changed)
     {
-        return; // SET_SCREEN already visits each affected group.
+        return true; // SET_SCREEN already visits each affected group.
     }
     for (usize i = 0; i < desktop.maximized.size(); ++i)
     {
@@ -241,13 +244,14 @@ void Service::update_work(Desktop& desktop, bool screen_changed)
         {
             auto& window = *desktop.index->slots[32 * i + __builtin_ctz(bits)];
             fill_screen(window);
-            index_group(window);
+            index_window(window); // fit_popups visits the children once.
         }
     }
     fit_popups(desktop);
-    if (candidate_ && candidate_->connection->desktop == &desktop)
+    if (candidate_ && candidate_->connection->desktop == &desktop && !(field_->state & OK_WINDOW_STATE_MAXIMIZED))
     {
         place_candidate();
     }
+    return true;
 }
 } // namespace ok::window

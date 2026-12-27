@@ -32,8 +32,7 @@ Status Service::reposition(Connection& connection, const ok_window_reposition& r
     window->popup_y = request.y;
     window->popup_width = request.width;
     window->popup_height = request.height;
-    resolve_popup(*window, true);
-    index_group(*window);
+    index_group(*window, true);
     settle();
     return Status::success();
 }

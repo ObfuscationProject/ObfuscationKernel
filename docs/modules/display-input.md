@@ -120,8 +120,8 @@ ends. Both readiness and the read path consult the current owner. A raw read
 that drains records during that interval hands them to the service after
 checking the rescue chord. Both paths sample the collection clock under
 the kernel lock and select the oldest queue head, with the lower device
-number first on ties. A span ends at the ring boundary or when another
-device would win. Each handover queries each contributing device's axes
+number first on ties. A span ends after 16 records, at the ring boundary or when
+another device would win, whichever comes first. Each handover queries each contributing device's axes
 once and collects wakes once for all accepted spans and losses. A declined
 span stays queued for the raw reader. The seat takes the window lock
 under the kernel lock. No path takes the kernel lock under the window lock.

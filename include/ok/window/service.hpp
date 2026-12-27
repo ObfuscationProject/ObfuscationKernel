@@ -660,7 +660,7 @@ private:
     [[nodiscard]] static bool visible(const Window& window);
     [[nodiscard]] static Area content_area(const Window& window);
     void index_window(Window& window);
-    void index_group(Window& window);
+    void index_group(Window& window, bool force = false);
     [[nodiscard]] Hit hit() const;
     void press(u32 code, u32 milliseconds, u32 devices);
     void press_button(Pressed& pressed, bool first, u32 milliseconds);
@@ -691,7 +691,7 @@ private:
     void fit_popups(Desktop& desktop);
     void raise_root(Window& window);
     void layout_layer(Layer& layer);
-    void update_work(Desktop& desktop, bool screen_changed = false);
+    bool update_work(Desktop& desktop, bool screen_changed = false);
     void remove_layer(Window& window);
     static Window* keyboard_focus(Desktop& desktop);
     static void detach_observer(Connection& connection);

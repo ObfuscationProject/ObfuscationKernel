@@ -478,11 +478,11 @@ void Service::index_window(Window& window)
     write_bits(block.bottom, bit, bounded(bottom, 0, last));
 }
 
-void Service::index_group(Window& window)
+void Service::index_group(Window& window, bool force)
 {
     if (window.parent)
     {
-        resolve_popup(window);
+        resolve_popup(window, force);
     }
     index_window(window);
     for (auto* at = window.above; at && at->parent; at = at->above)
@@ -1543,7 +1543,6 @@ Status Service::present(Connection& connection, const ok_window_present& request
     buffer.release_unread = false;
     window->content = &buffer;
     window->frame_wanted = true;
-    picture_changed(*window, request, changed);
     if (!old && !window->parent && window != candidate_)
     {
         if (!(window->state & OK_WINDOW_STATE_MINIMIZED))
@@ -1570,6 +1569,7 @@ Status Service::present(Connection& connection, const ok_window_present& request
         index_group(*window);
         settle();
     }
+    picture_changed(*window, request, changed);
     return Status::success();
 }
 
@@ -2691,14 +2691,7 @@ void Service::send(Window& window, const QueuedEvent& event)
 
 bool Service::visible(const Window& window)
 {
-    for (const auto* at = &window; at; at = at->parent)
-    {
-        if (!at->content || at->dismissed || (at->state & OK_WINDOW_STATE_MINIMIZED))
-        {
-            return false;
-        }
-    }
-    return true;
+    return window.shown;
 }
 
 Service::Area Service::content_area(const Window& window)

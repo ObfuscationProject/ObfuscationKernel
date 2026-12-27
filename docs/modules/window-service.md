@@ -742,7 +742,11 @@ For each block of 32 slots the index stores each bit of the four clipped
 rectangle edges in a separate word. Comparisons give a mask of hits.
 Eight rank bits select the uppermost hit, including when all rectangles
 overlap. A second mask selects the next focusable toplevel. Moving a group
-updates its own rectangles and shifts ranks with word operations. A press
+updates its own rectangles and shifts ranks with word operations.
+Parent-first indexing caches screen positions and visibility. Work-area
+changes refit descendants once after updating maximized roots. Seat
+handover keeps chronological order and drops the window lock between
+spans of at most 16 records. A press
 outside menus visits the live popups. Key releases use the recorded number.
 `PRESENT` looks up the window and checks only its three buffers. `GET_SCENE`
 still walks stacking order to produce the snapshot. Completion visits only

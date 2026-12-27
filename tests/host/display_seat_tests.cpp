@@ -696,6 +696,7 @@ struct Leaving final : display::InputTaker
 
     bool input(u32, std::span<const ok_input_event> events, const std::array<display::InputAxis, 2>&) override
     {
+        CHECK(events.size() <= display::input_drain_batch);
         if (accept)
         {
             --accept;
@@ -765,6 +766,12 @@ void merged_spans()
     CHECK(!seat.service(40) && taker.connected && !taker.accept && taker.batches == 1);
     CHECK((taker.codes == std::vector<u16>{30, 31, 32, 42, 33, 34, 35}));
     CHECK(first.queries == 2 && second.queries == 2);
+    send_keys(first, 0, 100);
+    second.key(42, 1);
+    taker.accept = 14;
+    CHECK(!seat.service(41) && taker.connected && !taker.accept && taker.batches == 2);
+    CHECK(taker.codes.size() == 108 && taker.codes.back() == 42);
+    CHECK(first.queries == 4 && second.queries == 4);
     CHECK(seat.release(42));
 }
 
