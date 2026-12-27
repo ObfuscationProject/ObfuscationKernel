@@ -556,19 +556,22 @@ void report_kernel_checks()
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
 #if defined(OK_LOCK_DEBUG)
-        const auto& record = smp::rcu_state.cpus[cpu];
-        if (const char* site = record.first_site.load(std::memory_order_acquire))
+        if (cpu < smp::rcu_state.cpus.size())
         {
-            emit("OK_SMP_RCU_SITE scope=hardware cpu=");
-            emit_number(cpu);
-            emit(" site=");
-            emit(site);
-            if (const auto* reader = record.first_reader.load(std::memory_order_relaxed))
+            const auto& record = smp::rcu_state.cpus[cpu];
+            if (const char* site = record.first_site.load(std::memory_order_acquire))
             {
-                emit(" reader=");
-                emit(reader);
+                emit("OK_SMP_RCU_SITE scope=hardware cpu=");
+                emit_number(cpu);
+                emit(" site=");
+                emit(site);
+                if (const auto* reader = record.first_reader.load(std::memory_order_relaxed))
+                {
+                    emit(" reader=");
+                    emit(reader);
+                }
+                emit("\n");
             }
-            emit("\n");
         }
 #endif
         if (const char* site = smp::check_cpus[cpu].first_site.load(std::memory_order_relaxed))

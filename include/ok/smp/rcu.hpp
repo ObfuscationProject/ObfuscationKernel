@@ -19,7 +19,7 @@ namespace ok::smp
 {
 using sched::RcuHead;
 
-template <typename Platform>
+template <RcuPolicy Platform>
 class BasicRcu final
 {
 public:
@@ -125,62 +125,85 @@ public:
         bool held_;
     };
 
-    // This CPU passed a quiescent state (outside every read-side section).
-    void report_quiescent()
+    void report_quiescent(const char* site = __builtin_FUNCTION())
     {
-        auto& cpu = state.local();
-        if (cpu.nesting.load(std::memory_order_relaxed) != 0)
-        {
-            return;
-        }
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        cpu.passes.fetch_add(1, std::memory_order_release);
+        state.report(site);
     }
 
-    // Around an idle wait: an extended quiescent state.
-    void enter_idle()
+    // Called on the target, after identity validation and before kernel work.
+    bool join()
     {
-        if (!state.outside(RcuCheck::transition, "enter_idle"))
+        const auto cpu = Platform::cpu();
+        RcuGuard guard(rcu_lock_);
+        auto& self = state.local();
+        if (cpu == 0 || self.joined || state.reading() || !state.active() || self.incarnation == ~u64{0})
         {
-            return;
+            state.violation(RcuCheck::hotplug, "RCU join");
+            return false;
         }
-        auto& cpu = state.local();
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        cpu.idle.store(1, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
+        ++self.incarnation;
+        state.report();
+        self.joined = true;
+        participants_ |= u32{1} << cpu;
+        return true;
     }
 
-    void leave_idle()
+    // Only the target can discharge its obligation. Neither a remote mask
+    // change nor a timed-out stop proves that the last reader has left.
+    bool depart()
     {
-        auto& cpu = state.local();
-        cpu.idle.store(0, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        cpu.passes.fetch_add(1, std::memory_order_release);
+        const auto cpu = Platform::cpu();
+        RcuGuard guard(rcu_lock_);
+        auto& self = state.local();
+        if (cpu == 0 || !self.joined || state.reading() || !state.active())
+        {
+            state.violation(RcuCheck::hotplug, "RCU departure");
+            return false;
+        }
+        state.report();
+        const auto bit = u32{1} << cpu;
+        participants_ &= ~bit;
+        waiting_ &= ~bit;
+        self.joined = false;
+        return true;
     }
 
     // Queues `head` to run function(head) after the next full grace period.
     void call_rcu(RcuHead& head, void (*function)(RcuHead*), u8 owner = 0xff)
     {
-        RcuGuard guard(rcu_lock_);
-        if (!function || head.target != 0)
         {
-            state.violation(RcuCheck::retire, "call_rcu");
-            return;
+            RcuGuard guard(rcu_lock_);
+            if (!function || head.target != 0)
+            {
+                state.violation(RcuCheck::retire, "call_rcu");
+                return;
+            }
+            head.function = function;
+            head.owner = owner;
+            head.next = nullptr;
+            head.target = request_locked();
+            if (rcu_callbacks_queued_ == ~u64{0})
+            {
+                __builtin_trap();
+            }
+            ++rcu_callbacks_queued_;
+            if (rcu_tail_ != nullptr)
+            {
+                rcu_tail_->next = &head;
+            }
+            else
+            {
+                rcu_head_ = &head;
+            }
+            rcu_tail_ = &head;
         }
-        head.function = function;
-        head.owner = owner;
-        head.next = nullptr;
-        head.target = request_locked();
-        ++rcu_callbacks_queued_;
-        if (rcu_tail_ != nullptr)
+        if constexpr (Platform::concurrent)
         {
-            rcu_tail_->next = &head;
+            if (Platform::cpu() != 0)
+            {
+                Platform::kick();
+            }
         }
-        else
-        {
-            rcu_head_ = &head;
-        }
-        rcu_tail_ = &head;
     }
 
     [[nodiscard]] u64 request_period()
@@ -199,6 +222,18 @@ public:
     {
         RcuGuard guard(rcu_lock_);
         return rcu_callbacks_run_;
+    }
+
+    [[nodiscard]] bool participating(CpuId cpu) const
+    {
+        RcuGuard guard(rcu_lock_);
+        return cpu < rcu_snapshot_.size() && (participants_ & (u32{1} << cpu));
+    }
+
+    [[nodiscard]] bool work_pending() const
+    {
+        RcuGuard guard(rcu_lock_);
+        return rcu_requested_ != rcu_completed_ || rcu_ready_head_ != nullptr;
     }
 
     [[nodiscard]] bool ready() const
@@ -226,6 +261,9 @@ public:
     // Advances the grace-period state; any CPU may call it.
     bool poll_grace_period()
     {
+#if defined(OK_LOCK_DEBUG)
+        RcuStall stall{};
+#endif
         bool completed = false;
         {
             RcuGuard guard(rcu_lock_);
@@ -259,7 +297,43 @@ public:
             {
                 start_period_locked();
             }
+#if defined(OK_LOCK_DEBUG)
+            else if (rcu_active_ && waiting_)
+            {
+                const auto now = Platform::now_ns();
+                if (now >= started_ && now - started_ >= warning_after_)
+                {
+                    for (CpuId cpu = 0; cpu < rcu_snapshot_.size(); ++cpu)
+                    {
+                        if (!(waiting_ & (u32{1} << cpu)))
+                        {
+                            continue;
+                        }
+                        const auto& self = state.cpus[cpu];
+                        stall = {
+                            rcu_completed_ + 1,
+                            now - started_,
+                            cpu,
+                            self.nesting.load(std::memory_order_relaxed),
+                            self.reader.load(std::memory_order_relaxed),
+                            self.last_checkpoint.load(std::memory_order_relaxed)
+                        };
+                        break;
+                    }
+                    warning_after_ = stall.elapsed_ns < 1'000'000'000 ? 1'000'000'000 : ~u64{0};
+                }
+            }
+#endif
         }
+#if defined(OK_LOCK_DEBUG)
+        if constexpr (requires { Platform::report_stall(stall); })
+        {
+            if (stall.period)
+            {
+                Platform::report_stall(stall);
+            }
+        }
+#endif
         return completed;
     }
 
@@ -272,7 +346,7 @@ public:
     template <typename Invoke>
     bool run_callbacks(Invoke invoke)
     {
-        if (Platform::cpu() != 0)
+        if (Platform::cpu() != 0 || state.reading() || !state.active())
         {
             return false;
         }
@@ -321,7 +395,7 @@ private:
 #if defined(OK_LOCK_DEBUG)
     bool reader_context(const RcuCpu& cpu, const char* site)
     {
-        if (cpu.callback || cpu.idle.load(std::memory_order_relaxed) != 0
+        if (cpu.callback || !state.active() || (Platform::cpu() != 0 && !cpu.joined)
             || (cpu_mode(Platform::cpu()) & cpu_mode_top_half) != 0)
         {
             state.violation(RcuCheck::context, site);
@@ -334,7 +408,13 @@ private:
     // The grace period that starts after now: its number.
     u64 request_locked()
     {
-        const u64 target = rcu_active_ ? rcu_completed_ + 2 : rcu_completed_ + 1;
+        // Never turn an exhausted identity into a completed target.
+        const u64 distance = rcu_active_ ? 2 : 1;
+        if (rcu_completed_ > ~u64{0} - distance)
+        {
+            __builtin_trap();
+        }
+        const u64 target = rcu_completed_ + distance;
         if (rcu_requested_ < target)
         {
             rcu_requested_ = target;
@@ -344,44 +424,61 @@ private:
 
     void start_period_locked()
     {
+#if defined(OK_LOCK_DEBUG)
+        started_ = Platform::now_ns();
+        warning_after_ = 100'000'000;
+#endif
         rcu_active_ = true;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        const u32 online = Platform::online_mask();
-        for (usize cpu = 0; cpu < smp::max_cpus; ++cpu)
+        waiting_ = participants_;
+        for (usize cpu = 0; cpu < rcu_snapshot_.size(); ++cpu)
         {
-            rcu_snapshot_[cpu] = state.cpus[cpu].passes.load(std::memory_order_acquire);
-            rcu_snapshot_idle_[cpu] =
-                (online & (u32{1} << cpu)) == 0 || state.cpus[cpu].idle.load(std::memory_order_relaxed) != 0;
+            const auto bit = u32{1} << cpu;
+            if (!(waiting_ & bit))
+            {
+                continue;
+            }
+            auto& passes = state.cpus[cpu].passes;
+            if constexpr (Platform::concurrent)
+            {
+                // Publish removal to the next pass or extended-state exit.
+                // If exit came first, this sample sees an active CPU.
+                const auto value = passes.fetch_or(RcuCpu::sampled, std::memory_order_seq_cst);
+                rcu_snapshot_[cpu] = value | RcuCpu::sampled;
+                if (value & RcuCpu::mode_mask)
+                {
+                    waiting_ &= ~bit;
+                }
+            }
+            else
+            {
+                rcu_snapshot_[cpu] = passes.load(std::memory_order_relaxed) | RcuCpu::sampled;
+                passes.store(rcu_snapshot_[cpu], std::memory_order_relaxed);
+            }
         }
     }
 
-    [[nodiscard]] bool period_passed_locked() const
+    [[nodiscard]] bool period_passed_locked()
     {
-        const u32 online = Platform::online_mask();
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        for (usize cpu = 0; cpu < smp::max_cpus; ++cpu)
+        for (usize cpu = 0; cpu < rcu_snapshot_.size(); ++cpu)
         {
-            if ((online & (u32{1} << cpu)) == 0 || rcu_snapshot_idle_[cpu])
+            const auto bit = u32{1} << cpu;
+            if ((waiting_ & bit) && state.cpus[cpu].passes.load(std::memory_order_acquire) != rcu_snapshot_[cpu])
             {
-                continue;
-            }
-            if (state.cpus[cpu].idle.load(std::memory_order_relaxed) != 0)
-            {
-                continue;
-            }
-            if (state.cpus[cpu].passes.load(std::memory_order_acquire) == rcu_snapshot_[cpu])
-            {
-                return false;
+                waiting_ &= ~bit;
             }
         }
-        return true;
+        return waiting_ == 0;
     }
 
     mutable FineLock<LockRank::module_rcu> rcu_lock_{};
     bool executing_{false};
     u8 executing_owner_{0xff};
-    std::array<usize, smp::max_cpus> rcu_snapshot_{};
-    std::array<bool, smp::max_cpus> rcu_snapshot_idle_{};
+    std::array<u32, RcuState<Platform>::capacity> rcu_snapshot_{};
+    u32 participants_{1};
+    u32 waiting_{};
+#if defined(OK_LOCK_DEBUG)
+    u64 started_{}, warning_after_{};
+#endif
     bool rcu_active_{false};
     u64 rcu_completed_{0};
     u64 rcu_requested_{0};

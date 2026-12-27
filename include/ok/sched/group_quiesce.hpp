@@ -61,6 +61,7 @@ void wait_group_quiesced(SchedulerState& scheduler, ProcessId pid, ThreadId clai
         auto mark = host.now_ns();
         while (!scheduler.group_quiesced(pid, claimer))
         {
+            smp::rcu_checkpoint();
             host.serve();
             arch::ArchOperations{}.spin_pause();
             if (const auto now = host.now_ns(); now - mark >= quiesce_report_ns)

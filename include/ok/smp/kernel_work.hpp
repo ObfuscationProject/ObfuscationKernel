@@ -47,6 +47,7 @@ inline constexpr u32 mode_top_half = cpu_mode_top_half;
 inline void serve_while_polling() noexcept
 {
     rcu_check(RcuCheck::block, "device poll");
+    rcu_checkpoint();
     if ((cpu_mode(current_cpu()) & mode_kernel_free) != 0)
     {
         serve_while_spinning();

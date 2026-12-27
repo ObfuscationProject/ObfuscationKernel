@@ -61,13 +61,6 @@ struct Platform
         return smp::current_cpu();
     }
 
-    static u32 online_mask()
-    {
-        // Before secondary bring-up the mask may still be empty: CPU 0 runs.
-        const u32 mask = smp::online_mask();
-        return mask != 0 ? mask : 1u;
-    }
-
     static void kick(smp::CpuId cpu)
     {
         smp::send_ipi(cpu, smp::ipi_kick);
@@ -110,11 +103,6 @@ struct Platform
     static smp::CpuId cpu()
     {
         return smp::current_cpu();
-    }
-
-    static u32 online_mask()
-    {
-        return 1;
     }
 
     static void kick(smp::CpuId)
@@ -275,9 +263,9 @@ int worker_entry(void* argument)
 }
 } // namespace
 
-u32 smp::RcuPlatform::online_mask()
+void smp::RcuPlatform::kick()
 {
-    return Platform::online_mask();
+    Platform::kick(0);
 }
 
 Status smp::synchronize_rcu()
@@ -302,23 +290,6 @@ bool run_kernel_tasks()
 bool kernel_tasks_pending()
 {
     return tasks_instance.pending();
-}
-
-void kernel_tasks_quiescent()
-{
-    smp::rcu.report_quiescent();
-}
-
-void kernel_tasks_idle(bool entering)
-{
-    if (entering)
-    {
-        smp::rcu.enter_idle();
-    }
-    else
-    {
-        smp::rcu.leave_idle();
-    }
 }
 
 bool kernel_tasks_clean(usize slot)
@@ -839,4 +810,34 @@ void module_services_smp_check()
 } // namespace test
 #endif
 
+#if defined(OK_LOCK_DEBUG)
+u64 smp::RcuPlatform::now_ns()
+{
+#if defined(OK_KERNEL_FREESTANDING)
+    const auto time = arch::monotonic_nanoseconds();
+    return time ? time.value() : 0;
+#else
+    return 0;
+#endif
+}
+
+void smp::RcuPlatform::report_stall([[maybe_unused]] const RcuStall& stall)
+{
+#if defined(OK_ENABLE_TEST_POINTS)
+    test::smp_emit("OK_RCU_STALL cpu=");
+    test::smp_emit_number(stall.cpu);
+    test::smp_emit(" period=");
+    test::smp_emit_number(stall.period);
+    test::smp_emit(" elapsed_ns=");
+    test::smp_emit_number(stall.elapsed_ns);
+    test::smp_emit(" depth=");
+    test::smp_emit_number(stall.depth);
+    test::smp_emit(" reader=");
+    test::smp_emit(stall.reader ? stall.reader : "none");
+    test::smp_emit(" checkpoint=");
+    test::smp_emit(stall.checkpoint ? stall.checkpoint : "none");
+    test::smp_emit("\n");
+#endif
+}
+#endif
 } // namespace ok

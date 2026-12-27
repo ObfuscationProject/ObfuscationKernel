@@ -329,6 +329,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     }
     for (const auto& page : mappings)
     {
+        ok::smp::rcu_checkpoint();
         if (!admissible(page))
         {
             return Status::invalid_argument("invalid Sv39 user mapping");
@@ -368,6 +369,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     space.root->entries[1] = table_entry(*space.middle);
     for (const auto& page : mappings)
     {
+        ok::smp::rcu_checkpoint();
         if (!page.flags)
         {
             continue; // PROT_NONE has no user translation.
@@ -428,6 +430,7 @@ static Status rewrite(const AddressSpace& space, Space& stored, MappingView mapp
     bool drain_writers = false;
     for (; done < mappings.size(); ++done)
     {
+        ok::smp::rcu_checkpoint();
         const auto& mapping = mappings[done];
         if (mapping.flags == 0)
         {
@@ -643,6 +646,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     usize cleared = 0;
     for (usize index = 0; index < pages; ++index)
     {
+        ok::smp::rcu_checkpoint();
         auto* entry = leaf_word(*stored, address + index * page_size);
         if (entry == nullptr || (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & pte_valid) == 0)
         {
@@ -783,6 +787,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
         fence = selection.invalidate ? selection.tag : 0;
     }
     ok_rv64_enter_native(&frame, satp, &trap, stack_top, fence);
+    ok::smp::rcu_state.resume();
     cpu.executing.store(false, std::memory_order_release);
     arch::synchronize_published_code();
     complete_irq(trap, cpu);

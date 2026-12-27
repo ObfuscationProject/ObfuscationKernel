@@ -187,6 +187,7 @@ OK_KERNEL_STATE SpinService spin_service OK_KERNEL_STATE_INIT({});
 
 inline void serve_while_spinning() noexcept
 {
+    rcu_checkpoint();
     if (const auto service = spin_service)
     {
         service();
@@ -910,6 +911,10 @@ private:
             {
                 while (locked_.test(std::memory_order_relaxed))
                 {
+                    if constexpr (lock_class(Rank) == LockClass::serving)
+                    {
+                        rcu_checkpoint();
+                    }
                     arch::ArchOperations::spin_pause();
                 }
             } while (locked_.test_and_set(std::memory_order_acquire));

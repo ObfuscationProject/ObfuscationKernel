@@ -614,6 +614,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     }
     for (const auto& mapping : mappings)
     {
+        ok::smp::rcu_checkpoint();
         if (!admissible(mapping))
         {
             return Status::invalid_argument("invalid native user-page mapping or writable executable page");
@@ -658,6 +659,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present | writable | user;
     for (const auto& mapping : mappings)
     {
+        ok::smp::rcu_checkpoint();
         if (mapping.flags == 0)
         {
             continue; // PROT_NONE owns backing without a PTE.
@@ -705,6 +707,7 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
     usize changed = 0, moved = 0, done = 0;
     for (; done < mappings.size(); ++done)
     {
+        ok::smp::rcu_checkpoint();
         const auto& mapping = mappings[done];
         if (mapping.flags == 0)
         {
@@ -933,6 +936,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     usize cleared = 0;
     for (usize index = 0; index < pages; ++index)
     {
+        ok::smp::rcu_checkpoint();
         auto* entry = leaf_word(*value, address + index * page_size);
         if (entry == nullptr || (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & present) == 0)
         {
@@ -1243,6 +1247,7 @@ Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntr
 
 extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
 {
+    ok::smp::rcu_state.resume();
     auto& cpu = this_cpu();
     auto& frame = *cpu.active_frame;
     for (usize i = 0; i < 15; ++i)
@@ -1282,6 +1287,7 @@ extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
 // timer ends its interrupt wait, as an IPI does (receive_ipi()).
 extern "C" void ok_x86_execution_kernel_trap(const SavedTrap* saved)
 {
+    ok::smp::rcu_state.resume();
     if (platform_vector(saved->vector))
     {
         complete_irq(saved->vector, interrupt::TimerWake::idle);

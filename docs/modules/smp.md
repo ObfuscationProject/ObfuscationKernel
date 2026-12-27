@@ -533,10 +533,17 @@ smp-scaling WP7b the calls take no kernel lock; a caller that holds it (the
 `smp_hotplug_test` knob, the boot check) has it released while the call
 waits (rule W0).
 
-Stop marks the CPU `stopping`, removes it from the scheduler's online set
+[Kernel RCU](rcu.md) tracks a separate participant set. A secondary joins
+after hardware identity validation and before its first kernel step. User
+and idle intervals publish ordered quiescent states. Serving waits and long
+kernel loops have lock-free checkpoints. A stop timeout cannot remove an
+RCU participant.
+
+Stop first removes the CPU from the scheduler's online set
 (`SchedulerState::offline_cpu`: a process whose mask has no other online CPU
 makes it fail with `EBUSY`; the queue is closed and its threads move under
-their `task` locks) and kicks the CPU out of user mode. At its next loop
+their `task` locks). Only after successful removal does it mark the CPU
+`stopping` and kick it out of user mode. At its next loop
 pass, outside user code and holding nothing, the CPU:
 
 - clears its runtime per-CPU state (`ok_smp_cpu_leaving`, which touches only
@@ -547,6 +554,7 @@ pass, outside user code and holding nothing, the CPU:
   (`retarget_platform_irqs_away`);
 - serves what its controller already accepted, stops its local timer and
   clears `ipi_pending`;
+- reports its final RCU pass at zero depth and retires its membership;
 - parks: x86 halts with interrupts masked (`cli; hlt`) until INIT; aarch64
   turns its GIC CPU interface off and calls PSCI CPU_OFF, which the requester
   confirms with AFFINITY_INFO; rv64 returns to the `boot.S` park loop through

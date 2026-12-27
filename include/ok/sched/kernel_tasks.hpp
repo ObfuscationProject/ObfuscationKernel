@@ -9,7 +9,7 @@
 // Static dispatch: BasicKernelTasks is instantiated with a run policy
 // (TaskRunPolicy), a context switch (TaskSwitch: the per-profile assembly
 // routine in the kernel, ucontext in the hosted model) and a platform
-// (TaskPlatform: clock, CPU identity, online mask, IPI). No virtual calls.
+// (TaskPlatform: clock, CPU identity, IPI). No virtual calls.
 //
 // The objects a module embeds (TaskWaitQueue, Completion, KernelMutex,
 // KernelTimer, WorkItem, DelayedWork, RcuHead) have a fixed layout on every
@@ -230,7 +230,6 @@ template <typename P>
 concept TaskPlatform = requires(smp::CpuId cpu) {
     { P::now_ns() } -> std::same_as<u64>;
     { P::cpu() } -> std::convertible_to<smp::CpuId>;
-    { P::online_mask() } -> std::convertible_to<u32>;
     // Ends `cpu`'s idle wait so its loop runs its ready tasks.
     { P::kick(cpu) } -> std::same_as<void>;
     // One step of a non-task wait on a CPU that runs no tasks.
@@ -583,7 +582,7 @@ public:
         {
             return true;
         }
-        return rcu_.ready();
+        return rcu_.work_pending();
     }
 
     // ---- Waits ------------------------------------------------------------------------
@@ -845,6 +844,7 @@ public:
             {
                 return Status::denied("a timer callback cannot wait for itself");
             }
+            rcu_.state.checkpoint();
             Platform::relax();
         }
         return cancelled;
@@ -1632,6 +1632,7 @@ private:
                 }
                 running_timer_.store(nullptr, std::memory_order_release);
             }
+            rcu_.state.checkpoint();
             ++statistics_.timers_fired;
             fired = true;
         }

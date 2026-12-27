@@ -530,6 +530,7 @@ Status KernelMappings::purge(bool wait)
             return Status::success();
         }
         smp::rcu_check(smp::RcuCheck::block, "kernel mapping shootdown");
+        smp::rcu_checkpoint();
         B::kick(pending);
         if (B::now_ns() > deadline)
         {

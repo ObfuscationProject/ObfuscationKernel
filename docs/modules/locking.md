@@ -6,6 +6,10 @@ the order. `docs/modules/smp.md` covers the CPU side (bring-up, IPIs,
 interrupts, hotplug). `docs/qualification/SMP_SCALING_WP*.md` records how
 each package of `feat/smp-scaling` moved its state under these locks.
 
+[RCU readers](rcu.md) borrow immutable objects on one CPU. No serving
+acquisition, user copy, wait or switch may occur inside a reader. The
+rank-49 coordinator lock is absent from reader entry, exit and checkpoints.
+
 ## Classes
 
 Every ranked lock is an `ok::smp::LockRank` (`include/ok/smp/lock.hpp`). A CPU
@@ -74,7 +78,7 @@ has them all.
 | 45 | `module_files` | A, leaf | 1 | Native modules' character regions, device nodes and module files: slots, generations, reference counts (`module-files.md`) |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
-| 49 | `module_rcu` | A | 1 | Native modules' RCU grace-period state and callback lists (`module-services.md`) |
+| 49 | `module_rcu` | A | 1 | Kernel and module [RCU](rcu.md) membership, grace periods and callback lists |
 | 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
 | 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity, CPU residency, user time and reaped child totals |

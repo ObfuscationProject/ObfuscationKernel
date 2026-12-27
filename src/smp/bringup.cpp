@@ -13,6 +13,7 @@
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/hotplug.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "ok/smp/rcu.hpp"
 
 #include <array>
 
@@ -116,6 +117,7 @@ bool wait_for(Done done, u64 timeout_ns)
     }
     for (;;)
     {
+        rcu_checkpoint();
         if (done())
         {
             return true;
@@ -255,6 +257,11 @@ bool wait_unlocked(Done done, u64 timeout_ns)
     interrupt::serve_local_interrupts();
     arch::smp::stop_local();
     record.ipi_pending.store(0, std::memory_order_release);
+    // No further interrupt service or kernel work after the final report.
+    if (!rcu.depart())
+    {
+        clean = false;
+    }
     leave_faults[cpu].store(!clean, std::memory_order_relaxed);
     set_state(cpu, CpuState::offline);
     arch::smp::park_self(cpu);
@@ -301,7 +308,8 @@ void boot_hotplug_check(Kernel& kernel)
         return;
     }
     const bool stopped = stop_secondary_cpu(kernel, cpu).ok() && (online_mask() & bit) == 0
-                         && (kernel.scheduler().online_cpus() & bit) == 0 && state_of(cpu) == CpuState::offline;
+                         && (kernel.scheduler().online_cpus() & bit) == 0 && state_of(cpu) == CpuState::offline
+                         && !rcu.participating(cpu);
     // Parked: send_ipi() skips it, and an IPI raised at its hardware anyway
     // is not taken (x86 halts with interrupts off, aarch64 is off, the rv64
     // park loop only rereads its mailbox). The restart discards what stayed
@@ -324,7 +332,7 @@ void boot_hotplug_check(Kernel& kernel)
                 && state_of(cpu) == CpuState::offline && arch::smp::parked(cpu, target.hardware_id);
     }
     const bool restarted = stopped && restart_secondary_cpu(kernel, cpu).ok() && (online_mask() & bit) != 0
-                           && (kernel.scheduler().online_cpus() & bit) != 0;
+                           && (kernel.scheduler().online_cpus() & bit) != 0 && rcu.participating(cpu);
     bool delivered = false;
     if (restarted)
     {
@@ -526,13 +534,13 @@ Status stop_secondary_cpu([[maybe_unused]] Kernel& kernel, [[maybe_unused]] CpuI
     }
     auto& record = cpu_record(cpu);
     leave_faults[cpu].store(false, std::memory_order_relaxed);
-    set_state(cpu, CpuState::stopping);
     // No thread is placed on it any more; its queued ones move now.
     if (auto status = kernel.scheduler().offline_cpu(cpu); !status)
     {
-        set_state(cpu, CpuState::online);
         return failed(status.code() == StatusCode::busy ? "mask-busy" : "scheduler", status);
     }
+    // A refused stop must never let the target retire its membership.
+    set_state(cpu, CpuState::stopping);
     // Out of user mode first (its window), then its park; a held kernel lock
     // is released for the park wait (wait_unlocked).
     const auto generation = record.user_generation.load(std::memory_order_acquire);
@@ -584,7 +592,7 @@ Status restart_secondary_cpu([[maybe_unused]] Kernel& kernel, [[maybe_unused]] C
     const u32 bit = u32{1} << cpu;
     auto& record = cpu_record(cpu);
     if ((online_mask() & bit) != 0 || state_of(cpu) != CpuState::offline || record.stack_top == 0
-        || !arch::smp::parked(cpu, record.hardware_id))
+        || !arch::smp::parked(cpu, record.hardware_id) || rcu.participating(cpu))
     {
         return failed("not-parked", Status::invalid_argument("CPU is not parked"));
     }
@@ -777,32 +785,47 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
 #else
 #error "a profile that starts secondary CPUs needs a byte compare-exchange"
 #endif
+    // Wait for the requester to validate the reported hardware identity.
+    // An abandoned CPU must never hold the coordinator lock.
+    while (admitted && (online_mask() & (ok::u32{1} << cpu)) == 0 && state_of(cpu) == CpuState::online)
+    {
+        ok::arch::ArchOperations::spin_pause();
+    }
+    while (!admitted || (online_mask() & (ok::u32{1} << cpu)) == 0)
+    {
+        ok::arch::smp::wait_local();
+    }
+#if defined(OK_ARCH_SMP_START)
+    if (!rcu.join())
+    {
+        ok::arch::smp::park_self(cpu);
+    }
+#endif
     for (;;)
     {
 #if defined(OK_ARCH_SMP_START)
         // Hotplug: between steps, so outside user code and holding nothing.
-        if (admitted && record.state.load(std::memory_order_acquire) == static_cast<ok::u8>(CpuState::stopping))
+        if (record.state.load(std::memory_order_acquire) == static_cast<ok::u8>(CpuState::stopping))
         {
             leave(cpu);
         }
 #endif
-        // Each pass is a quiescent state for module RCU (no module code runs
-        // here), and the idle wait an extended one.
-        ok::sched::kernel_tasks_quiescent();
+        rcu.report_quiescent();
 #if defined(OK_ENABLE_TEST_POINTS)
         // The debug SMP module-files race (module_files_smp_check) runs a share here.
-        if (admitted && (online_mask() & (ok::u32{1} << cpu)) != 0 && ok::test::secondary_test_work(cpu))
+        if (ok::test::secondary_test_work(cpu))
         {
             continue;
         }
 #endif
-        if (admitted && (online_mask() & (ok::u32{1} << cpu)) != 0 && ok_smp_secondary_step != nullptr
-            && ok_smp_secondary_step(cpu))
+        if (ok_smp_secondary_step != nullptr && ok_smp_secondary_step(cpu))
         {
             continue;
         }
-        ok::sched::kernel_tasks_idle(true);
-        ok::arch::smp::wait_local();
-        ok::sched::kernel_tasks_idle(false);
+        if (rcu_state.enter(RcuMode::idle))
+        {
+            ok::arch::smp::wait_local();
+            rcu_state.resume();
+        }
     }
 }

@@ -569,6 +569,7 @@ private:
     {
         for (const auto& page : saved.pages)
         {
+            smp::rcu_checkpoint();
             if (!owned_frame(saved.pages, page))
             {
                 return Status::fault("native image retirement lost an exact owner token");
@@ -590,6 +591,7 @@ private:
         {
             for (usize index = 0; index < saved.pages.size(); ++index)
             {
+                smp::rcu_checkpoint();
                 const auto* frame = owned_frame(saved.pages, saved.pages[index]);
                 if (!frame)
                 {
@@ -935,6 +937,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
             }
             for (uptr page = begin; page < end; page += hw::page_size)
             {
+                smp::rcu_checkpoint();
                 if (auto status = allocate(image.pages, page, flags); !status.ok())
                 {
                     return status;
@@ -944,6 +947,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
             usize copied = 0;
             while (copied < segment.file_size)
             {
+                smp::rcu_checkpoint();
                 auto bytes = source->read(segment.file_offset + copied, segment.file_size - copied);
                 if (!bytes)
                 {

@@ -135,6 +135,10 @@ Result<hw::Trap> enter_unlocked(
     u64
 )
 {
+    if (!smp::rcu_state.outside(smp::RcuCheck::transition, __func__))
+    {
+        return Status::denied("user entry inside an RCU reader");
+    }
     // Since WP6 the step enters user mode without the kernel lock. A step
     // that runs under it (the smp_unlocked=n arm, hosted step models)
     // releases it for user mode and takes it again after, as before: the
@@ -147,7 +151,13 @@ Result<hw::Trap> enter_unlocked(
     {
         smp::bkl_unlock();
     }
-    auto trap = hw::enter_owned(space, frame, view);
+    // Trap handlers can resume earlier. Always close failed entries here.
+    const bool entered = smp::rcu_state.enter(smp::RcuMode::user);
+    auto trap = entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
+    if (entered)
+    {
+        smp::rcu_state.resume();
+    }
     smp::end_user();
     runtime_kernel->scheduler().account_user_mode(false);
     if (held)
@@ -272,6 +282,7 @@ void wait_other_steps(Kernel& kernel)
     u32 kicked = 0;
     while (busy())
     {
+        smp::rcu_checkpoint();
         for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
         {
             if (cpu != self && runtime_step_active[cpu].load(std::memory_order_acquire))

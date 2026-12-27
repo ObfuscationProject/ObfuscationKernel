@@ -93,7 +93,7 @@ static_assert(TaskSwitch<HostedSwitch>);
 
 struct ModelPlatform
 {
-    static inline std::atomic<u32> online{1};
+    static constexpr bool concurrent = true;
     static inline std::atomic<u64> kicks{0};
 
     static u64 now_ns()
@@ -109,9 +109,9 @@ struct ModelPlatform
         return smp::current_cpu();
     }
 
-    static u32 online_mask()
+    static void kick()
     {
-        return online.load();
+        kick(0);
     }
 
     static void kick(smp::CpuId)
@@ -726,7 +726,10 @@ void rcu()
     CHECK(tasks.synchronize_rcu());
     // A second online CPU that never reports holds the period open; its
     // idle state or a report ends it.
-    ModelPlatform::online = 3;
+    {
+        const smp::ScopedHostedCpu other(1);
+        CHECK(domain.join());
+    }
     const u64 before = domain.grace_periods();
     static RcuHead held{};
     domain.call_rcu(held, [](RcuHead*) { callbacks.fetch_add(1); }, 4);
@@ -743,14 +746,17 @@ void rcu()
     CHECK(domain.grace_periods() > before);
     {
         const smp::ScopedHostedCpu other(1);
-        domain.enter_idle();
+        CHECK(model_state.enter(smp::RcuMode::idle));
     }
     CHECK(tasks.synchronize_rcu());
     {
         const smp::ScopedHostedCpu other(1);
-        domain.leave_idle();
+        model_state.resume();
     }
-    ModelPlatform::online = 1;
+    {
+        const smp::ScopedHostedCpu other(1);
+        CHECK(domain.depart());
+    }
     // A request during an active period needs another full pass.
     domain.read_lock();
     domain.read_lock();
@@ -934,7 +940,11 @@ void interrupted_race()
 
 void concurrent()
 {
-    ModelPlatform::online = 0xf;
+    for (smp::CpuId cpu = 1; cpu < 4; ++cpu)
+    {
+        const smp::ScopedHostedCpu other(cpu);
+        CHECK(domain.join());
+    }
     published = new Object{};
     published.load()->alive = 1;
     auto& updater = spawn(
@@ -1005,9 +1015,9 @@ void concurrent()
                 }
                 if (cpu == 2 && random.next() % 16 == 0)
                 {
-                    domain.enter_idle();
+                    CHECK(model_state.enter(smp::RcuMode::idle));
                     std::this_thread::yield();
-                    domain.leave_idle();
+                    model_state.resume();
                 }
                 if (updater.state == KernelTaskState::exited)
                 {
@@ -1028,7 +1038,11 @@ void concurrent()
     CHECK(race_counter >= 200 && race_mutex.owner == nullptr);
     CHECK(ModelPlatform::kicks.load() > 0); // Wakes from other CPUs kick the task CPU.
     CHECK(test::lock_violations() == 0);
-    ModelPlatform::online = 1;
+    for (smp::CpuId cpu = 1; cpu < 4; ++cpu)
+    {
+        const smp::ScopedHostedCpu other(cpu);
+        CHECK(domain.depart());
+    }
     interrupted_race();
     std::printf(
         "race: reads=%llu grace_periods=%llu pings=%u\n",
