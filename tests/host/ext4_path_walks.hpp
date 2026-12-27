@@ -179,8 +179,9 @@ void path_walks(const Bytes& image, bool mounted)
                 m.operations
             );
             const bool prefix = mounted && !relative;
-            CHECK(open == (prefix ? 4 : 0) && rename == (prefix ? 8 : 0) && unlink == (prefix ? 4 : 0));
-            CHECK(m.walks == 4 && !m.sweeps && !m.parents && m.operations == (prefix ? 12 : 0));
+            CHECK(open == (prefix ? 4 : 0) && rename == (prefix ? 4 : 0) && unlink == (prefix ? 4 : 0));
+            CHECK(m.searches == (relative ? 3 : 12) && m.crossings == (relative ? 0 : 3));
+            CHECK(m.walks == 3 && !m.sweeps && !m.parents && m.operations == (prefix ? 9 : 0));
         }
     }
     CHECK(vfs.create("/run/x", fs::NodeType::regular));
@@ -188,6 +189,17 @@ void path_walks(const Bytes& image, bool mounted)
     fs::path_metrics = {};
     CHECK(service.rename("/run/x", "/run/y") && service.unlink("/run/y"));
     CHECK(!fs::path_metrics.sweeps);
+    auto other = service.open("/run/wp10-42/d1", posix::o_DIRECTORY);
+    CHECK(other);
+    CHECK(vfs.create("/run/wp10-42/d0/a", fs::NodeType::regular));
+    fs::path_metrics = {};
+    CHECK(service.renameat(dir.value(), "a", other.value(), "b"));
+    CHECK(fs::path_metrics.walks == 2);
+    fs::path_metrics = {};
+    CHECK(service.renameat(other.value(), "b", other.value(), "longer"));
+    CHECK(fs::path_metrics.walks == 1);
+    CHECK(service.renameat(other.value(), "longer", other.value(), "x/").code() == StatusCode::not_directory);
+    CHECK(service.unlinkat(other.value(), "longer") && service.close(other.value()));
     CHECK(service.close(dir.value()));
     if (!mounted)
     {

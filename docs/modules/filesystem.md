@@ -29,6 +29,14 @@ paths, resolving `..` and rejecting cross-mount rename/link operations. Boot
 root selection explicitly rebinds the kernel service cwd to the selected root;
 ordinary covered directory handles remain unreachable by pathname.
 
+An exclusive create of an ordinary leaf uses the no-follow creation walk
+after reserving the descriptor. Special components, trailing separators and
+deferred creation retain the preliminary lookup. Rename shares the retained
+parent for identical prefixes with ordinary leaves, matching roots, starting
+handles and search credentials. Both parent access checks still run. Mount
+protection skips regular nodes in the local RAM pool, including replacement
+targets. Only directories can cover a mount or be an ancestor of one.
+
 `FileSystemMode` records the configured stack rather than performing a mount:
 
 - `ram_only`: the initial built-in VFS tree.

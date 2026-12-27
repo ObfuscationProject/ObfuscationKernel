@@ -3003,7 +3003,21 @@ Status VirtualFileSystem::rename(
     {
         return operation.status();
     }
-    auto from = resolve_unlocked(source_context, oldpath, FinalComponent::parent);
+    const auto split = oldpath.rfind('/') + 1;
+    const auto source_leaf = oldpath.substr(split);
+    const bool shared = split == newpath.rfind('/') + 1 && oldpath.substr(0, split) == newpath.substr(0, split)
+                        && valid_component(source_leaf) && valid_component(newpath.substr(split))
+                        && newpath.size() < 256 && oldpath.size() < 256 && source_context.root == target_context.root
+                        && source_context.start == target_context.start
+                        && source_context.check_search == target_context.check_search
+                        && source_context.credentials.uid == target_context.credentials.uid
+                        && source_context.credentials.gid == target_context.credentials.gid;
+    // Symlink expansion must fit with the longer suffix, too.
+    auto from = resolve_unlocked(
+        source_context,
+        shared && newpath.size() > oldpath.size() ? newpath : oldpath,
+        FinalComponent::parent
+    );
     if (!from)
     {
         return from.status();
@@ -3012,6 +3026,93 @@ Status VirtualFileSystem::rename(
         from.value(),
         [&]() -> Status
         {
+            auto move = [&](PathHandle new_parent, std::string_view target_leaf, bool trailing) -> Status
+            {
+                const auto old_parent = from.value().object;
+                const auto old_leaf = shared ? source_leaf : from.value().leaf.view();
+                auto source_found = lookup_for_change(old_parent.node, old_leaf);
+                if (!source_found)
+                {
+                    return source_found.status();
+                }
+                PathReference source_hold({source_found.value(), old_parent.mount_id});
+                return with_reference(
+                    source_hold,
+                    [&]() -> Status
+                    {
+                        auto target_found = lookup_for_change(new_parent.node, target_leaf);
+                        if (!target_found && target_found.status().code() != StatusCode::not_found)
+                        {
+                            return target_found.status();
+                        }
+                        std::optional<PathReference> target_hold;
+                        if (target_found)
+                        {
+                            target_hold.emplace(PathReference({target_found.value(), new_parent.mount_id}));
+                        }
+                        auto operation = [&]() -> Status
+                        {
+                            auto* source = source_found.value();
+                            auto* target = target_found ? target_found.value() : nullptr;
+                            auto metadata = source->query_metadata();
+                            if (!metadata)
+                            {
+                                return metadata.status();
+                            }
+                            if (metadata.value().type != NodeType::directory
+                                && (from.value().trailing_slash || trailing))
+                            {
+                                return Status::not_directory("file rename path has a trailing slash");
+                            }
+                            if (old_parent.mount_id != new_parent.mount_id
+                                || old_parent.node->filesystem_identity() != new_parent.node->filesystem_identity())
+                            {
+                                return Status::cross_device("rename crosses mounts");
+                            }
+                            if (auto status = parent_access(source_context, old_parent, source); !status.ok())
+                            {
+                                return status;
+                            }
+                            if (auto status = parent_access(target_context, new_parent, target); !status.ok())
+                            {
+                                return status;
+                            }
+                            auto source_protected = protects_mount(*source);
+                            if (!source_protected)
+                            {
+                                return source_protected.status();
+                            }
+                            if (source_protected.value())
+                            {
+                                return Status::busy("rename of a mount point or its ancestor is unavailable");
+                            }
+                            if (target)
+                            {
+                                auto target_protected = protects_mount(*target);
+                                if (!target_protected)
+                                {
+                                    return target_protected.status();
+                                }
+                                if (target_protected.value())
+                                {
+                                    return Status::busy("rename of a mount point or its ancestor is unavailable");
+                                }
+                            }
+                            return old_parent.node->rename(old_leaf, *new_parent.node, target_leaf);
+                        };
+                        auto status = operation();
+                        if (target_hold)
+                        {
+                            status = preserve_operation(status, target_hold->release());
+                        }
+                        return status;
+                    }
+                );
+            };
+            if (shared)
+            {
+                return move(from.value().object, newpath.substr(split), false);
+            }
             auto to = resolve_unlocked(target_context, newpath, FinalComponent::parent);
             if (!to)
             {
@@ -3019,89 +3120,7 @@ Status VirtualFileSystem::rename(
             }
             return with_retained(
                 to.value(),
-                [&]() -> Status
-                {
-                    const auto old_parent = from.value().object, new_parent = to.value().object;
-                    auto source_found = lookup_for_change(old_parent.node, from.value().leaf.view());
-                    if (!source_found)
-                    {
-                        return source_found.status();
-                    }
-                    PathReference source_hold({source_found.value(), old_parent.mount_id});
-                    return with_reference(
-                        source_hold,
-                        [&]() -> Status
-                        {
-                            auto target_found = lookup_for_change(new_parent.node, to.value().leaf.view());
-                            if (!target_found && target_found.status().code() != StatusCode::not_found)
-                            {
-                                return target_found.status();
-                            }
-                            std::optional<PathReference> target_hold;
-                            if (target_found)
-                            {
-                                target_hold.emplace(PathReference({target_found.value(), new_parent.mount_id}));
-                            }
-                            auto operation = [&]() -> Status
-                            {
-                                auto* source = source_found.value();
-                                auto* target = target_found ? target_found.value() : nullptr;
-                                auto metadata = source->query_metadata();
-                                if (!metadata)
-                                {
-                                    return metadata.status();
-                                }
-                                if (metadata.value().type != NodeType::directory
-                                    && (from.value().trailing_slash || to.value().trailing_slash))
-                                {
-                                    return Status::not_directory("file rename path has a trailing slash");
-                                }
-                                if (old_parent.mount_id != new_parent.mount_id
-                                    || old_parent.node->filesystem_identity() != new_parent.node->filesystem_identity())
-                                {
-                                    return Status::cross_device("rename crosses mounts");
-                                }
-                                if (auto status = parent_access(source_context, old_parent, source); !status.ok())
-                                {
-                                    return status;
-                                }
-                                if (auto status = parent_access(target_context, new_parent, target); !status.ok())
-                                {
-                                    return status;
-                                }
-                                auto source_protected = protects_mount(*source);
-                                if (!source_protected)
-                                {
-                                    return source_protected.status();
-                                }
-                                if (source_protected.value())
-                                {
-                                    return Status::busy("rename of a mount point or its ancestor is unavailable");
-                                }
-                                if (target)
-                                {
-                                    auto target_protected = protects_mount(*target);
-                                    if (!target_protected)
-                                    {
-                                        return target_protected.status();
-                                    }
-                                    if (target_protected.value())
-                                    {
-                                        return Status::busy("rename of a mount point or its ancestor is unavailable");
-                                    }
-                                }
-                                return old_parent.node
-                                    ->rename(from.value().leaf.view(), *new_parent.node, to.value().leaf.view());
-                            };
-                            auto status = operation();
-                            if (target_hold)
-                            {
-                                status = preserve_operation(status, target_hold->release());
-                            }
-                            return status;
-                        }
-                    );
-                }
+                [&] { return move(to.value().object, to.value().leaf.view(), to.value().trailing_slash); }
             );
         }
     );
