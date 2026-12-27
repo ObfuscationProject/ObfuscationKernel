@@ -81,7 +81,6 @@ bool sequence_after_or_equal(u32 a, u32 b)
 
 Status Ext4FileSystem::admit_durable(const std::byte* s, bool writable)
 {
-    static_cast<void>(writable);
     const u32 compat = le32(s + 92), incompat = le32(s + 96), ro = le32(s + 100);
     constexpr u32 compat_allowed =
         compat_journal | compat_ext_attr | compat_resize_inode | compat_dir_index | compat_orphan_file;
@@ -209,6 +208,11 @@ Status Ext4FileSystem::admit_durable(const std::byte* s, bool writable)
             want = minimum;
         }
         extra_isize_ = want;
+    }
+    // Replay can retire the log before orphan cleanup reaches disk.
+    if (!writable && !(incompat & incompat_recover) && (le32(s + 232) || (ro & ro_orphan_present)))
+    {
+        return Status::denied("ext4 orphan cleanup needs a writable mount");
     }
     profile_ = Ext4WriterProfile::durable;
     return Status::success();

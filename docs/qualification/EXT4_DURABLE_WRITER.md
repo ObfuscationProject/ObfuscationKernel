@@ -208,8 +208,11 @@ space or an unsupported write, ext4 flushes `needs_recovery` before the
 pages are dropped. The shutdown seal leaves that flag set
 ([mapped file I/O](../modules/ext4-storage.md#mapped-file-io)). Mount replays when `needs_recovery` is set (writable mounts only;
 a read-only mount refuses), wipes a stale log otherwise, then reclaims the
-classic chain and orphan file. Each entry remains discoverable through all
-cleanup commits. Linked regular files retain their prefix through the last
+classic chain and orphan file. If replay completes and cleanup fails,
+read-only admission checks the classic orphan head and `orphan_present`
+even with `needs_recovery` clear. Either requires a writable retry.
+Each entry remains discoverable through all cleanup commits.
+Linked regular files retain their prefix through the last
 partial block. Unlinked inodes lose all mappings and their inode allocation.
 An orphan-file slot is cleared and resealed in its victim's final transaction.
 

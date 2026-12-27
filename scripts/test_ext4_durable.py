@@ -461,6 +461,7 @@ def foreign_orphans(app, tmp):
             put_orphans(image, '1024', [ino])
         else:
             debugfs(image, f'ssv last_orphan {ino}', write=True)
+        run([app, image, 'reject-ro'])
         assert 'orphans=1' in run([app, image, 'replay']).stdout
         assert 'orphans=0' in run([app, image, 'replay']).stdout
         fsck_clean(image, 'noatime last close')

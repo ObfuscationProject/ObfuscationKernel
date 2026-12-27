@@ -75,6 +75,11 @@ the recovered superblock, stops mount with the log and recovery marker
 available for retry. A replayed superblock keeps the marker set until
 the home writes and journal retirement are durable.
 
+Replay may finish before orphan cleanup. If recovery stops in that
+interval, the classic orphan head or the `orphan_present` flag still
+blocks read-only admission, even with `needs_recovery` clear. A writable
+retry finishes reclamation before publishing the root.
+
 ## Durable journal reservations
 
 Under the provider gate each mutation reserves its worst case before its

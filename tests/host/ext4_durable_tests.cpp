@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -1130,6 +1131,37 @@ void verify(fs::Ext4FileSystem& filesystem, u32 block_size)
     }
 }
 
+void interrupted_replacement_recovery(const std::vector<std::byte>& image)
+{
+    RecordingDevice disk(image);
+    // Retire the log and clear needs_recovery, then fail the first cleanup write.
+    disk.fail_write_after(2);
+    {
+        auto failed = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(failed->mount(disk, options(true)).code() == StatusCode::io_error);
+        CHECK(!failed->root() && disk.writes() == 2 && disk.flushes() >= 2);
+    }
+    RecordingDevice retry(std::move(disk.image()));
+    CHECK(!(std::to_integer<u8>(retry.image()[1024 + 96]) & 4));
+    {
+        auto readonly = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(readonly->mount(retry, options(false)).code() == StatusCode::denied);
+        CHECK(!readonly->root() && !retry.writes());
+    }
+    auto resumed = std::make_unique<fs::Ext4FileSystem>();
+    CHECK_OK(resumed->mount(retry, options(true)));
+    CHECK(resumed->durable_report().reclaimed_orphans == 1);
+    auto logs = find(*resumed->root(), "logs");
+    CHECK(logs && !find(*logs.node, "next"));
+    auto current = find(*logs.node, "current");
+    CHECK(current && read_all(*current.node) == "new contents");
+    CHECK_OK(resumed->sync());
+    RecordingDevice clean(retry.image());
+    auto readonly = std::make_unique<fs::Ext4FileSystem>();
+    CHECK_OK(readonly->mount(clean, options(false)));
+    CHECK(!clean.writes());
+}
+
 void synced_replacement(const char* path)
 {
     DelayedDisk disk(load(path), true);
@@ -1168,6 +1200,7 @@ void synced_replacement(const char* path)
     save((std::string(path) + ".cut").c_str(), cut.image());
     CHECK(!old->metadata().link_count);
     CHECK(std::to_integer<u8>(cut.image()[1024 + 96]) & 4);
+    interrupted_replacement_recovery(cut.image());
     CHECK(read_all(*old.node) == "old contents");
     CHECK(find(*dir.node, "current").node == next.node && !find(*dir.node, "next"));
     {
