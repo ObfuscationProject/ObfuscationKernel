@@ -247,7 +247,8 @@ and the choice of which fields can use composition. The designated engine
 owns conversion and the candidate window. Preedit, surrounding text,
 selections, commits, deletion and candidate strings stay on a private Unix
 socket. The window service sees key records, geometry, identities and
-decisions. It never receives a composition string. No client-side key offer,
+decisions. For a PTY field the program also passes the confirmed bytes
+to the kernel for conditional delivery. No client-side key offer,
 50 ms key timer, key replay or injection is part of this contract.
 
 ### Selecting the interface
@@ -272,6 +273,8 @@ Keep all 64 bits, including in socket messages.
 | --- | --- | ---: | --- |
 | `IOC_DESIGNATE_INPUT_METHOD` | `ok_window_input_method` | 16 | Manager sets desktop and pid. Reserved zero. |
 | `IOC_SET_TEXT_FIELD` | `ok_window_text_field` | 40 | Window, field, action, peer_pid, caret rectangle. Only BEGIN writes a reply. |
+| `IOC_BEGIN_PTY_FIELD` | `ok_window_pty_field` | 40 | Program begins a field bound to a writable PTY master. Returns the generation. |
+| `IOC_WRITE_PTY_TEXT` | `ok_window_pty_text` | 280 | Program submits one conversion for that generation and master. |
 | `IOC_RETURN_KEY` | `ok_window_return_key` | 24 | Serial, field, action. Reserved zero. |
 | `IOC_CREATE_WINDOW` | `ok_window_create` | 48 | A candidate carries field at offset 40. All other kinds leave it zero. |
 
@@ -320,8 +323,8 @@ popup, shell toplevel or another program's window cannot start a field.
 Keep a local binding from (window, field) to the specific widget and
 document or terminal recipient. Never BEGIN on a password or other
 private recipient. End the old field before a programmatic change of
-recipient, including entering private terminal input. The kernel has no
-visibility into widget or terminal state.
+recipient. The kernel cannot infer widget privacy. For a terminal use
+only the [PTY field operations](#pty-fields).
 
 | action | Inputs in addition to window | Result |
 | --- | --- | --- |
@@ -353,6 +356,56 @@ number proves nothing. Use a bounded, versioned socket protocol with
 window, field, increasing sequence and the relevant press serial. Reject
 malformed, duplicate and obsolete records. Close on mismatch or reset.
 Use nonblocking I/O. Never transfer these streams between processes.
+
+### PTY fields
+
+A terminal that uses transparent composition needs both PTY requests.
+Check for `OK_WINDOW_PTY_FIELD_VERSION == 1`, connect with v2 and set
+`version` in both records to that constant. Fall back to direct typing
+if the extension is missing, the terminal is private or activation fails.
+Never substitute ordinary FIELD_BEGIN or decide eligibility by polling
+termios. An application that asks for secrets with ECHO still enabled
+needs an explicit private mode.
+
+1. Set `window`, `master_fd` and `caret` in `ok_window_pty_field`, leaving
+   `field` zero. BEGIN_PTY_FIELD has the same focus, identity, ordering
+   and reply rules as FIELD_BEGIN. The kernel resolves a writable master
+   in the calling opener's descriptor table. Both raw and ptmx pairs
+   need an open slave, ECHO, a session and a positive foreground group
+   with a live thread in that session. A zombie alone cannot qualify.
+2. Use the returned field for CHECK, UPDATE, END, peer authentication,
+   decisions, dispatch and candidate windows as above. This single
+   never-reused generation also names the terminal input binding. It
+   identifies the pair by slot and lifetime generation, plus its session
+   and foreground group. The binding keeps neither endpoint open.
+3. An ECHO transition, a different foreground group or session, loss of
+   the last live group member, hangup or last close of either endpoint
+   invalidates even a pending activation. Restoring the old state or
+   reopening a slave cannot restore the field. The kernel dismisses the
+   candidate, withdraws unread offers and actions, rejects late replies
+   and forwards undecided input in order. The program gets a reset
+   after earlier decisions and recovery, before subsequent direct keys.
+   Discard preedit and outstanding proposals. Already decided keys are
+   never replayed. A read that took events before revocation may still
+   be copying its answer. Check the generation on both endpoints.
+4. To deliver a confirmed conversion, issue WRITE_PTY_TEXT on the same
+   window connection. Supply a writable master descriptor for that pair,
+   the original `field`, byte `length` from 1 through 256 and those bytes
+   in `text`. An alias of the master works. Reusing its number for another
+   pair fails. Success is zero and enqueues the entire conversion in the
+   slave line discipline. The guarantee ends at enqueue. Subsequent
+   canonical editing, reads and flushes follow normal terminal rules.
+5. EAGAIN leaves input and echo untouched. Retain the entire record in
+   order and retry with the original generation. Writability of a single
+   byte need not mean the conversion fits. Bound retries and avoid a
+   busy loop. Never put converted bytes on a plain write queue, split a
+   conversion, retag it or replay a rejected conversion as direct input.
+   ENXIO means an unavailable recipient or stale field, EBADF a missing
+   or unwritable descriptor and ENOTTY a descriptor other than a master.
+   EINVAL covers malformed records and text the current line discipline
+   would interpret as commands or transform. Send physical editing keys
+   and line delimiters through the ordinary terminal path. The program
+   remains responsible for text encoding and proposal order.
 
 ### Ordered decisions
 
@@ -733,12 +786,12 @@ Bytes below are hosted x86_64 C++23 `sizeof` values, excluding allocator
 headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
 page size is 4,096 bytes on all ten. Both wire layouts use fixed widths.
-Together, the service and empty mapping table occupy 24,552 B in this model.
+Together, the service and empty mapping table occupy 24,560 B in this model.
 The desktop index and mapping pages are extra only while allocated.
 
 | Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
 | --- | --- |
-| Service | 22,768 B resident, formerly 12,712. Includes nine 808 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. Two shared rings of 64 × 32 B each for intercepted keys and waiting candidate actions. |
+| Service | 22,776 B resident, formerly 12,712. Includes nine 808 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. Two shared rings of 64 × 32 B each for intercepted keys and waiting candidate actions. |
 | Desktop index | One 4,032 B object per created desktop, freed on desktop end. 256 pointers (2,048 B) and eight 248 B blocks for geometry, visibility, focus and stacking rank. |
 | Connection and account | One 7,592 B record per open (formerly 7,496 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
 | Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, decisions, repeat stops, buttons, candidate wheels and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 56 B = 896 B. A wake batch holds 256 file pointers (2,048 B). |
@@ -801,6 +854,18 @@ it once to refund the batch's system charge. Failed allocations and
 cancelled clipboard writes follow the same order. Allocation and disposal
 report RCU checkpoints for each data page outside the service lock.
 
+PTY activation and delivery pin the master's open description before
+taking `tty` (36) then `window` (41). The scheduler registers the pending
+generation before reply copy. It revokes that generation under `window`
+before changing the recipient under `tty`. Thus the live field itself
+authorizes interception, initial and delayed offers, engine reads and
+decisions throughout their window lock hold. These paths take no new
+lock and scan no tasks. Only a terminal activation or write checks the
+live group under `task_table` and the member's task lock. The scheduler
+also checks for surviving members at departure. Both locks are dropped
+before the window callback. The node copies user records and wakes files
+outside the terminal and window locks.
+
 ## Tests
 
 - `scripts/test_module_files.py` parks a window client on a mixed poll
@@ -846,8 +911,17 @@ report RCU checkpoints for each data page outside the service lock.
   descriptor passing, competing activation replies and copy faults. The
   scheduler wait model checks retirement on exec, exit and UID change.
   These models supply identities. They do not run a session or a socket.
+- `window_pty_tests.hpp` runs the node against scheduler descriptors and
+  PTYs. Twenty seeds of 128 exchanges vary ECHO, foreground, session,
+  endpoint close and reuse from activation copy through dispatch. The
+  threaded pass races ECHO-off against initial offers, delayed offers
+  and conditional writes. The PTY owner and scheduler wait models cover
+  input capacity, command characters, group membership and endpoint lifetime.
 - Guest checks belong to the paired ObfuscationOS `tests/native/window_steps.h`
   in the module-files gate. Exercise both personalities and the window
   compositor on all ten profiles. Check the locked scene, engine fallback,
-  output changes, client frames and focus with real input. Hosted layout and
+  output changes, client frames and focus with real input. Switch ECHO
+  without producing output, delay engine decisions and PTY writes, change
+  foreground twice and reuse descriptors. Verify that private keys stay
+  direct and stale writes leave the slave untouched. Hosted layout and
   state checks do not demonstrate execution or isolation.

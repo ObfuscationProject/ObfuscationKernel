@@ -269,6 +269,10 @@ void random_pty_fields(Machine& machine)
             d.key(31, false);
             transition(9);
             CHECK(!d.valid());
+            ok_window_pty_text
+                stale{sizeof(stale), OK_WINDOW_PTY_FIELD_VERSION, d.field.master_fd, 1, d.field.field, {'x'}};
+            CHECK(d.program(OK_WINDOW_IOC_WRITE_PTY_TEXT, stale) == -OK_ENXIO);
+            CHECK(!d.s.terminal(d.slave.terminal)->ldisc.buffered());
             d.type(32);
             for (const auto& event : d.drain(d.engine))
             {
@@ -332,6 +336,31 @@ void race_pty_fields(Machine& machine)
     {
         d.echo(true);
         CHECK(!d.begin());
+        if (i % 3 == 2)
+        {
+            ok_window_pty_text text{
+                sizeof(text),
+                OK_WINDOW_PTY_FIELD_VERSION,
+                d.field.master_fd,
+                3,
+                d.field.field,
+                {0xe4, 0xb8, 0xad}
+            };
+            sync.arrive_and_wait();
+            const auto result = d.program(OK_WINDOW_IOC_WRITE_PTY_TEXT, text);
+            sync.arrive_and_wait();
+            CHECK(!result || result == -OK_ENXIO);
+            CHECK(d.program(OK_WINDOW_IOC_WRITE_PTY_TEXT, text) == -OK_ENXIO);
+            CHECK(d.s.terminal(d.slave.terminal)->ldisc.buffered() == (result ? 0U : 3U));
+            if (!result)
+            {
+                std::array<std::byte, 3> word{};
+                CHECK(d.s.read_pty_description(d.slave.description, word).value() == 3);
+                CHECK(!std::memcmp(word.data(), text.text, 3));
+            }
+            CHECK(d.drain(d.engine).size() == 1 && d.drain(d.program).size() == 1);
+            continue;
+        }
         const bool delayed = i & 1;
         ok_window_return_key reply{sizeof(reply), 0, d.field.field, OK_WINDOW_KEY_CONSUME, 0};
         if (delayed)
@@ -368,3 +397,125 @@ void race_pty_fields(Machine& machine)
     CHECK(!test::lock_violations());
 }
 #endif
+
+void pty_conversions(Machine& machine)
+{
+    PtyDesk d(machine);
+    d.echo(true);
+    CHECK(!d.begin());
+    auto text = sized<ok_window_pty_text>();
+    text.version = OK_WINDOW_PTY_FIELD_VERSION;
+    text.master_fd = d.field.master_fd;
+    text.length = 3;
+    text.field = d.field.field;
+    std::memcpy(text.text, "\xe4\xb8\xad", 3);
+    const auto commit = [&] { return d.program(OK_WINDOW_IOC_WRITE_PTY_TEXT, text); };
+    const auto buffered = [&] { return d.s.terminal(d.slave.terminal)->ldisc.buffered(); };
+    const auto read = [&](u16 id)
+    {
+        std::array<std::byte, 3> word{};
+        CHECK(d.s.read_pty_description(id, word).value() == 3 && !std::memcmp(word.data(), text.text, 3));
+    };
+    d.program.call.euid++;
+    CHECK(commit() == -OK_EPERM);
+    d.program.call.euid--;
+    text.length = 0;
+    CHECK(commit() == -OK_EINVAL);
+    text.length = sizeof(text.text) + 1;
+    CHECK(commit() == -OK_EINVAL);
+    text.length = 3;
+    ++text.version;
+    CHECK(commit() == -OK_EINVAL);
+    --text.version;
+    CHECK(!buffered());
+    CHECK(!commit());
+    read(d.slave.description);
+    read(d.master);
+
+    // A retry sees the same bytes or an obsolete field, never a prefix.
+    std::array<std::byte, 4094> fill{};
+    fill.fill(std::byte{'b'});
+    CHECK(d.s.write_pty_description(d.master, fill).value() == fill.size());
+    CHECK(commit() == -OK_EAGAIN && buffered() == fill.size());
+    CHECK(d.s.read_pty_description(d.slave.description, fill).value() == fill.size());
+    CHECK(d.s.read_pty_description(d.master, fill).value() == sched::TerminalLdisc::echo_capacity);
+    CHECK(!commit() && !d.s.owed_wakes().outstanding());
+    read(d.slave.description);
+    read(d.master);
+    CHECK(d.s.write_pty_description(d.master, fill).value() == fill.size());
+    CHECK(commit() == -OK_EAGAIN);
+    d.foreground(d.child);
+    d.foreground(d.pid);
+    CHECK(d.s.read_pty_description(d.slave.description, fill).value() == fill.size());
+    CHECK(commit() == -OK_ENXIO && !buffered());
+    CHECK(!d.begin() && commit() == -OK_ENXIO);
+    text.field = d.field.field;
+    d.echo(false);
+    d.echo(true);
+    CHECK(commit() == -OK_ENXIO && !buffered());
+    ++text.field;
+    during_copy = [&] { CHECK(commit() == -OK_ENXIO); };
+    CHECK(!d.begin() && text.field == d.field.field);
+    auto other = d.s.prepare_pty_pair(d.pid, 0);
+    CHECK(other && other.value().validate());
+    const auto fds = other.value().descriptors();
+    other.value().publish_checked();
+    text.master_fd = fds[0];
+    CHECK(commit() == -OK_ENXIO && !buffered());
+    text.master_fd = d.field.master_fd;
+    CHECK(!commit());
+    read(d.slave.description);
+    CHECK(d.s.close_descriptor(d.files, d.field.master_fd));
+    CHECK(commit() == -OK_EBADF && d.s.close_descriptor(d.files, d.slave_fd));
+    d.pair();
+    d.echo(true);
+    CHECK(d.field.master_fd == text.master_fd && !d.begin() && commit() == -OK_ENXIO && !buffered());
+    auto ordinary = sized<ok_window_text_field>();
+    ordinary.window = d.field.window;
+    ordinary.action = OK_WINDOW_FIELD_BEGIN;
+    CHECK(!d.program(OK_WINDOW_IOC_SET_TEXT_FIELD, ordinary));
+    text.field = ordinary.field;
+    CHECK(commit() == -OK_ENXIO && !buffered());
+}
+
+void ptmx_conversions(Machine& machine)
+{
+    PtyDesk d(machine);
+    CHECK(d.s.close_descriptor(d.files, d.slave_fd));
+    CHECK(d.s.close_descriptor(d.files, d.field.master_fd));
+    const auto open = [&](i32 fd, auto attach)
+    {
+        auto id = d.s.allocate_description({.readable = true, .writable = true, .flags = 2u}).value();
+        CHECK(d.s.retain_description(id));
+        attach(id);
+        CHECK(d.s.install_descriptor(d.files, fd, id) && d.s.release_description(id));
+        return id;
+    };
+    sched::private_pty::Handle endpoint{};
+    d.master = open(d.field.master_fd, [&](u16 id) { endpoint = d.s.bind_pty_multiplexer(id).value(); });
+    CHECK(d.s.set_pty_lock(d.master, false));
+    endpoint.side = sched::private_pty::Side::slave;
+    const auto attach = [&](u16 id) { CHECK(d.s.bind_pty_slave(id, endpoint)); };
+    d.slave = d.s.terminal_subject(open(d.slave_fd, attach)).value();
+    CHECK(d.s.terminal_control(d.slave, {.operation = PtyDesk::Op::acquire}));
+    CHECK(!d.begin());
+    constexpr i32 alias = 20, second = 21;
+    CHECK(d.s.install_descriptor(d.files, alias, d.master));
+    CHECK(d.s.close_descriptor(d.files, d.field.master_fd) && d.valid());
+    d.field.master_fd = alias;
+    open(second, attach);
+    CHECK(d.s.close_descriptor(d.files, second) && d.valid());
+    ok_window_pty_text text{sizeof(text), OK_WINDOW_PTY_FIELD_VERSION, alias, 1, d.field.field, {'x'}};
+    const auto commit = [&] { return d.program(OK_WINDOW_IOC_WRITE_PTY_TEXT, text); };
+    CHECK(!commit());
+    // A dormant ptmx slave keeps the input and session, but loses its field.
+    CHECK(d.s.close_descriptor(d.files, d.slave_fd) && !d.valid());
+    CHECK(commit() == -OK_ENXIO && d.begin() == -OK_ENXIO);
+    d.slave = d.s.terminal_subject(open(d.slave_fd, attach)).value();
+    CHECK(!d.begin() && commit() == -OK_ENXIO);
+    CHECK(d.s.terminal(d.slave.terminal)->ldisc.buffered() == 1);
+    text.field = d.field.field;
+    const auto master = d.s.terminal_subject(d.master).value();
+    CHECK(d.s.terminal_control(master, {.operation = PtyDesk::Op::set_now, .termios = tty::raw_pair_termios()}));
+    CHECK(!d.valid() && commit() == -OK_ENXIO);
+}

@@ -306,6 +306,16 @@ lock-free hint, then the signal gate (12) taken only by `try_enter`, never
 waited for: its holder may be a teardown that waits for the module's own
 mutex.
 
+**PTY fields.** The window node pins the master under `files` and
+`ofd_table`, drops those locks and acquires `tty` (36) before `window`
+(41). Activation and conditional enqueue can then check membership under
+`task_table` (46) and `task` (52). Terminal changes revoke a matching
+field synchronously under `window` before publishing the change under
+`tty`. A group departure checks for remaining live members and drops
+task locks before calling into the window service. File notifications
+and PTY wakes for a conversion follow both spin locks. Neither key offers
+nor engine reads acquire `tty`.
+
 **Driver-backed user mappings (GPU plan K2 row 15).** `ModuleMappingTable`
 (`ok/user/module_mappings.hpp`) takes `module_maps` (44). A fault holds the
 process's `mm` (22) and `module_maps` to find and pin its area and again

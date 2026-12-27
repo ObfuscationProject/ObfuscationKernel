@@ -593,17 +593,27 @@ Status with_master(Connection& connection, const ModuleCall& call, i32 fd, Opera
     {
         return Status::bad_descriptor("read-only PTY master");
     }
-    const sched::TtyLock::Guard tty(scheduler->tty_lock());
-    const Guard guard(lock);
-    if (connection.ended)
+    const auto endpoint = master->pty_endpoint;
+    sched::OwedWakeBatch owed{scheduler->owed_wakes()};
+    const auto applied = [&]() -> Result<u8>
     {
-        return Status::no_device("connection ended");
-    }
-    if (!connection.opened_by(call.pid, call.euid))
+        const sched::TtyLock::Guard tty(scheduler->tty_lock());
+        const Guard guard(lock);
+        if (connection.ended)
+        {
+            return Status::no_device("connection ended");
+        }
+        if (!connection.opened_by(call.pid, call.euid))
+        {
+            return Status::permission("not the terminal opener");
+        }
+        return operation(*scheduler, endpoint, owed);
+    }();
+    if (applied && applied.value())
     {
-        return Status::permission("not the terminal opener");
+        scheduler->wake_pty(endpoint, applied.value());
     }
-    return operation(*scheduler, master->pty_endpoint);
+    return applied.status();
 }
 
 Status begin_pty_field(Connection& connection, const ModuleCall& call, uptr argument)
@@ -626,7 +636,7 @@ Status begin_pty_field(Connection& connection, const ModuleCall& call, uptr argu
         connection,
         call,
         record.master_fd,
-        [&](sched::SchedulerState& scheduler, sched::private_pty::Handle master)
+        [&](sched::SchedulerState& scheduler, sched::private_pty::Handle master, sched::OwedWakeBatch&) -> Result<u8>
         {
             if (!scheduler.pty_recipient(master))
             {
@@ -637,7 +647,7 @@ Status begin_pty_field(Connection& connection, const ModuleCall& call, uptr argu
                 return reserved;
             }
             service.bind_pty(scheduler.watch_pty(master, field.field, revoke_pty));
-            return Status::success();
+            return u8{};
         }
     );
     if (!status)
@@ -649,6 +659,36 @@ Status begin_pty_field(Connection& connection, const ModuleCall& call, uptr argu
     const auto stored = store(call, argument, record);
     const auto finished = run([&](Retired&) { return service.finish_field(connection, field, stored.ok()); });
     return stored ? finished : stored;
+}
+
+Status write_pty_text(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_pty_text record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    if (record.version != OK_WINDOW_PTY_FIELD_VERSION || !record.field || !record.length
+        || record.length > sizeof(record.text))
+    {
+        return Status::invalid_argument("PTY text record");
+    }
+    const auto text = std::as_bytes(std::span{record.text, record.length});
+    return with_master(
+        connection,
+        call,
+        record.master_fd,
+        [&](sched::SchedulerState& scheduler,
+            sched::private_pty::Handle master,
+            sched::OwedWakeBatch& owed) -> Result<u8>
+        {
+            if (!service.owns_pty_field(connection, record.field))
+            {
+                return Status::no_device("old PTY field");
+            }
+            return scheduler.enqueue_pty_text(master, record.field, text, owed);
+        }
+    );
 }
 
 Status text_field(Connection& connection, const ModuleCall& call, uptr argument)
@@ -852,6 +892,8 @@ public:
                     }
                 ));
             }
+            case OK_WINDOW_IOC_WRITE_PTY_TEXT:
+                return result(write_pty_text(connection, call, argument));
             case OK_WINDOW_IOC_BEGIN_PTY_FIELD:
                 return result(begin_pty_field(connection, call, argument));
             case OK_WINDOW_IOC_SET_TEXT_FIELD:

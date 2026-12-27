@@ -115,6 +115,34 @@ names its slave's terminal with side `pty_master`. On the x86_64 host build the
 `SchedulerState` grows by 14848 bytes (8 × 1856: each pair holds a 5968-byte
 terminal instead of its 4 KiB slave queue).
 
+### PTY input for a window field
+
+The [window service](window-service.md#pty-fields) can guard its one
+focused input field with a PTY master. The scheduler keeps a single
+`PtyField` (56 bytes in the x86_64 model). No terminal object grows.
+An active generation covers both the reservation and the published
+field. Its end clears the watch. A new activation always gets a fresh
+generation, including after an ECHO or foreground round trip.
+
+Both master and slave TCSETS, TCSETSW and TCSETSF revoke on a change of
+ECHO. TIOCSPGRP revokes on a changed group. Session acquisition or
+disassociation, last live member departure and the last open of either
+side closing also revoke. This includes a ptmx slave becoming dormant
+even though the transport keeps its session and input. Closing a
+duplicate descriptor leaves an open endpoint intact. The console and
+ordinary PTY reads and writes do no window work.
+
+A conditional master write checks the live field, pair generation,
+session, foreground group and ECHO under the locks that cover enqueue.
+`NTty::check_text` admits only bytes that can all be stored literally.
+It excludes special characters under the current settings and high
+bytes under ISTRIP, and keeps a canonical delimiter slot free even
+on a line where ordinary writes would overwrite the final byte.
+Failure changes no queue, echo, outbox or read revision. Success uses
+the usual input and echo paths and wakes the corresponding waiters.
+This operation does not change ordinary short writes or the echo
+overflow policy in §7.
+
 ## 2. Device nodes — landed (S6)
 
 The nodes live in the kernel `DeviceFileSystem`. The OS mounts it at `/dev`

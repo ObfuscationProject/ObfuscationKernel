@@ -5170,6 +5170,8 @@ int main()
     through_the_seat(*machine);
     shell_node(*machine);
     pty_fields(*machine);
+    pty_conversions(*machine);
+    ptmx_conversions(*machine);
     random_pty_fields(*machine);
 #if defined(OK_HOSTED_LOCK_MODEL)
     race_pty_fields(*machine);

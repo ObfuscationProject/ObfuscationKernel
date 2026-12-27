@@ -1821,6 +1821,14 @@ public:
     // Check and watch in one tty hold, with the window lock inside it.
     [[nodiscard]] bool pty_recipient(private_pty::Handle master);
     PtyField& watch_pty(private_pty::Handle master, u64 generation, PtyField::Revoke revoke);
+    // Enqueue under both locks, then deliver the returned wakes outside them.
+    Result<u8> enqueue_pty_text(
+        private_pty::Handle master,
+        u64 generation,
+        std::span<const std::byte> text,
+        OwedWakeBatch& owed
+    );
+    void wake_pty(private_pty::Handle endpoint, u8 wakes);
 
     [[nodiscard]] Result<TerminalSubject> terminal_subject(u16 description) const;
     [[nodiscard]] std::optional<TerminalRef> controlling_terminal(const ProcessControlBlock& process) const;
@@ -2456,7 +2464,6 @@ private:
     void revoke_pty(TerminalRef ref, PtyNotification& notice);
     PtyField pty_field_{};
     [[nodiscard]] tty::Termios console_read_termios() const;
-    void wake_pty(private_pty::Handle endpoint, u8 wakes);
     // Under the tty lock: owes the channels wake_pty(endpoint, wakes) wakes.
     static void owe_pty(OwedWakeBatch& owed, private_pty::Handle endpoint, u8 wakes);
     Status pty_terminal_check(const TerminalSubject& subject, ConsoleControlOperation operation);

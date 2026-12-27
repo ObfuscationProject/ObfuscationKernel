@@ -3,7 +3,7 @@
 
 tests/host/window_service_tests.cpp: the service's state alone (roles, desktops,
 stacking, limits, buffer ownership, events, random request sequences), then the
-/dev/windows node over the kernel's module file table and page runs. Built twice:
+/dev/windows node over the module file table, page runs and PTYs. Built twice:
 as it is, and with the real spin locks, lock order checks and threads as CPUs.
 
 scope=model: no trap and no page table; the ObfuscationOS guest probe is the
@@ -19,8 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ("tests/host/window_service_tests.cpp", *sorted((ROOT / "src/window").glob("*.cpp")),
            "src/sched/scheduler.cpp", "src/sched/descriptions.cpp", "src/sched/process.cpp",
-           "src/net/native_udp.cpp", "src/fs/vfs.cpp", "src/arch/arch.cpp",
-           "src/arch/terminal_power.cpp", "src/arch/x86_64/ops.cpp",
+           "src/net/native_udp.cpp", "src/fs/vfs.cpp",
            "src/memory/module_memory.cpp", "src/memory/slab.cpp", "src/memory/memory.cpp", "src/syscall/linux.cpp")
 
 
@@ -44,6 +43,9 @@ def main():
             name, extra, sanitizer = build
             output = Path(directory) / name
             sanitize = [f"-fsanitize={sanitizer}", "-fno-omit-frame-pointer"] if args.sanitize else []
+            # GCC warns about the scheduler's atomic fences under TSan.
+            if sanitize and sanitizer == "thread" and "clang" not in args.cxx:
+                sanitize.append("-Wno-error=tsan")
             subprocess.run([*shlex.split(args.cxx), *flags, *extra, *sanitize,
                             *(str(root / source) for source in SOURCES), "-o", str(output)], check=True)
             # The thread sanitizer cannot place its shadow under full address randomization.

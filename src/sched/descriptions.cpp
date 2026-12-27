@@ -1681,6 +1681,32 @@ Result<usize> SchedulerState::write_pipe_fragment(
     return count;
 }
 
+Result<u8> SchedulerState::enqueue_pty_text(
+    private_pty::Handle master,
+    u64 generation,
+    std::span<const std::byte> text,
+    OwedWakeBatch& owed
+)
+{
+    smp::check_held(tty_lock_, "SchedulerState::enqueue_pty_text");
+    const TerminalRef ref{static_cast<u16>(master.slot + 1), master.generation};
+    const auto* target = terminal(ref);
+    if (!pty_field_.active.load(std::memory_order_relaxed) || generation != pty_field_.generation
+        || ref != pty_field_.terminal || !target || target->session != pty_field_.session
+        || target->foreground != pty_field_.foreground || !pty_recipient(master))
+    {
+        return Status::no_device("PTY recipient changed");
+    }
+    auto result = pty_transport_.write_text(master, text);
+    if (!result)
+    {
+        return result.status();
+    }
+    const auto wakes = result.value().change.wakes;
+    owe_pty(owed, master, wakes);
+    return wakes;
+}
+
 // clang-format off: the order of these includes matters
 #include "unix_rights.inc"
 #include "unix_path.inc"

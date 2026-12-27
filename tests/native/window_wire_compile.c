@@ -44,3 +44,10 @@ _Static_assert(offsetof(struct ok_window_pty_field, version) == 4, "PTY field ve
 _Static_assert(offsetof(struct ok_window_pty_field, master_fd) == 12, "PTY master");
 _Static_assert(offsetof(struct ok_window_pty_field, field) == 16, "PTY generation");
 _Static_assert(offsetof(struct ok_window_pty_field, caret) == 24, "PTY caret");
+
+WINDOW_RECORD(pty_text, 280);
+_Static_assert(OK_WINDOW_IOC_WRITE_PTY_TEXT == 0x6f570020U, "PTY write");
+_Static_assert(offsetof(struct ok_window_pty_text, version) == 4, "PTY text version");
+_Static_assert(offsetof(struct ok_window_pty_text, master_fd) == 8, "PTY text master");
+_Static_assert(offsetof(struct ok_window_pty_text, field) == 16, "PTY text generation");
+_Static_assert(offsetof(struct ok_window_pty_text, text) == 24, "PTY text bytes");

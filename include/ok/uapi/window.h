@@ -321,6 +321,19 @@ struct ok_window_pty_field
     struct ok_window_rectangle caret;
 };
 
+/* Literal conversion, one enqueue. Retry EAGAIN with the same field. */
+#define OK_WINDOW_MAX_PTY_TEXT 256U
+
+struct ok_window_pty_text
+{
+    uint32_t size;
+    uint32_t version; /* OK_WINDOW_PTY_FIELD_VERSION */
+    int32_t master_fd;
+    uint32_t length; /* 1..OK_WINDOW_MAX_PTY_TEXT, no terminator */
+    uint64_t field;  /* exact generation returned by BEGIN_PTY_FIELD */
+    uint8_t text[OK_WINDOW_MAX_PTY_TEXT];
+};
+
 #define OK_WINDOW_KEY_FORWARD 1U
 #define OK_WINDOW_KEY_CONSUME 2U
 #define OK_WINDOW_KEY_DISPATCHED 3U /* program: handled decision, same widget */
@@ -594,5 +607,6 @@ struct ok_window_title
 #define OK_WINDOW_IOC_RETIRE_SHELL 0x6f57001dU
 #define OK_WINDOW_IOC_GET_BUDGET 0x6f57001eU
 #define OK_WINDOW_IOC_BEGIN_PTY_FIELD 0x6f57001fU
+#define OK_WINDOW_IOC_WRITE_PTY_TEXT 0x6f570020U
 
 #endif

@@ -407,6 +407,12 @@ public:
     }
 
     void revoke_pty(u64 generation);
+
+    [[nodiscard]] bool owns_pty_field(const Connection& connection, u64 generation) const
+    {
+        return pty_ && field_ && field_->connection == &connection && generation_ == generation;
+    }
+
     Status finish_field(Connection& connection, const ok_window_text_field& request, bool copied);
     Status return_key(Connection& connection, const ok_window_return_key& request);
     Status reposition(Connection& connection, const ok_window_reposition& request);
