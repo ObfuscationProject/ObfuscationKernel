@@ -152,10 +152,12 @@ tree and a classic orphan link in one transaction. A file unlinked while
 open stays at its existing place on the chain. Each step saves the updated
 tree, checksums, block counts and allocation state before checkpointing.
 After replay, writable mount resumes a linked regular file at its recorded
-size and frees an unlinked inode completely. Both orphan formats accept
-the Linux noatime flag on regular files during recovery. Ordinary extent
-writes still reject that flag. Writable recovery refuses an unsupported linked layout, including
-a block-mapped inode, with its chain entry or orphan-file slot intact.
+size and frees an unlinked inode completely. Both orphan formats preserve
+regular-file policy flags such as nodump, synchronous writes and noatime
+(`chattr +d`, `+S`, `+A`) during recovery. Ordinary extent writes still
+reject those flags. Writable recovery refuses block maps, huge-file block
+units, verity and other unsupported layouts with the chain entry or
+orphan-file slot intact.
 Linux or an offline recovery tool can then finish the shrink. Only the final step retires
 the marker. A cut during recovery can repeat this process. Truncates that
 fit one step need no new orphan link.

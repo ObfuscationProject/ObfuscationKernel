@@ -2194,19 +2194,22 @@ Status Ext4FileSystem::writable(const Inode& node, bool recovering) const
     }
     if (durable())
     {
+        // Recovery completes an earlier mutation. Ignore policy, never unknown layouts.
+        constexpr u32 sync = 0x8, immutable = 0x10, append = 0x20, nodump = 0x40, noatime = 0x80;
+        constexpr u32 journal_data = 0x4000, notail = 0x8000, project_inherit = 0x20000000;
+        constexpr u32 policy = sync | immutable | append | nodump | noatime | journal_data | notail | project_inherit;
+        const auto flags = r32(node.data() + 32) & ~(recovering ? policy : 0u);
         // An inline inode: metadata may change; its data converts first
         // (inline_expand) and never reaches the extent code.
         if (is_inline(node))
         {
-            if (r32(node.data() + 32) & ~inline_flag & ~0x80u)
+            if (flags & ~inline_flag & ~noatime)
             {
                 return Status::unsupported("ext4 durable write requires a plain inline inode");
             }
             return Status::success();
         }
         // Any extent tree depth; the traversal validates each block it visits.
-        // Linux noatime changes access policy only. Keep all layout checks.
-        const auto flags = r32(node.data() + 32) & ~(recovering ? 0x80u : 0u);
         const bool directory = (r16(node.data()) & mode_type_mask) == mode_directory;
         if (!(flags & extents_flag) || (flags & ~(extents_flag | (directory ? index_flag : 0u)))
             || r16(node.data() + 40) != extent_magic || r16(node.data() + 44) != 4 || r16(node.data() + 42) > 4

@@ -434,7 +434,7 @@ def scattered(app, tmp):
 
 
 def foreign_orphans(app, tmp):
-    # Recovery can ignore noatime, but cannot retire unknown mappings.
+    # Recovery may ignore policy flags, but cannot retire unknown mappings.
     data = tmp / 'foreign-data'
     data.write_bytes(b'x' * 20000)
     for via_file in (False, True):
@@ -452,34 +452,40 @@ def foreign_orphans(app, tmp):
         assert 'orphans=1' in run([app, image, 'replay']).stdout
         assert 'orphans=0' in run([app, image, 'replay']).stdout
         fsck_clean(image, 'noatime last close')
-    for kind in ('noatime', 'block-mapped', 'block-mapped-slot'):
-        image = tmp / f'foreign-{kind}.img'
-        profile = 'modern' if kind == 'block-mapped-slot' else 'csum-htree'
-        mkfs(image, '1024', PROFILES[profile], '16M', 512)
-        if kind.startswith('block-mapped'):
-            debugfs(image, 'feature -extent', write=True)
-        debugfs(image, f'write {data} linked', write=True)
-        debugfs(image, 'feature extent', write=True)
-        if kind == 'noatime':
-            debugfs(image, 'sif /linked flags 0x80080', write=True)
-        ino = int(re.search(r'Inode: (\d+)', debugfs(image, 'stat /linked'))[1])
-        debugfs(image, 'sif /linked size 5000', write=True)
-        if kind == 'block-mapped-slot':
-            put_orphans(image, '1024', [ino])
-        else:
-            debugfs(image, f'ssv last_orphan {ino}', write=True)
-        if kind.startswith('block-mapped'):
+    policy = {'nodump': 0x40, 'sync': 0x8, 'noatime': 0x80, 'immutable': 0x10,
+              'append': 0x20, 'notail': 0x8000, 'project': 0x20000000}
+    unsupported = {'block-mapped': 0, 'huge': 0x40000, 'verity': 0x100000,
+                   'encrypted': 0x800, 'ea-inode': 0x200000, 'compressed': 0x4}
+    for via_file in (False, True):
+        for kind, flag in {**policy, **unsupported}.items():
+            image = tmp / f'foreign-{kind}-{via_file}.img'
+            mkfs(image, '1024', PROFILES['modern'], '16M', 512)
+            if kind == 'block-mapped':
+                debugfs(image, 'feature -extent', write=True)
+            debugfs(image, f'write {data} linked', write=True)
+            debugfs(image, 'feature extent', write=True)
+            flags = 0x80000 | flag if flag else 0
+            debugfs(image, f'sif /linked flags {flags:#x}', write=True)
             stat = debugfs(image, 'stat /linked')
-            assert '(IND)' in stat and 'Blockcount: 42' in stat, stat
-            assert 'plain extent inode' in run([app, image, 'reject']).stdout
-            continue
-        assert 'orphans=1' in run([app, image, 'replay']).stdout
-        assert 'orphans=0' in run([app, image, 'replay']).stdout
-        stat = debugfs(image, 'stat /linked')
-        assert debugfs(image, 'cat /linked') == 'x' * 5000 and 'Links: 1' in stat, stat
-        assert 'Flags: 0x80080' in stat and 'Blockcount: 10' in stat, stat
-        fsck_clean(image, 'flagged truncate')
-    print('PASS noatime recovery and preservation of unsupported block-mapped orphans', flush=True)
+            ino = int(re.search(r'Inode: (\d+)', stat)[1])
+            assert f'Flags: {flags:#x}' in stat, stat
+            if kind == 'block-mapped':
+                assert '(IND)' in stat and 'Blockcount: 42' in stat, stat
+            debugfs(image, 'sif /linked size 5000', write=True)
+            if via_file:
+                put_orphans(image, '1024', [ino])
+            else:
+                debugfs(image, f'ssv last_orphan {ino}', write=True)
+            if kind in unsupported:
+                assert 'plain extent inode' in run([app, image, 'reject']).stdout
+                continue
+            assert 'orphans=1' in run([app, image, 'replay']).stdout
+            assert 'orphans=0' in run([app, image, 'replay']).stdout
+            stat = debugfs(image, 'stat /linked')
+            assert debugfs(image, 'cat /linked') == 'x' * 5000 and 'Links: 1' in stat, stat
+            assert f'Flags: {flags:#x}' in stat and 'Blockcount: 10' in stat, stat
+            fsck_clean(image, f'flagged truncate ({kind})')
+    print('PASS orphan chain and file: policy flags preserved, unsupported layouts refused without writes', flush=True)
 
 
 def orphan_file(app, tmp, block_size):
