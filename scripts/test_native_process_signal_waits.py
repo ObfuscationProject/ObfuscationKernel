@@ -56,6 +56,11 @@ def transform(case, original):
     if case == 'pipe_blocking_write':
         begin = source.index('void capture_identity_signal(')
         source = source[:begin] + shared_calls(source[begin:])
+    elif case == 'poll_signal':
+        # The kernel sends SIGPIPE to the writing thread, whoever sends the other signals.
+        begin = source.index('void stream_sigpipe(')
+        end = source.index('void retire_accept(', begin)
+        source = shared_calls(source[:begin]) + source[begin:end] + shared_calls(source[end:])
     else:
         source = shared_calls(source)
     source = source.replace('private_signal_shared(kernel, (*current).owner)',
