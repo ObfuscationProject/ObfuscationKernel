@@ -27,7 +27,7 @@
     "EWOULDBLOCK"
   ],
   "inventory": {
-    "directory": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/inventory-attempt-02",
+    "directory": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/inventory-attempt-02",
     "freeze_sha256": "40ccf57127c87f7d354f67876374385e72e5eea6de6b05acd193386fada5f86d",
     "inventory_sha256": "48cc1a161dd0eafff2bc8ed5bd0d60136401531ff497d9fbe54a023151db31f0",
     "result_sha256": "7d165268f16c843618eb214d39751d4729490ffaec013084a207ab5bb75a4bdc"
@@ -11168,7 +11168,7 @@
       "mode": "0o664",
       "sha256": "ed33cc195b5182e58ad3a8bf51d8124900e2c08d22644d9b80a534cbf21ae2ed"
     },
-    "path": "/media/data1/Project/System/ObfuscationProject/build/prototypes/m6-linux-udp-socket-adapter-design-v1/ROOT_DESIGN_REVIEW_V2.md"
+    "path": "build/prototypes/m6-linux-udp-socket-adapter-design-v1/ROOT_DESIGN_REVIEW_V2.md"
   },
   "schema": 1,
   "scope": "Generated constants only; private UDP decoder, no live dispatcher or execution qualification"

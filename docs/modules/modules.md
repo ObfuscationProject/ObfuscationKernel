@@ -125,6 +125,9 @@ bounds. `PosixService` writes and reads a file request whole
 module must hold no spin lock across it (`module-files.md`). Public UAPI stays
 0.20.0.
 
+Later in the same generation (`fix/stale-wait-prune`): `SchedulerState` gains
+the non-virtual `observe_wait`. No layout changes.
+
 The markers, validators and contract tests move to 100 and refuse 84 to 99 and
 101. The OS requires 100 and 0.20.0.
 
