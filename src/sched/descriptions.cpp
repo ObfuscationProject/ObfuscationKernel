@@ -913,16 +913,20 @@ Result<WaitTicket> SchedulerState::arm_pipe_wait(ThreadWaitReason reason, u16 pi
     {
         return Status::invalid_argument("invalid pipe");
     }
-    const PipeGuard guard(pipe_locks_[pipe]);
     auto ticket = register_current_wait(reason, pipe);
     if (!ticket)
     {
         return ticket;
     }
-    const auto& buffer = pipes_[pipe];
-    const bool ready = !buffer.used || buffer.shut
-                       || (reason == ThreadWaitReason::pipe_read ? buffer.size != 0 || !buffer.writers
-                                                                 : buffer.available() >= needed || !buffer.readers);
+    // Linked first. A change after this check wakes the published ticket.
+    const bool ready = [&]
+    {
+        const PipeGuard guard(pipe_locks_[pipe]);
+        const auto& buffer = pipes_[pipe];
+        return !buffer.used || buffer.shut
+               || (reason == ThreadWaitReason::pipe_read ? buffer.size != 0 || !buffer.writers
+                                                         : buffer.available() >= needed || !buffer.readers);
+    }();
     if (ready)
     {
         static_cast<void>(complete_wait(ticket.value(), WaitCompletion::ready, WakeSource::thread));

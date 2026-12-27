@@ -126,6 +126,14 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   `register_current_wait` (no index) is still found by its identities.
   Signal interruption distinguishes a matching completion from a stale
   ticket under the task lock. See [locking](locking.md).
+- A pipe or UNIX stream waiter links its ticket before checking the ring
+  under the pipe lock. It drops that lock before completing a ready ticket.
+  Exit and exec retire a waiter's queue membership and reset its wait under
+  the task lock, so a racing completion cannot leave a retired slot queued.
+- A step with due deadlines can expire thread tickets under the signal
+  gate before taking the kernel lock. It puts due process keys back for
+  the serialized timer service, including when the housekeeping turn is
+  busy. CPU 0 still takes the kernel lock for the other sweeps.
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
   counters, written by `occupy_cpu`/`vacate_cpu_slot`; occupying a CPU takes a
   pin on the process slot that vacating it drops. The POSIX service reads

@@ -192,10 +192,13 @@ TtyGate tty_check(
             syscall_origins.release_terminal(origin, thread.native_frame, true);
         }
     }
-    const auto* terminal = scheduler.terminal(ref);
-    if (!terminal || (access == TtyAccess::write && !(terminal->termios.lflag & tty::lflag::tostop)))
     {
-        return TtyGate::go;
+        const sched::TtyLock::Guard hold(scheduler.tty_lock());
+        const auto* terminal = scheduler.terminal(ref);
+        if (!terminal || (access == TtyAccess::write && !(terminal->termios.lflag & tty::lflag::tostop)))
+        {
+            return TtyGate::go;
+        }
     }
     const auto facts = scheduler.terminal_job_facts(process.pid(), ref);
     if (!facts.is_ctty || !facts.has_foreground || facts.in_foreground)

@@ -798,8 +798,10 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
     {
         result.wait_members += wait.description != sched::invalid_description;
     }
-    members(pipe_read_waits);
-    members(pipe_write_waits);
+    for (const auto& slot : pipe_slots)
+    {
+        result.wait_members += slot.pid || slot.call.object.pool;
+    }
     members(pty_waits);
     members(child_waits);
     members(native_udp_receive_waits);

@@ -1230,23 +1230,37 @@ bool private_signal_wait_rearm_delivery(
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread
 );
-} // namespace
-#if defined(OK_PRIVATE_MIPS64_N64_SIGNAL) || defined(OK_PRIVATE_MIPS_O32_SIGNAL)
-namespace
+
+// A free pipe resume can fault while publishing the handler frame.
+void signal_delivery_exit(Kernel& kernel, sched::ProcessId pid, u8 signal, bool defer_exit)
 {
-// A handler is due but its resume state cannot be verified. Like Linux
-// force_sigsegv for an unusable frame, only the process terminates.
-bool private_signal_unusable_frame(Kernel& kernel, sched::ProcessControlBlock& process)
+    if (defer_exit)
+    {
+        request_group_exit(kernel, pid, {0, signal});
+    }
+    else
+    {
+        finish(kernel, pid, 0, signal);
+    }
+}
+#if defined(OK_PRIVATE_MIPS64_N64_SIGNAL) || defined(OK_PRIVATE_MIPS_O32_SIGNAL)
+bool private_signal_unusable_frame(Kernel& kernel, sched::ProcessControlBlock& process, bool defer_exit)
 {
     emit("OK_NATIVE_SIGNAL_FRAME_REFUSED pid=");
     emit_number(process.pid());
     emit(" signal=11\n");
-    finish(kernel, process.pid(), 0, 11);
+    signal_delivery_exit(kernel, process.pid(), 11, defer_exit);
     return false;
 }
-} // namespace
 #endif
-bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+} // namespace
+
+bool private_signal_deliver(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool defer_exit
+)
 {
     if (process.resources().personality != Personality::linux)
     {
@@ -1340,7 +1354,7 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
         }
         if (gate != Mips64N64HandlerGate::proceed)
         {
-            return private_signal_unusable_frame(kernel, process);
+            return private_signal_unusable_frame(kernel, process, defer_exit);
         }
         const auto cpu_context = readiness->context(identity, thread.native_frame, capability);
 #elif defined(OK_PRIVATE_MIPS_O32_SIGNAL)
@@ -1361,7 +1375,7 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
         }
         if (gate != MipsO32HandlerGate::proceed)
         {
-            return private_signal_unusable_frame(kernel, process);
+            return private_signal_unusable_frame(kernel, process, defer_exit);
         }
         const auto cpu_context = readiness->context(identity, capability);
 #else
@@ -1474,7 +1488,7 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
         }
         if (result == R::terminate)
         {
-            finish(kernel, process.pid(), 0, static_cast<u8>(signal));
+            signal_delivery_exit(kernel, process.pid(), static_cast<u8>(signal), defer_exit);
         }
         else
         {
@@ -1597,13 +1611,13 @@ bool private_pipe_signal_owned(
     if (kernel.scheduler().find(process.pid()) != &process
         || kernel.scheduler().find_thread(process.pid(), thread.tid) != &thread
         || process.resources().personality != Personality::linux || thread.owner != process.pid()
-        || !thread.native_active || !thread.syscall_pending
-        || !kernel.scheduler().wait_snapshot(process, thread).live())
+        || !thread.native_active || !thread.syscall_pending)
     {
         return false;
     }
-    const auto object = pipe_read_object(process.pid(), thread.tid);
-    if (!object.pool)
+    const auto call = pipe_continuation(thread);
+    const auto object = call.object;
+    if (!object.pool || call.writing)
     {
         return false;
     }
@@ -1833,13 +1847,13 @@ bool private_pipe_write_signal_owned(
     if (kernel.scheduler().find(process.pid()) != &process
         || kernel.scheduler().find_thread(process.pid(), thread.tid) != &thread
         || process.resources().personality != Personality::linux || thread.owner != process.pid()
-        || !thread.native_active || !thread.syscall_pending
-        || !kernel.scheduler().wait_snapshot(process, thread).live())
+        || !thread.native_active || !thread.syscall_pending)
     {
         return false;
     }
-    const auto object = pipe_write_object(process.pid(), thread.tid);
-    if (!object.pool)
+    const auto call = pipe_continuation(thread);
+    const auto object = call.object;
+    if (!object.pool || !call.writing)
     {
         return false;
     }
@@ -1878,9 +1892,7 @@ bool private_pipe_write_signal_select(
     }
     const auto ready = kernel.scheduler().pipe_readiness(out.wait.pipe);
     // Sufficient space or a readerless pipe completes normally before delivery.
-    if (!ready || !ready.value().readers
-        || (ready.value().available
-            && (out.wait.count > sched::pipe_capacity || ready.value().available >= out.wait.count)))
+    if (!ready || !ready.value().readers || ready.value().available >= pipe_write_needed(kernel, out.wait))
     {
         return false;
     }
@@ -1913,6 +1925,56 @@ bool private_pipe_write_signal_select(
     return false;
 }
 } // namespace
+
+bool private_pipe_wait_admitted(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    bool writing
+)
+{
+    if (writing)
+    {
+        PrivatePipeWriteSignal selected;
+        return private_pipe_write_signal_owned(kernel, process, thread, selected);
+    }
+    PrivatePipeSignal selected;
+    return private_pipe_signal_owned(kernel, process, thread, selected);
+}
+
+// Keep selection, publication and handler setup under one signal gate.
+// Default actions can stop or finish the process and need the locked path.
+PipeSignalResume private_resume_pipe_signal(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool writing
+)
+{
+    const SignalHold signals;
+    if (process.resources().personality != Personality::linux)
+    {
+        return PipeSignalResume::proceed;
+    }
+    auto queue = private_signal_pending(kernel, process, thread);
+    PrivateSignalView::Delivery next;
+    if (!queue || !queue.peek(thread.native_signal_mask, next))
+    {
+        return PipeSignalResume::proceed;
+    }
+    const auto* actions = private_signal_table(kernel, process.pid());
+    const auto* action = actions ? actions->find(next.info.signal) : nullptr;
+    if (!action || action->handler == sched::SignalAction::default_handler
+        || action->handler == sched::SignalAction::ignored_handler)
+    {
+        return PipeSignalResume::locked;
+    }
+    const bool interrupted = writing ? private_pipe_write_signal_complete(kernel, process, thread)
+                                     : private_pipe_signal_complete(kernel, process, thread);
+    return runtime_failure.ok() && (!interrupted || private_signal_deliver(kernel, process, thread, true))
+               ? PipeSignalResume::proceed
+               : PipeSignalResume::stay;
+}
 
 bool private_pipe_write_signal_ready(
     Kernel& kernel,
@@ -3755,14 +3817,7 @@ PrivateTimerSend private_timer_signal(
 // pick, since the exit's teardown still needs the kernel lock.
 void private_signal_frame_fault(Kernel& kernel, sched::ProcessId pid)
 {
-    if (!smp::in_kernel_free())
-    {
-        finish(kernel, pid, 0, 11);
-    }
-    else
-    {
-        request_group_exit(kernel, pid, {0, 11});
-    }
+    signal_delivery_exit(kernel, pid, 11, smp::in_kernel_free());
 }
 
 bool private_signal_call(
@@ -4247,7 +4302,7 @@ void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sch
     {
         return;
     }
-    // A free call owes the signal, and its step queues it under the lock once
+    // A free call owes the signal, and its step queues it under the signal gate once
     // the call returned, before the thread leaves its CPU (WP7a). The owed
     // record is this CPU's word, not signal state: a free TCP write gets here
     // holding the network gate (13), above the signal gate (12), which it

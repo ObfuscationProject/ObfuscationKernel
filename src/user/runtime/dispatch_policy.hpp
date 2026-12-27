@@ -18,8 +18,9 @@
 // Unlocked since WP7a: every row of the I/O families (fd, vfs, pipe, unix,
 // tty, net, poll) and getrandom. The runtime's route still sends a call to
 // the lock (a bail-out) where its handler is not lock-safe yet: a caller
-// with sibling threads, a call in progress, a signal mask for a wait (see
-// SMP_SCALING_WP7A.md).
+// with sibling threads, a signal mask for a wait or most continuations.
+// Pipe and UNIX stream transfers can resume from the owner's retained pin.
+// Ordinary console output also runs free.
 //
 // Unlocked since WP7b: the process family's lineage reads (getppid, getpgid,
 // getpgrp, getsid: under the task table), the caller's own ids (getuid,

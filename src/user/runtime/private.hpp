@@ -631,7 +631,7 @@ constexpr usize poll_object_pages =
 using PollObjects = memory::ObjectPool<PollWait, NativePagePool, poll_object_pages>;
 extern PollObjects poll_objects;
 
-// One wait index entry (poll, pipe, PTY, child and UDP waits): identities
+// One wait index entry (poll, PTY, child and UDP waits): identities
 // only, the records live in owned pages. Since WP7a a free call arms its wait
 // without the kernel lock, so the entry is its thread's entry-stack lease
 // slot (lease_wait_slot), written only by its owner or its quiescer; other
@@ -805,6 +805,7 @@ std::optional<i64> resume_lock(
 // descriptor number is only a name in a mutable shared table, not ownership.
 struct PipeReadWait
 {
+    usize slot{};
     sched::ProcessId pid{};
     sched::ThreadId tid{};
     sched::WaitTicket ticket{};
@@ -824,7 +825,27 @@ constexpr usize pipe_read_object_pages =
     (pipe_read_capacity + PipeReadObjectsLayout::slots_per_page - 1) / PipeReadObjectsLayout::slots_per_page;
 using PipeReadObjects = memory::ObjectPool<PipeReadWait, NativePagePool, pipe_read_object_pages>;
 extern PipeReadObjects pipe_read_objects;
-extern std::array<PollWaitIndex, pipe_read_capacity> pipe_read_waits;
+
+// A waker sees only the scheduler ticket. The running owner or its
+// quiescer alone follows this handle into the mutable request.
+struct PipeContinuation
+{
+    memory::ObjectHandle object{};
+    sched::WaitTicket ticket{};
+    u16 pipe{};
+    bool writing{}, stream{};
+};
+
+struct PipeSlot
+{
+    using Lock = smp::FineLock<smp::LockRank::wait_hash>;
+    Lock lock{};
+    std::atomic<u32> pid{};
+    PipeContinuation call{};
+};
+
+extern std::array<PipeSlot, pipe_read_capacity> pipe_slots;
+PipeContinuation pipe_continuation(const sched::ThreadControlBlock& thread);
 
 // Writes retain the copied request and original open description across waits.
 // A revoked restart permit cannot turn a partial write into a fresh call.
@@ -845,6 +866,7 @@ struct IoOwner
 
 struct PipeWriteWait : IoOwner
 {
+    usize slot{};
     sched::ProcessId pid{};
     sched::ThreadId tid{};
     sched::WaitTicket ticket{};
@@ -866,7 +888,7 @@ constexpr usize pipe_write_object_pages =
     (pipe_write_capacity + PipeWriteObjectsLayout::slots_per_page - 1) / PipeWriteObjectsLayout::slots_per_page;
 using PipeWriteObjects = memory::ObjectPool<PipeWriteWait, NativePagePool, pipe_write_object_pages>;
 extern PipeWriteObjects pipe_write_objects;
-extern std::array<PollWaitIndex, pipe_write_capacity> pipe_write_waits;
+static_assert(pipe_write_capacity == pipe_read_capacity);
 
 struct PtyWait : IoOwner
 {
@@ -1152,8 +1174,9 @@ void cancel_pipe_read(
     std::string_view outcome = "cancelled",
     i64 result = -125
 );
-void cancel_pipe_read(Kernel& kernel, sched::ProcessId pid);
+void cancel_pipe_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 void prune_pipe_reads(Kernel& kernel);
+void prune_pipe_waits(Kernel& kernel);
 i64 resume_pipe_read(Kernel& kernel, sched::ProcessControlBlock& process, memory::ObjectHandle object, bool& complete);
 i64 begin_pipe_read(
     Kernel& kernel,
@@ -1169,7 +1192,7 @@ i64 begin_pipe_read(
 
 // Signal policy uses the ordinary serialized native signal service.
 // The SIGPIPE a free call owes its own thread (queue_pipe_sigpipe), per CPU;
-// the step takes it once the call returned and queues it under the lock.
+// the step takes it once the call returned and queues it under the signal gate.
 inline constinit std::array<std::atomic<u32>, smp::max_cpus> free_sigpipes{};
 
 inline void owe_free_sigpipe(sched::ThreadId tid)
@@ -1193,7 +1216,7 @@ void cancel_pipe_write(
     std::string_view outcome = "cancelled",
     i64 result = -125
 );
-void cancel_pipe_write(Kernel& kernel, sched::ProcessId pid);
+usize pipe_write_needed(Kernel& kernel, const PipeWriteWait& wait);
 void prune_pipe_writes(Kernel& kernel);
 i64 pipe_write_terminal_result(const PipeWriteWait& wait, i64 failure);
 i64 resume_pipe_write(Kernel& kernel, sched::ProcessControlBlock& process, memory::ObjectHandle object, bool& complete);
@@ -1640,7 +1663,12 @@ void private_signal_exec(
     PrivateSignalQueue* previous,
     sched::SignalAltstack old_stack
 );
-bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
+bool private_signal_deliver(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool defer_exit = false
+);
 bool private_sleep_signal_ready(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
@@ -1650,6 +1678,25 @@ bool private_sleep_signal_complete(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread
+);
+
+bool private_pipe_wait_admitted(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    bool writing
+);
+enum class PipeSignalResume : u8
+{
+    proceed,
+    stay,
+    locked
+};
+PipeSignalResume private_resume_pipe_signal(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool writing
 );
 
 bool private_pipe_signal_ready(

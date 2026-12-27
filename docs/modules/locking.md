@@ -75,7 +75,7 @@ has them all.
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Native modules' RCU grace-period state and callback lists (`module-services.md`) |
-| 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
+| 50 | `wait_hash` | A | 64 buckets and one lock per entry stack slot | Pipe continuation publication (separate from the buckets), wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
 | 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity, CPU residency, user time and reaped child totals |
 | 53 | `module_wait` | A (word lock) | per object | A module wait queue, completion or mutex |
@@ -143,6 +143,20 @@ under construction and records its class at park. `probe_wait` checks the
 ticket and chooses the current placement under the same task lock. It queues
 a parked waiter or leaves the probe for the armed owner's `put_prev` and
 kicks a remote owner after unlocking.
+
+**Pipe and UNIX stream waits.** Each entry stack slot publishes a handle,
+direction, channel and ticket together. The atomic pid is a scan hint.
+Only the owner or its quiescer uses the mutable request, original description
+pin and restart binding. A waker needs only the scheduler ticket. The signal
+audit uses the recorded class. The owner checks readiness and the origin
+under the signal gate before interrupting a call.
+
+CPU 0 prunes before taking the BKL. It takes `task_table`, the publication
+lock and one `task` snapshot in that order. A different live owner may be
+rearming and keeps its record. Exit and exec detach quiesced owners by
+identity. The publication lock never nests with a wait bucket. Detach
+precedes ticket completion, dropping the pin and freeing the object, all
+outside the scan locks.
 
 **Signal interruption.** Under the waiter's `task` lock, `signal_wait`
 checks the ticket and either wins, observes a completed matching ticket,
@@ -312,7 +326,9 @@ So does every syscall whose `bkl_required` row is `unlocked`
    - a descriptor that is not a concurrent-I/O regular file for `file_io`;
    - a caller with sibling threads for the I/O families and for mm changes;
    - a file mapping;
-   - a call in progress or a console descriptor;
+   - a call in progress outside the retained pipe and UNIX stream path,
+     console operations other than ordinary write and writev, or a
+     background terminal call requiring job control;
    - a display, input or seat descriptor (seat0's lease, buffers, present
      and input queues are BKL state; `docs/modules/display-input.md`);
      a module file never bails out (`module-files.md`);
@@ -378,5 +394,6 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | `scripts/test_ext4_gate_concurrency.py` | Provider gates under host-thread races |
 | `scripts/test_linux_file_io_equivalence.py` | Free and BKL file paths on ten profiles, plus hosted races over offsets, descriptor replacement, append and status flags |
 | `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |
+| `scripts/test_native_pipe_signal.py` | Pipe and UNIX stream owner, waker, signal, timeout, teardown and prune races, plus ordinary console output |
 | `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls |
 | `scripts/test_static_dispatch.py` | The `bkl_required` rows on all ten profiles |

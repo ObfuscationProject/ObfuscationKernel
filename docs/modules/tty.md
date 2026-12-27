@@ -41,11 +41,15 @@ Current behaviour:
 
 Scope. Terminal state (the PTY transport, every terminal, console input and
 the terminal namespace) is under the `tty` lock ([locking](locking.md)).
-Since smp-scaling WP7a terminal reads, writes and ioctls of a single-threaded
-caller run without the kernel lock; a background-terminal signal, another
-process's terminal association, a console descriptor and a call in progress
-(a PTY wait's resume) go to the kernel lock, and setsid and setpgid still
-dispatch under it. Hosted model and runtime runners are model/hosted evidence; debug
+Ordinary console write and writev by single-threaded callers run without
+the kernel lock. The writer samples TOSTOP under `tty` before the job check
+and copies user bytes outside the lock. Echo and output processing use
+`tty`, and the console lock serializes emission. A background job-control
+signal retries under the kernel lock before output. Console input and
+control, another process's terminal association, PTY wait resumes, setsid
+and setpgid still use the kernel lock.
+
+Hosted model and runtime runners are model/hosted evidence; debug
 test points are models booted in QEMU; only the ObfuscationOS guest probes
 (`TTY_DEVPTS_*`, the login and oksh lanes) are guest execution. The contract
 makes no SMP, physical-hardware or process-isolation claim.

@@ -207,7 +207,13 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 runtime_failure = saved.status();
                 return error(saved.status());
             }
-            if (caller->wait_registration.ticket() == saved.value()->ticket)
+            if (kernel.scheduler().observe_wait(
+                    *process,
+                    *caller,
+                    saved.value()->ticket,
+                    sched::ThreadWaitReason::pipe_read,
+                    saved.value()->pipe
+                ))
             {
                 return resume_pipe_read(kernel, *process, object, complete);
             }
@@ -828,20 +834,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                     cancel_poll(kernel, entry.object);
                 }
             }
-            for (const auto& entry : pipe_read_waits)
-            {
-                if (entry.pid == pid && entry.tid == calling_tid)
-                {
-                    cancel_pipe_read(kernel, entry.object);
-                }
-            }
-            for (const auto& entry : pipe_write_waits)
-            {
-                if (entry.pid == pid && entry.tid == calling_tid)
-                {
-                    cancel_pipe_write(kernel, entry.object);
-                }
-            }
+            cancel_pipe_waits(kernel, pid, calling_tid);
             cancel_lock_waits(kernel, pid, calling_tid);
             cancel_pty_waits(kernel, pid, calling_tid);
             for (const auto& entry : child_waits)
@@ -1908,7 +1901,15 @@ usize audit_signal_probes([[maybe_unused]] Kernel& kernel, [[maybe_unused]] u64 
             {
                 continue;
             }
-            if (private_wait_signal_ready(kernel, candidate, thread, now) && kernel.scheduler().probe_wait(wait.ticket))
+            // A pipe owner may resume on another CPU during the audit.
+            const bool pipe =
+                wait.reason == sched::ThreadWaitReason::pipe_read || wait.reason == sched::ThreadWaitReason::pipe_write;
+            u32 signal{};
+            sched::SignalAction action{};
+            const bool ready = pipe ? wait.wait_class == sched::WaitClass::interruptible
+                                          && private_signal_interrupting(kernel, candidate, thread, signal, action)
+                                    : private_wait_signal_ready(kernel, candidate, thread, now);
+            if (ready && kernel.scheduler().probe_wait(wait.ticket))
             {
                 smp::count_check(smp::KernelCheck::audit_repairs, "audit: interrupted wait without a probe");
                 ++repairs;
@@ -1944,8 +1945,24 @@ using StepLock = BasicStepLock<ServingAcquire>;
 // False when the runtime stopped.
 bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
 {
-    const bool due = cpu == 0 || kernel.scheduler().earliest_deadline() <= now;
-    if (!due)
+    auto& scheduler = kernel.scheduler();
+    if (cpu == 0)
+    {
+        prune_pipe_waits(kernel);
+    }
+    if (!lock.held() && scheduler.earliest_deadline() <= now)
+    {
+        // Expire thread tickets even while another CPU holds the BKL.
+        // Zero stays due even for a timer service with an earlier clock sample.
+        const SignalHold signals;
+        std::array<u16, sched::max_processes> processes{};
+        const auto due = scheduler.expire_deadlines(now, processes);
+        for (usize i = 0; i < due; ++i)
+        {
+            scheduler.set_process_deadline(processes[i], 0);
+        }
+    }
+    if (cpu != 0 && scheduler.earliest_deadline() > now)
     {
         return true;
     }
@@ -2024,8 +2041,6 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
             return false;
         }
     }
-    prune_pipe_reads(kernel);
-    prune_pipe_writes(kernel);
     prune_pty_waits(kernel);
     prune_child_waits(kernel);
     prune_poll_waits(kernel);
@@ -2093,9 +2108,7 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
 // records whether a signal can interrupt its wait (its interruptible class,
 // read from its own wait objects while it still owns them), and is probed
 // when a pending signal already interrupts it; put_prev then queues it. A
-// futex or sleep wait armed without the kernel lock reads only its own
-// records; any other wait, or a signal the lock-free hint may see pending,
-// takes the lock.
+// pipe, futex or sleep waiter can classify its own records without the BKL.
 void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& lock, [[maybe_unused]] smp::CpuId cpu)
 {
 #if defined(OK_STEP_SIGNALS)
@@ -2113,6 +2126,21 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
     }
     if (!lock.held())
     {
+        if (const auto call = pipe_continuation(thread); call.object.pool)
+        {
+            const bool admitted = private_pipe_wait_admitted(kernel, process, thread, call.writing);
+            bool pending = false;
+            if (admitted && private_signal_maybe_pending(kernel, process, thread))
+            {
+                const SignalHold signals;
+                u32 signal{};
+                sched::SignalAction action{};
+                pending = private_signal_interrupting(kernel, process, thread, signal, action);
+            }
+            kernel.scheduler()
+                .settle_park(cpu, admitted ? sched::WaitClass::interruptible : sched::WaitClass::none, pending);
+            return;
+        }
         if (const auto admitted = private_free_wait_admitted(kernel, process, thread);
             admitted && (!*admitted || !private_signal_maybe_pending(kernel, process, thread)))
         {
@@ -2176,9 +2204,9 @@ struct SyscallRoute
     std::optional<smp::FreeSyscall> named{};
     i32 fd{-1};
     std::optional<sched::PinnedDescription> pinned{};
-    // The descriptor names the console or a seat0 node (route_io keeps it
-    // under the lock).
+    // Console lease or desktop state still needs the lock.
     bool console{};
+    PipeContinuation continuation{};
 };
 
 // What a descriptor names, for a call of the file_io rows: free on a regular
@@ -2230,12 +2258,12 @@ void route_descriptor(Kernel& kernel, sched::ProcessControlBlock& process, i32 f
         route.free = true;
         return;
     }
-    if (description->unix_endpoint)
+    if (description->unix_endpoint || description->unix_write_pipe != sched::invalid_description)
     {
         route.family = F::unix_socket;
         return;
     }
-    if (description->pipe != sched::invalid_description || description->unix_write_pipe != sched::invalid_description)
+    if (description->pipe != sched::invalid_description)
     {
         route.family = F::pipe;
         return;
@@ -2243,7 +2271,8 @@ void route_descriptor(Kernel& kernel, sched::ProcessControlBlock& process, i32 f
     if (description->pty_endpoint || description->console || description->input_console)
     {
         route.family = F::tty;
-        route.console = description->console || description->input_console;
+        route.console = (description->console || description->input_console)
+                        && !(description->console && description->writable && route.named == smp::FreeSyscall::write);
         return;
     }
     if (description->native_udp_handle || description->native_tcp_handle)
@@ -2317,17 +2346,14 @@ void route_space(const sched::ProcessControlBlock& process, SyscallRoute& route)
            || family == F::net || family == F::poll;
 }
 
-// Whether the thread owns the state of a call in progress (a wait object, a
-// console wait epoch): such a call resumes under the kernel lock, and a new
-// trap beside it (never expected) takes the lock too.
+// A fresh trap must not displace an existing continuation.
 bool owns_call_state(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
 {
     const auto pid = process.pid();
     const auto tid = thread.tid;
-    return thread.console_wait_epoch || pipe_read_object(pid, tid).pool || pipe_write_object(pid, tid).pool
-           || pty_wait_object(pid, tid).pool || poll_object(pid, tid).pool || child_wait_object(pid, tid).pool
-           || native_udp_receive_object(pid, tid).pool || linux_udp_receive_object(pid, tid).pool
-           || syscall_origins.has_tcp_immediate(thread)
+    return thread.console_wait_epoch || pipe_continuation(thread).object.pool || pty_wait_object(pid, tid).pool
+           || poll_object(pid, tid).pool || child_wait_object(pid, tid).pool || native_udp_receive_object(pid, tid).pool
+           || linux_udp_receive_object(pid, tid).pool || syscall_origins.has_tcp_immediate(thread)
            || vfs_continuations.pending(pid, tid) != decltype(vfs_continuations.pending(pid, tid)){};
 }
 
@@ -2419,16 +2445,21 @@ bool linux_wait_mask(const hw::UserFrame& frame, lu::Operation operation)
 // A newly trapped call of an I/O family (WP7a): free when its caller has no
 // sibling thread (the runtime's descriptor paths read the caller's slots
 // without a pin; only its own thread changes them) and no call state in
-// progress; every other call is a bail-out. Network calls bail out until
-// their services run under the network gate.
+// progress. A retained pipe request has its own dispatch below.
 //
-// The console stays under the lock (a bail-out): its lease checks read the
-// lease leader's process record. So do the display, input and seat nodes:
-// seat0's state is kernel lock state (docs/modules/display-input.md). `fd`:
+// Console input needs the lease leader. Ordinary output skips that check.
+// Display, input and seat nodes still use kernel lock state. `fd`:
 // a descriptor argument to check for them (fd-family calls name their
 // descriptor first). Only a caller without siblings reads the node: its
 // table cannot change meanwhile, and any other caller bails out anyway.
-void route_fd(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool vectored, SyscallRoute& route)
+void route_fd(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    i32 fd,
+    bool vectored,
+    bool output,
+    SyscallRoute& route
+)
 {
     if (process.live_count() != 1 || fd < 0 || fd >= static_cast<i32>(sched::max_process_fds))
     {
@@ -2446,9 +2477,10 @@ void route_fd(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool 
         open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
     }
     // Desktop descriptors (eventfd, epoll) stay under the lock as well.
-    route.console = open
-                    && (open->console || open->input_console || open->desktop
-                        || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none));
+    route.console =
+        open
+        && (((open->console || open->input_console) && !(output && open->console && open->writable)) || open->desktop
+            || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none));
 }
 
 void route_io(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread, SyscallRoute& route)
@@ -2586,7 +2618,14 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
             }
             if (route.family == smp::KernelFamily::fd)
             {
-                route_fd(kernel, process, fd, *operation == O::readv || *operation == O::writev, route);
+                route_fd(
+                    kernel,
+                    process,
+                    fd,
+                    *operation == O::readv || *operation == O::writev,
+                    *operation == O::writev,
+                    route
+                );
             }
             if (io_family(route.family) || *operation == O::getrandom)
             {
@@ -2702,7 +2741,14 @@ SyscallRoute route_native(Kernel& kernel, sched::ProcessControlBlock& process, c
             if (route.family == smp::KernelFamily::fd)
             {
                 const auto operation = static_cast<N>(call.number);
-                route_fd(kernel, process, fd, operation == N::readv || operation == N::writev, route);
+                route_fd(
+                    kernel,
+                    process,
+                    fd,
+                    operation == N::readv || operation == N::writev,
+                    operation == N::writev,
+                    route
+                );
             }
             if (io_family(route.family) || static_cast<N>(call.number) == N::getrandom)
             {
@@ -2772,8 +2818,7 @@ void refine_held_route(
         }
     }
     // The descriptor's own family counts as a bail-out when it is converted
-    // too (WP7a: a pipe or terminal call's continuation resumes its wait
-    // objects under the lock).
+    // too, including a continuation that needed the locked path.
     route.bail_out =
         bail_outs
         && (dispatch_policy::converted(route.family)
@@ -2885,6 +2930,11 @@ i64 free_call(
     constexpr auto profile = lu::configured_native_profile();
     const auto pid = process.pid();
     const bool linux = process.resources().personality == Personality::linux;
+    if (const auto& call = route.continuation; call.object.pool)
+    {
+        return call.writing ? resume_pipe_write(kernel, process, call.object, complete)
+                            : resume_pipe_read(kernel, process, call.object, complete);
+    }
     if (route.family == smp::KernelFamily::file_io)
     {
         return free_file_call<profile>(kernel, process, thread, route, linux, complete);
@@ -2961,7 +3011,8 @@ i64 free_call(
     if (linux)
     {
         const auto result = linux_bootstrap::dispatch<profile>(kernel, pid, thread.native_frame, complete, native);
-        if (!complete && (route.family == smp::KernelFamily::unix_socket || route.family == smp::KernelFamily::fd))
+        if (!complete && (route.family == smp::KernelFamily::unix_socket || route.family == smp::KernelFamily::fd)
+            && !pipe_continuation(thread).object.pool)
         {
             bind_descriptor_wait(kernel, process, thread);
         }
@@ -2970,11 +3021,8 @@ i64 free_call(
     return dispatch(kernel, pid, hw::syscall(thread.native_frame), complete, true);
 }
 
-// The picked thread's resume needs the kernel lock (WP6): a pending exit, a
-// probe, a kept trap, a pending syscall other than a finished futex or sleep
-// wait (whose owner settles it with its own records), or a signal the
-// lock-free hint may see queued (signal state changes under the lock until
-// WP7b).
+// A retained pipe call resumes from its pin, even after a readiness
+// wake that lost its data to another reader.
 bool resume_needs_lock(
     Kernel& kernel,
     const sched::SchedulerState::Picked& picked,
@@ -2982,11 +3030,16 @@ bool resume_needs_lock(
     const sched::ThreadControlBlock& thread
 )
 {
-    if (picked.probed || kernel.scheduler().exit_pending(process.pid()) || thread.syscall_deferred)
+    if (kernel.scheduler().exit_pending(process.pid()) || thread.syscall_deferred)
     {
         return true;
     }
-    if (thread.syscall_pending && !free_owned_wait(process, thread))
+    if (!dispatch_policy::bkl_dispatch_forced && thread.syscall_pending && process.live_count() == 1
+        && pipe_continuation(thread).object.pool)
+    {
+        return false;
+    }
+    if (picked.probed || (thread.syscall_pending && !free_owned_wait(process, thread)))
     {
         return true;
     }
@@ -3158,6 +3211,22 @@ bool step(Kernel& kernel)
         put_prev();
         return runtime_failure.ok();
     }
+#if defined(OK_STEP_SIGNALS)
+    if (!lock.held() && running->syscall_pending
+        && (picked->probed || private_signal_maybe_pending(kernel, *process, *running)))
+    {
+        const auto call = pipe_continuation(*running);
+        if (call.object.pool)
+        {
+            const auto resumed = private_resume_pipe_signal(kernel, *process, *running, call.writing);
+            if (resumed == PipeSignalResume::stay || (resumed == PipeSignalResume::locked && lock.take_for(chosen.pid)))
+            {
+                put_prev();
+                return runtime_failure.ok();
+            }
+        }
+    }
+#endif
     // The delivery point (spec 4.8): a pending exit (a kill, a fatal
     // decision) is applied by this thread of the group before anything
     // resumes; its lease is inactive and it holds no lock but the kernel's.
@@ -3542,8 +3611,7 @@ bool step(Kernel& kernel)
     if (!(owned_settled && !trapped_this_step) && running->native_active && running->syscall_pending)
     {
         // A newly trapped syscall of an unlocked row runs without the kernel
-        // lock (spec 1, 7); every other call, a continuation or a kept trap
-        // takes it, with the frozen check (spec 4.8).
+        // lock, as does a retained pipe call. Locked routes check for a freeze.
         constexpr auto profile = lu::configured_native_profile();
         const bool linux = process->resources().personality == Personality::linux;
         const bool fresh = trapped_this_step && !lock.held() && !linux_udp_delay_slot;
@@ -3553,6 +3621,17 @@ bool step(Kernel& kernel)
             {
                 return linux ? route_linux<profile>(kernel, *process, *running)
                              : route_native(kernel, *process, *running);
+            }
+            if (!lock.held() && !deferred_trap && !dispatch_policy::bkl_dispatch_forced)
+            {
+                if (const auto call = pipe_continuation(*running); call.object.pool)
+                {
+                    SyscallRoute resumed;
+                    resumed.free = true;
+                    resumed.family = call.stream ? smp::KernelFamily::unix_socket : smp::KernelFamily::pipe;
+                    resumed.continuation = call;
+                    return resumed;
+                }
             }
             SyscallRoute held;
             held.family = linux ? dispatch_policy::linux_number_family<profile>(
@@ -3571,7 +3650,7 @@ bool step(Kernel& kernel)
             put_prev();
             return runtime_failure.ok();
         }
-        if (!fresh)
+        if (!fresh && !route.free)
         {
             refine_held_route(
                 kernel,
@@ -3622,13 +3701,10 @@ bool step(Kernel& kernel)
                 static_cast<void>(take_free_sigpipe());
             }
         }
-        // A SIGPIPE the free call owes its thread is queued under the lock,
+        // Queue an owed SIGPIPE under the signal gate after dropping any network gate,
         // before the result is published (signal state, WP7b).
         if (const auto owed = route.free ? take_free_sigpipe() : 0)
         {
-            // Only pipe and socket calls owe one; neither holds the signal gate
-            // here, which ranks above the kernel lock.
-            lock.take();
             queue_pipe_sigpipe(kernel, *process, owed);
         }
         // The kernel lock ranks below the signal gate: a retried call gives the

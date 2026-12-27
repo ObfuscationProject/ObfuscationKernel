@@ -1665,12 +1665,9 @@ struct ExecRetirement
     ExecRetirement(const sched::ProcessControlBlock& process, sched::ThreadId invoking)
         : caller(invoking)
     {
-        for (const auto& thread : process.thread_records())
+        for (const auto& thread : process.live_threads())
         {
-            if (thread.state != sched::ProcessState::exited)
-            {
-                static_cast<void>(threads.push_back({thread.tid, thread.tls}));
-            }
+            static_cast<void>(threads.push_back({thread.tid, thread.tls}));
         }
     }
 

@@ -371,22 +371,21 @@ Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuI
     {
         return Status::not_found("thread retirement identity not found");
     }
-    if (process->state() == ProcessState::zombie || process->state() == ProcessState::exited
-        || thread->state == ProcessState::exited)
-    {
-        return Status::already_exists("thread is already retired");
-    }
-    if (thread_running_on_other_cpu(*thread, cpu))
-    {
-        return Status::busy("thread is owned by another CPU");
-    }
-    if (thread->entry_stack.pool || thread->kernel_stack_top)
-    {
-        return Status::busy("thread-owned kernel stack must be retired first");
-    }
     {
         auto& slot = task_slot(*process);
         TaskHold hold{slot};
+        if (process->departed() || thread->state == ProcessState::exited)
+        {
+            return Status::already_exists("thread is already retired");
+        }
+        if (thread_running_on_other_cpu(*thread, cpu))
+        {
+            return Status::busy("thread is owned by another CPU");
+        }
+        if (thread->entry_stack.pool || thread->kernel_stack_top)
+        {
+            return Status::busy("thread-owned kernel stack must be retired first");
+        }
         thread->wait_registration.cancel();
         thread->native_deadline.cancel();
         forget_wait_deadline_locked(process->thread_index(*thread));
@@ -2171,10 +2170,10 @@ void SchedulerState::release_process_slot(ProcessSlot& slot)
 
 void SchedulerState::free_thread_slot(ProcessControlBlock& process, ThreadControlBlock& thread)
 {
-    forget_queued(process, thread);
     store_thread_affinity(process, thread, cpu_affinity_any);
     if (!in_table(process))
     {
+        forget_queued(process, thread);
         thread = ThreadControlBlock{};
         return;
     }
@@ -2183,6 +2182,8 @@ void SchedulerState::free_thread_slot(ProcessControlBlock& process, ThreadContro
     // The placement mirrors follow the reset.
     auto& slot = task_slot(process);
     TaskHold hold{slot};
+    // A wake can queue the waiter until this reset takes the task lock.
+    forget_queued_locked(slot, thread);
     forget_wait_deadline_locked(process.thread_index(thread));
     thread = ThreadControlBlock{};
     set_on_cpu_locked(slot, thread, no_cpu);
@@ -2932,7 +2933,7 @@ Status SchedulerState::preflight_replace_image(ProcessId pid, const arch::CpuCon
     {
         return Status::busy("prepared UNIX receive must finish before exec");
     }
-    if (process->state() == ProcessState::zombie || process->state() == ProcessState::exited)
+    if (process->departed())
     {
         return Status::invalid_argument("cannot exec an exited process");
     }
@@ -3014,14 +3015,17 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
     }
     thread.context = context;
     thread.tls = {};
-    thread.native_deadline.cancel();
-    thread.wait_registration.cancel();
-    thread.console_wait_epoch = 0;
-    thread.wait_reason = ThreadWaitReason::none;
-    thread.wait_key = 0;
-    thread.probe = false;
-    thread.state = ProcessState::runnable;
-    thread.slot_state = ThreadSlotState::live;
+    const auto reset_wait = [&]
+    {
+        thread.native_deadline.cancel();
+        thread.wait_registration.cancel();
+        thread.console_wait_epoch = 0;
+        thread.wait_reason = ThreadWaitReason::none;
+        thread.wait_key = 0;
+        thread.probe = false;
+        thread.state = ProcessState::runnable;
+        thread.slot_state = ThreadSlotState::live;
+    };
     process->set_execution(
         context.mode == arch::PrivilegeMode::user ? ProcessExecution::user_process : ProcessExecution::kernel_thread
     );
@@ -3040,6 +3044,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         release_wait_links(*process, thread);
         auto& slot = task_slot(*process);
         TaskHold hold{slot};
+        reset_wait();
         forget_wait_deadline_locked(process->thread_index(thread));
         // The exec claim ends with its commit: no sibling is left to thaw.
         if (slot.transition == GroupTransition::exec)
@@ -3052,6 +3057,10 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         {
             placed = enqueue_locked(slot, thread);
         }
+    }
+    else
+    {
+        reset_wait();
     }
     notify_cpu(placed);
     if (!on_this_cpu || !in_table(*process))
@@ -3089,7 +3098,7 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
     {
         return Status::busy("prepared descriptor operation must finish before exit");
     }
-    if (process->state() == ProcessState::zombie || process->state() == ProcessState::exited)
+    if (process->departed())
     {
         return Status::already_exists("process has already exited");
     }

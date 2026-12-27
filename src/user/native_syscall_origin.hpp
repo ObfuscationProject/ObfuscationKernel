@@ -644,6 +644,7 @@ public:
         record.identity.lease = thread.entry_stack;
         record.identity.pid = thread.owner;
         record.identity.tid = thread.tid;
+        owners_[thread.entry_stack.slot].store(static_cast<u32>(thread.tid), std::memory_order_release);
         record.identity.image = image_sequence_.next();
         return Status::success();
     }
@@ -706,6 +707,7 @@ public:
             {
                 return Status::busy("syscall origin retirement has a live Linux UDP borrow");
             }
+            owners_[thread.entry_stack.slot].store(0, std::memory_order_release);
             *record = {};
         }
         return {};
@@ -720,6 +722,7 @@ public:
                 record->linux_udp_retire_pending = true;
                 return;
             }
+            owners_[thread.entry_stack.slot].store(0, std::memory_order_release);
             *record = {};
         }
     }
@@ -2220,8 +2223,15 @@ private:
     void retire_binding(sched::ProcessId pid, sched::ThreadId tid, const Binding& binding)
     {
         smp::check_owner_or_bkl(pid, tid, "SyscallOriginTable::retire_binding");
-        for (auto& record : records_)
+        // Never inspect another CPU's mutable bindings. Tids are unique
+        // across the lifetime of the table.
+        for (usize i = 0; i < capacity; ++i)
         {
+            if (owners_[i].load(std::memory_order_acquire) != tid)
+            {
+                continue;
+            }
+            auto& record = records_[i];
             if (record.kind == Kind::linux_restart && record.live && record.bound && record.identity.pid == pid
                 && record.identity.tid == tid && family_admits<Binding>(record.family)
                 && record.terminal == terminal_tag<Binding>() && bound_record<Binding>(record) == binding)
@@ -2583,6 +2593,7 @@ private:
             {
                 if (record.linux_udp_retire_pending)
                 {
+                    owners_[identity.lease.slot].store(0, std::memory_order_release);
                     record = {};
                 }
                 else if (record.linux_udp_revoke_pending)
@@ -2703,7 +2714,7 @@ private:
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
         const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
         if (!thread || !thread->syscall_pending || !description || !description->readable
-            || description->pipe != binding.pipe || !description->references)
+            || description->pipe != binding.pipe)
         {
             return false;
         }
@@ -2726,8 +2737,7 @@ private:
         if (!thread || !thread->syscall_pending || !description || !description->writable
             || (description->unix_write_pipe != sched::invalid_description ? description->unix_write_pipe
                                                                            : description->pipe)
-                   != binding.pipe
-            || !description->references)
+                   != binding.pipe)
         {
             return false;
         }
@@ -3104,6 +3114,7 @@ private:
     Pool* pool_{};
     BackendCapture legacy_capture_;
     std::array<Record, capacity> records_{};
+    std::array<std::atomic<u32>, capacity> owners_{};
     // Per-CPU tagged sequences (spec 4.14): the running CPU stages and
     // observes its own thread's records, so no CPU writes another's counter.
     smp::PerCpuSequence image_sequence_{}, capture_sequence_{};

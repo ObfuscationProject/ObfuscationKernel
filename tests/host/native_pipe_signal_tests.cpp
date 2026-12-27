@@ -4,6 +4,7 @@
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #include "native_clock_model.hpp"
 
+#include <barrier>
 #include <source_location>
 
 namespace
@@ -28,7 +29,7 @@ struct Group
     sched::ThreadId reader{};
 };
 
-Group create(Kernel& kernel)
+Group create(Kernel& kernel, bool single = false)
 {
     auto made = kernel.scheduler().create_user_process(
         "pipe-signal-model",
@@ -39,20 +40,25 @@ Group create(Kernel& kernel)
     p->resources().personality = sched::UserPersonality::linux;
     p->resources().native_space = {0x100000 + made.value() * 4096, static_cast<u32>(made.value() % 16), 1};
     CHECK(native::allocate(p->resources().native_pages, hw::user_begin, hw::page_read | hw::page_execute));
-    auto peer = kernel.scheduler().create_thread(p->pid(), p->leader().context);
-    CHECK(peer);
+    sched::ThreadId reader = p->pid();
+    if (!single)
+    {
+        auto peer = kernel.scheduler().create_thread(p->pid(), p->leader().context);
+        CHECK(peer);
+        reader = peer.value();
+    }
     for (auto& thread : p->thread_records())
     {
         CHECK(native::prepare_native_thread(thread));
         thread.native_active = true;
     }
-    p->leader().native_active = false;
+    p->leader().native_active = single;
     CHECK(kernel.scheduler().set_runnable(p->pid()));
     CHECK(kernel.scheduler().activate_thread(p->pid(), p->pid()));
     CHECK(kernel.posix().activate(p->pid()));
     native::runtime_kernel = &kernel;
     native::started = true;
-    return {p->pid(), peer.value()};
+    return {p->pid(), reader};
 }
 
 void leader(Kernel& kernel, Group group)
@@ -70,7 +76,7 @@ void retire(Kernel& kernel, Group group)
     expect(native::runtime_status().ok());
 }
 
-void arm(Kernel& kernel, Group group, i32 fd)
+void frame(Kernel& kernel, Group group, i32 fd)
 {
     auto* thread = kernel.scheduler().find_thread(group.pid, group.reader);
     auto& f = thread->native_frame;
@@ -89,6 +95,12 @@ void arm(Kernel& kernel, Group group, i32 fd)
     mock::memory[site - hw::user_begin] = std::byte{0x0f};
     mock::memory[site - hw::user_begin + 1] = std::byte{0x05};
     mock::entry_trap = {hw::TrapKind::syscall, 256};
+}
+
+void arm(Kernel& kernel, Group group, i32 fd)
+{
+    frame(kernel, group, fd);
+    auto* thread = kernel.scheduler().find_thread(group.pid, group.reader);
     expect(native::step(kernel));
     expect(thread->syscall_pending && thread->wait_reason == sched::ThreadWaitReason::pipe_read);
     expect(
@@ -282,6 +294,377 @@ void recipient_step(Kernel& kernel, unsigned mode)
         retire(kernel, group);
     }
 }
+#ifdef OK_HOSTED_LOCK_MODEL
+// CPU 1 skips the boot CPU's unrelated housekeeping. For a new trap the
+// hosted step takes one lock before mock entry. Count from entry onwards.
+uptr acquired{};
+
+void free_step(Kernel& kernel, bool trapping = false)
+{
+    const auto cpu = smp::current_cpu();
+    const auto bails = smp::free_cpus[cpu].bail_outs.load();
+    acquired = smp::bkl_cpus[cpu].acquired.load();
+    if (trapping)
+    {
+        mock::owned_hook = [](hw::AddressSpace&, hw::UserFrame&, const hw::KernelEntryStackView&)
+        { acquired = smp::bkl_cpus[smp::current_cpu()].acquired.load(); };
+    }
+    smp::arm_bkl_checks();
+    CHECK(native::step(kernel));
+    smp::bkl_checks_armed.store(false);
+    mock::owned_hook = nullptr;
+    CHECK(smp::bkl_cpus[cpu].acquired == acquired);
+    CHECK(smp::free_cpus[cpu].bail_outs == bails);
+    CHECK(!smp::kernel_cpus[cpu].bkl_asserts);
+}
+
+template <typename Owner, typename Peer>
+void race(Owner owner, Peer peer)
+{
+    std::barrier start(2);
+    std::thread other(
+        [&]
+        {
+            smp::ScopedHostedCpu cpu(0);
+            start.arrive_and_wait();
+            peer();
+        }
+    );
+    start.arrive_and_wait();
+    owner();
+    other.join();
+}
+
+enum class Event
+{
+    arm,
+    wake,
+    rearm,
+    timeout,
+    close,
+    broken,
+    signal,
+    restart,
+    signal_ready,
+    frame_fault,
+    stream_room,
+    vector,
+    socket
+};
+
+void transfer(Kernel& kernel, bool stream, bool writing, Event event)
+{
+    auto group = create(kernel, true);
+    auto& scheduler = kernel.scheduler();
+    auto& process = *scheduler.find(group.pid);
+    auto& thread = process.leader();
+    const auto pair = stream ? scheduler.create_unix_socketpair(process.resources()) : kernel.posix().pipe(0);
+    CHECK(pair);
+    const auto fd = pair.value()[writing];
+    const auto peer = pair.value()[!writing];
+    const auto description = process.fd_table().entry(fd)->description;
+    const auto* open = scheduler.open_description(description);
+    const auto pipe = stream && writing ? open->unix_write_pipe : open->pipe;
+    const bool partial = writing && (event == Event::restart || event == Event::close || event == Event::timeout);
+    if (writing && !partial)
+    {
+        std::array<std::byte, sched::pipe_capacity> bytes{};
+        CHECK(kernel.posix().write(fd, bytes));
+    }
+    frame(kernel, group, fd);
+    thread.native_frame.registers[14] = writing ? 1 : 0;
+    thread.native_frame.registers[11] = partial ? sched::pipe_capacity + 3 : 3;
+    if (event == Event::vector)
+    {
+        const native::PipeVector part{output + 64, 3};
+        std::memcpy(mock::memory.data() + output - hw::user_begin, &part, sizeof(part));
+        thread.native_frame.registers[14] = writing ? 20 : 19;
+        thread.native_frame.registers[11] = 1;
+    }
+    if (event == Event::socket)
+    {
+        thread.native_frame.registers[14] = writing ? 44 : 45;
+    }
+    CHECK(kernel.posix().activate(0));
+    const auto change = [&]
+    {
+        std::array<std::byte, 3> bytes{std::byte{'a'}};
+        if (event == Event::close || event == Event::broken)
+        {
+            CHECK(scheduler.close_descriptor(process.resources(), peer));
+        }
+        else if (writing)
+        {
+            CHECK(scheduler.read_pipe(pipe, {bytes.data(), event == Event::stream_room ? 1u : 3u}, true));
+        }
+        else
+        {
+            CHECK(scheduler.write_pipe(pipe, bytes, true));
+        }
+    };
+    const auto family = static_cast<usize>(
+        event == Event::vector ? smp::KernelFamily::fd
+        : stream               ? smp::KernelFamily::unix_socket
+                               : smp::KernelFamily::pipe
+    );
+    const auto before = smp::free_cpus[1].free_families[family].load();
+    if (event == Event::arm)
+    {
+        race([&] { free_step(kernel, true); }, change);
+    }
+    else
+    {
+        free_step(kernel, true);
+    }
+    CHECK(smp::free_cpus[1].free_families[family] == before + 1);
+    const auto call = native::pipe_continuation(thread);
+    mock::entry_trap = {hw::TrapKind::timer};
+    if (event != Event::arm)
+    {
+        CHECK(call.object.pool && call.writing == writing && call.stream == stream);
+        const auto wait = scheduler.wait_snapshot(process, thread);
+        CHECK(wait.view == sched::SchedulerState::WaitView::parked && wait.ticket == call.ticket);
+        CHECK(wait.wait_class == sched::WaitClass::interruptible);
+        CHECK(open->references == 2);
+        if (event == Event::rearm)
+        {
+            CHECK(scheduler.complete_wait(call.ticket, sched::WaitCompletion::ready));
+            race([&] { free_step(kernel); }, [&] { native::prune_pipe_waits(kernel); });
+            const auto next = native::pipe_continuation(thread);
+            CHECK(next.object == call.object && next.ticket.generation > call.ticket.generation);
+            CHECK(!scheduler.complete_wait(call.ticket, sched::WaitCompletion::timeout));
+        }
+        if (event == Event::timeout)
+        {
+            CHECK(scheduler.arm_wait_deadline(call.ticket, mock::now + 1));
+            ++mock::now;
+            if (stream)
+            {
+                // A due process timer must survive a failed housekeeping turn.
+                const auto slot = process.process_slot();
+                scheduler.set_process_deadline(slot, mock::now);
+                std::barrier rendezvous(2);
+                race(
+                    [&]
+                    {
+                        rendezvous.arrive_and_wait();
+                        native::StepLock lock;
+                        CHECK(native::housekeeping(kernel, lock, 1, mock::now) && !lock.held());
+                        rendezvous.arrive_and_wait();
+                    },
+                    [&]
+                    {
+                        const smp::BklGuard guard;
+                        rendezvous.arrive_and_wait();
+                        rendezvous.arrive_and_wait();
+                    }
+                );
+                CHECK(scheduler.wait_snapshot(process, thread).completion == sched::WaitCompletion::timeout);
+                CHECK(scheduler.earliest_deadline() == 0);
+                scheduler.set_process_deadline(slot, sched::DeadlineHeap<sched::deadline_keys>::never);
+            }
+        }
+        else if (
+            event == Event::signal || event == Event::restart || event == Event::signal_ready
+            || event == Event::stream_room || event == Event::frame_fault
+        )
+        {
+            const native::SignalHold signals;
+            caught(kernel, group, event == Event::restart);
+            enqueue(kernel, group);
+            if (event == Event::frame_fault)
+            {
+                mock::partial_output = 1;
+            }
+            if (event == Event::stream_room)
+            {
+                change();
+                CHECK(!native::private_pipe_write_signal_ready(kernel, process, thread));
+            }
+        }
+        else
+        {
+            race([&] { native::prune_pipe_waits(kernel); }, change);
+        }
+    }
+    if (event == Event::signal_ready)
+    {
+        race([&] { free_step(kernel); }, change);
+    }
+    else if (thread.syscall_pending)
+    {
+        race([&] { free_step(kernel); }, [&] { native::prune_pipe_waits(kernel); });
+    }
+    if (event == Event::stream_room)
+    {
+        CHECK(native::pipe_continuation(thread).ticket != call.ticket);
+        free_step(kernel);
+    }
+    CHECK(!native::pipe_continuation(thread).object.pool && !thread.syscall_pending);
+    CHECK(open->references == 1);
+    if (event == Event::frame_fault)
+    {
+        mock::partial_output = 0;
+        const auto exit = scheduler.pending_exit(group.pid);
+        CHECK(exit && exit->signal == 11);
+        CHECK(native::step(kernel));
+        CHECK(scheduler.reap_orphans());
+        CHECK(!scheduler.find(group.pid));
+        return;
+    }
+    const auto ready = scheduler.pipe_readiness(pipe);
+    CHECK(ready);
+    if (thread.native_frame.pc == handler)
+    {
+        CHECK(
+            event == Event::signal || event == Event::restart || event == Event::signal_ready
+            || event == Event::stream_room
+        );
+        using F = native::X86SignalFrame;
+        std::array<std::byte, F::prefix_bytes> saved{};
+        CHECK(hw::copy_from_user(process.resources().native_space, saved.data(), thread.native_frame.sp, saved.size()));
+        const bool restart = event == Event::restart && !partial;
+        CHECK(F::get(saved, F::context_offset + 128, 8) == (restart ? site : site + 2));
+        CHECK(
+            F::get(saved, F::context_offset + 104, 8)
+            == (partial                       ? sched::pipe_capacity
+                : restart                     ? 0
+                : event == Event::stream_room ? 1
+                                              : static_cast<u64>(-4))
+        );
+        if (event == Event::signal_ready)
+        {
+            CHECK(ready.value().buffered == (writing ? sched::pipe_capacity - 3 : 3));
+        }
+    }
+    else
+    {
+        CHECK(event != Event::signal && event != Event::restart && event != Event::stream_room);
+        const i64 expected = partial                   ? static_cast<i64>(sched::pipe_capacity)
+                             : event == Event::timeout ? -11
+                             : event == Event::close   ? 0
+                             : event == Event::broken  ? -32
+                                                       : 3;
+        CHECK(static_cast<i64>(thread.native_frame.registers[14]) == expected);
+        if (expected == 3)
+        {
+            CHECK(ready.value().buffered == (writing ? sched::pipe_capacity : 0));
+        }
+    }
+    CHECK(!native::pipe_write_objects.accounting().live_objects);
+    retire(kernel, group);
+}
+
+void retire_race(Kernel& kernel, bool exec)
+{
+    auto group = create(kernel);
+    auto& scheduler = kernel.scheduler();
+    auto& process = *scheduler.find(group.pid);
+    const auto pair = kernel.posix().pipe(0);
+    CHECK(pair);
+    arm(kernel, group, pair.value()[0]);
+    const auto call = native::pipe_continuation(*scheduler.find_thread(group.pid, group.reader));
+    leader(kernel, group);
+    CHECK(kernel.posix().close(pair.value()[0]));
+    race(
+        [&]
+        {
+            const smp::BklGuard guard;
+            if (exec)
+            {
+                native::ExecRetirement retirement{process, group.pid};
+                const auto replaced = native::replace_entry_stacks(
+                    native::entry_stacks,
+                    process,
+                    [&] { return kernel.posix().exec(group.pid, process.leader().context, process.resources().memory); }
+                );
+                CHECK(replaced && replaced.committed);
+                retirement.consume(kernel, process);
+            }
+            else
+            {
+                CHECK(native::retire_native_thread(*scheduler.find_thread(group.pid, group.reader)));
+                CHECK(scheduler.exit_thread(group.pid, group.reader));
+            }
+        },
+        [&]
+        {
+            static_cast<void>(scheduler.complete_wait(call.ticket, sched::WaitCompletion::ready));
+            native::prune_pipe_waits(kernel);
+        }
+    );
+    native::prune_pipe_waits(kernel);
+    CHECK(scheduler.run_queue(0).empty() && scheduler.run_queue(1).empty());
+    CHECK(!native::pipe_read_objects.resolve(call.object));
+    CHECK(!scheduler.complete_wait(call.ticket, sched::WaitCompletion::ready));
+    retire(kernel, group);
+}
+
+void free_pipe_races(Kernel& kernel)
+{
+    CHECK(kernel.scheduler().configure_cpus(2));
+    CHECK(kernel.scheduler().set_online_cpus(3));
+    smp::ScopedHostedCpu cpu(1);
+    smp::runs_thread = [](u64 pid, u64 tid) noexcept
+    {
+        const auto& slot = native::runtime_kernel->scheduler().cpu_slot(smp::current_cpu());
+        return slot.pid == pid && slot.tid == tid;
+    };
+    for (bool vector : {false, true})
+    {
+        auto group = create(kernel, true);
+        frame(kernel, group, 1);
+        auto& thread = kernel.scheduler().find(group.pid)->leader();
+        const native::PipeVector part{output + 64, 3};
+        std::memcpy(mock::memory.data() + output - hw::user_begin, &part, sizeof(part));
+        thread.native_frame.registers[14] = vector ? 20 : 1;
+        thread.native_frame.registers[11] = vector ? 1 : 3;
+        CHECK(kernel.posix().activate(0));
+        free_step(kernel, true);
+        CHECK(thread.native_frame.registers[14] == 3);
+        retire(kernel, group);
+    }
+    for (usize round = 0; round < 4; ++round)
+    {
+        for (bool stream : {false, true})
+        {
+            transfer(kernel, stream, true, Event::broken);
+            for (bool writing : {false, true})
+            {
+                for (auto event :
+                     {Event::arm,
+                      Event::wake,
+                      Event::vector,
+                      Event::rearm,
+                      Event::timeout,
+                      Event::close,
+                      Event::signal,
+                      Event::restart,
+                      Event::signal_ready})
+                {
+                    transfer(kernel, stream, writing, event);
+                }
+            }
+        }
+        transfer(kernel, false, false, Event::frame_fault);
+        transfer(kernel, true, true, Event::stream_room);
+        transfer(kernel, true, true, Event::socket);
+        transfer(kernel, true, false, Event::socket);
+        retire_race(kernel, false);
+        retire_race(kernel, true);
+    }
+    for (smp::CpuId id : {0, 1})
+    {
+        CHECK(!smp::lock_violation_count(id));
+        CHECK(!smp::kernel_cpus[id].bkl_asserts);
+    }
+    for (usize i = 0; i < smp::kernel_check_count; ++i)
+    {
+        CHECK(!smp::check_total(static_cast<smp::KernelCheck>(i)));
+    }
+    std::printf("PIPE_WAIT_RACES_PASS scope=model guest=0 hardware_smp=0\n");
+}
+#endif
 } // namespace
 
 int main()
@@ -306,6 +689,9 @@ int main()
     {
         recipient_step(kernel, mode);
     }
+#ifdef OK_HOSTED_LOCK_MODEL
+    free_pipe_races(kernel);
+#endif
     expect(native::entry_stacks.accounting().leased_slots == 0);
     std::printf("PIPE_SIGNAL_MODEL_PASS hosted=1 native=0 checks=%zu\n", checks);
 }
