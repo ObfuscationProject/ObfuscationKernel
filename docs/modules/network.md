@@ -126,6 +126,9 @@ Layers:
   refill. Otherwise reads can wait for the next ACK or half a buffer of
   new space. Every ACK carries the current free space. Only a successful
   submission advances the advertised edge and cancels the delay.
+  In a receive batch, targeted replies leave the last credit and packet
+  attempt for interface controls, resolved frames and round-robin TCP.
+  Neither a targeted reply nor loopback moves the Ethernet TCP cursor.
   All transmissions depend on credit. Attempts at the same millisecond
   reuse the connection's timer decisions.
 - TCP releases an implicit binding if listen or connect fails before

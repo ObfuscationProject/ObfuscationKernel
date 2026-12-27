@@ -1258,9 +1258,10 @@ private:
         {
             return std::optional<EndpointPacket>{};
         }
+        auto& cursor = local.value_or(false) ? local_round_robin_ : round_robin_;
         for (usize checked = 0; checked < (reply ? 1 : Connections); ++checked)
         {
-            const usize i = reply ? *reply : (round_robin_ + checked) % Connections;
+            const usize i = reply ? *reply : (cursor + checked) % Connections;
             auto& slot = connections_[i];
             if (!slot.used || slot.terminal || (local && slot.core->peer().address.loopback() != *local)
                 || !ensure_connection(i))
@@ -1279,7 +1280,10 @@ private:
             }
             ticket_ = {identity_, slot.generation, ++transmit_serial_, prepared.value()->token, static_cast<u32>(i)};
             pending_ = true;
-            round_robin_ = (i + 1) % Connections;
+            if (!reply)
+            {
+                cursor = static_cast<u16>((i + 1) % Connections);
+            }
             if (changed(before, slot.core->snapshot()))
             {
                 bump(slot);
@@ -1846,7 +1850,8 @@ private:
     std::array<u32, (Connections + Listeners + 31) / 32> changes_{};
     std::optional<u64> timed_{};
     u64 now_{}, transmit_serial_{}, accept_serial_{}, accept_operation_serial_{};
-    usize round_robin_{}, local_count_{}, connection_count_{}, accept_holds_{};
+    u16 round_robin_{}, local_round_robin_{};
+    usize local_count_{}, connection_count_{}, accept_holds_{};
     TransmitTicket ticket_{};
     bool pending_{}, retired_{}, callback_{}, changed_{};
 };

@@ -236,8 +236,8 @@ public:
                 {
                     add(tcp_received_);
                 }
-                // Preserve duplicate and every-second ACKs inside an RX batch.
-                if (accepted && accepted.value().reply && remaining && credit_)
+                // Leave one turn for controls, held frames and round-robin TCP.
+                if (accepted && accepted.value().reply && remaining > 1 && credit_ > 1)
                 {
                     if (auto sent = transmit(accepted.value().reply); !sent)
                     {

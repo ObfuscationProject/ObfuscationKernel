@@ -907,6 +907,69 @@ struct Device
     }
 };
 
+void ethernet_reply_fairness()
+{
+    for (usize credit : {1, 2})
+    {
+        auto owner = fixture();
+        auto& f = *owner;
+        const auto busy = f.connected();
+        // A targeted ACK must not restart every normal turn at this writer.
+        const tcp::Endpoint writer{local.address, 32003};
+        auto writing = f.operations.open(f.pid);
+        CHECK(writing && f.operations.bind(f.pid, writing.value(), writer));
+        CHECK(f.operations.connect(f.pid, writing.value(), peer, 500, 1));
+        f.take(1);
+        f.ingress(packet(peer, writer, 600, 501, tcp_syn | tcp_ack), 1);
+        f.take(1);
+        const tcp::Endpoint other{local.address, 32002};
+        auto fd = f.operations.open(f.pid);
+        CHECK(fd && f.operations.bind(f.pid, fd.value(), other));
+        CHECK(f.operations.connect(f.pid, fd.value(), peer, 300, 1));
+        f.take(1);
+        f.ingress(packet(peer, other, 400, 301, tcp_syn | tcp_ack), 2);
+        f.take(2);
+        std::array<std::byte, 1460> data{};
+        f.ingress(packet(peer, other, 401, 301, tcp_ack, data), 3);
+        std::array<std::byte, 4096> queued{};
+        CHECK(f.service.write(f.stream(writing.value()), queued));
+        Device device;
+        device.credit = credit;
+        bool answered{};
+        for (u32 pass = 0; pass < 3; ++pass)
+        {
+            const auto sequence = 201 + 2920 * pass;
+            device.push(ethernet(packet(peer, local, sequence, 101, tcp_ack, data)));
+            device.push(ethernet(packet(peer, local, sequence + 1460, 101, tcp_ack, data)));
+            device.sent = 0;
+            CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 43 + pass));
+            CHECK(device.sent <= credit);
+            for (usize i = 0; i < device.sent; ++i)
+            {
+                auto ip = wire::ipv4(device.outgoing[i].view().subspan(14));
+                CHECK(ip);
+                auto segment = wire::tcp(ip.value());
+                CHECK(segment);
+                if (segment.value().fields.source_port == other.port)
+                {
+                    CHECK(segment.value().fields.acknowledgment == 1861);
+                    answered = true;
+                }
+            }
+            CHECK(f.service.read(f.stream(busy), data).value() == data.size());
+            CHECK(f.service.read(f.stream(busy), data).value() == data.size());
+        }
+        CHECK(answered);
+        device.credit = 1;
+        device.sent = 0;
+        device.push(arp_request());
+        device.push(ethernet(packet(peer, local, 8961, 101, tcp_ack, data)));
+        device.push(ethernet(packet(peer, local, 10421, 101, tcp_ack, data)));
+        CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 46));
+        CHECK(device.sent == 1 && wire::ethernet(device.outgoing[0].view()).value().type == wire::ethertype_arp);
+    }
+}
+
 void ethernet_ack_batch()
 {
     auto owner = fixture();
@@ -1228,6 +1291,7 @@ int main()
     linux_ipv6_profile<abi::linux_user::Profile::ppc>();
     ipv6_accept();
     socket_state_and_options();
+    ethernet_reply_fairness();
     ethernet_ack_batch();
     ethernet_integration();
     ethernet_link_passes();
