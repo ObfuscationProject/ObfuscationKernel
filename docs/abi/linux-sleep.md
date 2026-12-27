@@ -31,7 +31,8 @@ leaves remainder memory unchanged, including an invalid remainder address.
 
 The scheduler tracks the thread's deadline while it sleeps. On a signal
 probe, the owner checks the deadline before committing an interruption.
-An elapsed sleep succeeds. For a caught signal that interrupts a relative
+A preceding default stop leaves the original deadline armed across the
+stop. An elapsed sleep succeeds. For a caught signal that interrupts a relative
 sleep, the owner copies out the requested remainder and returns `EINTR`
 (`EFAULT` on copy failure). The owner keeps the signal gate through
 handler delivery so a sibling cannot consume the same occurrence.

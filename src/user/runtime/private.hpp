@@ -1896,6 +1896,7 @@ bool private_child_reap(Kernel& kernel);
 // running Linux process whose interrupting signal is gone.
 bool private_jobctl_discard_stop(Kernel& kernel, const sched::ProcessControlBlock& process, u32 signal);
 void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u32 signal);
+bool private_jobctl_stop_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
 void private_jobctl_settle(Kernel& kernel);
 void private_terminal_park_settle(Kernel& kernel);
 i64 private_signal_wait_enqueue(

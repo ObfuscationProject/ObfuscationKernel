@@ -1801,11 +1801,25 @@ enum class InterruptedWait : u8
 };
 
 InterruptedWait resume_interrupted_wait(
-    [[maybe_unused]] Kernel& kernel,
+    Kernel& kernel,
     [[maybe_unused]] sched::ThreadRef chosen,
-    [[maybe_unused]] u64 now
+    [[maybe_unused]] u64 now,
+    bool probed
 )
 {
+    if (probed)
+    {
+        const auto cpu = smp::current_cpu();
+#ifdef OK_PRIVATE_POLL_MASK
+        // A disposition may have changed since housekeeping. Keep the probe across a stop.
+        const auto& current = kernel.scheduler().cpu_slot(cpu);
+        if (private_jobctl_stop_wait(kernel, *current.process, *current.thread))
+        {
+            return InterruptedWait::stay;
+        }
+#endif
+        kernel.scheduler().begin_probe(cpu);
+    }
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
@@ -3222,11 +3236,10 @@ bool step(Kernel& kernel)
         // no signal interrupts stays parked in resume_interrupted_wait.
         if (picked->probed)
         {
-            kernel.scheduler().begin_probe(cpu);
             audit_probed_poll(kernel, chosen);
         }
         resume_signals.emplace();
-        if (const auto settled = resume_interrupted_wait(kernel, chosen, now.value());
+        if (const auto settled = resume_interrupted_wait(kernel, chosen, now.value(), picked->probed);
             settled != InterruptedWait::proceed)
         {
             put_prev();

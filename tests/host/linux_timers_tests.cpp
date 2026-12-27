@@ -712,6 +712,56 @@ void secondary_retry(Kernel& kernel)
     retire(kernel, g);
 }
 
+void stop_before_interrupt(Kernel& kernel, bool poll)
+{
+    auto& scheduler = kernel.scheduler();
+    const auto parent = create(kernel);
+    CHECK(kernel.posix().activate(parent.pid));
+    mock::spaces_enabled = true;
+    bool complete = true;
+    const auto child = native::dispatch(kernel, parent.pid, {OK_SYS_FORK, {}}, complete);
+    CHECK(child > 0 && complete);
+    const Group g{static_cast<u64>(child)};
+    CHECK(scheduler.set_process_group(parent.pid, child, child));
+    CHECK(kernel.posix().activate(g.pid));
+    auto& t = thread(kernel, g.pid, g.pid);
+    action(kernel, g, 20);
+    action(kernel, g, 40);
+    t.syscall_pending = true;
+    if (poll)
+    {
+        t.native_frame.registers[14] = 7;
+        native::PollRequest request{.timeout = {1, 0}, .timed = true, .linux_events = true};
+        CHECK(native::begin_poll(kernel, g.pid, request, complete) == 0 && !complete);
+    }
+    else
+    {
+        t.native_frame.registers[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(Op::nanosleep);
+        CHECK(native::begin_sleep(kernel, g.pid, mock::now, {1, 0}, false, complete) && !complete);
+    }
+    const auto ticket = t.wait_registration.ticket();
+    const auto deadline = scheduler.deadline_of(ticket.index);
+    CHECK(shared(kernel, g).enqueue({20}) == native::PrivateProcessQueue::Enqueue::queued);
+    CHECK(shared(kernel, g).enqueue({40}) == native::PrivateProcessQueue::Enqueue::queued);
+    CHECK(scheduler.probe_wait(ticket));
+    native::private_jobctl_settle(kernel);
+    action(kernel, g, 20, 0);
+    {
+        const native::SignalHold hold;
+        expect(
+            native::resume_interrupted_wait(kernel, {g.pid, g.pid}, mock::now, true) == native::InterruptedWait::stay
+        );
+    }
+    expect(scheduler.find(g.pid)->job_control().stopped && t.syscall_pending);
+    expect(scheduler.wait_pending(ticket) && scheduler.deadline_of(ticket.index) == deadline);
+    expect(!pending(kernel, g, 20) && pending(kernel, g, 40));
+    scheduler.put_prev(0);
+    CHECK(scheduler.continue_process(g.pid));
+    expect(t.probe && t.queued_cpu != sched::no_cpu);
+    retire(kernel, g);
+    retire(kernel, parent);
+}
+
 void interrupted_sleep(Kernel& kernel)
 {
     const auto g = create(kernel);
@@ -917,6 +967,8 @@ int main()
     posix_timers(kernel);
     secondary_dequeue(kernel);
     secondary_retry(kernel);
+    stop_before_interrupt(kernel, false);
+    stop_before_interrupt(kernel, true);
     interrupted_sleep(kernel);
     realtime_timers(kernel);
     lifecycle(kernel);

@@ -957,8 +957,7 @@ void remote_timeout(Kernel& kernel)
         native::StepLock lock;
         lock.take();
         const native::SignalHold signals;
-        kernel.scheduler().begin_probe(0);
-        expect(native::resume_interrupted_wait(kernel, picked->ref, stale) == native::InterruptedWait::proceed);
+        expect(native::resume_interrupted_wait(kernel, picked->ref, stale, true) == native::InterruptedWait::proceed);
     }
     expect(!t.syscall_pending && !native::signal_waits.find(t));
     expect(t.native_frame.registers[14] == static_cast<u64>(-11));

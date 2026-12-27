@@ -456,6 +456,27 @@ void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u3
     jobctl_notify_parent(kernel, process, sched::ChildExitStatus::stopped(signal));
 }
 
+bool private_jobctl_stop_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+{
+    if (process.job_control().stopped)
+    {
+        return true;
+    }
+    auto* state = private_signal_find(process.pid());
+    if (state && process.resources().personality == Personality::linux)
+    {
+        while (const auto signal = jobctl_take_stop(*state, thread))
+        {
+            if (!private_jobctl_discard_stop(kernel, process, signal))
+            {
+                private_jobctl_stop(kernel, process, signal);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void private_jobctl_settle(Kernel& kernel)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
@@ -478,15 +499,12 @@ void private_jobctl_settle(Kernel& kernel)
             {
                 continue;
             }
-            const auto signal = jobctl_take_stop(*state, thread);
-            if (!signal || private_jobctl_discard_stop(kernel, process, signal))
+            if (private_jobctl_stop_wait(kernel, process, thread))
             {
-                // The last eligible peer may have exited or blocked the signal.
-                private_park_condemn(kernel, process, thread);
-                continue;
+                break;
             }
-            private_jobctl_stop(kernel, process, signal);
-            break;
+            // The last eligible peer may have exited or blocked the signal.
+            private_park_condemn(kernel, process, thread);
         }
     }
     private_terminal_park_settle(kernel);
