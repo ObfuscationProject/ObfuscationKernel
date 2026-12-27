@@ -843,6 +843,42 @@ void reservations(const char* path)
     save(path, disk.image());
 }
 
+// Neighbouring file blocks in different groups, about 40 groups in all.
+constexpr usize scattered_blocks = 9000;
+
+void scatter(const char* path)
+{
+    RecordingDevice disk(load(path));
+    fs::Ext4FileSystem filesystem;
+    CHECK_OK(filesystem.mount(disk, options(true)));
+    auto file = make(*filesystem.root(), "scattered");
+    const usize block = filesystem.root()->metadata().block_size;
+    const auto data = pattern(block, 29);
+    // Blocks are allocated in write order.
+    for (usize i = 0; i < scattered_blocks; ++i)
+    {
+        CHECK_OK(file->write(i * 2377 % scattered_blocks * block, bytes(data)));
+    }
+    CHECK_OK(filesystem.sync());
+    save(path, disk.image());
+}
+
+void gather(const char* path, usize commits)
+{
+    RecordingDevice disk(load(path));
+    fs::Ext4FileSystem filesystem;
+    CHECK_OK(filesystem.mount(disk, options(true)));
+    auto file = find(*filesystem.root(), "scattered");
+    CHECK(file);
+    const auto before = filesystem.durable_report().commits;
+    CHECK_OK(file->truncate(0));
+    const auto used = filesystem.durable_report().commits - before;
+    std::printf("scattered truncate: %llu commits\n", static_cast<unsigned long long>(used));
+    CHECK(used && used <= commits);
+    CHECK_OK(filesystem.sync());
+    save(path, disk.image());
+}
+
 // ---- power-cut matrix ----------------------------------------------------
 
 // The reference tree records step boundaries. Several steps may commit together.
@@ -1562,6 +1598,17 @@ int main(int argc, char** argv)
     if (mode == "reservations")
     {
         reservations(argv[1]);
+        return 0;
+    }
+    if (mode == "scatter")
+    {
+        scatter(argv[1]);
+        return 0;
+    }
+    if (mode == "gather")
+    {
+        CHECK(argc == 4);
+        gather(argv[1], std::strtoul(argv[3], nullptr, 10));
         return 0;
     }
     if (mode == "append")

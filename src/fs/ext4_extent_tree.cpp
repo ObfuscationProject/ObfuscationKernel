@@ -465,9 +465,10 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep)
     };
     bool emptied = false;
     bool added = false;
+    usize budget = credits::prune;
     for (;;)
     {
-        limit = transaction_count_ + credits::prune;
+        limit = transaction_count_ + budget;
         more = false;
         if (auto status = truncate_node(truncate_node, root, le16(root + 6), emptied); !status)
         {
@@ -494,7 +495,13 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep)
         {
             return status;
         }
-        if (auto status = journal_reserve(credits::truncate); !status)
+        // Later steps have the whole transaction. A small budget would commit
+        // every few blocks of a file scattered over slightly more groups.
+        if (journal_reserve(transaction_capacity))
+        {
+            budget = transaction_capacity - (credits::truncate - credits::prune);
+        }
+        else if (auto status = journal_reserve(credits::truncate); !status)
         {
             return status;
         }

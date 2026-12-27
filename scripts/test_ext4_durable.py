@@ -374,6 +374,30 @@ def crowded_orphans(app, tmp):
     print('PASS 100 victims in one orphan-file block and linked truncate, e2fsck -fn clean', flush=True)
 
 
+def shorten_log(image):
+    # Leave 56 payload blocks plus descriptor and commit per half of the ring (1 KiB blocks).
+    journal = int(debugfs(image, 'bmap <8> 0'))
+    with image.open('r+b') as disk:
+        disk.seek(journal * 1024 + 16)
+        length = int.from_bytes(disk.read(4), 'big')
+        disk.write((length - 116).to_bytes(4, 'big'))
+
+
+def scattered(app, tmp):
+    # About 40 of 64 groups fit one transaction, so the shrink may not commit per
+    # few blocks. A short log still finishes it, in small steps.
+    image = tmp / 'scattered.img'
+    run(['mke2fs', '-q', '-t', 'ext4', '-b', '1024', '-g', '256', '-I', '256', '-O', BASE + ',flex_bg',
+         '-m', '0', '-N', '512', '-E', 'lazy_itable_init=0,lazy_journal_init=0', image, '16M'])
+    run([app, image, 'scatter'])
+    short = tmp / 'scattered-short.img'
+    shutil.copy(image, short)
+    shorten_log(short)
+    for path, commits in ((image, 2), (short, 1000)):
+        print(run([app, path, 'gather', commits]).stdout.strip(), flush=True)
+        fsck_clean(path, 'scattered truncate')
+
+
 def foreign_orphans(app, tmp):
     # Interrupted Linux truncates of files this writer does not write: one with
     # the noatime flag, one block-mapped. Neither may keep the volume from mounting.
@@ -597,16 +621,12 @@ def main():
     mkfs(image, '1024', PROFILES['csum-htree'], '8M')
     run([app, image, 'reservations'], mode='batched')
     fsck_clean(image, 'journal reservations')
-    # Shorten the usable ring to 56 payload blocks plus descriptor and commit per half.
     image = tmp / 'short-log.img'
     mkfs(image, '1024', BASE, '8M')
-    journal = int(debugfs(image, 'bmap <8> 0'))
-    with image.open('r+b') as disk:
-        disk.seek(journal * 1024 + 16)
-        length = int.from_bytes(disk.read(4), 'big')
-        disk.write((length - 116).to_bytes(4, 'big'))
+    shorten_log(image)
     run([app, image, 'short-log'], mode='batched')
     print('PASS journal pressure and pre-mutation short-log refusal', flush=True)
+    scattered(app, tmp)
     for tag, mode in (('large', 'batched'), ('fragmented', 'nocache')):
         crash(app, tmp, '1024', PROFILES['csum-htree'] + ',64bit', '32M', mode, tag)
     image = tmp / 'append.img'

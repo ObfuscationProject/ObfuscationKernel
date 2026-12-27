@@ -118,6 +118,10 @@ Ten more cover the inode, superblock, tail, predecessor, orphan-file slot,
 attribute and inode allocation metadata with one slot spare. Reserving 56
 leaves at most 40 earlier slots to undo, even if many freed blocks have
 staged images to forget. Writable admission checks that one such step fits.
+After the first commit the truncate has the transaction to itself, so later
+steps stop at 72 slots unless the log is too short for 96. Neighbouring
+blocks of a scattered file otherwise reach 32 slots after a few blocks each
+time. All steps run under the provider gate, and other calls wait for them.
 
 The first split publishes the target size, any zeroed tail, the shortened
 tree and a classic orphan link in one transaction. A file unlinked while
