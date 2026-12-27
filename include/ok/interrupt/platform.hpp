@@ -311,7 +311,44 @@ struct DeviceWaitStatistics
     usize polled{0};
 };
 
-void count_device_wait(DeviceWait device, bool interrupt);
+// One request, under its binding's gate. A refused wait switches this
+// completion to polling even though the binding remains installed.
+class DeviceCompletion final
+{
+public:
+    explicit DeviceCompletion(const DeviceBinding& binding)
+        : binding_(binding)
+        , driven_(binding.bound())
+    {
+    }
+
+    DeviceCompletion(const DeviceCompletion&) = delete;
+    DeviceCompletion& operator=(const DeviceCompletion&) = delete;
+
+    [[nodiscard]] bool interrupt_mode() const
+    {
+        return driven_ && !counted_;
+    }
+
+    [[nodiscard]] bool wait()
+    {
+        if (!interrupt_mode() || !wait_for_line(binding_.line()))
+        {
+            driven_ = false;
+            return false;
+        }
+        static_cast<void>(drain_platform_irqs());
+        return true;
+    }
+
+private:
+    friend void count_device_wait(DeviceCompletion&);
+    const DeviceBinding& binding_;
+    bool driven_;
+    bool counted_{};
+};
+
+void count_device_wait(DeviceCompletion& completion);
 [[nodiscard]] DeviceWaitStatistics device_wait_statistics(DeviceWait device);
 
 // Board routing for device drivers: the platform line a device interrupts on.

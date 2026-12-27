@@ -386,8 +386,9 @@ The gaps the gate found, now closed:
   starts and posts the network source once for frames used before.
 - Explicit polling. ObfuscationOS `virtio_polling` builds polled drivers for
   comparisons. Otherwise a driver polls only without the service or when its
-  line cannot be bound, and `count_device_wait()` makes every such wait
-  visible.
+  line cannot be bound or the local CPU refuses the wait. Pass the
+  request's `DeviceCompletion` to `count_device_wait` so polling after
+  a refused line wait is visible even on a bound device.
 
 Loops that remain are not device completion: the virtio reset handshake
 rereads the status register until the device reports zero (bounded by the

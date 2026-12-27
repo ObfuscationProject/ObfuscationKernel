@@ -106,8 +106,12 @@ post of a burst sends a device IPI. CPU 0 checks for pending seat work before
 halting and consumes it at the next seat service pass
 ([display and input](display-input.md)).
 
-`count_device_wait()` records how a driver waited for its device (on its
-bound line or by polling). After IRQ retirement it counts all completions
+Construct a `DeviceCompletion` from the device binding for each request.
+Use its `interrupt_mode()` to select the initial path and `wait()` for
+the line wait and drain. Refusal switches only this request to polling.
+After success `count_device_wait(completion)` uses the binding's kind and
+the effective mode once. Immediate readiness on a live binding counts as
+interrupt completion. After IRQ retirement it counts all completions
 as polled, including the final storage FLUSH on a still-bound line.
 `record_timer_latency()` records how long after its programmed expiry each
 timer interrupt was observed, for the

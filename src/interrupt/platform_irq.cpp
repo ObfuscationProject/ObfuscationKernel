@@ -1199,9 +1199,14 @@ time::LatencyHistogram timer_latency(TimerWake wake)
     return timer_latencies[static_cast<usize>(wake)];
 }
 
-void count_device_wait(DeviceWait device, bool interrupt)
+void count_device_wait(DeviceCompletion& completion)
 {
-    const auto index = static_cast<usize>(device);
+    if (completion.counted_)
+    {
+        return;
+    }
+    completion.counted_ = true;
+    const auto index = static_cast<usize>(completion.binding_.kind());
     const auto cpu = smp::current_cpu();
     if (index >= device_wait_count || cpu >= smp::max_cpus)
     {
@@ -1209,7 +1214,7 @@ void count_device_wait(DeviceWait device, bool interrupt)
     }
     auto& waits = device_waits[cpu];
     // Shutdown retains bindings, but a final FLUSH can only poll.
-    const bool driven = interrupt && !retired.load(std::memory_order_acquire);
+    const bool driven = completion.driven_ && !retired.load(std::memory_order_acquire);
     bump(driven ? waits.interrupt[index] : waits.polled[index]);
 }
 

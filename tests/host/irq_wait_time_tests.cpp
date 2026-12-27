@@ -1288,10 +1288,35 @@ static void check_latency_histogram()
     }
     writer.join();
     CHECK(saved.count() == 1 && interrupt::timer_latency(interrupt::TimerWake::idle).count() == 10001);
-    interrupt::count_device_wait(interrupt::DeviceWait::block, true);
-    interrupt::count_device_wait(interrupt::DeviceWait::block, true);
-    interrupt::count_device_wait(interrupt::DeviceWait::block, false);
-    interrupt::count_device_wait(interrupt::DeviceWait::transmit, true);
+    using namespace interrupt;
+    CHECK(start_platform_irqs());
+    int owner{};
+    const auto handler = +[](void*, IrqLine) {};
+    DeviceIrq<DeviceWait::block> block(owner, handler);
+    DeviceIrq<DeviceWait::transmit> nic(owner, handler);
+    {
+        DeviceBinding::RequestGate::Guard guard(block.request_gate());
+        CHECK(guard.status());
+        DeviceCompletion poll(block);
+        CHECK(!poll.interrupt_mode());
+        count_device_wait(poll);
+        CHECK(bind_device_irq(block, 9, IrqTrigger::level));
+        for (usize n = 0; n < 2; ++n)
+        {
+            DeviceCompletion immediate(block);
+            CHECK(immediate.interrupt_mode());
+            count_device_wait(immediate);
+            count_device_wait(immediate);
+        }
+        CHECK(unbind_device_irq(block));
+    }
+    {
+        const net::ServiceScope service;
+        CHECK(bind_device_irq(nic, 10, IrqTrigger::level));
+        DeviceCompletion immediate(nic);
+        count_device_wait(immediate);
+        CHECK(unbind_device_irq(nic));
+    }
     CHECK(
         interrupt::device_wait_statistics(interrupt::DeviceWait::block).interrupt == 2
         && interrupt::device_wait_statistics(interrupt::DeviceWait::block).polled == 1
@@ -1410,15 +1435,26 @@ static void check_concurrent_events()
 static void check_final_flush()
 {
     using namespace interrupt;
+    const auto initial = device_wait_statistics(DeviceWait::block);
+    static int disk{};
+    static DeviceIrq<DeviceWait::block> block(disk, +[](void*, IrqLine) {});
+    {
+        const smp::ScopedHostedCpu secondary{1};
+        DeviceBinding::RequestGate::Guard guard(block.request_gate());
+        CHECK(guard.status() && bind_device_irq(block, 9, IrqTrigger::level));
+        DeviceCompletion fallback(block);
+        CHECK(fallback.interrupt_mode() && !fallback.wait());
+        CHECK(!fallback.interrupt_mode() && block.bound());
+        count_device_wait(fallback);
+    }
     const auto before = device_wait_statistics(DeviceWait::block);
-    const auto handler = +[](void*, IrqLine) {};
-    CHECK(start_platform_irqs());
-    smp::bkl_lock();
-    CHECK(bind_platform_irq(9, IrqTrigger::level, handler, nullptr));
-    smp::bkl_unlock();
+    CHECK(before.interrupt == initial.interrupt && before.polled == initial.polled + 1);
     CHECK(retire_platform_irqs());
     CHECK(platform_irq_bound(9) && !wait_for_line(9));
-    count_device_wait(DeviceWait::block, true);
+    DeviceBinding::RequestGate::Guard guard(block.request_gate());
+    CHECK(guard.status());
+    DeviceCompletion flush(block);
+    count_device_wait(flush);
     const auto after = device_wait_statistics(DeviceWait::block);
     CHECK(after.interrupt == before.interrupt && after.polled == before.polled + 1);
 }
