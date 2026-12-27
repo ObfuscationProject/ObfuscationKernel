@@ -78,6 +78,10 @@ Layers:
 - The link pass skips empty connection, deferred-close, wait, neighbour,
   held-packet, route and address tables. Socket change bits outlive close
   until notification, even if another socket has reused the slot.
+- A fresh TCP trap in a single-threaded process follows the free I/O
+  route. The capture identifies the call, including vectored I/O.
+  The signal gate precedes the network gate for wait setup and SIGPIPE.
+  Sibling threads, retained traps and wait resumes keep the kernel lock.
 - Linux blocking TCP connect waits for the retained endpoint's handshake
   to finish, even if another writer fills the send buffer. A nonzero
   `SO_SNDTIMEO` limits this wait. The deadline saturates at the maximum

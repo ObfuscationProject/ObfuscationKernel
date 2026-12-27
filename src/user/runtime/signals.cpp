@@ -4223,12 +4223,9 @@ void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sch
     {
         return;
     }
-    // A free call owes the signal, and its step queues it under the lock once
-    // the call returned, before the thread leaves its CPU (WP7a). The owed
-    // record is this CPU's word, not signal state: a free TCP write gets here
-    // holding the network gate (13), above the signal gate (12), which it
-    // must not take.
-    if (smp::in_kernel_free())
+    // TCP already holds the signal gate and publishes its own result.
+    // Other free writers leave the signal for the step before publication.
+    if (smp::in_kernel_free() && !signal_gate.owned_by_current_cpu())
     {
         owe_free_sigpipe(tid);
         return;

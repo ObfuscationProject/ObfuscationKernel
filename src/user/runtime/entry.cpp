@@ -2346,7 +2346,6 @@ bool owns_call_state(const sched::ProcessControlBlock& process, const sched::Thr
     return thread.console_wait_epoch || pipe_read_object(pid, tid).pool || pipe_write_object(pid, tid).pool
            || pty_wait_object(pid, tid).pool || poll_object(pid, tid).pool || child_wait_object(pid, tid).pool
            || native_udp_receive_object(pid, tid).pool || linux_udp_receive_object(pid, tid).pool
-           || syscall_origins.has_tcp_immediate(thread)
            || vfs_continuations.pending(pid, tid) != decltype(vfs_continuations.pending(pid, tid)){};
 }
 
@@ -2438,8 +2437,7 @@ bool linux_wait_mask(const hw::UserFrame& frame, lu::Operation operation)
 // A newly trapped call of an I/O family (WP7a): free when its caller has no
 // sibling thread (the runtime's descriptor paths read the caller's slots
 // without a pin; only its own thread changes them) and no call state in
-// progress; every other call is a bail-out. Network calls bail out until
-// their services run under the network gate.
+// progress; every other call is a bail-out.
 //
 // The console stays under the lock (a bail-out): its lease checks read the
 // lease leader's process record. So do the display, input and seat nodes:
@@ -2472,6 +2470,12 @@ void route_fd(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool 
 
 void route_io(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread, SyscallRoute& route)
 {
+    // Only fresh traps reach here. The unclaimed capture belongs to this
+    // call, including vectored I/O and legacy socketcall selectors.
+    if (syscall_origins.has_tcp_immediate(thread))
+    {
+        route.family = smp::KernelFamily::net;
+    }
     route.free = process.live_count() == 1 && !owns_call_state(process, thread) && !route.console;
     route.bail_out = !route.free;
 }
@@ -2938,16 +2942,11 @@ i64 free_call(
         }
         return cpu_control_write(kernel, pid, pinned->control.index, buffer, count, complete);
     }
-    // A socket call holds the network service gate throughout (WP7a), as the
-    // locked path does; the TCP and captured Linux UDP calls go to their own
-    // runtimes, which publish the result themselves.
-    std::optional<net::ServiceScope> net_service;
-    if (route.family == smp::KernelFamily::net)
+    if (route.family == smp::KernelFamily::net && syscall_origins.has_tcp_immediate(thread))
     {
-        net_service.emplace();
-    }
-    if (route.family == smp::KernelFamily::net && tcp_immediate_frame(kernel, process, thread))
-    {
+        // A TCP wait can arm a poll or raise SIGPIPE. Take the signal gate
+        // before dispatch takes the network gate.
+        const SignalHold signals;
         complete = false;
         if (const auto status = tcp_immediate_runtime.dispatch(kernel, process, thread); !status)
         {
@@ -2955,6 +2954,11 @@ i64 free_call(
             started = false;
         }
         return 0;
+    }
+    std::optional<net::ServiceScope> net_service;
+    if (route.family == smp::KernelFamily::net)
+    {
+        net_service.emplace();
     }
     if (route.family == smp::KernelFamily::net && linux && linux_udp_frame(thread.native_frame))
     {

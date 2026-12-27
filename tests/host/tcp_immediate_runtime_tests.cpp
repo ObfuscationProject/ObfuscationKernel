@@ -1813,6 +1813,24 @@ void blocking_streams(Kernel& kernel)
     const auto accepted = stream(kernel, group, child);
     const auto ep = *service.snapshot(accepted).value().endpoint;
     expect(service.endpoints().state(ep).value().transport.peer_mss == 1460);
+    const auto& stats = smp::free_cpus[smp::current_cpu()];
+    constexpr auto net_family = static_cast<usize>(smp::KernelFamily::net);
+    const auto free_before = stats.free_families[net_family].load();
+    const auto bail_before = stats.bail_families[net_family].load();
+    constexpr usize chunk = 4096;
+    for (usize offset = 0; offset < 65536; offset += chunk)
+    {
+        expect(invoke(kernel, group, 1, {client, hw::user_begin + 4096, chunk}) == chunk);
+        expect(invoke(kernel, group, 0, {child, hw::user_begin + 8192, chunk}) == chunk);
+    }
+    expect(stats.free_families[net_family].load() - free_before == 32);
+    expect(stats.bail_families[net_family].load() == bail_before);
+    const auto held_before = stats.bkl_families[net_family].load();
+    {
+        const smp::BklGuard held;
+        expect(invoke(kernel, group, 0, {child, payload_pointer, 0}) == 0);
+    }
+    expect(stats.bkl_families[net_family].load() == held_before + 1);
     const std::array<std::byte, 4> bytes{std::byte{11}, std::byte{12}, std::byte{13}, std::byte{14}};
     auto deliver = [&](usize start, usize size)
     {
