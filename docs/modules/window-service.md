@@ -7,7 +7,7 @@ design and its later steps are in ObfuscationOS,
 
 Here are desktops, windows, buffers and their events (step 1), input, focus,
 move and resize, the clipboard and the lock (step 2), and what the compositor
-composes from (step 3). The compositor itself is a program of ObfuscationOS.
+composes from (step 3), plus desktop and session requests (steps 4 and 5). The compositor itself is a program of ObfuscationOS.
 
 | File | |
 | --- | --- |
@@ -41,7 +41,7 @@ takes, and the kernel decides that from the caller's effective uid.
 
 - **Desktops.** Only the manager (root, one at a time) makes, ends and shows
   them. They outlive it. A program joins one only with that desktop's uid, and
-  no request names a window or buffer of another connection.
+  a program operates on its own windows and buffers.
 - **Stacking.** A new toplevel goes on top. A popup goes above its toplevel's
   other popups and leaves with its parent.
 - **Client decorations.** Set `OK_WINDOW_CREATE_UNDECORATED` in the first former
@@ -144,6 +144,35 @@ the device that began it is lost, whatever other devices hold.
 
 Key codes are evdev's; turning them into text and repeating them is the
 program's (`lib/gui`).
+
+## Shell and output
+
+One connection with the desktop UID may take `ROLE_SHELL`. It counts as a
+program and has ordinary program operations. Only it can create `KIND_LAYER`
+(zero width and height), at most eight. Call `SET_LAYER` before presenting
+and wait for `CONFIGURE`. Repeat to change options. Output and scale inputs
+are reserved and must be zero. Extents, margins and zones are at most 8192.
+An axis with both edges anchored and zero extent stretches to the available
+size. A fixed extent fits between margins, centered unless one edge is
+anchored. All layers use the whole screen as reference, without frames.
+
+Bottom to top, the bands are background, applications, panel, overlay and
+lock. Only the greeter desktop permits lock. Each root keeps its popups
+together. NONE leaves keyboard focus alone, ON_DEMAND takes it on a click
+and the highest mapped EXCLUSIVE layer overrides normal focus until it
+leaves. An outside press asks a focused overlay to close. Shell policy
+decides what to do with the request.
+
+`GET_OUTPUT` returns output 0, scale 1, the pixel extent (zero before
+`SET_SCREEN`) and this desktop's work rectangle. Reading once subscribes
+the connection to coalesced `OUTPUT_CHANGED`. Query again on that event.
+A mapped layer with an exclusive zone reserves a depth from its single
+anchored edge, including any margin. It can also anchor both perpendicular
+edges. The greatest depth at each edge wins. Left and top have priority
+when space runs out. Keep at least one framed content pixel. A change
+reconfigures maximized windows using the desktop's eight-word slot mask,
+including on hidden desktops. Output resizes also reconfigure layers.
+Observers are linked per desktop and removed on disconnect or desktop end.
 
 ## Session manager
 

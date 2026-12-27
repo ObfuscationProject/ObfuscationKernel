@@ -74,8 +74,127 @@ void manager_state()
     desk.finish();
 }
 
+struct ShellDesk : Desk
+{
+    Connection shell{};
+
+    ShellDesk()
+    {
+        CHECK(
+            service.open(shell, 1000, nullptr)
+            && service.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, desktop_number))
+        );
+    }
+
+    ok_window_output output()
+    {
+        auto result = sized<ok_window_output>();
+        CHECK(service.get_output(program, result));
+        return result;
+    }
+
+    static ok_window_create surface()
+    {
+        auto request = toplevel(0, 0);
+        request.kind = OK_WINDOW_KIND_LAYER;
+        return request;
+    }
+
+    ok_window_layer layer(u32 band, u32 keys = 0)
+    {
+        auto options = sized<ok_window_layer>();
+        options.window = window(shell, surface()).value();
+        options.layer = band;
+        options.anchors = 15;
+        options.keyboard = keys;
+        return options;
+    }
+
+    void paint(Connection& owner, u32 id)
+    {
+        auto pixels = buffer(owner, picture(id, 40, 30)).value();
+        CHECK(service.present(owner, show(id, pixels.buffer)));
+    }
+};
+
+void layers()
+{
+    static_assert(sizeof(ok_window_output) == 40 && sizeof(ok_window_layer) == 56);
+    static_assert(sizeof(Connection) <= 8192 && sizeof(Window) <= 1024);
+    ShellDesk desk;
+    auto& s = desk.service;
+    auto& shell = desk.shell;
+    Connection second{};
+    CHECK(s.open(second, 1000, nullptr));
+    auto join = role(OK_WINDOW_ROLE_SHELL, desk.desktop_number);
+    CHECK(code(s.connect(second, 11, join)) == StatusCode::permission);
+    CHECK(code(s.connect(second, 1000, join)) == StatusCode::busy);
+    CHECK(code(desk.window(desk.program, desk.surface()).status()) == StatusCode::permission);
+    auto panel = desk.layer(OK_WINDOW_LAYER_LOCK);
+    CHECK(!s.set_layer(shell, panel));
+    panel.layer = OK_WINDOW_LAYER_PANEL;
+    panel.anchors = OK_WINDOW_EDGE_TOP | OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_RIGHT;
+    panel.height = panel.exclusive = 40;
+    CHECK(!s.set_layer(desk.program, panel));
+    CHECK(s.set_layer(shell, panel));
+    CHECK(desk.output().work.height == 600);
+    auto wall = desk.layer(OK_WINDOW_LAYER_BACKGROUND);
+    CHECK(s.set_layer(shell, wall));
+    desk.paint(shell, wall.window);
+    const auto id = desk.shown(desk.program, 80, 90);
+    auto set = sized<ok_window_set>();
+    set.fields = OK_WINDOW_SET_STATE;
+    set.state = OK_WINDOW_STATE_MAXIMIZED;
+    set.window = id;
+    CHECK(s.set_window(desk.program, set));
+    desk.paint(shell, panel.window);
+    CHECK(desk.output().work.y == 40 && desk.at(id).y == 74 && desk.at(id).height == 522);
+    CHECK(desk.stacking(desk.desktop_number) == std::vector<u32>({wall.window, id, panel.window}));
+    desk.click(10, 10);
+    CHECK(s.focused() == &desk.at(id));
+    auto overlay = desk.layer(OK_WINDOW_LAYER_OVERLAY, OK_WINDOW_KEYBOARD_EXCLUSIVE);
+    CHECK(s.set_layer(shell, overlay));
+    desk.paint(shell, overlay.window);
+    CHECK(s.focused()->number == overlay.window);
+    desk.click(90, 80);
+    CHECK(s.focused()->number == overlay.window && desk.only(shell, OK_WINDOW_EVENT_CLOSE).size() == 1);
+    overlay.keyboard = OK_WINDOW_KEYBOARD_ON_DEMAND;
+    CHECK(s.set_layer(shell, overlay) && s.focused()->number == id);
+    desk.click(5, 5);
+    CHECK(s.focused()->number == overlay.window);
+    CHECK(desk.destroy_window(shell, overlay.window));
+    CHECK(s.focused()->number == id);
+    CHECK(s.set_screen(desk.compositor, Desk::screen(700, 500)));
+    CHECK(desk.output().width == 700 && desk.output().work.height == 460 && desk.at(id).width == 692);
+    CHECK(desk.only(desk.program, OK_WINDOW_EVENT_OUTPUT_CHANGED).size() == 1);
+    CHECK(shell.windows->width == 700);
+    panel.exclusive = 8192;
+    CHECK(s.set_layer(shell, panel) && desk.at(id).height == 1);
+    panel.anchors = 15;
+    CHECK(!s.set_layer(shell, panel));
+    for (u32 i = 2; i < OK_WINDOW_MAX_LAYERS; ++i)
+    {
+        CHECK(desk.window(shell, desk.surface()));
+    }
+    CHECK(!desk.window(shell, desk.surface()));
+    desk.close(shell);
+    CHECK(desk.output().work.height == 500 && desk.at(id).height == 462);
+    CHECK(s.connect(second, 1000, join));
+    desk.close(second);
+    Connection login{};
+    CHECK(s.open(login, 0, nullptr) && s.connect(login, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter)));
+    auto lock = sized<ok_window_layer>();
+    lock.window = desk.window(login, desk.surface()).value();
+    lock.layer = OK_WINDOW_LAYER_LOCK;
+    lock.anchors = 15;
+    CHECK(s.set_layer(login, lock));
+    desk.close(login);
+    desk.finish();
+}
+
 void shell_tests()
 {
+    layers();
     manager_state();
     client_frame();
 }

@@ -540,7 +540,7 @@ void windows()
     wrong.x = 1;
     CHECK(code(model.window(program, wrong).status()) == StatusCode::invalid_argument);
     wrong = toplevel();
-    wrong.kind = 3;
+    wrong.kind = ~0U;
     CHECK(code(model.window(program, wrong).status()) == StatusCode::invalid_argument);
 
     const u32 first = model.window(program, toplevel()).value();

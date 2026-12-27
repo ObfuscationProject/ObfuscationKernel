@@ -210,7 +210,7 @@ Status usable(const Connection& connection)
     {
         return Status::invalid_argument("the connection has no role");
     }
-    if (connection.role != OK_WINDOW_ROLE_PROGRAM)
+    if (connection.role != OK_WINDOW_ROLE_PROGRAM && connection.role != OK_WINDOW_ROLE_SHELL)
     {
         return Status::permission("not a program");
     }
@@ -428,7 +428,7 @@ void Service::index_window(Window& window)
     {
         return;
     }
-    if (!window.parent)
+    if (window.kind == OK_WINDOW_KIND_TOPLEVEL)
     {
         block.focusable |= bit;
     }
@@ -517,6 +517,11 @@ void Service::close(Connection& connection, Retired& retired)
     settle();
     if (connection.desktop)
     {
+        detach_observer(connection);
+        if (connection.desktop->shell == &connection)
+        {
+            connection.desktop->shell = nullptr;
+        }
         --connection.desktop->connections;
     }
     auto** link = &connections_;
@@ -595,7 +600,7 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         scene_changed();
         return Status::success();
     }
-    if (request.role != OK_WINDOW_ROLE_PROGRAM)
+    if (request.role != OK_WINDOW_ROLE_PROGRAM && request.role != OK_WINDOW_ROLE_SHELL)
     {
         return Status::invalid_argument("window service role");
     }
@@ -611,6 +616,14 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     if (desktop->connections == desktop_connection_capacity)
     {
         return Status::no_space("the desktop's connections");
+    }
+    if (request.role == OK_WINDOW_ROLE_SHELL)
+    {
+        if (desktop->shell)
+        {
+            return Status::busy("the desktop has a shell");
+        }
+        desktop->shell = &connection;
     }
     connection.role = request.role;
     connection.desktop = desktop;
@@ -653,6 +666,7 @@ Status Service::create_desktop(const Connection& manager, ok_window_desktop& req
     slot->number = last_desktop_;
     slot->uid = request.uid;
     slot->greeter = greeter;
+    slot->work = {0, 0, screen_.width, screen_.height};
     request.desktop = last_desktop_;
     desktops_changed();
     return Status::success();
@@ -674,6 +688,7 @@ Status Service::end_desktop(const Connection& manager, uptr number, Retired& ret
         if (connection->desktop == desktop)
         {
             remove_all(*connection, retired);
+            detach_observer(*connection);
             connection->desktop = nullptr;
             connection->ended = true;
             connection->ended_unread = true;
@@ -799,8 +814,15 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     }
     const bool popup = request.kind == OK_WINDOW_KIND_POPUP;
     constexpr i32 far = OK_WINDOW_MAX_EDGE;
-    if ((!popup && request.kind != OK_WINDOW_KIND_TOPLEVEL) || !edge(request.width) || !edge(request.height)
-        || (request.flags & ~(popup ? 0U : OK_WINDOW_CREATE_UNDECORATED)) || !zero(request.reserved)
+    const bool layer = request.kind == OK_WINDOW_KIND_LAYER;
+    const bool top = request.kind == OK_WINDOW_KIND_TOPLEVEL;
+    if (layer && connection.role != OK_WINDOW_ROLE_SHELL)
+    {
+        return Status::permission("not the shell");
+    }
+    if ((!popup && !top && !layer)
+        || (layer ? (request.width || request.height) : (!edge(request.width) || !edge(request.height)))
+        || (request.flags & ~(top ? OK_WINDOW_CREATE_UNDECORATED : 0U)) || !zero(request.reserved)
         || (!popup && (request.parent || request.x || request.y)) || request.x < -far || request.x > far
         || request.y < -far || request.y > far)
     {
@@ -813,6 +835,22 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
         if (!record.parent || record.parent->dismissed)
         {
             return Status::no_device("no such parent");
+        }
+    }
+    Layer* available{};
+    if (layer)
+    {
+        for (auto& place : desktop.layers)
+        {
+            if (!place.window)
+            {
+                available = &place;
+                break;
+            }
+        }
+        if (!available)
+        {
+            return Status::no_space("desktop layers");
         }
     }
     if (connection.window_count == OK_WINDOW_MAX_WINDOWS || desktop.windows == OK_WINDOW_MAX_DESKTOP_WINDOWS)
@@ -847,7 +885,18 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     connection.windows = &record;
     ++connection.window_count;
     stack(desktop, record);
-    configure(record, request.width, request.height);
+    if (available)
+    {
+        available->window = &record;
+    }
+    else
+    {
+        if (top)
+        {
+            raise_root(record);
+        }
+        configure(record, request.width, request.height);
+    }
     request.window = record.number;
     return Status::success();
 }
@@ -897,7 +946,10 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
         return Status::invalid_argument("window limits");
     }
     const bool state = request.fields & OK_WINDOW_SET_STATE;
-    if (state && (window->parent || (request.state & ~(OK_WINDOW_STATE_MINIMIZED | OK_WINDOW_STATE_MAXIMIZED))))
+    if ((limits && window->kind == OK_WINDOW_KIND_LAYER)
+        || (state
+            && (window->kind != OK_WINDOW_KIND_TOPLEVEL
+                || (request.state & ~(OK_WINDOW_STATE_MINIMIZED | OK_WINDOW_STATE_MAXIMIZED)))))
     {
         return Status::invalid_argument("window state");
     }
@@ -934,7 +986,7 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
     {
         auto& desktop = *connection.desktop;
         if ((window->state & OK_WINDOW_STATE_MINIMIZED) && !(request.state & OK_WINDOW_STATE_MINIMIZED) && desktop.focus
-            && desktop.focus != window)
+            && desktop.focus != window && desktop.focus->kind == OK_WINDOW_KIND_TOPLEVEL)
         {
             restack(desktop, *window, desktop.focus->below);
         }
@@ -1134,6 +1186,10 @@ Status Service::present(Connection& connection, const ok_window_present& request
     {
         return Status::no_device("no such window or buffer");
     }
+    if (window->kind == OK_WINDOW_KIND_LAYER && !window->serial)
+    {
+        return Status::invalid_argument("set the layer first");
+    }
     auto& buffer = *selected;
     if (request.damage_count > OK_WINDOW_MAX_DAMAGE || !zero(request.reserved) || request.serial > window->serial)
     {
@@ -1183,7 +1239,14 @@ Status Service::present(Connection& connection, const ok_window_present& request
         {
             ready_changed(*connection.desktop, true);
         }
-        appear(*window);
+        if (window->kind == OK_WINDOW_KIND_LAYER)
+        {
+            update_work(*connection.desktop);
+        }
+        else
+        {
+            appear(*window);
+        }
     }
     if (changed)
     {
@@ -1253,7 +1316,7 @@ Status Service::resize(u32 number, u32 width, u32 height)
     {
         return Status::no_device("no such window");
     }
-    if (window->parent || !edge(width) || !edge(height))
+    if (window->kind != OK_WINDOW_KIND_TOPLEVEL || !edge(width) || !edge(height))
     {
         return Status::invalid_argument("window size");
     }
@@ -1744,6 +1807,7 @@ Status Service::set_screen(const Connection& compositor, const ok_window_screen&
     {
         return Status::invalid_argument("screen record");
     }
+    const bool resized = screen_.width != request.width || screen_.height != request.height;
     const bool first = !screen_.width;
     screen_ = request;
     if (first)
@@ -1755,13 +1819,25 @@ Status Service::set_screen(const Connection& compositor, const ok_window_screen&
     pointer_y_ = bounded(pointer_y_, 0, request.height - 1);
     for (auto& desktop : desktops_)
     {
+        if (!desktop.number)
+        {
+            continue;
+        }
+        for (auto& layer : desktop.layers)
+        {
+            if (layer.window && layer.window->layer)
+            {
+                layout_layer(layer);
+            }
+        }
+        update_work(desktop, resized);
         for (auto* window = desktop.bottom; window; window = window->above)
         {
             if (window->state & OK_WINDOW_STATE_MAXIMIZED)
             {
                 fill_screen(*window);
             }
-            else if (!window->parent)
+            else if (window->kind == OK_WINDOW_KIND_TOPLEVEL)
             {
                 keep_reachable(*window);
             }
@@ -1949,6 +2025,12 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
         const auto target = hit();
         if (desktop)
         {
+            if (focused_ && focused_->layer == OK_WINDOW_LAYER_OVERLAY
+                && (!target.window || &root_of(*target.window) != focused_))
+            {
+                focused_->close_unread = true;
+                notify(*focused_->connection);
+            }
             dismiss_others(*desktop, target.part == Part::content ? target.window : nullptr);
         }
         if (!target.window)
@@ -2374,15 +2456,12 @@ void Service::keep_reachable(Window& window) const
 
 void Service::fill_screen(Window& window)
 {
-    if (!window.framed())
-    {
-        window.x = window.y = 0;
-        configure(window, screen_.width, screen_.height);
-        return;
-    }
-    window.x = static_cast<i32>(screen_.border);
-    window.y = static_cast<i32>(screen_.border + screen_.title);
-    configure(window, screen_.width - 2 * screen_.border, screen_.height - 2 * screen_.border - screen_.title);
+    const auto& work = window.connection->desktop->work;
+    const auto border = window.framed() ? screen_.border : 0;
+    const auto title = window.framed() ? screen_.title : 0;
+    window.x = static_cast<i32>(work.x + border);
+    window.y = static_cast<i32>(work.y + border + title);
+    configure(window, work.width - 2 * border, work.height - 2 * border - title);
 }
 
 // ---- Focus and order ---------------------------------------------------------
@@ -2401,9 +2480,9 @@ Status Service::act(Connection& connection, const ok_window_action& request)
     const bool resizing = request.action == OK_WINDOW_ACTION_RESIZE;
     constexpr u32 across = OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_RIGHT;
     constexpr u32 along = OK_WINDOW_EDGE_TOP | OK_WINDOW_EDGE_BOTTOM;
-    if (!request.action || request.action > OK_WINDOW_ACTION_RESIZE || !zero(request.reserved) || window->parent
-        || (request.edges & ~(across | along)) || (request.edges & across) == across || (request.edges & along) == along
-        || resizing != (request.edges != 0))
+    if (!request.action || request.action > OK_WINDOW_ACTION_RESIZE || !zero(request.reserved)
+        || window->kind != OK_WINDOW_KIND_TOPLEVEL || (request.edges & ~(across | along))
+        || (request.edges & across) == across || (request.edges & along) == along || resizing != (request.edges != 0))
     {
         return Status::invalid_argument("window action");
     }
@@ -2555,6 +2634,37 @@ void Service::offer_clipboard()
     }
 }
 
+// Insert below the first higher layer without searching through applications.
+void Service::raise_root(Window& window)
+{
+    auto& desktop = *window.connection->desktop;
+    Window* next{};
+    for (const auto& entry : desktop.layers)
+    {
+        auto* other = entry.window;
+        if (other && other->layer > window.layer && other->layer >= OK_WINDOW_LAYER_PANEL
+            && (!next || desktop.index->rank(*other) < desktop.index->rank(*next)))
+        {
+            next = other;
+        }
+    }
+    Window* below = next ? next->below : desktop.top;
+    if (window.layer == OK_WINDOW_LAYER_BACKGROUND)
+    {
+        below = nullptr;
+        for (const auto& entry : desktop.layers)
+        {
+            auto* other = entry.window;
+            if (other && other != &window && other->layer == OK_WINDOW_LAYER_BACKGROUND
+                && (!below || desktop.index->rank(*other) > desktop.index->rank(*below)))
+            {
+                below = &group_end(*other);
+            }
+        }
+    }
+    restack(desktop, window, below);
+}
+
 void Service::activate(Window& toplevel)
 {
     auto& desktop = *toplevel.connection->desktop;
@@ -2562,9 +2672,13 @@ void Service::activate(Window& toplevel)
     {
         set_state(toplevel, toplevel.state & ~OK_WINDOW_STATE_MINIMIZED);
     }
-    if (&group_end(toplevel) != desktop.top)
+    if (toplevel.kind == OK_WINDOW_KIND_TOPLEVEL)
     {
-        restack(desktop, toplevel, desktop.top);
+        raise_root(toplevel);
+    }
+    else if (toplevel.keyboard != OK_WINDOW_KEYBOARD_ON_DEMAND)
+    {
+        return;
     }
     desktop.focus = &toplevel;
 }
@@ -2574,7 +2688,10 @@ void Service::activate(Window& toplevel)
 void Service::appear(Window& toplevel)
 {
     auto& desktop = *toplevel.connection->desktop;
-    keep_reachable(toplevel);
+    if (!(toplevel.state & OK_WINDOW_STATE_MAXIMIZED))
+    {
+        keep_reachable(toplevel);
+    }
     if (toplevel.state & OK_WINDOW_STATE_MINIMIZED)
     {
         return;
@@ -2583,7 +2700,7 @@ void Service::appear(Window& toplevel)
     {
         activate(toplevel);
     }
-    else if (desktop.focus != &toplevel)
+    else if (desktop.focus != &toplevel && desktop.focus->kind == OK_WINDOW_KIND_TOPLEVEL)
     {
         restack(desktop, toplevel, desktop.focus->below);
     }
@@ -2603,6 +2720,7 @@ void Service::set_state(Window& toplevel, u32 state)
         index_group(toplevel);
         return;
     }
+    mark(toplevel.connection->desktop->maximized, toplevel.number, state & OK_WINDOW_STATE_MAXIMIZED);
     toplevel.moving_edges = 0;
     if (state & OK_WINDOW_STATE_MAXIMIZED)
     {
@@ -2675,7 +2793,7 @@ void Service::settle()
             each.focus = each.index->highest(0, 0, true);
         }
     }
-    auto* const focus = desktop ? desktop->focus : nullptr;
+    auto* const focus = desktop ? keyboard_focus(*desktop) : nullptr;
     if (focus != focused_)
     {
         QueuedEvent event{};
@@ -2797,6 +2915,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
     {
         return status;
     }
+    put(connection.output_unread, event_of(OK_WINDOW_EVENT_OUTPUT_CHANGED, 0));
     for (auto* window = connection.windows; window; window = window->next)
     {
         auto size = event_of(OK_WINDOW_EVENT_CONFIGURE, window->number);
@@ -2894,8 +3013,8 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
 
 bool Service::readable(const Connection& connection) const
 {
-    if (connection.ended_unread || connection.desktops_unread || connection.queue_count || connection.queue_lost
-        || connection.clipboard_unread || connection.scene_unread)
+    if (connection.ended_unread || connection.desktops_unread || connection.output_unread || connection.queue_count
+        || connection.queue_lost || connection.clipboard_unread || connection.scene_unread)
     {
         return true;
     }
@@ -2995,6 +3114,11 @@ void Service::remove_window(Window& target, Retired& retired)
         if (!window.parent && visible(window))
         {
             ready_changed(*connection.desktop, false);
+        }
+        mark(connection.desktop->maximized, window.number, false);
+        if (window.kind == OK_WINDOW_KIND_LAYER)
+        {
+            remove_layer(window);
         }
         unstack(*connection.desktop, window);
         forget(window);

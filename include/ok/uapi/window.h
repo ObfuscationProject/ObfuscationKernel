@@ -17,6 +17,7 @@
  *            desktop's windows and /dev/input delivers nothing. It may leave and
  *            another come: the windows stay.
  *   program  the uid of the desktop it names: owns windows on that desktop.
+ *   shell  one program per desktop with layer and task rights.
  *
  * An unminimized window appears on its first PRESENT. The kernel allocates
  * its buffers; the program maps one with mmap(MAP_SHARED) at the returned
@@ -64,13 +65,14 @@
 #define OK_WINDOW_ROLE_MANAGER 1U
 #define OK_WINDOW_ROLE_PROGRAM 2U
 #define OK_WINDOW_ROLE_COMPOSITOR 3U
+#define OK_WINDOW_ROLE_SHELL 4U
 
 struct ok_window_connect
 {
     uint32_t size;    /* sizeof(struct ok_window_connect) */
     uint32_t version; /* in: OK_WINDOW_UAPI_VERSION */
     uint32_t role;    /* OK_WINDOW_ROLE_* */
-    uint32_t desktop; /* program: the desktop's number; others: 0 */
+    uint32_t desktop; /* desktop roles: its number; others: 0 */
     uint32_t reserved[4];
 };
 
@@ -109,6 +111,7 @@ struct ok_window_desktops
 };
 
 #define OK_WINDOW_KIND_TOPLEVEL 1U
+#define OK_WINDOW_KIND_LAYER 3U /* shell: zero extent until SET_LAYER */
 #define OK_WINDOW_KIND_POPUP 2U /* bound to a parent, above it, gone with it */
 
 #define OK_WINDOW_CREATE_UNDECORATED 1U /* toplevel with client-side decorations */
@@ -225,6 +228,7 @@ struct ok_window_present
 #define OK_WINDOW_EVENT_LOCKED 15U /* manager, window 0; values: the desktop, 1 when the kernel blanked the screen */
 
 #define OK_WINDOW_EVENT_DESKTOPS_CHANGED 16U /* query again, coalesced */
+#define OK_WINDOW_EVENT_OUTPUT_CHANGED 17U
 
 #define OK_WINDOW_MODIFIER_SHIFT 1U
 #define OK_WINDOW_MODIFIER_CONTROL 2U
@@ -267,6 +271,42 @@ struct ok_window_screen
 #define OK_WINDOW_EDGE_RIGHT 2U
 #define OK_WINDOW_EDGE_TOP 4U
 #define OK_WINDOW_EDGE_BOTTOM 8U
+
+#define OK_WINDOW_MAX_LAYERS 8U
+#define OK_WINDOW_LAYER_BACKGROUND 1U
+#define OK_WINDOW_LAYER_PANEL 2U
+#define OK_WINDOW_LAYER_OVERLAY 3U
+#define OK_WINDOW_LAYER_LOCK 4U /* greeter desktop only */
+
+#define OK_WINDOW_KEYBOARD_NONE 0U
+#define OK_WINDOW_KEYBOARD_ON_DEMAND 1U
+#define OK_WINDOW_KEYBOARD_EXCLUSIVE 2U
+
+struct ok_window_layer
+{
+    uint32_t size;
+    uint32_t window;
+    uint32_t layer;
+    uint32_t anchors; /* OK_WINDOW_EDGE_* */
+    uint32_t width;   /* zero stretches between opposite anchors */
+    uint32_t height;
+    uint32_t left, right, top, bottom; /* margins */
+    uint32_t exclusive;                /* depth from a single anchored edge, including margin */
+    uint32_t keyboard;
+    uint32_t output, scale; /* reserved, zero */
+};
+
+/* GET_OUTPUT subscribes to OUTPUT_CHANGED. Zero extent until SET_SCREEN. */
+struct ok_window_output
+{
+    uint32_t size;
+    uint32_t output;
+    uint32_t scale;
+    uint32_t width;
+    uint32_t height;
+    struct ok_window_rectangle work;
+    uint32_t reserved;
+};
 
 struct ok_window_action
 {
@@ -386,5 +426,7 @@ struct ok_window_title
 #define OK_WINDOW_IOC_GET_TITLE 0x6f570013U
 
 #define OK_WINDOW_IOC_GET_DESKTOPS 0x6f570014U
+#define OK_WINDOW_IOC_GET_OUTPUT 0x6f570015U
+#define OK_WINDOW_IOC_SET_LAYER 0x6f570016U
 
 #endif

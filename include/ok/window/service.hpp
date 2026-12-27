@@ -119,7 +119,9 @@ struct Window
     Connection* connection{};
     Window* parent{};
     u32 number{};
-    u32 kind{};
+    u8 kind{};
+    u8 layer{};
+    u8 keyboard{};
     i32 x{}; // On the desktop; a popup's is relative to its parent.
     i32 y{};
     u32 state{}; // OK_WINDOW_STATE_*
@@ -203,6 +205,14 @@ struct WindowIndex
     Window* highest(i32 x, i32 y, bool focus) const;
 };
 
+struct Layer
+{
+    Window* window{};
+    ok_window_layer options{};
+};
+
+using WindowMask = std::array<u32, OK_WINDOW_MAX_DESKTOP_WINDOWS / 32>;
+
 struct Desktop
 {
     u32 number{}; // 0: a free slot.
@@ -222,9 +232,14 @@ struct Desktop
     u32 windows{};
     WindowIndex* index{};
     Window* popups{};
+    Connection* shell{};
+    Connection* observers{};
+    std::array<Layer, OK_WINDOW_MAX_LAYERS> layers{};
+    ok_window_rectangle work{};
+    WindowMask maximized{};
     Window* bottom{}; // Stacking order, linked through above and below.
     Window* top{};
-    Window* focus{}; // A toplevel; has the keys while the desktop is shown.
+    Window* focus{}; // Restored when an exclusive layer leaves.
     usize pages{};   // Buffer pages charged to it.
     // The clipboard's item; null when it is empty.
     Buffer* clipboard{};
@@ -276,6 +291,9 @@ struct Connection
     bool ended_unread{};
     bool watch_desktops{};
     bool desktops_unread{};
+    bool output_unread{};
+    Connection* observer_next{};
+    Connection** observer_link{};
     bool wake{};          // Something became readable since the node last looked.
     u32 last_serial{};    // The newest press it was sent.
     u32 clipboard_item{}; // The newest item it set or was told of.
@@ -327,6 +345,8 @@ public:
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
+    Status get_output(Connection& connection, ok_window_output& request);
+    Status set_layer(Connection& connection, const ok_window_layer& request);
     Status get_desktops(Connection& manager, ok_window_desktops& request);
     void activity(u64 nanoseconds);
     Status create_desktop(const Connection& manager, ok_window_desktop& request, WindowIndex& index);
@@ -547,6 +567,13 @@ private:
     void activate(Window& toplevel);
     void appear(Window& toplevel);
     void set_state(Window& toplevel, u32 state);
+    void raise_root(Window& window);
+    void layout_layer(Layer& layer);
+    void update_work(Desktop& desktop, bool screen_changed = false);
+    void remove_layer(Window& window);
+    static Window* keyboard_focus(Desktop& desktop);
+    static void detach_observer(Connection& connection);
+    static void mark(WindowMask& mask, u32 number, bool present);
     void fill_screen(Window& toplevel);
     void keep_reachable(Window& toplevel) const;
     void dismiss_others(Desktop& desktop, const Window* kept);

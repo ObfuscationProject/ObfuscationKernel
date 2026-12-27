@@ -682,6 +682,18 @@ public:
                         return service.connect(connection, call.euid, record, seat);
                     }
                 );
+            case OK_WINDOW_IOC_SET_LAYER:
+                return with(
+                    ok_window_layer{},
+                    [&](const auto& record) { return service.set_layer(connection, record); }
+                );
+            case OK_WINDOW_IOC_GET_OUTPUT:
+                return answer(
+                    call,
+                    argument,
+                    ok_window_output{},
+                    [&](auto& record) { return service.get_output(connection, record); }
+                );
             case OK_WINDOW_IOC_GET_DESKTOPS:
                 return answer(
                     call,
