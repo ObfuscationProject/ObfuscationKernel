@@ -169,7 +169,14 @@ calls `drive_events()` once; its bottom half then posts the source and the
 loop serves it only after a post. A consumer that stops before the source is
 empty (a one-byte console step, the Ethernet receive budget) posts it again.
 An undriven source, before the service starts or without a bound line, is
-polled on every pass. The UART receive rings are one
+polled on every pass. A driver's `driven` flag is stored with release and
+read with acquire ordering. Each CPU counts its own posts in its
+`CpuInterrupts` record with interrupts masked, because a secondary CPU's
+bottom half and the consumer can post at the same time without a common lock;
+`event_statistics()` adds the CPUs up. The counts are for the report: only the
+posted flag decides whether a source is served.
+
+The UART receive rings are one
 `ConsoleRing` (`src/interrupt/console_ring.hpp`) on every profile: the
 handler fills it, and the console is read outside the handler only to refill
 a ring that overflowed.

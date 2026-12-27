@@ -914,6 +914,38 @@ static void check_event_sources()
     CHECK(!interrupt::event_driven(EventSource::input) && interrupt::take_event(EventSource::input));
 }
 
+// A secondary CPU's bottom half posts while the consumer posts again for a
+// receive budget that stopped short: no post is missing from the count.
+static void check_network_event_race()
+{
+    using namespace interrupt;
+    constexpr auto network = EventSource::network;
+    const auto before = event_statistics(network);
+    CHECK(before.driven && !events_posted());
+    constexpr usize posts = 100000;
+    std::atomic<unsigned> ready{};
+    auto producer = [&](smp::CpuId cpu)
+    {
+        smp::ScopedHostedCpu here(cpu);
+        ++ready;
+        while (ready.load() != 2)
+        {
+            std::this_thread::yield();
+        }
+        for (usize i = 0; i < posts; ++i)
+        {
+            post_event(network);
+        }
+    };
+    std::thread ap(producer, 1);
+    producer(0);
+    ap.join();
+    CHECK(event_statistics(network).posted == before.posted + 2 * posts);
+    CHECK(take_event(network) && !take_event(network));
+    CHECK(event_statistics(network).served == before.served + 1);
+    smp::cpu_record(0).ipi_pending.store(0);
+}
+
 // A post from a CPU other than the consumer sends the consumer one IPI per
 // idle-to-posted change; the consumer's own posts send none.
 static std::array<usize, smp::max_cpus> model_ipis{};
@@ -1314,6 +1346,7 @@ int main()
     check_wait_queue_enlist();
     check_wake_source();
     check_event_sources();
+    check_network_event_race();
     check_console_ring();
     // Drives the console source, which check_console_ring() expects undriven.
     check_event_consumer_ipi();
