@@ -1787,8 +1787,8 @@ u64 SchedulerState::cpu_busy_ns(smp::CpuId cpu) const
     {
         return 0;
     }
-    const auto times = cpu_slots_[cpu].times.read();
-    const auto now = accounting_now();
+    u64 now{};
+    const auto times = cpu_slots_[cpu].times.read([&] { now = accounting_now(); });
     return times.since_ns && now > times.since_ns ? times.busy_ns + (now - times.since_ns) : times.busy_ns;
 }
 

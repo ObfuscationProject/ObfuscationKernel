@@ -368,6 +368,25 @@ void accounting()
     CHECK(
         scheduler->process_cpu_ns(pa) == 500 && scheduler->process_cpu_ns(pb) == 100 && scheduler->cpu_busy_ns(0) == 600
     );
+    // The owner vacates while the reader samples the clock.
+    static sched::Scheduler* owner;
+    owner = scheduler.get();
+    scheduler->set_accounting_clock(
+        []() noexcept -> u64
+        {
+            if (owner)
+            {
+                auto* running = owner;
+                owner = nullptr;
+                clock_now = 1801;
+                running->put_prev(0);
+                clock_now = 1820;
+            }
+            return clock_now;
+        }
+    );
+    const auto observed = scheduler->cpu_busy_ns(0);
+    CHECK(observed == 601 && scheduler->cpu_busy_ns(0) == observed);
     pa.set_command("/usr/bin/a-program-with-a-long-name", std::string_view("one\0two\0", 8));
     CHECK(pa.command_name() == "a-program-with-" && pa.command_line() == std::string_view("one\0two\0", 8));
     const std::string longer(300, 'x');

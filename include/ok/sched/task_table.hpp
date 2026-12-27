@@ -684,6 +684,14 @@ public:
 
     [[nodiscard]] Sample read() const noexcept
     {
+        return read([] {});
+    }
+
+    // A running slice must cover the clock sample used to extend it.
+    template <typename SampleClock>
+    requires std::invocable<SampleClock&>
+    [[nodiscard]] Sample read(SampleClock&& sample_clock) const noexcept
+    {
         for (;;)
         {
             const auto before = __atomic_load_n(&sequence_, __ATOMIC_ACQUIRE);
@@ -692,6 +700,7 @@ public:
             {
                 words[i] = __atomic_load_n(&words_[i], __ATOMIC_RELAXED);
             }
+            sample_clock();
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if ((before & 1) == 0 && __atomic_load_n(&sequence_, __ATOMIC_RELAXED) == before)
             {

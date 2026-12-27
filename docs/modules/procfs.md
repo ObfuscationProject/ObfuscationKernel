@@ -75,8 +75,10 @@ it leaves (`SchedulerState::occupy_locked`, `vacate_cpu_slot`), read from the
 clock the runtime sets once monotonic time works
 (`set_accounting_clock`). Other CPUs read a CPU's times and dispatch counts
 under a seqcount of 32-bit words (`CpuTimes`), since half of the profiles lack
-64-bit atomics. A read adds the running stretch. The runtime samples the clock
-around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting).
+64-bit atomics. A busy-time read samples the clock before validating the
+sequence. If the CPU changed its accounting in the meantime, the reader
+retries both samples. The runtime samples the clock around user entry
+for [Linux CPU accounting](process-resources.md#cpu-accounting).
 
 - All of it is reported as user time (`utime`, the first `cpu` column); procfs
   keeps the combined total even though getrusage separates system time. The tick is 1/100 s.
