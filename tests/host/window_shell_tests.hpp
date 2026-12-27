@@ -1078,8 +1078,57 @@ void stale_popup()
     desk.finish_typing();
 }
 
+void withdraw_pictures()
+{
+    for (bool captured : {false, true})
+    {
+        Typing desk;
+        auto& s = desk.service;
+        auto& p = desk.program;
+        auto menu = popup(desk.field.window);
+        const auto parent = desk.window(p, menu).value();
+        desk.draw(p, parent, 100, 50);
+        const auto child = desk.window(p, popup(parent)).value();
+        desk.draw(p, child, 60, 25);
+        desk.go(desk.at(child).shown_x + 2, desk.at(child).shown_y + 2);
+        desk.press(left_button);
+        CHECK(desk.only(p, OK_WINDOW_EVENT_BUTTON).front().window == child);
+        if (captured)
+        {
+            CHECK(desk.look().size() == 3);
+        }
+        CHECK(s.reposition(p, {sizeof(ok_window_reposition), parent, 700, 0, 40, 30}));
+        CHECK(!desk.at(parent).content && !desk.at(child).shown && s.readable(desk.compositor));
+        const auto events = desk.events(p);
+        unsigned frames = 0, cancellations = 0;
+        for (const auto& event : events)
+        {
+            frames += event.type == OK_WINDOW_EVENT_FRAME && event.window != desk.field.window;
+            cancellations += event.type == OK_WINDOW_EVENT_BUTTON && event.flags == OK_WINDOW_RELEASE_CANCELLED;
+        }
+        CHECK(frames == 2 && cancellations == 1);
+        desk.release(left_button);
+        CHECK(desk.look().size() == 1 && desk.only(p, OK_WINDOW_EVENT_FRAME).empty());
+        desk.draw(p, parent, 40, 30);
+        CHECK(desk.at(child).shown && desk.look().size() == 3);
+        desk.finish_typing();
+    }
+    Typing desk;
+    desk.enable();
+    auto menu = toplevel(100, 60);
+    menu.kind = OK_WINDOW_KIND_CANDIDATE;
+    menu.field = desk.field.field;
+    const auto id = desk.window(desk.engine, menu).value();
+    desk.paint(desk.engine, id);
+    CHECK(desk.service.set_screen(desk.compositor, Desk::screen(35, 100)));
+    const auto frames = desk.only(desk.engine, OK_WINDOW_EVENT_FRAME);
+    CHECK(frames.size() == 1 && frames[0].window == id && !desk.engine.windows->content);
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    withdraw_pictures();
     stale_popup();
     popup_versions();
     private_retirement();

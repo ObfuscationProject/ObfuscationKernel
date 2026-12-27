@@ -434,6 +434,7 @@ Window* WindowIndex::highest(i32 x, i32 y, bool focus) const
 void Service::index_window(Window& window)
 {
     const auto* const parent = window.parent;
+    const bool was_shown = window.shown;
     window.shown_x = window.x + (parent ? parent->shown_x : 0);
     window.shown_y = window.y + (parent ? parent->shown_y : 0);
     window.shown = window.content && !window.dismissed && !(window.state & OK_WINDOW_STATE_MINIMIZED)
@@ -449,6 +450,10 @@ void Service::index_window(Window& window)
     block.focusable &= ~bit;
     if (!window.shown)
     {
+        if (was_shown && parent && !window.dismissed && window.content && window.connection->extended)
+        {
+            hide_popup(window);
+        }
         return;
     }
     if (window.kind == OK_WINDOW_KIND_TOPLEVEL)

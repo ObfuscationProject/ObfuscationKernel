@@ -174,6 +174,9 @@ the device that began it is lost, whatever other devices hold.
   before drawing, including the first picture. A picture exceeding the
   current extent returns EAGAIN on an older or zero serial and EINVAL
   on the current serial. The client keeps the buffer on failure.
+  Shrinking below a presented picture withdraws it, hides descendants
+  and cancels their grabs. A pending FRAME completes even if the scene
+  still holds the buffer. Wait separately for BUFFER_RELEASED.
   Use GRABBED with the newest press serial received for this root to reject
   delayed openings. A press outside dismisses a grabbed or flagless popup.
   PASSIVE skips this grab. Only GRABBED takes a serial. Ancestor dismissal
@@ -437,7 +440,8 @@ coordinates and allocate a fitting picture. Use CREATE_BUFFER, shared
 mmap and PRESENT on the engine fd with the configure serial. A larger
 picture follows the same EAGAIN and EINVAL rules as a popup. Drain
 new configurations and
-redraw. An old oversized picture is withdrawn immediately. The original
+redraw. Withdrawal of an oversized candidate also completes its
+outstanding FRAME, independently of BUFFER_RELEASED. The original
 preferred extent is retained for later growth.
 
 Candidate BUTTON and WHEEL records wait for KEY_DISPATCHED on every

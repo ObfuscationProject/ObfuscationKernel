@@ -682,6 +682,8 @@ private:
     void activate(Window& toplevel);
     void appear(Window& toplevel);
     void set_state(Window& toplevel, u32 state);
+    void withdraw_oversized(Window& window, u32 width, u32 height);
+    void hide_popup(Window& window);
     void resolve_popup(Window& window, bool force = false);
     void fit_popups(Desktop& desktop);
     void raise_root(Window& window);

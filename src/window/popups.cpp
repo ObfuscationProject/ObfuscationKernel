@@ -75,9 +75,54 @@ void Service::resolve_popup(Window& window, bool force)
         {
             scene_changed();
         }
+        withdraw_oversized(window, width, height);
         window.x = x;
         window.y = y;
         configure(window, width, height);
+    }
+}
+
+void Service::withdraw_oversized(Window& window, u32 width, u32 height)
+{
+    if (window.content && (window.content->width > width || window.content->height > height))
+    {
+        if (window.shown && window.connection->desktop->number == shown_)
+        {
+            scene_changed();
+        }
+        give_back(window, *window.content);
+        window.content = nullptr;
+        hide_popup(window);
+    }
+}
+
+void Service::hide_popup(Window& window)
+{
+    // A superseded scene must not rearm this wait.
+    if (window.frame_wanted || window.frame_composed)
+    {
+        window.frame_wanted = window.frame_composed = false;
+        window.frame_time = now_;
+        window.frame_unread = true;
+        notify(*window.connection);
+    }
+    if (hover_ == &window)
+    {
+        tell_pointer(window, false, now_);
+        hover_ = nullptr;
+    }
+    if (grab_.window == &window || grab_.origin == window.number)
+    {
+        grab_ = {};
+    }
+    for (auto& down : pressed_)
+    {
+        if (down.window == window.number)
+        {
+            auto logical = down;
+            down.window = down.desktop = 0;
+            release(logical, now_, true);
+        }
     }
 }
 
