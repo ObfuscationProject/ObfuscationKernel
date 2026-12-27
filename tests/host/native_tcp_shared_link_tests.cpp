@@ -502,10 +502,13 @@ void driven_backlog(Kernel& kernel, Link& extension)
     CHECK(kernel.poll_network() && native::notify_udp_receives(kernel));
     // Only the queued frame remains after consuming the sender's post.
     CHECK(!interrupt::events_posted() && !native::udp_work_pending(kernel));
-    expect(kernel.transmit_backlog().pending == 1 && !kernel.network_deadline());
+    // The full ring is looked at again after 10 ms, not on every pass.
+    const auto retry = kernel.network_deadline();
+    expect(kernel.transmit_backlog().pending == 1 && retry > mock::now && retry <= mock::now + 10'000'000);
     smp::return_work[0].begin();
     native::ReturnBudget stalled{mock::now, ~u64{0}};
-    expect(!stalled.available(kernel, owner, owner.leader()));
+    expect(stalled.available(kernel, owner, owner.leader()));
+    expect(stalled.deadline == retry);
 
     extension.returned = 1;
     CHECK(kernel.poll_network());
