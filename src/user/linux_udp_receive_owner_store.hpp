@@ -111,21 +111,13 @@ public:
         {
             return {{}, valid, false};
         }
-        usize slot = capacity;
-        for (usize index = 0; index < capacity; ++index)
+        const usize slot = thread.entry_stack.slot;
+        if (slot >= capacity || members_[slot].pid)
         {
-            const auto& entry = members_[index];
-            if (entry.pid == process.pid() && entry.tid == thread.tid)
+            if (slot < capacity && members_[slot].pid == process.pid() && members_[slot].tid == thread.tid)
             {
                 return {{}, Status::fault("duplicate Linux UDP receive ownership"), false};
             }
-            if (!entry.pid && slot == capacity)
-            {
-                slot = index;
-            }
-        }
-        if (slot == capacity)
-        {
             return {{}, Status::no_memory("Linux UDP receive membership pressure"), false};
         }
         if (sequences_[slot] == ~u64{0})

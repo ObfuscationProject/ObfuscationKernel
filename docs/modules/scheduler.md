@@ -497,3 +497,13 @@ Thread handles, wait tickets, detached wakes and deadline keys use 32-bit
 slot indexes. The all-ones thread index denotes an external registration.
 Process slots have their own 16-bit sentinel. Timer keys follow all thread
 keys. Neither index determines the width of the CPU affinity mask.
+
+A shared PID and TID hash index stores logical slots. The leader keeps its
+PID through final unpin. Embryos reserve space before publication. Reuse
+unlinks the previous identities, and readers validate the slot under its
+task lock. The directory writer is a leaf lock. Process iteration skips
+empty groups of 32 slots. Each PCB tracks live and recorded threads
+separately, including an exited leader until exec or reap.
+
+Ordinary syscall routing checks the caller's lease for PTY, poll, child,
+UDP and VFS state. Linux UDP membership follows that same lease slot.

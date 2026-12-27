@@ -169,6 +169,38 @@ void claim_and_faults()
 
 void ranges()
 {
+    static TaskIndex<1024, 8> directory;
+    std::array<u32, 1024> ids{};
+    for (usize i = 0; i < ids.size(); ++i)
+    {
+        check(directory.claim(0) == i, "next free slot");
+        directory.install(i * 8, ids[i] = i + 1);
+        directory.install(i * 8 + 7, 8193 + i);
+    }
+    check(!directory.claim(0), "directory full");
+    u32 random = 42;
+    for (u32 round = 0; round < 10000; ++round)
+    {
+        random = random * 1664525 + 1013904223;
+        const auto slot = random % ids.size();
+        check(directory.lookup(ids[slot]) == slot * 8, "reference lookup");
+        directory.release(slot);
+        check(!directory.lookup(ids[slot]) && !directory.lookup(8193 + slot), "unlink all records");
+        check(directory.claim(random % 1024) == slot, "reuse only free slot");
+        directory.install(slot * 8, ids[slot] = 16385 + round);
+    }
+    for (usize i = 0; i < 1023; ++i)
+    {
+        directory.release(i);
+    }
+    usize visited = 0;
+    for (auto i : directory.occupied())
+    {
+        check(i == 1023, "last sparse slot");
+        ++visited;
+    }
+    check(visited == 1, "only one occupied slot");
+
     static std::array<Slot, max_processes> slots{};
     check(allocate(slots[3], 30) && allocate(slots[5], 50) && allocate(slots[9], 90), "three slots");
     set_state(slots[5], ProcessLifecycle::zombie);

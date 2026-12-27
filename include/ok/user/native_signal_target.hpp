@@ -89,30 +89,23 @@ struct DirectedSignalTarget
     {
         return {};
     }
-    for (auto& process : scheduler.processes())
+    auto* thread = scheduler.find_record(tid);
+    if (!thread || (group && thread->owner != group))
     {
-        if (group && process.pid() != group)
-        {
-            continue;
-        }
-        for (auto& thread : process.thread_records())
-        {
-            if (thread.tid != tid || thread.owner != process.pid())
-            {
-                continue;
-            }
-            const auto wait = scheduler.wait_snapshot(process, thread);
-            const bool retired = wait.state == sched::ProcessState::exited;
-            // The group leader remains addressable until wait/reap even after
-            // its native entry resources are gone. Retired nonleaders do not.
-            if (retired && tid != process.pid())
-            {
-                return {};
-            }
-            return {&process, &thread, retired, wait};
-        }
+        return {};
     }
-    return {};
+    auto* process = scheduler.find(thread->owner);
+    if (!process)
+    {
+        return {};
+    }
+    const auto wait = scheduler.wait_snapshot(*process, *thread);
+    const bool retired = wait.state == sched::ProcessState::exited;
+    if (retired && tid != process->pid())
+    {
+        return {};
+    }
+    return {process, thread, retired, wait};
 }
 
 // The callback owns actual target action/queue acquisition. In particular it is

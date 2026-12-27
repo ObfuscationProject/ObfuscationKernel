@@ -289,6 +289,7 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
     signals_ = {};
     resources_ = {};
     threads_ = {};
+    live_mask_ = record_mask_ = live_count_ = record_count_ = 0;
     children_ = {};
     state_ = TaskState::created;
     exit_code_ = 0;
@@ -331,6 +332,7 @@ Status ProcessControlBlock::add_thread(ThreadId tid, arch::CpuContext context, T
         .context = context,
         .slot_state = state == TaskState::exited ? ThreadSlotState::exited : ThreadSlotState::live
     };
+    update_slot(*slot);
     return Status::success();
 }
 
@@ -368,7 +370,7 @@ const ThreadControlBlock* ProcessControlBlock::main_thread() const
     {
         return &threads_[0];
     }
-    for (const auto& thread : threads_)
+    for (const auto& thread : live_threads())
     {
         if (thread.slot_state == ThreadSlotState::live)
         {

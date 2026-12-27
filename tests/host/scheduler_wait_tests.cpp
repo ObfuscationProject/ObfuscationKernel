@@ -1051,7 +1051,7 @@ void test_exiting_slice()
     CHECK(f.scheduler.process_cpu_ns(process) == 90);
 }
 
-usize visits(SlotIndices indices)
+usize visits(auto indices)
 {
     usize count = 0;
     for ([[maybe_unused]] auto i : indices)

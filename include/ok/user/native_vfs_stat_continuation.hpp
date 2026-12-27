@@ -324,6 +324,21 @@ public:
         return attempt(scheduler, *record, admit, copy, complete);
     }
 
+    [[nodiscard]] bool pending(const sched::ThreadControlBlock& thread) const
+    {
+        const auto lease = thread.entry_stack;
+        if (!lease.pool)
+        {
+            return pending(thread.owner, thread.tid) != Handle{};
+        }
+        if (lease.pool != pool_ || lease.slot >= capacity)
+        {
+            return false;
+        }
+        const auto& record = records_[lease.slot];
+        return record.lease == lease && record.pid == thread.owner && record.tid == thread.tid && record.pending;
+    }
+
     [[nodiscard]] Handle pending(sched::ProcessId pid, sched::ThreadId tid) const
     {
         for (usize slot = 0; slot < capacity; ++slot)

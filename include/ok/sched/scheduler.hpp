@@ -568,23 +568,23 @@ public:
     // Threads that have not exited, in slot order.
     [[nodiscard]] LiveThreads live_threads()
     {
-        return {threads_.data(), threads_.size()};
+        return {threads_.data(), live_mask_, live_count_};
     }
 
     [[nodiscard]] ConstLiveThreads live_threads() const
     {
-        return {threads_.data(), threads_.size()};
+        return {threads_.data(), live_mask_, live_count_};
     }
 
     // Live threads and exited records, in slot order: what still holds a slot.
     [[nodiscard]] ThreadRecords thread_records()
     {
-        return {threads_.data(), threads_.size()};
+        return {threads_.data(), record_mask_, record_count_};
     }
 
     [[nodiscard]] ConstThreadRecords thread_records() const
     {
-        return {threads_.data(), threads_.size()};
+        return {threads_.data(), record_mask_, record_count_};
     }
 
     [[nodiscard]] usize live_count() const
@@ -628,15 +628,12 @@ public:
     // The position of a TCB of this process; max_threads_per_process otherwise.
     [[nodiscard]] usize slot_of(const ThreadControlBlock& thread) const
     {
-        const auto* base = threads_.data();
-        for (usize i = 0; i < threads_.size(); ++i)
+        const auto bytes = reinterpret_cast<uptr>(&thread) - reinterpret_cast<uptr>(threads_.data());
+        if (bytes >= sizeof(threads_) || bytes % sizeof(thread))
         {
-            if (base + i == &thread)
-            {
-                return i;
-            }
+            return max_threads_per_process;
         }
-        return max_threads_per_process;
+        return bytes / sizeof(thread);
     }
 
     // The process slot the scheduler placed this PCB in; 0xffff outside one.
@@ -657,17 +654,37 @@ public:
     // The first free slot, or null when all eight hold a record.
     [[nodiscard]] ThreadControlBlock* free_thread_slot()
     {
-        for (auto& thread : threads_)
-        {
-            if (thread.slot_state == ThreadSlotState::free)
-            {
-                return &thread;
-            }
-        }
-        return nullptr;
+        const SlotIndices free{(~record_mask_) & ((u32{1} << max_threads_per_process) - 1)};
+        return free == free.end() ? nullptr : &threads_[*free];
     }
 
 private:
+    static_assert(max_threads_per_process < 32);
+    u32 live_mask_{}, record_mask_{};
+    usize live_count_{}, record_count_{};
+
+    void update_slot(const ThreadControlBlock& thread)
+    {
+        const auto bit = u32{1} << slot_of(thread);
+        const auto update = [&](u32& mask, usize& count, bool present)
+        {
+            if (bool(mask & bit) == present)
+            {
+                return;
+            }
+            mask ^= bit;
+            if (present)
+            {
+                ++count;
+            }
+            else
+            {
+                --count;
+            }
+        };
+        update(live_mask_, live_count_, LiveThreadSlot{}(thread.slot_state));
+        update(record_mask_, record_count_, RecordedThreadSlot{}(thread.slot_state));
+    }
     friend class SchedulerState;
     friend struct ProcessTestAccess; // Hosted tests only.
     ProcessId pid_{0};
@@ -1859,7 +1876,8 @@ public:
     // and `mask` share no online CPU, else the thread mask becomes `mask`.
     Status set_thread_affinity(ProcessControlBlock& process, ThreadControlBlock& thread, u16 mask);
     // A live thread of a live process by its id alone (sched_*affinity name
-    // threads by tid): a scan of the slot table.
+    // threads by tid).
+    [[nodiscard]] ThreadControlBlock* find_record(ThreadId tid);
     [[nodiscard]] ThreadControlBlock* find_thread_by_tid(ThreadId tid);
     // The thread record (live or exited) a handle names; null once its slot
     // was freed or holds another tid. Kernel lock held: the TCB fields are
@@ -2259,7 +2277,7 @@ public:
     }
 
     [[nodiscard]] usize background_process_count() const;
-    // The [live, zombie] process `pid`: a scan of occupied slot pid words.
+    // The [live, zombie] process `pid`: indexed by its leader.
     // Kernel lock held; the PCB is unpinned, so a caller without the kernel
     // lock uses pin() instead. The caller's own process (the one this CPU's
     // slot names) needs no lock: its CPU-slot pin keeps it (spec 3.2 (b)), so
@@ -2623,15 +2641,12 @@ private:
     // Process slots never move or compact (task_table.hpp). Slot allocation
     // and release hold task_table, then the slot's task lock.
     mutable TaskTableLock task_table_{};
-    static_assert(max_processes == 64);
-    std::array<std::atomic<u32>, 2> occupied_{};
-    u64 staged_forks_{}; // Kernel lock only. Excluded from occupied_slots().
+    TaskDirectory directory_{};
+    TaskBits<max_processes> staged_forks_{};
 
-    [[nodiscard]] SlotIndices occupied_slots() const
+    [[nodiscard]] ProcessIndices occupied_slots() const
     {
-        return SlotIndices{
-            occupied_[0].load(std::memory_order_acquire) | (u64{occupied_[1].load(std::memory_order_acquire)} << 32)
-        };
+        return directory_.occupied();
     }
 
     std::array<ProcessSlot, max_processes> slots_{};

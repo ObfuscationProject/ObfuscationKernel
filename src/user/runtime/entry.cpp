@@ -2394,11 +2394,46 @@ struct SyscallRoute
     PipeContinuation continuation{};
 };
 
+// The owner reads only its lease. Hosted callers can lack an entry stack.
+bool owns_udp_state(const sched::ThreadControlBlock& thread)
+{
+    const auto lease = thread.entry_stack;
+    if (!lease.pool)
+    {
+        return native_udp_receive_object(thread.owner, thread.tid).pool
+               || linux_udp_receive_object(thread.owner, thread.tid).pool;
+    }
+    if (lease.slot >= native_udp_receive_waits.size())
+    {
+        return false;
+    }
+    const net::ServiceScope service;
+    const auto& linux_wait = linux_udp_receive_waits[lease.slot];
+    const auto& native_wait = native_udp_receive_waits[lease.slot];
+    return (linux_wait.pid == thread.owner && linux_wait.tid == thread.tid && linux_wait.object.pool)
+           || (native_wait.pid == thread.owner && native_wait.tid == thread.tid && native_wait.object.pool);
+}
+
 // A fresh trap must not displace an existing continuation.
 bool owns_call_state(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
 {
     const auto pid = process.pid();
     const auto tid = thread.tid;
+    if (thread.entry_stack.pool)
+    {
+        const auto owns = [&](const auto& table)
+        {
+            if (thread.entry_stack.slot >= table.size())
+            {
+                return false;
+            }
+            const auto& entry = table[thread.entry_stack.slot];
+            return entry.pid == pid && entry.tid == tid && entry.object.pool;
+        };
+        return thread.console_wait_epoch || pipe_continuation(thread).object.pool || owns(pty_waits) || owns(poll_waits)
+               || owns(child_waits) || owns_udp_state(thread) || syscall_origins.has_tcp_immediate(thread)
+               || vfs_continuations.pending(thread);
+    }
     return thread.console_wait_epoch || pipe_continuation(thread).object.pool || pty_wait_object(pid, tid).pool
            || poll_object(pid, tid).pool || child_wait_object(pid, tid).pool || native_udp_receive_object(pid, tid).pool
            || linux_udp_receive_object(pid, tid).pool || syscall_origins.has_tcp_immediate(thread)
@@ -2530,8 +2565,7 @@ void route_space(Kernel& kernel, const sched::ProcessControlBlock& process, Sysc
 // immediate call): its resume is network service work.
 bool owns_net_state(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
 {
-    return native_udp_receive_object(process.pid(), thread.tid).pool
-           || linux_udp_receive_object(process.pid(), thread.tid).pool || syscall_origins.has_tcp_immediate(thread);
+    return thread.owner == process.pid() && (owns_udp_state(thread) || syscall_origins.has_tcp_immediate(thread));
 }
 
 // The family of a socket call, which the generated Linux operation table

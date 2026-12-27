@@ -8,7 +8,7 @@
 
 #include "ok/core/types.hpp"
 #include "ok/sched/run_queue.hpp"
-#include "ok/sched/slot_indices.hpp"
+#include "ok/sched/task_index.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <array>
@@ -26,6 +26,8 @@ inline constexpr usize max_thread_slots = max_processes * max_threads_per_proces
 inline constexpr u16 invalid_process_slot = 0xffff;
 static_assert(max_processes < invalid_process_slot);
 static_assert(max_thread_slots < invalid_thread_index);
+using TaskDirectory = TaskIndex<max_processes, max_threads_per_process>;
+using ProcessIndices = TaskBits<max_processes>::Range;
 
 // A TCB slot: free (no record), embryo (being prepared by clone), live (a
 // thread that has not exited) or exited (an exited thread's record, kept until
@@ -134,8 +136,8 @@ struct BasicProcessSlot
     std::atomic<u32> affinity{0xffff};
     u32 pins{};
     // Bound before publication. A reaped slot stays indexed through its last pin.
-    std::atomic<u32>* occupied_word{};
-    u32 occupied_bit{};
+    TaskDirectory* directory{};
+    u16 number{};
     // Under the task lock: the group transition in progress and the thread
     // that claimed it, and the status of a pending exit (RunFlag::pending_exit).
     GroupTransition transition{GroupTransition::none};
@@ -304,9 +306,9 @@ public:
     {
         slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::free), std::memory_order_release);
         slot.pid.store(0, std::memory_order_release);
-        if (slot.occupied_word)
+        if (slot.directory)
         {
-            slot.occupied_word->fetch_and(~slot.occupied_bit, std::memory_order_release);
+            slot.directory->release(slot.number);
         }
     }
 
@@ -364,9 +366,9 @@ void publish_slot(Slot& slot, u64 id)
     {
         smp::count_check(smp::KernelCheck::pin, "published process slot not an unpinned embryo");
     }
-    if (slot.occupied_word)
+    if (slot.directory)
     {
-        slot.occupied_word->fetch_or(slot.occupied_bit, std::memory_order_release);
+        slot.directory->install(thread_index(slot.number, 0), static_cast<u32>(id));
     }
     slot.pid.store(static_cast<u32>(id), std::memory_order_release);
     slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::live), std::memory_order_release);
@@ -392,11 +394,11 @@ class BasicProcessRange final
 {
 public:
     constexpr BasicProcessRange(Slot* slots, usize count)
-        : BasicProcessRange(slots, count, SlotIndices{count < 64 ? (u64{1} << count) - 1 : ~u64{}})
+        : BasicProcessRange(slots, count, ProcessIndices{count})
     {
     }
 
-    constexpr BasicProcessRange(Slot* slots, usize count, SlotIndices indices)
+    constexpr BasicProcessRange(Slot* slots, usize count, ProcessIndices indices)
         : slots_(slots)
         , count_(count)
         , indices_(indices)
@@ -423,7 +425,7 @@ public:
         return count_;
     }
 
-    [[nodiscard]] constexpr SlotIndices indices() const
+    [[nodiscard]] constexpr ProcessIndices indices() const
     {
         return indices_;
     }
@@ -435,7 +437,7 @@ public:
         using difference_type = std::ptrdiff_t;
         Iterator() = default;
 
-        Iterator(Slot* slot, SlotIndices indices)
+        Iterator(Slot* slot, ProcessIndices indices)
             : slot_(slot)
             , remaining_(indices)
         {
@@ -481,7 +483,7 @@ public:
         }
 
         Slot* slot_{};
-        SlotIndices remaining_{};
+        ProcessIndices remaining_{};
     };
 
     [[nodiscard]] Iterator begin() const
@@ -491,7 +493,7 @@ public:
 
     [[nodiscard]] Iterator end() const
     {
-        return {slots_, SlotIndices{}};
+        return {slots_, ProcessIndices{}};
     }
 
     // Slot positions for policies that resume after a given process.
@@ -523,7 +525,7 @@ public:
 private:
     Slot* slots_;
     usize count_;
-    SlotIndices indices_;
+    ProcessIndices indices_;
 };
 
 // A range over a fixed TCB array that yields the slots whose state passes
@@ -532,8 +534,21 @@ template <typename Tcb, typename Filter>
 class ThreadSlotRange final
 {
 public:
-    constexpr ThreadSlotRange(Tcb* slots, usize count)
+    ThreadSlotRange(Tcb* slots, usize count)
         : slots_(slots)
+    {
+        for (usize i = 0; i < count; ++i)
+        {
+            if (Filter{}(slots[i].slot_state))
+            {
+                bits_ |= u32{1} << i;
+            }
+        }
+    }
+
+    ThreadSlotRange(Tcb* slots, u32 mask, usize count)
+        : slots_(slots)
+        , bits_(mask)
         , count_(count)
     {
     }
@@ -545,83 +560,85 @@ public:
         using difference_type = std::ptrdiff_t;
         Iterator() = default;
 
-        Iterator(Tcb* slot, Tcb* end)
-            : slot_(slot)
-            , end_(end)
+        Iterator(Tcb* slots, u32 bits)
+            : slots_(slots)
+            , remaining_(bits)
         {
             skip();
         }
 
         Tcb& operator*() const
         {
-            return *slot_;
+            return slots_[*remaining_];
         }
 
         Tcb* operator->() const
         {
-            return slot_;
+            return &**this;
         }
 
         Iterator& operator++()
         {
-            ++slot_;
+            ++remaining_;
             skip();
             return *this;
         }
 
         Iterator operator++(int)
         {
-            auto previous = *this;
+            auto old = *this;
             ++*this;
-            return previous;
+            return old;
         }
 
-        bool operator==(const Iterator& other) const
-        {
-            return slot_ == other.slot_;
-        }
+        bool operator==(const Iterator&) const = default;
 
     private:
         void skip()
         {
-            while (slot_ != end_ && !Filter{}(slot_->slot_state))
+            while (remaining_ != remaining_.end() && !Filter{}(slots_[*remaining_].slot_state))
             {
-                ++slot_;
+                ++remaining_;
             }
         }
 
-        Tcb* slot_{};
-        Tcb* end_{};
+        Tcb* slots_{};
+        SlotIndices remaining_{};
     };
 
-    [[nodiscard]] Iterator begin() const
+    Iterator begin() const
     {
-        return {slots_, slots_ + count_};
+        return {slots_, bits_};
     }
 
-    [[nodiscard]] Iterator end() const
+    Iterator end() const
     {
-        return {slots_ + count_, slots_ + count_};
+        return {slots_, 0};
     }
 
-    [[nodiscard]] usize size() const
+    usize size() const
     {
-        usize count = 0;
-        for (usize i = 0; i < count_; ++i)
+        if (count_)
         {
-            count += Filter{}(slots_[i].slot_state);
+            return *count_;
         }
-        return count;
+        usize n = 0;
+        for ([[maybe_unused]] auto& t : *this)
+        {
+            ++n;
+        }
+        return n;
     }
 
-    [[nodiscard]] bool empty() const
+    bool empty() const
     {
-        return size() == 0;
+        return begin() == end();
     }
 
 private:
     Tcb* slots_;
-    usize count_;
+    u32 bits_{};
+    std::optional<usize> count_{};
 };
 
 struct LiveThreadSlot

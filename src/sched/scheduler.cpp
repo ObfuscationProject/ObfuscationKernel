@@ -273,6 +273,7 @@ Result<ProcessSlot*> SchedulerState::prepare_process(
         .context = initial_context,
         .slot_state = ThreadSlotState::live,
     };
+    process.update_slot(process.leader());
     for (auto& mask : slot->thread_affinity)
     {
         mask.store(cpu_affinity_any, std::memory_order_relaxed);
@@ -412,6 +413,7 @@ Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuI
         thread->probe = false;
         thread->state = ProcessState::exited;
         thread->slot_state = ThreadSlotState::exited;
+        process->update_slot(*thread);
         forget_queued_locked(slot, *thread);
     }
     release_wait_links(*process, *thread);
@@ -985,29 +987,40 @@ Status SchedulerState::set_thread_affinity(ProcessControlBlock& process, ThreadC
     return {};
 }
 
-ThreadControlBlock* SchedulerState::find_thread_by_tid(ThreadId tid)
+ThreadControlBlock* SchedulerState::find_record(ThreadId tid)
 {
-    check_lookup("SchedulerState::find_thread_by_tid");
-    if (!tid)
+    check_lookup("SchedulerState::find_record");
+    auto index = directory_.lookup(tid);
+    if (!index)
     {
         return nullptr;
     }
-    for (auto& process : process_range())
+    auto& slot = slots_[*index / max_threads_per_process];
+    TaskHold hold{slot};
+    if (!slot.visible())
     {
-        TaskHold hold{task_slot(process)};
-        if (process.departed())
-        {
-            continue;
-        }
-        for (auto& thread : process.live_threads())
-        {
-            if (thread.tid == tid)
-            {
-                return &thread;
-            }
-        }
+        return nullptr;
     }
-    return nullptr;
+    auto& thread = slot.pcb.thread_slot(*index % max_threads_per_process);
+    return thread.tid == tid && RecordedThreadSlot{}(thread.slot_state) ? &thread : nullptr;
+}
+
+ThreadControlBlock* SchedulerState::find_thread_by_tid(ThreadId tid)
+{
+    check_lookup("SchedulerState::find_thread_by_tid");
+    const auto index = directory_.lookup(tid);
+    if (!index)
+    {
+        return nullptr;
+    }
+    auto& slot = slots_[*index / max_threads_per_process];
+    TaskHold hold{slot};
+    if (!slot.visible() || slot.pcb.departed())
+    {
+        return nullptr;
+    }
+    auto& thread = slot.pcb.thread_slot(*index % max_threads_per_process);
+    return thread.tid == tid && thread.slot_state == ThreadSlotState::live ? &thread : nullptr;
 }
 
 u64 SchedulerState::affinity_broken() const
@@ -1881,6 +1894,7 @@ void SchedulerState::install_thread(
     if (!in_table(process))
     {
         slot_thread = created;
+        process.update_slot(slot_thread);
         return;
     }
     auto& slot = task_slot(process);
@@ -1907,6 +1921,8 @@ void SchedulerState::install_thread(
         // A reused exited record may still name a stale queue entry.
         forget_queued_locked(slot, slot_thread);
         slot_thread = created;
+        process.update_slot(slot_thread);
+        directory_.install(process.thread_index(slot_thread), created.tid);
         slot_thread.on_cpu = no_cpu;
         slot_thread.queued_cpu = no_cpu;
         slot_thread.fair_lag_ns = lag;
@@ -2155,44 +2171,28 @@ const ProcessControlBlock* SchedulerState::find(ProcessId pid) const
 
 ProcessSlot* SchedulerState::visible_slot(ProcessId pid)
 {
-    for (auto slot_index : occupied_slots())
-    {
-        auto& slot = slots_[slot_index];
-        if (slot.names(pid))
-        {
-            return &slot;
-        }
-    }
-    return nullptr;
+    return const_cast<ProcessSlot*>(static_cast<const SchedulerState*>(this)->visible_slot(pid));
 }
 
 const ProcessSlot* SchedulerState::visible_slot(ProcessId pid) const
 {
-    for (auto slot_index : occupied_slots())
-    {
-        const auto& slot = slots_[slot_index];
-        if (slot.names(pid))
-        {
-            return &slot;
-        }
-    }
-    return nullptr;
+    auto i = slot_of(pid);
+    return i && slots_[*i].names(pid) ? &slots_[*i] : nullptr;
 }
 
 std::optional<usize> SchedulerState::slot_of(ProcessId pid) const
 {
-    if (!pid)
+    auto i = directory_.lookup(pid);
+    if (!i || *i % max_threads_per_process)
     {
-        return std::nullopt;
+        return {};
     }
-    for (auto i : occupied_slots())
+    const auto slot = *i / max_threads_per_process;
+    if (slots_[slot].pid.load(std::memory_order_acquire) != pid)
     {
-        if (slots_[i].pid.load(std::memory_order_acquire) == pid)
-        {
-            return i;
-        }
+        return {};
     }
-    return std::nullopt;
+    return slot;
 }
 
 ProcessPin SchedulerState::pin(ProcessId pid)
@@ -2204,14 +2204,18 @@ ProcessPin SchedulerState::pin(ProcessId pid)
 ProcessSlot* SchedulerState::claim_process_slot()
 {
     const TableHold table{task_table_};
-    auto* slot = claim_free_slot(slots_.data(), slots_.size(), next_slot_);
-    if (slot)
+    const auto index = directory_.claim(next_slot_);
+    if (!index)
     {
-        const auto index = static_cast<usize>(slot - slots_.data());
-        slot->occupied_word = &occupied_[index / 32];
-        slot->occupied_bit = u32{1} << (index % 32);
+        return nullptr;
     }
-    return slot;
+    auto& slot = slots_[*index];
+    TaskHold hold{slot};
+    next_slot_ = (*index + 1) % max_processes;
+    slot.directory = &directory_;
+    slot.number = static_cast<u16>(*index);
+    slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::embryo), std::memory_order_release);
+    return &slot;
 }
 
 void SchedulerState::release_process_slot(ProcessSlot& slot)
@@ -2227,6 +2231,7 @@ void SchedulerState::free_thread_slot(ProcessControlBlock& process, ThreadContro
     {
         forget_queued(process, thread);
         thread = ThreadControlBlock{};
+        process.update_slot(thread);
         return;
     }
     // A free slot keeps no channel entry and no deadline (spec 3.3).
@@ -2237,7 +2242,9 @@ void SchedulerState::free_thread_slot(ProcessControlBlock& process, ThreadContro
     // A wake can queue the waiter until this reset takes the task lock.
     forget_queued_locked(slot, thread);
     forget_wait_deadline_locked(process.thread_index(thread));
+    directory_.erase(process.thread_index(thread));
     thread = ThreadControlBlock{};
+    process.update_slot(thread);
     set_on_cpu_locked(slot, thread, no_cpu);
     set_queued_locked(slot, thread, no_cpu);
 }
@@ -2712,7 +2719,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     }
     // Fork capacity is a retryable process-resource limit (EAGAIN), not an
     // arithmetic overflow. Check before retaining cwd or descriptor ownership.
-    if (source->children().full() || occupied_slots().full())
+    if (source->children().full() || directory_.full())
     {
         return Status::would_block("fork process or child table capacity exceeded");
     }
@@ -2792,7 +2799,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     child_thread.tls.robust_list_length = 0;
     child_thread.wait_reason = ThreadWaitReason::none;
     child->set_parent(parent);
-    staged_forks_ |= u64{1} << child->process_slot();
+    staged_forks_.set(child->process_slot(), true);
     const auto id = child->pid();
     if (publish)
     {
@@ -2811,7 +2818,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
 ProcessControlBlock* SchedulerState::staged_fork(ProcessId parent, ProcessId child)
 {
     smp::check_bkl("SchedulerState::staged_fork");
-    for (auto index : SlotIndices{staged_forks_})
+    for (auto index : staged_forks_.indices())
     {
         auto& slot = slots_[index];
         if (slot.state() == ProcessLifecycle::embryo && slot.pcb.pid() == child && slot.pcb.parent_pid() == parent)
@@ -2834,7 +2841,7 @@ Status SchedulerState::discard_fork(ProcessId parent, ProcessId child)
     {
         return Status::busy("fork still owns native resources");
     }
-    staged_forks_ &= ~(u64{1} << process->process_slot());
+    staged_forks_.set(process->process_slot(), false);
     release_resources(process->resources());
     release_process_slot(task_slot(*process));
     return {};
@@ -2875,7 +2882,7 @@ Status SchedulerState::publish_fork(ProcessId parent, ProcessId child)
         process->session_ = source->pcb.session_;
         process->set_state(ProcessState::runnable);
         process->leader().state = ProcessState::runnable;
-        staged_forks_ &= ~(u64{1} << process->process_slot());
+        staged_forks_.set(process->process_slot(), false);
         auto& slot = task_slot(*process);
         publish_slot(slot, child);
         ++created_processes_;
@@ -2894,18 +2901,8 @@ const ProcessControlBlock* SchedulerState::session_process(ProcessId task) const
     {
         return process;
     }
-    for (const auto& process : processes())
-    {
-        TaskHold hold{const_cast<SchedulerState*>(this)->task_slot(process)};
-        for (const auto& thread : process.live_threads())
-        {
-            if (thread.tid == task && thread.owner == process.pid())
-            {
-                return &process;
-            }
-        }
-    }
-    return nullptr;
+    auto* thread = const_cast<SchedulerState*>(this)->find_thread_by_tid(task);
+    return thread ? find(thread->owner) : nullptr;
 }
 
 Result<ProcessId> SchedulerState::process_group(ProcessId caller, i32 pid) const
@@ -3210,6 +3207,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         thread.probe = false;
         thread.state = ProcessState::runnable;
         thread.slot_state = ThreadSlotState::live;
+        process->update_slot(thread);
     };
     process->set_execution(
         context.mode == arch::PrivilegeMode::user ? ProcessExecution::user_process : ProcessExecution::kernel_thread
@@ -3323,6 +3321,7 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
             thread.probe = false;
             thread.state = ProcessState::exited;
             thread.slot_state = ThreadSlotState::exited;
+            process->update_slot(thread);
             forget_queued_locked(*slot, thread);
         }
         slot->lifecycle.store(static_cast<u32>(ProcessLifecycle::zombie), std::memory_order_release);
@@ -3726,18 +3725,8 @@ ThreadControlBlock* SchedulerState::find_thread(ProcessId pid, ThreadId tid)
     {
         return own->thread;
     }
-    check_lookup("SchedulerState::find_thread");
-    if (auto* process = find(pid))
-    {
-        for (auto& thread : process->thread_records())
-        {
-            if (thread.tid == tid)
-            {
-                return &thread;
-            }
-        }
-    }
-    return nullptr;
+    auto* thread = find_record(tid);
+    return thread && thread->owner == pid ? thread : nullptr;
 }
 
 ThreadControlBlock* SchedulerState::current_thread()
