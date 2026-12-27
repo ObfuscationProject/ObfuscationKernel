@@ -30,6 +30,7 @@ namespace mock
 {
 alignas(16) std::array<std::byte, 16384> memory{};
 u64 now = 3000000042;
+void (*clock_read)(){}; // Runs once, at the next read of the clock.
 } // namespace mock
 
 namespace ok::arch
@@ -41,6 +42,10 @@ Status initialize_clock()
 
 Result<u64> monotonic_nanoseconds()
 {
+    if (auto* call = std::exchange(mock::clock_read, nullptr))
+    {
+        call();
+    }
     return mock::now;
 }
 
@@ -862,6 +867,62 @@ int main()
         CHECK(kernel.posix().close(static_cast<i32>(ep)));
         CHECK(kernel.posix().close(edge_read) && kernel.posix().close(edge_write));
     }
+    // Another CPU closes a target while a nested scan evaluates its set. The
+    // timer before it reads the clock, in the readiness and the channel scan.
+    for (const bool linking : {false, true})
+    {
+        static struct
+        {
+            Kernel* kernel;
+            i32 fd;
+            u16 id;
+            usize skip;
+            bool held;
+        } race;
+
+        const auto timer = linux_call(D::timerfd_create, 1, D::nonblock);
+        auto pipe = kernel.posix().pipe(posix::o_NONBLOCK);
+        const auto inner = linux_call(D::epoll_create1, 0), outer = linux_call(D::epoll_create1, 0);
+        CHECK(timer >= 3 && pipe && inner >= 3 && outer >= 3);
+        put_event(0, D::epollin, 1);
+        CHECK(linux_call(D::epoll_ctl, inner, D::epoll_ctl_add, timer, ua(0)) == 0);
+        CHECK(linux_call(D::epoll_ctl, inner, D::epoll_ctl_add, pipe.value()[0], ua(0)) == 0);
+        CHECK(linux_call(D::epoll_ctl, outer, D::epoll_ctl_add, inner, ua(0)) == 0);
+        race = {&kernel, pipe.value()[0], process->fd_table().entry(pipe.value()[0])->description, linking, false};
+        mock::clock_read = +[]
+        {
+            const auto close = +[]
+            {
+                auto& scheduler = race.kernel->scheduler();
+                CHECK(race.kernel->posix().close(race.fd));
+                const auto* open = scheduler.open_description(race.id);
+                race.held = open && open->references == 1;
+            };
+            if (race.skip)
+            {
+                mock::clock_read = close;
+            }
+            else
+            {
+                close();
+            }
+        };
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, linking ? -1 : 0) == 0);
+        CHECK(!mock::clock_read && race.held);
+        CHECK(!kernel.scheduler().open_description(race.id));
+        if (linking)
+        {
+            CHECK(!done && process->state() == sched::ProcessState::blocked);
+            native::cancel_poll(kernel, pid);
+            process->leader().state = sched::ProcessState::running;
+        }
+        for (const auto fd : {timer, i64{pipe.value()[1]}, inner, outer})
+        {
+            CHECK(kernel.posix().close(static_cast<i32>(fd)));
+        }
+    }
+    std::puts("PASS hosted Linux epoll: a target closed during a nested scan is held to its end");
+
     std::puts(
         "PASS hosted Linux epoll: EPOLLET edges, park on an edge, ONESHOT with ET, EXCLUSIVE, nesting, poll of an "
         "epoll fd, ELOOP"

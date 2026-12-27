@@ -87,7 +87,10 @@ order, lookup by description and fd, and reverse links for final close.
 An add uses a free resident slot before requesting another page. If a new
 page is needed and unavailable, it returns `ENOMEM` without changing the set.
 The wait scans eight entries at a time, including at each nesting level.
-Each batch continues after the last registration seen in insertion order.
+Each batch continues after the last registration seen in insertion order. A
+batch is read under the table lock with a reference on each target (`EpollWalk`),
+dropped before the next one, so a target closed on another CPU stays valid
+until the scan has passed it.
 Deleting a registration or reusing its slot between batches leaves surviving
 entries in order. New registrations join the tail.
 

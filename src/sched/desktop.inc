@@ -75,12 +75,16 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
     return Status::invalid_argument("unknown epoll_ctl operation");
 }
 
-Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output, EpollCursor* cursor) const
+Result<usize>
+SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output, EpollCursor* cursor, bool hold)
 {
+    if (hold && shutdown_admission_closed_)
+    {
+        return Status::denied("scheduler shutdown admission is closed");
+    }
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(epoll);
-    auto* object =
-        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
+    auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
     if (!object)
     {
         return Status::invalid_argument("epoll_wait descriptor is not an epoll instance");
@@ -107,6 +111,12 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntr
     {
         if (!node->entry.disabled)
         {
+            if (hold)
+            {
+                // A registered target has a reference: its last release
+                // takes it out of every set under this lock.
+                ++open_description(node->entry.description)->references;
+            }
             output[count++] = node->entry;
         }
         if (cursor)
@@ -121,6 +131,34 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntr
         cursor->more = node != nullptr;
     }
     return count;
+}
+
+Result<bool> EpollWalk::next()
+{
+    release();
+    if (!cursor_.more)
+    {
+        return false;
+    }
+    auto listed = owner_.epoll_registrations(epoll_, entries_, &cursor_, true);
+    if (!listed)
+    {
+        return listed.status();
+    }
+    count_ = listed.value();
+    return count_ != 0;
+}
+
+void EpollWalk::release()
+{
+    while (count_)
+    {
+        const auto id = entries_[--count_].description;
+        if (auto status = owner_.release_description(id); !status)
+        {
+            owner_.record_resource_failure(status, -1, id, 0, false);
+        }
+    }
 }
 
 void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp)

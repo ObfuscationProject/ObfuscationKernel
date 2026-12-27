@@ -932,12 +932,55 @@ private:
     bool referenced_{};
 };
 
+// The enabled registrations of an epoll description, eight at a time, in
+// order. The walk holds a reference on every target it lists until the next
+// batch: a close on another CPU neither frees the target nor lets its number
+// go to another file meanwhile.
+class EpollWalk final : private NonCopyable
+{
+public:
+    EpollWalk(SchedulerState& owner, u16 epoll) noexcept
+        : owner_(owner)
+        , epoll_(epoll)
+    {
+    }
+
+    ~EpollWalk()
+    {
+        release();
+    }
+
+    // Reads the next batch; false once the walk is over.
+    Result<bool> next();
+
+    [[nodiscard]] std::span<const EpollEntry> entries() const noexcept
+    {
+        return std::span{entries_}.first(count_);
+    }
+
+    // The caller took over the references of this batch.
+    void keep() noexcept
+    {
+        count_ = 0;
+    }
+
+private:
+    void release();
+
+    SchedulerState& owner_;
+    std::array<EpollEntry, 8> entries_{};
+    EpollCursor cursor_{.more = true};
+    usize count_{};
+    u16 epoll_;
+};
+
 // Nonvirtual shared storage/mechanisms keep each policy instantiation small.
 // Construction and dispatch are protected for use by BasicScheduler.
 class SchedulerState
 {
-    // Records the status of a last release it runs when it goes.
+    // Record the status of a last release they run.
     friend class PinnedDescription;
+    friend class EpollWalk;
 
 protected:
     SchedulerState();
@@ -1136,8 +1179,14 @@ public:
     void discard_desktop_object(DesktopHandle handle);
     // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
     Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
-    // The enabled registrations of an epoll description, in order.
-    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output, EpollCursor* cursor = nullptr) const;
+    // The enabled registrations of an epoll description, in order. With
+    // `hold` each listed target gains a reference for the caller (EpollWalk).
+    Result<usize> epoll_registrations(
+        u16 epoll,
+        std::span<EpollEntry> output,
+        EpollCursor* cursor = nullptr,
+        bool hold = false
+    );
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
     // EPOLLET keeps `stamp`, the target's wake stamp read before the check.
     void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp);

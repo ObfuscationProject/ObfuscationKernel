@@ -384,28 +384,31 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
         }
         else if (handle.kind == sched::DesktopKind::epoll && depth < sched::max_epoll_nesting)
         {
-            std::array<sched::EpollEntry, 8> entries{};
-            sched::EpollCursor cursor{};
-            do
+            sched::EpollWalk walk{scheduler, id};
+            for (;;)
             {
-                auto listed = scheduler.epoll_registrations(id, entries, &cursor);
+                const auto listed = walk.next();
                 if (!listed)
                 {
                     unwatched = true;
                     break;
                 }
-                for (usize i = 0; i < listed.value(); ++i)
+                if (!listed.value())
+                {
+                    break;
+                }
+                for (const auto& entry : walk.entries())
                 {
                     description_channels(
                         kernel,
                         wait,
-                        entries[i].description,
-                        static_cast<u16>(entries[i].events & 0x3c7u),
+                        entry.description,
+                        static_cast<u16>(entry.events & 0x3c7u),
                         scan,
                         depth + 1
                     );
                 }
-            } while (cursor.more);
+            }
         }
         else
         {
@@ -993,20 +996,19 @@ Result<u16> nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id)
     inner.epoll = true;
     inner.epoll_description = id;
     inner.nesting = static_cast<u8>(outer.nesting + 1);
-    sched::EpollCursor cursor{};
     Result<u16> result{u16{0}};
-    do
+    sched::EpollWalk walk{kernel.scheduler(), id};
+    for (;;)
     {
-        std::array<sched::EpollEntry, 8> entries{};
-        auto listed = kernel.scheduler().epoll_registrations(id, entries, &cursor);
+        const auto listed = walk.next();
         if (!listed || !listed.value())
         {
             break;
         }
-        inner.count = listed.value();
-        for (usize i = 0; i < inner.count; ++i)
+        inner.count = 0;
+        for (const auto& entry : walk.entries())
         {
-            inner.registration(i, entries[i]);
+            inner.registration(inner.count++, entry);
         }
         auto ready = poll_ready(kernel, inner);
         if (!ready)
@@ -1019,7 +1021,7 @@ Result<u16> nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id)
             result = static_cast<u16>(OK_POLLIN);
             break;
         }
-    } while (cursor.more);
+    }
     sched::release_file_page(&page_pool, scratch);
     return result;
 }
@@ -1855,28 +1857,28 @@ static i64 begin_readiness_wait(
     };
     if (epoll)
     {
-        sched::EpollCursor cursor{};
-        do
+        sched::EpollWalk walk{kernel.scheduler(), wait->epoll_description};
+        for (;;)
         {
-            std::array<sched::EpollEntry, 8> entries{};
-            auto listed = kernel.scheduler().epoll_registrations(wait->epoll_description, entries, &cursor);
+            const auto listed = walk.next();
             if (!listed)
             {
                 return done(error(listed.status()));
             }
-            if (!wait->reserve(wait->count + listed.value()))
+            if (!listed.value())
+            {
+                break;
+            }
+            if (!wait->reserve(wait->count + walk.entries().size()))
             {
                 return done(-12);
             }
-            for (usize i = 0; i < listed.value(); ++i)
+            for (const auto& entry : walk.entries())
             {
-                if (auto status = kernel.scheduler().retain_description(entries[i].description); !status)
-                {
-                    return done(error(status));
-                }
-                wait->registration(wait->count++, entries[i]);
+                wait->registration(wait->count++, entry);
             }
-        } while (cursor.more);
+            walk.keep(); // cancel_poll releases them.
+        }
     }
     if (!wait->reserve(request.size()))
     {
