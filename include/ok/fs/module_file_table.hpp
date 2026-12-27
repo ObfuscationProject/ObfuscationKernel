@@ -15,6 +15,8 @@
 #include "ok/core/kernel_state.hpp"
 #include "ok/core/module_files.hpp"
 #include "ok/fs/display_node.hpp"
+#include "ok/fs/mode_change.hpp"
+#include "ok/fs/mode_policy.hpp"
 #include "ok/fs/module_device.hpp"
 #include "ok/sched/module_file_handle.hpp"
 #include "ok/smp/lock.hpp"
@@ -46,8 +48,9 @@ struct ModuleCharRegion
 namespace ok::fs
 {
 inline constexpr usize module_slot_capacity = 16; // The native module loader's table.
-// The owner of the kernel's own regions and files (the window service).
+// The owner of the kernel's own regions and files.
 inline constexpr u16 kernel_file_slot = module_slot_capacity;
+inline constexpr u32 audio_major = 10, audio_minor = 244;
 inline constexpr usize module_name_capacity = 32;
 
 // The wait channel key (ThreadWaitReason::device_read) of a module file.
@@ -108,7 +111,7 @@ public:
         u16 region{no_region};
         u32 major{};
         u32 minor{};
-        u32 mode{};
+        u32 mode{}, uid{}, gid{};
         i32 directory{-1};
         FixedString<module_name_capacity> name{};
     };
@@ -166,6 +169,13 @@ public:
 
     // ---- The device filesystem's view --------------------------------------
     [[nodiscard]] NodeView node(u16 index) const;
+    ModeChangeResult change_audio_access(
+        u16 index,
+        user::Credentials caller,
+        std::optional<u32> mode,
+        u32 uid,
+        u32 gid
+    );
     [[nodiscard]] DirectoryView directory(u16 index) const;
     // Names in stable table storage (they change only when the node goes).
     [[nodiscard]] std::string_view node_name(u16 index) const;
@@ -241,7 +251,7 @@ private:
         bool used{};
         u16 region{no_region};
         u32 minor{};
-        u32 mode{};
+        u32 mode{}, uid{}, gid{};
         i32 directory{-1};
         FixedString<module_name_capacity> name{};
         FixedString<16> number{};
@@ -406,7 +416,8 @@ inline Result<ModuleCharRegion*> ModuleFileTable::register_region(
         return Status::invalid_argument("a region holds 1 to 256 minors");
     }
     const bool window = owner == kernel_file_slot && major == window_major && first_minor == window_minor && count == 1;
-    if (!window && (major > 511 || kernel_owned_major(major)))
+    const bool audio = owner == kernel_file_slot && major == audio_major && first_minor == audio_minor && count == 1;
+    if (!window && !audio && (major > 511 || kernel_owned_major(major)))
     {
         return Status::denied("major is not available to modules");
     }
@@ -551,6 +562,11 @@ inline Status ModuleFileTable::add_node(u16 owner, ModuleCharRegion* region, u32
     if (minor < record->first_minor || minor - record->first_minor >= record->count)
     {
         return Status::invalid_argument("minor is outside the region");
+    }
+    const bool audio = record->major == audio_major && minor == audio_minor;
+    if (audio != (path == "audio0") || parts.directory == "audio0")
+    {
+        return Status::denied("audio0 is reserved for kernel playback");
     }
     const auto index = static_cast<u16>(record - regions_.data());
     i32 directory = -1;
@@ -738,7 +754,43 @@ inline ModuleFileTable::NodeView ModuleFileTable::node(u16 index) const
         return {};
     }
     const auto& region = regions_[node.region];
-    return {true, node.region, region.major, node.minor, node.mode, node.directory, node.name};
+    return {true, node.region, region.major, node.minor, node.mode, node.uid, node.gid, node.directory, node.name};
+}
+
+inline ModeChangeResult ModuleFileTable::change_audio_access(
+    u16 index,
+    user::Credentials caller,
+    std::optional<u32> mode,
+    u32 uid,
+    u32 gid
+)
+{
+    const Guard guard(lock_);
+    if (index >= nodes_.size() || !nodes_[index].used)
+    {
+        return ModeChangeResult::unavailable();
+    }
+    auto& node = nodes_[index];
+    const auto& region = regions_[node.region];
+    if (region.owner != kernel_file_slot || region.major != audio_major || node.minor != audio_minor)
+    {
+        return ModeChangeResult::unavailable();
+    }
+    if (caller.euid != user::root_uid)
+    {
+        return ModeChangeResult::failure(Status::permission("only root changes audio access"));
+    }
+    if (mode)
+    {
+        node.mode = *mode & 0777U;
+    }
+    else
+    {
+        const auto decision = owner_change_policy(node.uid, node.gid, node.mode, uid, gid, caller);
+        node.uid = decision.uid;
+        node.gid = decision.gid;
+    }
+    return ModeChangeResult::applied();
 }
 
 inline ModuleFileTable::DirectoryView ModuleFileTable::directory(u16 index) const

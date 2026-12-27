@@ -328,10 +328,50 @@ bool mounted()
     CHECK(f->scheduler.terminal_audit() && !f->scheduler.pty_audit().live_pairs);
     return true;
 }
+
+void playback_access()
+{
+    struct Operations final : ModuleFileOperations
+    {
+        void release(ModuleFile&) override
+        {
+        }
+    } operations;
+
+    fs::DeviceFileSystem devfs;
+    fs::ModuleFileTable files;
+    devfs.attach_module_files(files);
+    const auto root = user::kernel_credentials();
+    const user::Credentials mixer{42, 43, 42, 43};
+    constexpr auto kernel = fs::kernel_file_slot;
+    using Kind = fs::ModeChangeResult::Kind;
+    CHECK(!files.register_region(1, 10, 244, 1, "forged", operations, nullptr));
+    CHECK(!files.register_region(kernel, 10, 244, 2, "range", operations, nullptr));
+    auto ordinary = files.register_region(1, 0, 0, 1, "ordinary", operations, nullptr);
+    CHECK(ordinary && !files.add_node(1, ordinary.value(), 0, "audio0", 0666));
+    CHECK(!files.add_node(1, ordinary.value(), 0, "audio0/file", 0666));
+    CHECK(files.add_node(1, ordinary.value(), 0, "ordinary", 0666));
+    auto* other = devfs.root().lookup("ordinary");
+    CHECK(other && other->change_owner(42, 43, root).kind() == Kind::unavailable);
+    CHECK(other->change_mode(0600, root).kind() == Kind::unavailable);
+    auto region = files.register_region(kernel, 10, 244, 1, "audio", operations, nullptr);
+    CHECK(region && files.add_node(kernel, region.value(), 244, "audio0", 0600));
+    auto* node = devfs.root().lookup("audio0");
+    constexpr u64 inode = 0x10000 + 10 * 256 + 244;
+    CHECK(node && device_metadata(node->metadata(), {10, 244}, inode, 0600));
+    CHECK(node->change_owner(42, 43, root).ok() && node->change_mode(0660, root).ok());
+    CHECK(!node->change_owner(0, 0, mixer).ok() && !node->change_mode(0666, mixer).ok());
+    CHECK(node->change_owner(~0U, 44, root).ok());
+    CHECK(device_metadata(node->metadata(), {10, 244}, inode, 0660, 42, 44));
+    CHECK(files.remove_node(kernel, region.value(), 244));
+    CHECK(files.add_node(kernel, region.value(), 244, "audio0", 0600));
+    CHECK(device_metadata(node->metadata(), {10, 244}, inode, 0600));
+}
 } // namespace
 
 int main()
 {
+    playback_access();
     CHECK(!constant_devfs.terminals());
     const usize nodes = root_nodes(constant_devfs);
     const bool alone = unattached();

@@ -46,6 +46,11 @@ The kernel's own services use the same table and page runs for their nodes
 `kernel_memory_slot`), which no module context can name, with files of their
 own, so neither side can use up the other's.
 
+The table reserves misc 10:244 and the top-level name `audio0` for kernel
+playback. Root may use checked chown and chmod on that node to assign a
+dedicated mixer account. The table holds the credentials with the node,
+so withdrawal clears them. Other module nodes retain their fixed access.
+
 ### The operations (a runtime boundary)
 
 `ModuleFileOperations` is an abstract class the module implements, one

@@ -651,7 +651,23 @@ Metadata DeviceFileSystem::ModuleNode::metadata() const
 {
     const auto view = owner_.modules_->node(index_);
     const FilesystemDevice number{view.major, view.minor};
-    return device_metadata(module_node_inode_base + u64{view.major} * 256 + view.minor, number, view.mode, 0, 0);
+    return device_metadata(
+        module_node_inode_base + u64{view.major} * 256 + view.minor,
+        number,
+        view.mode,
+        view.uid,
+        view.gid
+    );
+}
+
+ModeChangeResult DeviceFileSystem::ModuleNode::change_mode(u32 mode, user::Credentials caller)
+{
+    return owner_.modules_->change_audio_access(index_, caller, mode, 0, 0);
+}
+
+ModeChangeResult DeviceFileSystem::ModuleNode::change_owner(u32 uid, u32 gid, user::Credentials caller)
+{
+    return owner_.modules_->change_audio_access(index_, caller, {}, uid, gid);
 }
 
 // A reference kept across the node's withdrawal is stale: ENOENT.

@@ -529,6 +529,8 @@ private:
             return Status::permission("device nodes are fixed");
         }
 
+        ModeChangeResult change_mode(u32 mode, user::Credentials caller) override;
+        ModeChangeResult change_owner(u32 uid, u32 gid, user::Credentials caller) override;
         [[nodiscard]] i32 directory() const;
 
     private:
