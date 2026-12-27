@@ -91,7 +91,8 @@ edge combines the channel counters with that generation after evaluating
 the children. Removing a channel cannot cancel a generation change.
 An entry that a report consumed (`EPOLLET`, `EPOLLONESHOT`) or that a close
 removed is counted apart: it makes a sleeping owner's snapshot stale but is
-no edge for the sets around the instance.
+no edge for the sets around the instance. The poll audit takes a nested
+edge that moved only the generation for an expiry, not for a lost wake.
 `EPOLL_CTL_ADD` of an epoll target that is, or watches, the
 instance itself, or that would nest more than four deep, is `ELOOP`.
 

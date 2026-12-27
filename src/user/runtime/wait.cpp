@@ -1041,13 +1041,23 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
     {
         for (usize i = 0; i < wait.count; ++i)
         {
-            if ((wait.reports.epoll_events[i] & 0x80000000u) && wait.fds[i].revents
-                && !(wait.reports.epoll_stamp_now[i] & sched::epoll_edge_valid)
-                && wait.reports.epoll_edge[i] == (sched::epoll_edge_valid | wait.reports.epoll_stamp_now[i]))
+            const u64 last = wait.reports.epoll_edge[i], now = wait.reports.epoll_stamp_now[i];
+            if (!(wait.reports.epoll_events[i] & 0x80000000u) || !wait.fds[i].revents || (now & sched::epoll_edge_valid)
+                || !(last & sched::epoll_edge_valid))
+            {
+                continue;
+            }
+            if (last == (sched::epoll_edge_valid | now))
             {
                 wait.fds[i].revents = 0;
                 --count;
                 timers -= (timer_reports >> i) & 1;
+            }
+            else if (static_cast<u32>(last) == static_cast<u32>(now) && !((timer_reports >> i) & 1))
+            {
+                // No channel of the set moved: an expiry in it is the edge,
+                // whatever else in the set is still ready.
+                ++timers;
             }
         }
     }

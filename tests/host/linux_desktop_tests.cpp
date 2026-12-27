@@ -878,6 +878,27 @@ int main()
         CHECK(get<u64>(1028) == 0x74);
         CHECK(kernel.posix().close(static_cast<i32>(outer)));
         CHECK(kernel.posix().close(static_cast<i32>(middle)));
+        // An expiry is the edge although another entry of the set is ready.
+        {
+            const auto outer = linux_call(D::epoll_create1, 0), ready = linux_call(D::eventfd2, 1, D::nonblock);
+            put_event(0, D::epollin, 0x75);
+            CHECK(linux_call(D::epoll_ctl, nested_timer, D::epoll_ctl_add, ready, ua(0)) == 0);
+            put_event(0, D::epollin | D::epollet, 0x76);
+            CHECK(linux_call(D::epoll_ctl, outer, D::epoll_ctl_add, nested_timer, ua(0)) == 0);
+            CHECK(kernel.scheduler().timerfd_settime(timer_id, mock::now, mock::now + 1000000, 0));
+            CHECK(linux_call(D::epoll_wait, outer, ua(1024), 1, 0) == 1);
+            CHECK(linux_call(D::epoll_wait, outer, ua(1024), 1, -1) == 0 && !done);
+            const auto lost = smp::check_total(smp::KernelCheck::poll_audit_ready);
+            mock::now += 1000000;
+            native::audit_probed_poll(kernel, {pid, pid});
+            CHECK(process->state() != sched::ProcessState::blocked);
+            CHECK(smp::check_total(smp::KernelCheck::poll_audit_ready) == lost);
+            process->leader().state = sched::ProcessState::running;
+            bool complete = true;
+            CHECK(native::resume_owned_wait(kernel, *process, process->leader(), complete) == 1 && complete);
+            CHECK(kernel.posix().close(static_cast<i32>(outer)) && kernel.posix().close(static_cast<i32>(ready)));
+            CHECK(kernel.scheduler().timerfd_settime(timer_id, mock::now, 0, 0));
+        }
         CHECK(kernel.scheduler().timerfd_settime(timer_id, mock::now, 0, 0));
         CHECK(kernel.posix().close(static_cast<i32>(nested_timer)));
         put_spec(1540, 500000000, 1000000000);
