@@ -111,9 +111,15 @@ entry stack leases/quarantine, VM/mapping pages, shared-file references, object
 pool pages, syscall origin borrows, VFS continuations, waits and signal owners.
 Backend orphan owners and previously contained cleanup errors refuse admission.
 After scheduler resource drainage, the runtime retries remaining
-[mapped file writes](../modules/ext4-storage.md#mapped-file-io) and runs
-their barriers before checking shared and page ownership. A continuing
-write failure stops shutdown with that status before the clean seal.
+[mapped file writes](../modules/ext4-storage.md#mapped-file-io) once and runs
+their barriers before checking shared and page ownership. Pages a full
+volume still refuses are reported (`OK_STORAGE_LOST`) and released, and the
+power action goes on: `freeze_clean` succeeds and ends the mount, but without
+a clean mark on the volume, and the final line is `OK_SHUTDOWN clean=0
+action=...` instead of `clean=1`. This is the only loss shutdown accepts.
+Only pages in the mapping index without an alias are released, so a frame
+or pin with any other owner still refuses. A quarantined mount (device or
+metadata I/O error) still fails the seal and holds the power action.
 
 Kernel service entries and module/driver/scheduler admission are closed once.
 Cleanup can release owners but cannot restart supervision or issue new scheduling,

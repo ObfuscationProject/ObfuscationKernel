@@ -70,6 +70,8 @@ Status Ext4FileSystem::cache_bind(memory::MemoryManager* memory, u32 pages)
         }
     }
     cache_memory_ = memory;
+    static constexpr mapped::Provider provider{Ext4Node::sole_reference, Ext4Node::mapped_data_lost};
+    mapped::provider = &provider;
     return Status::success();
 }
 

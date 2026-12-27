@@ -262,7 +262,10 @@ struct Ext4DurableReport
     u32 dirty_pages{0};
     u32 staged_blocks{0}; // Blocks in the running, uncommitted batch.
     bool write_back{false};
-    bool frozen{false}; // freeze_clean() sealed the volume clean.
+    bool frozen{false}; // freeze_clean() ended the mount: later writes fail.
+    // Shutdown dropped mapped data that found no space. The volume is then
+    // frozen without a clean mark: needs_recovery stays set.
+    bool data_lost{false};
 };
 
 class Ext4FileSystem;
@@ -358,6 +361,9 @@ private:
     Result<DirectoryListing> list_active(DirectoryReadIntent intent, usize start = 0, bool paged = false) const;
     Status retain_locked();
     Status expose_locked();
+    // mapped::Provider (src/fs/mapped_file.hpp): only ext4 nodes are mapped.
+    static bool sole_reference(const Node& node);
+    static u32 mapped_data_lost(Node& node);
     Ext4FileSystem* fs_{nullptr};
     u32 ino_{0};
     u32 references_{0};
@@ -409,6 +415,8 @@ public:
     // Clean seal for shutdown: once every root reference is released (the
     // owned mount detached), commits the batch, writes every page home,
     // empties the journal, clears needs_recovery and refuses later writes.
+    // After shutdown gave up mapped data (Ext4DurableReport::data_lost) the
+    // same steps run, but needs_recovery is left set.
     Status freeze_clean();
 
 private:

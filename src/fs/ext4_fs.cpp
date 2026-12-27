@@ -997,7 +997,13 @@ Status Ext4FileSystem::freeze_clean()
                 return sync_active();
             }
             const auto admission = root_retention_.begin_drain();
-            const auto barrier = sync_active();
+            auto barrier = sync_active();
+            if (barrier && admission && report_.data_lost)
+            {
+                // The volume is consistent but not what userland wrote: the
+                // next mount goes through recovery, as after a power cut.
+                barrier = set_recovery_flag(true);
+            }
             if (!admission)
             {
                 return admission;
@@ -3500,6 +3506,21 @@ Status Ext4Node::expose_borrowed_identity()
     }
     smp::ScopedSpinLock guard(fs_->identity_lock_);
     return expose_locked();
+}
+
+bool Ext4Node::sole_reference(const Node& node)
+{
+    const auto& self = static_cast<const Ext4Node&>(node);
+    smp::ScopedSpinLock guard(self.fs_->identity_lock_);
+    return self.references_ == 1;
+}
+
+u32 Ext4Node::mapped_data_lost(Node& node)
+{
+    const auto& self = static_cast<Ext4Node&>(node);
+    smp::ScopedSpinLock guard(self.fs_->identity_lock_);
+    self.fs_->report_.data_lost = true;
+    return self.ino_;
 }
 
 Status Ext4Node::release()

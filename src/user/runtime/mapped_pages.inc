@@ -266,6 +266,19 @@ Status writeback(Page& page)
     return status;
 }
 
+// No alias is left, so no store can queue a page meanwhile.
+void drop_dirty(File& file)
+{
+    while (file.dirty)
+    {
+        auto& page = *file.dirty;
+        file.dirty = page.dirty_next;
+        page.dirty = false;
+        page.dirty_next = nullptr;
+    }
+    file.error = {};
+}
+
 void discard_unlinked(File& file)
 {
     {
@@ -276,19 +289,17 @@ void discard_unlinked(File& file)
         }
     }
     // Without an alias to inherit, only the mapped_file holder can add one.
+    // An open description still reads these bytes and is owed the error.
+    if (!fs::mapped::provider->sole_reference(*file.node))
+    {
+        return;
+    }
     const auto metadata = file.node->query_metadata();
     if (!metadata || metadata.value().link_count)
     {
         return;
     }
-    while (file.dirty)
-    {
-        auto& page = *file.dirty;
-        file.dirty = page.dirty_next;
-        page.dirty = false;
-        page.dirty_next = nullptr;
-    }
-    file.error = {};
+    drop_dirty(file);
 }
 
 using fs::mapped::Flush;
@@ -419,6 +430,30 @@ Status sync_node(fs::Node& node)
     const auto result = node.sync();
     const auto released = node.release();
     return result ? released : result;
+}
+
+void report_lost(const File& file, u32 inode, const Status& status)
+{
+    usize count{};
+    for (const auto* page = file.dirty; page; page = page->dirty_next)
+    {
+        const auto left = page->offset < file.size ? file.size - page->offset : 0;
+        count += left < hw::page_size ? left : hw::page_size;
+    }
+    emit_line("OK_STORAGE_LOST file=\"");
+    // One line, whatever the name holds.
+    for (const char value : file.node->name())
+    {
+        const char shown = value == '"' ? '\'' : (value > 0 && value < ' ') || value == 0x7f ? ' ' : value;
+        emit({&shown, 1});
+    }
+    emit("\" inode=");
+    emit_number(inode);
+    emit(" bytes=");
+    emit_number(count);
+    emit(" reason=");
+    emit(status.message());
+    emit("\n");
 }
 
 void overlay(const fs::Node& node, usize offset, std::span<std::byte> data)
@@ -620,23 +655,42 @@ Result<File*> open(fs::Node& node)
     {
         return Status::unsupported("mapping requires a regular file");
     }
+    File* slot = nullptr;
     for (auto& file : files)
     {
         if (!file.node)
         {
-            if (auto status = node.retain(); !status)
-            {
-                return status;
-            }
-            fs::mapped::operations = &operations;
-            file.node = &node;
-            file.size = metadata.value().size;
-            file.pending = true;
-            pending.store(true, std::memory_order_release);
-            return &file;
+            slot = &file;
+            break;
         }
     }
-    return Status::no_memory("mapped file table full");
+    // A saved error of a file that nobody has open may not hold the table.
+    for (auto& file : files)
+    {
+        if (slot)
+        {
+            break;
+        }
+        if (!file.pages && fs::mapped::provider->sole_reference(*file.node))
+        {
+            static_cast<void>(reclaim(file, true));
+            slot = &file;
+        }
+    }
+    if (!slot)
+    {
+        return Status::no_memory("mapped file table full");
+    }
+    if (auto status = node.retain(); !status)
+    {
+        return status;
+    }
+    fs::mapped::operations = &operations;
+    slot->node = &node;
+    slot->size = metadata.value().size;
+    slot->pending = true;
+    pending.store(true, std::memory_order_release);
+    return slot;
 }
 
 Result<Page*> obtain(File& file, usize offset)
@@ -745,24 +799,36 @@ void drain_mapped_files()
     }
 }
 
-Status shutdown_mapped_files()
+bool shutdown_mapped_files()
 {
     const fs::mapped::Hold hold;
-    Status result{};
+    bool complete = true;
     for (auto& file : disk::files)
     {
-        if (file.node)
+        if (!file.node)
         {
-            // All users have retired. Only the final transfer and barrier matter.
-            file.error = {};
-            file.retry_reclaim = true;
-            if (auto status = disk::sync_node(*file.node); !status && result)
-            {
-                result = status;
-            }
+            continue;
         }
+        // Only this last transfer matters now. A failure with nothing left to
+        // write is the provider's own, and the seal meets it again.
+        file.error = {};
+        file.retry_reclaim = true;
+        const auto status = disk::sync_node(*file.node);
+        // A mapping that outlived userland keeps its pages for the leak check.
+        if (!file.node || file.aliases)
+        {
+            continue;
+        }
+        disk::discard_unlinked(file);
+        if (file.dirty)
+        {
+            disk::report_lost(file, fs::mapped::provider->data_lost(*file.node), status);
+            disk::drop_dirty(file);
+            complete = false;
+        }
+        static_cast<void>(disk::reclaim(file, true));
     }
-    return result;
+    return complete;
 }
 
 Status native_msync(sched::ProcessResources& resources, uptr address, usize length, uptr flags)

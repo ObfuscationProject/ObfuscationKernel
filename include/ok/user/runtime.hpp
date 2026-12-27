@@ -45,6 +45,8 @@ Status shutdown_close_admission(Kernel& kernel);
 Status shutdown_retire(Kernel& kernel);
 NativeShutdownReport shutdown_report(Kernel& kernel);
 Status shutdown_verify_drained(Kernel& kernel);
+// Shutdown dropped mapped file data that the volume had no space for.
+bool shutdown_data_lost();
 // `source` is the console's wake source (interrupt once its line is bound).
 void input(char value, sched::WakeSource source = sched::WakeSource::thread);
 void release_process(Kernel& kernel, u64 pid);

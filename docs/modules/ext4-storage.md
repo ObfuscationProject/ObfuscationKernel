@@ -148,8 +148,9 @@ writer after retiring translations. These operations do not force a
 device flush. Each commit_due poll also transfers mapped changes before
 the batch age and pressure checks. Clean frames leave the index once
 their aliases and pins are gone. A failed transfer stays queued for retry
-while the file has a link or a mapping. Once both are gone, retirement
-discards any remaining dirty data and saved error. A failed final node
+while the file has a link, a mapping or an open description. Once all are
+gone, the next pass over the file discards any remaining dirty data and
+saved error. A failed final node
 release consumes the reference and remains a provider failure. It does
 not stop userland.
 
@@ -166,18 +167,34 @@ stays with the file until its next explicit file sync, even if a retry
 has succeeded. A mount-wide sync reports current failures without
 consuming the saved error. A fresh failed write on a later sync is a new
 failure. Clean frames can be freed while the file retains a saved error.
+When the file table is full, a new mapping takes the entry of a file with
+only a saved error that nobody has open.
 
-Detach and freeze_clean refuse live mappings and pins. After userland
-retires, shutdown retries remaining files before checking native frame
-ownership. A successful final transfer and barrier supersede historical
-errors. If a linked page still cannot be written, shutdown reports the
-error, retains the page and refuses the clean seal and power action.
-A completed barrier alone never authorizes a clean seal.
+Detach and freeze_clean refuse live mappings, pins and unwritten pages
+while the system runs: the caller can free space and try again.
+
+Shutdown does not let a full volume keep the machine on. After userland
+retires it tries the outstanding writes once more. A page that still cannot
+be written is given up, with one console line for each file:
+
+    OK_STORAGE_LOST file="db" inode=12 bytes=4103 reason=ext4 allocation exhausted
+
+`file` is one name of the file, without its directory (`debugfs -R 'ncheck
+12'` finds the paths), and `bytes` counts the dropped pages up to the end of
+the file. The mount remembers the loss (`Ext4DurableReport::data_lost`).
+freeze_clean then commits everything else and refuses later writes as
+always, but leaves `needs_recovery` set, so the volume is not marked clean
+and the next mount or e2fsck goes through recovery. The volume is
+consistent: the lost ranges read as they did before the stores. The kernel's
+last line says `OK_SHUTDOWN clean=0`. A device failure is different: it
+quarantines the mount, and freeze_clean refuses, with or without mapped
+files.
 
 Run `python3 -B scripts/test_mapped_files.py` and repeat with `--eager`.
 These hosted checks use the VM mock and real ext4 code on 1, 2 and 4 KiB
 block images. A full 4 KiB-block image exercises ENOSPC separately from
-the injected device failure. These checks do not exercise guest faults
+the injected device failure, and a shutdown over the real coordinator with
+recovery by the kernel and by e2fsck afterwards. These checks do not exercise guest faults
 or disk transports.
 
 ## A commit keeps the CPU

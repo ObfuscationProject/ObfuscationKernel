@@ -2,11 +2,19 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 
-from test_ext4_durable import BASE, ROOT, SOURCES, fsck_clean, mkfs
+from test_ext4_durable import BASE, ROOT, SOURCES, debugfs, fsck_clean, mkfs
+
+
+def needs_recovery(image):
+    with open(image, 'rb') as volume:
+        volume.seek(1024 + 96)
+        return bool(volume.read(1)[0] & 4)
 
 
 def main():
@@ -35,6 +43,28 @@ def main():
                 mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
                 subprocess.run([binary, image, 'enospc'], check=True)
                 fsck_clean(image, 'mapped ENOSPC')
+                # A shutdown that finds no space goes on, unsealed. Both the
+                # kernel and e2fsck then recover a consistent volume.
+                image = work / 'shutdown.img'
+                mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
+                result = subprocess.run([binary, image, 'shutdown'], check=True, stdout=subprocess.PIPE, text=True)
+                print(result.stdout, end='', flush=True)
+                lost = re.search(r'^OK_STORAGE_LOST file="(?:db|link)" inode=(\d+) bytes=4103 reason=\S.*$',
+                                 result.stdout, re.M)
+                if not lost or f'Inode: {lost[1]} ' not in debugfs(image, 'stat db'):
+                    raise SystemExit('FAIL shutdown did not name the file it lost data of')
+                if not needs_recovery(image):
+                    raise SystemExit('FAIL shutdown marked the volume clean')
+                checked = work / 'shutdown-e2fsck.img'
+                shutil.copyfile(image, checked)
+                if subprocess.run(['e2fsck', '-fy', checked], stdout=subprocess.DEVNULL).returncode not in (0, 1):
+                    raise SystemExit('FAIL e2fsck could not recover the unsealed volume')
+                fsck_clean(checked, 'unsealed volume after e2fsck')
+                subprocess.run([binary, checked, 'next-start'], check=True)
+                subprocess.run([binary, image, 'next-start'], check=True)
+                if needs_recovery(image):
+                    raise SystemExit('FAIL the next start left the volume unclean')
+                fsck_clean(image, 'unsealed volume after the next start')
                 image = work / 'failure.img'
                 mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
                 subprocess.run([binary, image, 'failure'], check=True)

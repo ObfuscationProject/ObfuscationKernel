@@ -1085,7 +1085,9 @@ Result<uptr> native_mmap_module(
 // marks the address space dead.
 void release_address_space(sched::ProcessResources& resources);
 void drain_mapped_files();
-Status shutdown_mapped_files();
+// After userland retired: writes what is left once more, then reports and
+// drops what a full volume still refuses. False when linked data was lost.
+bool shutdown_mapped_files();
 
 // Retirement only queues file work under mm. The outer call drains it.
 struct MappedRetirement

@@ -275,8 +275,9 @@ or later by mprotect, requires a writable description at mmap.
 The runtime keeps one native frame per retained node and aligned 4 KiB
 offset. Hard links, independent opens and fork share that frame. The
 [provider rules](ext4-storage.md#mapped-file-io) make it authoritative until
-its last alias and pin go away and write-back succeeds. Retirement drops
-unwritable pages once the file has neither links nor mappings. A private
+its last alias and pin go away and write-back succeeds. Unwritable pages
+are dropped once the file has no link, mapping or open description, and at
+[shutdown](ext4-storage.md#mapped-file-io). A private
 snapshot reads the current contents through the same provider. The shared
 frame uses the native user quota, with one address-space charge per alias.
 

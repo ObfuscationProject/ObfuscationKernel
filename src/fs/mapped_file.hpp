@@ -53,6 +53,18 @@ struct Operations
 
 inline constinit const Operations* operations{};
 
+// Bound by the provider with its page cache, so before any file is mapped.
+struct Provider
+{
+    // The caller's own reference is the node's last one.
+    bool (*sole_reference)(const Node&);
+    // Mapped bytes of this linked file are dropped: no clean seal any more.
+    // Returns the inode number for the report.
+    u32 (*data_lost)(Node&);
+};
+
+inline constinit const Provider* provider{};
+
 inline Status flush(const void* filesystem, Flush mode, const Node* target = nullptr)
 {
     return operations ? operations->flush(filesystem, mode, target) : Status{};
