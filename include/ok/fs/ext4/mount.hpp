@@ -6357,6 +6357,19 @@ class Ext4MountedMetadata final
         return owner_.typed_visit_completed_view(workspace, validate);
     }
 
+    // Carry a conflict separately through update rejection and lease cleanup.
+    struct RenameAttempt
+    {
+        const RenameCheck& expected;
+        bool changed{};
+
+        Status conflict()
+        {
+            changed = true;
+            return {};
+        }
+    };
+
     class MountedNode final : public Node
     {
         friend class Ext4MountedMetadata;
@@ -6754,12 +6767,21 @@ class Ext4MountedMetadata final
 
         Result<Node*> create_child(std::string_view name, const InitialNodeAttributes& attributes) override
         {
-            return mount_->create_node(*this, name, attributes, false);
+            return mount_->create_node(*this, name, attributes, false, {});
         }
 
         Result<Node*> create_child_retained(std::string_view name, const InitialNodeAttributes& attributes) override
         {
-            return mount_->create_node(*this, name, attributes, true);
+            return create_child_checked(name, attributes, {});
+        }
+
+        Result<Node*> create_child_checked(
+            std::string_view name,
+            const InitialNodeAttributes& attributes,
+            const ResolveContext& context
+        ) override
+        {
+            return mount_->create_node(*this, name, attributes, true, context);
         }
 
         Status chmod(u32) override
@@ -6784,7 +6806,17 @@ class Ext4MountedMetadata final
 
         Status remove(std::string_view name, bool directory) override
         {
-            return mount_->namespace_regular(*this, name, {}, directory, false);
+            return remove_checked(name, directory, {});
+        }
+
+        Status remove_checked(std::string_view name, bool directory, const ResolveContext& context) override
+        {
+            const NameCommit commit;
+            if (!commit.status)
+            {
+                return commit.status;
+            }
+            return mount_->namespace_regular(*this, name, {}, directory, false, nullptr, context);
         }
 
         Status link(std::string_view, Node&) override
@@ -6795,6 +6827,18 @@ class Ext4MountedMetadata final
         Status rename(std::string_view old_name, Node& destination, std::string_view new_name) override
         {
             return mount_->rename_dispatch(*this, old_name, destination, new_name);
+        }
+
+        Result<bool> rename_checked(
+            std::string_view old_name,
+            Node& destination,
+            std::string_view new_name,
+            const RenameCheck& check
+        ) override
+        {
+            RenameAttempt attempt{check};
+            auto status = mount_->rename_dispatch(*this, old_name, destination, new_name, &attempt);
+            return status ? Result<bool>{!attempt.changed} : Result<bool>{status};
         }
 
         Status create_symlink(std::string_view, std::string_view, u32, u32) override
@@ -7462,7 +7506,9 @@ private:
         std::string_view old_name,
         std::string_view new_name,
         bool directory,
-        bool replace
+        bool replace,
+        RenameAttempt* check,
+        const ResolveContext& removal = {}
     )
     {
         if (!reclaim_workspace_)
@@ -7506,7 +7552,9 @@ private:
         auto source = view_.lookup(parent.inode_, old_name);
         if (!source)
         {
-            return reject(source.status());
+            return reject(
+                check && source.status().code() == StatusCode::not_found ? check->conflict() : source.status()
+            );
         }
         auto source_inode = view_.inode(source.value());
         if (!source_inode)
@@ -7522,13 +7570,35 @@ private:
         {
             return reject(Status::unsupported("mounted namespace source requires ordinary regular inode"));
         }
+        if (!replace && removal.check_search)
+        {
+            auto parent_metadata = metadata(parent.inode_);
+            if (!parent_metadata)
+            {
+                return reject(parent_metadata.status());
+            }
+            if (auto status = entry_access(removal, parent_metadata.value(), &source_metadata.value()); !status)
+            {
+                return reject(status);
+            }
+        }
         u32 removed = source.value(), removed_generation = source_inode.value().generation;
         if (replace)
         {
             auto target = view_.lookup(parent.inode_, new_name);
             if (!target)
             {
-                return reject(target.status());
+                return reject(
+                    check && target.status().code() == StatusCode::not_found ? check->conflict() : target.status()
+                );
+            }
+            if (check)
+            {
+                if (auto status = verify_rename(*check, parent, parent, source.value(), target.value());
+                    !status || check->changed)
+                {
+                    return reject(status);
+                }
             }
             if (target.value() == source.value())
             {
@@ -8617,9 +8687,15 @@ private:
         MountedNode& parent,
         std::string_view name,
         const InitialNodeAttributes& attributes,
-        bool retained_result
+        bool retained_result,
+        const ResolveContext& context
     )
     {
+        const NameCommit commit;
+        if (!commit.status)
+        {
+            return commit.status;
+        }
         auto admitted = begin_update(Ext4MountedPolicy::ordered_data_dirty_noatime);
         if (!admitted)
         {
@@ -8648,6 +8724,10 @@ private:
         if (current.value().type != NodeType::directory || !current.value().link_count)
         {
             return reject(Status::not_directory("mounted creation parent is not a live directory"));
+        }
+        if (auto status = entry_access(context, current.value()); !status)
+        {
+            return reject(status);
         }
         auto prior = view_.lookup(parent.inode_, name);
         if (prior)
@@ -8859,11 +8939,65 @@ private:
 
 #include "ok/fs/ext4/detail/mounted_regular_move.inc"
 
+    // The update owns the namespace. Only slot identity needs the mount lock.
+    [[nodiscard]] Status verify_rename(
+        RenameAttempt& attempt,
+        MountedNode& from,
+        MountedNode& to,
+        u32 source,
+        u32 target
+    )
+    {
+        const auto& check = attempt.expected;
+        {
+            smp::ScopedSpinLock guard(lock_);
+            const auto matches = [&](const Node* expected, u32 inode)
+            {
+                for (const auto& slot : nodes_)
+                {
+                    if (&slot == expected && slot.inode_ == inode)
+                    {
+                        return authentic_node_locked(slot).ok();
+                    }
+                }
+                return !expected && !inode;
+            };
+            if (!matches(&check.source, source) || !matches(check.target, target))
+            {
+                return attempt.conflict();
+            }
+        }
+        const auto access = [&](MountedNode& parent, u32 inode, const ResolveContext& context) -> Status
+        {
+            if (!context.check_search)
+            {
+                return {};
+            }
+            auto directory = metadata(parent.inode_);
+            if (!directory)
+            {
+                return directory.status();
+            }
+            if (!inode || !(directory.value().mode & 01000u))
+            {
+                return entry_access(context, directory.value());
+            }
+            auto file = metadata(inode);
+            return file ? entry_access(context, directory.value(), &file.value()) : file.status();
+        };
+        if (auto status = access(from, source, check.from); !status)
+        {
+            return status;
+        }
+        return access(to, target, check.to);
+    }
+
     [[nodiscard]] Status rename_same_parent(
         MountedNode& parent,
         std::string_view old_name,
         Node& destination,
-        std::string_view new_name
+        std::string_view new_name,
+        RenameAttempt* check
     )
     {
         if (&parent != &destination || parent.mount_ != this)
@@ -8872,7 +9006,11 @@ private:
         }
         // The namespace family supplies last-link replacement/orphan semantics.
         // Its no-target case retains the already qualified ordinary rename.
-        if (reclaim_workspace_)
+        if (reclaim_workspace_ && check && check->expected.target)
+        {
+            return namespace_regular(parent, old_name, new_name, false, true, check);
+        }
+        if (reclaim_workspace_ && !check)
         {
             auto found = parent.lookup_child_retained(new_name);
             if (found)
@@ -8882,7 +9020,7 @@ private:
                 {
                     return released;
                 }
-                return namespace_regular(parent, old_name, new_name, false, true);
+                return namespace_regular(parent, old_name, new_name, false, true, check);
             }
             if (found.status().code() != StatusCode::not_found)
             {
@@ -8904,7 +9042,9 @@ private:
         auto source = view_.lookup(parent.inode_, old_name);
         if (!source)
         {
-            return reject(source.status());
+            return reject(
+                check && source.status().code() == StatusCode::not_found ? check->conflict() : source.status()
+            );
         }
         auto current = metadata(source.value());
         if (!current)
@@ -8920,6 +9060,14 @@ private:
         if (!target && target.status().code() != StatusCode::not_found)
         {
             return reject(target.status());
+        }
+        if (check)
+        {
+            if (auto status = verify_rename(*check, parent, parent, source.value(), target ? target.value() : 0);
+                !status || check->changed)
+            {
+                return reject(status);
+            }
         }
         if (target && target.value() == source.value())
         {

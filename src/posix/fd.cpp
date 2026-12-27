@@ -180,49 +180,55 @@ Result<Fd> PosixService::openat_limited(
     const bool exclusive = (flags & (o_CREAT | o_EXCL)) == (o_CREAT | o_EXCL);
     const auto policy = (flags & o_NOFOLLOW) || exclusive ? fs::FinalComponent::no_follow : fs::FinalComponent::follow;
     context.value().for_change = (flags & o_CREAT) != 0;
+    fs::ModuleDevice walked{};
     auto open_node = [&]() -> Result<fs::PathReference>
     {
         // Creation already checks the leaf without following a final link.
         const auto leaf = exclusive ? path.substr(path.rfind('/') + 1) : std::string_view{};
-        if (leaf.empty() || leaf == "." || leaf == ".." || (deferred && deferred->defer_create))
+        const bool look = leaf.empty() || leaf == "." || leaf == ".." || (deferred && deferred->defer_create);
+        // Another CPU can create the name after the lookup, and remove it again
+        // before the next one. Bounded, should a provider contradict itself.
+        for (usize attempt = 0;; ++attempt)
         {
-            auto existing = vfs_->resolve(context.value(), path, policy);
-            if (existing)
+            if (look)
             {
-                if (exclusive)
+                auto existing = vfs_->resolve(context.value(), path, policy, &walked);
+                if (existing)
                 {
-                    return Status::already_exists("exclusive open path exists");
+                    if (exclusive)
+                    {
+                        return Status::already_exists("exclusive open path exists");
+                    }
+                    return existing;
                 }
-                return existing;
+                if (existing.status().code() != StatusCode::not_found || !(flags & o_CREAT) || attempt == 16)
+                {
+                    return existing.status();
+                }
+                if (deferred && deferred->defer_create)
+                {
+                    deferred->create_from = context.value().take_start();
+                    return Status::would_block("open awaits creation");
+                }
             }
-            if (existing.status().code() != StatusCode::not_found || !(flags & o_CREAT))
+            auto fresh = vfs_->create_file(
+                context.value(),
+                path,
+                mode & ~resources().file_mode_mask,
+                euid(),
+                egid(),
+                policy == fs::FinalComponent::follow
+            );
+            if (fresh)
             {
-                return existing.status();
+                created = true;
+                return fresh;
             }
-            if (deferred && deferred->defer_create)
+            if (fresh.status().code() != StatusCode::already_exists || exclusive)
             {
-                deferred->create_from = context.value().take_start();
-                return Status::would_block("open awaits creation");
+                return fresh.status();
             }
         }
-        auto fresh = vfs_->create_file(
-            context.value(),
-            path,
-            mode & ~resources().file_mode_mask,
-            euid(),
-            egid(),
-            policy == fs::FinalComponent::follow
-        );
-        if (fresh)
-        {
-            created = true;
-            return fresh;
-        }
-        if (fresh.status().code() != StatusCode::already_exists || exclusive)
-        {
-            return fresh.status();
-        }
-        return vfs_->resolve(context.value(), path, policy);
     };
     auto resolved = open_node();
     if (!resolved)
@@ -231,10 +237,38 @@ Result<Fd> PosixService::openat_limited(
     }
     auto* node = resolved.value().node();
     const auto mount_id = resolved.value().handle().mount_id;
+    // Before the metadata: a device filesystem uses its nodes again, and the
+    // open below fails unless the node still names what the access check saw.
+    const auto terminal = node->terminal_node();
+    const auto device = node->module_device();
     auto queried = node->query_metadata();
     if (!queried)
     {
         return queried.status();
+    }
+    // An empty slot can acquire a module device during the metadata query.
+    if (node->module_device() != device || walked != device || (device && !device.generation))
+    {
+        return Status::no_device("module node changed during open");
+    }
+    if (device)
+    {
+        // The slot could have changed between lookup and the first generation read.
+        auto again = vfs_->resolve(context.value(), path, policy);
+        if (!again)
+        {
+            return again.status().code() == StatusCode::not_found ? Status::no_device("module name withdrawn")
+                                                                  : again.status();
+        }
+        const bool same = again.value().handle() == resolved.value().handle();
+        if (auto status = again.value().release(); !status)
+        {
+            return status;
+        }
+        if (!same)
+        {
+            return Status::no_device("module name changed during open");
+        }
     }
     auto metadata = queried.value();
     if (metadata.type == fs::NodeType::socket)
@@ -275,7 +309,7 @@ Result<Fd> PosixService::openat_limited(
     // A terminal node becomes a terminal description through the scheduler,
     // which re-validates it; the description never holds the node. O_TRUNC is
     // ignored and the open-only flags are not kept (Linux do_dentry_open).
-    if (const auto terminal = node->terminal_node(); terminal.kind != fs::TerminalNodeKind::none)
+    if (terminal.kind != fs::TerminalNodeKind::none)
     {
         if (auto status = resolved.value().release(); !status.ok())
         {
@@ -319,7 +353,7 @@ Result<Fd> PosixService::openat_limited(
     // this description (docs/modules/module-files.md). Recorded at once, so
     // that a failure below releases it with the description.
     sched::ModuleFileHandle module_file{};
-    if (const auto device = node->module_device())
+    if (device)
     {
         const auto identity = user_credentials();
         const ModuleCall call{
@@ -334,7 +368,8 @@ Result<Fd> PosixService::openat_limited(
                 | ((flags & o_NONBLOCK) ? u32{module_call_nonblock} : 0U),
             0
         };
-        auto opened = fs::kernel_module_files.open_node(device.node, flags & (3U | o_NONBLOCK), call);
+        auto opened =
+            fs::kernel_module_files.open_node(device.node, flags & (3U | o_NONBLOCK), call, device.generation);
         if (!opened)
         {
             return opened.status();

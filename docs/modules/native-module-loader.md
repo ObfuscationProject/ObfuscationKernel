@@ -206,7 +206,8 @@ exporter reads the table back from the shipped `kernel.elf` into
 
 Header-inline kernel code keeps state in inline variables (the lock order
 records `smp::lock_debug_cpus`, the check counters `smp::check_cpus`, the lock
-statistics, `smp::cpu_modes`, `smp::spin_service`, the violation handler).
+statistics, `smp::cpu_modes`, `smp::spin_service`, the violation handler and
+the shared RAM and ext4 name gate `fs::name_gate`).
 Compiled into a module, each would be a weak or unique copy private to the
 module: a driver's serving gate would see a null spin service (no interrupt
 serving while it spins) and its lock holds would stay out of the kernel's

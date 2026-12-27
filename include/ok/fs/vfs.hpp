@@ -145,7 +145,35 @@ struct InitialNodeAttributes
     u32 gid{default_gid};
 };
 
-[[nodiscard]] bool has_access(const Metadata& metadata, Credentials credentials, u32 access);
+[[nodiscard]] inline bool has_access(const Metadata& metadata, Credentials credentials, u32 access)
+{
+    if ((access & ~(access_read | access_write | access_execute)) != 0)
+    {
+        return false;
+    }
+    if (access == 0)
+    {
+        return true;
+    }
+    if (credentials.uid == 0)
+    {
+        return true;
+    }
+
+    u32 shift = 0;
+    if (credentials.uid == metadata.uid)
+    {
+        shift = 6;
+    }
+    else if (credentials.gid == metadata.gid)
+    {
+        shift = 3;
+    }
+
+    const auto permissions = (metadata.mode >> shift) & 07u;
+    return (permissions & access) == access;
+}
+
 [[nodiscard]] Status require_access(const Metadata& metadata, Credentials credentials, u32 access);
 
 struct FileBuffer
@@ -190,6 +218,33 @@ struct DirectoryListing
 
 class VirtualFileSystem;
 class FilePageCache;
+struct ResolveContext;
+struct RenameCheck;
+
+// Direct calls and mounts through different VFS instances share this gate.
+OK_KERNEL_STATE smp::SharedGate<smp::LockRank::ram_names> name_gate OK_KERNEL_STATE_INIT({});
+
+class NameCommit final
+{
+public:
+    NameCommit() = default;
+    NameCommit(const NameCommit&) = delete;
+    NameCommit& operator=(const NameCommit&) = delete;
+
+    ~NameCommit()
+    {
+        if (shared_ && status)
+        {
+            name_gate.leave_shared();
+        }
+    }
+
+private:
+    const bool shared_ = !name_gate.owned_exclusive_by_current_cpu();
+
+public:
+    const Status status = shared_ ? name_gate.enter_shared() : Status::success();
+};
 
 // Internal topology checks must not be reported as directory access events.
 enum class DirectoryReadIntent : u8
@@ -307,6 +362,11 @@ public:
         return Status::unsupported("remove unavailable");
     }
 
+    virtual Status remove_checked(std::string_view name, bool directory, const ResolveContext&)
+    {
+        return remove(name, directory);
+    }
+
     // Sets the access and modification times and the change time to now.
     // Permission follows Linux utimensat and is the caller's to check.
     virtual Status set_times(TimestampChange, TimestampChange)
@@ -374,9 +434,21 @@ public:
         return Status::unsupported("hard links unavailable");
     }
 
+    virtual Status link_checked(std::string_view name, Node& target, const ResolveContext&)
+    {
+        return link(name, target);
+    }
+
     virtual Status rename(std::string_view, Node&, std::string_view)
     {
         return Status::unsupported("rename unavailable");
+    }
+
+    // False requests a fresh walk before any effect. Every name change
+    // in a retrying provider must take NameCommit before provider locks.
+    virtual Result<bool> rename_checked(std::string_view, Node&, std::string_view, const RenameCheck&)
+    {
+        return Status::unsupported("provider cannot verify rename");
     }
 
     // Path relative to a filesystem directory root, rebuilt from live entries.
@@ -418,11 +490,32 @@ public:
         return created.value();
     }
 
+    // Like create_child_retained, with the caller for a commit-time access check.
+    virtual Result<Node*> create_child_checked(
+        std::string_view name,
+        const InitialNodeAttributes& attributes,
+        const ResolveContext&
+    )
+    {
+        return create_child_retained(name, attributes);
+    }
+
     // Publish the target and ownership together; callers must not initialize an
     // already visible symlink through a later write/chown operation.
     virtual Status create_symlink(std::string_view, std::string_view, u32, u32)
     {
         return Status::unsupported("filesystem symlink creation is unavailable");
+    }
+
+    virtual Status create_symlink_checked(
+        std::string_view name,
+        std::string_view target,
+        u32 uid,
+        u32 gid,
+        const ResolveContext&
+    )
+    {
+        return create_symlink(name, target, uid, gid);
     }
 
     virtual Status chmod(u32 mode) = 0;
@@ -497,6 +590,40 @@ struct ResolveContext
     bool check_search{false};
     bool for_change{false};
 };
+
+struct RenameCheck
+{
+    const Node& source;
+    const Node* target; // Null means the destination must still be absent.
+    const ResolveContext& from;
+    const ResolveContext& to;
+};
+
+[[nodiscard]] inline Status entry_access(
+    const ResolveContext& context,
+    const Metadata& parent,
+    const Metadata* victim = nullptr
+)
+{
+    if (!parent.link_count)
+    {
+        return Status::not_found("parent directory was removed");
+    }
+    if (!context.check_search)
+    {
+        return {};
+    }
+    if (!has_access(parent, context.credentials, access_write | access_execute))
+    {
+        return Status::denied("filesystem permission denied");
+    }
+    const auto uid = context.credentials.uid;
+    if (victim && (parent.mode & 01000u) && uid && uid != parent.uid && uid != victim->uid)
+    {
+        return Status::permission("sticky directory protects another owner's file");
+    }
+    return {};
+}
 
 enum class FinalComponent : u8
 {
@@ -659,8 +786,21 @@ public:
 
     Status configure(std::string_view name, NodeType type, FileBuffer* data);
     Status configure_readonly(std::string_view name, std::span<const std::byte> data, u32 mode);
-    Status attach_child(RamNode& child, std::string_view name = {});
-    Status detach_child(std::string_view child);
+    Status attach_child(RamNode& child, std::string_view name = {}, const ResolveContext& context = {});
+    // Detaching and moving are told which nodes their caller found under the
+    // names and checked. False: a name has another node now, nothing changed,
+    // and the caller checks again.
+    Result<bool> detach_child(std::string_view name, const Node& expected, const ResolveContext& context = {});
+    // `target` is null when the caller found nothing under the new name.
+    Result<bool> move_child(
+        std::string_view old_name,
+        const Node& expected,
+        RamNode& new_parent,
+        std::string_view new_name,
+        const Node* target,
+        const ResolveContext& from = {},
+        const ResolveContext& to = {}
+    );
 
     [[nodiscard]] std::string_view name() const override
     {
@@ -690,7 +830,14 @@ public:
     }
 
     Status link(std::string_view name, Node& target) override;
+    Status link_checked(std::string_view name, Node& target, const ResolveContext& context) override;
     Status rename(std::string_view old_name, Node& new_parent, std::string_view new_name) override;
+    Result<bool> rename_checked(
+        std::string_view old_name,
+        Node& new_parent,
+        std::string_view new_name,
+        const RenameCheck& check
+    ) override;
     Result<FixedString<96>> directory_path(const Node& root) const override;
     Node* lookup(std::string_view child) override;
     Result<Node*> lookup_child_retained(std::string_view child) override;
@@ -726,6 +873,8 @@ private:
     friend struct RamDirectoryIndex;
     Status retain_locked();
     [[nodiscard]] bool reusable() const;
+    // Gives up a node whose creation failed before it had a name.
+    void discard();
     Status configure_locked(std::string_view name, NodeType type, FileBuffer* data);
     Status write_locked(usize offset, std::span<const std::byte> data);
     template <typename Operation>
@@ -846,7 +995,8 @@ public:
     Result<PathReference> resolve(
         const ResolveContext& context,
         std::string_view path,
-        FinalComponent policy = FinalComponent::follow
+        FinalComponent policy = FinalComponent::follow,
+        ModuleDevice* device = nullptr
     );
     Status create(
         const ResolveContext& context,
@@ -1111,6 +1261,16 @@ private:
         bool follow_final,
         bool socket_reference = false
     );
+    // One attempt, from path resolution on. `changed`: another CPU changed a
+    // name between its checks and the commit, so nothing was done.
+    Status rename_unlocked(
+        const ResolveContext& source_context,
+        std::string_view oldpath,
+        const ResolveContext& target_context,
+        std::string_view newpath,
+        bool& changed
+    );
+    Status remove_unlocked(const ResolveContext& context, std::string_view path, bool directory, bool& changed);
     [[nodiscard]] Status admit_socket_reference(PathHandle handle) const;
     void add_socket_reference(PathHandle handle);
     [[nodiscard]] Status release_socket_reference(PathHandle handle);
@@ -1123,7 +1283,8 @@ private:
     [[nodiscard]] Result<Resolution> resolve_unlocked(
         const ResolveContext& context,
         std::string_view path,
-        FinalComponent policy
+        FinalComponent policy,
+        ModuleDevice* device = nullptr
     );
     [[nodiscard]] Status parent_access(const ResolveContext& context, PathHandle parent, Node* victim = nullptr);
     [[nodiscard]] Result<bool> protects_mount(Node& node);

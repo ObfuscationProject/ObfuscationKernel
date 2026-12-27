@@ -215,10 +215,16 @@ struct Provider final : fs::Node
         return {};
     }
 
-    Status rename(std::string_view, fs::Node&, std::string_view) override
+    Result<bool> rename_checked(
+        std::string_view old_name,
+        fs::Node& parent,
+        std::string_view new_name,
+        const fs::RenameCheck& check
+    ) override
     {
         monitor.check('x');
-        return {};
+        CHECK(lookup(old_name) == &check.source && parent.lookup(new_name) == check.target);
+        return true;
     }
 
     Result<FixedString<96>> directory_path(const fs::Node&) const override

@@ -124,10 +124,18 @@ published device).
 
 `PosixService::openat_limited` asks the node for its module device
 (`Node::module_device()`, beside `terminal_node()` and `display_node()`).
-After the ordinary permission check:
+The final path lookup captures the identity before querying the leaf.
+Open compares it with both answers around the access metadata query and
+resolves the path again with the same symlink policy. The second walk
+must reach the same node and mount. A change of identity, even
+from an empty slot to a device, fails with `ENXIO`. A withdrawn devfs slot
+still identifies a module node. Its zero generation also fails with `ENXIO`
+if metadata succeeded. Only a checked, nonzero generation reaches the table.
+After the check:
 
 1. the table allocates a file for the region and minor and takes a reference
-   on the region (`ENXIO` if the region is gone or the node withdrawn,
+   on the region (`ENXIO` if the region is gone, or the node withdrawn or
+   replaced by another one in its slot,
    `ENFILE` when the file table is full);
 2. the kernel calls `open(file, call)` with no lock held; a failure frees the
    file and is the open's result;

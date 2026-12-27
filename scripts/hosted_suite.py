@@ -63,7 +63,7 @@ TOOLCHAIN = {
 # '{clean_image}' is the clean journalled image from make_clean_ext4_fixture.py.
 FIXTURE = {name: ['--clean-image', '{clean_image}'] for name in (
     'checked_ownership', 'ext4_directory_mode', 'ext4_journalled_mode', 'ext4_mounted',
-    'ext4_mounted_create', 'ext4_owned', 'ext4_owned_edges', 'ext4_transaction')}
+    'ext4_mounted_create', 'ext4_mounted_rename', 'ext4_owned', 'ext4_owned_edges', 'ext4_transaction')}
 
 EXT4_EVIDENCE = ('hash-pinned ext4 images from a prior slice receipt, the source-hash manifest, '
                  'host g++ and toolchain root (ObfuscationEvidence receipts)')

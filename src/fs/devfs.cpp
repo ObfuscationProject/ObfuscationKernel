@@ -667,7 +667,8 @@ Result<Metadata> DeviceFileSystem::ModuleNode::query_metadata() const
 ModuleDevice DeviceFileSystem::ModuleNode::module_device() const
 {
     const auto view = owner_.modules_->node(index_);
-    return view.used ? ModuleDevice{view.major, view.minor, index_} : ModuleDevice{};
+    // Even a withdrawn slot is a module node. Its generation is then zero.
+    return {view.major, view.minor, index_, view.generation};
 }
 
 std::string_view DeviceFileSystem::ModuleDirectory::name() const

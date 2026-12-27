@@ -111,6 +111,7 @@ public:
         u32 mode{};
         i32 directory{-1};
         FixedString<module_name_capacity> name{};
+        u32 generation{};
     };
 
     struct DirectoryView
@@ -184,8 +185,9 @@ public:
     // ---- Files (rows 12 and 14) ------------------------------------------------
     // A path open of node `node`: allocates the file, calls the region's open
     // with no lock held and returns the file with one reference (the caller's
-    // open description's). `flags`: access mode and O_NONBLOCK.
-    Result<sched::ModuleFileHandle> open_node(u16 node, u32 flags, const ModuleCall& call);
+    // open description's). `flags`: access mode and O_NONBLOCK. `generation`:
+    // the node the caller checked, refused once the slot has another (0: any).
+    Result<sched::ModuleFileHandle> open_node(u16 node, u32 flags, const ModuleCall& call, u32 generation = 0);
     // An anonymous file holding one reference for its module.
     Result<ModuleFile*> create_anonymous(
         u16 owner,
@@ -239,6 +241,7 @@ private:
     struct NodeRecord
     {
         bool used{};
+        u32 generation{};
         u16 region{no_region};
         u32 minor{};
         u32 mode{};
@@ -265,6 +268,7 @@ private:
     const FileRecord* file_record(const ModuleFile* file) const;
     FileRecord* file_record(sched::ModuleFileHandle handle);
     FileRecord* allocate_file(u16 owner);
+    u32 take_generation(); // Never 0.
     usize root_entries() const;
     void remove_node_locked(usize index);
     Status finish_put(FileRecord& record, bool last);
@@ -349,6 +353,16 @@ inline ModuleFileTable::FileRecord* ModuleFileTable::file_record(sched::ModuleFi
     return record.used && record.generation == handle.generation ? &record : nullptr;
 }
 
+inline u32 ModuleFileTable::take_generation()
+{
+    const u32 taken = next_generation_++;
+    if (!next_generation_)
+    {
+        next_generation_ = 1;
+    }
+    return taken;
+}
+
 inline ModuleFileTable::FileRecord* ModuleFileTable::allocate_file(u16 owner)
 {
     const usize kernel = slots_[kernel_file_slot].files;
@@ -362,11 +376,7 @@ inline ModuleFileTable::FileRecord* ModuleFileTable::allocate_file(u16 owner)
         {
             record = {};
             record.used = true;
-            record.generation = next_generation_++;
-            if (!next_generation_)
-            {
-                next_generation_ = 1;
-            }
+            record.generation = take_generation();
             return &record;
         }
     }
@@ -465,11 +475,7 @@ inline Result<ModuleCharRegion*> ModuleFileTable::register_region(
         {
             region = {};
             region.used = true;
-            region.generation = next_generation_++;
-            if (!next_generation_)
-            {
-                next_generation_ = 1;
-            }
+            region.generation = take_generation();
             region.owner = owner;
             region.major = major;
             region.first_minor = first_minor;
@@ -628,6 +634,7 @@ inline Status ModuleFileTable::add_node(u16 owner, ModuleCharRegion* region, u32
                 ++entry.nodes;
             }
             node.used = true;
+            node.generation = take_generation();
             node.region = index;
             node.minor = minor;
             node.mode = mode & 0777U;
@@ -738,7 +745,7 @@ inline ModuleFileTable::NodeView ModuleFileTable::node(u16 index) const
         return {};
     }
     const auto& region = regions_[node.region];
-    return {true, node.region, region.major, node.minor, node.mode, node.directory, node.name};
+    return {true, node.region, region.major, node.minor, node.mode, node.directory, node.name, node.generation};
 }
 
 inline ModuleFileTable::DirectoryView ModuleFileTable::directory(u16 index) const
@@ -875,7 +882,12 @@ inline std::optional<u16> ModuleFileTable::region_of_device(u32 major, u32 minor
     return std::nullopt;
 }
 
-inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(u16 node, u32 flags, const ModuleCall& call)
+inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(
+    u16 node,
+    u32 flags,
+    const ModuleCall& call,
+    u32 generation
+)
 {
     if (node >= nodes_.size())
     {
@@ -886,7 +898,7 @@ inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(u16 node, u32 
     {
         const Guard guard(lock_);
         const auto& entry = nodes_[node];
-        if (!entry.used || !regions_[entry.region].used)
+        if (!entry.used || !regions_[entry.region].used || (generation && entry.generation != generation))
         {
             ++statistics_.refused_opens;
             return Status::no_device("the module node was withdrawn");

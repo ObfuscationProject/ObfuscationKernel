@@ -1,9 +1,12 @@
 // Hosted fallible VFS boundary tests; no guest CPU or device transport.
+#include "ok/fs/module_file_table.hpp"
 #include "ok/posix/posix.hpp"
+#include "ok/syscall/linux.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <utility>
 #include <vector>
 using namespace ok;
 #define CHECK(x)                                                                                                       \
@@ -390,6 +393,10 @@ void namespace_errors()
     auto linked = f->vfs.link("/file", "/missing");
     CHECK(!linked && linked.message() == "directory read failed" && f->root.mutations == 0);
     f->root.fail_lookup_name = {};
+    // A provider with only a name-based rename cannot verify the entries.
+    renamed = f->vfs.rename("/file", "/missing");
+    CHECK(renamed.code() == StatusCode::unsupported && f->root.mutations == 0);
+    CHECK(syscall::ErrnoMapper::errno_for(renamed) == syscall::linux_ENOSYS);
     linked = f->vfs.link("/file", "/file");
     CHECK(!linked && linked.code() == StatusCode::already_exists && f->root.mutations == 0);
     linked = f->vfs.link("/file", "/missing");
@@ -604,8 +611,249 @@ void ram_listing_storage()
     CHECK(!invalid && invalid.status().code() == StatusCode::invalid_argument);
 }
 
+// A directory whose names change in its own callbacks, where another CPU could
+// change them between two steps of an open.
+struct ChangingNode final : fs::Node
+{
+    fs::NodeType type{fs::NodeType::directory};
+    ChangingNode* child{};
+    ChangingNode* next_child{}; // Takes the name as the next lookup returns.
+    bool present{true};
+    void (*after_lookup)(){};
+    usize vanish{}, creations{};
+    std::optional<u16> device{};
+    mutable usize withdrawals_left{};
+    bool identify_withdrawn{};
+    void (*on_withdrawn)(){};
+    mutable usize queries_left{};
+    void (*after_queries)(){};
+
+    std::string_view name() const override
+    {
+        return "changing";
+    }
+
+    fs::Metadata metadata() const override
+    {
+        return {.type = type, .mode = fs::mode_for(type, 0777), .link_count = 1};
+    }
+
+    Result<fs::Metadata> query_metadata() const override
+    {
+        const auto result = metadata();
+        if (queries_left && --queries_left == 0)
+        {
+            after_queries();
+        }
+        return result;
+    }
+
+    fs::ModuleDevice module_device() const override
+    {
+        if (!device)
+        {
+            return {};
+        }
+        const auto view = fs::kernel_module_files.node(*device);
+        if (!view.used && withdrawals_left && --withdrawals_left == 0)
+        {
+            on_withdrawn();
+        }
+        if (!view.used && !identify_withdrawn)
+        {
+            return {};
+        }
+        return {view.major, view.minor, *device, view.generation};
+    }
+
+    fs::Node* lookup(std::string_view name) override
+    {
+        if (name != "name" || !present)
+        {
+            return nullptr;
+        }
+        if (after_lookup)
+        {
+            present = false;
+            after_lookup();
+        }
+        auto* found = child;
+        if (next_child)
+        {
+            child = std::exchange(next_child, nullptr);
+        }
+        return found;
+    }
+
+    // The name appears before each creation, and is gone before the next lookup
+    // until `vanish` runs out.
+    Result<fs::Node*> create_child(std::string_view, const fs::InitialNodeAttributes&) override
+    {
+        ++creations;
+        present = vanish == 0;
+        vanish -= vanish != 0;
+        return Status::already_exists("created meanwhile");
+    }
+
+    Result<fs::FileBuffer> read(usize, usize) const override
+    {
+        return Status::unsupported();
+    }
+
+    Status write(usize, std::span<const std::byte>) override
+    {
+        return Status::unsupported();
+    }
+
+    Status create(std::string_view, fs::NodeType) override
+    {
+        return Status::unsupported();
+    }
+
+    Status chmod(u32) override
+    {
+        return Status::unsupported();
+    }
+
+    Status chown(u32, u32) override
+    {
+        return Status::unsupported();
+    }
+};
+
+struct CountingOperations final : ModuleFileOperations
+{
+    usize opens{};
+
+    Status open(ModuleFile&, const ModuleCall&) override
+    {
+        ++opens;
+        return Status::success();
+    }
+
+    void release(ModuleFile&) override
+    {
+    }
+};
+
+CountingOperations checked_device, other_device;
+ModuleCharRegion *checked_region{}, *other_region{};
+
+void withdraw_device()
+{
+    CHECK(fs::kernel_module_files.unregister_region(0, checked_region));
+}
+
+void reuse_slot()
+{
+    auto& table = fs::kernel_module_files;
+    other_region = table.register_region(0, 201, 0, 1, "other", other_device, nullptr).value();
+    CHECK(table.add_node(0, other_region, 0, "name", 0600));
+}
+
+void open_uses_the_checked_name()
+{
+    ChangingNode root, file;
+    root.child = &file;
+    file.type = fs::NodeType::regular;
+    sched::Scheduler scheduler;
+    fs::VirtualFileSystem vfs;
+    driver::ConsoleDriver console;
+    posix::PosixService service;
+    CHECK(vfs.mount("/tmp", root) && console.start() && service.initialize(vfs, console, scheduler));
+    auto process = scheduler.create_user_process(
+        "changing-names",
+        arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0})
+    );
+    CHECK(process && service.activate(process.value()));
+    // Created by another CPU and removed again, three times: O_CREAT alone
+    // never answers ENOENT for that.
+    root.present = false;
+    root.vanish = 3;
+    auto fd = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_CREAT | posix::o_RDWR);
+    CHECK(fd && root.creations == 4 && service.close(fd.value()));
+    // The device node the access check saw is withdrawn, and its slot names
+    // another device before the open commits.
+    auto& table = fs::kernel_module_files;
+    checked_region = table.register_region(0, 200, 0, 1, "checked", checked_device, nullptr).value();
+    CHECK(checked_region && table.add_node(0, checked_region, 0, "name", 0666));
+    const auto slot = table.find_node(-1, "name");
+    CHECK(slot);
+    file.type = fs::NodeType::device;
+    file.device = slot;
+    fd = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR);
+    CHECK(fd && checked_device.opens == 1 && service.close(fd.value()));
+    file.queries_left = 2; // The path walk's, then the access check's.
+    file.after_queries = []
+    {
+        withdraw_device();
+        reuse_slot();
+    };
+    const auto refused = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR);
+    CHECK(other_region && table.find_node(-1, "name") == slot);
+    CHECK(refused.status().code() == StatusCode::no_device && other_device.opens == 0);
+    CHECK(table.statistics().files == 0 && table.unregister_region(0, other_region));
+    // The first module_device sees an empty slot, but metadata sees its next user.
+    checked_region = table.register_region(0, 200, 0, 1, "checked", checked_device, nullptr).value();
+    CHECK(checked_region && table.add_node(0, checked_region, 0, "name", 0666));
+    file.queries_left = 1;
+    file.after_queries = withdraw_device;
+    file.withdrawals_left = 1;
+    file.on_withdrawn = reuse_slot;
+    const auto reused = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR);
+    CHECK(table.find_node(-1, "name") == slot);
+    CHECK(reused.status().code() == StatusCode::no_device && other_device.opens == 0);
+    CHECK(table.statistics().files == 0 && table.unregister_region(0, other_region));
+    // A withdrawn slot on both sides must never pass generation zero to open_node.
+    file.withdrawals_left = 2;
+    file.identify_withdrawn = true;
+    CHECK(service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR).status().code() == StatusCode::no_device);
+    CHECK(!file.withdrawals_left && other_device.opens == 0 && table.statistics().files == 0);
+    CHECK(table.unregister_region(0, other_region));
+
+    // Reuse after the walk found the slot, before open asks for its identity.
+    checked_region = table.register_region(0, 200, 0, 1, "checked", checked_device, nullptr).value();
+    CHECK(checked_region && table.add_node(0, checked_region, 0, "name", 0666));
+    file.queries_left = 1;
+    file.after_queries = []
+    {
+        withdraw_device();
+        auto& modules = fs::kernel_module_files;
+        other_region = modules.register_region(0, 201, 0, 1, "other", other_device, nullptr).value();
+        CHECK(modules.add_node(0, other_region, 0, "different", 0666));
+    };
+    const auto renamed = service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR);
+    CHECK(table.find_node(-1, "different") == slot && !table.find_node(-1, "name"));
+    CHECK(renamed.status().code() == StatusCode::no_device);
+    CHECK(checked_device.opens == 1 && other_device.opens == 0 && table.statistics().files == 0);
+    CHECK(table.unregister_region(0, other_region));
+
+    // The lookup itself can return a slot that has already changed hands.
+    checked_region = table.register_region(0, 200, 0, 1, "checked", checked_device, nullptr).value();
+    CHECK(checked_region && table.add_node(0, checked_region, 0, "name", 0666));
+    CHECK(vfs.create({}, "/alias", fs::NodeType::symlink, 0777, 0, 0, "/tmp/name"));
+    fd = service.openat(posix::at_FDCWD, "/alias", posix::o_RDWR);
+    CHECK(fd && checked_device.opens == 2 && service.close(fd.value()));
+    root.after_lookup = file.after_queries;
+    CHECK(service.openat(posix::at_FDCWD, "/alias", posix::o_RDWR).status().code() == StatusCode::no_device);
+    CHECK(table.find_node(-1, "different") == slot && !root.present);
+    CHECK(checked_device.opens == 2 && other_device.opens == 0 && table.statistics().files == 0);
+
+    // The name leads to another node after the walk; the slot now answers for its next user.
+    ChangingNode successor;
+    successor.type = fs::NodeType::device;
+    successor.device = slot;
+    root.after_lookup = nullptr;
+    root.present = true;
+    root.next_child = &successor;
+    CHECK(service.openat(posix::at_FDCWD, "/tmp/name", posix::o_RDWR).status().code() == StatusCode::no_device);
+    CHECK(root.child == &successor && other_device.opens == 0 && table.statistics().files == 0);
+    CHECK(table.unregister_region(0, other_region));
+}
+
 int main()
 {
+    open_uses_the_checked_name();
     descriptors();
     path_cleanup();
     directory_descriptors();

@@ -64,7 +64,8 @@ has them all.
 | 10 | `big_kernel` | B | 1 | The BKL paths listed below |
 | 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
 | 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
-| 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
+| 14 | `vfs_namespace` | B (shared gate) | per VFS | Mount table and mount crossing, exclusive for mount changes and archive import |
+| 15 | `ram_names` | B (shared gate) | 1 | Shared for RAM and ext4 name commits, exclusive for the final attempt after four conflicts |
 | 16 | `ofd_position` | B | per description | Offset and append mode during one file slice or seek |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | Chunks within a file write slice across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
@@ -77,7 +78,7 @@ has them all.
 | 34 | `pipe` | A | per pipe | Ring, sender ranges, shutdown, reader and writer counts, revision and on-demand pages (inner lock `page_pool`) |
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
-| 39 | `ram_topology` | A | per VFS | RAM entry changes, parent links, hard link pool, index construction and locked lookup fallback |
+| 39 | `ram_topology` | A | per owning VFS | Parent links, entry lists and the hard link entry pool of its RAM trees, index construction and locked lookup fallback |
 | 40 | `page_cache` | A | per cache | Reserved: the ext4 durable writer's per-node `FilePageCache` is touched only under its filesystem's `fs_provider` gate, so the cache takes no lock of its own |
 | 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it only a file reference (`module_files`) |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |
@@ -205,6 +206,64 @@ can complete the ticket while the owner prepares to park.
 Whole-file locks use the pinned description directly.
 Status flags use one atomic word, so a pipe caller takes no position
 lock into wait registration.
+
+**Names in RAM and ext4.** The shared `name_gate` (rank `ram_names`) covers
+every name change, including direct node calls and trees mounted through
+another VFS. RAM takes it before `ram_topology` and the directory locks.
+Both ext4 providers take it before operation or update admission, including
+for creation and symlinks. After four conflicts the VFS takes the gate
+exclusive for the fifth walk through commit. That commit uses the existing
+hold. Other RAM and ext4 name changes can wait across device I/O. Waiting
+writers hold off new readers and waiters serve interrupts. Only the number
+of attempts is bounded.
+
+In RAM, under `ram_topology` and the locks of the directories being changed:
+
+- `attach_child` refuses a removed parent and a name that exists. The creator
+  holds a reference on the node before it has a name. Without one, another CPU
+  could remove the file and the creator would return the slot's next file.
+- `detach_child` and `move_child` are given the nodes the caller found under
+  the names (or none, for a free rename target). A name that has another node
+  now changes nothing, and `VirtualFileSystem` resolves and checks again. Each
+  repetition means that another CPU's change succeeded.
+- `link_checked` is given the inode. As on Linux, the source name may change
+  after it was resolved.
+- The directory locks cover a fresh check of write and search permission
+  for creation, hard link, removal and rename. Removal also locks the victim.
+  Rename holds both parents and the source and replacement, taking each
+  distinct lock once. Sticky checks see the current owners under those locks.
+- A failed creation gives its node up with `discard()`, under the node lock:
+  statistics and allocation on other CPUs read the same link count.
+- A directory index is withdrawn after every check and before the first
+  change, under the same directory locks. Its storage is queued for
+  reclamation after the locks and the name gate are released. A refused or
+  conflicting change keeps the index.
+- Only a holder of `ram_topology` can wait for a RAM node lock while holding
+  another. An indexed lookup holds the directory lock and only tries the
+  lock of the child.
+  Enumeration takes `ram_topology` and no directory lock, since it takes the
+  lock of each child.
+
+A VFS rename calls `rename_checked` with the retained source, the retained
+target or its absence, and the callers' access contexts. A mounted RAM tree
+uses its owner's topology lock and reports a conflict to the outer VFS.
+Both ext4 providers also report changed entries before any mutation. The
+VFS repeats resolution and access checks on a conflict. Provider admission,
+I/O and cleanup errors end the operation.
+
+The ext4 operation gate also covers parent permission checks for creation,
+hard links and removal, including the current sticky bit and victim owner
+on removal. The mounted metadata provider checks creation and unlink
+during update admission before preparing any writes.
+
+`openat` applies the same rule to device nodes whose slot is used again (ptys
+and module nodes): it takes the node's generation before the access check, and
+the open is refused when the slot has another one. For module nodes the
+identity captured during the walk and both answers around the access
+metadata query must agree. A second walk checks the name after the first
+generation read. The table checks the generation under `module_files`
+when it opens the file. A withdrawn module slot has generation zero,
+which cannot be used for a checked open.
 
 **Named shared memory.** A retained RAM node keeps its backing handle
 stable. RAM nodes release their leaf locks before entering the store,
@@ -477,10 +536,12 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | `scripts/test_smp_locks.py` | Ranks, `try_lock` and `lock_as` order checks, gates and shared gates, host-thread races |
 | `scripts/test_kernel_work.py` | The BKL checks, the mode bits, the free-work evidence and the retry request |
 | `scripts/test_owed_wakes.py` | The owed-wake marks of the exact poll audit: a producer racing an auditor is never counted while its wake is owed, the same race without marks is, and a lost wake always is |
-| `scripts/test_ext4_gate_concurrency.py` | Provider gates under host-thread races |
+| `scripts/test_ext4_gate_concurrency.py` | Provider gates, concurrent VFS replacement and permission changes before ext4 commit |
+| `scripts/test_ext4_mounted_rename.py` | The mounted ext4 provider: conflicts, access and the name gate at the commit of a rename, creation or removal |
 | `scripts/test_linux_file_io_equivalence.py` | Free and BKL file paths on ten profiles, plus hosted races over offsets, descriptor replacement, append and status flags |
 | `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |
 | `scripts/test_native_pipe_signal.py` | Pipe and UNIX stream owner, waker, signal, timeout, teardown and prune races, singleton checks against a held task lock, two writers on the console, a key during a write and at its end, and a writer waiting for a page |
 | `scripts/test_wait_hash.py` | Wait channels: insert against wake, owner release, and the cutoff of a wake |
 | `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls, pipe retirement during a wake, and the rights collector against the last pin |
+| `scripts/test_ram_name_races.py` | Creation, removal, rename and enumeration in the RAM file systems, each stopped where another CPU's change matters, and random operations compared with a serial model; `--controls` takes each fix out |
 | `scripts/test_static_dispatch.py` | The `bkl_required` rows on all ten profiles |

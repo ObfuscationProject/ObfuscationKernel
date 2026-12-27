@@ -485,49 +485,84 @@ Result<Node*> Ext4Node::lookup_child_retained(std::string_view name)
     return fs_->operation(this, [&] { return lookup_active(name, true, false); }, false, true);
 }
 
-Result<Node*> Ext4Node::create_child(std::string_view name, const InitialNodeAttributes& attributes)
+template <typename Action>
+auto Ext4Node::name_operation(Action action, bool retained) -> decltype(action())
 {
     if (!fs_)
     {
         return Status::not_found("ext4 node has no owner");
     }
-    return fs_->operation(this, [&] { return create_active(name, attributes, false); });
+    // A device callback cannot wait for a lower-ranked name gate.
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
+    }
+    return fs_->operation(this, action, false, retained);
+}
+
+Result<Node*> Ext4Node::create_child(std::string_view name, const InitialNodeAttributes& attributes)
+{
+    return name_operation([&] { return create_active(name, attributes, false, {}); });
 }
 
 Result<Node*> Ext4Node::create_child_retained(std::string_view name, const InitialNodeAttributes& attributes)
 {
-    if (!fs_)
-    {
-        return Status::not_found("ext4 node has no owner");
-    }
-    return fs_->operation(this, [&] { return create_active(name, attributes, true); }, false, true);
+    return create_child_checked(name, attributes, {});
+}
+
+Result<Node*> Ext4Node::create_child_checked(
+    std::string_view name,
+    const InitialNodeAttributes& attributes,
+    const ResolveContext& context
+)
+{
+    return name_operation([&] { return create_active(name, attributes, true, context); }, true);
 }
 
 Status Ext4Node::create_symlink(std::string_view name, std::string_view target, u32 uid, u32 gid)
 {
-    if (!fs_)
-    {
-        return Status::not_found("ext4 node has no owner");
-    }
-    return fs_->operation(this, [&] { return create_symlink_active(name, target, uid, gid); });
+    return create_symlink_checked(name, target, uid, gid, {});
+}
+
+Status Ext4Node::create_symlink_checked(
+    std::string_view name,
+    std::string_view target,
+    u32 uid,
+    u32 gid,
+    const ResolveContext& context
+)
+{
+    return name_operation([&] { return create_symlink_active(name, target, uid, gid, context); });
 }
 
 Status Ext4Node::link(std::string_view name, Node& target)
 {
-    if (!fs_)
-    {
-        return Status::not_found("ext4 node has no owner");
-    }
-    return fs_->operation(this, [&] { return link_active(name, target); });
+    return link_checked(name, target, {});
+}
+
+Status Ext4Node::link_checked(std::string_view name, Node& target, const ResolveContext& context)
+{
+    return name_operation([&] { return link_active(name, target, context); });
 }
 
 Status Ext4Node::rename(std::string_view old_name, Node& target, std::string_view new_name)
 {
-    if (!fs_)
-    {
-        return Status::not_found("ext4 node has no owner");
-    }
-    return fs_->operation(this, [&] { return rename_active(old_name, target, new_name); });
+    return name_operation([&] { return rename_active(old_name, target, new_name); }).status();
+}
+
+Result<bool> Ext4Node::rename_checked(
+    std::string_view old_name,
+    Node& target,
+    std::string_view new_name,
+    const RenameCheck& check
+)
+{
+    return name_operation([&] { return rename_active(old_name, target, new_name, &check); });
 }
 
 Result<FixedString<96>> Ext4Node::directory_path(const Node& root) const
@@ -541,11 +576,12 @@ Result<FixedString<96>> Ext4Node::directory_path(const Node& root) const
 
 Status Ext4Node::remove(std::string_view name, bool directory)
 {
-    if (!fs_)
-    {
-        return Status::not_found("ext4 node has no owner");
-    }
-    return fs_->operation(this, [&] { return remove_active(name, directory); });
+    return remove_checked(name, directory, {});
+}
+
+Status Ext4Node::remove_checked(std::string_view name, bool directory, const ResolveContext& context)
+{
+    return name_operation([&] { return remove_active(name, directory, context); });
 }
 
 Status Ext4Node::chmod(u32 mode)
@@ -3803,7 +3839,12 @@ Status Ext4Node::create(std::string_view name, NodeType type)
     return result ? result.value()->release() : result.status();
 }
 
-Result<Node*> Ext4Node::create_active(std::string_view name, const InitialNodeAttributes& attributes, bool retained)
+Result<Node*> Ext4Node::create_active(
+    std::string_view name,
+    const InitialNodeAttributes& attributes,
+    bool retained,
+    const ResolveContext& context
+)
 {
     if (!fs_ || !ino_)
     {
@@ -3834,6 +3875,10 @@ Result<Node*> Ext4Node::create_active(std::string_view name, const InitialNodeAt
     if ((r16(parent.value().data()) & mode_type_mask) != mode_directory)
     {
         return Status::not_directory("ext4 creation parent is not a directory");
+    }
+    if (auto status = entry_access(context, fs_->metadata(parent.value())); !status)
+    {
+        return status;
     }
     if (auto status = fs_->writable(parent.value()); !status.ok())
     {
@@ -4215,7 +4260,13 @@ Result<Node*> Ext4Node::create_active(std::string_view name, const InitialNodeAt
     return static_cast<Node*>(result);
 }
 
-Status Ext4Node::create_symlink_active(std::string_view name, std::string_view target, u32 uid, u32 gid)
+Status Ext4Node::create_symlink_active(
+    std::string_view name,
+    std::string_view target,
+    u32 uid,
+    u32 gid,
+    const ResolveContext& context
+)
 {
     if (!fs_ || !ino_)
     {
@@ -4237,6 +4288,10 @@ Status Ext4Node::create_symlink_active(std::string_view name, std::string_view t
     if ((r16(parent.value().data()) & mode_type_mask) != mode_directory)
     {
         return Status::not_directory("symbolic link parent is not a directory");
+    }
+    if (auto status = entry_access(context, fs_->metadata(parent.value())); !status)
+    {
+        return status;
     }
     if (auto status = fs_->writable(parent.value()); !status.ok())
     {
@@ -4657,7 +4712,7 @@ Status Ext4FileSystem::validate_move(u32 source, u32 destination_parent) const
     return io_status(corrupt());
 }
 
-Status Ext4Node::link_active(std::string_view name, Node& target)
+Status Ext4Node::link_active(std::string_view name, Node& target, const ResolveContext& context)
 {
     if (!fs_ || !ino_)
     {
@@ -4698,6 +4753,10 @@ Status Ext4Node::link_active(std::string_view name, Node& target)
     if (source_type != mode_regular && source_type != mode_symlink)
     {
         return Status::unsupported("hard link source type is unsupported");
+    }
+    if (auto status = entry_access(context, fs_->metadata(parent.value())); !status)
+    {
+        return status;
     }
     if (auto status = fs_->writable(parent.value()); !status.ok())
     {
@@ -4757,7 +4816,12 @@ Status Ext4Node::link_active(std::string_view name, Node& target)
     return Status::success();
 }
 
-Status Ext4Node::rename_active(std::string_view old_name, Node& destination, std::string_view new_name)
+Result<bool> Ext4Node::rename_active(
+    std::string_view old_name,
+    Node& destination,
+    std::string_view new_name,
+    const RenameCheck* check
+)
 {
     if (!fs_ || !ino_)
     {
@@ -4806,7 +4870,29 @@ Status Ext4Node::rename_active(std::string_view old_name, Node& destination, std
     auto source_number = fs_->child(ino_, from.value(), old_name);
     if (!source_number)
     {
+        if (check && source_number.status().code() == StatusCode::not_found)
+        {
+            return false;
+        }
         return source_number.status();
+    }
+    auto target_number = fs_->child(new_parent.ino_, to.value(), new_name);
+    if (!target_number && target_number.status().code() != StatusCode::not_found)
+    {
+        return target_number.status();
+    }
+    const bool same = target_number && target_number.value() == source_number.value();
+    Ext4FileSystem::Inode target{};
+    if (check)
+    {
+        const auto matches = [&](const Node& node, u32 number)
+        { return fs_->owns(node) && static_cast<const Ext4Node&>(node).ino_ == number; };
+        if (!matches(check->source, source_number.value())
+            || (target_number ? !check->target || !matches(*check->target, target_number.value())
+                              : check->target != nullptr))
+        {
+            return false;
+        }
     }
     if (source_number.value() == 2)
     {
@@ -4831,18 +4917,15 @@ Status Ext4Node::rename_active(std::string_view old_name, Node& destination, std
     {
         return fs_->io_status(corrupt());
     }
-    auto target_number = fs_->child(new_parent.ino_, to.value(), new_name);
-    if (!target_number && target_number.status().code() != StatusCode::not_found)
+    if (check)
     {
-        return target_number.status();
+        const auto file = fs_->metadata(source.value());
+        if (auto status = entry_access(check->from, fs_->metadata(from.value()), &file); !status)
+        {
+            return status;
+        }
     }
-    if (target_number && target_number.value() == source_number.value())
-    {
-        return Status::success();
-    }
-    Ext4FileSystem::Inode target{};
-    Ext4Node* victim = nullptr;
-    if (target_number)
+    if (target_number && !same)
     {
         auto found = fs_->inode(target_number.value());
         if (!found)
@@ -4850,6 +4933,22 @@ Status Ext4Node::rename_active(std::string_view old_name, Node& destination, std
             return found.status();
         }
         target = found.value();
+    }
+    if (check)
+    {
+        const auto file = fs_->metadata(same ? source.value() : target);
+        if (auto status = entry_access(check->to, fs_->metadata(to.value()), target_number ? &file : nullptr); !status)
+        {
+            return status;
+        }
+    }
+    if (same)
+    {
+        return true;
+    }
+    Ext4Node* victim = nullptr;
+    if (target_number)
+    {
         const bool target_directory = (r16(target.data()) & mode_type_mask) == mode_directory;
         if (directory && !target_directory)
         {
@@ -5068,10 +5167,10 @@ Status Ext4Node::rename_active(std::string_view old_name, Node& destination, std
         }
     }
     mutation.committed = true;
-    return Status::success();
+    return true;
 }
 
-Status Ext4Node::remove_active(std::string_view name, bool directory)
+Status Ext4Node::remove_active(std::string_view name, bool directory, const ResolveContext& context)
 {
     if (!fs_ || !ino_)
     {
@@ -5105,6 +5204,11 @@ Status Ext4Node::remove_active(std::string_view name, bool directory)
     if (!data)
     {
         return data.status();
+    }
+    const auto current = fs_->metadata(data.value());
+    if (auto status = entry_access(context, fs_->metadata(parent.value()), &current); !status)
+    {
+        return status;
     }
     if (auto status = fs_->writable(data.value()); !status.ok())
     {
