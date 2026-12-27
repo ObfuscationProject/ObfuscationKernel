@@ -289,6 +289,11 @@ bool kernel_tasks_pending()
     return tasks_instance.pending();
 }
 
+u64 kernel_timer_deadline()
+{
+    return tasks_instance.next_timer_deadline();
+}
+
 void kernel_tasks_quiescent()
 {
     tasks_instance.report_quiescent();

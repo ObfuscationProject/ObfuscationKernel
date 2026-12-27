@@ -123,14 +123,8 @@ PosixTimer* find_posix(ProcessTimers* timers, i32 id)
     return nullptr;
 }
 
-Result<u64> realtime_now()
+u64 wall_ns(time::EpochTime value)
 {
-    auto now = arch::realtime();
-    if (!now)
-    {
-        return now.status();
-    }
-    const auto value = now.value();
     if (value.seconds < 0)
     {
         return u64{0};
@@ -138,6 +132,12 @@ Result<u64> realtime_now()
     const auto seconds = static_cast<u64>(value.seconds);
     return seconds >= time::timer_horizon / timer_second ? time::timer_horizon
                                                          : seconds * timer_second + value.nanoseconds;
+}
+
+Result<u64> realtime_now()
+{
+    const auto now = arch::realtime();
+    return now ? Result<u64>{wall_ns(now.value())} : Result<u64>{now.status()};
 }
 
 Result<u64> base_now(const PosixTimer& timer, u64 monotonic)
@@ -334,43 +334,47 @@ void service_posix(Kernel& kernel, sched::ProcessControlBlock& process, PosixTim
     }
 }
 
-// When the process's timers next need the service (spec 4.6 process keys):
-// the earliest armed expiry, or now (0) while one waits for its signal's
-// dequeue, an owed or parked signal, or the wall clock (TIMER_ABSTIME on
-// CLOCK_REALTIME); never once nothing is armed.
-u64 timers_next(const ProcessTimers& timers)
+// The signal lock protects both the records and this per-pass work set.
+// A pending signal must not hide another timer's hardware deadline.
+static_assert(sched::max_processes <= 64);
+constinit u64 timer_reviews{};
+
+u64 timers_next(const ProcessTimers& timers, bool& review)
 {
     constexpr u64 never = sched::DeadlineHeap<sched::deadline_keys>::never;
-    if (!timers.pid)
-    {
-        return never;
-    }
-    if (timers.real_owed || timers.real.state() == TimerState::signalled)
-    {
-        return 0;
-    }
+    review = timers.real_owed || timers.real.state() == TimerState::signalled;
     u64 next = timers.real.state() == TimerState::armed ? timers.real.expiry() : never;
+    u64 wall = never;
     for (const auto& timer : timers.posix)
     {
         if (!timer.used)
         {
             continue;
         }
-        if (timer.owed || timer.parked || (timer.timer.state() == TimerState::signalled && !timer.stalled))
-        {
-            return 0;
-        }
+        review |= timer.owed || timer.parked || (timer.timer.state() == TimerState::signalled && !timer.stalled);
         if (timer.timer.state() != TimerState::armed || timer.timer.quiet())
         {
             continue;
         }
-        if (timer.realtime)
+        auto& target = timer.realtime ? wall : next;
+        if (timer.timer.expiry() < target)
         {
-            return 0;
+            target = timer.timer.expiry();
         }
-        if (timer.timer.expiry() < next)
+    }
+    if (wall != never)
+    {
+        // Reproject on every pass, including after a wall-clock adjustment.
+        review = true;
+        if (const auto current = arch::realtime_sample(); current)
         {
-            next = timer.timer.expiry();
+            const auto epoch = wall_ns(current.value().value);
+            const auto base = current.value().monotonic.nanoseconds;
+            const auto delay = wall > epoch ? wall - epoch : 0;
+            if (base < next && delay < next - base)
+            {
+                next = base + delay;
+            }
         }
     }
     return next;
@@ -385,7 +389,11 @@ void schedule_timers(const ProcessTimers& timers)
         return;
     }
     const auto index = static_cast<usize>(&timers - process_timers.data());
-    runtime_kernel->scheduler().set_process_deadline(index, timers_next(timers));
+    bool review = false;
+    const auto deadline = timers_next(timers, review);
+    const u64 bit = u64{1} << index;
+    timer_reviews = review ? timer_reviews | bit : timer_reviews & ~bit;
+    runtime_kernel->scheduler().set_process_deadline(index, deadline);
 }
 
 void schedule_timers(sched::ProcessId pid)
@@ -843,9 +851,17 @@ bool private_timer_service(Kernel& kernel, u64 now)
 void private_timer_service_due(Kernel& kernel, u64 now, std::span<const u16> slots)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
+    u64 pending = timer_reviews;
     for (const auto slot : slots)
     {
-        if (slot >= process_timers.size())
+        if (slot < process_timers.size())
+        {
+            pending |= u64{1} << slot;
+        }
+    }
+    for (usize slot = 0; pending; ++slot, pending >>= 1)
+    {
+        if (!(pending & 1))
         {
             continue;
         }

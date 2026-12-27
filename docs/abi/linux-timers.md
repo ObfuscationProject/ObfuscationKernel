@@ -87,6 +87,12 @@ sleep are the existing paths. The kernel reports `OK_TIMERS scope=hardware
 armed=… expired=… signalled=… rearmed=… retried=…` with its interrupt report
 once a timer was armed.
 
+Only armed signal-producing expirations occupy scheduler process keys.
+Pending, parked and owed signals use a separate set of slots reviewed on
+each housekeeping pass. Absolute realtime timers use a paired wall and
+monotonic sample to project their next expiry and remain in that set for
+clock changes. Without a wall sample they contribute no wake target.
+
 ## Limits
 
 - Expiry granularity is the runtime step, so the 100 Hz tick when idle; no

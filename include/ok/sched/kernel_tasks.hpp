@@ -783,6 +783,12 @@ public:
 
     // ---- Timers ------------------------------------------------------------------------------
 
+    [[nodiscard]] u64 next_timer_deadline() const
+    {
+        TimerGuard guard(timers_lock_);
+        return timers_ ? timers_->deadline : ~u64{0};
+    }
+
     // Arms (or re-arms) `timer` for `deadline`. True when it was armed before.
     bool arm_timer(KernelTimer& timer, u64 deadline, u8 owner)
     {

@@ -399,7 +399,24 @@ void posix_timers(Kernel& kernel)
     expect(!pending(kernel, g, 40));
     service(kernel, 10020 * ms);
     expect(pending(kernel, g, 40));
-    service(kernel, 10055 * ms);
+    expect(kernel.scheduler().earliest_deadline() == ~u64{0});
+    expect(call(kernel, g, g.pid, Op::alarm, {1}) == 0);
+    expect(kernel.scheduler().earliest_deadline() == 11020 * ms);
+    // A queued signal and a later alarm must not obscure a peer's sleep.
+    CHECK(kernel.scheduler().activate_thread(g.pid, g.peer));
+    const auto wait = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::deadline, 1);
+    CHECK(wait && kernel.scheduler().arm_wait_deadline(wait.value(), 10021 * ms));
+    kernel.scheduler().put_prev(0);
+    expect(kernel.scheduler().earliest_deadline() == 10021 * ms);
+    std::array<u16, sched::max_processes> due{};
+    const auto wakes = kernel.scheduler().wakes(sched::WakeSource::timer);
+    expect(kernel.scheduler().expire_deadlines(10021 * ms, due) == 0);
+    expect(kernel.scheduler().wakes(sched::WakeSource::timer) == wakes + 1);
+    expect(kernel.scheduler().earliest_deadline() == 11020 * ms);
+    expect(call(kernel, g, g.pid, Op::alarm, {0}) == 1);
+    mock::now = 10055 * ms;
+    native::private_timer_service_due(kernel, mock::now, {});
+    expect(kernel.scheduler().earliest_deadline() == ~u64{0});
     native::PrivateProcessQueue::Delivery queued;
     expect(
         shared(kernel, g).peek({}, queued) && queued.info == (sched::PendingSignalInfo{40, -2, 0, 0, 0, 6, 3, 0x55})
@@ -624,10 +641,16 @@ void realtime_timers(Kernel& kernel)
     itimerspec(spec, 0, 1000500 * ms);
     expect(call(kernel, g, g.pid, Op::timer_settime, {0, 1, spec, 0}) == 0);
     expect(call(kernel, g, g.pid, Op::timer_gettime, {0, old_spec}) == 0 && spec_value(old_spec) == 500 * ms);
-    service(kernel, 20001 * ms);
+    expect(kernel.scheduler().earliest_deadline() == 20500 * ms);
+    mock::epoch = {999, 0};
+    mock::now = 20001 * ms;
+    native::private_timer_service_due(kernel, mock::now, {});
+    expect(kernel.scheduler().earliest_deadline() == 21501 * ms);
     expect(!pending(kernel, g, 43));
     mock::epoch = {1000, 600000000};
-    service(kernel, 20002 * ms);
+    mock::now = 20002 * ms;
+    native::private_timer_service_due(kernel, mock::now, {});
+    expect(kernel.scheduler().earliest_deadline() == ~u64{0});
     expect(pending(kernel, g, 43) && take(kernel, g).timer == 0);
     // A relative CLOCK_REALTIME timer runs on the monotonic clock.
     itimerspec(spec, 0, 100 * ms);
@@ -643,6 +666,7 @@ void realtime_timers(Kernel& kernel)
     expect(call(kernel, g, g.pid, Op::timer_settime, {0, 1, spec, 0}) == 0);
     mock::realtime_fail = true;
     service(kernel, 20200 * ms);
+    expect(kernel.scheduler().earliest_deadline() == ~u64{0});
     expect(!pending(kernel, g, 43));
     expect(call(kernel, g, g.pid, Op::timer_settime, {0, 1, spec, 0}) < 0);
     retire(kernel, g);

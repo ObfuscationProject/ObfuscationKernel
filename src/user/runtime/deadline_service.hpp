@@ -24,8 +24,7 @@ Result<u64> expire_at_sample(
 template <class Clock>
 bool idle_before_deadline(u64 deadline, Clock sample)
 {
-    // A zero process key requests bookkeeping on each pass.
-    if (deadline == 0 || deadline == sched::DeadlineHeap<sched::deadline_keys>::never)
+    if (deadline == sched::DeadlineHeap<sched::deadline_keys>::never)
     {
         return true;
     }

@@ -422,9 +422,9 @@ the OS layer on these.
 
 One-shot timers keep an absolute monotonic deadline in a list sorted by
 deadline under the `module_timers` lock. CPU 0 runs due callbacks from its
-loop (or a driver) in atomic context. The resolution is the loop's pass:
-the periodic tick ends an idle wait, so a timer fires within a tick of its
-deadline (about 10 ms on the QEMU boards). `msleep` and `usleep_range` are
+loop (or a driver) in atomic context. The loop can read the head deadline
+under the same lock, including the timers of sleeping tasks and delayed
+work. Callback latency also depends on progress through the kernel loop. `msleep` and `usleep_range` are
 timed waits on no condition; `usleep_range` waits at least its minimum.
 `cancel` reports whether the timer was pending; `cancel_sync` also waits for
 a running callback.

@@ -551,11 +551,13 @@ void timers()
     CHECK(!tasks.arm_timer(timer[0], base + 6 * ms, 2));
     CHECK(!tasks.arm_timer(timer[1], base + 2 * ms, 2));
     CHECK(!tasks.arm_timer(timer[2], base + 4 * ms, 2));
+    CHECK(tasks.next_timer_deadline() == base + 2 * ms);
     CHECK(tasks.armed_timers(2) == 3);
     CHECK(tasks.arm_timer(timer[2], base + 3 * ms, 2)); // Re-armed.
     CHECK(tasks.cancel_timer(timer[0]) && !tasks.cancel_timer(timer[0]));
     drive([&] { return order.size() == 2; });
     CHECK(order[0] == 1 && order[1] == 2 && now() - base >= 3 * ms);
+    CHECK(tasks.next_timer_deadline() == ~u64{0});
     CHECK(tasks.armed_timers(2) == 0 && timer[1].state == TimerState::idle);
     CHECK(tasks.cancel_timer_sync(timer[1]) && !tasks.cancel_timer_sync(timer[1]).value());
     // A callback may not wait.
@@ -680,7 +682,9 @@ void work_queues()
     CHECK(tasks.queue_delayed(*unbound, later, 10 * ms, 3));
     CHECK(tasks.queue_delayed(*unbound, cancelled, 5 * ms, 3));
     CHECK(!tasks.queue_delayed(*unbound, cancelled, 5 * ms, 3));
+    CHECK(tasks.next_timer_deadline() == cancelled.timer.deadline);
     CHECK(tasks.cancel_delayed_sync(cancelled).value());
+    CHECK(tasks.next_timer_deadline() == later.timer.deadline);
     CHECK(tasks.modify_delayed(*unbound, later, 12 * ms, 3));
     drive([&] { return ran_at != 0; });
     CHECK(ran_at - start >= 12 * ms && ran_items.empty());

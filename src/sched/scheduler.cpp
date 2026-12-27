@@ -3860,8 +3860,6 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
                 {
                     break;
                 }
-                // A process key at 0 is due on every step (a timer awaiting
-                // its signal's dequeue or the wall clock): it was not late.
                 if (when != 0 && now - when > late)
                 {
                     late = now - when;

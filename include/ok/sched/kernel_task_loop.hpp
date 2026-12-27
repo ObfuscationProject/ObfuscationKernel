@@ -14,6 +14,8 @@ namespace ok::sched
 bool run_kernel_tasks();
 // Ready tasks, due timers or ready RCU callbacks: the loop should not idle.
 [[nodiscard]] bool kernel_tasks_pending();
+// Earliest module timer, or the maximum timestamp when empty.
+[[nodiscard]] u64 kernel_timer_deadline();
 // A secondary CPU's loop passed a quiescent state.
 void kernel_tasks_quiescent();
 // Around an idle wait (an extended quiescent state).
