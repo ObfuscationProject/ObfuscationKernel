@@ -476,6 +476,63 @@ void invalidate_incoming_serial(ModelNode& node)
     }
 }
 
+void failed_mounts_preserve_identities()
+{
+    std::array<Provider, 8> refused;
+    Provider valid, next;
+    ModelNode parent, sub("sub");
+    parent.add(sub);
+    auto vfs = std::make_unique<VirtualFileSystem>();
+    CHECK(vfs->mount_borrowed("/", parent));
+    for (usize i = 0; i < refused.size(); ++i)
+    {
+        auto& provider = refused[i];
+        auto& root = provider.root;
+        switch (i % 4)
+        {
+            case 0:
+                root.refuse_retain = true;
+                CHECK(vfs->mount_borrowed("/sub", root).code() == StatusCode::busy);
+                break;
+            case 1:
+                root.exposure_status = Status::io_error();
+                CHECK(vfs->mount_borrowed("/sub", root).code() == StatusCode::io_error);
+                break;
+            case 2:
+                root.fail_release_at = 1;
+                CHECK(vfs->mount_borrowed("/sub", root).code() == StatusCode::io_error);
+                break;
+            default:
+            {
+                root.context = &provider;
+                root.on_query = invalidate_incoming_serial;
+                auto token = provider.token();
+                CHECK(token);
+                CHECK(vfs->mount_owned("/sub", std::move(token).value()).status().code() == StatusCode::fault);
+            }
+        }
+        root.drained();
+        sub.drained();
+    }
+    for (auto& provider : refused)
+    {
+        CHECK(vfs->filesystem_device(&provider).status().code() == StatusCode::not_found);
+    }
+    sub.fail_release_at = sub.releases + 1;
+    CHECK(vfs->mount_borrowed("/sub", valid.root).code() == StatusCode::io_error);
+    CHECK(!vfs->filesystem_device(&valid));
+    CHECK(vfs->mounts_[1].phase == VirtualFileSystem::MountPhase::unused);
+    const auto mounted = attach(*vfs, "/sub", valid);
+    auto first = vfs->filesystem_device(&valid);
+    CHECK(first && first.value().minor == 2);
+    CHECK(vfs->detach(mounted));
+    CHECK(vfs->mount_borrowed("/sub", next.root));
+    auto second = vfs->filesystem_device(&next);
+    CHECK(second && second.value().minor == 3);
+    auto detached = vfs->filesystem_device(&valid);
+    CHECK(detached && detached.value() == first.value());
+}
+
 void failed_mount_consumes_corrupted_incoming()
 {
     Provider provider;
@@ -581,6 +638,7 @@ int main()
     tombstones_and_full_table();
     rollback_and_identity_refusal();
     registry_refusal();
+    failed_mounts_preserve_identities();
     metadata_callback_admission();
     borrowed_publication_compatibility_and_refusal();
     failed_mount_consumes_corrupted_incoming();

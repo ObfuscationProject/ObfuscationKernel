@@ -36,22 +36,29 @@ FAT32 mirrors and clean flags are checked. Both exFAT boot regions, checksums,
 allocation bitmap, entry-set/name checksums and ASCII upcase mapping are checked.
 
 Retained lookup/create acquires lifetime ownership within the provider operation.
-Unlinked files remain usable through held references and release their data on
-the final release. Unexposed, retired node slots are reusable; borrowed raw-node
+Unlinked files remain usable through held references. Final release consumes
+the reference even if freeing the data fails. Unexposed slots become reusable
+once the last reference and cluster are gone. Borrowed raw-node
 identities remain tombstones for the provider lifetime. The 128-node bound counts
-live nodes, retained unlinked nodes and borrowed tombstones together. Pure VFS
+live nodes, retained or pending unlinked nodes and borrowed tombstones. Pure VFS
 retained create/delete loops can exceed 128 total operations. Operations serialize
-through a bounded busy gate; concurrent admission may return `busy`. This is not
-SMP filesystem qualification.
+through the volume gate. Another CPU waits, while re-entry on the owning CPU
+returns `busy`. Checked metadata queries and directory listings take snapshots
+under this gate. The raw `metadata()` accessor returns default metadata if
+the checked query fails. Use `query_metadata()` to distinguish errors.
+This is not SMP filesystem qualification.
 
 ## Sync and failure policy
 
 Writes mark the media dirty before changing allocation or namespace state.
 Ordinary sync flushes changes, publishes the clean flag, then flushes again.
 Sync returns `busy` while an unlinked retained file still owns clusters, so an
-orphan allocation cannot be published as clean. Successful final release makes
-the next sync eligible to publish clean state. Allocator hints are marked unknown
-rather than claiming exact free-space counters.
+orphan allocation cannot be published as clean. It decides this before its
+first device access, whatever else is pending. If final release fails before
+writing the chain, the dead node still records its allocation. Sync retries
+these nodes under the volume gate before publishing clean state. A retry that
+fails before writing leaves the orphan pending. A partial free disables writes
+and further retries. Allocator hints are marked unknown.
 
 This provider is nonjournalled. Device write failure or an operation failing after
 partial mutation disables further writes. There is no rollback or power-loss
@@ -65,6 +72,13 @@ successful ordinary sync is not evidence of physical-device durability.
 block model through the Debug roadmap suite reached from `kernel_main`. It checks
 create/read/write/gap/truncate/unlink/sync and a fresh-provider remount. The test
 remains a block model even when the containing Debug kernel boots in QEMU.
+
+Run the sparse hosted FAT32 model with
+`python3 scripts/test_fat_fs.py --model --output="$TMPDIR/fat-model"`.
+It injects seeded read and write faults during release and retry, compares
+contents and allocations with a plain byte and cluster model, and checks
+both FAT mirrors. It remounts the recovered image and runs `fsck.fat -n`
+when available. The model uses buffered file flushes.
 
 Run independent hosted interoperability and sanitizer controls with:
 

@@ -12,24 +12,84 @@ import shutil
 import struct
 import subprocess
 
+from hosted_closure import include_closure
+
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def sparse_fat32(path):
+    # Two mirrors and one root cluster. Unwritten sectors read as zero.
+    boot = bytearray(512)
+    boot[:11] = b'\xeb\x58\x90OKMODEL '
+    struct.pack_into('<HBHB', boot, 11, 512, 1, 32, 2)
+    boot[21] = 0xf8
+    struct.pack_into('<HH', boot, 24, 63, 255)
+    struct.pack_into('<II', boot, 32, 131072, 1024)
+    struct.pack_into('<IHH', boot, 44, 2, 1, 6)
+    boot[64], boot[66] = 0x80, 0x29
+    boot[71:90] = b'NO NAME    FAT32   '
+    boot[510:] = b'\x55\xaa'
+    hints = bytearray(512)
+    struct.pack_into('<I', hints, 0, 0x41615252)
+    struct.pack_into('<III', hints, 484, 0x61417272, 0xffffffff, 0xffffffff)
+    struct.pack_into('<I', hints, 508, 0xaa550000)
+    with path.open('wb') as disk:
+        disk.truncate(131072 * 512)
+        for sector in (0, 6):
+            disk.seek(sector * 512)
+            disk.write(boot + hints)
+        for sector in (32, 1056):
+            disk.seek(sector * 512)
+            disk.write(struct.pack('<III', 0x0ffffff8, 0x0fffffff, 0x0fffffff))
+
+
+def run_model(output, root, names, args):
+    binary = output / 'fat-model'
+    flags = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-no-pie'] if args.sanitize else []
+    subprocess.run([os.environ.get('CXX', 'g++'), '-std=c++23', '-O1', '-Wall', '-Wextra', '-Werror',
+                    '-fno-exceptions', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
+                    '-DOK_ARCH_TARGET_X86_64', '-Iinclude', *flags,
+                    *(name for name in names if name.endswith('.cpp')), '-o', binary], cwd=root, check=True)
+    disk = output / 'model.img'
+    env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0:halt_on_error=1', UBSAN_OPTIONS='halt_on_error=1')
+    checker = shutil.which('fsck.fat', path=str(args.tools) if args.tools else None)
+    sparse_fat32(disk)
+    subprocess.run([binary, disk, 'orphans'], env=env, check=True)
+    if checker:
+        subprocess.run([checker, '-n', disk], check=True)
+    else:
+        print('SKIP fsck.fat (not installed)')
+    for check in ('aliases', 'metadata'):
+        disk = output / (check + '.img')
+        sparse_fat32(disk)
+        subprocess.run([binary, disk, check], env=env, check=True)
+    disk = output / 'partial.img'
+    for seed in range(1, 17):
+        sparse_fat32(disk)
+        subprocess.run([binary, disk, 'partial', str(seed)], env=env, check=True)
+    print('FAT32 hosted orphan, mount alias and metadata checks passed')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', required=True, type=Path)
-    parser.add_argument('--tools', required=True, type=Path, help='Explicit directory with mkfs.fat, mkfs.exfat and fsck tools')
+    parser.add_argument('--model', action='store_true', help='Self-contained sparse FAT32 checks')
+    parser.add_argument('--tools', type=Path, help='Explicit directory with mkfs.fat, mkfs.exfat and fsck tools')
     parser.add_argument('--sanitize', action='store_true')
     args = parser.parse_args()
+    if not args.model and not args.tools:
+        parser.error('--tools is required for interoperability checks')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     source = output / 'source'
     root = Path(__file__).resolve().parents[1]
     names = ['include/ok/fs/fat.hpp', 'include/ok/fs/fat_fs.hpp', 'src/fs/fat.cpp', 'src/fs/fat_fs.cpp',
              'tests/host/fat_fs_tests.cpp', 'scripts/test_fat_fs.py', 'src/fs/vfs.cpp', 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp', 'src/arch/x86_64/ops.cpp', 'src/arch/ops_private.hpp']
-    shutil.copytree(root / 'include', source / 'include')
+    if args.model:
+        return run_model(output, root, names, args)
+    names = include_closure(root, names + ['scripts/hosted_closure.py'])
     for name in names:
         destination = source / name
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -68,7 +128,7 @@ def main():
 
     try:
         run('configure', ['xmake', 'f', '-c', '-y', '--ccache=n'])
-        run('build', ['xmake', 'build', '-j2'])
+        run('build', ['xmake', 'build', '-j1'])
         binary = source / 'artifacts/fat-vfs'
         for kind in ['fat32', 'exfat']:
             disk = output / (kind + '.img')

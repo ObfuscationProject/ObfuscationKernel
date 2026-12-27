@@ -19,6 +19,12 @@
 using namespace ok;
 using namespace ok::fs;
 
+static_assert(blocks_for_size(0) == 0 && blocks_for_size(1) == 1);
+static_assert(blocks_for_size(512) == 1 && blocks_for_size(513) == 2);
+static_assert(blocks_for_size(0xfffffe00u) == 8388607);
+static_assert(blocks_for_size(0xfffffe01u) == 8388608 && blocks_for_size(0xffffffffu) == 8388608);
+static_assert(blocks_for_size(~usize{0}) == (u64{1} << (sizeof(usize) * 8 - 9)));
+
 std::span<const std::byte> bytes(const char* s)
 {
     return {reinterpret_cast<const std::byte*>(s), std::strlen(s)};

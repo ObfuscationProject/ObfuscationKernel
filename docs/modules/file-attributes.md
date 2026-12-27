@@ -15,7 +15,9 @@ Sequence exhaustion is checked before object publication and never wraps.
 A bounded VFS-owned registry assigns major0/nonzero anonymous minor pairs to live
 provider instances. The internal `filesystem_identity()` token is only a lookup
 key; no exported number is derived from its address. Aliases of one provider share
-the device pair within that VFS; distinct registered providers differ. Registrations
+the device pair within that VFS. Distinct registered providers differ. The VFS
+publishes a new registration with the mount after validation and temporary
+reference cleanup succeed. Failed attempts consume no numbers. Registrations
 are retained for the entire VFS lifetime, including covered roots and retained
 paths/descriptions. The provider backing must outlive the VFS and all its retained
 references and must not be reconstructed at a registered address. Numbers are
@@ -41,9 +43,9 @@ Their statx mask excludes timestamps. Since WT2.2 a terminal description (the bo
 reports the device node it was opened from once the attached device filesystem
 is mounted, and device nodes carry their own number in `FileAttributes::special`
 (`Attribute::special_device`, Linux `st_rdev`); see the
-[terminal contract](tty.md). Existing native block accounting remains
-unchanged and is not thereby
-qualified as Linux `st_blocks`.
+[terminal contract](tty.md). The native `blocks_for_size` helper rounds a byte
+length up to 512-byte units across the full `usize` range. A length-based
+count alone does not qualify as allocated Linux `st_blocks`.
 
 The checked active realtime service and administrative software selection are
 documented in [REALTIME_SETTING.md](../qualification/REALTIME_SETTING.md). Availability of that
