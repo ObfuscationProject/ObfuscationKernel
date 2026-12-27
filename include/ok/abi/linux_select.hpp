@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/abi/linux_poll.hpp"
+#include "ok/core/lowest_bit.hpp"
 #include "ok/user/native_select.hpp"
 
 namespace ok::abi::linux_user
@@ -31,7 +32,7 @@ struct SelectCodec
             auto word = Poll::word(bytes.subspan(at, word_bytes));
             while (word)
             {
-                const auto fd = 8 * at + std::countr_zero(word);
+                const auto fd = 8 * at + lowest_bit(word);
                 if (fd < count)
                 {
                     result.set(fd);

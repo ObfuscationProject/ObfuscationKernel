@@ -1,6 +1,7 @@
 #pragma once
 #include "ok/arch/execution.hpp"
 #include "ok/core/fixed.hpp"
+#include "ok/core/lowest_bit.hpp"
 #include "ok/fs/control_node.hpp"
 #include "ok/fs/terminal_node.hpp"
 #include "ok/memory/memory.hpp"
@@ -15,7 +16,6 @@
 
 #include <array>
 #include <atomic>
-#include <bit>
 
 namespace ok::fs
 {
@@ -293,7 +293,7 @@ class FileDescriptorTable final
         auto candidates = summary & (~u32{0} << (start / 32));
         while (candidates)
         {
-            const auto word = std::countr_zero(candidates);
+            const auto word = lowest_bit(candidates);
             if (word >= static_cast<i32>(words))
             {
                 break;
@@ -305,7 +305,7 @@ class FileDescriptorTable final
             }
             if (mask)
             {
-                const i32 fd = word * 32 + std::countr_zero(mask);
+                const i32 fd = word * 32 + lowest_bit(mask);
                 return fd < limit && fd < static_cast<i32>(max_process_fds) ? fd : -1;
             }
             candidates &= candidates - 1;

@@ -1,8 +1,7 @@
 #pragma once
+#include "ok/core/lowest_bit.hpp"
 #include "ok/sched/file_pages.hpp"
 #include "ok/sched/resources.hpp"
-
-#include <bit>
 
 namespace ok::sched
 {
@@ -241,7 +240,7 @@ public:
         }
         const auto index = list.partial;
         auto& page = *pages_[index];
-        const u16 id = index * width + std::countr_zero(page.free);
+        const u16 id = index * width + lowest_bit(page.free);
         page.free &= page.free - 1;
         if (!page.free)
         {

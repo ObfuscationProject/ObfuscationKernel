@@ -7,13 +7,13 @@
 // retire its object and purge its epoll registrations and locks in the same
 // locked phase that frees the slot. This header is a plain table; it takes no
 // lock and wakes nobody.
+#include "ok/core/lowest_bit.hpp"
 #include "ok/core/types.hpp"
 #include "ok/sched/file_limits.hpp"
 #include "ok/sched/file_pages.hpp"
 #include "ok/sched/signal_mask.hpp"
 
 #include <array>
-#include <bit>
 
 namespace ok::sched
 {
@@ -152,7 +152,7 @@ struct EpollObject : private NonCopyable
                     i = slot;
                 }
             }
-            else if (page->free && slot * width + std::countr_zero(page->free) < max_epoll_entries)
+            else if (page->free && slot * width + lowest_bit(page->free) < max_epoll_entries)
             {
                 i = slot;
                 break;
@@ -172,7 +172,7 @@ struct EpollObject : private NonCopyable
             }
             page->pool = pool;
         }
-        const usize bit = std::countr_zero(page->free);
+        const usize bit = lowest_bit(page->free);
         page->free &= page->free - 1;
         auto& node = page->nodes[bit];
         auto& chain = bucket(entry.description, entry.fd);
