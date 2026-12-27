@@ -319,6 +319,43 @@ void open_probe()
         static_cast<unsigned long long>(locked)
     );
     assert(!rcu && locked == 2);
+    const auto before_exclusive = ram_lookups[0].change_hits.read();
+    auto exclusive = service->open("/tmp/once", posix::o_CREAT | posix::o_EXCL);
+    assert(exclusive && service->close(exclusive.value()));
+    assert(ram_lookups[0].change_hits.read() == before_exclusive + 1);
+
+    auto other = std::make_unique<posix::PosixService>();
+    assert(other->initialize(*fs, console, *scheduler));
+    std::atomic<unsigned> ready{};
+    auto create = [&](posix::PosixService& caller)
+    {
+        ready.fetch_add(1);
+        while (ready.load() != 2)
+        {
+            std::this_thread::yield();
+        }
+        auto opened = caller.open("/tmp/race", posix::o_CREAT | posix::o_EXCL);
+        if (!opened)
+        {
+            assert(opened.status().code() == StatusCode::already_exists);
+            return false;
+        }
+        assert(caller.close(opened.value()));
+        return true;
+    };
+    bool won{};
+    std::thread peer(
+        [&]
+        {
+            ScopedHostedCpu cpu(1);
+            assert(rcu_join());
+            won = create(*other);
+            assert(rcu_depart());
+        }
+    );
+    const bool local = create(*service);
+    peer.join();
+    assert(local != won && fs->unlink("/tmp/race"));
     assert(fs->create({}, "/sym", NodeType::symlink, 0777, 0, 0, "/a"));
     assert(service->open("/sym", posix::o_CREAT | posix::o_EXCL).status().code() == StatusCode::already_exists);
     assert(service->open("/sym", posix::o_CREAT | posix::o_NOFOLLOW).status().code() == StatusCode::too_many_symlinks);

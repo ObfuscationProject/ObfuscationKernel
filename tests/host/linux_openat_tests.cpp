@@ -343,6 +343,13 @@ void test_profile(
     CHECK(kernel.posix().write(4, bytes).value() == sizeof(data) - 1);
     CHECK(kernel.posix().close(4));
     CHECK(open("/work/file", Open::create | Open::exclusive) == -17);
+    constexpr auto exclusive = Open::create | Open::exclusive;
+    CHECK(open("/work/link", exclusive) == -17);
+    CHECK(open("/work/file/", exclusive) == -20);
+    CHECK(open("/work/", exclusive) == -17);
+    CHECK(open("/work/.", exclusive) == -17);
+    CHECK(open("/work/..", exclusive) == -17);
+    CHECK(open("/missing/file", exclusive) == -2);
     CHECK(open("/work/file", Open::directory) == -20);
     CHECK(open("/work", 1) == -21);
     CHECK(open("/work", Open::truncate) == -21);

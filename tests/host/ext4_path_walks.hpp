@@ -179,8 +179,8 @@ void path_walks(const Bytes& image, bool mounted)
                 m.operations
             );
             const bool prefix = mounted && !relative;
-            CHECK(open == (prefix ? 8 : 0) && rename == (prefix ? 8 : 0) && unlink == (prefix ? 4 : 0));
-            CHECK(m.walks == 5 && !m.sweeps && !m.parents && m.operations == (prefix ? 15 : 0));
+            CHECK(open == (prefix ? 4 : 0) && rename == (prefix ? 8 : 0) && unlink == (prefix ? 4 : 0));
+            CHECK(m.walks == 4 && !m.sweeps && !m.parents && m.operations == (prefix ? 12 : 0));
         }
     }
     CHECK(vfs.create("/run/x", fs::NodeType::regular));

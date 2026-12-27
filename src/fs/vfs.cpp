@@ -2559,14 +2559,6 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
         [&]() -> Result<PathReference>
         {
             const auto& resolved = result.value();
-            auto retain_child = [&](Node* node) -> Result<PathReference>
-            {
-                if (auto status = node->retain(); !status)
-                {
-                    return status;
-                }
-                return PathReference({node, resolved.object.mount_id});
-            };
             if (resolved.leaf.empty())
             {
                 return Status::already_exists("node already exists");
@@ -2698,35 +2690,27 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                 }
                 node->backing_ = published.value();
             }
-            if (socket_reference || backing)
+            // Hold the new identity before an unlink can race publication.
+            if (auto status = node->retain(); !status)
             {
-                if (auto status = node->retain(); !status)
-                {
-                    node->metadata_.link_count = 0;
-                    return status;
-                }
-                PathReference held({node, resolved.object.mount_id});
-                if (auto status = ram_parent->attach_child(*node); !status)
-                {
-                    {
-                        smp::ScopedSpinLock guard(node->lock_);
-                        node->metadata_.link_count = 0;
-                    }
-                    return preserve_operation(status, held.release());
-                }
-                if (socket_reference)
-                {
-                    add_socket_reference(held.handle());
-                }
-                return held;
-            }
-            auto status = ram_parent->attach_child(*node);
-            if (!status.ok())
-            {
+                smp::ScopedSpinLock guard(node->lock_);
                 node->metadata_.link_count = 0;
                 return status;
             }
-            return retain_child(node);
+            PathReference held({node, resolved.object.mount_id});
+            if (auto status = ram_parent->attach_child(*node); !status)
+            {
+                {
+                    smp::ScopedSpinLock guard(node->lock_);
+                    node->metadata_.link_count = 0;
+                }
+                return preserve_operation(status, held.release());
+            }
+            if (socket_reference)
+            {
+                add_socket_reference(held.handle());
+            }
+            return held;
         }
     );
 }

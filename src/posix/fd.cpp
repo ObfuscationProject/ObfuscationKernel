@@ -182,23 +182,28 @@ Result<Fd> PosixService::openat_limited(
     context.value().for_change = (flags & o_CREAT) != 0;
     auto open_node = [&]() -> Result<fs::PathReference>
     {
-        auto existing = vfs_->resolve(context.value(), path, policy);
-        if (existing)
+        // Creation already checks the leaf without following a final link.
+        const auto leaf = exclusive ? path.substr(path.rfind('/') + 1) : std::string_view{};
+        if (leaf.empty() || leaf == "." || leaf == ".." || (deferred && deferred->defer_create))
         {
-            if (exclusive)
+            auto existing = vfs_->resolve(context.value(), path, policy);
+            if (existing)
             {
-                return Status::already_exists("exclusive open path exists");
+                if (exclusive)
+                {
+                    return Status::already_exists("exclusive open path exists");
+                }
+                return existing;
             }
-            return existing;
-        }
-        if (existing.status().code() != StatusCode::not_found || !(flags & o_CREAT))
-        {
-            return existing.status();
-        }
-        if (deferred && deferred->defer_create)
-        {
-            deferred->create_from = context.value().take_start();
-            return Status::would_block("open awaits creation");
+            if (existing.status().code() != StatusCode::not_found || !(flags & o_CREAT))
+            {
+                return existing.status();
+            }
+            if (deferred && deferred->defer_create)
+            {
+                deferred->create_from = context.value().take_start();
+                return Status::would_block("open awaits creation");
+            }
         }
         auto fresh = vfs_->create_file(
             context.value(),
