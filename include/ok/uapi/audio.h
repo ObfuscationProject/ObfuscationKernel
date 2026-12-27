@@ -39,7 +39,8 @@ struct ok_audio_info
     uint32_t reserved[2];
 };
 
-/* Root session control. Advance generation on every change, active 0 to lock. */
+/* Root session control. Send GET_INFO.session + 1, active 0 to lock.
+ * After a stale request, read back and revalidate the decision. */
 struct ok_audio_session
 {
     uint32_t size;

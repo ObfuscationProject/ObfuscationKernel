@@ -148,6 +148,22 @@ struct Fixture
     }
 };
 
+void admission_fence()
+{
+    Fixture f;
+    File control(root, OK_O_RDONLY);
+    assert(!control.session(1, 0));
+    during_load = [] { revoke(); };
+    assert(control.session(2, 1) == -OK_EINVAL);
+    assert(!f.service.admitted() && f.service.session() == 2);
+    assert(control.session(4, 1) == -OK_EINVAL && !f.service.admitted());
+    assert(!control.session(3, 1));
+    revoke();
+    revoke();
+    assert(!f.service.admitted() && f.service.session() == 5);
+    assert(control.session(5, 1) == -OK_EINVAL);
+}
+
 void contracts()
 {
     Fixture f;
@@ -512,6 +528,7 @@ int main()
     assert(empty.attach(device, "fake") && start_service());
     index_of_node = *files.find_node(-1, "audio0");
     assert(files.node(index_of_node).mode == 0600);
+    admission_fence();
     contracts();
     race();
     random_model();

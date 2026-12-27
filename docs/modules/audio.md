@@ -61,7 +61,7 @@ device consumption. Downstream latency and an audible tail may remain.
 
 ## Stream model
 
-A session starts closed. A strictly newer session generation closes admission,
+A session starts closed. Each session change closes admission,
 drops the outgoing lease and opens admission only if requested and safe.
 Acquisition binds one open file, PID and nonzero lease generation. Repeating
 the same acquisition preserves the lease. Configuration admits only the
@@ -100,7 +100,7 @@ or a negative errno. Disregard output on failure.
 | OK_AUDIO_IOC_ request | Record | Effect |
 | --- | --- | --- |
 | GET_INFO | ok_audio_info | Name, current session, admission and fixed limits |
-| SESSION | ok_audio_session | Root on an O_RDONLY control open advances the generation. Set active to 0 for lock or logout, 1 for a new unlocked session. |
+| SESSION | ok_audio_session | Root on an O_RDONLY control open sends GET_INFO.session + 1. Set active to 0 for lock or logout, 1 for a new unlocked session. |
 | ACQUIRE | ok_audio_lease | Writable mixer open for the current active session. Returns the lease generation. Same owner can retry. |
 | CONFIGURE | ok_audio_config | Validate the tuple from GET_INFO and the lease |
 | PREPARE | ok_audio_lease | Configure the driver for empty prefill or XRUN recovery |
@@ -111,8 +111,11 @@ or a negative errno. Disregard output on failure.
 | RELEASE | ok_audio_lease | Drop and relinquish ownership |
 
 Each session change hangs up all older writable opens. Open afresh after
-admission. The root controller can read back the generation and retry with
-a newer one. Set inactive **at the beginning of locking**, before waiting
+admission. Automatic revocation advances the generation even when inactive.
+Stale and skipped generations fail with EINVAL. Read GET_INFO again and
+revalidate the decision before retrying. The last generation is reserved
+for closing admission. Exhaustion returns EOVERFLOW and never wraps.
+Set inactive **at the beginning of locking**, before waiting
 for the compositor or mixer. Unlock alone cannot resume a stream.
 Process exit invalidates its opens even if another process holds a duplicate.
 The node checks the opener's address space, PID and effective UID on calls.

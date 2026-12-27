@@ -862,8 +862,14 @@ void audio_waits(Kernel& kernel)
     activate(manager.value());
     put_string(0, "/dev/audio0");
     CHECK(!native_call(N::chown, ua(0), 42, 42));
-    const auto play = [&](u64 session)
+    const auto play = [&]
     {
+        ok_audio_info info{};
+        info.size = sizeof(info);
+        info.version = 1;
+        put(0, info);
+        CHECK(!native_call(N::ioctl, authority.value(), OK_AUDIO_IOC_GET_INFO, ua(0)));
+        const auto session = get<ok_audio_info>(0).session + 1;
         put(0, ok_audio_session{sizeof(ok_audio_session), 1, session, 1, 0});
         CHECK(!native_call(N::ioctl, authority.value(), OK_AUDIO_IOC_SESSION, ua(0)));
         activate(mixer.value());
@@ -892,7 +898,7 @@ void audio_waits(Kernel& kernel)
         return fd;
     };
 
-    auto fd = play(1);
+    auto fd = play();
     put(128, ok_pollfd{fd, OK_POLLOUT, 0});
     CHECK(native_call(N::poll, ua(128), 1, ~uptr{0}) == 0 && !done);
     scheduler.put_prev(0);
@@ -948,7 +954,7 @@ void audio_waits(Kernel& kernel)
     CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_UNLOCK, desktop_id));
     CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_SHOW_DESKTOP, desktop_id));
     CHECK(!audio::playback().admitted());
-    fd = play(3);
+    fd = play();
     activate(manager.value());
     CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_SHOW_DESKTOP, greeter));
     CHECK(!output.depth && !audio::playback().admitted());
@@ -957,14 +963,14 @@ void audio_waits(Kernel& kernel)
     activate(manager.value());
     CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_SHOW_DESKTOP, desktop_id));
     CHECK(display::seat().acquire(pid, [](display::SeatPid) { return true; }));
-    fd = play(5);
+    fd = play();
     activate(manager.value());
     CHECK(display::seat().revoke(mock::now) == pid && !audio::playback().admitted() && !output.depth);
     CHECK(display::seat().take_revocation() == pid);
     activate(mixer.value());
     CHECK(posix.close(fd));
     activate(manager.value());
-    fd = play(7);
+    fd = play();
 
     auto pair = posix.unix_socketpair(0);
     CHECK(pair);

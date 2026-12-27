@@ -575,7 +575,8 @@ void revoke()
         []
         {
             auto& s = playback();
-            return s.admitted() ? s.change_session(s.session() + 1, false) : Status::success();
+            // Invalidate an activation already in flight even while admission is closed.
+            return s.session() == ~u64{} ? Status::success() : s.change_session(s.session() + 1, false);
         }
     ));
 }

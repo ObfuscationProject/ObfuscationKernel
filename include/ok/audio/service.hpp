@@ -128,7 +128,12 @@ public:
         {
             return Status::no_device();
         }
-        if (generation <= session_ || (active && generation == ~u64{}))
+        // Reserve the final generation for revocation.
+        if (session_ == ~u64{} || (active && session_ == ~u64{} - 1))
+        {
+            return Status::overflow();
+        }
+        if (generation != session_ + 1)
         {
             return Status::invalid_argument();
         }
