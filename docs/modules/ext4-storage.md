@@ -45,6 +45,12 @@ again. Dirtying a page clears its submission flag. An ordered I/O error
 quarantines the mount before commit. Overwrites still wait for commit and
 1 and 2 KiB filesystems retain both passes because one page can mix owners.
 
+Durable block allocation starts just past the last allocation, skips full
+bitmap bytes and wraps through the skipped prefix before reporting no space.
+The hint conveys no ownership. Frees and undo may leave it stale. Every
+candidate still needs a clear bit, a valid data address and the same
+committed-owner check.
+
 ## Supported on-disk format (legacy profile)
 
 The initial writer deliberately supports a bounded, non-journalled ext4 subset:

@@ -723,7 +723,29 @@ void append_batch(const char* path)
             );
         }
     }
+    auto hole = make(*filesystem.root(), "hole");
+    auto stream = make(*filesystem.root(), "stream");
+    write_all(*hole.node, 0, pattern(block, 46));
+    write_all(*stream.node, 0, contents);
     CHECK_OK(filesystem.sync());
+    const auto sector_of_last_append = [&]() -> u64
+    {
+        for (auto it = disk.log().rbegin(); it != disk.log().rend(); ++it)
+        {
+            if (it->data.size() == block && !std::memcmp(it->data.data(), contents.data(), block))
+            {
+                return it->sector;
+            }
+        }
+        return 0;
+    };
+    const u64 start = sector_of_last_append();
+    CHECK(start);
+    CHECK_OK(hole->truncate(0));
+    CHECK_OK(filesystem.sync());
+    write_all(*stream.node, block, contents);
+    CHECK_OK(filesystem.sync());
+    CHECK(sector_of_last_append() == start + block / 512);
     save(path, disk.image());
 }
 
