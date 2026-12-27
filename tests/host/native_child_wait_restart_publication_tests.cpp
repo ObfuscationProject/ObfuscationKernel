@@ -1,4 +1,4 @@
-// Child wait typed publication using retained pipe-suite observation fixtures; no native execution.
+// Child wait and fork restart publication using retained pipe-suite observation fixtures; no native execution.
 #define OK_MIPS64_N64_ADMISSION_MODEL 1
 #define OK_PPC32_ADMISSION_MODEL 1
 #include "../../src/user/native_syscall_restart_publication.hpp"
@@ -259,7 +259,7 @@ struct Fixture
         }
     }
 
-    void capture()
+    void capture(bool spawn = false)
     {
         selected = P;
         auto& t = thread();
@@ -325,6 +325,12 @@ struct Fixture
             f.registers[5] = 0;
             f.registers[6] = 0;
         }
+        if (spawn)
+        {
+            f.registers[is_n64 ? 2 : 0] = *abi::linux_user::Codec<P>::syscall_number(abi::linux_user::Operation::clone);
+            f.registers[is_n64 ? 4 : 3] = 0x4100 | (is_n64 ? 18 : 17);
+            f.registers[is_n64 ? 5 : 4] = f.sp - 4096;
+        }
         CHECK(scheduler.set_runnable(1));
         CHECK(scheduler.activate_thread(1, 1));
         const auto view = pool.activate_entry(t.entry_stack, {1, 1}, 0);
@@ -345,6 +351,10 @@ struct Fixture
         owner = origins.identity(process, t);
         original = f;
         t.syscall_pending = true;
+        if (spawn)
+        {
+            return;
+        }
         const auto previous = t.wait_registration.ticket();
         if (t.wait_registration.pending(previous))
         {
@@ -403,7 +413,15 @@ void run()
     static_assert(!std::same_as<typename Pub::Transaction, typename Pub::ChildTransaction>);
     auto storage = std::make_unique<F>();
     auto& f = *storage;
+    f.capture(true);
+    auto& frame = f.thread().native_frame;
+    const typename F::Origin::ForkBinding fork{};
+    auto restart = Pub::stage(f.origins, f.owner, fork, f.readiness, f.id, frame, f.cap());
+    CHECK(restart && Pub::commit(restart.value(), f.owner, fork, f.id, frame, f.cap()));
+    CHECK(f.ready() && frame.pc == site && frame.registers == f.original.registers);
+    CHECK(!f.origins.live(f.owner));
     f.capture();
+    CHECK(!Pub::stage(f.origins, f.owner, fork, f.readiness, f.id, frame, f.cap()));
     auto staged = f.stage();
     CHECK(staged);
     auto duplicate = staged.value();

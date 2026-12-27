@@ -52,6 +52,51 @@ struct Fixture
     }
 };
 
+void charged_process_lifetime()
+{
+    constexpr usize pages = (((sizeof(ProcessControlBlock) + 63) & ~usize{63}) + 64 + 4095) / 4096;
+    alignas(4096) static std::array<std::byte, (pages + 1) * 4096> ram;
+    static memory::FrameMetadataStorage<pages + 1> metadata;
+    const memory::MemoryRegion map{reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable};
+    memory::FrameAllocator frames;
+    CHECK(frames.initialize({&map, 1}, 4096, metadata.bytes));
+    Fixture f;
+    CHECK(f.scheduler.bind_process_frames(frames, pages + 1, 1));
+    static memory::OwnerColumn<u32, max_processes> field;
+    field.bind(f.scheduler.process_fields());
+    f.scheduler.set_process_fields(
+        [](uptr base, usize) -> Status
+        {
+            field.construct(base);
+            return Status::no_memory("refused auxiliary storage");
+        }
+    );
+    CHECK(!f.scheduler.create_process("rollback", f.context) && frames.free_frames() == pages + 1);
+    f.scheduler.set_process_fields(
+        [](uptr base, usize) -> Status
+        {
+            field.construct(base);
+            return {};
+        }
+    );
+    const auto pid = f.process();
+    auto pin = f.scheduler.pin(pid);
+    const auto slot = pin->process_slot();
+    CHECK(field.present(slot) && !field[slot]);
+    field[slot] = 42;
+    CHECK(pin && frames.free_frames() == 1);
+    CHECK(f.scheduler.exit_process(pid, 0) && f.scheduler.reap_process(pid));
+    const auto refused = f.scheduler.create_process("blocked", f.context);
+    CHECK(!refused && refused.status().code() == StatusCode::no_memory);
+    CHECK(!f.scheduler.process_count() && frames.free_frames() == 1 && pin->pid() == pid);
+    CHECK(field[slot] == 42);
+    pin.release();
+    CHECK(!field.present(slot) && frames.free_frames() == pages + 1);
+    auto next = f.process();
+    CHECK(next != pid && f.scheduler.exit_process(next, 0) && f.scheduler.reap_process(next));
+    CHECK(frames.free_frames() == pages + 1);
+}
+
 void identities_and_reuse()
 {
     Fixture f;
@@ -428,7 +473,9 @@ void slot_reuse_rejects_stale_handles_and_tickets()
             reuser = pid;
         }
     }
-    CHECK(reuser && f.scheduler.find(reuser) == pa && f.scheduler.find(b) == pb);
+    CHECK(reuser && f.scheduler.find(b) == pb);
+    pa = f.scheduler.find(reuser);
+    CHECK(pa && pa->process_slot() == slot);
     CHECK(!f.scheduler.thread_at(leader_handle) && !f.scheduler.thread_at(handle));
     CHECK(f.scheduler.thread_at(SchedulerState::handle_of(*pa, pa->leader())) == &pa->leader());
     CHECK(!f.scheduler.complete_wait(leader_ticket.value(), WaitCompletion::ready));
@@ -469,7 +516,7 @@ void pin_holds_a_reaped_slot()
     pin = {};
     CHECK(!f.scheduler.slot_of(pid));
     const auto reuser = f.scheduler.create_process("after-unpin", f.context);
-    CHECK(reuser && f.scheduler.find(reuser.value()) == pcb && pcb->process_slot() == slot);
+    CHECK(reuser && f.scheduler.find(reuser.value())->process_slot() == slot);
     // A pin of an unknown or free pid is empty and changes nothing.
     CHECK(!f.scheduler.pin(pid) && !f.scheduler.pin(0) && !f.scheduler.pin(max_task_id));
     // Reaping an unpinned process frees its slot at once.
@@ -538,8 +585,127 @@ void exited_slot_iteration()
     CHECK(f.scheduler.process_count() == 1 && f.scheduler.find(pid) == process);
 }
 
+void uid_admission()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto a = f.process(), b = f.process();
+    s.set_uid_process_limit(2);
+    CHECK(s.set_credentials(a, {.uid = 1000, .euid = 1000}));
+    CHECK(s.set_credentials(b, {.uid = 2024, .euid = 1000}));
+    auto pending = s.fork_process(a, false);
+    CHECK(pending && !s.fork_process(a));
+    CHECK(s.discard_fork(a, pending.value()));
+    auto first = s.fork_process(a);
+    CHECK(first && s.fork_process(a).status().code() == StatusCode::would_block);
+    auto other = s.fork_process(b);
+    CHECK(other && !s.fork_process(b));
+    auto pin = s.pin(first.value());
+    CHECK(pin && s.exit_process(first.value(), 0) && s.reap_process(first.value()));
+    CHECK(!s.fork_process(a));
+    pin.release();
+    CHECK(s.fork_process(a));
+    CHECK(s.set_credentials(other.value(), {.uid = 0, .euid = 0}) && s.fork_process(b));
+}
+
+void full_table_reuse()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    static bool refuse{};
+    s.set_process_fields([](uptr, usize) -> Status { return refuse ? Status::no_memory("model refusal") : Status{}; });
+
+    struct Reference
+    {
+        ProcessId pid{};
+        ThreadId tid{};
+    };
+
+    std::array<Reference, max_processes> model{};
+    auto insert = [&](usize i)
+    {
+        auto& expected = model[i];
+        expected.pid = f.process();
+        expected.tid = f.peer(expected.pid);
+        CHECK(s.slot_of(expected.pid) == i);
+    };
+    for (usize i = 0; i < model.size(); ++i)
+    {
+        insert(i);
+        if (i == 64 || i == 254 || i == 255 || i == 1023)
+        {
+            CHECK(s.process_count() == i + 1);
+        }
+    }
+    u32 seed = 7167;
+    for (usize turn = 0; turn < 2048; ++turn)
+    {
+        seed = seed * 1664525 + 1013904223;
+        const auto index = (seed >> 12) % model.size();
+        const auto old = model[index];
+        auto pin = s.pin(old.pid);
+        auto* peer = s.find_thread_by_tid(old.tid);
+        CHECK(peer && pin && peer->owner == old.pid);
+        const auto handle = SchedulerState::handle_of(*pin.get(), *peer);
+        CHECK(s.exit_process(old.pid, 0) && s.reap_process(old.pid));
+        CHECK(!s.thread_at(handle) && !s.find(old.pid) && !s.find_thread_by_tid(old.tid));
+        CHECK(!s.create_process("pinned", f.context));
+        pin.release();
+        CHECK(!s.slot_of(old.pid));
+        if (seed & 8)
+        {
+            refuse = true;
+            CHECK(s.create_process("refused", f.context).status().code() == StatusCode::no_memory);
+            refuse = false;
+        }
+        insert(index);
+        CHECK(!s.thread_at(handle) && !s.find_record(old.tid));
+        if (!(turn % 31))
+        {
+            usize n = 0;
+            for (auto& process : s.processes())
+            {
+                CHECK(n < model.size() && process.pid() == model[n].pid && process.live_count() == 2);
+                CHECK(s.find_thread_by_tid(model[n].tid) == &process.thread_slot(1));
+                ++n;
+            }
+            CHECK(n == model.size());
+        }
+    }
+}
+
+void full_adoption()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    const arch::CpuContext user{.mode = arch::PrivilegeMode::user};
+    auto init = s.create_init_process(user);
+    auto parent = s.create_user_process("parent", user);
+    CHECK(init && parent && s.set_runnable(init.value()) && s.set_runnable(parent.value()));
+    std::array<ProcessId, max_processes - 2> children{};
+    for (auto& child : children)
+    {
+        auto born = s.fork_process(parent.value());
+        CHECK(born);
+        child = born.value();
+    }
+    CHECK(!s.fork_process(parent.value()) && s.exit_process(parent.value(), 0));
+    auto* adopter = s.find(init.value());
+    CHECK(adopter && adopter->children().size() == children.size());
+    usize n = 0;
+    for (auto pid : adopter->children())
+    {
+        CHECK(pid == children[n++] && s.find(pid)->parent_pid() == init.value());
+    }
+    CHECK(s.reap_process(parent.value()) && s.fork_process(init.value()));
+}
+
 int main()
 {
+    uid_admission();
+    full_table_reuse();
+    full_adoption();
+    charged_process_lifetime();
     identities_and_reuse();
     peer_lifetime_and_group_boundary();
     capacity_and_cpu_ownership();

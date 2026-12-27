@@ -3,7 +3,6 @@
 #include <array>
 #include <cstdint>
 #include <iostream>
-#include <optional>
 #include <string>
 #include <string_view>
 
@@ -18,31 +17,56 @@ enum class SystemPowerAction : std::uint8_t
     poweroff,
     reboot
 };
+
 struct Status
 {
     bool success;
+
+    bool ok() const
+    {
+        return success;
+    }
+
+    std::string_view message() const
+    {
+        return "injected-runtime-failure";
+    }
+};
+
+struct NativeShutdownBoundary
+{
+};
+
+struct PowerResult
+{
+    bool success;
+    SystemPowerAction action;
 
     explicit operator bool() const
     {
         return success;
     }
-    bool ok() const { return success; }
-    std::string_view message() const { return "injected-runtime-failure"; }
-};
-struct NativeShutdownBoundary {};
-struct PowerResult
-{
-    bool success;
-    SystemPowerAction action;
-    explicit operator bool() const { return success; }
-    Status status() const { return {false}; }
-    SystemPowerAction value() const { return action; }
+
+    Status status() const
+    {
+        return {false};
+    }
+
+    SystemPowerAction value() const
+    {
+        return action;
+    }
 };
 } // namespace ok
 
 namespace
 {
-enum class Stop { idle, halt, terminal };
+enum class Stop
+{
+    idle,
+    halt,
+    terminal
+};
 enum class Queued
 {
     none,
@@ -55,6 +79,7 @@ enum class Queued
     post_poweroff,
     post_failure
 };
+
 struct Observation
 {
     unsigned power_queries{};
@@ -63,6 +88,8 @@ struct Observation
     ok::u32 debug_code{};
     unsigned halts{};
     unsigned idle{};
+    unsigned waits{};
+    ok::u64 deadline{};
     unsigned network{};
     unsigned userland{};
     unsigned gui{};
@@ -76,12 +103,15 @@ struct Observation
     ok::SystemPowerAction terminal_action{};
     std::string output{};
 };
+
 Observation observation;
 ok::SystemPowerAction forced_action{};
 bool runtime_ok{true};
-bool data_lost{};
 bool native_userland_started{};
 Queued queued{};
+bool data_lost{};
+bool commit_at_idle{}, committed{};
+ok::u64 network_deadline{~ok::u64{0}}, module_deadline{~ok::u64{0}}, scheduler_deadline{~ok::u64{0}};
 } // namespace
 
 namespace ok
@@ -91,13 +121,28 @@ SystemPowerAction ok_system_power_action()
     ++observation.power_queries;
     return forced_action;
 }
-int ok_debug_shell_show_gui() { ++observation.gui; return 0;
+
+int ok_debug_shell_show_gui()
+{
+    ++observation.gui;
+    return 0;
 }
 
 int ok_poll_network()
 {
     ++observation.network;
     return 0;
+}
+
+u64 ok_network_deadline()
+{
+    // The second pass drains the blocked datagram.
+    return observation.network == 1 ? network_deadline : ~u64{0};
+}
+
+u64 ok_userland_deadline()
+{
+    return scheduler_deadline;
 }
 
 int ok_step_userland()
@@ -112,41 +157,48 @@ Status ok_userland_status()
     return {runtime_ok};
 }
 
-void ok_userland_input(char, int)
+namespace interrupt
 {
-}
+enum class EventSource
+{
+    console,
+    input
+};
 
-bool ok_userland_idle()
+bool take_event(EventSource)
 {
     return true;
 }
-int ok_gui_key_event(int) { ++observation.key_events; return 0; }
-int ok_debug_shell_tick() { ++observation.ticks; return 0; }
-PowerResult ok_advance_native_shutdown(const NativeShutdownBoundary &)
+
+int event_wake_source(EventSource)
 {
-    const auto point = ++observation.boundary;
-    if ((point == 1 && queued == Queued::entry_halt) ||
-        (point == 2 && queued == Queued::post_halt)) return {true, SystemPowerAction::halt};
-    if ((point == 1 && queued == Queued::entry_reboot) ||
-        (point == 2 && queued == Queued::post_reboot)) return {true, SystemPowerAction::reboot};
-    if ((point == 1 && queued == Queued::entry_poweroff) || (point == 2 && queued == Queued::post_poweroff))
-    {
-        return {true, SystemPowerAction::poweroff};
-    }
-    if ((point == 1 && queued == Queued::entry_failure) || (point == 2 && queued == Queued::post_failure))
-    {
-        return {false, SystemPowerAction::none};
-    }
-    return {true, SystemPowerAction::none};
+    return 0;
 }
 
-namespace user::native
+bool events_posted()
 {
-bool shutdown_data_lost()
-{
-    return data_lost;
+    return false;
 }
-} // namespace user::native
+
+bool idle_until_interrupt(u64 deadline)
+{
+    ++observation.waits;
+    observation.deadline = deadline;
+    if (committed)
+    {
+        throw Stop::idle;
+    }
+    return false;
+}
+
+void lock_kernel_serving_interrupts()
+{
+}
+
+void drain_platform_irqs()
+{
+}
+} // namespace interrupt
 
 namespace smp
 {
@@ -185,74 +237,165 @@ int pending()
 } // namespace hotplug
 } // namespace smp
 
-namespace interrupt
-{
-enum class EventSource
-{
-    console,
-    input
-};
-
-void drain_platform_irqs()
-{
-}
-
-void lock_kernel_serving_interrupts()
-{
-}
-
-bool take_event(EventSource)
-{
-    return false;
-}
-
-int event_wake_source(EventSource)
-{
-    return 0;
-}
-
-bool events_posted()
-{
-    return false;
-}
-
-bool idle_until_interrupt()
-{
-    return false;
-}
-} // namespace interrupt
-
 namespace sched
 {
-bool run_kernel_tasks()
-{
-    return false;
-}
-
 bool kernel_tasks_pending()
 {
     return false;
 }
 
-void kernel_tasks_idle(bool)
+bool run_kernel_tasks()
 {
+    return false;
 }
-} // namespace sched
 
-namespace fs
+u64 kernel_timer_deadline()
 {
-Status run_storage_housekeeping(u64)
-{
-    return {true};
+    return module_deadline;
 }
-} // namespace fs
+
+struct IdleWindow
+{
+    void reviewing_clock()
+    {
+    }
+
+    void begin()
+    {
+        if (commit_at_idle)
+        {
+            committed = true;
+        }
+    }
+
+    bool valid() const
+    {
+        return true;
+    }
+
+    void end()
+    {
+    }
+} idle_window;
+} // namespace sched
 
 namespace arch
 {
-std::optional<u64> monotonic_nanoseconds()
+struct Clock
 {
-    return 1;
+    operator bool() const
+    {
+        return true;
+    }
+
+    u64 value() const
+    {
+        return 1;
+    }
+};
+
+Clock monotonic_nanoseconds()
+{
+    return {};
 }
+} // namespace arch
+
+namespace fs
+{
+struct Housekeeping : Status
+{
+    explicit operator bool() const
+    {
+        return true;
+    }
+};
+
+Housekeeping run_storage_housekeeping(u64)
+{
+    return {};
+}
+} // namespace fs
+
+struct Loss
+{
+    unsigned frames, stages;
+};
+
+Loss native_shutdown_loss()
+{
+    return ((queued == Queued::entry_failure && observation.boundary == 1)
+            || (queued == Queued::post_failure && observation.boundary == 2))
+               ? Loss{12, 3}
+               : Loss{};
+}
+
+SystemPowerAction consume_failed_shutdown(const NativeShutdownBoundary&)
+{
+    return SystemPowerAction::poweroff;
+}
+
+namespace user::native
+{
+bool shutdown_data_lost()
+{
+    return data_lost;
+}
+} // namespace user::native
+
+bool native_shutdown_pending()
+{
+    return committed;
+}
+
+bool ok_userland_idle()
+{
+    return true;
+}
+
+void ok_userland_input(char, int)
+{
+}
+
+int ok_gui_key_event(int)
+{
+    ++observation.key_events;
+    return 0;
+}
+
+int ok_debug_shell_tick()
+{
+    ++observation.ticks;
+    return 0;
+}
+
+PowerResult ok_advance_native_shutdown(const NativeShutdownBoundary&)
+{
+    const auto point = ++observation.boundary;
+    if (committed)
+    {
+        return {true, SystemPowerAction::halt};
+    }
+    if ((point == 1 && queued == Queued::entry_halt) || (point == 2 && queued == Queued::post_halt))
+    {
+        return {true, SystemPowerAction::halt};
+    }
+    if ((point == 1 && queued == Queued::entry_reboot) || (point == 2 && queued == Queued::post_reboot))
+    {
+        return {true, SystemPowerAction::reboot};
+    }
+    if ((point == 1 && queued == Queued::entry_poweroff) || (point == 2 && queued == Queued::post_poweroff))
+    {
+        return {true, SystemPowerAction::poweroff};
+    }
+    if ((point == 1 && queued == Queued::entry_failure) || (point == 2 && queued == Queued::post_failure))
+    {
+        return {false, SystemPowerAction::none};
+    }
+    return {true, SystemPowerAction::none};
+}
+
+namespace arch
+{
 [[noreturn]] void terminal_power_action(SystemPowerAction action)
 {
     ++observation.terminal;
@@ -264,32 +407,60 @@ std::optional<u64> monotonic_nanoseconds()
 
 namespace
 {
-void platform_write(std::string_view text) { observation.output += text; }
+void report_interrupts()
+{
+}
+
+void platform_write(std::string_view text)
+{
+    observation.output += text;
+}
+
 void ok_platform_debug_exit(ok::u32 code)
 {
     ++observation.debug_exits;
     observation.debug_code = code;
 }
-void reboot_stub() { ++observation.reboot; }
+
+void reboot_stub()
+{
+    ++observation.reboot;
+}
+
 [[maybe_unused]] void (*ok_platform_reboot)() = reboot_stub;
+
 [[noreturn]] void halt_forever()
 {
     ++observation.halts;
     throw Stop::halt;
 }
-void desktop_idle() { ++observation.idle; throw Stop::idle; }
-int console_poll() { ++observation.console_polls; return -1; }
+
+void desktop_idle()
+{
+    ++observation.idle;
+    throw Stop::idle;
+}
+
+int console_poll()
+{
+    ++observation.console_polls;
+    return -1;
+}
+
 int (*ok_platform_console_poll)() = console_poll;
-int ok_platform_input_poll() { ++observation.input_polls; return -1; }
+
+int ok_platform_input_poll()
+{
+    ++observation.input_polls;
+    return -1;
+}
 } // namespace
 
 namespace ok::detail
 {
-void report_interrupts()
-{
-}
-
+// clang-format off
 @DESKTOP_LOOP@
+// clang-format on
 } // namespace ok::detail
 
 namespace
@@ -306,16 +477,23 @@ bool run_case(ok::SystemPowerAction action, bool healthy, bool show_shell)
     }
     catch (Stop stop)
     {
-        if (stop != (healthy ? Stop::idle : Stop::halt)) return false;
+        if (stop != (healthy ? Stop::idle : Stop::halt))
+        {
+            return false;
+        }
     }
-    if (observation.power_queries != 0 || observation.reboot != 0 ||
-        observation.network != 1 || observation.userland != 1 ||
-        observation.gui != static_cast<unsigned>(show_shell) || observation.boundary != 2 ||
-        observation.terminal != 0) return false;
+    if (observation.power_queries != 0 || observation.reboot != 0 || observation.network != 1
+        || observation.userland != 1 || observation.gui != static_cast<unsigned>(show_shell)
+        || observation.boundary != 2 || observation.terminal != 0)
+    {
+        return false;
+    }
     if (healthy)
+    {
         return observation.debug_exits == 0 && observation.halts == 0 && observation.idle == 1;
-    return observation.debug_exits == 1 && observation.debug_code == 0x11u &&
-           observation.halts == 1 && observation.idle == 0;
+    }
+    return observation.debug_exits == 1 && observation.debug_code == 0x11u && observation.halts == 1
+           && observation.idle == 0;
 }
 
 bool run_queued(Queued request, bool healthy, bool show_shell, bool lost)
@@ -330,19 +508,23 @@ bool run_queued(Queued request, bool healthy, bool show_shell, bool lost)
     }
     catch (Stop stop)
     {
-        if (stop != Stop::terminal) return false;
+        if (stop != Stop::terminal)
+        {
+            return false;
+        }
     }
     const bool entry = request == Queued::entry_halt || request == Queued::entry_reboot
                        || request == Queued::entry_poweroff || request == Queued::entry_failure;
     const bool failure = request == Queued::entry_failure || request == Queued::post_failure;
     const bool reboot = request == Queued::entry_reboot || request == Queued::post_reboot;
     const bool poweroff = request == Queued::entry_poweroff || request == Queued::post_poweroff;
-    const auto action = failure    ? ok::SystemPowerAction::none
+    const auto action = failure    ? ok::SystemPowerAction::poweroff
                         : reboot   ? ok::SystemPowerAction::reboot
                         : poweroff ? ok::SystemPowerAction::poweroff
                                    : ok::SystemPowerAction::halt;
     const std::string expected = failure
-                                     ? "OK_SHUTDOWN failed=injected-runtime-failure\n"
+                                     ? "OK_SHUTDOWN abandoned_frames=12 abandoned_stages=3\nOK_SHUTDOWN clean=0 "
+                                       "failed=injected-runtime-failure\n"
                                      : std::string(lost ? "OK_SHUTDOWN clean=0 action=" : "OK_SHUTDOWN clean=1 action=")
                                            + (reboot     ? "reboot\n"
                                               : poweroff ? "poweroff\n"
@@ -368,13 +550,19 @@ int main()
         static_cast<ok::SystemPowerAction>(0xff)
     };
     for (const auto action : actions)
+    {
         for (const auto healthy : {false, true})
+        {
             for (const auto show_shell : {false, true})
+            {
                 if (!run_case(action, healthy, show_shell))
                 {
                     std::cerr << "hosted desktop power boundary failed\n";
                     return 1;
                 }
+            }
+        }
+    }
     for (const auto request :
          {Queued::entry_halt,
           Queued::entry_reboot,
@@ -400,5 +588,43 @@ int main()
             }
         }
     }
+    native_userland_started = true;
+    for (const auto network : {0u, 10u, 30u})
+    {
+        observation = {};
+        queued = Queued::none;
+        runtime_ok = true;
+        scheduler_deadline = 40;
+        module_deadline = 20;
+        network_deadline = network;
+        try
+        {
+            ok::detail::desktop_loop(false);
+        }
+        catch (Stop stop)
+        {
+            if (stop != Stop::idle || observation.network != (network ? 1u : 2u) || observation.waits != 1
+                || observation.deadline != (network == 10 ? 10u : 20u))
+            {
+                return 1;
+            }
+        }
+    }
+    observation = {};
+    queued = Queued::none;
+    runtime_ok = commit_at_idle = true;
+    try
+    {
+        ok::detail::desktop_loop(false);
+    }
+    catch (Stop stop)
+    {
+        if (stop != Stop::terminal || observation.terminal_action != ok::SystemPowerAction::halt
+            || observation.boundary != 3 || observation.userland != 1)
+        {
+            return 1;
+        }
+    }
+    std::cout << "hosted remote commit before idle passed\n";
     std::cout << "hosted desktop power boundary: legacy=24 queued=64 passed; no platform execution claim\n";
 }

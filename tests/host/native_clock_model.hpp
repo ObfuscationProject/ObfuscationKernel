@@ -7,6 +7,7 @@
 #include <cstring>
 #include <thread> // calls ::syscall unqualified: has to come before the directive below
 #include <tuple>
+#include <utility>
 using namespace ok;
 namespace native = ok::user::native;
 namespace hw = ok::arch::execution;
@@ -48,6 +49,10 @@ Status shutdown_backend_failure{};
 #endif
 StatusCode clock_failure = StatusCode::io_error;
 usize clock_reads{};
+u64 after_sample_ns{};
+#ifdef OK_NATIVE_POWER_MODEL
+void (*clock_hook)(){};
+#endif
 bool realtime_fail = true;
 StatusCode realtime_failure = StatusCode::not_initialized;
 time::EpochTime epoch{1709210096, 123456789};
@@ -130,7 +135,16 @@ Status initialize_clock()
 Result<u64> monotonic_nanoseconds()
 {
     ++mock::clock_reads;
-    return mock::clock_fail ? Result<u64>(Status{mock::clock_failure}) : Result<u64>(mock::now);
+#ifdef OK_NATIVE_POWER_MODEL
+    if (auto hook = std::exchange(mock::clock_hook, nullptr))
+    {
+        hook();
+    }
+#endif
+    const auto sample = mock::now;
+    mock::now += mock::after_sample_ns;
+    mock::after_sample_ns = 0;
+    return mock::clock_fail ? Result<u64>(Status{mock::clock_failure}) : Result<u64>(sample);
 }
 
 u64 clock_resolution_ns()
@@ -149,6 +163,10 @@ Status release_idle_tables() noexcept
 OwnershipReport ownership_report() noexcept
 {
 #ifdef OK_SHUTDOWN_RUNTIME_MODEL
+#ifdef OK_NATIVE_POWER_MODEL
+    // The ownership scan may take the signal gate below net_service.
+    CHECK(!net::service_gate.owned_by_current_cpu());
+#endif
     return {
         .failure = mock::shutdown_backend_failure,
         .address_spaces = mock::shutdown_backend_owners,

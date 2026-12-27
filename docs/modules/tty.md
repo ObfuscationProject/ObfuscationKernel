@@ -97,9 +97,10 @@ window, `NTty<4096, 512>` ldisc, session, foreground, console lease epoch, an
 8-entry signal outbox and the hung-up flag), `TerminalRef` (0 = console, 1 +
 slot = PTY slave), `TerminalSide`, `TerminalSubject` (keyed by the open file
 description) and `TerminalJobFacts`. The scheduler owns the console terminal
-and queues terminal signals in its outbox; the runtime drains the outbox at
-the top of every step, after every terminal path and in the exit commit
-(before the orphaned-group signals). Lease claim, revoke and retirement reset
+and queues terminal signals in its outbox. A new entry posts CPU 0 under
+the tty lock. The runtime sends outside that lock during housekeeping,
+after locked terminal paths and in the exit commit (before orphaned-group
+signals). An unlocked write must leave the retained turn for the drain. Lease claim, revoke and retirement reset
 the whole console terminal: compat termios, wiped ldisc, 24×80 window, no
 association.
 
@@ -353,7 +354,7 @@ password.
   positive value, a short read starts an interbyte timer if input is buffered
   and otherwise waits for the first byte. The timer belongs to the read: a
   caught signal interrupts the wait (§9.9). The running timer is the waiting
-  thread's key in the scheduler's deadline heap (smp-scaling WP4b), whose
+  thread's key in the scheduler's deadline tree (smp-scaling WP4b), whose
   expiry completes the wait as timed out; the read then retries with the
   timer expired. For VMIN 0 the first blocking decision fixes the deadline.
   A ready indication at the first link or a later retry reserves no input.
@@ -483,10 +484,11 @@ handler runs under it after the continue.
   gate (`enqueue_thread`, stealing and `mark_on_cpu` refuse a stopped process;
   `dequeue_thread` discards an entry queued before the stop), and the stop
   kicks a thread of it running on another CPU out of user mode; that thread
-  finishes a syscall it already trapped. The parent receives a report when
-  the overlay takes effect. A thread on another CPU may still be in user
-  mode or finishing its syscall (deviation 25 in section 14). The scan
-  after SIGCONT queues it again.
+  can finish a syscall it already trapped. A stop decided before fork
+  dispatch holds process creation until continue (see [scheduler.md](scheduler.md)).
+  The parent receives a report when the overlay takes effect. A thread on
+  another CPU may still be in user mode or finishing its syscall (deviation
+  25 in section 14). The scan after SIGCONT queues it again.
 - Generating SIGCONT continues the process even if SIGCONT is ignored or
   blocked, and discards pending STOP/TSTP/TTIN/TTOU. Generating any stop signal
   discards a pending SIGCONT.
@@ -502,7 +504,9 @@ handler runs under it after the continue.
   the decision closes admission first. The stop overlay and parent report
   wait until the last owner settles its prefix and drops both claims.
   A background terminal call parks as soon as the stop is decided.
-  It retries after continue, including when an early SIGCONT cancels
+  A caught signal can probe the wait during this interval. The owner
+  keeps the probe and leaves the wait armed. The call retries after
+  continue, including when an early SIGCONT cancels
   the decision before the overlay takes effect.
 - A terminating default sent to a running Linux process none of whose
   unblocking threads can take a signal now terminates it (Linux
@@ -640,6 +644,14 @@ in Linux.
 | A process exit orphans a group with stopped members | SIGHUP then SIGCONT to that group, after any terminal hangup signals | landed (S3) |
 | Window size change | SIGWINCH to the foreground group | landed (S4 console, S5 PTY) |
 
+When a stop exists, the exit pass groups visible slots by process group
+once. It checks each affected group once, including rejected groups.
+Only the loss of a parent outside the group in the same session can
+orphan it. Init never holds a group, so an already orphaned group stays
+stopped when a member whose parent is init exits.
+A qualifying group receives HUP in slot order and then CONT in slot
+order. Continued siblings share a single check of their parent's links.
+
 Terminal and orphan signals are kernel-originated (SI_KERNEL, code 128). They
 bypass permission checks and are translated per recipient. The kernel sender
 API (`send_kernel_process_signal`, `send_kernel_group_signal`, native numbers)
@@ -747,9 +759,9 @@ Beyond §3 and §5:
 | Echo ring | 512 bytes |
 | Master queue | 4096 bytes |
 | Terminal signal outbox | 8 per terminal |
-| Processes | 64 |
-| Group-signal snapshot | 64 |
-| Owed kernel-signal records | 64 (signals < 32) |
+| Processes | 1,024 |
+| Group-signal snapshot | 1,024 |
+| Owed kernel-signal records | 1,024 (signals < 32) |
 | Termios bytes | native 36; Linux 36/40/44 |
 | winsize | 8 bytes |
 | PID wire | 4 bytes |
@@ -769,7 +781,7 @@ N_TTY, devfs and job-control constants.
 | `user/native_group_signal_profile.hpp` | `bootcpu-signed32-current-negative-pgid-probe-all-signals-stop-continue-orphan-hupcont-same-session-cont-partial-v3` | 3 | `stop_continue`, `job_control` = 1; added `default_actions`, `same_session_continue`, `orphan_hangup` = 1; `broadcast=0` kept |
 | `sched/console_input_profile.hpp` | `pid1-issued-epoch-fork-exec-leader-revoke-ntty-compat-default-v2` | — | epoch limit unchanged; no ABI field |
 | `user/native_tty_profile.hpp` (new) | `bootcpu-ntty-template-console-pts8-devfs-ptmx-tty-console-v1` | 1 | capacities: 9 terminals, 8 pts (major 136), read buffer 4096, echo 512, master queue 4096, outbox 8, console write limit 65536; `native_termios_bytes=36`, `native_nccs=19`, `winsize_bytes=8`, `linux_codec_revision=3`; acted: `canonical`, `echo`, `isig`, `opost`, `iutf8`, `vmin_vtime`, `pty_vtime`, `pty_ixon`, `console_compat_default` = 1; not acted: `console_vtime`, `console_vhangup`, `console_ixon`, `parity`, `ixany_ixoff`, `imaxbel`, `case_mapping`, `vdiscard`, `baud_reprogramming` = 0; nodes: `dev_tty`, `dev_console`, `dev_ptmx` = 1, `pts_mode=0620`, `pts_owner_opener`, `grantpt_noop`, `locked_listed`, `stat_rdev_linux` = 1, `separate_devpts_mount`, `stat_rdev_native`, `tiocgptpeer`, `packet_mode`, `tiocsti`, `termios2`, `smp` = 0 |
-| `user/native_job_control_profile.hpp` (new) | `bootcpu-overlay-stop-cont-wuntraced-wcontinued-pgrp-wait-nocldstop-owed-kernel-v1` | 1 | 64 processes, `signal_max=64`, 64 owed kernel-signal records, `sigaction_bytes=24`, `cld_stopped=5`, `cld_continued=6`; `stop_overlay`, `wait_untraced`, `wait_continued`, `group_wait`, `waitid_pgid`, `nowait`, `waitid_rv32_only`, `nocldstop`, `orphaned_stop_discard`, `orphan_hangup`, `same_session_continue`, `native_dfl_ign`, `init_protection`, `owed_kernel_signals` = 1; `native_handlers`, `native_masks`, `native_child_sigchld`, `broadcast`, `ptrace`, `core_dump`, `smp` = 0 |
+| `user/native_job_control_profile.hpp` (new) | `bootcpu-overlay-stop-cont-wuntraced-wcontinued-pgrp-wait-nocldstop-owed-kernel-v1` | 1 | 1,024 processes, `signal_max=64`, 1,024 owed kernel-signal records, `sigaction_bytes=24`, `cld_stopped=5`, `cld_continued=6`; `stop_overlay`, `wait_untraced`, `wait_continued`, `group_wait`, `waitid_pgid`, `nowait`, `waitid_rv32_only`, `nocldstop`, `orphaned_stop_discard`, `orphan_hangup`, `same_session_continue`, `native_dfl_ign`, `init_protection`, `owed_kernel_signals` = 1; `native_handlers`, `native_masks`, `native_child_sigchld`, `broadcast`, `ptrace`, `core_dump`, `smp` = 0 |
 
 The exporter also pins, for `native_tty_profile`, the syscall.h terminal
 defines (requests, `OK_PTS_*`, `OK_O_NOCTTY`, the new errno values,
@@ -818,7 +830,7 @@ from 80, and the paired OS consumer declares 81 and refuses 80 and 82.
 | 22 | (withdrawn) A session leader that holds the master's last descriptor gives its foreground group SIGHUP alone at exit, as Linux does: `do_exit` runs `disassociate_ctty(1)` before `exit_task_work` runs the deferred master `__fput`, so the later `pty_close` hangup finds no session. | not a deviation (S8) |
 | 23 | A zero-length read or write of a PTY slave returns 0 before the job-control check; Linux `n_tty_read` runs the check for a zero count too. | landed (S8) |
 | 24 | The boot stdio console descriptors are job-controlled like `/dev/tty`. Linux opens init's stdio from `/dev/console`, whose reads and writes skip the check (`redirected_tty_write`); here the console is the only terminal and the boot stdio are the console itself, so a shell on them has job control. Descriptors opened from `/dev/console` skip it as on Linux. | landed (S8) |
-| 25 | With secondary CPUs online, the stop becomes visible to the parent through WUNTRACED and SIGCHLD when the overlay takes effect, after file claims are released. A thread on another CPU may still run user code until the kick IPI lands and finish one already trapped syscall. A blocking call parks in an armed wait. Linux `do_signal_stop` notifies the parent only when the last thread joins the group stop, so a WUNTRACED report there means no thread still runs. | landed (merge with feat/smp-bringup) |
+| 25 | With secondary CPUs online, the stop becomes visible to the parent through WUNTRACED and SIGCHLD when the overlay takes effect, after file claims are released. A thread on another CPU may still run user code until the kick IPI lands and finish one already trapped syscall, subject to the fork rule in §9.3. A blocking call parks in an armed wait. Linux `do_signal_stop` notifies the parent only when the last thread joins the group stop, so a WUNTRACED report there means no thread still runs. | landed (merge with feat/smp-bringup) |
 
 ## Tests
 

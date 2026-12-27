@@ -196,9 +196,10 @@ on main `ddbfe45`, ABI 77):
   virtio-pci devices are absent) drive the source with nothing to poll.
 - Network: the NIC's bottom half (ObfuscationOS `feat/irq-wait-time`) posts
   the network source after `drive_events()` at bind time. A pass without a
-  post (`net::LinkPass{device = false}`) leaves the TX ledger and the RX queue
-  alone and runs only closes, TCP timers and queued segments with the TX
-  credit it holds. The first pass, before the driver binds its line, polls.
+  post (`net::LinkPass{device = false}`) skips RX. It samples TX completions
+  if a datagram backlog remains blocked. Closes, timers and queued segments
+  still run. The first pass polls even if the line is already bound. A
+  queued datagram prevents idle. TX-only recovery wakes waiters as a poll.
 - Block and RNG (ObfuscationOS): the bottom half also signals the waiting
   request, which rechecks the used ring only after its own line fired, not on
   ticks or other lines. With the line bound only the bottom half reads the
@@ -222,8 +223,9 @@ on main `ddbfe45`, ABI 77):
   wake. A console read woken by input, poll/select made ready by console
   input or socket data, a TCP wait made readable, writable or connected, and
   a UDP receive made ready by a queued datagram take the source of that
-  device's events: interrupt once it is driven, poll before. The scheduler
-  counts ready and timed-out waits by source.
+  device's events. A TX-only pass that frees a UDP FIFO place wakes a
+  blocked poll as `poll` even on a driven link. The scheduler counts ready
+  and timed-out waits by source.
 - `OK_IRQ_EVENTS scope=hardware console=D:P:S:Q input=… network=…
   wakes=thread:…,timer:…,interrupt:…,poll:…` gives, per source, driven (1/0),
   posts, served posts and polled passes.
@@ -386,8 +388,9 @@ The gaps the gate found, now closed:
   starts and posts the network source once for frames used before.
 - Explicit polling. ObfuscationOS `virtio_polling` builds polled drivers for
   comparisons. Otherwise a driver polls only without the service or when its
-  line cannot be bound, and `count_device_wait()` makes every such wait
-  visible.
+  line cannot be bound or the local CPU refuses the wait. Pass the
+  request's `DeviceCompletion` to `count_device_wait` so polling after
+  a refused line wait is visible even on a bound device.
 
 Loops that remain are not device completion: the virtio reset handshake
 rereads the status register until the device reports zero (bounded by the
@@ -400,7 +403,8 @@ reference counter, and UART transmit waits for the holding register.
 how many counter ticks after its programmed expiry the kernel observed it.
 `OK_TIMER_LATENCY scope=hardware unit=ns idle=… user=…` reports, for the
 tick that ends the idle wait and for the tick that preempts user code, the
-samples, minimum, median, 99th percentile and maximum. The histogram
+samples, minimum, median, 99th percentile and maximum from a synchronized
+copy. The histogram
 (`time::LatencyHistogram`) has eight buckets per power of two, so the
 percentiles are bucket bounds within an eighth of their value; the minimum
 and maximum are exact.
@@ -548,9 +552,10 @@ independent skeptic, found these, fixed before the merge:
   to the event that readied them.
 - Wake attribution is by readiness kind: a socket wait made ready by queued
   data is credited to the link even if the data arrived before it slept.
-- Wait and timer granularity is the 100 Hz tick; no one-shot deadline
-  programming. The measured latency is that of the tick's interrupt; a sleep
-  or interval timer still ends up to one tick late.
+- These runs measured tick interrupt latency with periodic service.
+  The [current idle wait](../modules/interrupts.md) retains the periodic
+  PIT on i386 and x86_64. The other eight profiles can arm an earlier
+  deadline. The measurements here predate that change.
 - Latency and drift are single-CPU QEMU TCG evidence on a shared host, not a
   hardware claim. x86's PIT reading is modulo one 10 ms period.
 - The wall clock follows an RTC only on aarch64, arm32, rv64 and rv32 in these

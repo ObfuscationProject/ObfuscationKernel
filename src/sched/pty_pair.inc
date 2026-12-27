@@ -169,8 +169,8 @@ Result<PreparedPtyPair> SchedulerState::prepare_pty_pair(u64 pid, u32 flags)
 
 Result<private_pty::Readiness> SchedulerState::pty_description_readiness(u16 id) const
 {
-    const auto* open = open_description(id);
-    if (!open || !open->references || open->reservation || !open->pty_endpoint)
+    const auto* open = referenced_description(id);
+    if (!open || open->reservation || !open->pty_endpoint)
     {
         return Status::bad_descriptor("description is not a retained raw PTY");
     }
@@ -235,8 +235,8 @@ bool pty_nonblocking(const OpenFileDescription& open)
 
 Result<usize> SchedulerState::read_pty_description(u16 id, std::span<std::byte> output)
 {
-    auto* open = open_description(id);
-    if (!open || !open->references || open->reservation || !open->readable || !open->pty_endpoint)
+    auto* open = referenced_description(id);
+    if (!open || open->reservation || !open->readable || !open->pty_endpoint)
     {
         return Status::bad_descriptor("description is not a readable retained raw PTY");
     }
@@ -265,8 +265,8 @@ Result<usize> SchedulerState::read_pty_description(u16 id, std::span<std::byte> 
 
 Result<usize> SchedulerState::write_pty_description(u16 id, std::span<const std::byte> input)
 {
-    auto* open = open_description(id);
-    if (!open || !open->references || open->reservation || !open->writable || !open->pty_endpoint)
+    auto* open = referenced_description(id);
+    if (!open || open->reservation || !open->writable || !open->pty_endpoint)
     {
         return Status::bad_descriptor("description is not a writable retained raw PTY");
     }
@@ -299,8 +299,8 @@ Result<SchedulerState::PreparedPtyRead> SchedulerState::prepare_pty_read(
     private_pty::ReadTimer timer
 )
 {
-    auto* open = open_description(id);
-    if (!open || !open->references || open->reservation || !open->readable || !open->pty_endpoint)
+    auto* open = referenced_description(id);
+    if (!open || open->reservation || !open->readable || !open->pty_endpoint)
     {
         return Status::bad_descriptor("description is not a readable retained raw PTY");
     }
@@ -325,8 +325,8 @@ Result<usize> SchedulerState::stage_pty_read(
     PtyReadState* blocked
 )
 {
-    auto* open = open_description(id);
-    if (!open || !open->references || open->reservation || !open->readable || !open->pty_endpoint)
+    auto* open = referenced_description(id);
+    if (!open || open->reservation || !open->readable || !open->pty_endpoint)
     {
         return Status::bad_descriptor("description is not a readable retained raw PTY");
     }
@@ -391,8 +391,8 @@ Result<SchedulerState::PtyReadState> SchedulerState::pty_read_state(
     private_pty::ReadTimer timer
 ) const
 {
-    const auto* open = open_description(id);
-    if (!open || !open->references || open->reservation || !open->readable || !open->pty_endpoint)
+    const auto* open = referenced_description(id);
+    if (!open || open->reservation || !open->readable || !open->pty_endpoint)
     {
         return Status::bad_descriptor("description is not a readable retained raw PTY");
     }
@@ -402,8 +402,8 @@ Result<SchedulerState::PtyReadState> SchedulerState::pty_read_state(
 
 Result<bool> SchedulerState::pty_write_progress(u16 id, std::byte next) const
 {
-    const auto* open = open_description(id);
-    if (!open || !open->references || open->reservation || !open->writable || !open->pty_endpoint)
+    const auto* open = referenced_description(id);
+    if (!open || open->reservation || !open->writable || !open->pty_endpoint)
     {
         return Status::bad_descriptor("description is not a writable retained raw PTY");
     }
@@ -443,8 +443,9 @@ Result<usize> SchedulerState::commit_pty_read(PreparedPtyRead& preview)
 // reference (the opener's pin) and no provider of any kind.
 namespace
 {
-bool pty_bindable(const OpenFileDescription* open)
+bool pty_bindable(const OpenFileDescription* open, OfdTableLock& lock)
 {
+    const OfdGuard table(lock);
     return open && open->used && !open->reservation && open->references == 1 && !open->unix_queue_references
            && !open->pty_endpoint && !open->node && !open->console && !open->input_console && !open->native_udp_handle
            && !open->native_tcp_handle && !open->native_shared_file && !open->unix_endpoint
@@ -465,7 +466,7 @@ Result<private_pty::Handle> SchedulerState::bind_pty_multiplexer(u16 id, u32 uid
         return Status::denied("scheduler shutdown admission is closed");
     }
     auto* open = open_description(id);
-    if (!pty_bindable(open))
+    if (!pty_bindable(open, ofd_table_))
     {
         return Status::invalid_argument("PTY open needs a fresh provider-free description");
     }
@@ -495,7 +496,7 @@ Status SchedulerState::bind_pty_slave(u16 id, private_pty::Handle slave)
         return Status::denied("scheduler shutdown admission is closed");
     }
     auto* open = open_description(id);
-    if (!pty_bindable(open))
+    if (!pty_bindable(open, ofd_table_))
     {
         return Status::invalid_argument("PTY open needs a fresh provider-free description");
     }

@@ -2180,8 +2180,22 @@ i64 exec_image(
             {
                 syscall_origins.revoke_lease(old_owners[i].handle, old_owners[i].owner);
             }
+#ifdef OK_PRIVATE_POLL_MASK
+            // The caller's directed queue belongs to its old lease.
+            private_signal_exec_pending(*process, pending_before_exec, altstack_before_exec);
+            if (!runtime_failure)
+                return Status::fault("failed to transfer exec signal state");
+            for (usize index = 0; index < old_owner_count; ++index)
+            {
+                if (old_owners[index].handle != process->leader().entry_stack)
+                {
+                    private_signal_thread_retire(pid, old_owners[index].owner.tid, old_owners[index].handle);
+                }
+            }
+#endif
             retirement.consume(kernel, *process);
             static_cast<void>(kernel.scheduler().close_on_exec_descriptors(process->resources()));
+            cancel_poll(kernel, pid);
             return status;
         }
     );
@@ -2207,7 +2221,6 @@ i64 exec_image(
         complete = false;
         return 0;
     }
-    cancel_poll(kernel, pid);
     if (!runtime_failure)
     {
         static_cast<void>(image.value().retain_for_diagnosis());
@@ -2215,11 +2228,20 @@ i64 exec_image(
         complete = false;
         return 0;
     }
+    std::array<char, sched::max_command_line> command_line;
     if (auto status = retire_then_install(
             process->resources(),
             image.value(),
             previous_image_retirement.value(),
-            [&] { return install(*process, image.value(), inherited_mask, inherited_affinity); }
+            [&]
+            {
+                auto status = install(*process, image.value(), inherited_mask, inherited_affinity);
+                if (status)
+                {
+                    process->set_command(command.view(), arguments.command_line(command_line));
+                }
+                return status;
+            }
         );
         !status)
     {
@@ -2228,20 +2250,11 @@ i64 exec_image(
         complete = false;
         return 0;
     }
-    std::array<char, sched::max_command_line> command_line;
-    process->set_command(command.view(), arguments.command_line(command_line));
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
-    private_signal_exec(kernel, *process, pending_before_exec, altstack_before_exec);
+    private_signal_exec_commit(kernel, *process);
     private_jobctl_exec(kernel, *process, personality_before_exec);
-    for (usize index = 0; index < old_owner_count; ++index)
-    {
-        if (old_owners[index].handle != process->leader().entry_stack)
-        {
-            private_signal_thread_retire(pid, old_owners[index].owner.tid, old_owners[index].handle);
-        }
-    }
 #endif
     complete = false; // The new image has its own entry register state.
     return 0;

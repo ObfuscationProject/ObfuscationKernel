@@ -33,5 +33,14 @@ Status commit_native_shutdown(Kernel&, ShutdownTicket);
 Result<u32> prepare_native_power(Kernel&, u32 action);
 Status commit_native_power(Kernel&, u32 token);
 bool native_shutdown_pending();
+bool native_shutdown_abandoned();
+
+struct ShutdownLoss
+{
+    usize frames{}, stages{};
+};
+
+ShutdownLoss native_shutdown_loss();
+SystemPowerAction consume_failed_shutdown(const NativeShutdownBoundary&);
 Result<SystemPowerAction> advance_native_shutdown(Kernel&, const NativeShutdownBoundary&);
 } // namespace ok

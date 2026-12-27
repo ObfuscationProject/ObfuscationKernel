@@ -190,7 +190,9 @@ struct Fixture
         }
         if (interface)
         {
-            CHECK(nic.tick(0) && nic.tick(1000));
+            CHECK(nic.tick(0) && nic.control());
+            nic.pop_control();
+            CHECK(nic.tick(1000));
             while (nic.control())
             {
                 nic.pop_control();

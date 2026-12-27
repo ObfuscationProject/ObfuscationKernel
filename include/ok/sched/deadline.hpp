@@ -88,7 +88,7 @@ private:
 template <usize Keys>
 class DeadlineHeap
 {
-    static_assert(Keys != 0 && Keys < 0xffff, "keys and positions are u16");
+    static_assert(Keys != 0 && Keys < ~u32{}, "keys and positions are u32");
 
 public:
     static constexpr u64 never = ~u64{0};
@@ -108,12 +108,12 @@ public:
         return count_ == 0;
     }
 
-    [[nodiscard]] bool contains(u16 key) const
+    [[nodiscard]] bool contains(u32 key) const
     {
         return key < Keys && pos_[key] != 0;
     }
 
-    [[nodiscard]] u64 when(u16 key) const
+    [[nodiscard]] u64 when(u32 key) const
     {
         return contains(key) ? due_[key] : never;
     }
@@ -124,7 +124,7 @@ public:
     }
 
     // Inserts `key` at `deadline`, or moves it there.
-    bool set(u16 key, u64 deadline)
+    bool set(u32 key, u64 deadline)
     {
         if (key >= Keys)
         {
@@ -133,7 +133,7 @@ public:
         if (pos_[key] == 0)
         {
             heap_[count_] = key;
-            pos_[key] = static_cast<u16>(++count_);
+            pos_[key] = static_cast<u32>(++count_);
             due_[key] = deadline;
             up(count_ - 1);
             return true;
@@ -152,7 +152,7 @@ public:
         return true;
     }
 
-    bool remove(u16 key)
+    bool remove(u32 key)
     {
         if (!contains(key))
         {
@@ -173,13 +173,13 @@ public:
     }
 
     // The earliest key whose deadline is at or before `now`, removed.
-    std::optional<u16> pop_due(u64 now)
+    std::optional<u32> pop_due(u64 now)
     {
         if (!count_ || due_[heap_[0]] > now)
         {
             return std::nullopt;
         }
-        const u16 key = heap_[0];
+        const u32 key = heap_[0];
         remove(key);
         return key;
     }
@@ -214,15 +214,15 @@ public:
     }
 
 private:
-    void place(usize at, u16 key)
+    void place(usize at, u32 key)
     {
         heap_[at] = key;
-        pos_[key] = static_cast<u16>(at + 1);
+        pos_[key] = static_cast<u32>(at + 1);
     }
 
     usize up(usize at)
     {
-        const u16 key = heap_[at];
+        const u32 key = heap_[at];
         while (at != 0)
         {
             const usize parent = (at - 1) / 2;
@@ -239,7 +239,7 @@ private:
 
     void down(usize at)
     {
-        const u16 key = heap_[at];
+        const u32 key = heap_[at];
         for (;;)
         {
             const usize left = 2 * at + 1;
@@ -263,8 +263,8 @@ private:
     }
 
     std::array<u64, Keys> due_{};
-    std::array<u16, Keys> heap_{};
-    std::array<u16, Keys> pos_{};
+    std::array<u32, Keys> heap_{};
+    std::array<u32, Keys> pos_{};
     usize count_{};
 };
 } // namespace ok::sched

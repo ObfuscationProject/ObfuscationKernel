@@ -121,6 +121,28 @@ void mixed_clients()
         }
     ));
     assert(rcu_state.active() && !(rcu_state.local().passes & RcuCpu::sampled));
+    // CPU 0 has passed its last pending check. No timer advances it.
+    {
+        static unsigned calls{};
+        RcuHead head{};
+        const ScopedHostedCpu boot(0);
+        return_work[0].begin();
+        sched::idle_window.begin();
+        assert(!sched::kernel_tasks_pending() && sched::kernel_timer_deadline() == ~u64{0});
+        assert(rcu_enter(RcuMode::idle));
+        {
+            const ScopedHostedCpu producer(1);
+            call_rcu(head, [](RcuHead*) { ++calls; });
+            assert(!sched::idle_window.valid() && return_work[0].pending());
+            assert(!rcu.poll_grace_period());
+            rcu_report();
+            assert(rcu.poll_grace_period());
+        }
+        assert(!calls && sched::kernel_tasks_pending());
+        rcu_resume();
+        sched::idle_window.end();
+        assert(sched::run_kernel_tasks() && calls == 1 && !sched::kernel_tasks_pending());
+    }
     sched::set_task_owner_generation(0, 1);
     int data = 42;
     std::atomic<int*> root{&data};
@@ -231,7 +253,18 @@ void submissions()
     DelayedWork work{};
     work.work.function = [](WorkItem*) { assert(false); };
     sched::set_task_owner_generation(5, 52);
+    auto& live = loader.modules_[5];
+    live.state = NativeModuleState::live;
+    live.generation = 52;
+    return_work[0].begin();
+    sched::idle_window.begin();
     assert(native_module_queue_delayed_work({5, 52}, &queue, work, 10));
+    assert(return_work[0].pending() && !sched::idle_window.valid() && sched::kernel_timer_deadline() == 10);
+    sched::idle_window.end();
+    // The timer still has to use the queue, which stays open and allocated.
+    assert(native_module_workqueue_destroy({5, 52}, &queue).code() == StatusCode::busy);
+    assert(native_module_mod_delayed_work({5, 52}, &queue, work, 10));
+    live.state = NativeModuleState::empty;
     sched::set_task_owner_generation(5, 0);
     assert(!native_module_mod_delayed_work({5, 52}, &queue, work, 20));
     assert(work.timer.deadline == 10 && !sched::kernel_tasks_clean(5));
@@ -243,8 +276,39 @@ void submissions()
     assert(sched::kernel_tasks_clean(5));
     native_module_timer_arm({5, 53}, timer, 10);
     assert(native_module_timer_cancel(timer));
+    // Destroying a queue waits for a call that found it before.
+    live.state = NativeModuleState::live;
+    live.generation = 53;
+    std::atomic<bool> pinned{}, released{};
+    std::thread user(
+        [&]
+        {
+            ScopedHostedCpu here(1);
+            const QueueUse use(&queue);
+            assert(use);
+            pinned = true;
+            while (true)
+            {
+                RegistryLock::Guard guard(registry_lock);
+                if (!known_queue(&queue))
+                {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            released = true;
+        }
+    );
+    while (!pinned)
+    {
+        std::this_thread::yield();
+    }
+    // This queue lives on the stack, so only the last step fails.
+    assert(!native_module_workqueue_destroy({5, 53}, &queue) && released && queue.stopping && !queues[0]);
+    user.join();
+    assert(!native_module_queue_work(&queue, work.work));
+    live.state = NativeModuleState::empty;
     sched::set_task_owner_generation(5, 0);
-    queues[0] = nullptr;
 
     alignas(16) u8 stack[4096]{};
     KernelTask task{};

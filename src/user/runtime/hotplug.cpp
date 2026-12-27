@@ -219,13 +219,6 @@ i64 sched_affinity_set(Kernel& kernel, sched::ProcessId pid, u64 target, u64 len
     {
         return error(status);
     }
-    // A target running outside its new mask leaves its CPU now.
-    const auto on = thread->on_cpu;
-    if (on < smp::max_cpus && on != smp::current_cpu()
-        && (kernel.scheduler().effective_affinity(*process, *thread) & (1u << on)) == 0)
-    {
-        smp::send_ipi(on, smp::ipi_kick);
-    }
     return 0;
 }
 

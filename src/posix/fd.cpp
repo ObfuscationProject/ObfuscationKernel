@@ -432,23 +432,19 @@ Result<Fd> PosixService::openat_limited(
     }
 
     FileDescriptor entry{};
-    entry.references = 1;
-    entry.used = true;
     entry.readable = is_readable(flags);
     entry.writable = is_writable(flags);
     entry.large_file = max_regular_size > 0x7fff'ffffu;
     entry.flags = flags & ~(o_CLOEXEC | o_NOCTTY);
-    // Append changes each write's destination, never the initial read position.
-    // write() obtains the current EOF immediately before every append write.
-    entry.offset = 0;
     entry.node = node;
     entry.mount_id = mount_id;
     entry.control = control; // A cpu_online write goes to the hotplug service.
-    entry.module_file = module_file;
     // Diagnostic only: identity is carried by the retained node and mount.
     static_cast<void>(entry.path.assign(path));
-    entry.slot_id = description.value();
-    *reserved = entry;
+    if (auto status = scheduler_->finish_file_description(description.value(), entry); !status)
+    {
+        return status;
+    }
     const auto number = fd.fd();
     if (truncating && deferred)
     {
@@ -852,8 +848,8 @@ Result<DescriptorReadiness> PosixService::ready_events(Fd fd, ReadyEvents reques
     {
         return Status::not_initialized("POSIX service not initialized");
     }
-    const auto* slot = resources().files.entry(fd);
-    return ready_description(slot && slot->used ? slot->description : sched::invalid_description, requested);
+    const auto pinned = pin(fd);
+    return ready_description(pinned ? pinned.id() : sched::invalid_description, requested);
 }
 
 Result<DescriptorReadiness> PosixService::ready_description(u16 id, ReadyEvents requested) const

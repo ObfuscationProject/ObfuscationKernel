@@ -1,10 +1,8 @@
 # Shutdown coordinator candidate
 
-This editable successor connects the bounded mechanism to the native runtime,
-original OS storage owner and an x86_64 terminal halt backend. It has no power
-UAPI or service-control command yet. Its internal adapters require guest clean
-halt and restart qualification before promotion. Installed SDKs remain unchanged.
-Every complete M0-M12 gate remains open.
+The native power UAPI connects the original PID 1, distribution storage
+owner and platform terminal backend. Guest shutdown and restart still
+require qualification with the matching distribution SDK.
 
 `ShutdownCoordinator<Services>` uses static dispatch and fixed storage. Its
 adapter is a trusted Kernel runtime owner and must outlive the coordinator. The
@@ -16,12 +14,18 @@ through UAPI. Incarnations must not repeat while any ticket can exist, including
 reconstruction at the same address. Tickets bind this identity, coordinator,
 generation and immutable action. No reset or cancellation reopens a lifetime.
 
+PID 1 may run on any CPU. PREPARE and COMMIT validation execute there
+under the BKL. Capability callbacks must avoid boot-local state. The
+network gate covers extension and native module probes. Storage and
+entropy snapshots need their own gates. Only CPU 0 advances shutdown.
+
 PREPARE performs read-only capability and exact-owner admission before services
 retire. Unsupported preflight returns to idle without publishing an action. A
 repeat PREPARE for the prepared action returns the same ticket; conflicts fail.
-COMMIT reauthenticates the caller and checks actual service/child quiescence
-through the adapter, then only queues work. Repeated queued COMMIT acknowledges
-the same ticket without executing callbacks again.
+COMMIT reauthenticates the caller, checks service and child quiescence and
+queues cleanup under the BKL. The ownership report may take the signal gate,
+so validation finishes before COMMIT takes the network gate to close admission.
+Repeated queued COMMIT acknowledges the same ticket without executing callbacks again.
 
 The outer boot loop must observe the queued latch before network, GUI, module
 supervision or native dispatch. `check_outer_boundary` must prove that the entire
@@ -31,33 +35,51 @@ caller references remain live. A noncopyable `NativeShutdownBoundary` can only
 be minted in the actual desktop loop. The loop checks before polling and again
 immediately after the entire native step returns, before input or GUI work.
 
+COMMIT publishes pending under the network service gate. A poll already
+inside finishes first. The committing CPU drains accepted frames under
+that gate with a finite TX-only budget. It then posts CPU 0's return word
+and sends one device IPI if remote. An acknowledged retry does neither.
+See [network shutdown](../modules/network.md) for loss counters. A clean
+marker attests storage retirement and does not guarantee datagram delivery.
+The next poll refuses under that gate. The loop
+checks pending again at storage housekeeping and kernel task admission.
+The boot CPU finishes any admitted work before reaching the boundary.
+
 At the committed outer boundary, once native steps have left, the native
 adapter stops periodic storage housekeeping and drains its checkpoint
 through the filesystem before the driver's second preflight. The driver's
 request deadline bounds the wait; the kernel adds no limit of its own. A drain
-error fails the boundary and prevents seal and dispatch.
+error fails the boundary and prevents sealing. CPU 0 still dispatches the
+committed action once with `clean=0`.
 An uncommitted reservation or refused request leaves housekeeping active.
 
 Advancement then revalidates capabilities, closes admission,
 stops producers, retires native owners, drains scheduler/VFS resources and seals
 storage, in that order. Each callback must be bounded and consume its owners at
 most once. Any advancement failure records its exact phase and first status,
-holds ordinary work and permanently suppresses power. No later request retries
-cleanup. Action consumption rechecks the outer boundary and succeeds once.
+counts that stage and its dependent stages as abandoned, skips unsafe
+cleanup and dispatches the committed action once with clean=0. No later
+request retries cleanup. A refused request has no terminal action. Action consumption rechecks the outer boundary and succeeds once.
 `ready_action()` is diagnostic readiness, not evidence of platform execution.
 No coordinator operation calls debug-exit, halt, reboot or poweroff.
 
 The legacy `Kernel::request_power_action` now rejects invalid enum values and
 returns unsupported for every valid action. The desktop loop has no enum-to-
 platform consumer. Diagnostic boot/test/runtime-failure exits remain separate.
-The typed internal handoff consumes the coordinator action once. The currently
-supported x86_64 halt disables interrupts and permanently holds with `cli; hlt`.
-HALT holds the CPU on every profile; REBOOT and POWEROFF use the platform
+The typed internal handoff consumes the coordinator action once. HALT holds the CPU on every profile. REBOOT and POWEROFF use the platform
 control discovered at boot on all ten (`docs/modules/platform-power.md`) and
 are refused at PREPARE where discovery found none. Debug-exit is never a
 clean platform action.
 
 ## Mount admission
+
+A distribution must override all three KernelExtension storage methods.
+The standalone kernel has no extension and refuses PREPARE.
+The capability hook checks stable boot ownership,
+durable-root support and transport capabilities while writes continue.
+Use the filesystem and block request gates for any mutable snapshots.
+Leave namespace and queue idleness to the full preflight after the step
+drain, which must repeat the ownership and capability checks.
 
 `VirtualFileSystem::preflight_owned_mounts` compares the complete attached mount
 inventory against exact issued handles, paths, provider/RAM kinds and covered
@@ -75,11 +97,25 @@ and must remain sticky. Persistent sync alone does not clear recovery state.
 The block transport stays usable until the seal's final checked FLUSH, then
 closes request admission and performs a checked one-shot reset. Static DMA
 storage remains retained even after a failed reset. Entropy is revoked and its
-original singleton reset during producer retirement. Kernel network work in
-flight (the link poller's pass, datagrams still queued for the NIC, TCP owners,
-a retired link) and undeclared GUI/module/driver owners refuse before
-quiescence; a configured link with idle or closed UDP sockets does not, and the
-extension answers for its NIC (`docs/modules/network.md`). The
+original singleton reset during producer retirement.
+The distribution must implement capability, transmit idle, final preflight
+and producer stop. Missing overrides leave the extension abstract.
+Exercise both storage and extension hooks together with
+live requests and again after they drain. Check the producer inventory and original entropy source without
+requiring an idle RNG. The network gate protects the NIC only. Use the RNG
+request gate for any mutable entropy state. Repeat the checks and require
+idle queues in `shutdown_preflight` after the native step drain. Only NIC
+transmissions the drain gave up may remain, until the stop's checked reset.
+
+The native loader checks every live owner separately from built-in modules.
+Its final check freezes device publication and references. After IRQ retirement
+a failed one-shot module stop blocks storage seal, including for a seat device
+whose lease has already ended. See `docs/modules/native-module-loader.md`.
+
+An active link pass, TCP owners, a retired link and undeclared GUI,
+module or driver owners refuse shutdown before quiescence. A configured
+link can have idle or closed UDP sockets and queued datagrams at PREPARE.
+The extension answers for its NIC (`docs/modules/network.md`). The
 initial product admission also requires application windows to be closed; their
 modeled user process records do not establish a native service quiescence proof.
 
@@ -91,6 +127,8 @@ snapshot alone grants neither proof.
 
 ## Validation scope
 
+The hosted desktop loop checks the earliest timer and network deadline,
+immediate retry for a blocked FIFO, and a remote COMMIT during idle admission.
 The hosted coordinator model includes identity/credential refusals, foreign and
 stale tickets, reconstruction at the same address, unsupported preflight,
 commit enqueue/idempotence, callback reentrancy, exact ordering and every failure
@@ -114,8 +152,14 @@ disk, synchronized halt, reboot, poweroff, physical execution or SMP behavior.
 The runtime binds the original init only after successful startup, with a
 nonrepeating boot lifetime identity. The caller is resolved from the canonical
 running PCB/TCB; native personality, original leader, one live thread and all six
-root IDs are checked again. COMMIT queues only after child quiescence. The
-adapter rechecks that quiescence at the outer boundary before closing admission.
+root IDs are checked again. PREPARE checks the caller's entry and the
+platform, producer and storage capabilities while services may still execute.
+COMMIT checks for reaped children and departed groups before checking for
+a remaining display seat lease and inspecting backend frames, quarantine and
+continuation ownership. The adapter rechecks that quiescence at the outer
+boundary before closing admission. A seat lease must be released even when
+PID 1 owns it. Producer verification checks the rescue console descriptor
+after native retirement and again before sealing storage.
 
 Native retirement runs the real `finish` path for the original init; it does not
 substitute record deletion. Its report covers backend address-space tables,
@@ -146,6 +190,28 @@ explicitly sets it.
 
 Kernel service entries and module/driver/scheduler admission are closed once.
 Cleanup can release owners but cannot restart supervision or issue new scheduling,
-process/thread creation or descriptor acquisition. This contract assumes current
-serialized boot-CPU execution; topology records are not AP execution evidence.
-Any later hardware SMP producer needs an independently qualified stop protocol.
+process/thread creation or descriptor acquisition. After COMMIT, secondary
+passes skip IRQ drains and runtime entry. A step already admitted checks
+the latch again after picking a thread. It vacates the CPU slot before
+resuming a syscall or entering user mode if COMMIT requeued the leader.
+CPU 0 closes step admission and
+allows up to two seconds or one million rounds for active steps to leave. A successful scan remains
+valid for that CPU because admission never reopens. A late remote guard
+cannot pass the close check. Later boundary and retirement checks still
+test the caller's guard and all active entries.
+CPU 0 waits for a park acknowledgement
+from each started secondary through the hotplug backend before closing local
+interrupt delivery. A timeout or missing acknowledgement fails shutdown before
+producer reset. On failure the boot CPU publishes abandonment and wakes
+secondary loops to park without another wait. Shutdown diagnostics stop
+waiting for a stalled UART after a bounded number of register reads.
+With IRQ drains and device waits closed, the block driver must
+poll completions through the seal's final FLUSH. Hosted checks of the pending
+flag and drain refusal do not exercise controller delivery or secondary park.
+
+The ARM and RISC-V virt boards and LoongArch own rescue Virtio input
+queues outside the module loader. Both probes require reset registers for
+live queues. After IRQ retirement CPU 0 writes zero to each transport
+status and requires zero readback within 65536 samples per device. Both
+resets run even if the first fails. Failure retains the static queues and
+prevents producer certification and a clean storage seal.

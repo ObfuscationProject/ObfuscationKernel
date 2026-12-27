@@ -11,8 +11,8 @@ struct WaitTicket
     u64 thread{};
     u64 generation{};
     // The waiter's TCB slot (ThreadHandle::index), so a completion finds it
-    // without a search; 0xffff for a registration outside the scheduler.
-    u16 index{0xffff};
+    // without a search; all ones for a registration outside the scheduler.
+    u32 index{~u32{}};
 
     [[nodiscard]] constexpr bool operator==(const WaitTicket&) const = default;
 };
@@ -27,8 +27,7 @@ enum class WaitCompletion : u8
 };
 
 // What made a wait ready: another thread's state change, a deadline, a device
-// event the kernel served after its interrupt, or one it found by polling a
-// source that has no bound interrupt line.
+// event served after a post, or progress found by polling.
 enum class WakeSource : u8
 {
     thread,
@@ -47,7 +46,7 @@ inline constexpr usize wake_source_count = 4;
 class WaitRegistration final
 {
 public:
-    Result<WaitTicket> arm(u64 owner, u64 thread, u16 index = 0xffff)
+    Result<WaitTicket> arm(u64 owner, u64 thread, u32 index = ~u32{})
     {
         if (owner == 0 || thread == 0)
         {

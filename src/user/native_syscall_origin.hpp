@@ -47,7 +47,7 @@ public:
     using Space = arch::execution::AddressSpace;
     using Pool = memory::KernelEntryStackPool;
     using Handle = memory::KernelEntryStackHandle;
-    static constexpr usize capacity = Pool::capacity;
+    static constexpr usize capacity = memory::LeaseTable<u8>{}.size();
 
     struct Identity
     {
@@ -415,6 +415,12 @@ public:
         Identity identity_{};
     };
 
+    // A fork interrupted before child creation has no wait ticket.
+    struct ForkBinding
+    {
+        [[nodiscard]] constexpr bool operator==(const ForkBinding&) const = default;
+    };
+
     struct PipeBinding
     {
         memory::ObjectHandle object{};
@@ -550,7 +556,7 @@ public:
         std::same_as<Binding, PipeBinding> || std::same_as<Binding, PipeWriteBinding>
         || std::same_as<Binding, FutexBinding> || std::same_as<Binding, ChildBinding>
         || std::same_as<Binding, TcpBinding> || std::same_as<Binding, LinuxUdpReceiveBinding>
-        || terminal_binding<Binding>;
+        || terminal_binding<Binding> || std::same_as<Binding, ForkBinding>;
 
     template <typename Binding>
     requires supported_binding<Binding>
@@ -1130,7 +1136,10 @@ public:
     }
 
     template <typename Binding>
-    requires(supported_binding<Binding> && !std::same_as<Binding, LinuxUdpReceiveBinding>)
+    requires(
+        supported_binding<Binding> && !std::same_as<Binding, LinuxUdpReceiveBinding>
+        && !std::same_as<Binding, ForkBinding>
+    )
     bool bind(const Identity& identity, const Frame& frame, const Binding& binding)
     {
         auto* record = resolve(identity);
@@ -1292,6 +1301,13 @@ public:
         record->terminal = terminal_tag<Binding>();
         record->bound = true;
         return true;
+    }
+
+    [[nodiscard]] bool validate_bound(const Identity& identity, const Frame& frame, ForkBinding) const
+    {
+        const auto* record = resolve(identity);
+        return record && !record->bound && record->family == Adapter::Family::fork_process
+               && same_frame(record->frame, frame);
     }
 
     // Timed FUTEX_WAIT owns a captured continuation but cannot acquire a caught
@@ -1672,10 +1688,55 @@ public:
         return true;
     }
 
+    // Only the frozen trap can carry unclaimed copy authority across a pick.
+    [[nodiscard]] bool resume_deferred_socket(
+        const sched::ProcessControlBlock& process,
+        const sched::ThreadControlBlock& thread
+    )
+    {
+        auto* record = owned(thread);
+        if (!thread.syscall_deferred || !thread.syscall_pending || !thread.native_active || !record || !record->live
+            || record->bound || !record->scheduler
+            || (record->kind != Kind::tcp_immediate && record->kind != Kind::linux_udp_immediate))
+        {
+            return false;
+        }
+        const bool tcp = record->kind == Kind::tcp_immediate;
+        const auto personality =
+            tcp && !record->tcp_linux ? sched::UserPersonality::native : sched::UserPersonality::linux;
+        const auto& identity = record->identity;
+        auto& scheduler = *record->scheduler;
+        const auto epoch = pool_->inactive_epoch(identity.lease, {identity.pid, identity.tid});
+        if (!identity.image || !identity.capture || !identity.epoch || !epoch || epoch.value() != identity.epoch
+            || scheduler.find(identity.pid) != &process || scheduler.find_thread(identity.pid, identity.tid) != &thread
+            || scheduler.current_thread() != &thread || scheduler.current_pid() != identity.pid || process.departed()
+            || process.resources().personality != personality
+            || !same_space(process.resources().native_space, identity.space)
+            || !same_frame(thread.native_frame, record->frame))
+        {
+            return false;
+        }
+        const auto wait = scheduler.wait_snapshot(process, thread);
+        if (wait.state != sched::ProcessState::running || wait.active
+            || wait.ticket != (tcp ? record->tcp_wait : record->linux_udp_wait))
+        {
+            return false;
+        }
+        auto& dispatch = tcp ? record->tcp_dispatch : record->linux_udp_dispatch;
+        dispatch = thread.dispatch_count;
+        return true;
+    }
+
     [[nodiscard]] bool has_tcp_immediate(const sched::ThreadControlBlock& thread) const
     {
         const auto* record = owned(thread);
         return record && record->live && !record->bound && record->kind == Kind::tcp_immediate;
+    }
+
+    [[nodiscard]] bool has_linux_udp_immediate(const sched::ThreadControlBlock& thread) const
+    {
+        const auto* record = owned(thread);
+        return record && record->live && !record->bound && record->kind == Kind::linux_udp_immediate;
     }
 
     [[nodiscard]] Result<LinuxUdpImmediateCapture> linux_udp_immediate_capture(
@@ -1972,6 +2033,12 @@ public:
         return a.root == b.root && a.slot == b.slot && a.generation == b.generation;
     }
 
+    void fields(auto&& visit)
+    {
+        visit(records_);
+        legacy_capture_.fields(visit);
+    }
+
 private:
     // Bytes of a socketcall's argument array that observe() reads.
     static constexpr usize socketcall_head = 8;
@@ -2181,6 +2248,10 @@ private:
         else if constexpr (std::same_as<Binding, FutexBinding>)
         {
             return Adapter::Family::futex_wait;
+        }
+        else if constexpr (std::same_as<Binding, ForkBinding>)
+        {
+            return Adapter::Family::fork_process;
         }
         else if constexpr (std::same_as<Binding, LinuxUdpReceiveBinding>)
         {
@@ -2470,9 +2541,8 @@ private:
 
     [[nodiscard]] static bool pure_linux_udp(const sched::OpenFileDescription* description, u32 endpoint)
     {
-        return description && description->references && description->readable && endpoint
-               && description->native_udp_handle == endpoint && !description->native_tcp_handle
-               && !description->native_shared_file && !description->unix_endpoint
+        return description && description->readable && endpoint && description->native_udp_handle == endpoint
+               && !description->native_tcp_handle && !description->native_shared_file && !description->unix_endpoint
                && description->unix_write_pipe == sched::invalid_description && !description->node
                && description->pipe == sched::invalid_description && !description->console
                && !description->input_console;
@@ -2502,7 +2572,7 @@ private:
             || !same_space(process->resources().native_space, identity.space)
             || !same_frame(thread->native_frame, record.frame)
             || !pure_linux_udp(
-                record.scheduler->open_description(record.linux_udp_receive_binding.description),
+                record.scheduler->referenced_description(record.linux_udp_receive_binding.description),
                 record.linux_udp_receive_binding.endpoint
             ))
         {
@@ -2689,9 +2759,9 @@ private:
         NativeUdpWaitState state
     )
     {
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
-        if (!description || !description->references || !description->readable
-            || description->native_udp_handle != binding.endpoint)
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
+        if (!description || !description->readable || description->native_udp_handle != binding.endpoint)
         {
             return false;
         }
@@ -2734,7 +2804,8 @@ private:
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
         if (!thread || !thread->syscall_pending || !description || !description->readable
             || description->pipe != binding.pipe)
         {
@@ -2755,7 +2826,8 @@ private:
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
         if (!thread || !thread->syscall_pending || !description || !description->writable
             || (description->unix_write_pipe != sched::invalid_description ? description->unix_write_pipe
                                                                            : description->pipe)
@@ -2826,9 +2898,9 @@ private:
         constexpr bool writing = std::same_as<Binding, PtyWriteBinding>;
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
-        if (!thread || !thread->syscall_pending || !description || !description->references
-            || description->pty_endpoint != binding.endpoint
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
+        if (!thread || !thread->syscall_pending || !description || description->pty_endpoint != binding.endpoint
             || !(writing ? description->writable : description->readable))
         {
             return false;
@@ -3139,7 +3211,7 @@ private:
 #endif
     Pool* pool_{};
     BackendCapture legacy_capture_;
-    std::array<Record, capacity> records_{};
+    memory::LeaseTable<Record> records_{};
     // Per-CPU tagged sequences (spec 4.14): the running CPU stages and
     // observes its own thread's records, so no CPU writes another's counter.
     smp::PerCpuSequence image_sequence_{}, capture_sequence_{};

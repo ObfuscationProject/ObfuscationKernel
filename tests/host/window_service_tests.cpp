@@ -159,6 +159,11 @@ NativeModuleLoader& native_module_loader()
     return loader;
 }
 
+Status display::settle_rescue_console(bool)
+{
+    return {};
+}
+
 display::Seat& display::seat()
 {
     static display::Seat seat;
@@ -2869,7 +2874,7 @@ public:
         return (1U << OK_INPUT_TYPE_KEY) | (1U << OK_INPUT_TYPE_REL);
     }
 
-    usize poll(std::span<display::InputRecord> events) override
+    usize poll(std::span<display::InputSample> events) override
     {
         if (std::exchange(lost, false))
         {
@@ -2878,7 +2883,10 @@ public:
             return 0;
         }
         const usize count = std::min(events.size(), pending.size());
-        std::copy_n(pending.begin(), count, events.begin());
+        for (usize i = 0; i < count; ++i)
+        {
+            events[i] = {pending[i], display::InputOrigin::poll};
+        }
         pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(count));
         return count;
     }

@@ -9,6 +9,24 @@
 namespace ok::time
 {
 
+// Round future durations up. Splitting both operands keeps the fractional
+// product below 10^18 even on profiles without wide integer arithmetic.
+inline Result<u64> duration_ticks(u64 ns, u64 hz)
+{
+    constexpr u64 unit = nanoseconds_per_second, limit = ~u64{0};
+    if (!hz)
+    {
+        return Status::invalid_argument("timer frequency unknown");
+    }
+    const u64 seconds = ns / unit, rem = ns % unit;
+    const u64 fraction = rem * (hz / unit) + (rem * (hz % unit) + unit - 1) / unit;
+    if (seconds > (limit - fraction) / hz)
+    {
+        return Status::overflow("deadline exceeds counter range");
+    }
+    return seconds * hz + fraction;
+}
+
 // A free-running counter with a known frequency. Each architecture supplies
 // one (TSC/HPET, CNTVCT, rdtime, stable counter, CP0 Count, timebase) as a
 // static backend; the calibrated clock is instantiated over it. Monotonic time
@@ -107,15 +125,17 @@ public:
         {
             return Status{StatusCode::not_initialized, "calibrated clock not initialised"};
         }
-        const u64 hz = source_.frequency_hz();
-        const u64 seconds = relative_ns / nanoseconds_per_second;
-        const u64 rem = relative_ns % nanoseconds_per_second;
-        if (hz != 0 && seconds > (~u64{0}) / hz)
+        const auto ticks = duration_ticks(relative_ns, source_.frequency_hz());
+        if (!ticks)
         {
-            return Status{StatusCode::overflow, "deadline exceeds counter range"};
+            return ticks.status();
         }
-        const u64 ticks = seconds * hz + (rem * hz) / nanoseconds_per_second;
-        return source_.counter() + ticks;
+        const u64 base = source_.counter();
+        if (ticks.value() > ~u64{0} - base)
+        {
+            return Status::overflow("deadline wraps counter");
+        }
+        return base + ticks.value();
     }
 
     [[nodiscard]] bool initialized() const

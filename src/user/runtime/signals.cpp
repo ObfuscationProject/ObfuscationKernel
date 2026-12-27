@@ -20,7 +20,7 @@ static_assert(PrivateSignalCode::code_bytes <= hw::page_size);
 #endif
 #ifdef OK_PRIVATE_MIPS_O32_SIGNAL
 namespace private_mips_backend = hw::mips_o32_private;
-std::array<PrivateMipsReadiness, memory::KernelEntryStackPool::capacity> private_mips_states{};
+memory::LeaseTable<PrivateMipsReadiness> private_mips_states{};
 
 namespace
 {
@@ -109,7 +109,7 @@ void private_mips_revoke(const sched::ThreadControlBlock& thread)
 }
 #endif
 #ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
-std::array<PrivateN64State, memory::KernelEntryStackPool::capacity> private_n64_states{};
+memory::LeaseTable<PrivateN64State> private_n64_states{};
 
 PrivateN64Readiness::Identity private_n64_identity(
     const sched::ProcessControlBlock& process,
@@ -284,7 +284,7 @@ Status private_n64_completion(const sched::ProcessControlBlock& process, const h
 
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
-std::array<PrivatePpcState, memory::KernelEntryStackPool::capacity> private_ppc_states{};
+memory::LeaseTable<PrivatePpcState> private_ppc_states{};
 
 PrivatePpcReadiness::Identity private_ppc_identity(
     const sched::ProcessControlBlock& process,
@@ -788,9 +788,9 @@ bool private_signal_decode(const hw::UserFrame& current, Read&& read, PrivateSig
 }
 #endif
 using PrivateSignalView = SignalPendingView<PrivateSignalQueue, PrivateProcessQueue>;
-std::array<PrivateSignalActions, sched::max_processes> private_signal_actions{};
-std::array<PrivateSignalQueue, memory::KernelEntryStackPool::capacity> private_signal_queues{};
-std::array<sched::SignalAltstack, memory::KernelEntryStackPool::capacity> private_signal_altstacks{};
+ProcessTable<PrivateSignalActions> private_signal_actions{};
+memory::LeaseTable<PrivateSignalQueue> private_signal_queues{};
+memory::LeaseTable<sched::SignalAltstack> private_signal_altstacks{};
 
 // Indexed by process slot (the scheduler's slots never move) with a stored
 // pid check; an entry made without the runtime kernel is found by its pid.
@@ -808,6 +808,9 @@ PrivateSignalActions* private_signal_find(sched::ProcessId pid)
         {
             return &private_signal_actions[*slot];
         }
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+        return nullptr;
+#endif
     }
     for (auto& entry : private_signal_actions)
     {
@@ -842,6 +845,9 @@ static PrivateSignalActions* claim_signal_owner(Kernel& kernel, const sched::Pro
     {
         return claim(private_signal_actions[slot]);
     }
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+    return nullptr;
+#endif
     for (auto& entry : private_signal_actions)
     {
         if ((!entry.pid || !kernel.scheduler().visible_process(entry.pid)) && entry.epoch != ~u64{0})
@@ -925,18 +931,14 @@ void private_signal_retire(sched::ProcessId pid)
     const SignalHold hold;
     private_timer_retire(pid);
     private_jobctl_retire(pid);
-    for (auto& entry : private_signal_actions)
+    if (auto* entry = private_signal_find(pid))
     {
-        if (entry.pid == pid)
-        {
-            entry.shared.retire();
-            entry.pid = 0;
-            entry.table = {};
-            entry.group_kill = false;
-            entry.deferred_fatal = 0;
-            entry.lineage = {};
-            return;
-        }
+        entry->shared.retire();
+        entry->pid = 0;
+        entry->table = {};
+        entry->group_kill = false;
+        entry->deferred_fatal = 0;
+        entry->lineage = {};
     }
 }
 
@@ -980,6 +982,47 @@ void private_signal_thread_retire(sched::ProcessId pid, sched::ThreadId tid, mem
 
 namespace
 {
+// Signal frames and synchronous reads report the same dequeue-time overrun.
+struct SignalDequeue
+{
+    PrivateSignalView& queue;
+    sched::ProcessId pid;
+
+    struct Delivery
+    {
+        PrivateSignalView::Delivery ticket{};
+        sched::PendingSignalInfo info{};
+    };
+
+    void prepare(Delivery& out)
+    {
+        out.info = out.ticket.info;
+        private_timer_preview(pid, out.info);
+    }
+
+    bool peek(const sched::SignalMask& blocked, Delivery& out)
+    {
+        if (!queue.peek(blocked, out.ticket))
+        {
+            return false;
+        }
+        prepare(out);
+        return true;
+    }
+
+    bool drop(const PrivateSignalView::Delivery& ticket)
+    {
+        Delivery selected{ticket};
+        prepare(selected);
+        return consume(selected);
+    }
+
+    bool consume(const Delivery& selected)
+    {
+        return consume_signal(pid, queue, selected.ticket, selected.ticket.from_shared, &selected.info);
+    }
+};
+
 PrivateSignalView private_signal_pending(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
@@ -994,6 +1037,52 @@ PrivateSignalView private_signal_pending(
     return {private_signal_queue(thread), private_signal_shared(kernel, process.pid())};
 }
 } // namespace
+
+void discard_signals(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    PrivateProcessQueue& shared,
+    u32 signal,
+    SignalDiscard reason
+)
+{
+    const auto pid = process.pid();
+    private_jobctl_discard_owed(pid, signal);
+    if (reason == SignalDiscard::ignored)
+    {
+        // Park periodic timers while their records are still identifiable.
+        private_timer_discard(kernel, pid, signal);
+    }
+    else
+    {
+        private_timer_discard_owed(pid, signal);
+    }
+    sched::SignalMask blocked{{~u64{0}, ~u64{0}}};
+    blocked.set(signal, false);
+    const auto flush = [&]<typename Queue>(Queue& queue, bool from_shared)
+    {
+        typename Queue::Delivery ticket;
+        while (queue.peek(blocked, ticket))
+        {
+            if (!consume_signal(pid, queue, ticket, from_shared))
+            {
+                fail_runtime(Status::fault("signal discard lost its queue ticket"));
+                return;
+            }
+        }
+    };
+    flush(shared, true);
+    for (auto& thread : process.live_threads())
+    {
+        if (thread.native_active)
+        {
+            if (auto* queue = private_signal_queue(thread))
+            {
+                flush(*queue, false);
+            }
+        }
+    }
+}
 
 sched::SignalAltstack* private_signal_altstack(const sched::ThreadControlBlock& thread)
 {
@@ -1166,8 +1255,7 @@ Status private_signal_fork(Kernel& kernel, sched::ProcessId parent, sched::Threa
     );
 }
 
-void private_signal_exec(
-    Kernel& kernel,
+void private_signal_exec_pending(
     sched::ProcessControlBlock& process,
     PrivateSignalQueue* previous,
     sched::SignalAltstack old_stack
@@ -1187,9 +1275,9 @@ void private_signal_exec(
     // POSIX timers die with the old image (Linux exit_itimers) and so do their
     // queued records; ITIMER_REAL and its SIGALRM survive.
     private_timer_exec(process.pid());
-    previous->discard_timers();
-    next->discard_timers();
-    owner->shared.discard_timers();
+    cancel_timer_records(process.pid(), *previous, false);
+    cancel_timer_records(process.pid(), *next, false);
+    cancel_timer_records(process.pid(), owner->shared, true);
     auto* stack = private_signal_altstack(process.leader());
     if (!stack)
     {
@@ -1201,12 +1289,6 @@ void private_signal_exec(
     *stack = old_stack;
     if (previous == next)
     {
-        if (auto status = PrivateChildExit::exec_committed(kernel.scheduler(), process.pid(), private_signal_find);
-            !status)
-        {
-            runtime_failure = status;
-            started = false;
-        }
         return;
     }
     // Only the actual calling thread survives exec. Old tickets never escape
@@ -1224,13 +1306,19 @@ void private_signal_exec(
         const auto moved = info.signal == 8 && info.code == 128 && !info.sender_pid && !info.sender_uid
                                ? next->enqueue_kernel(8)
                                : next->enqueue(info);
-        if (moved != PrivateSignalQueue::Enqueue::queued || !previous->consume(ticket))
+        if (moved != PrivateSignalQueue::Enqueue::queued || !consume_signal(process.pid(), *previous, ticket, false))
         {
             runtime_failure = Status::fault("private signal exec queue transfer");
             started = false;
             return;
         }
     }
+}
+
+void private_signal_exec_commit(Kernel& kernel, sched::ProcessControlBlock& process)
+{
+    // A replacement for an exited leader is live only after image install.
+    const SignalHold signal_hold;
     if (auto status = PrivateChildExit::exec_committed(kernel.scheduler(), process.pid(), private_signal_find); !status)
     {
         runtime_failure = status;
@@ -1289,6 +1377,7 @@ bool private_signal_deliver(
         started = false;
         return false;
     }
+    SignalDequeue dequeue{queue, process.pid()};
     for (;;)
     {
         if (process.pid() == sched::user_init_pid)
@@ -1299,7 +1388,7 @@ bool private_signal_deliver(
                 queue.peek(thread.native_signal_mask, next) ? actions->find(next.info.signal) : nullptr;
             if (action && private_init_drops(process, next.info.signal, *action))
             {
-                if (!queue.consume(next))
+                if (!dequeue.drop(next))
                 {
                     runtime_failure = Status::fault("private init signal drop lost owner");
                     started = false;
@@ -1398,7 +1487,7 @@ bool private_signal_deliver(
         constexpr u32 cpu_context = 0xffbf;
 #endif
         const auto result = PrivateSignalDelivery::deliver(
-            queue,
+            dequeue,
             *actions,
             thread.native_signal_mask,
             thread.native_frame,
@@ -1962,18 +2051,29 @@ PipeSignalResume private_resume_pipe_signal(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
-    bool writing
+    bool writing,
+    bool probed
 )
 {
     const SignalHold signals;
+    // A locked retry still needs the probe if a stop wins.
+    const auto begin = [&]
+    {
+        if (probed)
+        {
+            kernel.scheduler().begin_probe(smp::current_cpu());
+        }
+    };
     if (process.resources().personality != Personality::linux)
     {
+        begin();
         return PipeSignalResume::proceed;
     }
     auto queue = private_signal_pending(kernel, process, thread);
     PrivateSignalView::Delivery next;
     if (!queue || !queue.peek(thread.native_signal_mask, next))
     {
+        begin();
         return PipeSignalResume::proceed;
     }
     const auto* actions = private_signal_table(kernel, process.pid());
@@ -1983,6 +2083,7 @@ PipeSignalResume private_resume_pipe_signal(
     {
         return PipeSignalResume::locked;
     }
+    begin();
     const bool interrupted = writing ? private_pipe_write_signal_complete(kernel, process, thread)
                                      : private_pipe_signal_complete(kernel, process, thread);
     return runtime_failure.ok() && (!interrupted || private_signal_deliver(kernel, process, thread, true))
@@ -3003,7 +3104,10 @@ i64 private_signal_wait_copy(
 )
 {
     std::array<std::byte, 128> info{};
-    if (!PrivateSignalWaitCodec::encode_info(ticket.info, info) || !queue.consume(ticket))
+    SignalDequeue dequeue{queue, process.pid()};
+    SignalDequeue::Delivery selected{ticket};
+    dequeue.prepare(selected);
+    if (!PrivateSignalWaitCodec::encode_info(selected.info, info) || !dequeue.consume(selected))
     {
         runtime_failure = Status::fault("signal wait lost selected queue authority");
         started = false;
@@ -3031,7 +3135,7 @@ bool private_signal_wait_complete(
         // Like Linux get_signal, suspend drains unblocked ignored occurrences
         // without returning to userspace or restoring its temporary mask.
         auto queue = private_signal_pending(kernel, process, thread);
-        if (!queue.consume(selected.pending))
+        if (!SignalDequeue{queue, process.pid()}.drop(selected.pending))
         {
             runtime_failure = Status::fault("suspend ignored dequeue lost owner");
             started = false;
@@ -3277,8 +3381,9 @@ bool private_signal_wait_call(
 bool private_signal_wait_pending(Kernel& kernel)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
-    for (const auto& record : signal_waits.records())
+    for (auto i = signal_waits.next_active(0); i < signal_waits.records().size(); i = signal_waits.next_active(i + 1))
     {
+        const auto& record = signal_waits.records()[i];
         if (record.phase == PrivateSignalWaitState::Phase::none)
         {
             continue;
@@ -3556,12 +3661,15 @@ bool private_wait_signal_ready(
 
 void private_signal_probe(Kernel& kernel, sched::ProcessControlBlock& process)
 {
+    // The recipient may already own CPU 0 and need no wait probe.
+    smp::return_work[0].post();
     const SignalHold signal_hold; // Signal state (WP7b).
     auto& scheduler = kernel.scheduler();
     if (process.departed())
     {
         return;
     }
+    settle_slots.set(process.process_slot(), true);
     for (auto& thread : process.live_threads())
     {
         if (!thread.native_active)
@@ -3955,6 +4063,9 @@ bool private_signal_call(
                 return true;
             }
         }
+        const auto signal = static_cast<u32>(a[0]);
+        const auto* action = a[1] ? actions->find(signal) : nullptr;
+        const bool was_interrupting = action && Codec::interrupts(signal, *action);
         result = update_signal_action<private_signal_profile>(
             *actions,
             static_cast<i32>(a[0]),
@@ -3963,20 +4074,13 @@ bool private_signal_call(
             a[3],
             read,
             write,
-            [&](u32 signal) noexcept
-            {
-                private_timer_discard(kernel, process.pid(), signal);
-                private_jobctl_discard_owed(process.pid(), signal);
-                shared->discard(signal);
-                for (auto& peer : process.thread_records())
-                {
-                    if (auto* pending = private_signal_queue(peer))
-                    {
-                        pending->discard(signal);
-                    }
-                }
-            }
+            [&](u32 number) noexcept { discard_signals(kernel, process, *shared, number, SignalDiscard::ignored); }
         );
+        // The disposition commits even if copying the old action out fails.
+        if (action && !was_interrupting && Codec::interrupts(signal, *action))
+        {
+            private_signal_probe(kernel, process);
+        }
         return true;
     }
     if (returning)
@@ -4287,12 +4391,9 @@ void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sch
     {
         return;
     }
-    // A free call owes the signal, and its step queues it under the signal gate once
-    // the call returned, before the thread leaves its CPU (WP7a). The owed
-    // record is this CPU's word, not signal state: a free TCP write gets here
-    // holding the network gate (13), above the signal gate (12), which it
-    // must not take.
-    if (smp::in_kernel_free())
+    // TCP already holds the signal gate and publishes its own result.
+    // Other free writers leave the signal for the step before publication.
+    if (smp::in_kernel_free() && !signal_gate.owned_by_current_cpu())
     {
         owe_free_sigpipe(tid);
         return;
@@ -4321,6 +4422,7 @@ void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sch
         [&](sched::ProcessId pid) { return private_signal_table(kernel, pid); },
         [&](sched::ThreadControlBlock& owner) { return private_signal_queue(owner); }
     );
+    smp::return_work[0].post();
     if (result != 0)
     {
         runtime_failure = Status::fault("pipe SIGPIPE could not retain pending signal");
@@ -4356,10 +4458,11 @@ i64 signalfd_take(
     }
     const auto selection = PrivateSignalWaitCodec::selection_mask(mask);
     usize written = 0;
-    PrivateSignalView::Delivery ticket;
-    while (written + 128 <= output.size() && queue.peek(selection, ticket))
+    SignalDequeue dequeue{queue, process.pid()};
+    SignalDequeue::Delivery ticket;
+    while (written + 128 <= output.size() && dequeue.peek(selection, ticket))
     {
-        if (!queue.consume(ticket))
+        if (!dequeue.consume(ticket))
         {
             break;
         }

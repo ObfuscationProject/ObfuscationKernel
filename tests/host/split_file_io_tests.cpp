@@ -12,14 +12,6 @@
 #include <thread>
 #include <vector>
 
-namespace ok::arch
-{
-Result<time::RealtimeSample> realtime_sample()
-{
-    return Status::not_initialized();
-}
-} // namespace ok::arch
-
 namespace
 {
 namespace io = native::file_io;
@@ -39,7 +31,7 @@ struct File final : fs::Node
     {
         if (fork_source)
         {
-            // Fork retains cwd before inheriting either descriptor alias.
+            // A failed cwd retain precedes inheritance of the two aliases.
             CHECK(fork_source->references == 2);
             return Status::no_space();
         }
@@ -825,14 +817,23 @@ void fork_and_count(Kernel& kernel)
     const auto old = p.resources().cwd_node;
     p.resources().cwd_node = &file;
     file.fork_source = original;
-    const auto failed = s.fork_process(pid);
-    CHECK(!failed && failed.status().code() == StatusCode::no_space && original->references == 2);
+    const auto rejected = s.fork_process(pid);
+    CHECK(!rejected && rejected.status().code() == StatusCode::no_space);
+    CHECK(original->references == 2 && p.children().empty());
     file.fork_source = nullptr;
     p.resources().cwd_node = old;
     auto& t = *s.find_thread(pid, peer(kernel, pid));
     bool complete = true;
     CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, input, page * 2}}, complete) == 0 && !complete);
     activate(kernel, pid, t.tid);
+    // The stop won before this sibling's fork, but the writer still owns its claims.
+    native::private_jobctl_stop(kernel, p, OK_SIGSTOP);
+    CHECK(!p.job_control().stopped && io::stops[p.process_slot()] == OK_SIGSTOP);
+    complete = true;
+    CHECK(native::dispatch(kernel, pid, {OK_SYS_FORK, {}}, complete) == 0 && !complete);
+    CHECK(p.children().empty());
+    static_cast<void>(native::send_kernel_process_signal(kernel, pid, OK_SIGCONT));
+    CHECK(!io::stops[p.process_slot()] && !p.job_control().stop_report);
     CHECK(kernel.posix().close(4) && kernel.posix().close(5));
     file.check_release = true;
     activate(kernel, pid, pid);

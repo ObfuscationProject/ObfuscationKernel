@@ -8,21 +8,27 @@
 
 #include "ok/core/types.hpp"
 #include "ok/sched/run_queue.hpp"
-#include "ok/sched/slot_indices.hpp"
+#include "ok/sched/task_index.hpp"
 #include "ok/smp/lock.hpp"
+#include "ok/smp/return_work.hpp"
 
 #include <array>
 #include <atomic>
 #include <concepts>
+#include <memory>
+#include <optional>
 
 namespace ok::sched
 {
 
-inline constexpr usize max_processes = 64;
+inline constexpr usize max_processes = 1024;
 inline constexpr usize max_threads_per_process = 8;
 inline constexpr usize max_thread_slots = max_processes * max_threads_per_process;
-static_assert(max_threads_per_process == 8, "the slot placement mirrors list eight initial words");
+inline constexpr u16 invalid_process_slot = 0xffff;
+static_assert(max_processes < invalid_process_slot);
 static_assert(max_thread_slots < invalid_thread_index);
+using TaskDirectory = TaskIndex<max_processes, max_threads_per_process>;
+using ProcessIndices = TaskBits<max_processes>::Range;
 
 // A TCB slot: free (no record), embryo (being prepared by clone), live (a
 // thread that has not exited) or exited (an exited thread's record, kept until
@@ -84,9 +90,9 @@ struct ExitRequest
     u8 signal{};
 };
 
-[[nodiscard]] constexpr u16 thread_index(usize process_slot, usize thread_slot)
+[[nodiscard]] constexpr u32 thread_index(usize process_slot, usize thread_slot)
 {
-    return static_cast<u16>(process_slot * max_threads_per_process + thread_slot);
+    return static_cast<u32>(process_slot * max_threads_per_process + thread_slot);
 }
 
 // One process slot. `pid` (0 when free) and `lifecycle` are stored under the
@@ -101,7 +107,7 @@ struct ExitRequest
 using TaskLock = smp::RankedSpinLock<smp::LockRank::task>;
 using TaskTableLock = smp::RankedSpinLock<smp::LockRank::task_table>;
 
-template <typename Pcb>
+template <typename Pcb, bool External = false>
 struct BasicProcessSlot
 {
     TaskLock task{};
@@ -114,25 +120,69 @@ struct BasicProcessSlot
     // the CPU running the thread and the run queue holding its one entry.
     // Stored under the task lock together with the TCB field; stealing and
     // the idle check load them without it (spec 3.4).
-    std::array<std::atomic<u32>, max_threads_per_process> on_cpu{
-        {no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word}
-    };
-    std::array<std::atomic<u32>, max_threads_per_process> queued_cpu{
-        {no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word, no_cpu_word}
-    };
+    std::array<std::atomic<u32>, max_threads_per_process> on_cpu{};
+    std::array<std::atomic<u32>, max_threads_per_process> queued_cpu{};
+
+    constexpr BasicProcessSlot()
+    {
+        for (usize i = 0; i < max_threads_per_process; ++i)
+        {
+            std::construct_at(&on_cpu[i], no_cpu_word);
+            std::construct_at(&queued_cpu[i], no_cpu_word);
+        }
+    }
+
     // RunFlag bits and the process affinity mask, mirrored under the task lock.
     std::atomic<u32> run_flags{0};
     std::atomic<u32> affinity{0xffff};
     u32 pins{};
     // Bound before publication. A reaped slot stays indexed through its last pin.
-    std::atomic<u32>* occupied_word{};
-    u32 occupied_bit{};
+    TaskDirectory* directory{};
+    u16 number{};
     // Under the task lock: the group transition in progress and the thread
     // that claimed it, and the status of a pending exit (RunFlag::pending_exit).
     GroupTransition transition{GroupTransition::none};
     u32 transition_tid{};
     ExitRequest exit_request{};
-    Pcb pcb{};
+    std::conditional_t<External, Pcb*, Pcb> pcb{};
+    void* storage{};
+    void (*retire)(void*, u16, Pcb*){};
+
+    Pcb& block()
+    {
+        if constexpr (External)
+        {
+            return *pcb;
+        }
+        else
+        {
+            return pcb;
+        }
+    }
+
+    const Pcb& block() const
+    {
+        if constexpr (External)
+        {
+            return *pcb;
+        }
+        else
+        {
+            return pcb;
+        }
+    }
+
+    void reclaim()
+    {
+        if constexpr (External)
+        {
+            if (pcb)
+            {
+                retire(storage, number, pcb);
+                pcb = nullptr;
+            }
+        }
+    }
 
     [[nodiscard]] ProcessLifecycle state() const
     {
@@ -157,6 +207,17 @@ struct BasicProcessSlot
             set ? flags | static_cast<u32>(flag) : flags & ~static_cast<u32>(flag),
             std::memory_order_release
         );
+        if (set)
+        {
+            // A racing pick takes this lock and sees the flag itself.
+            for (const auto& owner : on_cpu)
+            {
+                if (const auto cpu = owner.load(std::memory_order_relaxed); cpu < smp::max_cpus)
+                {
+                    smp::return_work[cpu].post();
+                }
+            }
+        }
     }
 
     // Whether the slot names `id` and is visible; a lock-free first test that
@@ -257,7 +318,7 @@ public:
 
     [[nodiscard]] auto* get() const
     {
-        return slot_ ? &slot_->pcb : nullptr;
+        return slot_ ? &slot_->block() : nullptr;
     }
 
     [[nodiscard]] auto* operator->() const
@@ -293,11 +354,12 @@ public:
     // Caller holds the slot's task lock and no pin remains.
     static void free_locked(Slot& slot)
     {
+        slot.reclaim();
         slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::free), std::memory_order_release);
         slot.pid.store(0, std::memory_order_release);
-        if (slot.occupied_word)
+        if (slot.directory)
         {
-            slot.occupied_word->fetch_and(~slot.occupied_bit, std::memory_order_release);
+            slot.directory->release(slot.number);
         }
     }
 
@@ -355,9 +417,9 @@ void publish_slot(Slot& slot, u64 id)
     {
         smp::count_check(smp::KernelCheck::pin, "published process slot not an unpinned embryo");
     }
-    if (slot.occupied_word)
+    if (slot.directory)
     {
-        slot.occupied_word->fetch_or(slot.occupied_bit, std::memory_order_release);
+        slot.directory->install(thread_index(slot.number, 0), static_cast<u32>(id));
     }
     slot.pid.store(static_cast<u32>(id), std::memory_order_release);
     slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::live), std::memory_order_release);
@@ -383,11 +445,11 @@ class BasicProcessRange final
 {
 public:
     constexpr BasicProcessRange(Slot* slots, usize count)
-        : BasicProcessRange(slots, count, SlotIndices{count < 64 ? (u64{1} << count) - 1 : ~u64{}})
+        : BasicProcessRange(slots, count, ProcessIndices{count})
     {
     }
 
-    constexpr BasicProcessRange(Slot* slots, usize count, SlotIndices indices)
+    constexpr BasicProcessRange(Slot* slots, usize count, ProcessIndices indices)
         : slots_(slots)
         , count_(count)
         , indices_(indices)
@@ -414,7 +476,7 @@ public:
         return count_;
     }
 
-    [[nodiscard]] constexpr SlotIndices indices() const
+    [[nodiscard]] constexpr ProcessIndices indices() const
     {
         return indices_;
     }
@@ -426,7 +488,7 @@ public:
         using difference_type = std::ptrdiff_t;
         Iterator() = default;
 
-        Iterator(Slot* slot, SlotIndices indices)
+        Iterator(Slot* slot, ProcessIndices indices)
             : slot_(slot)
             , remaining_(indices)
         {
@@ -435,12 +497,12 @@ public:
 
         Pcb& operator*() const
         {
-            return slot_[*remaining_].pcb;
+            return slot_[*remaining_].block();
         }
 
         Pcb* operator->() const
         {
-            return &slot_[*remaining_].pcb;
+            return &slot_[*remaining_].block();
         }
 
         Iterator& operator++()
@@ -472,7 +534,7 @@ public:
         }
 
         Slot* slot_{};
-        SlotIndices remaining_{};
+        ProcessIndices remaining_{};
     };
 
     [[nodiscard]] Iterator begin() const
@@ -482,7 +544,7 @@ public:
 
     [[nodiscard]] Iterator end() const
     {
-        return {slots_, SlotIndices{}};
+        return {slots_, ProcessIndices{}};
     }
 
     // Slot positions for policies that resume after a given process.
@@ -493,7 +555,7 @@ public:
 
     [[nodiscard]] Pcb* at(usize slot) const
     {
-        return slot < count_ && slots_[slot].visible() ? &slots_[slot].pcb : nullptr;
+        return slot < count_ && slots_[slot].visible() ? &slots_[slot].block() : nullptr;
     }
 
     [[nodiscard]] usize size() const
@@ -514,7 +576,7 @@ public:
 private:
     Slot* slots_;
     usize count_;
-    SlotIndices indices_;
+    ProcessIndices indices_;
 };
 
 // A range over a fixed TCB array that yields the slots whose state passes
@@ -523,8 +585,21 @@ template <typename Tcb, typename Filter>
 class ThreadSlotRange final
 {
 public:
-    constexpr ThreadSlotRange(Tcb* slots, usize count)
+    ThreadSlotRange(Tcb* slots, usize count)
         : slots_(slots)
+    {
+        for (usize i = 0; i < count; ++i)
+        {
+            if (Filter{}(slots[i].slot_state))
+            {
+                bits_ |= u32{1} << i;
+            }
+        }
+    }
+
+    ThreadSlotRange(Tcb* slots, u32 mask, usize count)
+        : slots_(slots)
+        , bits_(mask)
         , count_(count)
     {
     }
@@ -536,83 +611,85 @@ public:
         using difference_type = std::ptrdiff_t;
         Iterator() = default;
 
-        Iterator(Tcb* slot, Tcb* end)
-            : slot_(slot)
-            , end_(end)
+        Iterator(Tcb* slots, u32 bits)
+            : slots_(slots)
+            , remaining_(bits)
         {
             skip();
         }
 
         Tcb& operator*() const
         {
-            return *slot_;
+            return slots_[*remaining_];
         }
 
         Tcb* operator->() const
         {
-            return slot_;
+            return &**this;
         }
 
         Iterator& operator++()
         {
-            ++slot_;
+            ++remaining_;
             skip();
             return *this;
         }
 
         Iterator operator++(int)
         {
-            auto previous = *this;
+            auto old = *this;
             ++*this;
-            return previous;
+            return old;
         }
 
-        bool operator==(const Iterator& other) const
-        {
-            return slot_ == other.slot_;
-        }
+        bool operator==(const Iterator&) const = default;
 
     private:
         void skip()
         {
-            while (slot_ != end_ && !Filter{}(slot_->slot_state))
+            while (remaining_ != remaining_.end() && !Filter{}(slots_[*remaining_].slot_state))
             {
-                ++slot_;
+                ++remaining_;
             }
         }
 
-        Tcb* slot_{};
-        Tcb* end_{};
+        Tcb* slots_{};
+        SlotIndices remaining_{};
     };
 
-    [[nodiscard]] Iterator begin() const
+    Iterator begin() const
     {
-        return {slots_, slots_ + count_};
+        return {slots_, bits_};
     }
 
-    [[nodiscard]] Iterator end() const
+    Iterator end() const
     {
-        return {slots_ + count_, slots_ + count_};
+        return {slots_, 0};
     }
 
-    [[nodiscard]] usize size() const
+    usize size() const
     {
-        usize count = 0;
-        for (usize i = 0; i < count_; ++i)
+        if (count_)
         {
-            count += Filter{}(slots_[i].slot_state);
+            return *count_;
         }
-        return count;
+        usize n = 0;
+        for ([[maybe_unused]] auto& t : *this)
+        {
+            ++n;
+        }
+        return n;
     }
 
-    [[nodiscard]] bool empty() const
+    bool empty() const
     {
-        return size() == 0;
+        return begin() == end();
     }
 
 private:
     Tcb* slots_;
-    usize count_;
+    u32 bits_{};
+    std::optional<usize> count_{};
 };
 
 struct LiveThreadSlot
@@ -631,65 +708,115 @@ struct RecordedThreadSlot
     }
 };
 
-// What a CPU runs, written only by that CPU (and by configure/teardown under
-// the kernel lock). The PCB/TCB pointers are the CPU's caller binding (spec
-// 3.5): valid while the thread occupies the CPU, because its slot is never
-// freed while it does.
 // Accounting-clock time of one CPU (SchedulerState::set_accounting_clock):
 // when the running thread was put on it (0: none), and all time threads spent
-// on it. Written by its CPU; a seqcount over 32-bit words, since half of the
-// profiles have no 64-bit atomics.
+// on it, plus dispatch counts and the occupant. Only the owning CPU writes.
+// The seqcount uses 32-bit words for profiles without 64-bit atomics.
 class CpuTimes
 {
+    static constexpr usize word_count = 10;
+
 public:
     struct Sample
     {
         u64 since_ns{};
         u64 busy_ns{};
+        u64 dispatches{};
+        u64 busy_dispatches{};
+        ThreadRef current{};
     };
 
+    void dispatch(bool busy, std::optional<u64> since = {}, ThreadRef current = {}) noexcept
+    {
+        auto sample = read();
+        if (since)
+        {
+            sample.since_ns = *since;
+            sample.current = current;
+        }
+        ++sample.dispatches;
+        sample.busy_dispatches += busy;
+        write(sample);
+    }
+
     void write(Sample value) noexcept
+    {
+        publish([&] { return value; });
+    }
+
+    // Both ends of a slice take their clock sample inside the update.
+    void publish(auto sample) noexcept
     {
         const auto start = __atomic_load_n(&sequence_, __ATOMIC_RELAXED);
         __atomic_store_n(&sequence_, start + 1, __ATOMIC_RELAXED);
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        const u32 words[4]{
+        const Sample value = sample();
+        const u32 words[word_count]{
             static_cast<u32>(value.since_ns),
             static_cast<u32>(value.since_ns >> 32),
             static_cast<u32>(value.busy_ns),
-            static_cast<u32>(value.busy_ns >> 32)
+            static_cast<u32>(value.busy_ns >> 32),
+            static_cast<u32>(value.dispatches),
+            static_cast<u32>(value.dispatches >> 32),
+            static_cast<u32>(value.busy_dispatches),
+            static_cast<u32>(value.busy_dispatches >> 32),
+            static_cast<u32>(value.current.pid),
+            static_cast<u32>(value.current.tid)
         };
-        for (usize i = 0; i < 4; ++i)
+        for (usize i = 0; i < word_count; ++i)
         {
             __atomic_store_n(&words_[i], words[i], __ATOMIC_RELAXED);
         }
         __atomic_store_n(&sequence_, start + 2, __ATOMIC_RELEASE);
     }
 
-    [[nodiscard]] Sample read() const noexcept
+    [[nodiscard]] auto observe(auto measure) const noexcept
     {
         for (;;)
         {
             const auto before = __atomic_load_n(&sequence_, __ATOMIC_ACQUIRE);
-            u32 words[4];
-            for (usize i = 0; i < 4; ++i)
+            if (before & 1)
+            {
+                arch::ArchOperations::spin_pause();
+                continue;
+            }
+            u32 words[word_count];
+            for (usize i = 0; i < word_count; ++i)
             {
                 words[i] = __atomic_load_n(&words_[i], __ATOMIC_RELAXED);
             }
+            const auto value = measure(
+                Sample{
+                    words[0] | u64{words[1]} << 32,
+                    words[2] | u64{words[3]} << 32,
+                    words[4] | u64{words[5]} << 32,
+                    words[6] | u64{words[7]} << 32,
+                    {words[8], words[9]}
+                }
+            );
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if ((before & 1) == 0 && __atomic_load_n(&sequence_, __ATOMIC_RELAXED) == before)
+            if (__atomic_load_n(&sequence_, __ATOMIC_RELAXED) == before)
             {
-                return {words[0] | u64{words[1]} << 32, words[2] | u64{words[3]} << 32};
+                return value;
             }
             arch::ArchOperations::spin_pause();
         }
     }
 
+    [[nodiscard]] Sample read() const noexcept
+    {
+        return observe([](Sample sample) { return sample; });
+    }
+
 private:
     u32 sequence_{};
-    u32 words_[4]{};
+    u32 words_[word_count]{};
 };
 
+// What a CPU runs, written only by that CPU (and by configure/teardown under
+// the kernel lock). The PCB/TCB pointers are the CPU's caller binding (spec
+// 3.5): valid while the thread occupies the CPU, because its slot is never
+// freed while it does.
 template <typename Pcb, typename Tcb>
 struct BasicCpuSlot
 {
@@ -697,8 +824,6 @@ struct BasicCpuSlot
     u64 tid{};
     Pcb* process{};
     Tcb* thread{};
-    u64 dispatches{};
-    u64 busy_dispatches{};
     CpuTimes times{};
 
     [[nodiscard]] bool occupied() const

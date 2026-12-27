@@ -1,3 +1,4 @@
+#include "../model/task_frames.hpp"
 #include "ok/interrupt/interrupt.hpp"
 #include "ok/smp/preempt.hpp"
 #include "roadmap_tests.hpp"
@@ -104,6 +105,11 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel& kernel)
     }
 
     static sched::Scheduler scheduler;
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
+    {
+        return scheduler_tasks.status();
+    }
     if (auto status = scheduler.configure_cpus(4); !status.ok())
     {
         return status;
@@ -158,6 +164,11 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel& kernel)
     }
 
     static sched::Scheduler advanced;
+    const auto advanced_tasks = tests::give_task_frames(advanced);
+    if (!advanced_tasks)
+    {
+        return advanced_tasks.status();
+    }
     if (auto status = advanced.configure_cpus(2); !status.ok())
     {
         return status;
@@ -226,6 +237,11 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel& kernel)
     }
 
     static sched::Scheduler accounting;
+    const auto accounting_tasks = tests::give_task_frames(accounting);
+    if (!accounting_tasks)
+    {
+        return accounting_tasks.status();
+    }
     if (auto status = accounting.configure_cpus(1); !status.ok())
     {
         return status;
@@ -386,6 +402,11 @@ Status test_preemption()
     auto& ops = arch::arch_operations(arch::configured_architecture());
 
     static sched::Scheduler idle_scheduler;
+    const auto idle_scheduler_tasks = tests::give_task_frames(idle_scheduler);
+    if (!idle_scheduler_tasks)
+    {
+        return idle_scheduler_tasks.status();
+    }
     if (auto status = idle_scheduler.configure_cpus(1); !status.ok())
     {
         return status;
@@ -406,6 +427,11 @@ Status test_preemption()
     }
 
     static sched::Scheduler scheduler;
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
+    {
+        return scheduler_tasks.status();
+    }
     if (auto status = scheduler.configure_cpus(1); !status.ok())
     {
         return status;

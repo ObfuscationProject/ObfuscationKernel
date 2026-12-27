@@ -59,6 +59,11 @@ or the committed prefix. This adds no socket timeout option.
 `scripts/test_native_pipe_signal.py` exercises these paths with hosted
 spin locks and checks the dispatch and kernel lock counters.
 
+An AF_UNIX receive holds the stream description and reserves descriptor
+slots across user copyout. A plain write or rights send can extend the tail
+during that copy. Commit consumes only the previewed bytes and rights.
+Another reader consuming the head still invalidates the preview.
+
 Pipe and PTY writes, including vectored writes, retain the original frame,
 image and entry stack identity independently of restart authority. If the
 wait or capture becomes invalid after bytes moved, the original caller gets

@@ -26,7 +26,9 @@
  *
  * Vblank: backends without a hardware vblank (ramfb, 2D virtio-gpu) report
  * OK_DISPLAY_MODE_SOFTWARE_VBLANK; their sequence counts refresh periods of
- * CLOCK_MONOTONIC (sequence N starts at N * 10^12 / refresh_mhz ns).
+ * CLOCK_MONOTONIC. Sequence N starts at N * 10^12 / refresh_mhz ns rounded
+ * up to a whole nanosecond. WAIT_VBLANK returns EOVERFLOW if that timestamp
+ * does not fit in uint64_t.
  */
 
 #include <stdint.h>

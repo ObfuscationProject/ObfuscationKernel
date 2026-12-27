@@ -172,6 +172,11 @@ The coordinator may set the sample bit on any participating CPU.
 
 ### Entry and membership
 
+The [idle wait](interrupts.md) reports idle around each halt attempt.
+An idle CPU can therefore cover a grace period without a periodic tick.
+CPU 0 checks pending work again inside the idle window. A remote callback
+that needs service cancels the window and kicks CPU 0.
+
 On aarch64 the EL0 vectors read the kernel-only `TPIDR_EL1`. On rv64 the
 native vector checks MPP before using the saved kernel stack and restores
 kernel `tp` before reinstalling `mtvec` or enabling interrupts. Both resume
@@ -193,7 +198,10 @@ The seven UP profiles select one record, an UP lock and relaxed local
 pass loads and stores. Callbacks still require a safe boundary and a later
 dispatch. No compare-exchange is needed on i386.
 
-Loop and cooperative task boundaries report passes. Long kernel loops
+Loop and cooperative task boundaries report passes. Each user entry on
+CPU 0 still crosses a quiescent state when it keeps the slot across
+syscalls. A new grace-period request posts to CPU 0 and outstanding work
+prevents a repeat at admission. Callbacks run in the task loop. Long kernel loops
 call `smp::rcu_checkpoint()` between independent batches, including mapping,
 filesystem, network, device and hotplug work. A checkpoint checks the
 sample bit and depth without allocating, taking a lock or invoking callbacks.

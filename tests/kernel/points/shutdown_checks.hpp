@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../model/task_frames.hpp"
 #include "ok/arch/pc8042_reset.hpp"
 #include "ok/arch/piix4_pm_poweroff.hpp"
 #include "ok/core/kernel.hpp"
@@ -212,6 +213,11 @@ inline Status check_shutdown_refusal_model(Kernel& kernel)
     }
     // Fresh scheduler: irreversible admission closure still permits owner drain.
     static sched::Scheduler scheduler;
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
+    {
+        return scheduler_tasks.status();
+    }
     auto context = kernel.arch().make_kernel_context(0x1000, 0x8000);
     auto process = scheduler.create_process("shutdown-barrier-model", context);
     if (!process || !scheduler.set_runnable(process.value()))

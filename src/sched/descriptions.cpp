@@ -142,6 +142,12 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
     {
         OK_PATH_COUNT(duplicate_slots);
     }
+    return claim_description_locked(description);
+}
+
+Result<u16> SchedulerState::claim_description_locked(OpenFileDescription description)
+{
+    smp::check_held(ofd_table_, "SchedulerState::claim_description_locked");
     OK_PATH_COUNT(description_slots);
     auto id = descriptions_.claim(pipe_pages_, user::is_system_uid(caller_uid()), description);
     if (!id)
@@ -253,13 +259,6 @@ void SchedulerState::count_pipe_endpoints(const OpenFileDescription& description
             true
         );
     }
-}
-
-const OpenFileDescription* SchedulerState::referenced_description(u16 id) const
-{
-    const OfdGuard table(ofd_table_);
-    const auto* open = open_description(id);
-    return open && open->references ? open : nullptr;
 }
 
 Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u16 description, bool close_on_exec)
@@ -401,8 +400,7 @@ bool SchedulerState::release_unless_last(u16 id)
     // A queue reference cannot keep the description externally reachable.
     const OfdGuard table(ofd_table_);
     auto* open = open_description(id);
-    // One that leaves only queued references may leave a cycle to collect.
-    if (!open || open->references <= open->unix_queue_references + 1)
+    if (!open || open->references <= 1 || open->references - 1 <= open->unix_queue_references)
     {
         return false;
     }
@@ -568,7 +566,7 @@ Status SchedulerState::release_description(u16 id)
         std::optional<net::ServiceScope> net_service;
         if (stream || endpoint)
         {
-            net_service.emplace();
+            net_service.emplace(net::ServiceScope::Access::update);
         }
         if (stream)
         {
@@ -801,11 +799,47 @@ Status SchedulerState::close_on_exec_descriptors(ProcessResources& resources)
     return close_descriptors(resources, 0, static_cast<i32>(max_process_fds) - 1, true);
 }
 
+// Trap capture holds mm. Copy only the provider identity, without entering a service.
+SchedulerState::SocketProvider SchedulerState::socket_provider(const ProcessResources& resources, i32 fd) const
+{
+    const FilesGuard files(resources.files_lock.lock());
+    const auto* slot = resources.files.entry(fd);
+    if (!slot || !slot->used)
+    {
+        return SocketProvider::other;
+    }
+    const OfdGuard table(ofd_table_);
+    const auto* open = open_description(slot->description);
+    if (!open || !open->references || open->reservation)
+    {
+        return SocketProvider::other;
+    }
+    if (open->native_tcp_handle || open->native_udp_handle)
+    {
+        if ((open->native_tcp_handle && open->native_udp_handle) || open->native_shared_file || open->unix_endpoint
+            || open->node || open->pipe != invalid_description || open->unix_write_pipe != invalid_description
+            || open->console || open->input_console || open->desktop || open->module_file || open->pty_endpoint)
+        {
+            return SocketProvider::other;
+        }
+        return open->native_tcp_handle ? SocketProvider::tcp : SocketProvider::udp;
+    }
+    return unix_socket_locked(slot->description) ? SocketProvider::unix_socket : SocketProvider::other;
+}
+
+const OpenFileDescription* SchedulerState::referenced_description(u16 id) const
+{
+    const OfdGuard table(ofd_table_);
+    const auto* open = open_description(id);
+    return open && open->references ? open : nullptr;
+}
+
 PinnedDescription SchedulerState::pin_descriptor(
     ProcessResources& resources,
     i32 fd,
     bool shared,
-    std::optional<u16> required
+    std::optional<u16> required,
+    u64* installation
 )
 {
     u16 id = invalid_description;
@@ -822,6 +856,10 @@ PinnedDescription SchedulerState::pin_descriptor(
         if (required && id != *required)
         {
             return {};
+        }
+        if (installation)
+        {
+            *installation = slot->installation;
         }
         if (!shared)
         {
@@ -1153,13 +1191,40 @@ void SchedulerState::unclaim_pipe(u16 pipe)
     }
 }
 
-void SchedulerState::discard_description(u16 id)
+Status SchedulerState::finish_file_description(u16 id, const OpenFileDescription& file)
 {
     const OfdGuard table(ofd_table_);
-    if (auto* open = open_description(id); id >= 3 && open && !open->references && !open->reservation)
+    auto* open = open_description(id);
+    if (!open || !open->references || open->reservation || !file.node || open->node != file.node)
     {
-        descriptions_.retire(id);
+        return Status::bad_descriptor("pending file description lost its node");
     }
+    // Keep the canonical counts and the provider holds acquired during open.
+    open->readable = file.readable;
+    open->writable = file.writable;
+    open->large_file = file.large_file;
+    open->flags = file.flags;
+    open->mount_id = file.mount_id;
+    open->control = file.control;
+    open->path = file.path;
+    return {};
+}
+
+void SchedulerState::discard_description(u16 id)
+{
+    static_cast<void>(discard_description(id, {}));
+}
+
+bool SchedulerState::discard_description(u16 id, net::TcpStreamHandle expected)
+{
+    const OfdGuard table(ofd_table_);
+    auto* open = open_description(id);
+    if (id < 3 || !open || open->references || open->reservation || (expected && open->native_tcp_handle != expected))
+    {
+        return false;
+    }
+    descriptions_.retire(id);
+    return true;
 }
 
 // Capacity charges move only under ofd_table. A page straddling the
@@ -1649,7 +1714,6 @@ Result<usize> SchedulerState::write_pipe_fragment(
             buffer.byte(buffer.size + i) = in[i];
         }
         buffer.size += count;
-        ++buffer.revision;
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
     }
     // A2: the data is visible under the pipe lock before the channel is woken,

@@ -37,13 +37,13 @@ class FutexRequeueSdkContract(unittest.TestCase):
 
     def accepted(self):
         PRODUCER.validate_futex_requeue_profile(self.headers)
-        CONSUMER.validate_futex_requeue_profile(self.headers)
+        CONSUMER.validate_futex_requeue_profile(self.headers, waiter_capacity=1024)
 
     def refused(self, diagnostic="futex requeue"):
-        for validator in (PRODUCER.validate_futex_requeue_profile,
-                          CONSUMER.validate_futex_requeue_profile):
-            with self.assertRaisesRegex(ValueError, diagnostic):
-                validator(self.headers)
+        with self.assertRaisesRegex(ValueError, diagnostic):
+            PRODUCER.validate_futex_requeue_profile(self.headers)
+        with self.assertRaisesRegex(ValueError, diagnostic):
+            CONSUMER.validate_futex_requeue_profile(self.headers, waiter_capacity=1024)
 
     def test_exact_real_profile_admitted_at_both_boundaries(self):
         self.assertEqual(PRODUCER.FUTEX_REQUEUE_PROFILE_HEADERS,
@@ -98,7 +98,7 @@ class FutexRequeueSdkContract(unittest.TestCase):
                 ('native_futex_cmp_requeue_linux_operation = 4', 'native_futex_cmp_requeue_linux_operation = 5'),
                 ('native_futex_requeue_private_flag = 128', 'native_futex_requeue_private_flag = 129'),
                 ('native_futex_requeue_key_domains = 2', 'native_futex_requeue_key_domains = 3'),
-                ('native_futex_requeue_waiter_capacity = 64', 'native_futex_requeue_waiter_capacity = 65'),
+                ('native_futex_requeue_waiter_capacity = 1024', 'native_futex_requeue_waiter_capacity = 64'),
                 ('native_futex_requeue_sequence_bits = 64', 'native_futex_requeue_sequence_bits = 65'),
                 ('native_futex_requeue_original_continuation_preserved = 1', 'native_futex_requeue_original_continuation_preserved = 2'),
                 ('native_futex_requeue_same_key_sequence_preserved = 1', 'native_futex_requeue_same_key_sequence_preserved = 2'),

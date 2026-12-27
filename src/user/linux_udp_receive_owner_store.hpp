@@ -1,5 +1,6 @@
 #pragma once
 #include "linux_udp_receive_authority.hpp"
+#include "runtime/wait_scan.hpp"
 
 namespace ok::user::native
 {
@@ -15,9 +16,10 @@ public:
     using Access = LinuxUdpImmediateAccess<Selected>;
     using Admission = LinuxUdpReceiveAdmission<Selected>;
     static constexpr usize capacity = memory::KernelEntryStackPool::capacity;
-    using Layout = memory::ObjectPool<Owner, Provider, 1>;
-    static constexpr usize pages = (capacity + Layout::slots_per_page - 1) / Layout::slots_per_page;
-    using Objects = memory::ObjectPool<Owner, Provider, pages>;
+    using Layout = memory::ObjectPool<Owner, Provider, 1, true>;
+    static constexpr usize limit = capacity;
+    static constexpr usize pages = (limit + Layout::slots_per_page - 1) / Layout::slots_per_page;
+    using Objects = memory::ObjectPool<Owner, Provider, pages, true>;
 
     struct Member
     {
@@ -25,6 +27,7 @@ public:
         sched::ThreadId tid{};
         memory::ObjectHandle object{};
         u64 reservation{};
+        u16 index{};
     };
 
     struct Staged
@@ -41,7 +44,7 @@ public:
 
     constexpr LinuxUdpReceiveOwnerStore(Origins& issuer, Provider& provider)
         : issuer_(issuer)
-        , objects_(provider, capacity)
+        , objects_(provider, limit)
     {
     }
 
@@ -111,21 +114,13 @@ public:
         {
             return {{}, valid, false};
         }
-        usize slot = capacity;
-        for (usize index = 0; index < capacity; ++index)
+        const usize slot = thread.entry_stack.slot;
+        if (slot >= members_.size() || members_[slot].pid)
         {
-            const auto& entry = members_[index];
-            if (entry.pid == process.pid() && entry.tid == thread.tid)
+            if (slot < members_.size() && members_[slot].pid == process.pid() && members_[slot].tid == thread.tid)
             {
                 return {{}, Status::fault("duplicate Linux UDP receive ownership"), false};
             }
-            if (!entry.pid && slot == capacity)
-            {
-                slot = index;
-            }
-        }
-        if (slot == capacity)
-        {
             return {{}, Status::no_memory("Linux UDP receive membership pressure"), false};
         }
         if (sequences_[slot] == ~u64{0})
@@ -133,7 +128,8 @@ public:
             return {{}, Status::overflow("Linux UDP reservation generation exhausted"), false};
         }
         const Reservation reservation{this, slot, ++sequences_[slot], process.pid(), thread.tid};
-        members_[slot] = {reservation.pid, reservation.tid, {}, reservation.generation};
+        members_[slot] = {reservation.pid, reservation.tid, {}, reservation.generation, static_cast<u16>(slot)};
+        members_.mark(slot, true);
         const auto created = objects_.create(reservation.pid, reservation.tid);
         if (!created)
         {
@@ -180,6 +176,12 @@ public:
         return {object, {}, false};
     }
 
+    void fields(auto&& visit)
+    {
+        visit(members_);
+        visit(sequences_);
+    }
+
 private:
     struct Reservation
     {
@@ -192,7 +194,7 @@ private:
 
     [[nodiscard]] bool reserved(const Reservation& id, memory::ObjectHandle object) const
     {
-        if (id.store != this || id.slot >= capacity || !id.generation || sequences_[id.slot] != id.generation)
+        if (id.store != this || id.slot >= members_.size() || !id.generation || sequences_[id.slot] != id.generation)
         {
             return false;
         }
@@ -205,6 +207,7 @@ private:
     {
         if (reserved(id, object))
         {
+            members_.mark(id.slot, false);
             members_[id.slot] = {};
         }
     }
@@ -233,8 +236,8 @@ private:
 
     Origins& issuer_;
     Objects objects_;
-    std::array<Member, capacity> members_{};
-    std::array<u64, capacity> sequences_{};
+    WaitTable<Member> members_{};
+    memory::LeaseTable<u64> sequences_{};
     Status failure_{};
     bool contained_{};
 };

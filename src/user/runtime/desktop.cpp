@@ -17,25 +17,17 @@ struct DesktopTarget
 {
     u16 id{sched::invalid_description};
     const sched::OpenFileDescription* description{};
+    sched::PinnedDescription pin{};
 };
 
-DesktopTarget desktop_target(Kernel& kernel, const sched::ProcessControlBlock& process, i64 fd)
+DesktopTarget desktop_target(Kernel& kernel, sched::ProcessControlBlock& process, i64 fd)
 {
     if (fd < 0 || fd >= static_cast<i64>(sched::max_process_fds))
     {
         return {};
     }
-    const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    if (!slot || !slot->used)
-    {
-        return {};
-    }
-    const auto* description = kernel.scheduler().referenced_description(slot->description);
-    if (!description)
-    {
-        return {};
-    }
-    return {slot->description, description};
+    auto pin = kernel.scheduler().pin_descriptor(process.resources(), static_cast<i32>(fd), true);
+    return {pin.id(), pin.get(), std::move(pin)};
 }
 
 } // namespace
@@ -48,8 +40,9 @@ constexpr u64 signalfd_retry_ns = 10'000'000;
 // maximum), a timerfd (readable with an unread expiration) or a signalfd
 // (readable while the polling thread has a selected signal pending). An
 // epoll instance is wait.cpp's (nested_epoll_events).
-bool desktop_poll_events(Kernel& kernel, const PollWait& wait, u16 description_id, u16& events)
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& events)
 {
+    const auto description_id = wait.descriptions[index];
     const auto* description = kernel.scheduler().referenced_description(description_id);
     if (!description || !description->desktop)
     {
@@ -79,9 +72,14 @@ bool desktop_poll_events(Kernel& kernel, const PollWait& wait, u16 description_i
             {
                 events = OK_POLLERR;
             }
-            else if (ready.value().readable)
+            else
             {
-                events = OK_POLLIN;
+                wait.watch_timer(ready.value().next);
+                if (wait.epoll)
+                {
+                    wait.reports[index].stamp_now = ready.value().stamp & ~sched::epoll_edge_valid;
+                }
+                events = ready.value().readable ? OK_POLLIN : 0;
             }
             break;
         case sched::DesktopKind::signalfd:
@@ -309,7 +307,7 @@ i64 desktop_vector_io(
     return result;
 }
 
-constinit std::array<LockWait, sched::max_thread_slots> lock_waits{};
+constinit ThreadTable<LockWait> lock_waits{};
 
 void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid)
 {
@@ -332,8 +330,7 @@ void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid
     {
         return;
     }
-    for (auto& slot :
-         std::span{lock_waits}.subspan(process->thread_index(process->leader()), sched::max_threads_per_process))
+    for (auto& slot : lock_waits.block(process->process_slot()))
     {
         if (slot.ticket.owner == pid && (!tid || slot.ticket.thread == tid))
         {

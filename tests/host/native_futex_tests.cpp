@@ -356,19 +356,27 @@ void pressure(Kernel& kernel)
         CHECK(made);
         object = made.value();
     }
-    std::array<memory::ObjectHandle, sched::max_processes> polls{};
+    std::array<memory::ObjectHandle, sched::max_thread_slots> polls{};
     for (auto& p : polls)
     {
         auto object = native::poll_objects.create();
         CHECK(object);
         p = object.value();
     }
-    std::array<Owner, 9> owners{};
-    std::array<memory::ObjectHandle, 64> waits{};
+    constexpr usize groups = sched::max_processes / sched::max_threads_per_process;
+    std::array<Owner, groups + 1> owners{};
+    std::array<memory::ObjectHandle, sched::max_processes> waits{};
     put(128, 4, 7);
     const auto before = native::futex_objects.accounting();
+    std::array<memory::ObjectHandle, sched::max_thread_slots - sched::max_processes> held{};
+    for (auto& object : held)
+    {
+        const auto extra = native::futex_objects.create();
+        CHECK(extra);
+        object = extra.value();
+    }
     usize index = 0;
-    for (usize i = 0; i < 8; ++i)
+    for (usize i = 0; i < groups; ++i)
     {
         owners[i] = owner(kernel, 8);
         for (usize j = 0; j < 8; ++j)
@@ -388,26 +396,33 @@ void pressure(Kernel& kernel)
     }
     CHECK(!native::page_pool.allocate_kernel_page());
     CHECK(native::page_pool.free_count() == 0 && native::page_pool.object_count() == native::kernel_reserve_pages);
-    owners[8] = owner(kernel, 1);
-    activate(kernel, owners[8], 0);
+    owners[groups] = owner(kernel, 1);
+    activate(kernel, owners[groups], 0);
     auto* thread = kernel.scheduler().current_thread();
     const auto ticket = thread->wait_registration.ticket();
     const auto allocations = native::page_pool.allocations();
     bool done = true;
-    CHECK(native::private_futex(kernel, owners[8].pid, request(native::FutexOperation::wait), done) == -12 && done);
+    CHECK(
+        native::private_futex(kernel, owners[groups].pid, request(native::FutexOperation::wait), done) == -12 && done
+    );
     CHECK(thread->state == sched::ProcessState::running && thread->wait_registration.ticket() == ticket);
     CHECK(native::page_pool.allocations() == allocations);
     native::cancel_futex(kernel, waits[0]);
-    auto replacement = wait(kernel, owners[8], 0);
+    auto replacement = wait(kernel, owners[groups], 0);
     CHECK(!native::futex_objects.resolve(waits[0]) && replacement != waits[0]);
     for (auto a : owners)
     {
         native::release_process(kernel, a.pid);
         CHECK(kernel.scheduler().exit_process(a.pid, 0));
     }
+    for (auto handle : held)
+    {
+        CHECK(native::futex_objects.destroy(handle));
+    }
+    CHECK(native::futex_objects.trim_empty_pages());
     CHECK(!native::futex_objects.accounting().live_objects && !native::futex_objects.accounting().backing_pages);
-    CHECK(native::futex_objects.accounting().allocations - before.allocations == 65);
-    CHECK(native::futex_objects.accounting().destructions - before.destructions == 65);
+    CHECK(native::futex_objects.accounting().allocations - before.allocations == sched::max_thread_slots + 1);
+    CHECK(native::futex_objects.accounting().destructions - before.destructions == sched::max_thread_slots + 1);
     CHECK(native::page_pool.free_count() == native::futex_object_pages);
     for (auto p : polls)
     {
@@ -458,7 +473,7 @@ int main()
     pressure(kernel);
     CHECK(native::runtime_status());
     std::puts(
-        "PASS hosted private futex: profiles=10 registrations=64 overflow=ENOMEM destructions=65 guest=0 "
+        "PASS hosted private futex: profiles=10 registrations=1024 overflow=ENOMEM destructions=8193 guest=0 "
         "hardware_isolation=0 smp=0"
     );
 }

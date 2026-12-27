@@ -2147,20 +2147,23 @@ void check_range_retirement_capacity_preflight_is_read_only()
     const auto allocation_count = native::page_pool.allocations();
     const auto release_count = native::page_pool.releases();
     const auto users = native::page_pool.user_count();
-    for (auto& saved : native::quarantined_spaces)
+    std::array<native::QuarantinedSpace*, native::quarantined_spaces.size()> holds{};
+    for (auto& row : holds)
     {
-        CHECK(!saved.used && !saved.reserved && saved.pages.empty());
-        saved.reserved = true;
+        row = native::reserve_quarantine();
+        CHECK(row && row->reserved && row->pages.empty());
     }
+    CHECK(!native::reserve_quarantine());
     CHECK(fixture.map(hw::page_size).status().code() == StatusCode::no_memory);
     CHECK(native::native_munmap(resources, hw::user_begin, hw::page_size).code() == StatusCode::no_memory);
     CHECK(native::same_space(resources.native_space, original) && resources.native_pages.size() == 3);
     CHECK(native::page_pool.user_count() == users && mock::live_spaces() == 1);
     CHECK(native::page_pool.allocations() == allocation_count && native::page_pool.releases() == release_count);
-    for (auto& saved : native::quarantined_spaces)
+    for (auto* row : holds)
     {
-        saved.reserved = false;
+        native::cancel_quarantine(*row);
     }
+    CHECK(native::quarantined_spaces.begin() == native::quarantined_spaces.end());
 }
 
 void check_shared_file_write_request_uses_existing_rw_ptes()

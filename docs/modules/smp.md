@@ -318,7 +318,9 @@ syscall on a secondary CPU halts there until its line, an IPI or the local
 tick arrives; a free syscall's driver that polls with interrupts masked calls
 `smp::serve_while_polling()` on every pass, which serves the CPU's top halves. The global tick, `ok_interrupt_tick()` and the timer latency histogram
 stay on CPU 0. `docs/modules/interrupts.md` describes the router, the wake
-protocol and `OK_SMP_IRQS`.
+protocol and `OK_SMP_IRQS`. A drain that gives a pending line back to
+a running handler or leaves it pending at the pass limit posts CPU 0
+again, even when it ran no handlers.
 
 ## The kernel lock and free kernel work
 
@@ -348,7 +350,9 @@ the runtime just before it admits secondary CPUs (`arm_bkl_checks`):
   scheduler entry points of process creation, fork, exec, exit and reap, the
   syscall origin and VFS stat continuation tables, and
   `syscall::Table::dispatch`. `require_bkl` is the same check in every build
-  (`bind_platform_irq`).
+  (`bind_platform_irq` refuses on failure). Delayed attachment through
+  `bind_device_irq` requires the network gate for transmit and the
+  binding's own request gate for block and entropy.
 - `check_owner_or_bkl(pid, tid, site)` marks a thread's lease-indexed runtime
   records: the CPU that runs the thread touches them without the lock, any
   other CPU holds it.
@@ -366,11 +370,14 @@ The native step and every syscall whose `bkl_required` row is `unlocked`
 (`src/user/runtime/dispatch_policy.hpp`) run without the kernel lock, in mode
 `KERNEL_FREE`, on every profile. The step routes a newly trapped call
 (`route_linux`, `route_native` in `src/user/runtime/entry.cpp`): free, held,
-or a bail-out (an unlocked row a runtime check sends to the lock). Free file
-calls run `free_file_call` with the caller's pinned description, through the
-same `ok/user/linux_file_io.hpp` bodies as the locked path; every other free
-row runs the personality's ordinary dispatcher. State a free call reaches has
-its own lock ([locking](locking.md)); among them:
+or a bail-out (an unlocked row a runtime check sends to the lock). Scalar
+and vectored transfers use one task-locked thread count to choose both
+the reference and the route. The pinned description identifies the
+provider, including TCP streams on native reads and writes. Locked desktop,
+seat and network handlers look up the slot again after taking the lock.
+Free regular file calls run `free_file_call` with the caller's pin. Other
+fresh free calls use the personality's ordinary dispatcher. Each kind of
+shared state a free call reaches has its own [lock](locking.md).
 
 - **Description position lock.** Each open description has an
   `ofd_position` lock, held across each offset-dependent read or write slice, seek
@@ -400,8 +407,9 @@ its own lock ([locking](locking.md)); among them:
   (ext4, journalled ext4, simplefs, FAT; rank `fs_provider`). The owning CPU
   re-entering gets `busy`; another CPU waits, marked `SPINNING` and serving
   its interrupts, then repeats its identity checks
-  (`docs/modules/ext4-storage.md`). Only a node that reports
-  `concurrent_io()` serves free file I/O; any other one is a bail-out.
+  (`docs/modules/ext4-storage.md`). A scalar or vectored transfer through
+  a node needs `concurrent_io()` to run free. A module file uses its own
+  callbacks even when the description also holds a device node.
 - **Device waits.** A free syscall waits like a kernel-lock holder and drains
   its own bottom halves. A driver that polls with interrupts masked calls
   `serve_while_polling()`, which serves the CPU's top halves in
@@ -504,8 +512,8 @@ free syscall meanwhile, and `max_free_parallel` is 1 plus the productive
 others at the highest sample. `free_steps` counts steps that served a thread
 and never took the lock. The family lines count every dispatched syscall,
 and every copy-on-write fault, as free, held or a bail-out (a call of an
-unlocked row that a runtime check sent to the lock: a descriptor that is not
-an ext4 file, a caller with sibling threads for an address-space change,
+unlocked row that a runtime check sent to the lock: a file provider without
+concurrent I/O, a caller with sibling threads for an address-space change,
 another thread's affinity). `bail_outs` is their total. A fresh I/O trap
 normally runs free for a single-threaded caller with no outstanding call.
 A free handler that needs serialized state before any side effect asks for
@@ -519,9 +527,10 @@ counted as a bail-out even after a normal readiness wake. The owner now
 parks, resumes and rearms from the retained description without the kernel
 lock. This includes UNIX stream transfers and caught signals. Scalar
 socketpair transfers and stream resumes count as `unix` even when the
-description uses two pipe rings. Fresh vectored transfers count as `fd`.
-Console write and writev also run free. PTY wait resumes, other console
-operations and process-wide signal actions can still take the lock.
+description uses two pipe rings. Fresh vectored pipe and stream transfers
+count as `fd`. Ordinary console write and writev run free for single-threaded
+callers and count as `tty`. PTY wait resumes, other console operations and
+process-wide signal actions can still take the lock.
 
 Cancellation of a PTY, poll or child wait looks up the owner's entry-stack
 lease and checks the published PID and TID before reading the indexed wait
@@ -558,7 +567,13 @@ holds the lock (the `smp_unlocked=n` arm, the hosted step models) has it
 released for user mode and taken again, serving its interrupts while it
 waits. Secondaries step only once the runtime admitted them, each through
 `ok_smp_secondary_step` from `ok_smp_secondary_main`, and CPU 0's kernel loop
-releases the lock around its userland step (`step_from_kernel_loop`).
+releases the lock around its userland step (`step_from_kernel_loop`). The
+unlocked CPU 0 step can [retain the slot](scheduler.md#bounded-return-on-cpu-0)
+for a bounded run of completed calls. Each user entry still opens and
+closes its own user window. The [CPU time counters](procfs.md) change
+mode at each entry and trap. On a secondary, returning from WFI or
+taking a kernel interrupt ends idle before local timer or IPI work.
+The guarded close on return from the backend also covers spurious wakes.
 
 A CPU never retires a thread running elsewhere. Exec and exit_group claim
 their group under its `task` lock and quiesce it: the claim freezes the

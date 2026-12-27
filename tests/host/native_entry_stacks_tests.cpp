@@ -1,3 +1,4 @@
+#include "ok/memory/task_runs.hpp"
 #include "ok/user/native_entry_stacks.hpp"
 
 #include <cstdio>
@@ -179,7 +180,7 @@ void no_memory_preserves_exec()
     auto* p = f.scheduler->find(pid);
     CHECK(retire_entry_stack(f.pool, p->leader()));
     CHECK(f.scheduler->exit_thread(pid, pid));
-    std::array<memory::KernelEntryStackHandle, memory::KernelEntryStackPool::capacity - 1> holds{};
+    std::array<memory::KernelEntryStackHandle, memory::KernelEntryStackPool::fixture_slots - 1> holds{};
     for (usize i = 0; i < holds.size(); ++i)
     {
         auto h = f.pool.reserve({1000 + i, 1000 + i});
@@ -199,7 +200,7 @@ void no_memory_preserves_exec()
     );
     CHECK(!failure && failure.status.code() == StatusCode::no_memory && !called);
     CHECK(p->thread_slot(1).entry_stack == peer && !p->leader().entry_stack.pool);
-    CHECK(f.pool.accounting().leased_slots == memory::KernelEntryStackPool::capacity);
+    CHECK(f.pool.accounting().leased_slots == memory::KernelEntryStackPool::fixture_slots);
     for (usize i = 0; i < holds.size(); ++i)
     {
         CHECK(f.pool.release(holds[i], {1000 + i, 1000 + i}));
@@ -351,8 +352,63 @@ void process_compaction()
     CHECK(f.pool.accounting().leased_slots == 0);
 }
 
+static void charged_runs()
+{
+    constexpr usize frames = 5000;
+    alignas(4096) static std::array<std::byte, frames * 4096> ram;
+    static memory::FrameMetadataStorage<frames> metadata;
+    const memory::MemoryRegion map{reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable};
+    memory::FrameAllocator allocator;
+    CHECK(allocator.initialize({&map, 1}, 4096, metadata.bytes));
+    memory::TaskRuns small;
+    CHECK(small.bind(allocator, 18, 0));
+    memory::KernelEntryStackPool refusal;
+    CHECK(refusal.activate_runs(small));
+    CHECK(!refusal.reserve({1, 1}) && small.charged() == 0 && allocator.free_frames() == frames);
+
+    memory::TaskRuns runs;
+    CHECK(runs.bind(allocator, frames, 32));
+    memory::KernelEntryStackPool pool;
+    static memory::OwnerColumn<u64, memory::KernelEntryStackPool::capacity> state;
+    state.bind(pool.fields());
+    CHECK(pool.activate_runs(runs, [](uptr base) { state.construct(base); }));
+    std::array<memory::KernelEntryStackHandle, 256> held{};
+    for (u32 i = 0; i < held.size(); ++i)
+    {
+        const auto h = pool.reserve({1, i + 1});
+        CHECK(h && h.value().slot == i && state[i] == 0);
+        held[i] = h.value();
+        state[i] = i + 1;
+    }
+    CHECK(pool.accounting().backing_bytes == runs.charged() * 4096);
+    CHECK(!pool.reserve({1, 129}));
+    auto view = pool.activate_entry(held[128], {1, 129}, 0);
+    CHECK(view && pool.deactivate_entry(held[128], {1, 129}, 0));
+    CHECK(!pool.release(held[128], {2, 129}));
+    CHECK(pool.release(held[128], {1, 129}));
+    CHECK(!view.value().valid() && !state.present(128));
+    auto again = pool.reserve({1, 129});
+    CHECK(again && again.value().slot == 128 && state[128] == 0 && !pool.release(held[128], {1, 129}));
+    held[128] = again.value();
+    for (u32 i = 0; i < held.size(); ++i)
+    {
+        CHECK(pool.release(held[i], {1, i + 1}));
+    }
+    CHECK(pool.accounting().backing_bytes == runs.charged() * 4096);
+    CHECK(runs.charged() < 8 && allocator.free_frames() + runs.charged() == frames);
+}
+
 int main()
 {
+    static memory::OwnerRows<8192> rows;
+    rows.set(8191, 1);
+    rows.set(31, 2);
+    rows.set(32, 3);
+    CHECK(rows.next(0) == 31 && rows.next(32) == 32 && rows.next(33) == 8191);
+    rows.set(8191, 0);
+    rows.set(32, 0);
+    CHECK(rows.next(0) == 31 && rows.next(32) == 8192);
+    charged_runs();
     inactive_and_copy_boundaries();
     exec_failure_and_commit();
     retired_leader_exec();

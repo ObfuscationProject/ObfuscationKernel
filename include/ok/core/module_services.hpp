@@ -176,6 +176,8 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     WorkQueueKind kind,
     usize max_active
 );
+// Drains the queue, stops its workers and frees it. busy, with the queue left
+// open, while delayed work still has to be queued on it: cancel that first.
 Status native_module_workqueue_destroy(const NativeModuleContext& context, ModuleWorkQueue* queue);
 // False when the item was pending already or admission is closed.
 bool native_module_queue_work(ModuleWorkQueue* queue, WorkItem& item);
@@ -195,17 +197,24 @@ bool native_module_mod_delayed_work(
     DelayedWork& work,
     u64 delay_ns
 );
+// Flushes, a synchronous cancel and a destroy return invalid_argument inside a
+// work function they would wait for.
 Status native_module_flush_workqueue(ModuleWorkQueue* queue);
-// True when the item had been pending or running.
+// Waits for the item's run in progress and its pending submission, not for
+// later ones; true when there was one.
 Result<bool> native_module_flush_work(WorkItem& item);
-// True when a pending item was removed; false after waiting for a running one.
+// Removes a pending item and waits for a running one, in either order and
+// also when the running function queued the item again; nothing can queue it
+// until the call returns. True when it was pending. Delayed work needs
+// native_module_cancel_delayed_work_sync.
 Result<bool> native_module_cancel_work_sync(WorkItem& item);
 bool native_module_cancel_delayed_work(DelayedWork& work);
 Result<bool> native_module_cancel_delayed_work_sync(DelayedWork& work);
 
 // Row 9: one-shot timers and sleeps. `deadline_ns` is absolute monotonic
-// time (arch::monotonic_nanoseconds); callbacks run on CPU 0 within a tick
-// of it, in atomic context. True on re-arm. Closed owners leave it unchanged.
+// time (arch::monotonic_nanoseconds). CPU 0 runs due callbacks in atomic
+// context at the next timer pass. There is no bound on lateness.
+// True on re-arm. Closed owners leave it unchanged.
 bool native_module_timer_arm(const NativeModuleContext& context, KernelTimer& timer, u64 deadline_ns);
 // True when it was armed and will not run now; _sync also waits for a
 // running callback.
@@ -233,6 +242,7 @@ Status native_module_wait_for_completion(
     u64 timeout_ns = sched::wait_forever
 );
 bool native_module_try_wait_for_completion(Completion& completion);
+// Unlock wakes the first queued task to retry. Acquisition order is unspecified.
 Status native_module_mutex_lock(KernelMutex& mutex, WaitMode mode = WaitMode::uninterruptible);
 bool native_module_mutex_trylock(KernelMutex& mutex);
 Status native_module_mutex_unlock(KernelMutex& mutex);

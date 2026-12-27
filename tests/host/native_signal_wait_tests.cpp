@@ -928,7 +928,81 @@ void fallback_and_realtime(Kernel& kernel)
     retire(kernel, g);
 }
 
-void scheduler_steps(Kernel& kernel, bool finite)
+void backlogged_alarm(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    auto& t = thread(kernel, g.pid, g.peer);
+    only_waiter(kernel, g);
+    t.native_signal_mask = mask({14});
+    auto& scheduler = kernel.scheduler();
+    const auto slot = scheduler.find(g.pid)->process_slot();
+    constexpr usize others = 1000;
+    const auto deadline = mock::now + 1000000000;
+    for (usize i = 1; i <= others; ++i)
+    {
+        scheduler.set_process_deadline((slot + i) % sched::max_processes, deadline);
+    }
+    activate(kernel, g, g.peer);
+    expect(call(kernel, g, g.peer, lu::Operation::alarm, {1}) == 0);
+    input(mask({14}), 1);
+    expect(!begin(kernel, g, g.peer, false, true).complete);
+    CHECK(native::signal_waits.find(t)->timeout.deadline() == deadline);
+    CHECK(scheduler.deadline_of(sched::deadline_thread_keys + slot) == deadline);
+    mock::entry_trap = {hw::TrapKind::timer};
+    expect(native::step(kernel));
+    mock::now = deadline;
+    expect(native::step(kernel));
+    expect(!t.syscall_pending && mock::last_frame.registers[14] == 14);
+    expect(scheduler.deadline_of(sched::deadline_thread_keys + slot) == ~u64{0});
+    usize remaining = 0;
+    for (usize i = 1; i <= others; ++i)
+    {
+        const auto other = (slot + i) % sched::max_processes;
+        remaining += scheduler.deadline_of(sched::deadline_thread_keys + other) == deadline;
+        scheduler.set_process_deadline(other, ~u64{0});
+    }
+    expect(remaining >= others - 256);
+    retire(kernel, g);
+}
+
+void remote_timeout(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    auto& t = thread(kernel, g.pid, g.peer);
+    only_waiter(kernel, g);
+    input(mask({10}), 0, 41);
+    expect(!begin(kernel, g, g.peer, false, true).complete);
+    expect(native::step(kernel));
+    const auto deadline = native::signal_waits.find(t)->timeout.deadline();
+    const auto stale = deadline - 1;
+    mock::now = deadline;
+    {
+        const smp::ScopedHostedCpu other{1};
+        std::array<u16, sched::max_processes> due{};
+        expect(kernel.scheduler().expire_deadlines(mock::now, due) == 0);
+    }
+    expect(kernel.scheduler().earliest_deadline() == ~u64{0});
+    const auto abandoned = kernel.scheduler().pick(0);
+    expect(abandoned && abandoned->probed && abandoned->ref.tid == g.peer);
+    const auto claim = kernel.scheduler().claim_transition(g.pid, g.pid, sched::GroupTransition::exec);
+    expect(claim.outcome == sched::SchedulerState::ClaimOutcome::claimed);
+    kernel.scheduler().put_prev(0);
+    kernel.scheduler().unfreeze(g.pid, g.pid);
+    const auto picked = kernel.scheduler().pick(0);
+    expect(picked && picked->probed && picked->ref.tid == g.peer);
+    {
+        native::StepLock lock;
+        lock.take();
+        const native::SignalHold signals;
+        expect(native::resume_interrupted_wait(kernel, picked->ref, stale, true) == native::InterruptedWait::proceed);
+    }
+    expect(!t.syscall_pending && !native::signal_waits.find(t));
+    expect(t.native_frame.registers[14] == static_cast<u64>(-11));
+    expect(kernel.posix().activate(0).ok());
+    retire(kernel, g);
+}
+
+void scheduler_steps(Kernel& kernel, bool finite, bool cross_deadline = false)
 {
     const auto g = create(kernel);
     auto& t = thread(kernel, g.pid, g.peer);
@@ -943,6 +1017,12 @@ void scheduler_steps(Kernel& kernel, bool finite)
     if (finite)
     {
         mock::now = native::signal_waits.find(t)->timeout.deadline();
+        if (cross_deadline)
+        {
+            // Expiry probes the owner after the first step sample.
+            --mock::now;
+            mock::after_sample_ns = 1;
+        }
     }
     else
     {
@@ -1690,8 +1770,11 @@ int main()
         }
     }
     cancellation_and_wake(kernel, false, false, true);
+    backlogged_alarm(kernel);
+    remote_timeout(kernel);
     scheduler_steps(kernel, false);
     scheduler_steps(kernel, true);
+    scheduler_steps(kernel, true, true);
     owner_retirement(kernel, false);
     owner_retirement(kernel, true);
     admission_rollback(kernel);

@@ -305,6 +305,8 @@ otherwise on last release. Retirement removes it from both counts once.
 An empty ready set skips the node walk. The holder rechecks readiness under
 the lock before opening the gate. Legacy sync keeps the volume dirty while
 any detached node remains, even when none is ready.
+`durable_report()` reads the last published snapshot under the identity
+lock. It never takes the provider gate or inherits orphan cleanup.
 
 Maintained timestamps follow the [strict provider policy](../qualification/MAINTAINED_EXT4_TIMESTAMPS.md).
 Each nonzero regular read, including EOF, needs its own access event. A

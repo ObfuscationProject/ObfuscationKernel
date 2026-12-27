@@ -44,7 +44,13 @@ struct ProcSystem
     u64 switches{}, created_processes{}, last_pid{};
     u32 processes{}, running{}, blocked{};
     u32 online_cpus{}; // mask
-    std::array<u64, smp::max_cpus> cpu_busy_ns{};
+
+    struct Times
+    {
+        u64 user{}, system{}, idle{};
+    };
+
+    std::array<Times, smp::max_cpus> times{};
 };
 
 // Where the facts come from: the kernel (kernel_proc_source), or a hosted
@@ -80,8 +86,7 @@ public:
         pid_comm
     };
     static constexpr usize system_file_count = 5, pid_file_count = 5;
-    // Processes whose nodes exist at once: every one the kernel can hold, and
-    // some that ended while a descriptor still names them. PIDs are not
+    // Directory pagination is independent of the node cache. PIDs are not
     // reused, so such a descriptor reads ESRCH, never another process.
     static constexpr usize entry_count = 80;
     // Clock ticks per second of the times (Linux USER_HZ).

@@ -7,7 +7,12 @@
 #include "ok/user/native_shared_files.hpp"
 #include "ok/fs/vfs.hpp"
 #include "ok/smp/bringup.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "resource_drain.hpp"
+#if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
+#include <cstdlib>
+#endif
+#include "../smp/cpu_time.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
 #include "../user/signals/private_signal_scheduler_relocation.hpp"
 #endif
@@ -260,8 +265,13 @@ Result<ProcessSlot*> SchedulerState::prepare_process(
         return Status::overflow("process table capacity exceeded");
     }
     // Built in place: the slot is an embryo, so nothing else reaches its PCB.
-    auto& process = slot->pcb;
-    process = ProcessControlBlock{pid, validated_name.view()};
+    if (auto status = allocate_block(*slot, pid, validated_name.view()); !status)
+    {
+        release_process_slot(*slot);
+        return status;
+    }
+    auto& process = slot->block();
+    process.children_.bind(children_);
     process.task_lock_ = &slot->task;
     process.process_slot_ = static_cast<u16>(slot - slots_.data());
     process.start_ns_ = accounting_now();
@@ -272,6 +282,7 @@ Result<ProcessSlot*> SchedulerState::prepare_process(
         .context = initial_context,
         .slot_state = ThreadSlotState::live,
     };
+    process.update_slot(process.leader());
     for (auto& mask : slot->thread_affinity)
     {
         mask.store(cpu_affinity_any, std::memory_order_relaxed);
@@ -412,6 +423,7 @@ Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuI
         thread->probe = false;
         thread->state = ProcessState::exited;
         thread->slot_state = ThreadSlotState::exited;
+        process->update_slot(*thread);
         forget_queued_locked(slot, *thread);
     }
     release_wait_links(*process, *thread);
@@ -530,6 +542,7 @@ Status SchedulerState::set_cpu_affinity(ProcessId pid, u16 cpu_affinity_mask)
     TaskHold hold{slot};
     process->set_cpu_affinity_mask(effective_mask);
     slot.affinity.store(effective_mask, std::memory_order_release);
+    smp::return_work[0].post();
     return Status::success();
 }
 
@@ -588,7 +601,7 @@ Status SchedulerState::configure_cpus(usize cpu_count)
             continue;
         }
         TaskHold hold{slot};
-        for (auto& thread : slot.pcb.thread_records())
+        for (auto& thread : slot.block().thread_records())
         {
             set_on_cpu_locked(slot, thread, no_cpu);
         }
@@ -677,10 +690,14 @@ void SchedulerState::drain_queue(smp::CpuId cpu)
             continue;
         }
         auto& slot = slots_[handle->index / max_threads_per_process];
-        auto& thread = slot.pcb.threads_[handle->index % max_threads_per_process];
         smp::CpuId placed = no_cpu;
         {
             TaskHold hold{slot};
+            if (!slot.visible())
+            {
+                continue;
+            }
+            auto& thread = slot.block().threads_[handle->index % max_threads_per_process];
             if (thread.slot_state == ThreadSlotState::free || thread.tid != handle->tid || thread.queued_cpu != cpu
                 || thread.queue_sequence != handle->sequence)
             {
@@ -787,7 +804,7 @@ smp::CpuId SchedulerState::select_from(const ThreadControlBlock& thread, u32 all
 
 smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock& thread, bool requeue)
 {
-    auto& process = slot.pcb;
+    auto& process = slot.block();
     if (thread.queued_cpu != no_cpu || shutdown_admission_closed_)
     {
         return no_cpu;
@@ -817,9 +834,13 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock&
     for (;;)
     {
         const auto cpu = select_from(thread, allowed);
-        if (run_queues_.get(cpu).push(handle, thread.fair_lag_ns))
+        if (run_queues_.get(cpu).push(thread.queue_node, handle, thread.fair_lag_ns))
         {
             set_queued_locked(slot, thread, cpu);
+            if (cpu != 0 && (allowed & 1) && thread.on_cpu == no_cpu)
+            {
+                smp::return_work[0].post();
+            }
             return cpu;
         }
         // A closed queue (its CPU went offline meanwhile) or a full one.
@@ -838,6 +859,7 @@ void SchedulerState::notify_cpu(smp::CpuId cpu)
     {
         return;
     }
+    smp::return_work[cpu].post_before_wake();
     const auto self = smp::current_cpu();
     if (cpu != self && self < smp::max_cpus)
     {
@@ -869,7 +891,7 @@ void SchedulerState::set_queued_locked(ProcessSlot& slot, ThreadControlBlock& th
         smp::count_check(smp::KernelCheck::queue, "queued_cpu written without the task lock");
     }
     thread.queued_cpu = cpu;
-    if (const auto index = slot.pcb.slot_of(thread); index < max_threads_per_process)
+    if (const auto index = slot.block().slot_of(thread); index < max_threads_per_process)
     {
         slot.queued_cpu[index].store(cpu, std::memory_order_release);
     }
@@ -882,7 +904,7 @@ void SchedulerState::set_on_cpu_locked(ProcessSlot& slot, ThreadControlBlock& th
         smp::count_check(smp::KernelCheck::queue, "on_cpu written without the task lock");
     }
     thread.on_cpu = cpu;
-    if (const auto index = slot.pcb.slot_of(thread); index < max_threads_per_process)
+    if (const auto index = slot.block().slot_of(thread); index < max_threads_per_process)
     {
         slot.on_cpu[index].store(cpu, std::memory_order_release);
     }
@@ -901,7 +923,7 @@ bool SchedulerState::may_queue(const ProcessSlot& slot, const ThreadControlBlock
     {
         return true;
     }
-    return !slot.pcb.job_.stopped && queue_admits_state(thread);
+    return !slot.block().job_.stopped && queue_admits_state(thread);
 }
 
 bool SchedulerState::affinity_admits(const ProcessControlBlock& process, smp::CpuId cpu) const
@@ -946,6 +968,16 @@ bool SchedulerState::repair_affinity(ProcessControlBlock& process, ThreadControl
     return true;
 }
 
+bool SchedulerState::single_threaded(const ProcessControlBlock& process)
+{
+    if (!in_table(process))
+    {
+        return process.live_count() == 1;
+    }
+    TaskHold hold{task_slot(process)};
+    return process.live_count() == 1;
+}
+
 Status SchedulerState::set_thread_affinity(ProcessControlBlock& process, ThreadControlBlock& thread, u16 mask)
 {
     if ((process.cpu_affinity_mask() & mask & online_cpus()) == 0)
@@ -958,34 +990,57 @@ Status SchedulerState::set_thread_affinity(ProcessControlBlock& process, ThreadC
         store_thread_affinity(process, thread, mask);
         return {};
     }
-    TaskHold hold{task_slot(process)};
-    store_thread_affinity(process, thread, mask);
+    smp::CpuId kick = no_cpu;
+    {
+        TaskHold hold{task_slot(process)};
+        store_thread_affinity(process, thread, mask);
+        const auto on = thread.on_cpu;
+        if (on < smp::max_cpus && on != smp::current_cpu() && !(effective_affinity(process, thread) & (1u << on)))
+        {
+            kick = on;
+        }
+    }
+    if (kick != no_cpu)
+    {
+        smp::send_ipi(kick, smp::ipi_kick);
+    }
     return {};
+}
+
+ThreadControlBlock* SchedulerState::find_record(ThreadId tid)
+{
+    check_lookup("SchedulerState::find_record");
+    auto index = directory_.lookup(tid);
+    if (!index)
+    {
+        return nullptr;
+    }
+    auto& slot = slots_[*index / max_threads_per_process];
+    TaskHold hold{slot};
+    if (!slot.visible())
+    {
+        return nullptr;
+    }
+    auto& thread = slot.block().thread_slot(*index % max_threads_per_process);
+    return thread.tid == tid && RecordedThreadSlot{}(thread.slot_state) ? &thread : nullptr;
 }
 
 ThreadControlBlock* SchedulerState::find_thread_by_tid(ThreadId tid)
 {
     check_lookup("SchedulerState::find_thread_by_tid");
-    if (!tid)
+    const auto index = directory_.lookup(tid);
+    if (!index)
     {
         return nullptr;
     }
-    for (auto& process : process_range())
+    auto& slot = slots_[*index / max_threads_per_process];
+    TaskHold hold{slot};
+    if (!slot.visible() || slot.block().departed())
     {
-        TaskHold hold{task_slot(process)};
-        if (process.departed())
-        {
-            continue;
-        }
-        for (auto& thread : process.live_threads())
-        {
-            if (thread.tid == tid)
-            {
-                return &thread;
-            }
-        }
+        return nullptr;
     }
-    return nullptr;
+    auto& thread = slot.block().thread_slot(*index % max_threads_per_process);
+    return thread.tid == tid && thread.slot_state == ThreadSlotState::live ? &thread : nullptr;
 }
 
 u64 SchedulerState::affinity_broken() const
@@ -1035,7 +1090,7 @@ bool SchedulerState::eligible_on(ThreadHandle handle, smp::CpuId queue, smp::Cpu
         return false;
     }
     const auto& slot = slots_[handle.index / max_threads_per_process];
-    const auto& process = slot.pcb;
+    const auto& process = slot.block();
     // The victim's queue lock is held, so no task lock may be taken here.
     if (!slot.visible() || process.departed() || process.job_.stopped || slot.flagged(RunFlag::frozen))
     {
@@ -1067,12 +1122,16 @@ std::optional<ThreadRef> SchedulerState::dequeue_thread(smp::CpuId cpu)
             continue;
         }
         auto& slot = slots_[handle->index / max_threads_per_process];
-        auto& thread = slot.pcb.threads_[handle->index % max_threads_per_process];
-        auto* process = &slot.pcb;
         smp::CpuId placed = no_cpu;
         std::optional<ThreadRef> taken{};
         {
             TaskHold hold{slot};
+            if (!slot.visible())
+            {
+                continue;
+            }
+            auto& thread = slot.block().threads_[handle->index % max_threads_per_process];
+            auto* process = &slot.block();
             if (thread.slot_state == ThreadSlotState::free || thread.tid != handle->tid || thread.queued_cpu != cpu
                 || thread.queue_sequence != handle->sequence)
             {
@@ -1131,8 +1190,16 @@ std::optional<ThreadRef> SchedulerState::dequeue_thread(smp::CpuId cpu)
         if (stolen)
         {
             auto& slot = slots_[stolen->index / max_threads_per_process];
-            auto& thread = slot.pcb.threads_[stolen->index % max_threads_per_process];
             TaskHold hold{slot};
+            if (!slot.visible())
+            {
+                continue;
+            }
+            auto& thread = slot.block().threads_[stolen->index % max_threads_per_process];
+            if (thread.tid != stolen->tid || thread.queued_cpu != victim || thread.queue_sequence != stolen->sequence)
+            {
+                continue;
+            }
             set_queued_locked(slot, thread, no_cpu);
             thread.fair_lag_ns = lag;
             return ThreadRef{thread.owner, thread.tid};
@@ -1236,11 +1303,15 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
             continue;
         }
         auto& slot = slots_[handle->index / max_threads_per_process];
-        auto& thread = slot.pcb.threads_[handle->index % max_threads_per_process];
         smp::CpuId placed = no_cpu;
         std::optional<Picked> picked{};
         {
             TaskGuard guard{slot};
+            if (!slot.visible())
+            {
+                continue;
+            }
+            auto& thread = slot.block().threads_[handle->index % max_threads_per_process];
             // A reused slot holds another tid: the entry is stale.
             if (thread.slot_state == ThreadSlotState::free || thread.tid != handle->tid)
             {
@@ -1260,7 +1331,7 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
                 smp::count_check(smp::KernelCheck::queue, "queued thread is on a CPU");
                 continue;
             }
-            const auto& process = slot.pcb;
+            const auto& process = slot.block();
             if (thread.slot_state != ThreadSlotState::live || !may_queue(slot, thread)
                 || slot.state() != ProcessLifecycle::live || process.state_ == ProcessState::zombie
                 || process.state_ == ProcessState::exited)
@@ -1297,28 +1368,59 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
     }
 }
 
-void SchedulerState::account_user_mode(bool entering)
+void SchedulerState::account_user_mode(UserEntry entry)
 {
     const auto& current = cpu_slots_[smp::current_cpu()];
     if (!current.thread || !current.process)
     {
         return;
     }
+    // Leave task-lock contention outside the measured stretch.
+    using Mode = smp::CpuTime::Mode;
+    auto& cpu = smp::cpu_time[smp::current_cpu()];
+    const auto clock = [this] { return accounting_now(); };
+    const auto now = entry == UserEntry::begin ? 0 : cpu.transition(Mode::system, clock);
     TaskHold hold{task_slot(*current.process)};
     auto& thread = *current.thread;
-    const auto now = accounting_now();
-    if (entering)
+    if (entry == UserEntry::begin)
     {
-        thread.user_since_ns = now;
+        thread.user_since_ns = cpu.transition(Mode::user, clock);
         return;
     }
-    if (thread.user_since_ns && now > thread.user_since_ns)
+    if (entry == UserEntry::trapped && thread.user_since_ns && now > thread.user_since_ns)
     {
         const auto elapsed = now - thread.user_since_ns;
         thread.user_ns += elapsed;
         current.process->user_ns_ += elapsed;
     }
     thread.user_since_ns = 0;
+}
+
+static u64 residency_ns(
+    const SchedulerState& scheduler,
+    const ProcessControlBlock& process,
+    const ThreadControlBlock* selected,
+    u64 now,
+    bool classified
+)
+{
+    u64 total = selected ? selected->cpu_ns : process.cpu_ns();
+    // Exit marks a record before vacate_cpu_slot folds its last slice.
+    for (const auto& thread : process.thread_records())
+    {
+        if ((selected && &thread != selected) || thread.on_cpu >= smp::max_cpus)
+        {
+            continue;
+        }
+        const auto since = scheduler.cpu_slot(thread.on_cpu).times.read().since_ns;
+        // Neither side of the split can claim an entry until the backend returns.
+        const auto end = classified && thread.user_since_ns ? thread.user_since_ns : now;
+        if (since && end > since)
+        {
+            total += end - since;
+        }
+    }
+    return total;
 }
 
 CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
@@ -1333,27 +1435,21 @@ CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
     {
         return {};
     }
-    u64 total = selected ? selected->cpu_ns : process.cpu_ns_;
-    u64 user = selected ? selected->user_ns : process.user_ns_;
-    const auto now = accounting_now();
-    // Exit marks a record before vacate_cpu_slot folds its last slice.
-    for (const auto& thread : process.thread_records())
-    {
-        if ((selected && &thread != selected) || thread.on_cpu >= smp::max_cpus)
-        {
-            continue;
-        }
-        const auto since = cpu_slots_[thread.on_cpu].times.read().since_ns;
-        if (since && now > since)
-        {
-            total += now - since;
-        }
-        if (thread.user_since_ns && now > thread.user_since_ns)
-        {
-            user += now - thread.user_since_ns;
-        }
-    }
+    const auto total = residency_ns(*this, process, selected, accounting_now(), true);
+    const auto user = selected ? selected->user_ns : process.user_ns_;
     return {user, total > user ? total - user : 0};
+}
+
+void SchedulerState::begin_probe(smp::CpuId cpu)
+{
+    if (cpu >= cpu_slots_.size() || !cpu_slots_[cpu].occupied())
+    {
+        return;
+    }
+    auto& current = cpu_slots_[cpu];
+    TaskHold hold{task_slot(*current.process)};
+    // A probe arriving during the check must survive the next park.
+    current.thread->probe = false;
 }
 
 bool SchedulerState::resume_current(smp::CpuId cpu)
@@ -1502,7 +1598,7 @@ usize SchedulerState::audit_queues()
         u32 placed = 0;
         {
             TaskGuard guard{slot};
-            auto& process = slot.pcb;
+            auto& process = slot.block();
             // A frozen group's threads stay unqueued on purpose (spec 4.8).
             if (process.execution() != ProcessExecution::user_process || slot.flagged(RunFlag::frozen)
                 || (process.job_.stopped && !slot.flagged(RunFlag::pending_exit)))
@@ -1627,7 +1723,7 @@ void SchedulerState::forget_queued(const ProcessControlBlock& process, ThreadCon
     {
         if (thread.queued_cpu < smp::max_cpus)
         {
-            static_cast<void>(run_queues_.get(thread.queued_cpu).remove(handle_of(process, thread)));
+            static_cast<void>(run_queues_.get(thread.queued_cpu).remove(thread.queue_node, handle_of(process, thread)));
         }
         thread.queued_cpu = no_cpu;
         return;
@@ -1645,7 +1741,9 @@ void SchedulerState::forget_queued_locked(ProcessSlot& slot, ThreadControlBlock&
     }
     if (thread.queued_cpu < smp::max_cpus)
     {
-        static_cast<void>(run_queues_.get(thread.queued_cpu).remove(handle_of(slot.pcb, thread)));
+        static_cast<void>(
+            run_queues_.get(thread.queued_cpu).remove(thread.queue_node, handle_of(slot.block(), thread))
+        );
     }
     set_queued_locked(slot, thread, no_cpu);
 }
@@ -1667,7 +1765,10 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     }
     if (!in_table(*process))
     {
-        current.times.write({.since_ns = 0, .busy_ns = current.times.read().busy_ns});
+        auto times = current.times.read();
+        times.current = {};
+        times.since_ns = 0;
+        current.times.write(times);
         if (thread && thread->tid == tid && thread->on_cpu == cpu)
         {
             thread->on_cpu = no_cpu;
@@ -1678,11 +1779,20 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     smp::CpuId placed = no_cpu;
     {
         TaskHold hold{slot};
-        const auto times = current.times.read();
-        const auto now = accounting_now();
-        const u64 ran = now > times.since_ns ? now - times.since_ns : 0;
-        slot.pcb.cpu_ns_ += ran;
-        current.times.write({.since_ns = 0, .busy_ns = times.busy_ns + ran});
+        auto times = current.times.read();
+        u64 now{}, ran{};
+        current.times.publish(
+            [&]
+            {
+                now = accounting_now();
+                ran = times.since_ns && now > times.since_ns ? now - times.since_ns : 0;
+                times.current = {};
+                times.since_ns = 0;
+                times.busy_ns += ran;
+                return times;
+            }
+        );
+        slot.block().cpu_ns_ += ran;
         if (thread && thread->tid == tid && thread->on_cpu == cpu)
         {
             if (thread->state == ProcessState::running)
@@ -1697,8 +1807,13 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
             {
                 thread->fair_slept_ns = now;
             }
-            // The last write to the thread: another CPU may pick it now.
+            const bool peer = placed != no_cpu && placed != 0 && thread_admits(*process, *thread, 0);
+            // A steal requires both the queue entry and the off-CPU mirror.
             set_on_cpu_locked(slot, *thread, no_cpu);
+            if (peer)
+            {
+                smp::return_work[0].post();
+            }
         }
         // The CPU-slot pin taken by occupy; the last one of a reaped slot frees it.
         if (slot.pins == 0)
@@ -1719,19 +1834,25 @@ u64 SchedulerState::process_cpu_ns(const ProcessControlBlock& process)
     {
         return process.cpu_ns_;
     }
-    const auto usage = cpu_usage(process, 0);
-    return usage.user + usage.system;
+    TaskHold hold{task_slot(process)};
+    return residency_ns(*this, process, nullptr, accounting_now(), false);
 }
 
-u64 SchedulerState::cpu_busy_ns(smp::CpuId cpu) const
+SchedulerState::CpuTime SchedulerState::cpu_time(smp::CpuId cpu) const
 {
     if (cpu >= cpu_slots_.size())
     {
-        return 0;
+        return {};
     }
-    const auto times = cpu_slots_[cpu].times.read();
-    const auto now = accounting_now();
-    return times.since_ns && now > times.since_ns ? times.busy_ns + (now - times.since_ns) : times.busy_ns;
+    return cpu_slots_[cpu].times.observe(
+        [&](CpuTimes::Sample times)
+        {
+            const auto now = accounting_now();
+            const auto ran = times.since_ns && now > times.since_ns ? now - times.since_ns : 0;
+            const auto busy = times.busy_ns + ran;
+            return CpuTime{busy, now > busy ? now - busy : 0};
+        }
+    );
 }
 
 void SchedulerState::occupy_cpu(smp::CpuId cpu, ProcessControlBlock& process, ThreadControlBlock& thread)
@@ -1755,11 +1876,7 @@ void SchedulerState::occupy_cpu(smp::CpuId cpu, ProcessControlBlock& process, Th
         ++thread.cpu_time_ticks;
         const bool account_cpu = process_counts_as_cpu_work(process);
         process.record_dispatch(cpu, account_cpu);
-        ++current.dispatches;
-        if (account_cpu)
-        {
-            ++current.busy_dispatches;
-        }
+        current.times.dispatch(account_cpu);
         return;
     }
     if (current.occupied() || current.process)
@@ -1777,14 +1894,13 @@ void SchedulerState::occupy_cpu(smp::CpuId cpu, ProcessControlBlock& process, Th
 
 void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot& slot, ThreadControlBlock& thread)
 {
-    auto& process = slot.pcb;
+    auto& process = slot.block();
     auto& current = cpu_slots_[cpu];
     if (current.occupied())
     {
         smp::count_check(smp::KernelCheck::pin, "occupied CPU slot dispatched again");
     }
     forget_queued_locked(slot, thread);
-    thread.probe = false;
     if (thread.state != ProcessState::blocked)
     {
         thread.state = ProcessState::running;
@@ -1801,12 +1917,18 @@ void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot& slot, ThreadCont
     current.tid = thread.tid;
     current.process = &process;
     current.thread = &thread;
-    current.times.write({.since_ns = accounting_now(), .busy_ns = current.times.read().busy_ns});
-    ++current.dispatches;
-    if (account_cpu)
-    {
-        ++current.busy_dispatches;
-    }
+    static_assert(max_task_id <= ~u32{0}); // One word per identity in CpuTimes.
+    auto times = current.times.read();
+    current.times.publish(
+        [&]
+        {
+            times.since_ns = accounting_now();
+            times.current = {current.pid, current.tid};
+            ++times.dispatches;
+            times.busy_dispatches += account_cpu;
+            return times;
+        }
+    );
 }
 
 void SchedulerState::install_thread(
@@ -1818,6 +1940,7 @@ void SchedulerState::install_thread(
     if (!in_table(process))
     {
         slot_thread = created;
+        process.update_slot(slot_thread);
         return;
     }
     auto& slot = task_slot(process);
@@ -1844,6 +1967,8 @@ void SchedulerState::install_thread(
         // A reused exited record may still name a stale queue entry.
         forget_queued_locked(slot, slot_thread);
         slot_thread = created;
+        process.update_slot(slot_thread);
+        directory_.install(process.thread_index(slot_thread), created.tid);
         slot_thread.on_cpu = no_cpu;
         slot_thread.queued_cpu = no_cpu;
         slot_thread.fair_lag_ns = lag;
@@ -2040,7 +2165,8 @@ ProcessId SchedulerState::current_pid(smp::CpuId cpu) const
     {
         return 0;
     }
-    return cpu_slots_[cpu].pid;
+    const auto& slot = cpu_slots_[cpu];
+    return cpu == smp::current_cpu() ? slot.pid : slot.times.read().current.pid;
 }
 
 ThreadId SchedulerState::current_tid(smp::CpuId cpu) const
@@ -2049,7 +2175,8 @@ ThreadId SchedulerState::current_tid(smp::CpuId cpu) const
     {
         return 0;
     }
-    return cpu_slots_[cpu].tid;
+    const auto& slot = cpu_slots_[cpu];
+    return cpu == smp::current_cpu() ? slot.tid : slot.times.read().current.tid;
 }
 
 // The caller's own process and thread: the ones this CPU's slot names, valid
@@ -2074,7 +2201,7 @@ ProcessControlBlock* SchedulerState::find(ProcessId pid)
     }
     check_lookup("SchedulerState::find");
     auto* slot = visible_slot(pid);
-    return slot ? &slot->pcb : nullptr;
+    return slot ? &slot->block() : nullptr;
 }
 
 const ProcessControlBlock* SchedulerState::find(ProcessId pid) const
@@ -2085,49 +2212,33 @@ const ProcessControlBlock* SchedulerState::find(ProcessId pid) const
     }
     check_lookup("SchedulerState::find");
     const auto* slot = visible_slot(pid);
-    return slot ? &slot->pcb : nullptr;
+    return slot ? &slot->block() : nullptr;
 }
 
 ProcessSlot* SchedulerState::visible_slot(ProcessId pid)
 {
-    for (auto slot_index : occupied_slots())
-    {
-        auto& slot = slots_[slot_index];
-        if (slot.names(pid))
-        {
-            return &slot;
-        }
-    }
-    return nullptr;
+    return const_cast<ProcessSlot*>(static_cast<const SchedulerState*>(this)->visible_slot(pid));
 }
 
 const ProcessSlot* SchedulerState::visible_slot(ProcessId pid) const
 {
-    for (auto slot_index : occupied_slots())
-    {
-        const auto& slot = slots_[slot_index];
-        if (slot.names(pid))
-        {
-            return &slot;
-        }
-    }
-    return nullptr;
+    auto i = slot_of(pid);
+    return i && slots_[*i].names(pid) ? &slots_[*i] : nullptr;
 }
 
 std::optional<usize> SchedulerState::slot_of(ProcessId pid) const
 {
-    if (!pid)
+    auto i = directory_.lookup(pid);
+    if (!i || *i % max_threads_per_process)
     {
-        return std::nullopt;
+        return {};
     }
-    for (auto i : occupied_slots())
+    const auto slot = *i / max_threads_per_process;
+    if (slots_[slot].pid.load(std::memory_order_acquire) != pid)
     {
-        if (slots_[i].pid.load(std::memory_order_acquire) == pid)
-        {
-            return i;
-        }
+        return {};
     }
-    return std::nullopt;
+    return slot;
 }
 
 ProcessPin SchedulerState::pin(ProcessId pid)
@@ -2139,14 +2250,18 @@ ProcessPin SchedulerState::pin(ProcessId pid)
 ProcessSlot* SchedulerState::claim_process_slot()
 {
     const TableHold table{task_table_};
-    auto* slot = claim_free_slot(slots_.data(), slots_.size(), next_slot_);
-    if (slot)
+    const auto index = directory_.claim(next_slot_);
+    if (!index)
     {
-        const auto index = static_cast<usize>(slot - slots_.data());
-        slot->occupied_word = &occupied_[index / 32];
-        slot->occupied_bit = u32{1} << (index % 32);
+        return nullptr;
     }
-    return slot;
+    auto& slot = slots_[*index];
+    TaskHold hold{slot};
+    next_slot_ = (*index + 1) % max_processes;
+    slot.directory = &directory_;
+    slot.number = static_cast<u16>(*index);
+    slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::embryo), std::memory_order_release);
+    return &slot;
 }
 
 void SchedulerState::release_process_slot(ProcessSlot& slot)
@@ -2162,6 +2277,7 @@ void SchedulerState::free_thread_slot(ProcessControlBlock& process, ThreadContro
     {
         forget_queued(process, thread);
         thread = ThreadControlBlock{};
+        process.update_slot(thread);
         return;
     }
     // A free slot keeps no channel entry and no deadline (spec 3.3).
@@ -2172,7 +2288,9 @@ void SchedulerState::free_thread_slot(ProcessControlBlock& process, ThreadContro
     // A wake can queue the waiter until this reset takes the task lock.
     forget_queued_locked(slot, thread);
     forget_wait_deadline_locked(process.thread_index(thread));
+    directory_.erase(process.thread_index(thread));
     thread = ThreadControlBlock{};
+    process.update_slot(thread);
     set_on_cpu_locked(slot, thread, no_cpu);
     set_queued_locked(slot, thread, no_cpu);
 }
@@ -2180,7 +2298,7 @@ void SchedulerState::free_thread_slot(ProcessControlBlock& process, ThreadContro
 u16 SchedulerState::thread_affinity(const ProcessControlBlock& process, const ThreadControlBlock& thread) const
 {
     const auto index = process.thread_index(thread);
-    if (index == invalid_thread_index || &slots_[index / max_threads_per_process].pcb != &process)
+    if (index >= max_thread_slots || slots_[index / max_threads_per_process].pcb != &process)
     {
         return cpu_affinity_any;
     }
@@ -2198,7 +2316,7 @@ void SchedulerState::store_thread_affinity(
 )
 {
     const auto index = process.thread_index(thread);
-    if (index == invalid_thread_index || &slots_[index / max_threads_per_process].pcb != &process)
+    if (index >= max_thread_slots || slots_[index / max_threads_per_process].pcb != &process)
     {
         return;
     }
@@ -2206,6 +2324,7 @@ void SchedulerState::store_thread_affinity(
     slot.thread_affinity[index % max_threads_per_process].store(mask, std::memory_order_relaxed);
     // The process mask's mirror follows too: exec sets the PCB mask directly.
     slot.affinity.store(process.cpu_affinity_mask(), std::memory_order_release);
+    smp::return_work[0].post();
 }
 
 ThreadControlBlock* SchedulerState::thread_at(ThreadHandle handle)
@@ -2216,8 +2335,12 @@ ThreadControlBlock* SchedulerState::thread_at(ThreadHandle handle)
         return nullptr;
     }
     auto& slot = slots_[handle.index / max_threads_per_process];
-    auto& thread = slot.pcb.threads_[handle.index % max_threads_per_process];
     const auto state = slot.state();
+    if (!lifecycle_visible(state))
+    {
+        return nullptr;
+    }
+    auto& thread = slot.block().threads_[handle.index % max_threads_per_process];
     return state != ProcessLifecycle::free && state != ProcessLifecycle::embryo
                    && thread.slot_state != ThreadSlotState::free && thread.tid == handle.tid
                ? &thread
@@ -2266,7 +2389,8 @@ CpuSchedulingStats SchedulerState::cpu_stats(smp::CpuId cpu) const
         return {};
     }
     const auto& slot = cpu_slots_[cpu];
-    return {slot.dispatches, slot.busy_dispatches, slot.pid, slot.tid};
+    const auto times = slot.times.read();
+    return {times.dispatches, times.busy_dispatches, times.current.pid, times.current.tid};
 }
 
 u64 SchedulerState::total_dispatches() const
@@ -2274,7 +2398,7 @@ u64 SchedulerState::total_dispatches() const
     u64 total = 0;
     for (usize i = 0; i < cpu_count_; ++i)
     {
-        total += cpu_slots_[i].dispatches;
+        total += cpu_slots_[i].times.read().dispatches;
     }
     return total;
 }
@@ -2284,18 +2408,19 @@ u64 SchedulerState::total_accounted_dispatches() const
     u64 total = 0;
     for (usize i = 0; i < cpu_count_; ++i)
     {
-        total += cpu_slots_[i].busy_dispatches;
+        total += cpu_slots_[i].times.read().busy_dispatches;
     }
     return total;
 }
 
 u8 SchedulerState::cpu_usage_percent(smp::CpuId cpu) const
 {
-    if (cpu >= cpu_count_ || cpu_slots_[cpu].dispatches == 0)
+    if (cpu >= cpu_count_)
     {
         return 0;
     }
-    return static_cast<u8>((cpu_slots_[cpu].busy_dispatches * 100u) / cpu_slots_[cpu].dispatches);
+    const auto times = cpu_slots_[cpu].times.read();
+    return times.dispatches ? static_cast<u8>((times.busy_dispatches * 100u) / times.dispatches) : 0;
 }
 
 u8 SchedulerState::process_usage_percent(ProcessId pid) const
@@ -2321,6 +2446,107 @@ u16 SchedulerState::configured_cpu_mask() const
     }
     return static_cast<u16>((1u << cpu_count_) - 1u);
 }
+
+namespace
+{
+constexpr usize field_start = (sizeof(ProcessControlBlock) + 63) & ~usize{63};
+} // namespace
+
+Status SchedulerState::bind_process_frames(memory::FrameAllocator& frames, usize limit, usize reserve)
+{
+    if (created_processes_)
+    {
+        return Status::busy("process storage already in use");
+    }
+    auto status = process_runs_.bind(frames, limit, reserve);
+    frame_backed_ = status.ok();
+    return status;
+}
+
+Status SchedulerState::allocate_block(ProcessSlot& slot, ProcessId pid, std::string_view name)
+{
+    const auto pages = (field_start + fields_.bytes() + 4095) / 4096;
+    uptr base{};
+#if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
+    // Standalone hosted schedulers have no boot memory map.
+    if (!frame_backed_)
+    {
+        base = reinterpret_cast<uptr>(std::aligned_alloc(4096, pages * 4096));
+    }
+    else
+#endif
+    {
+        auto run = process_runs_.allocate_object_run(pages, 4096, false);
+        if (!run)
+        {
+            return run.status();
+        }
+        base = run.value();
+    }
+    if (!base)
+    {
+        return Status::no_memory("process storage exhausted");
+    }
+    slot.pcb = ::new (reinterpret_cast<void*>(base)) ProcessControlBlock(pid, name);
+    slot.pcb->charges_ = &process_charges_;
+    process_charges_.acquire(slot.pcb->credentials().uid);
+    slot.storage = this;
+    slot.retire = [](void* owner, u16 index, ProcessControlBlock* block)
+    { static_cast<SchedulerState*>(owner)->release_block(index, block); };
+    if (prepare_fields_)
+    {
+        const smp::ScopedSpinLock guard(fields_lock_);
+        if (auto status = prepare_fields_(base + field_start, field_count_ + 1); !status)
+        {
+            return status;
+        }
+        ++field_count_;
+        fields_.set(slot.number, base + field_start);
+    }
+    return {};
+}
+
+void SchedulerState::release_block(u16 index, ProcessControlBlock* block)
+{
+    if (prepare_fields_)
+    {
+        const smp::ScopedSpinLock guard(fields_lock_);
+        if (fields_.get(index))
+        {
+            fields_.set(index, 0);
+            --field_count_;
+        }
+    }
+    process_charges_.release(block->credentials().uid);
+    block->~ProcessControlBlock();
+#if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
+    if (!frame_backed_)
+    {
+        std::free(block);
+        return;
+    }
+#endif
+    if (!process_runs_.release_object_run(reinterpret_cast<uptr>(block), (field_start + fields_.bytes() + 4095) / 4096))
+    {
+        smp::count_check(smp::KernelCheck::pin, "process block release failed");
+    }
+}
+#if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
+SchedulerState::~SchedulerState()
+{
+    for (auto& slot : slots_)
+    {
+        if (slot.visible())
+        {
+            for (const auto& thread : slot.block().thread_records())
+            {
+                release_wait_links(slot.block(), thread);
+            }
+        }
+        slot.reclaim();
+    }
+}
+#endif
 
 SchedulerState::SchedulerState()
 {
@@ -2478,9 +2704,12 @@ Status SchedulerState::drain_all_resources()
 {
     // Refuse before consuming any other process or boot descriptor. A prepared
     // operation owns a PID-resolved reservation until publication/cancellation.
-    if (active_unix_receives_ || active_descriptor_reservations_)
     {
-        return Status::busy("prepared descriptor operations prevent global resource drain");
+        const OfdTableLock::Guard table(ofd_table_);
+        if (active_unix_receives_ || active_descriptor_reservations_)
+        {
+            return Status::busy("prepared descriptor operations prevent global resource drain");
+        }
     }
     if (resource_drain_report_.active)
     {
@@ -2663,7 +2892,11 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     }
     // Fork capacity is a retryable process-resource limit (EAGAIN), not an
     // arithmetic overflow. Check before retaining cwd or descriptor ownership.
-    if (source->children().full() || occupied_slots().full())
+    if (!process_charges_.admits(source->credentials().uid))
+    {
+        return Status::would_block("real UID process limit reached");
+    }
+    if (source->children().full() || directory_.full())
     {
         return Status::would_block("fork process or child table capacity exceeded");
     }
@@ -2696,7 +2929,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
         return slot.status();
     }
     ++next_task_id_;
-    auto* child = &slot.value()->pcb;
+    auto* child = &slot.value()->block();
     child->command_name_ = source->command_name_;
     child->command_line_ = source->command_line_;
     child->command_line_size_ = source->command_line_size_;
@@ -2743,7 +2976,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     child_thread.tls.robust_list_length = 0;
     child_thread.wait_reason = ThreadWaitReason::none;
     child->set_parent(parent);
-    staged_forks_ |= u64{1} << child->process_slot();
+    staged_forks_.set(child->process_slot(), true);
     const auto id = child->pid();
     if (publish)
     {
@@ -2762,12 +2995,13 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
 ProcessControlBlock* SchedulerState::staged_fork(ProcessId parent, ProcessId child)
 {
     smp::check_bkl("SchedulerState::staged_fork");
-    for (auto index : SlotIndices{staged_forks_})
+    for (auto index : staged_forks_.indices())
     {
         auto& slot = slots_[index];
-        if (slot.state() == ProcessLifecycle::embryo && slot.pcb.pid() == child && slot.pcb.parent_pid() == parent)
+        if (slot.state() == ProcessLifecycle::embryo && slot.block().pid() == child
+            && slot.block().parent_pid() == parent)
         {
-            return &slot.pcb;
+            return &slot.block();
         }
     }
     return nullptr;
@@ -2785,7 +3019,7 @@ Status SchedulerState::discard_fork(ProcessId parent, ProcessId child)
     {
         return Status::busy("fork still owns native resources");
     }
-    staged_forks_ &= ~(u64{1} << process->process_slot());
+    staged_forks_.set(process->process_slot(), false);
     release_resources(process->resources());
     release_process_slot(task_slot(*process));
     return {};
@@ -2803,7 +3037,7 @@ Status SchedulerState::publish_fork(ProcessId parent, ProcessId child)
         // A group kill either sees the child or condemns the parent first.
         const TableHold table{task_table_};
         auto* source = visible_slot(parent);
-        if (!source || source->pcb.departed())
+        if (!source || source->block().departed())
         {
             return Status::not_found("fork parent departed");
         }
@@ -2818,15 +3052,15 @@ Status SchedulerState::publish_fork(ProcessId parent, ProcessId child)
                 return Status::interrupted("fork parent has a pending exit");
             }
         }
-        if (auto status = source->pcb.add_child(child); !status)
+        if (auto status = source->block().append_child(child); !status)
         {
             return status;
         }
-        process->group_ = source->pcb.group_;
-        process->session_ = source->pcb.session_;
+        process->group_ = source->block().group_;
+        process->session_ = source->block().session_;
         process->set_state(ProcessState::runnable);
         process->leader().state = ProcessState::runnable;
-        staged_forks_ &= ~(u64{1} << process->process_slot());
+        staged_forks_.set(process->process_slot(), false);
         auto& slot = task_slot(*process);
         publish_slot(slot, child);
         ++created_processes_;
@@ -2845,18 +3079,8 @@ const ProcessControlBlock* SchedulerState::session_process(ProcessId task) const
     {
         return process;
     }
-    for (const auto& process : processes())
-    {
-        TaskHold hold{const_cast<SchedulerState*>(this)->task_slot(process)};
-        for (const auto& thread : process.live_threads())
-        {
-            if (thread.tid == task && thread.owner == process.pid())
-            {
-                return &process;
-            }
-        }
-    }
-    return nullptr;
+    auto* thread = const_cast<SchedulerState*>(this)->find_thread_by_tid(task);
+    return thread ? find(thread->owner) : nullptr;
 }
 
 Result<ProcessId> SchedulerState::process_group(ProcessId caller, i32 pid) const
@@ -3134,6 +3358,9 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         set_on_cpu_locked(slot, thread, cpu);
         current.tid = thread.tid;
         current.thread = &thread;
+        auto times = current.times.read();
+        times.current.tid = thread.tid;
+        current.times.write(times);
     }
     // Siblings hold nothing any more (their leases are escrowed): their
     // slots are cleared in place and the leader's slot carries the image.
@@ -3158,6 +3385,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         thread.probe = false;
         thread.state = ProcessState::runnable;
         thread.slot_state = ThreadSlotState::live;
+        process->update_slot(thread);
     };
     process->set_execution(
         context.mode == arch::PrivilegeMode::user ? ProcessExecution::user_process : ProcessExecution::kernel_thread
@@ -3271,10 +3499,12 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
             thread.probe = false;
             thread.state = ProcessState::exited;
             thread.slot_state = ThreadSlotState::exited;
+            process->update_slot(thread);
             forget_queued_locked(*slot, thread);
         }
         slot->lifecycle.store(static_cast<u32>(ProcessLifecycle::zombie), std::memory_order_release);
     }
+    track_orphan(*process);
     // A zombie keeps no channel entry and no timer deadline.
     for (const auto& thread : process->thread_records())
     {
@@ -3302,33 +3532,37 @@ Status SchedulerState::begin_process_exit(ProcessId pid)
     }
     auto* init = find(user_adoption_target(pid));
     usize adopted = 0;
-    for (const auto child_pid : source->children())
+    std::array<u32, max_processes / 32> seen{};
+    auto first = [&](const ProcessControlBlock& child)
     {
-        const auto* child = find(child_pid);
-        if (!child || child->parent_pid() != pid)
+        const auto index = child.process_slot();
+        auto& word = seen[index / 32];
+        const u32 bit = 1u << (index % 32);
+        if (word & bit)
         {
-            return Status::fault("departing process has an invalid child link");
+            return false;
         }
-        usize source_links = 0;
-        for (const auto linked : source->children())
+        word |= bit;
+        return true;
+    };
+    if (init && !source->children().empty())
+    {
+        for (auto existing : init->children())
         {
-            source_links += linked == child_pid;
-        }
-        if (source_links != 1)
-        {
-            return Status::fault("departing process has a duplicate child link");
-        }
-        if (init && child->execution() == ProcessExecution::user_process)
-        {
-            for (const auto existing : init->children())
+            if (auto* child = find(existing))
             {
-                if (existing == child_pid)
-                {
-                    return Status::fault("init already owns departing child");
-                }
+                static_cast<void>(first(*child));
             }
-            ++adopted;
         }
+    }
+    for (auto id : source->children())
+    {
+        const auto* child = find(id);
+        if (!child || child->parent_pid() != pid || !first(*child))
+        {
+            return Status::fault("invalid or duplicate departing child link");
+        }
+        adopted += init && child->execution() == ProcessExecution::user_process;
     }
     if (init && init->children().size() + adopted > max_process_children)
     {
@@ -3350,9 +3584,10 @@ Status SchedulerState::begin_process_exit(ProcessId pid)
         auto* child = find(child_pid);
         const bool to_init = init && child->execution() == ProcessExecution::user_process;
         child->set_parent(to_init ? user_init_pid : 0);
+        track_orphan(*child);
         if (to_init)
         {
-            static_cast<void>(init->add_child(child_pid));
+            static_cast<void>(init->append_child(child_pid));
             if (child->departed() || child->job_.stop_report || child->job_.continue_report)
             {
                 wake_job_waiters(*child);
@@ -3419,6 +3654,10 @@ Status SchedulerState::reparent_children(ProcessId from, ProcessId to)
     {
         return Status::not_found("reparent process not found");
     }
+    if (target && target->departed())
+    {
+        return Status::invalid_argument("reparent destination has exited");
+    }
     // Reject descendants before waking any waiter or moving the first child.
     usize depth = 0;
     for (const auto* ancestor = target; ancestor; ancestor = find(ancestor->parent_pid()))
@@ -3442,6 +3681,7 @@ Status SchedulerState::reparent_children(ProcessId from, ProcessId to)
         // The old parent's selectors may no longer match any child.
         wake_job_waiters(*process);
         process->set_parent(to);
+        track_orphan(*process);
         if (target != nullptr)
         {
             static_cast<void>(target->add_child(child));
@@ -3515,6 +3755,7 @@ Status SchedulerState::reap_process(ProcessId pid)
     }
     // The process released its external resources. Its slot is freed now,
     // or by the last unpin; the PCB stays in place until reallocation.
+    orphans_.set(slot->number, false);
     release_process_slot(*slot);
     return Status::success();
 }
@@ -3606,20 +3847,22 @@ Status SchedulerState::detach_completed_child_to_reaper(ProcessId parent, Proces
         return status;
     }
     process->set_parent(0);
+    track_orphan(*process);
     return Status::success();
 }
 
 Status SchedulerState::reap_orphans_checked(OrphanReapProgress& progress)
 {
     progress = {};
-    for (auto slot_index : occupied_slots())
+    for (auto slot_index : orphans_.indices())
     {
+        ++progress.examined;
         auto& slot = slots_[slot_index];
         if (!slot.visible())
         {
             continue;
         }
-        const auto& process = slot.pcb;
+        const auto& process = slot.block();
         if (process.pid() == user_init_pid || process.parent_pid() != 0 || !process.departed())
         {
             continue;
@@ -3640,14 +3883,14 @@ Status SchedulerState::reap_orphans_checked(OrphanReapProgress& progress)
 usize SchedulerState::reap_orphans()
 {
     usize reaped = 0;
-    for (auto slot_index : occupied_slots())
+    for (auto slot_index : orphans_.indices())
     {
         auto& slot = slots_[slot_index];
         if (!slot.visible())
         {
             continue;
         }
-        const auto& process = slot.pcb;
+        const auto& process = slot.block();
         if (process.pid() != user_init_pid && process.parent_pid() == 0 && process.departed()
             && reap_process(process.pid()).ok())
         {
@@ -3670,18 +3913,8 @@ ThreadControlBlock* SchedulerState::find_thread(ProcessId pid, ThreadId tid)
     {
         return own->thread;
     }
-    check_lookup("SchedulerState::find_thread");
-    if (auto* process = find(pid))
-    {
-        for (auto& thread : process->thread_records())
-        {
-            if (thread.tid == tid)
-            {
-                return &thread;
-            }
-        }
-    }
-    return nullptr;
+    auto* thread = find_record(tid);
+    return thread && thread->owner == pid ? thread : nullptr;
 }
 
 ThreadControlBlock* SchedulerState::current_thread()
@@ -3722,6 +3955,14 @@ Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason
     {
         return Status::not_found("no current thread to block");
     }
+    // A refused second arm must leave the live ticket's channels intact.
+    {
+        TaskHold hold{task_slot(*process)};
+        if (current->state != ProcessState::running || current->wait_registration.active())
+        {
+            return Status::busy("wait owner is not running or already waiting");
+        }
+    }
     // Owner unlink: entries the previous wait left go before this one links.
     release_wait_links(*process, *current);
     WaitTicket armed{};
@@ -3744,14 +3985,73 @@ Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason
         current->wait_key = key;
         current->probe = false;
         current->wait_class = initial;
+        smp::return_work[cpu].post();
     }
     // Spec 4.3 A1: linked on its channel after the arm, before the caller
     // releases the lock of the condition it checked.
     if (channel_reason(reason))
     {
-        static_cast<void>(link_wait(armed, reason, key));
+        if (!link_wait(armed, reason, key))
+        {
+            cancel_current_wait(armed);
+            return Status::overflow("wait channel sequence exhausted");
+        }
     }
     return armed;
+}
+
+WaitLinkPage* SchedulerState::grow_links(WaitLinks& links)
+{
+    if (links.pages && links.pages->used < links.pages->entries.size())
+    {
+        return links.pages;
+    }
+    uptr base{};
+#if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
+    if (!frame_backed_)
+    {
+        base = reinterpret_cast<uptr>(std::aligned_alloc(4096, 4096));
+    }
+    else
+#endif
+    {
+        auto run = process_runs_.allocate_object_run(1, 4096, false);
+        if (!run)
+        {
+            return nullptr;
+        }
+        base = run.value();
+    }
+    if (!base)
+    {
+        return nullptr;
+    }
+    links.pages = ::new (reinterpret_cast<void*>(base)) WaitLinkPage{links.pages};
+    return links.pages;
+}
+
+void SchedulerState::release_link_pages(WaitLinkPage* pages)
+{
+    while (pages)
+    {
+        auto* page = pages;
+        pages = page->next;
+        for (usize i = 0; i < page->used; ++i)
+        {
+            wait_channels_.unlink(page->entries[i]);
+        }
+#if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
+        if (!frame_backed_)
+        {
+            std::free(page);
+            continue;
+        }
+#endif
+        if (!process_runs_.release_object_run(reinterpret_cast<uptr>(page), 1))
+        {
+            smp::count_check(smp::KernelCheck::pin, "wait channel page release failed");
+        }
+    }
 }
 
 bool SchedulerState::link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 key)
@@ -3764,58 +4064,77 @@ bool SchedulerState::link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 k
     {
         key = child_channel(ticket.owner, key);
     }
-    auto& links = wait_links_[ticket.index];
-    u16 entry = WaitChannels::none;
-    if (links.count < max_wait_links)
+    if (!live_wait_owner(slots_[ticket.index / max_threads_per_process], ticket.owner))
     {
-        entry = wait_channels_.insert(
-            static_cast<u8>(reason),
-            key,
-            {static_cast<u32>(ticket.thread),
-             static_cast<u32>(ticket.generation),
-             ticket.index,
-             static_cast<u32>(ticket.owner)},
-            links.head
-        );
-    }
-    if (entry != WaitChannels::none)
-    {
-        auto& slot = slots_[ticket.index / max_threads_per_process];
-        TaskHold hold{slot};
-        if (pending_wait_locked(slot, ticket) && links.count < max_wait_links)
-        {
-            // The entry chains to the previous head (the owner's alone).
-            links.head = entry;
-            ++links.count;
-            return true;
-        }
-    }
-    else
-    {
-        // No entry: the wait cannot be woken through its channel. It
-        // completes ready within a tick and its owner re-evaluates it. A wait
-        // that is no longer pending needs nothing.
-        u64 now{};
-        {
-            const DeadlineLock::Guard guard{deadline_lock_};
-            now = deadline_clock_;
-        }
-        if (!arm_wait_deadline(ticket, now + wait_retry_ns, DeadlineAction::retry))
-        {
-            return true;
-        }
-        unqueued_waits_.store(unqueued_waits_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-        const auto cpu = smp::current_cpu();
-        if (cpu < smp::max_cpus)
-        {
-            smp::detail::owner_add(smp::evidence_cpus[cpu].unqueued);
-        }
         return false;
     }
-    // The wait completed meanwhile (a waker may have taken the entry
-    // already): nothing is left to watch, so the entry goes now.
-    static_cast<void>(wait_channels_.release(entry));
-    return true;
+    auto& thread = indexed_thread(ticket.index);
+    auto& links = thread.wait_links;
+    const WaitHashTicket identity{
+        static_cast<u32>(ticket.thread),
+        static_cast<u32>(ticket.generation),
+        ticket.index,
+        static_cast<u32>(ticket.owner)
+    };
+    const auto channel = static_cast<u8>(reason);
+    u16 entry = WaitChannels::none;
+    WaitHashEntry* local = nullptr;
+    if (links.count < thread.channels.size())
+    {
+        local = &thread.channels[links.count];
+    }
+    else if (links.count < ~u32{0})
+    {
+        entry = wait_channels_.insert(channel, key, identity, links.head);
+        if (entry == WaitChannels::none)
+        {
+            if (auto* page = grow_links(links))
+            {
+                local = &page->entries[page->used];
+            }
+        }
+    }
+    if (entry != WaitChannels::none || (local && wait_channels_.link(*local, channel, key, identity)))
+    {
+        auto& slot = slots_[ticket.index / max_threads_per_process];
+        {
+            TaskHold hold{slot};
+            if (pending_wait_locked(slot, ticket))
+            {
+                if (entry != WaitChannels::none)
+                {
+                    links.head = entry;
+                }
+                else if (links.count >= thread.channels.size())
+                {
+                    ++links.pages->used;
+                }
+                ++links.count;
+                return true;
+            }
+        }
+        // A wake won during publication.
+        if (local)
+        {
+            wait_channels_.unlink(*local);
+        }
+        else
+        {
+            static_cast<void>(wait_channels_.release(entry));
+        }
+        return true;
+    }
+    if (!wait_pending(ticket))
+    {
+        return true;
+    }
+    unqueued_waits_.store(unqueued_waits_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    const auto cpu = smp::current_cpu();
+    if (cpu < smp::max_cpus)
+    {
+        smp::detail::owner_add(smp::evidence_cpus[cpu].unqueued);
+    }
+    return false;
 }
 
 bool SchedulerState::watch_channel(WaitTicket ticket, ThreadWaitReason reason, u64 key)
@@ -3834,13 +4153,13 @@ bool SchedulerState::watch_channel(WaitTicket ticket, ThreadWaitReason reason, u
     return link_wait(ticket, reason, key);
 }
 
-void SchedulerState::release_wait_links(u16 index)
+void SchedulerState::release_wait_links(u32 index)
 {
     if (index >= max_thread_slots)
     {
         return;
     }
-    auto& links = wait_links_[index];
+    auto& links = indexed_thread(index).wait_links;
     WaitLinks taken{};
     {
         auto& slot = slots_[index / max_threads_per_process];
@@ -3849,6 +4168,12 @@ void SchedulerState::release_wait_links(u16 index)
         links = {};
     }
     // Each entry is detached if no waker took it, then freed.
+    auto& local = indexed_thread(index).channels;
+    for (usize i = 0; i < taken.count && i < local.size(); ++i)
+    {
+        wait_channels_.unlink(local[i]);
+    }
+    release_link_pages(taken.pages);
     u16 next = taken.head;
     for (usize i = 0; i < taken.count && next != WaitChannels::none; ++i)
     {
@@ -3857,7 +4182,7 @@ void SchedulerState::release_wait_links(u16 index)
     }
 }
 
-std::optional<WaitTicket> SchedulerState::pending_ticket(u16 index, u32 owner, u32 thread, u32 generation)
+std::optional<WaitTicket> SchedulerState::pending_ticket(u32 index, u32 owner, u32 thread, u32 generation)
 {
     if (index >= max_thread_slots)
     {
@@ -3869,7 +4194,7 @@ std::optional<WaitTicket> SchedulerState::pending_ticket(u16 index, u32 owner, u
     {
         return std::nullopt;
     }
-    const auto& tcb = slot.pcb.threads_[index % max_threads_per_process];
+    const auto& tcb = slot.block().threads_[index % max_threads_per_process];
     const auto ticket = tcb.wait_registration.ticket();
     if (tcb.slot_state != ThreadSlotState::live || tcb.tid != thread || ticket.owner != owner
         || !tcb.wait_registration.active() || static_cast<u32>(ticket.generation) != generation)
@@ -3899,7 +4224,7 @@ void SchedulerState::settle_wait_links(smp::CpuId cpu)
         return;
     }
     const auto index = current.process->thread_index(*current.thread);
-    if (index >= max_thread_slots || wait_links_[index].count == 0)
+    if (index >= max_thread_slots || indexed_thread(index).wait_links.count == 0)
     {
         return;
     }
@@ -3915,22 +4240,38 @@ void SchedulerState::settle_wait_links(smp::CpuId cpu)
 
 void SchedulerState::publish_earliest_locked()
 {
-    earliest_.store(deadlines_.earliest(), std::memory_order_release);
+    const auto next = first_deadline();
+    const bool earlier = next < earliest_.load(std::memory_order_relaxed);
+    earliest_.store(next, std::memory_order_release);
+    if (earlier)
+    {
+        smp::return_work[0].post_before_wake();
+    }
 }
 
-void SchedulerState::forget_wait_deadline_locked(u16 index)
+void SchedulerState::forget_wait_deadline_locked(u32 index)
 {
     if (index >= deadline_thread_keys)
     {
         return;
     }
     const DeadlineLock::Guard guard{deadline_lock_};
-    if (deadlines_.remove(index))
+    if (deadlines_.remove(indexed_thread(index).wait_deadline))
     {
-        deadline_waits_[index] = {};
         publish_earliest_locked();
     }
 }
+
+namespace
+{
+void wake_timer_owner(bool earlier)
+{
+    if (earlier && idle_window.earlier(smp::current_cpu() != 0))
+    {
+        smp::send_ipi(0, smp::ipi_kick);
+    }
+}
+} // namespace
 
 bool SchedulerState::arm_wait_deadline(WaitTicket ticket, u64 deadline, DeadlineAction action)
 {
@@ -3938,29 +4279,36 @@ bool SchedulerState::arm_wait_deadline(WaitTicket ticket, u64 deadline, Deadline
     {
         return false;
     }
-    auto& slot = slots_[ticket.index / max_threads_per_process];
-    TaskHold hold{slot};
-    if (!pending_wait_locked(slot, ticket))
+    bool earlier;
     {
-        return false;
+        auto& slot = slots_[ticket.index / max_threads_per_process];
+        TaskHold hold{slot};
+        if (!pending_wait_locked(slot, ticket))
+        {
+            return false;
+        }
+        const DeadlineLock::Guard guard{deadline_lock_};
+        auto& node = indexed_thread(ticket.index).wait_deadline;
+        const auto& entry = node.value;
+        // One wait, one deadline: the earlier of two arms of the same wait.
+        const DeadlineEntry armed{
+            ticket.index,
+            static_cast<u32>(ticket.owner),
+            static_cast<u32>(ticket.thread),
+            ticket.generation,
+            action
+        };
+        if (node.height && entry.owner == armed.owner && entry.thread == armed.thread
+            && entry.generation == armed.generation && node.key <= deadline)
+        {
+            return true;
+        }
+
+        earlier = deadline < first_deadline();
+        deadlines_.set(node, armed, deadline);
+        publish_earliest_locked();
     }
-    const DeadlineLock::Guard guard{deadline_lock_};
-    auto& entry = deadline_waits_[ticket.index];
-    // One wait, one deadline: the earlier of two arms of the same wait.
-    const DeadlineEntry armed{
-        static_cast<u32>(ticket.owner),
-        static_cast<u32>(ticket.thread),
-        static_cast<u32>(ticket.generation),
-        action
-    };
-    if (deadlines_.contains(ticket.index) && entry.owner == armed.owner && entry.thread == armed.thread
-        && entry.generation == armed.generation && deadlines_.when(ticket.index) <= deadline)
-    {
-        return true;
-    }
-    entry = armed;
-    deadlines_.set(ticket.index, deadline);
-    publish_earliest_locked();
+    wake_timer_owner(earlier);
     return true;
 }
 
@@ -3970,37 +4318,68 @@ void SchedulerState::set_process_deadline(usize process_slot, u64 deadline)
     {
         return;
     }
-    const auto key = static_cast<u16>(deadline_thread_keys + process_slot);
-    const DeadlineLock::Guard guard{deadline_lock_};
-    if (deadline == DeadlineHeap<deadline_keys>::never)
+    const auto key = static_cast<u32>(deadline_thread_keys + process_slot);
+    bool earlier;
     {
-        deadlines_.remove(key);
+        const DeadlineLock::Guard guard{deadline_lock_};
+        earlier = deadline < first_deadline();
+        if (deadline == DeadlineHeap<deadline_keys>::never)
+        {
+            timer_deadlines_.remove(timers_[process_slot]);
+        }
+        else
+        {
+            timer_deadlines_.set(timers_[process_slot], {key}, deadline);
+        }
+        publish_earliest_locked();
     }
-    else
-    {
-        deadlines_.set(key, deadline);
-    }
-    publish_earliest_locked();
+    wake_timer_owner(earlier);
 }
 
-u64 SchedulerState::deadline_of(u16 key)
+u64 SchedulerState::deadline_of(u32 key)
 {
+    if (key < deadline_thread_keys)
+    {
+        auto& slot = slots_[key / max_threads_per_process];
+        TaskHold hold{slot};
+        if (!slot.visible())
+        {
+            return ~u64{};
+        }
+        const DeadlineLock::Guard guard{deadline_lock_};
+        auto& node = indexed_thread(key).wait_deadline;
+        return node.height ? node.key : ~u64{};
+    }
     const DeadlineLock::Guard guard{deadline_lock_};
-    return deadlines_.when(key);
+    if (key >= deadline_keys)
+    {
+        return ~u64{};
+    }
+    const auto& node = timers_[key - deadline_thread_keys];
+    return node.height ? node.key : ~u64{};
 }
 
-usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> processes)
+usize SchedulerState::expire_batch(u64 now, std::span<u16> processes)
 {
     // Every process key fits in `processes`: a key popped here is set again
     // only by the caller's service, after this call.
     static_assert(deadline_keys - deadline_thread_keys == max_processes);
     usize written = 0;
     // Bounded batches: pop under the lock, act after releasing it.
-    for (usize pass = 0; pass < 8; ++pass)
+    usize budget;
+    {
+        const DeadlineLock::Guard guard{deadline_lock_};
+        budget = deadlines_.size() + (processes.empty() ? 0 : timer_deadlines_.size());
+        if (budget > expiry_budget)
+        {
+            budget = expiry_budget;
+        }
+    }
+    while (budget)
     {
         struct Due
         {
-            u16 key{};
+            u32 key{};
             DeadlineEntry entry{};
         };
 
@@ -4009,34 +4388,27 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
         u64 late = 0;
         {
             const DeadlineLock::Guard guard{deadline_lock_};
-            if (now > deadline_clock_)
+            while (budget && count < due.size())
             {
-                deadline_clock_ = now;
-            }
-            while (count < due.size())
-            {
-                if (deadlines_.earliest() > now)
-                {
-                    break;
-                }
-                const auto when = deadlines_.earliest();
-                const auto key = deadlines_.pop_due(now);
+                // Oldest due first within each tree. A rearmed zero timer
+                // joins the tail, behind ordinary expirations.
+                const bool thread = deadlines_.root() && deadlines_.root()->minimum <= now;
+                const bool timer =
+                    !processes.empty() && timer_deadlines_.root() && timer_deadlines_.root()->minimum <= now;
+                auto& tree = timer && (!thread || count % 2) ? timer_deadlines_ : deadlines_;
+                auto* key = tree.first(now);
                 if (!key)
                 {
                     break;
                 }
-                // A process key at 0 is due on every step (a timer awaiting
-                // its signal's dequeue or the wall clock): it was not late.
+                const auto when = key->key;
                 if (when != 0 && now - when > late)
                 {
                     late = now - when;
                 }
-                due[count].key = *key;
-                if (*key < deadline_thread_keys)
-                {
-                    due[count].entry = deadline_waits_[*key];
-                    deadline_waits_[*key] = {};
-                }
+                due[count] = {key->value.key, key->value};
+                tree.remove(*key);
+                --budget;
                 ++count;
             }
             publish_earliest_locked();
@@ -4054,13 +4426,17 @@ usize SchedulerState::expire_deadlines(u64 now, std::span<u16, max_processes> pr
             const auto& item = due[i];
             if (item.key >= deadline_thread_keys)
             {
-                processes[written++] = static_cast<u16>(item.key - deadline_thread_keys);
+                if (written < processes.size())
+                {
+                    processes[written++] = static_cast<u16>(item.key - deadline_thread_keys);
+                }
                 continue;
             }
             // Only the wait the key was armed for: one that completed or
             // re-armed meanwhile does not match.
-            const auto ticket = pending_ticket(item.key, item.entry.owner, item.entry.thread, item.entry.generation);
-            if (!ticket)
+            const auto ticket =
+                pending_ticket(item.key, item.entry.owner, item.entry.thread, static_cast<u32>(item.entry.generation));
+            if (!ticket || ticket->generation != item.entry.generation)
             {
                 continue;
             }
@@ -4155,7 +4531,7 @@ ThreadControlBlock* SchedulerState::pending_wait_locked(ProcessSlot& slot, WaitT
     {
         return nullptr;
     }
-    auto& thread = slot.pcb.threads_[ticket.index % max_threads_per_process];
+    auto& thread = slot.block().threads_[ticket.index % max_threads_per_process];
     if (thread.slot_state != ThreadSlotState::live || thread.tid != ticket.thread || thread.owner != ticket.owner
         || thread.state != ProcessState::blocked || !thread.wait_registration.pending(ticket))
     {
@@ -4190,13 +4566,11 @@ bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion,
 
 SchedulerState::WaitClaim SchedulerState::signal_wait(WaitTicket ticket, WaitCompletion cause, WaitCompletion* winner)
 {
-    u32 kicks{};
-    const auto claim = claim_wait(ticket, cause, WakeSource::thread, kicks);
+    const auto claim = claim_wait(ticket, cause, WakeSource::thread);
     if (winner && claim != WaitClaim::stale)
     {
         *winner = cause;
     }
-    notify_cpus(kicks);
     return claim;
 }
 
@@ -4236,10 +4610,12 @@ SchedulerState::WaitClaim SchedulerState::claim_wait(
         {
             return WaitClaim::stale;
         }
-        const auto& process = slot->pcb;
-        auto* thread = ticket.index == invalid_thread_index
-                           ? find_thread(ticket.owner, ticket.thread)
-                           : &slot->pcb.threads_[ticket.index % max_threads_per_process];
+        const auto& process = slot->block();
+        auto index =
+            ticket.index == invalid_thread_index ? directory_.lookup(ticket.thread) : std::optional<u32>{ticket.index};
+        auto* thread = index && *index / max_threads_per_process == slot->number
+                           ? &slot->block().threads_[*index % max_threads_per_process]
+                           : nullptr;
         if (!thread || thread->slot_state != ThreadSlotState::live || thread->tid != ticket.thread
             || thread->owner != ticket.owner || process.pid() != ticket.owner || process.state_ == ProcessState::zombie
             || process.state_ == ProcessState::exited || thread->wait_registration.ticket() != ticket)
@@ -4342,7 +4718,7 @@ usize SchedulerState::probe_poll_waiters()
         u32 placed = 0;
         {
             TaskGuard guard{slot};
-            auto& process = slot.pcb;
+            auto& process = slot.block();
             if (process.execution() != ProcessExecution::user_process || process.job_.stopped
                 || slot.flagged(RunFlag::frozen))
             {
@@ -4387,6 +4763,7 @@ usize SchedulerState::probe_poll_waiters()
 
 Status SchedulerState::close_shutdown_admission()
 {
+    const OfdTableLock::Guard table(ofd_table_);
     if (shutdown_admission_closed_)
     {
         return Status::denied("scheduler shutdown admission was already closed");

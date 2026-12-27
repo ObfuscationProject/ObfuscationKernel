@@ -58,7 +58,9 @@ struct Unconfigured
         CHECK(udp.attach_interface(nic));
         CHECK(udp.configure(net::InterfaceConfig{self_mac, 1500, {}, true}));
         CHECK(nic.configured() && nic.up() && !nic.ipv4_address() && nic.routes4().size() == 0);
-        CHECK(nic.tick(0) && nic.tick(1000));
+        CHECK(nic.tick(0) && nic.control());
+        nic.pop_control();
+        CHECK(nic.tick(1000));
         while (nic.control())
         {
             nic.pop_control();

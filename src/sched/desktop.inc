@@ -6,6 +6,28 @@
 namespace
 {
 constexpr auto desktop_wait = ThreadWaitReason::device_read;
+
+EpollRegistration* first_registration(const EpollObject& set, const EpollCursor* cursor)
+{
+    auto* node = set.at(set.head);
+    if (cursor && cursor->after)
+    {
+        // A removed slot can already belong to an append.
+        auto* last = set.at(cursor->last);
+        if (last && last->order == cursor->after)
+        {
+            node = set.at(last->next);
+        }
+        else
+        {
+            while (node && node->order <= cursor->after)
+            {
+                node = set.at(node->next);
+            }
+        }
+    }
+    return node;
+}
 } // namespace
 
 Result<DesktopHandle> SchedulerState::create_desktop_object(DesktopKind kind, u64 initial, bool semaphore)
@@ -22,71 +44,84 @@ void SchedulerState::discard_desktop_object(DesktopHandle handle)
 
 Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data)
 {
-    const OfdGuard table(ofd_table_);
-    const auto* open = open_description(epoll);
-    auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
-    if (!object)
+    OwedWakeBatch owed{owed_wakes_};
+    u64 key{};
     {
-        return Status::invalid_argument("epoll_ctl descriptor is not an epoll instance");
-    }
-    const auto* watched = open_description(target);
-    if (!watched || !watched->references)
-    {
-        return Status::bad_descriptor("epoll_ctl target is not open");
-    }
-    auto* found = object->find(target, fd);
-    if (operation == 2)
-    {
-        if (!found)
+        const OfdGuard table(ofd_table_);
+        const auto* open = open_description(epoll);
+        auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
+        if (!object)
         {
-            return Status::not_found("epoll_ctl target is not registered");
+            return Status::invalid_argument("epoll_ctl descriptor is not an epoll instance");
         }
-        object->remove(*found);
-        return {};
-    }
-    if (operation == 1)
-    {
-        if (found)
+        const auto* watched = open_description(target);
+        if (!watched || !watched->references)
         {
-            return Status::already_exists("epoll_ctl target is already registered");
+            return Status::bad_descriptor("epoll_ctl target is not open");
         }
-        if (object->count == max_epoll_entries)
+        auto* found = object->find(target, fd);
+        if (operation == 2)
         {
-            return Status::no_space("epoll instance registration table is full");
-        }
-        object->description = epoll;
-        if (watched->desktop.kind == DesktopKind::epoll)
-        {
-            const auto below = epoll_chain(target, false, epoll);
-            if (below > max_epoll_nesting || epoll_chain(epoll, true, target) + 1 + below > max_epoll_nesting)
+            if (!found)
             {
-                return Status{StatusCode::too_many_symlinks, "epoll_ctl would close a loop or nest too deep"};
+                return Status::not_found("epoll_ctl target is not registered");
+            }
+            object->remove(*found);
+        }
+        else if (operation == 1)
+        {
+            if (found)
+            {
+                return Status::already_exists("epoll_ctl target is already registered");
+            }
+            if (object->count == max_epoll_entries)
+            {
+                return Status::no_space("epoll instance registration table is full");
+            }
+            object->description = epoll;
+            if (watched->desktop.kind == DesktopKind::epoll)
+            {
+                const auto below = epoll_chain(target, false, epoll);
+                if (below > max_epoll_nesting || epoll_chain(epoll, true, target) + 1 + below > max_epoll_nesting)
+                {
+                    return Status{StatusCode::too_many_symlinks, "epoll_ctl would close a loop or nest too deep"};
+                }
+            }
+            if (auto status = object->add(
+                    pipe_pages_,
+                    descriptions_.watches(target),
+                    {.description = target, .fd = fd, .events = events, .data = data}
+                );
+                !status)
+            {
+                return status;
             }
         }
-        return object->add(pipe_pages_, descriptions_.watches(target), {target, fd, events, data});
-    }
-    if (operation == 3)
-    {
-        if (!found)
+        else if (operation == 3)
         {
-            return Status::not_found("epoll_ctl target is not registered");
+            if (!found)
+            {
+                return Status::not_found("epoll_ctl target is not registered");
+            }
+            found->entry.events = events;
+            found->entry.data = data;
+            found->entry.disabled = false;
+            found->entry.edge = 0;
         }
-        found->entry.events = events;
-        found->entry.data = data;
-        found->entry.disabled = false;
-        found->entry.edge_valid = false; // Linux re-checks and reports a ready target.
-        return {};
+        else
+        {
+            return Status::invalid_argument("unknown epoll_ctl operation");
+        }
+        key = epoll_wait_key(open->desktop);
+        owed.owe(static_cast<u8>(desktop_wait), key);
+        desktop_objects_.changed(*object);
     }
-    return Status::invalid_argument("unknown epoll_ctl operation");
+    wake_waiters(desktop_wait, key);
+    return {};
 }
 
-Result<usize>
-SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output, EpollCursor* cursor, bool hold)
+Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output, EpollCursor* cursor)
 {
-    if (hold && shutdown_admission_closed_)
-    {
-        return Status::denied("scheduler shutdown admission is closed");
-    }
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(epoll);
     auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
@@ -95,33 +130,11 @@ SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output, Epo
         return Status::invalid_argument("epoll_wait descriptor is not an epoll instance");
     }
     usize count = 0;
-    auto* node = object->at(object->head);
-    if (cursor && cursor->after)
-    {
-        // A removed slot can already belong to an append.
-        auto* last = object->at(cursor->last);
-        if (last && last->order == cursor->after)
-        {
-            node = object->at(last->next);
-        }
-        else
-        {
-            while (node && node->order <= cursor->after)
-            {
-                node = object->at(node->next);
-            }
-        }
-    }
+    auto* node = first_registration(*object, cursor);
     while (node && count < output.size())
     {
         if (!node->entry.disabled)
         {
-            if (hold)
-            {
-                // A registered target has a reference: its last release
-                // takes it out of every set under this lock.
-                ++open_description(node->entry.description)->references;
-            }
             output[count++] = node->entry;
         }
         if (cursor)
@@ -138,35 +151,104 @@ SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output, Epo
     return count;
 }
 
-Result<bool> EpollWalk::next()
+EpollSnapshot::~EpollSnapshot()
 {
-    release();
-    if (!cursor_.more)
+    if (epoll_ == invalid_description)
     {
-        return false;
+        return;
     }
-    auto listed = owner_.epoll_registrations(epoll_, entries_, &cursor_, true);
-    if (!listed)
+    const auto drop = [&](u16 id)
     {
-        return listed.status();
-    }
-    count_ = listed.value();
-    return count_ != 0;
-}
-
-void EpollWalk::release()
-{
-    while (count_)
-    {
-        const auto id = entries_[--count_].description;
-        if (auto status = owner_.release_description(id); !status)
+        if (auto status = owner_->release_description(id); !status)
         {
-            owner_.record_resource_failure(status, -1, id, 0, false);
+            owner_->record_resource_failure(status, -1, id, 0, false);
         }
+    };
+    for (usize i = 0; i < count_; ++i)
+    {
+        drop(entries_[i].description);
     }
+    drop(epoll_);
 }
 
-void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp)
+Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& output, EpollCursor* cursor)
+{
+    if (output.owner_ || shutdown_admission_closed_)
+    {
+        return Status::busy("epoll snapshot unavailable");
+    }
+    const OfdGuard table(ofd_table_);
+    auto* open = open_description(epoll);
+    auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
+    if (!object)
+    {
+        return Status::invalid_argument("epoll_wait descriptor is not an epoll instance");
+    }
+    const auto limit = cursor ? usize{8} : object->count;
+    if (!output.entries_.ensure(pipe_pages_, limit))
+    {
+        return Status::no_memory("epoll snapshot storage exhausted");
+    }
+    if (open->references == ~usize{0})
+    {
+        return Status::overflow("epoll reference limit exceeded");
+    }
+    output.owner_ = this;
+    output.epoll_ = epoll;
+    output.revision_ = object->snapshot();
+    ++open->references;
+    auto* node = first_registration(*object, cursor);
+    while (node && output.count_ < limit)
+    {
+        const auto& entry = node->entry;
+        if (cursor)
+        {
+            cursor->last = node->index;
+            cursor->after = node->order;
+        }
+        node = object->at(node->next);
+        if (entry.disabled)
+        {
+            continue;
+        }
+        auto* target = open_description(entry.description);
+        if (!target || !target->references || target->reservation)
+        {
+            return Status::bad_descriptor("epoll target retired");
+        }
+        if (target->references == ~usize{0})
+        {
+            return Status::overflow("epoll target reference limit exceeded");
+        }
+        ++target->references;
+        output.entries_[output.count_++] = entry;
+    }
+    if (cursor)
+    {
+        cursor->more = node != nullptr;
+    }
+    return output.count_;
+}
+
+u32 SchedulerState::epoll_revision(u16 epoll) const
+{
+    const OfdGuard table(ofd_table_);
+    const auto* open = open_description(epoll);
+    const auto* object =
+        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
+    return object ? object->snapshot() : 0;
+}
+
+u32 SchedulerState::epoll_edges(u16 epoll) const
+{
+    const OfdGuard table(ofd_table_);
+    const auto* open = open_description(epoll);
+    const auto* object =
+        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
+    return object ? object->revision : 0;
+}
+
+void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u64 stamp)
 {
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(epoll);
@@ -177,14 +259,19 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
     }
     if (auto* found = object->find(target, fd))
     {
-        if (oneshot)
+        if (oneshot || edge)
         {
-            found->entry.disabled = true;
-        }
-        if (edge)
-        {
-            found->entry.edge_valid = true;
-            found->entry.edge_stamp = stamp;
+            // Other parked owners must see a consumed edge or one-shot. It
+            // is no edge of this instance for the sets that watch it.
+            ++object->retired;
+            if (oneshot)
+            {
+                found->entry.disabled = true;
+            }
+            if (edge)
+            {
+                found->entry.edge = epoll_edge_valid | stamp;
+            }
         }
     }
 }
@@ -266,14 +353,14 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(u16 descrip
             return Status::bad_descriptor("descriptor is not a timerfd");
         }
         key = timerfd_wait_key(open->desktop);
-        timer->expire(now);
+        desktop_objects_.expire(description, *timer, now);
         previous = {timer->next ? timer->next - now : 0, timer->interval};
         owed.owe(static_cast<u8>(desktop_wait), key);
         // Linux timerfd_setup: a new setting drops unread expirations.
         timer->expirations = 0;
         timer->next = next;
         timer->interval = next ? interval : 0;
-        timer->expire(now);
+        desktop_objects_.expire(description, *timer, now);
     }
     wake_waiters(desktop_wait, key);
     return previous;
@@ -288,7 +375,7 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_gettime(u16 descrip
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    timer->expire(now);
+    desktop_objects_.expire(description, *timer, now);
     return TimerSetting{timer->next ? timer->next - now : 0, timer->interval};
 }
 
@@ -301,7 +388,7 @@ Result<u64> SchedulerState::timerfd_read(u16 description, u64 now, bool park, u6
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    timer->expire(now);
+    desktop_objects_.expire(description, *timer, now);
     wake_at = timer->next;
     if (!timer->expirations)
     {
@@ -330,7 +417,7 @@ Result<SchedulerState::TimerfdReadiness> SchedulerState::timerfd_readiness(u16 d
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    timer->expire(now);
+    desktop_objects_.expire(description, *timer, now);
     return TimerfdReadiness{timer->expirations != 0, timer->next, timer->total};
 }
 

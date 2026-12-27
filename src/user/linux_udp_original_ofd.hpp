@@ -73,14 +73,23 @@ private:
             return Status::busy("Linux UDP description guard has already been used");
         }
         attempted_ = true;
-        if (scheduler_.find(process.pid()) != &process)
+        auto* current = scheduler_.find(process.pid());
+        if (current != &process)
         {
             return Status::denied("Linux UDP description process is not canonical");
         }
-        const auto* slot = process.fd_table().entry(descriptor);
-        const auto* open = slot && slot->used ? slot->open : nullptr;
+        if (scheduler_.shutdown_admission_closed())
+        {
+            return Status::denied("scheduler shutdown admission is closed");
+        }
+        auto pin = scheduler_.pin_descriptor(current->resources(), descriptor, true, {}, &installation_);
+        const auto* open = pin.get();
         if (!open)
         {
+            if (installation_)
+            {
+                return Status::io_error("Linux UDP description cannot be pinned");
+            }
             return DescriptionSelection{DescriptionKind::bad_fd};
         }
         const bool udp = open->native_udp_handle != 0;
@@ -90,22 +99,14 @@ private:
         }
         // UDP admission requires a pure endpoint. A connect candidate can hold
         // a non-socket OFD, whose final provider release follows access reset.
-        if (!open->references
-            || (udp
-                && (open->unix_endpoint || open->native_tcp_handle || open->native_shared_file
-                    || open->unix_write_pipe != sched::invalid_description || open->node
-                    || open->pipe != sched::invalid_description || open->console || open->input_console)))
+        if (udp
+            && (open->unix_endpoint || open->native_tcp_handle || open->native_shared_file
+                || open->unix_write_pipe != sched::invalid_description || open->node
+                || open->pipe != sched::invalid_description || open->console || open->input_console))
         {
             return Status::io_error("Linux UDP description has an unsupported provider shape");
         }
-        const u16 selected = slot->description;
-        if (auto status = scheduler_.retain_description(selected); !status)
-        {
-            return status;
-        }
-        // Retain does not call a provider for an already descriptor-owned OFD.
-        description_ = selected;
-        installation_ = slot->installation;
+        description_ = pin.take_reference();
         return DescriptionSelection{
             udp ? DescriptionKind::retained_udp : DescriptionKind::not_socket,
             open->native_udp_handle,

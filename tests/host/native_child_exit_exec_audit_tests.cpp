@@ -64,7 +64,7 @@ i64 exec(Kernel& kernel, u64 pid, u64 tid, bool& complete)
 
 struct StackPressure
 {
-    std::array<memory::KernelEntryStackHandle, memory::KernelEntryStackPool::capacity> leases{};
+    std::array<memory::KernelEntryStackHandle, memory::KernelEntryStackPool::fixture_slots> leases{};
     usize count{};
 
     void fill()
@@ -79,7 +79,7 @@ struct StackPressure
             }
             leases[count++] = made.value();
         }
-        expect(native::entry_stacks.accounting().leased_slots == memory::KernelEntryStackPool::capacity);
+        expect(native::entry_stacks.accounting().leased_slots == memory::KernelEntryStackPool::fixture_slots);
     }
 
     void drain()

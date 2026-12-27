@@ -337,7 +337,7 @@ sched::PinnedDescription PosixService::pin(Fd fd) const
     }
     // Only the caller's own thread closes a single-threaded process's slots.
     const auto bound = caller();
-    const bool shared = !bound.process || bound.process->live_count() > 1;
+    const bool shared = !bound.process || !scheduler_->single_threaded(*bound.process);
     return scheduler_->pin_descriptor(const_cast<sched::ProcessResources&>(resources()), fd, shared);
 }
 

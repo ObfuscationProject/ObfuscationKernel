@@ -559,10 +559,19 @@ void runtime_timeout(Kernel& kernel, sched::ProcessId pid)
     native::runtime_kernel = &kernel;
     mock::now += 16;
     CHECK(native::step(kernel) && mock::entries == 0 && thread.syscall_pending);
-    mock::now += 1;
+    CHECK(native::idle());
+    ++mock::now;
+    CHECK(!native::idle());
     CHECK(native::step(kernel) && mock::entries == 1 && !thread.syscall_pending);
     CHECK(mock::copies == copies && !thread.native_deadline.armed());
     CHECK(lu::NativeBridge<lu::Profile::x86_64>::decode_return(mock::last_frame).value().value == 0);
+    CHECK(kernel.posix().activate(pid));
+    CHECK(native::begin_sleep(kernel, pid, mock::now, {1, 0}, false, done));
+    // The first sample is early, but housekeeping crosses the deadline.
+    const auto wakes = kernel.scheduler().wakes(sched::WakeSource::timer);
+    mock::after_sample_ns = 1000000000;
+    CHECK(native::step(kernel));
+    CHECK(kernel.scheduler().wakes(sched::WakeSource::timer) == wakes + 1 && !thread.native_deadline.armed());
     CHECK(kernel.posix().activate(pid));
     CHECK(native::begin_sleep(kernel, pid, mock::now, {1, 0}, false, done));
     const auto generation = thread.native_deadline.generation();

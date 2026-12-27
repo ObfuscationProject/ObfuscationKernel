@@ -200,10 +200,19 @@ inline void send_ipi(CpuId cpu, u32 reasons) noexcept
     detail::ipi_sender(cpu, record.hardware_id);
 }
 
+inline void local_interrupt_wake() noexcept
+{
+    if (detail::ipi_wake != nullptr)
+    {
+        detail::ipi_wake();
+    }
+}
+
 // On the receiving CPU, after the architecture acknowledged the interrupt.
 // Returns the reasons drained.
 inline u32 receive_ipi() noexcept
 {
+    local_interrupt_wake();
     const auto cpu = current_cpu();
     auto& record = cpu_record(cpu);
     const auto reasons = record.ipi_pending.exchange(0, std::memory_order_acquire);
@@ -212,16 +221,13 @@ inline u32 receive_ipi() noexcept
     // shootdown's (ok/arch/kernel_mappings.hpp).
     arch::synchronize_published_code();
     arch::synchronize_kernel_mappings();
-    if (detail::ipi_wake != nullptr)
-    {
-        detail::ipi_wake();
-    }
     return reasons;
 }
 
 // A secondary CPU's local timer expired.
 inline void local_tick() noexcept
 {
+    local_interrupt_wake();
     cpu_record(current_cpu()).local_ticks.fetch_add(1, std::memory_order_relaxed);
 }
 

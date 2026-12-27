@@ -40,6 +40,10 @@ SHARED = ('NATIVE_TTY_PROFILE', 'NATIVE_TTY_PROFILE_HEADER', 'NATIVE_TTY_HEADERS
           'NATIVE_CONSOLE_CONTROL_DEFINES', 'NATIVE_SESSIONS_DEFINES', 'NATIVE_CONSOLE_INPUT_PROFILE')
 
 
+def capacity(module):
+    return {'processes': 1024} if module is CONSUMER else {}
+
+
 @unittest.skipUnless(CONSUMER_FOUND, 'ObfuscationOS consumer not found at ' + str(OS_ROOT) + '; set OK_OS_ROOT')
 class NativeTtySdkContract(unittest.TestCase):
     def setUp(self):
@@ -59,7 +63,7 @@ class NativeTtySdkContract(unittest.TestCase):
     def refused(self, validator, diagnostic=None):
         for module in (PRODUCER, CONSUMER):
             with self.assertRaisesRegex(ValueError, diagnostic or '.'):
-                getattr(module, validator)(self.headers)
+                getattr(module, validator)(self.headers, **capacity(module))
         with self.assertRaises(ValueError):
             CONSUMER.validate_sdk(self.sdk, 'x86_64', 'debug')
 
@@ -72,8 +76,8 @@ class NativeTtySdkContract(unittest.TestCase):
             text = (KERNEL_ROOT / 'include' / getattr(PRODUCER, header)).read_text()
             self.assertEqual(text, (self.headers / getattr(PRODUCER, header)).read_text())
             for module in (PRODUCER, CONSUMER):
-                getattr(module, validator)(self.headers)
-                getattr(module, validator)(KERNEL_ROOT / 'include')
+                getattr(module, validator)(self.headers, **capacity(module))
+                getattr(module, validator)(KERNEL_ROOT / 'include', **capacity(module))
         # Every other terminal marker moved with UAPI 0.17 and the module ABI.
         for header in ('ok/user/native_pty_profile.hpp', 'ok/user/native_console_control_profile.hpp',
                        'ok/user/native_sessions_profile.hpp', 'ok/user/native_group_signal_profile.hpp',

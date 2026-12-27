@@ -1,4 +1,5 @@
 #include "../kernel/points/frame_allocator_checks.hpp"
+#include "ok/memory/task_runs.hpp"
 #if defined(OK_HOSTED_LOCK_MODEL)
 #include "hosted_race.hpp"
 #endif
@@ -272,8 +273,53 @@ void check_concurrent_frames()
 }
 #endif
 
+void check_next_fit()
+{
+    static memory::FrameAllocator frames;
+    memory::FrameMetadataStorage<16, 2> metadata;
+    const std::array map{
+        memory::MemoryRegion{0x10000, 10 * 4096, memory::RegionType::usable},
+        memory::MemoryRegion{0x20000, 6 * 4096, memory::RegionType::usable}
+    };
+    CHECK(frames.initialize(map, 4096, metadata.bytes));
+    memory::ChargeAccount account;
+    auto first = frames.allocate_contiguous(4, account);
+    CHECK(first && frames.release_contiguous(first.value(), 4, account));
+    auto second = frames.allocate_contiguous(4, account);
+    CHECK(second && second.value().index == 4);
+    CHECK(frames.release_contiguous(second.value(), 4, account));
+    auto crossed = frames.allocate_contiguous(9, account, 16384);
+    CHECK(crossed && crossed.value().index == 0);
+    CHECK(!frames.allocate_contiguous(7, account));
+    CHECK(frames.release_contiguous(crossed.value(), 9, account));
+    static memory::PhysicalFrame held;
+    held = frames.allocate().value();
+    memory::TaskRuns runs;
+    CHECK(runs.bind(frames, 16, 6));
+    static usize trims;
+    runs.set_trim(
+        []
+        {
+            ++trims;
+            return frames.release(held);
+        }
+    );
+    auto retried = runs.allocate_object_run(10, 4096, false);
+    CHECK(retried && trims == 1 && runs.charged() == 10 && frames.free_frames() == 6);
+    runs.set_trim(
+        []
+        {
+            ++trims;
+            return Status::success();
+        }
+    );
+    CHECK(!runs.allocate_object_run(1, 4096, false) && trims == 2);
+    CHECK(runs.release_object_run(retried.value(), 10) && !runs.charged());
+}
+
 int main()
 {
+    check_next_fit();
     CHECK(test::check_frame_allocator());
     CHECK(test::check_frame_allocator());
     check_boundaries();

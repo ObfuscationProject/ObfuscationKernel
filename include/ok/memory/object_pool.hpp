@@ -52,14 +52,19 @@ concept ObjectPageProvider =
 // while its owner, the only one that destroys it, holds the handle.
 // Pool and provider must outlive all objects/handles/leases. Shutdown drains
 // object users, destroys each object, then explicitly trims empty pages.
-template <class T, ObjectPageProvider P, usize MaximumPages>
+// Wait pools keep their lease and generations in the page's tail. Only
+// the page pointers occupy permanent storage.
+template <class T, ObjectPageProvider P, usize MaximumPages, bool InPage = false>
 requires(
     std::is_nothrow_destructible_v<T> && sizeof(T) <= P::page_size && alignof(T) <= P::page_size && MaximumPages > 0
 )
 class ObjectPool final : private NonCopyable
 {
 public:
-    static constexpr usize slots_per_page = P::page_size / sizeof(T);
+    static constexpr usize slots_per_page =
+        InPage ? (P::page_size - sizeof(typename P::Lease) - sizeof(usize) - 8) / (sizeof(T) + sizeof(u64))
+               : P::page_size / sizeof(T);
+    static_assert(slots_per_page);
     static constexpr usize max_pages = MaximumPages;
     static_assert((P::page_size & (P::page_size - 1)) == 0, "object page size must be a power of two");
     static_assert(MaximumPages <= ~u32{0} && slots_per_page <= ~u32{0});
@@ -99,25 +104,26 @@ public:
             return Status::overflow("object handle generation exhausted");
         }
 
-        usize page = MaximumPages;
-        for (usize i = 0; i < MaximumPages; ++i)
+        usize page = extent_, vacant = extent_;
+        for (usize i = 0; i < extent_; ++i)
         {
-            if (pages_[i].state == PageState::ready && pages_[i].live < slots_per_page)
+            const auto* candidate = page_at(i);
+            if (!candidate)
+            {
+                if (vacant == extent_)
+                {
+                    vacant = i;
+                }
+            }
+            else if (candidate->state == PageState::ready && candidate->live < slots_per_page)
             {
                 page = i;
                 break;
             }
         }
-        if (page == MaximumPages)
+        if (page == extent_)
         {
-            for (usize i = 0; i < MaximumPages; ++i)
-            {
-                if (pages_[i].state == PageState::empty)
-                {
-                    page = i;
-                    break;
-                }
-            }
+            page = vacant;
             if (page == MaximumPages)
             {
                 return Status::no_memory("object pool backing page limit reached");
@@ -127,36 +133,31 @@ public:
             {
                 return lease.status();
             }
-            auto& record = pages_[page];
-            record.lease = std::move(lease.value());
-            record.state = PageState::quarantined;
-            const auto bytes = record.lease.bytes;
+            const auto bytes = lease.value().bytes;
             const uptr address = reinterpret_cast<uptr>(bytes.data());
-            bool overlap = false;
-            for (usize i = 0; i < MaximumPages; ++i)
+            for (usize i = 0; i < extent_; ++i)
             {
-                if (i != page && pages_[i].state != PageState::empty)
+                if (const auto* other = page_at(i))
                 {
-                    const auto other = pages_[i].lease.bytes;
-                    const uptr start = reinterpret_cast<uptr>(other.data());
-                    // Difference arithmetic avoids evaluating a wrapping end.
-                    overlap |= address >= start ? address - start < other.size() : start - address < bytes.size();
+                    const auto start = reinterpret_cast<uptr>(other->lease.bytes.data());
+                    if (address >= start ? address - start < other->lease.bytes.size() : start - address < bytes.size())
+                    {
+                        // Releasing an aliased token could retire a live object.
+                        suspect_ = std::move(lease.value());
+                        quarantined_ = true;
+                        fault_ = Status::fault("object provider returned overlapping page leases");
+                        return fault_;
+                    }
                 }
-            }
-            if (overlap)
-            {
-                // Releasing an aliased token could retire a live object's page.
-                // Retain both records without dereferencing the suspect bytes.
-                fault_ = Status::fault("object provider returned overlapping page leases");
-                return fault_;
             }
             if (address == 0 || bytes.size() != P::page_size || address % P::page_size != 0
                 || bytes.size() - 1 > ~uptr{0} - address)
             {
                 fault_ = Status::fault("object provider returned invalid supervisor page storage");
-                if (auto released = provider_.release_kernel_page(record.lease); released)
+                if (!provider_.release_kernel_page(lease.value()))
                 {
-                    record = {};
+                    suspect_ = std::move(lease.value());
+                    quarantined_ = true;
                 }
                 return fault_;
             }
@@ -164,9 +165,20 @@ public:
             {
                 byte = std::byte{};
             }
-            record.state = PageState::ready;
+            if constexpr (InPage)
+            {
+                static_assert(sizeof(Page) + slots_per_page * sizeof(T) <= P::page_size);
+                pages_[page] = ::new (bytes.data() + P::page_size - sizeof(Page)) Page{};
+            }
+            auto& added = *storage(page);
+            added.lease = std::move(lease.value());
+            added.state = PageState::ready;
+            if (page == extent_)
+            {
+                ++extent_;
+            }
         }
-        auto& record = pages_[page];
+        auto& record = *page_at(page);
         for (usize slot = 0; slot < slots_per_page; ++slot)
         {
             if (record.generations[slot] == 0)
@@ -200,7 +212,7 @@ public:
         {
             return status;
         }
-        return object(pages_[handle.page_slot], handle.object_slot);
+        return object(*page_at(handle.page_slot), handle.object_slot);
     }
 
     Result<const T*> resolve(ObjectHandle handle) const
@@ -210,7 +222,7 @@ public:
         {
             return status;
         }
-        return object(pages_[handle.page_slot], handle.object_slot);
+        return object(*page_at(handle.page_slot), handle.object_slot);
     }
 
     Status destroy(ObjectHandle handle)
@@ -221,7 +233,7 @@ public:
             return status;
         }
         Mutation mutation{mutating_};
-        auto& record = pages_[handle.page_slot];
+        auto& record = *page_at(handle.page_slot);
         auto* value = object(record, handle.object_slot);
         record.generations[handle.object_slot] = 0;
         value->~T();
@@ -244,23 +256,32 @@ public:
             return Status::busy("object pool mutation is not reentrant");
         }
         Mutation mutation{mutating_};
-        for (auto& page : pages_)
+        for (usize i = 0; i < extent_; ++i)
         {
-            if (page.state == PageState::ready && page.live == 0)
+            auto* page = page_at(i);
+            if (!page || page->state != PageState::ready || page->live)
             {
-                if (auto status = provider_.release_kernel_page(page.lease); !status)
+                continue;
+            }
+            // The provider may reuse the page before release returns.
+            auto lease = std::move(page->lease);
+            if (auto status = provider_.release_kernel_page(lease); !status)
+            {
+                page->lease = std::move(lease);
+                page->state = PageState::quarantined;
+                if (fault_)
                 {
-                    page.state = PageState::quarantined;
-                    if (fault_)
-                    {
-                        fault_ = status;
-                    }
-                }
-                else
-                {
-                    page = {};
+                    fault_ = status;
                 }
             }
+            else
+            {
+                pages_[i] = {};
+            }
+        }
+        while (extent_ && !page_at(extent_ - 1))
+        {
+            --extent_;
         }
         return fault_;
     }
@@ -269,6 +290,12 @@ public:
     {
         const Guard guard(lock_);
         return mutating_ ? Status::busy("object pool mutation is active") : fault_;
+    }
+
+    [[nodiscard]] bool empty() const
+    {
+        const Guard guard(lock_);
+        return !mutating_ && live_ == 0;
     }
 
     [[nodiscard]] ObjectAccounting accounting() const
@@ -280,8 +307,14 @@ public:
             .allocations = generation_,
             .destructions = destructions_
         };
-        for (const auto& page : pages_)
+        result.backing_pages = result.quarantined_pages = quarantined_;
+        for (usize i = 0; i < extent_; ++i)
         {
+            if (!page_at(i))
+            {
+                continue;
+            }
+            const auto& page = *page_at(i);
             result.backing_pages += page.state != PageState::empty;
             result.quarantined_pages += page.state == PageState::quarantined;
             result.empty_pages += page.state == PageState::ready && page.live == 0;
@@ -323,6 +356,29 @@ private:
         PageState state{PageState::empty};
     };
 
+    Page* storage(usize i)
+    {
+        if constexpr (InPage)
+        {
+            return pages_[i];
+        }
+        else
+        {
+            return &pages_[i];
+        }
+    }
+
+    Page* page_at(usize i)
+    {
+        auto* page = storage(i);
+        return page && page->state != PageState::empty ? page : nullptr;
+    }
+
+    const Page* page_at(usize i) const
+    {
+        return const_cast<ObjectPool*>(this)->page_at(i);
+    }
+
     [[nodiscard]] Status validate(ObjectHandle handle) const
     {
         if (mutating_)
@@ -334,8 +390,9 @@ private:
         {
             return Status::invalid_argument("object handle owner or index is invalid");
         }
-        const auto& record = pages_[handle.page_slot];
-        if (record.state != PageState::ready || record.generations[handle.object_slot] != handle.generation)
+        const auto* record = page_at(handle.page_slot);
+        if (!record || record->state != PageState::ready
+            || record->generations[handle.object_slot] != handle.generation)
         {
             return Status::not_found("object handle is stale");
         }
@@ -356,7 +413,10 @@ private:
     mutable Lock lock_{};
     P& provider_;
     usize limit_{};
-    std::array<Page, MaximumPages> pages_{};
+    std::array<std::conditional_t<InPage, Page*, Page>, MaximumPages> pages_{};
+    usize extent_{};
+    typename P::Lease suspect_{};
+    bool quarantined_{};
     usize live_{}, peak_{};
     u64 generation_{}, destructions_{};
     bool mutating_{};

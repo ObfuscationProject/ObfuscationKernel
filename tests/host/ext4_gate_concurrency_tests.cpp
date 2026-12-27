@@ -479,11 +479,13 @@ void owner_and_waiter(const Bytes& image)
     auto* file = child(*root, "file");
     disk.fs = fs.get();
     disk.probe = root;
+    const auto commits = fs->durable_report().commits;
     static std::atomic<bool> reentry_busy{false};
     static std::atomic<usize> owner_depth{~usize{0}};
     disk.inside_hook = [](Disk& self)
     {
         CHECK(self.fs->gate_.held() && self.fs->gate_.owner() == 3 + 1);
+        ++self.fs->report_.commits; // A change visible only to the writer.
         const auto nested = self.probe->query_metadata();
         reentry_busy = !nested && nested.status().code() == StatusCode::busy;
         owner_depth = smp::lock_debug_depth(smp::current_cpu());
@@ -499,6 +501,13 @@ void owner_and_waiter(const Bytes& image)
     wait_for(disk.held);
     CHECK(reentry_busy.load());
     CHECK(owner_depth.load() == (smp::lock_debug_enabled ? 1u : 0u));
+    {
+        // A diagnostic reads the last publication while the writer owns the gate.
+        const smp::ScopedHostedCpu cpu(5);
+        const auto snapshot = fs->durable_report();
+        CHECK(snapshot.commits == commits);
+        CHECK(fs->gate_.owner() == 3 + 1 && !smp::cpu_mode(5));
+    }
     std::atomic<bool> served{false};
     std::thread waiter(
         [&]
@@ -518,6 +527,7 @@ void owner_and_waiter(const Bytes& image)
     owner.join();
     waiter.join();
     CHECK(served.load() && smp::cpu_mode(3) == 0 && smp::cpu_mode(4) == 0);
+    CHECK(fs->durable_report().commits > commits);
     CHECK(smp::lock_debug_depth(3) == 0 && smp::lock_debug_depth(4) == 0);
     CHECK(gate_open(*fs) && !disk.overlap.load());
     CHECK(file->release());

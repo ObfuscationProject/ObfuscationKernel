@@ -61,8 +61,13 @@ and accounts expirations when it is read, polled or set (Linux counts them
 in its hrtimer). It has no interrupt of its own: a parked read arms its
 wait's deadline at the next expiration (`DeadlineAction::retry`), and a poll
 or epoll wait that watches a timerfd arms that deadline too, beside the
-timer's channel, which `timerfd_settime` wakes. A CLOCK_REALTIME timer runs
-on the monotonic clock and takes relative times only.
+timer's channel, which `timerfd_settime` wakes. The final readiness check
+collects the earliest expiration after linking all channels, including
+nested epoll targets. A setting whose wake preceded the link is visible then.
+Readability, the expiration stamp and the next deadline come from one
+locked observation, so a one-shot expiry either reports or leaves a retry.
+A CLOCK_REALTIME timer runs on the monotonic clock and takes relative
+times only.
 
 A signalfd stores its mask; reads and readiness consult the reading or
 polling thread's pending signals under the signal gate. No wake channel
@@ -96,20 +101,40 @@ Registrations live on demand-allocated pages with separate registration
 order, lookup by description and fd, and reverse links for final close.
 An add uses a free resident slot before requesting another page. If a new
 page is needed and unavailable, it returns `ENOMEM` without changing the set.
-The wait scans eight entries at a time, including at each nesting level.
-Each batch continues after the last registration seen in insertion order. A
-batch is read under the table lock with a reference on each target (`EpollWalk`),
-dropped before the next one, so a target closed on another CPU stays valid
-until the scan has passed it.
-Deleting a registration or reusing its slot between batches leaves surviving
-entries in order. New registrations join the tail.
+The snapshot takes a reference on the instance and each enabled target
+under the table lock. It stores eight entries inline and grows in pages.
+A wait takes over the target references and releases them on refresh or
+cancellation. The inspection cursor follows insertion order even if a
+slot is deleted and reused between batches.
+
+Each instance has a readiness generation. A registration edit
+or a timer expiration advances it and each enabled ancestor once under
+`ofd_table`, including expirations accounted by a read or gettime. A nested
+edge combines the channel counters with that generation after evaluating
+the children. Removing a channel cannot cancel a generation change.
+An entry that a report consumed (`EPOLLET`, `EPOLLONESHOT`) or that a close
+removed is counted apart: it makes a sleeping owner's snapshot stale but is
+no edge for the sets around the instance. The poll audit takes a nested
+edge that moved only the generation for an expiry, not for a lost wake.
 
 ## epoll_wait
 
-`epoll_wait` reads the instance's enabled registrations and runs the common
-readiness wait (`begin_poll`) with an `EpollOutput`: the wait retains each
-registered open description by ID (not through the caller's table), reports
-ready registrations as `epoll_event` records in registration order, at most
+`epoll_wait` pins its instance and takes references to its enabled targets
+under the description lock. Nested readiness and channel scans hold their
+own snapshots through evaluation. Every poll links the instance change channel,
+even for an empty set, and links nested instances too. A successful ADD,
+MOD or DEL wakes that channel after dropping the lock. The owner refreshes
+the snapshot when either count changes and rebuilds the links if it sleeps
+again. A change during linking forces another pass even for a quiet target.
+
+Channel collection deduplicates the whole nested set. Small scans stay on
+the stack. Wider scans borrow charged native object pages and release them
+after linking or sampling an edge. If a scan or link cannot grow, the call
+returns ENOMEM and releases its pins and links. This also applies to
+immediate waits and to edge checks inside another instance.
+
+The common readiness wait (`begin_poll`) reports ready registrations
+as `epoll_event` records in registration order, at most
 `maxevents`, and returns how many it wrote. Events are poll's bits plus
 `EPOLLRDHUP` on a hangup; `EPOLLONESHOT` disables a registration once
 reported until `EPOLL_CTL_MOD`. The timeout is milliseconds (negative:
@@ -195,6 +220,11 @@ and `ok/abi/linux_desktop.hpp` their numbers, and `sched::max_memory_areas`
 grows to 128 (`ProcessResources`' layout changes; shared-loader-support's
 89 had raised it from 16 to 64). No new bump:
 both branches merge as 90. UAPI stays 0.17.0.
+
+The idle-deadline worktree moves registration snapshots out of
+`EpollOutput`. It now describes only the instance and output layout.
+The scheduler owns the readiness generation and the retained snapshot
+operation. These header changes join the worktree's merge-time ABI bump.
 
 ## Advisory file locks
 

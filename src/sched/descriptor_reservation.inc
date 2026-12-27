@@ -55,54 +55,53 @@ Result<DescriptorReservation> SchedulerState::prepare_descriptor(u64 pid)
         return Status::denied("prepared descriptor requires a live process owner");
     }
     auto& resources = process->resources();
-    if (active_descriptor_reservations_ == ~usize{0} || resources.prepared_descriptor_operations == ~usize{0})
-    {
-        return Status::overflow("prepared descriptor operation count exhausted");
-    }
-    auto id = allocate_description({});
-    if (!id)
-    {
-        return id.status();
-    }
     auto reserved = reserve_descriptor_slot(resources);
     if (!reserved)
     {
-        discard_description(id.value());
         return reserved.status();
     }
-    const auto fd = reserved.value().fd;
-    const auto token = reserved.value().token;
+    const auto [fd, token] = reserved.value();
+    const FilesGuard files(resources.files_lock.lock());
+    const OfdGuard table(ofd_table_);
+    if (active_descriptor_reservations_ == ~usize{0} || resources.prepared_descriptor_operations == ~usize{0})
     {
-        const FilesGuard files(resources.files_lock.lock());
-        ++resources.prepared_descriptor_operations;
+        resources.files.assign(fd, {});
+        return Status::overflow("prepared descriptor operation count exhausted");
     }
+    // Publish the reservation with the first claim, before a pin can see it.
+    auto id = claim_description_locked({.reservation = token});
+    if (!id)
     {
-        const OfdGuard table(ofd_table_);
-        open_description(id.value())->reservation = token;
-        ++active_descriptor_reservations_;
+        resources.files.assign(fd, {});
+        return id.status();
     }
+    ++resources.prepared_descriptor_operations;
+    ++active_descriptor_reservations_;
     return DescriptorReservation{*this, pid, fd, id.value(), token};
 }
 
-Status SchedulerState::validate_descriptor_reservation(const DescriptorReservation& operation) const
+Status SchedulerState::validate_descriptor_reservation(const DescriptorReservation& operation)
 {
-    if (operation.owner_ != this || !operation.token_ || !active_descriptor_reservations_)
+    if (operation.owner_ != this || !operation.token_)
     {
         return Status::busy("foreign prepared descriptor owner");
     }
-    const auto* process = find(operation.pid_);
+    auto* process = find(operation.pid_);
     if (!process || process->state() == ProcessState::zombie || process->state() == ProcessState::exited)
     {
         return Status::busy("prepared descriptor process authority expired");
     }
-    const auto& resources = process->resources();
+    auto& resources = process->resources();
+    const FilesGuard files(resources.files_lock.lock());
+    const OfdGuard table(ofd_table_);
     const auto* slot = resources.files.entry(operation.fd_);
     const auto* open = open_description(operation.description_);
-    if (!resources.prepared_descriptor_operations || !slot || slot->used || slot->reservation != operation.token_
-        || !open || open->reservation != operation.token_ || open->references || open->node || open->native_tcp_handle
-        || open->native_udp_handle || open->native_shared_file || open->unix_endpoint || open->pty_endpoint
-        || open->pipe != invalid_description || open->unix_write_pipe != invalid_description || open->console
-        || open->input_console || open->unix_queue_references)
+    if (!active_descriptor_reservations_ || !resources.prepared_descriptor_operations || !slot || slot->used
+        || slot->reservation != operation.token_ || !open || open->reservation != operation.token_ || open->references
+        || open->node || open->native_tcp_handle || open->native_udp_handle || open->native_shared_file
+        || open->unix_endpoint || open->pty_endpoint || open->pipe != invalid_description
+        || open->unix_write_pipe != invalid_description || open->console || open->input_console
+        || open->unix_queue_references)
     {
         return Status::busy("prepared fd or canonical OFD reservation changed");
     }

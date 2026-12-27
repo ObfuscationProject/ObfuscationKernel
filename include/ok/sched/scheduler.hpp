@@ -5,6 +5,8 @@
 #include "ok/core/types.hpp"
 #include "ok/fs/vfs.hpp"
 #include "ok/memory/kernel_entry_stack_pool.hpp"
+#include "ok/memory/task_runs.hpp"
+#include "ok/sched/children.hpp"
 #include "ok/sched/console_control.hpp"
 #include "ok/sched/console_input.hpp"
 #include "ok/sched/deadline.hpp"
@@ -12,6 +14,7 @@
 #include "ok/sched/descriptor_reservation.hpp"
 #include "ok/sched/job_control.hpp"
 #include "ok/sched/owed_wakes.hpp"
+#include "ok/sched/process_charges.hpp"
 #include "ok/sched/pty_pair.hpp"
 #include "ok/sched/record_locks.hpp"
 #include "ok/sched/resources.hpp"
@@ -85,6 +88,7 @@ struct OrphanReapProgress
     usize reaped{};
     ProcessId failed_pid{};
     bool failed_after_erase{};
+    usize examined{};
 };
 
 enum class ProcessState : u8
@@ -137,8 +141,56 @@ struct CpuUsage
     }
 };
 
+// Two channels cover a read/write pair. Larger polls borrow spare
+// entries and grow a private list of pages if those are busy.
+struct WaitLinkPage
+{
+    WaitLinkPage* next{};
+    usize used{};
+    std::array<WaitHashEntry, (4096 - 2 * sizeof(usize)) / sizeof(WaitHashEntry)> entries{};
+};
+
+static_assert(sizeof(WaitLinkPage) <= 4096);
+
+struct WaitLinks
+{
+    WaitLinkPage* pages{};
+    u16 head{0xffff};
+    u32 count{};
+};
+
+// Deadlines (spec 4.6): one active tree over a key per thread slot (its
+// active wait's deadline) and one per process slot (its earliest timer).
+inline constexpr usize deadline_thread_keys = max_thread_slots;
+inline constexpr usize deadline_keys = max_thread_slots + max_processes;
+static_assert(deadline_keys < ~u32{});
+using DeadlineLock = smp::RankedSpinLock<smp::LockRank::deadline>;
+// What a thread key does when it expires: complete the wait as timed out,
+// complete it as ready so that its owner re-evaluates (a wait without a
+// channel entry), or probe it so that its owner re-checks (a signal wait).
+enum class DeadlineAction : u8
+{
+    timeout,
+    retry,
+    probe,
+};
+
+struct DeadlineEntry
+{
+    u32 key{}, owner{}, thread{};
+    u64 generation{};
+    DeadlineAction action{};
+};
+
+using DeadlineTree = ActiveTree<DeadlineEntry, u64>;
+
 struct ThreadControlBlock
 {
+    RunTree::Node queue_node{};
+    WaitLinks wait_links{};
+    std::array<WaitHashEntry, 2> channels{};
+    DeadlineTree::Node wait_deadline{};
+
     ThreadId tid{0};
     ProcessId owner{0};
     ProcessState state{ProcessState::created};
@@ -199,7 +251,7 @@ struct ThreadControlBlock
     ThreadSlotState slot_state{ThreadSlotState::free};
     // A blocked thread whose wait a pending signal may interrupt: the queue
     // admits it so that its resume re-evaluates the wait (spec 4.7). Written
-    // under the task lock; pick clears it.
+    // under the task lock and consumed when the owner starts its check.
     bool probe{false};
     // Whether a signal can interrupt the active wait (spec 4.7), recorded by
     // the owner when it parks, so that generation decides from it without
@@ -457,6 +509,10 @@ public:
     // lock, replaces them.
     void set_credentials(user::Credentials credentials)
     {
+        if (charges_ && credentials_.uid != credentials.uid)
+        {
+            charges_->transfer(credentials_.uid, credentials.uid);
+        }
         __atomic_store_n(&credentials_.uid, credentials.uid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.gid, credentials.gid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.euid, credentials.euid, __ATOMIC_RELAXED);
@@ -569,23 +625,23 @@ public:
     // Threads that have not exited, in slot order.
     [[nodiscard]] LiveThreads live_threads()
     {
-        return {threads_.data(), threads_.size()};
+        return {threads_.data(), live_mask_, live_count_};
     }
 
     [[nodiscard]] ConstLiveThreads live_threads() const
     {
-        return {threads_.data(), threads_.size()};
+        return {threads_.data(), live_mask_, live_count_};
     }
 
     // Live threads and exited records, in slot order: what still holds a slot.
     [[nodiscard]] ThreadRecords thread_records()
     {
-        return {threads_.data(), threads_.size()};
+        return {threads_.data(), record_mask_, record_count_};
     }
 
     [[nodiscard]] ConstThreadRecords thread_records() const
     {
-        return {threads_.data(), threads_.size()};
+        return {threads_.data(), record_mask_, record_count_};
     }
 
     [[nodiscard]] usize live_count() const
@@ -629,15 +685,12 @@ public:
     // The position of a TCB of this process; max_threads_per_process otherwise.
     [[nodiscard]] usize slot_of(const ThreadControlBlock& thread) const
     {
-        const auto* base = threads_.data();
-        for (usize i = 0; i < threads_.size(); ++i)
+        const auto bytes = reinterpret_cast<uptr>(&thread) - reinterpret_cast<uptr>(threads_.data());
+        if (bytes >= sizeof(threads_) || bytes % sizeof(thread))
         {
-            if (base + i == &thread)
-            {
-                return i;
-            }
+            return max_threads_per_process;
         }
-        return max_threads_per_process;
+        return bytes / sizeof(thread);
     }
 
     // The process slot the scheduler placed this PCB in; 0xffff outside one.
@@ -647,10 +700,10 @@ public:
     }
 
     // A thread's ThreadHandle index (process slot * 8 + thread slot).
-    [[nodiscard]] u16 thread_index(const ThreadControlBlock& thread) const
+    [[nodiscard]] u32 thread_index(const ThreadControlBlock& thread) const
     {
         const auto slot = slot_of(thread);
-        return process_slot_ == invalid_thread_index || slot == max_threads_per_process
+        return process_slot_ == invalid_process_slot || slot == max_threads_per_process
                    ? invalid_thread_index
                    : sched::thread_index(process_slot_, slot);
     }
@@ -658,19 +711,39 @@ public:
     // The first free slot, or null when all eight hold a record.
     [[nodiscard]] ThreadControlBlock* free_thread_slot()
     {
-        for (auto& thread : threads_)
-        {
-            if (thread.slot_state == ThreadSlotState::free)
-            {
-                return &thread;
-            }
-        }
-        return nullptr;
+        const SlotIndices free{(~record_mask_) & ((u32{1} << max_threads_per_process) - 1)};
+        return free == free.end() ? nullptr : &threads_[*free];
     }
 
 private:
+    static_assert(max_threads_per_process < 32);
+    u32 live_mask_{}, record_mask_{};
+    usize live_count_{}, record_count_{};
+
+    void update_slot(const ThreadControlBlock& thread)
+    {
+        const auto bit = u32{1} << slot_of(thread);
+        const auto update = [&](u32& mask, usize& count, bool present)
+        {
+            if (bool(mask & bit) == present)
+            {
+                return;
+            }
+            mask ^= bit;
+            if (present)
+            {
+                ++count;
+            }
+            else
+            {
+                --count;
+            }
+        };
+        update(live_mask_, live_count_, LiveThreadSlot{}(thread.slot_state));
+        update(record_mask_, record_count_, RecordedThreadSlot{}(thread.slot_state));
+    }
     friend class SchedulerState;
-    friend struct ProcessTestAccess; // Hosted tests only.
+    friend struct ProcessTestAccess; // Tests only.
     ProcessId pid_{0};
     u32 console_epoch_{}; // Only the scheduler may issue or inherit membership.
     ProcessId parent_pid_{0};
@@ -685,7 +758,8 @@ private:
     bool has_execed_{}; // Successful image replacement since this process was forked.
     SignalState signals_{};
     ProcessResources resources_{};
-    StaticVector<ProcessId, max_process_children> children_{};
+    Status append_child(ProcessId child);
+    ChildLinks<max_process_children>::List children_{};
     i32 exit_code_{0};
     u8 termination_signal_{0};
     JobControlState job_{}; // Only the scheduler stops or continues a process.
@@ -699,6 +773,7 @@ private:
     bool background_{false};
     ProcessExecution execution_{ProcessExecution::kernel_thread};
     u64 address_space_id_{0};
+    ProcessCharges* charges_{};
     user::Credentials credentials_{user::kernel_credentials()};
     u8 priority_{scheduler_default_priority};
     u16 cpu_affinity_mask_{cpu_affinity_any};
@@ -721,11 +796,11 @@ private:
         return std::nullopt;
     }
 
-    u16 process_slot_{invalid_thread_index};
+    u16 process_slot_{invalid_process_slot};
     std::array<ThreadControlBlock, max_threads_per_process> threads_{};
 };
 
-using ProcessSlot = BasicProcessSlot<ProcessControlBlock>;
+using ProcessSlot = BasicProcessSlot<ProcessControlBlock, true>;
 using ProcessPin = BasicProcessPin<ProcessSlot>;
 using ProcessRange = BasicProcessRange<ProcessSlot, ProcessControlBlock>;
 using ConstProcessRange = BasicProcessRange<const ProcessSlot, const ProcessControlBlock>;
@@ -754,42 +829,16 @@ public:
 // The queue lock is a spin lock on every profile, not a FineLock, for the
 // reason the task locks are (task_table.hpp): one exported layout.
 using SchedulerQueueLock = smp::RankedSpinLock<smp::LockRank::run_queue>;
-using SchedulerRunQueue = CpuRunQueue<max_thread_slots, SchedulerQueueLock, ThreadHandle>;
+using SchedulerRunQueue = ActiveRunQueue<max_thread_slots, SchedulerQueueLock>;
 static_assert(RunQueue<SchedulerRunQueue>);
 
-// Waits share a paged link pool. One full poll can link both directions.
+// The shared slots are a cache for additional poll channels.
 using WaitHashLock = smp::RankedSpinLock<smp::LockRank::wait_hash>;
 inline constexpr usize wait_hash_buckets = 64;
-inline constexpr usize wait_hash_entries = 4096;
+inline constexpr usize wait_hash_entries = 256;
 using WaitChannels = WaitHash<wait_hash_buckets, wait_hash_entries, WaitHashLock>;
-// The channel entries one wait may hold: a poll links at most two channels
-// (read and write side) per descriptor, so no poll runs out of them.
 inline constexpr usize max_wait_links = 2 * max_process_fds;
-
-// A thread slot's channel entries: the head of its chain through them
-// (WaitHash keeps the links) and how many there are. The owner's alone.
-struct WaitLinks
-{
-    u16 head{0xffff};
-    u16 count{};
-};
-
-// Deadlines (spec 4.6): one indexed heap over a key per thread slot (its
-// active wait's deadline) and one per process slot (its earliest timer).
-inline constexpr usize deadline_thread_keys = max_thread_slots;
-inline constexpr usize deadline_keys = max_thread_slots + max_processes;
-static_assert(deadline_keys == 576);
-using DeadlineLock = smp::RankedSpinLock<smp::LockRank::deadline>;
-// What a thread key does when it expires: complete the wait as timed out,
-// complete it as ready so that its owner re-evaluates (a wait without a
-// channel entry), or probe it so that its owner re-checks (a signal wait).
-enum class DeadlineAction : u8
-{
-    timeout,
-    retry,
-    probe,
-};
-// The heap's earliest deadline, read without the lock: an atomic word on the
+// The tree's earliest deadline, read without the lock: an atomic word on the
 // 64-bit profiles; a plain one on the 32-bit ones, which run one CPU and have
 // no 64-bit atomics.
 #if defined(__LP64__) || defined(_LP64)
@@ -943,46 +992,43 @@ private:
     bool referenced_{};
 };
 
-// The enabled registrations of an epoll description, eight at a time, in
-// order. The walk holds a reference on every target it lists until the next
-// batch: a close on another CPU neither frees the target nor lets its number
-// go to another file meanwhile.
-class EpollWalk final : private NonCopyable
+// Holds the instance and its enabled targets until a wait takes ownership.
+class EpollSnapshot final
 {
 public:
-    EpollWalk(SchedulerState& owner, u16 epoll) noexcept
-        : owner_(owner)
-        , epoll_(epoll)
+    EpollSnapshot() = default;
+    EpollSnapshot(const EpollSnapshot&) = delete;
+    EpollSnapshot& operator=(const EpollSnapshot&) = delete;
+    ~EpollSnapshot();
+
+    [[nodiscard]] const EpollEntry& operator[](usize index) const
     {
+        return entries_[index];
     }
 
-    ~EpollWalk()
+    [[nodiscard]] u32 revision() const
     {
-        release();
+        return revision_;
     }
 
-    // Reads the next batch; false once the walk is over.
-    Result<bool> next();
-
-    [[nodiscard]] std::span<const EpollEntry> entries() const noexcept
+    void transfer_targets(FileBuffer<u16, descriptor_ceiling, 8>& descriptions)
     {
-        return std::span{entries_}.first(count_);
-    }
+        static_assert(max_epoll_entries <= max_process_fds);
 
-    // The caller took over the references of this batch.
-    void keep() noexcept
-    {
+        for (usize i = 0; i < count_; ++i)
+        {
+            descriptions[i] = entries_[i].description;
+        }
         count_ = 0;
     }
 
 private:
-    void release();
-
-    SchedulerState& owner_;
-    std::array<EpollEntry, 8> entries_{};
-    EpollCursor cursor_{.more = true};
+    friend class SchedulerState;
+    SchedulerState* owner_{};
+    u16 epoll_{invalid_description};
+    u32 revision_{};
     usize count_{};
-    u16 epoll_;
+    FileBuffer<EpollEntry, descriptor_ceiling, 8> entries_{};
 };
 
 // Nonvirtual shared storage/mechanisms keep each policy instantiation small.
@@ -991,11 +1037,40 @@ class SchedulerState
 {
     // Record the status of a last release they run.
     friend class PinnedDescription;
-    friend class EpollWalk;
+    friend class EpollSnapshot;
 
 protected:
     SchedulerState();
+#if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
+    ~SchedulerState();
+#else
     ~SchedulerState() = default;
+#endif
+public:
+    using ProcessRows = memory::OwnerRows<max_processes>;
+
+    // Optional ceiling for unprivileged forks, including hidden embryos and pins.
+    void set_uid_process_limit(usize limit)
+    {
+        process_charges_.set_limit(limit);
+    }
+
+    Status bind_process_frames(memory::FrameAllocator& frames, usize limit, usize reserve = 32);
+
+    ProcessRows& process_fields()
+    {
+        return fields_;
+    }
+
+    using PrepareFields = Status (*)(uptr, usize);
+
+    void set_process_fields(PrepareFields prepare, memory::TaskRuns::Trim trim = nullptr)
+    {
+        prepare_fields_ = prepare;
+        process_runs_.set_trim(trim);
+    }
+
+protected:
     Result<ProcessId> dispatch_selected(smp::CpuId cpu, Result<ProcessId> next, ThreadId requested = 0);
 
 public:
@@ -1108,7 +1183,13 @@ public:
     Status kill_process(ProcessId pid);
     Status activate(ProcessId pid, smp::CpuId cpu = smp::current_cpu());
     Status activate_thread(ProcessId pid, ThreadId tid, smp::CpuId cpu = smp::current_cpu());
-    void account_user_mode(bool entering);
+    enum class UserEntry : u8
+    {
+        begin,
+        trapped,
+        refused
+    };
+    void account_user_mode(UserEntry entry);
     [[nodiscard]] CpuUsage cpu_usage(const ProcessControlBlock& process, i32 who);
     // With publish=false only the builder, under the kernel lock, can address the embryo.
     Result<ProcessId> fork_process(ProcessId parent, bool publish = true);
@@ -1192,8 +1273,12 @@ public:
     }
 
     Result<u16> allocate_description(OpenFileDescription description);
+    // Finish an open after the pending description has acquired its node.
+    Status finish_file_description(u16 id, const OpenFileDescription& file);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
+    // A failed publication may already have released and recycled the slot.
+    [[nodiscard]] bool discard_description(u16 id, net::TcpStreamHandle expected);
     // Linux desktop ABI objects (desktop_objects.hpp, docs/modules/desktop-abi.md),
     // table state under ofd_table. A parking call registers the caller's wait
     // on the object's channel in the same hold as its check, so a producer's
@@ -1202,17 +1287,16 @@ public:
     void discard_desktop_object(DesktopHandle handle);
     // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
     Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
-    // The enabled registrations of an epoll description, in order. With
-    // `hold` each listed target gains a reference for the caller (EpollWalk).
-    Result<usize> epoll_registrations(
-        u16 epoll,
-        std::span<EpollEntry> output,
-        EpollCursor* cursor = nullptr,
-        bool hold = false
-    );
+    // Copy a batch for inspection. A wait takes a pinned snapshot below.
+    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output, EpollCursor* cursor = nullptr);
+    // The enabled registrations of an epoll description, in order.
+    Result<usize> epoll_registrations(u16 epoll, EpollSnapshot& output, EpollCursor* cursor = nullptr);
+    [[nodiscard]] u32 epoll_revision(u16 epoll) const;
+    // The part of the revision that is an edge for the sets watching `epoll`.
+    [[nodiscard]] u32 epoll_edges(u16 epoll) const;
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
-    // EPOLLET keeps `stamp`, the target's wake stamp read before the check.
-    void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp);
+    // EPOLLET keeps the stamp of the reported readiness sample.
+    void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u64 stamp);
 
     // timerfd (Linux timerfd_settime/gettime/read): times are monotonic
     // nanoseconds, `next` absolute (0 disarms). settime returns the previous
@@ -1441,13 +1525,13 @@ public:
     // wakes follow, then the unlocked phase: provider, socket path, TCP, UDP
     // and shared-file releases, with no scheduler lock held.
     Status release_description(u16 id);
-    // Drops one reference of `id` only when it is not the last one outside the
-    // UNIX queues (the locked phase alone, under ofd_table); false, keeping the
-    // reference, when a release would drop the last external root. The caller
-    // then uses the pin's reset() so queued rights can be collected.
+    // Drop a reference under ofd_table only if another external reference
+    // remains. Otherwise the caller keeps it for a full release.
     [[nodiscard]] bool release_unless_last(u16 id);
     Status install_descriptor(ProcessResources& resources, i32 fd, u16 description, bool close_on_exec = false);
     Status close_descriptor(ProcessResources& resources, i32 fd);
+    // Sample before taking descriptor locks: a sibling can retire on another CPU.
+    [[nodiscard]] bool single_threaded(const ProcessControlBlock& process);
     // pin(fd) (spec 3.6): the description slot `fd` of `resources` names, read
     // under the files lock. `shared`: the caller's process may run another
     // thread (more than one live thread, or an unknown caller); the pin then
@@ -1455,11 +1539,13 @@ public:
     // the description before the pin goes. A single-threaded caller skips it:
     // only its own thread closes its slots. `required`: pin only that
     // description (an expectation's), taking no reference on another one.
+    // Return the installation token from the same files-lock hold if requested.
     [[nodiscard]] PinnedDescription pin_descriptor(
         ProcessResources& resources,
         i32 fd,
         bool shared,
-        std::optional<u16> required = std::nullopt
+        std::optional<u16> required = std::nullopt,
+        u64* installation = nullptr
     );
 
     // A slot reserved under the files lock between an open's path walk and its
@@ -1547,6 +1633,14 @@ public:
     // Serialized immediate pathname stream operations; credentials are snapshots
     // supplied by the checked POSIX service, never inferred from a later accept.
     Result<i32> create_unix_socket(ProcessResources& resources, bool close_on_exec = false, u32 status_flags = 0);
+    enum class SocketProvider : u8
+    {
+        other,
+        unix_socket,
+        tcp,
+        udp
+    };
+    [[nodiscard]] SocketProvider socket_provider(const ProcessResources& resources, i32 fd) const;
     [[nodiscard]] bool is_unix_socket(u16 description) const;
     Status reserve_unix_bind(u16 description, std::string_view name);
     void cancel_unix_bind(u16 description);
@@ -1646,8 +1740,7 @@ public:
 
     // Links the caller's pending wait on one more channel (spec 4.3 A3: a
     // poll links every watched channel, then checks readiness). False when
-    // the entry pool or the wait's link slots are exhausted; the wait then
-    // re-evaluates within a tick (counted as unqueued). A wait that completed
+    // the poll cannot grow. A wait that completed
     // meanwhile needs no entry (true); a ticket that is not the caller's is
     // refused (false).
     bool watch_channel(WaitTicket ticket, ThreadWaitReason reason, u64 key);
@@ -1662,12 +1755,19 @@ public:
     bool arm_wait_deadline(WaitTicket ticket, u64 deadline, DeadlineAction action = DeadlineAction::timeout);
     // A process slot's earliest timer expiry; DeadlineHeap::never removes it.
     void set_process_deadline(usize process_slot, u64 deadline);
-    // Expires every due deadline (spec 4.6): thread keys complete, probe or
-    // retry their wait here; due process slots are written to `processes`
-    // for the caller's timer service. It has room for every process key, so
-    // none waits behind keys that are due on every step. Returns how many
-    // it wrote.
-    usize expire_deadlines(u64 now, std::span<u16, max_processes> processes);
+    // A pass shares this budget between waiting threads and process timers.
+    static constexpr usize expiry_budget = 256;
+
+    usize expire_deadlines(u64 now, std::span<u16, max_processes> processes)
+    {
+        return expire_batch(now, processes);
+    }
+
+    // Without the kernel lock only thread tickets can be serviced.
+    void expire_wait_deadlines(u64 now)
+    {
+        static_cast<void>(expire_batch(now, {}));
+    }
 
     // The earliest armed deadline, loaded without the lock.
     [[nodiscard]] u64 earliest_deadline() const
@@ -1675,14 +1775,14 @@ public:
         return earliest_.load(std::memory_order_acquire);
     }
 
-    [[nodiscard]] u64 deadline_of(u16 key);
+    [[nodiscard]] u64 deadline_of(u32 key);
 
     [[nodiscard]] WaitChannels& wait_channels()
     {
         return wait_channels_;
     }
 
-    // Waits linked on no channel for want of an entry (re-evaluated on a timer).
+    // Refused channel registrations.
     [[nodiscard]] u64 unqueued_waits() const
     {
         return unqueued_waits_.load(std::memory_order_relaxed);
@@ -1705,6 +1805,16 @@ public:
         completed,
         stale
     };
+
+    // Return the winning completion under the same task lock as the claim.
+    [[nodiscard]] WaitClaim claim_wait(WaitTicket ticket, WaitCompletion& completion, WakeSource source)
+    {
+        u32 kicks{};
+        const auto claim = claim_wait(ticket, completion, source, kicks);
+        notify_cpus(kicks);
+        return claim;
+    }
+
     [[nodiscard]] WaitClaim signal_wait(
         WaitTicket ticket,
         WaitCompletion cause = WaitCompletion::interrupted,
@@ -1899,7 +2009,8 @@ public:
     // and `mask` share no online CPU, else the thread mask becomes `mask`.
     Status set_thread_affinity(ProcessControlBlock& process, ThreadControlBlock& thread, u16 mask);
     // A live thread of a live process by its id alone (sched_*affinity name
-    // threads by tid): a scan of the slot table.
+    // threads by tid).
+    [[nodiscard]] ThreadControlBlock* find_record(ThreadId tid);
     [[nodiscard]] ThreadControlBlock* find_thread_by_tid(ThreadId tid);
     // The thread record (live or exited) a handle names; null once its slot
     // was freed or holds another tid. Kernel lock held: the TCB fields are
@@ -1908,9 +2019,9 @@ public:
     [[nodiscard]] const ThreadControlBlock* thread_at(ThreadHandle handle) const;
 
     // The PCB of the slot a thread index falls in, whatever its lifecycle.
-    [[nodiscard]] ProcessControlBlock& slot_process(u16 index)
+    [[nodiscard]] ProcessControlBlock& slot_process(u32 index)
     {
-        return slots_[index / max_threads_per_process].pcb;
+        return slots_[index / max_threads_per_process].block();
     }
 
     // A thread's handle; invalid for a TCB outside the slot table.
@@ -2026,6 +2137,8 @@ public:
         vacate_cpu_slot(cpu);
     }
 
+    // The owner consumes the probe only when starting the recheck.
+    void begin_probe(smp::CpuId cpu);
     // After a probed pick: whether the thread on `cpu` is runnable now (its
     // resume completed the wait); it then becomes running.
     bool resume_current(smp::CpuId cpu);
@@ -2269,9 +2382,26 @@ public:
         accounting_clock_ = clock;
     }
 
+    [[nodiscard]] u64 accounting_now() const
+    {
+        return accounting_clock_ ? accounting_clock_() : 0;
+    }
+
     // Everything charged to a process, and to a CPU, up to now.
     [[nodiscard]] u64 process_cpu_ns(const ProcessControlBlock& process);
-    [[nodiscard]] u64 cpu_busy_ns(smp::CpuId cpu) const;
+
+    struct CpuTime
+    {
+        u64 busy_ns{};
+        u64 idle_ns{};
+    };
+
+    [[nodiscard]] CpuTime cpu_time(smp::CpuId cpu) const;
+
+    [[nodiscard]] u64 cpu_busy_ns(smp::CpuId cpu) const
+    {
+        return cpu_time(cpu).busy_ns;
+    }
 
     [[nodiscard]] u64 created_processes() const
     {
@@ -2285,7 +2415,7 @@ public:
     }
 
     [[nodiscard]] usize background_process_count() const;
-    // The [live, zombie] process `pid`: a scan of occupied slot pid words.
+    // The [live, zombie] process `pid`: indexed by its leader.
     // Kernel lock held; the PCB is unpinned, so a caller without the kernel
     // lock uses pin() instead. The caller's own process (the one this CPU's
     // slot names) needs no lock: its CPU-slot pin keeps it (spec 3.2 (b)), so
@@ -2304,6 +2434,12 @@ public:
         return {slots_.data(), slots_.size(), occupied_slots()};
     }
 
+    [[nodiscard]] ProcessRange processes_in(ProcessIndices pending)
+    {
+        check_lookup("SchedulerState::processes_in");
+        return {slots_.data(), slots_.size(), pending};
+    }
+
     [[nodiscard]] ConstProcessRange processes() const
     {
         check_lookup("SchedulerState::processes");
@@ -2318,7 +2454,7 @@ public:
     [[nodiscard]] const ProcessControlBlock* visible_process(ProcessId pid) const
     {
         const auto* slot = visible_slot(pid);
-        return slot ? &slot->pcb : nullptr;
+        return slot ? &slot->block() : nullptr;
     }
 
     [[nodiscard]] ProcessLifecycle lifecycle_of(ProcessId pid) const
@@ -2401,7 +2537,7 @@ private:
 
     [[nodiscard]] bool in_table(const ProcessControlBlock& process) const
     {
-        return process.process_slot_ < slots_.size() && &slots_[process.process_slot_].pcb == &process;
+        return process.process_slot_ < slots_.size() && slots_[process.process_slot_].pcb == &process;
     }
 
     void install_thread(ProcessControlBlock& process, ThreadControlBlock& slot, const ThreadControlBlock& created);
@@ -2420,15 +2556,17 @@ private:
     void occupy_locked(smp::CpuId cpu, ProcessSlot& slot, ThreadControlBlock& thread);
     // Caller holds the thread's task lock: its wait deadline goes (the
     // deadline lock nests above the task lock).
-    void forget_wait_deadline_locked(u16 index);
+    void forget_wait_deadline_locked(u32 index);
     // Links a pending wait of thread slot `index` on (reason, key) and records
-    // the handle; on exhaustion the wait retries within a tick.
+    // the handle for unlink by the owner or its quiescer.
     bool link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 key);
-    void release_wait_links(u16 index);
+    WaitLinkPage* grow_links(WaitLinks& links);
+    void release_link_pages(WaitLinkPage* pages);
+    void release_wait_links(u32 index);
     void publish_earliest_locked();
     [[nodiscard]] static ThreadControlBlock* pending_wait_locked(ProcessSlot& slot, WaitTicket ticket);
     // The full ticket of the pending wait a compact one names, if still pending.
-    [[nodiscard]] std::optional<WaitTicket> pending_ticket(u16 index, u32 owner, u32 thread, u32 generation);
+    [[nodiscard]] std::optional<WaitTicket> pending_ticket(u32 index, u32 owner, u32 thread, u32 generation);
     void count_wake(WakeSource source);
     [[nodiscard]] bool steal_eligible(ThreadHandle handle, smp::CpuId victim, smp::CpuId cpu) const;
     // The CPU 0 fallback of select_cpu admits a thread whose affinity names no configured CPU.
@@ -2494,8 +2632,9 @@ private:
     friend class UnixAccept;
     friend class DescriptorReservation;
     friend class PreparedPtyPair;
+    Result<u16> claim_description_locked(OpenFileDescription description);
     Result<u64> next_descriptor_token();
-    Status validate_descriptor_reservation(const DescriptorReservation& operation) const;
+    Status validate_descriptor_reservation(const DescriptorReservation& operation);
     Status cancel_descriptor_reservation(DescriptorReservation& operation);
     i32 publish_descriptor_reservation(
         DescriptorReservation& operation,
@@ -2648,15 +2787,32 @@ private:
     // Process slots never move or compact (task_table.hpp). Slot allocation
     // and release hold task_table, then the slot's task lock.
     mutable TaskTableLock task_table_{};
-    static_assert(max_processes == 64);
-    std::array<std::atomic<u32>, 2> occupied_{};
-    u64 staged_forks_{}; // Kernel lock only. Excluded from occupied_slots().
+    ChildLinks<max_process_children> children_{};
+    ProcessCharges process_charges_{};
+    memory::TaskRuns process_runs_{};
+    bool frame_backed_{};
+    ProcessRows fields_{};
+    PrepareFields prepare_fields_{};
+    usize field_count_{};
+    smp::SpinLock fields_lock_{};
+    Status allocate_block(ProcessSlot& slot, ProcessId pid, std::string_view name);
+    void release_block(u16 slot, ProcessControlBlock* block);
+    TaskDirectory directory_{};
+    TaskBits<max_processes> orphans_{};
 
-    [[nodiscard]] SlotIndices occupied_slots() const
+    void track_orphan(const ProcessControlBlock& process)
     {
-        return SlotIndices{
-            occupied_[0].load(std::memory_order_acquire) | (u64{occupied_[1].load(std::memory_order_acquire)} << 32)
-        };
+        orphans_.set(
+            process.process_slot(),
+            process.pid() != user_init_pid && !process.parent_pid() && process.departed()
+        );
+    }
+
+    TaskBits<max_processes> staged_forks_{};
+
+    [[nodiscard]] ProcessIndices occupied_slots() const
+    {
+        return directory_.occupied();
     }
 
     std::array<ProcessSlot, max_processes> slots_{};
@@ -2668,11 +2824,6 @@ private:
     std::array<CpuSlot, smp::max_cpus> cpu_slots_{};
     AccountingClock accounting_clock_{};
     u64 created_processes_{};
-
-    [[nodiscard]] u64 accounting_now() const
-    {
-        return accounting_clock_ ? accounting_clock_() : 0;
-    }
 
     // CPU 0 (configuration and the hotplug turn) is its single writer, by
     // store; selection on every CPU loads it without a lock (spec 6.6).
@@ -2688,30 +2839,28 @@ private:
     // (written by the owner, or by the quiescer of a thread it retires).
     WaitChannels wait_channels_{};
     OwedWakes owed_wakes_{};
-    std::array<WaitLinks, max_thread_slots> wait_links_{};
+
     std::atomic<u32> unqueued_waits_{};
     // Deadlines (spec 4.6): the heap, the wait each thread key belongs to,
     // and the earliest deadline for lock-free checks.
     DeadlineLock deadline_lock_{};
-    DeadlineHeap<deadline_keys> deadlines_{};
+    DeadlineTree deadlines_{}, timer_deadlines_{};
+    usize expire_batch(u64 now, std::span<u16> processes);
+    std::array<DeadlineTree::Node, max_processes> timers_{};
 
-    // The wait a thread key belongs to (its pid, tid and the low 32 bits of its
-    // generation; the slot is the key) and what its expiry does.
-    struct DeadlineEntry
+    u64 first_deadline() const
     {
-        u32 owner{};
-        u32 thread{};
-        u32 generation{};
-        DeadlineAction action{};
-    };
+        const auto thread = deadlines_.root() ? deadlines_.root()->minimum : ~u64{};
+        const auto timer = timer_deadlines_.root() ? timer_deadlines_.root()->minimum : ~u64{};
+        return thread < timer ? thread : timer;
+    }
 
-    std::array<DeadlineEntry, deadline_thread_keys> deadline_waits_{};
+    ThreadControlBlock& indexed_thread(u32 index)
+    {
+        return slots_[index / max_threads_per_process].block().thread_slot(index % max_threads_per_process);
+    }
+
     DeadlineWord earliest_{~u64{0}};
-    // The latest `now` an expiry pass saw (under the deadline lock): the base
-    // of a retry deadline, so the scheduler reads no clock itself.
-    u64 deadline_clock_{};
-    // How soon a wait without a channel entry re-evaluates.
-    static constexpr u64 wait_retry_ns = 10'000'000;
 };
 
 template <SchedulerPolicy Policy = RoundRobinPolicy>

@@ -13,6 +13,7 @@
 #define OK_PIPE_WRITE_SIGNAL_MODEL 1
 #define OK_ENABLE_TEST_POINTS 1
 #include "native_child_exit_runtime_fixture.hpp"
+#include "ok/sched/idle_window.hpp"
 
 namespace
 {
@@ -819,7 +820,10 @@ void vtime(Kernel& kernel)
         expect(take(kernel, pid, fds[1], 1) == 1);
     }
 
+    sched::idle_window.begin();
     enter(kernel, pid, reader, linux_read, fds[1], read_at, 10);
+    expect(!sched::idle_window.valid() && kernel.scheduler().earliest_deadline() == mock::now + 200000000ULL);
+    sched::idle_window.end();
     auto object = native::pty_wait_object(pid, reader);
     expect(
         pending(kernel, pid, reader)
@@ -995,7 +999,7 @@ void job_control_park(Kernel& kernel, bool early_continue)
     auto& claim = native::file_io::requests[process.thread_index(thread_of(kernel, member, writer))];
     for (const bool early : {true, false})
     {
-        native::file_io::publish(claim, {member, writer});
+        native::file_io::publish(claim, {member, writer}, process.thread_index(thread_of(kernel, member, writer)));
         claim.writer = 1;
         CHECK(native::file_io::acquire(scheduler, claim) && claim.owns);
         enter(kernel, member, member, linux_read, fds[1], read_at, 1);
@@ -1009,6 +1013,13 @@ void job_control_park(Kernel& kernel, bool early_continue)
         }
         else
         {
+            // The decided SIGTTIN must keep a caught signal from interrupting the read.
+            caught(kernel, member, OK_SIGTSTP, false);
+            enqueue(kernel, member, member, OK_SIGTSTP);
+            const auto probes = smp::evidence_cpus[0].probes.load();
+            resume(kernel, member, member);
+            expect(smp::evidence_cpus[0].probes.load() == probes + 1);
+            expect(thread.probe && thread.syscall_pending && scheduler.wait_pending(wait.ticket));
             native::file_io::release(scheduler, claim);
             native::file_io::settle_stop(kernel, process);
             expect(process.job_control().stopped && scheduler.wait_pending(wait.ticket));

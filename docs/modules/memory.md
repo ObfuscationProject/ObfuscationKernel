@@ -135,8 +135,17 @@ The native user runtime also provides a [bounded anonymous VM slice](../qualific
 and [copy-on-write fork](../qualification/NATIVE_COW_FORK.md), with eager fork copies
 behind `--native_cow_fork=n`.
 In kernel builds its page pool draws from the kernel allocator; hosted model
-builds keep a host-backed arena. Its hardware mappings and acceptance tests are
-distinct from the software VM models.
+builds keep a host-backed arena. The firmware pool may use free frames
+beyond the object reserve while the user quota stays fixed. Wait objects,
+their leases and generation numbers share demand-allocated pages. Each
+pool keeps only a pointer index and accounting when empty. Hardware
+mappings and acceptance tests are distinct from the software VM models.
+
+Contiguous frame searches start after the previous run and wrap once.
+They can use a freed run across the hint, never across a range boundary.
+On allocation pressure the native process and entry-stack providers drop
+the frame lock, trim empty wait pages and retry once. Live allocations
+stay put. Fragmentation can still prevent a sufficiently long run.
 
 ## Locks and user-access windows
 
@@ -165,7 +174,9 @@ from the current records so it keeps any changes a sibling made meanwhile.
 User translations are reached through windows (`ok/smp/bringup.hpp`). A user
 entry opens a user window, and every kernel user access (`copy_*_user`,
 `user_range`, `user_word`) a kernel window, before it validates its space in
-the slot table. On x86_64, aarch64 and rv64 the writer publishes initialized
+the slot table. The three fixed registries acquire pages up to 2,065 slots.
+A published page stays in place until idle shutdown. A failed expansion
+leaves the previous handles usable. On x86_64, aarch64 and rv64 the writer publishes initialized
 leaf tables with release stores. Software walks, including driver invalidation,
 load the directory entries with acquire ordering. To revoke access the writer
 updates or clears the leaf, advances the TLB generation and calls

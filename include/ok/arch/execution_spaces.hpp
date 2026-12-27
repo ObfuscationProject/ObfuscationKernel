@@ -3,6 +3,7 @@
 #include "ok/arch/execution.hpp"
 #include "ok/smp/kernel_work.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <new>
@@ -13,7 +14,7 @@ namespace ok::arch::execution
 // Slots of a fixed table: one live space per process, one per quarantine
 // slot (a process's space plus one replacement candidate) and one per CPU.
 // The native runtime checks this sum against its own limits.
-inline constexpr usize fixed_space_slots = 64 + (64 + 1) + 16;
+inline constexpr usize fixed_space_slots = 1024 + (1024 + 1) + 16;
 
 // Address-space slots of one backend, kept in table storage. Generations come
 // from one sequence that outlives the storage. Handles check the slot and
@@ -24,8 +25,7 @@ inline constexpr usize fixed_space_slots = 64 + (64 + 1) + 16;
 // the caller (the kernel lock).
 //
 // FixedSlots > 0 (the profiles that run kernel code on several CPUs): the
-// storage for FixedSlots entries is allocated by the first acquire() and
-// never moves or goes back, so an entry's address stays valid for lookups
+// storage grows in permanent chunks up to FixedSlots and never moves, so an entry's address stays valid for lookups
 // that hold no lock; a full table refuses with would_block. Acquire, publish,
 // retire and release are serialized by the backend's space lock.
 //
@@ -51,6 +51,7 @@ public:
         u32 generation{};
         bool used{};
         bool retiring{};
+        u32 index{}, next{}, prev{};
     };
 
     static_assert(std::is_trivially_copyable_v<Entry>);
@@ -64,7 +65,7 @@ public:
         {
             if constexpr (fixed)
             {
-                if (entries() != nullptr)
+                if (capacity_ == FixedSlots)
                 {
                     return Status::would_block("native address-space slots are exhausted");
                 }
@@ -74,27 +75,31 @@ public:
                 return status;
             }
         }
-        auto* entries = this->entries();
-        for (usize index = 0; index < capacity_; ++index)
+        if (!free_)
         {
-            if (!word(entries[index].used).load(std::memory_order_relaxed))
-            {
-                auto& entry = entries[index];
-                word(entry.generation).store(next_generation_++, std::memory_order_relaxed);
-                if (next_generation_ == 0)
-                {
-                    next_generation_ = 1;
-                }
-                std::atomic_thread_fence(std::memory_order_release);
-                entry.space = {};
-                word(entry.root).store(0, std::memory_order_relaxed);
-                word(entry.retiring).store(false, std::memory_order_relaxed);
-                word(entry.used).store(true, std::memory_order_release);
-                ++live_;
-                return &entry;
-            }
+            return Status::fault("address-space free list empty");
         }
-        return Status::fault("native address-space slot accounting is inconsistent");
+        auto& entry = at(free_ - 1);
+        free_ = entry.next;
+        entry.prev = 0;
+        entry.next = active_;
+        if (active_)
+        {
+            at(active_ - 1).prev = entry.index + 1;
+        }
+        active_ = entry.index + 1;
+        word(entry.generation).store(next_generation_++, std::memory_order_relaxed);
+        if (!next_generation_)
+        {
+            next_generation_ = 1;
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+        entry.space = {};
+        word(entry.root).store(0, std::memory_order_relaxed);
+        word(entry.retiring).store(false, std::memory_order_relaxed);
+        word(entry.used).store(true, std::memory_order_release);
+        ++live_;
+        return &entry;
     }
 
     // Makes a fully built entry findable under `root`.
@@ -107,7 +112,7 @@ public:
     {
         return {
             word(entry.root).load(std::memory_order_relaxed),
-            static_cast<u32>(&entry - entries()),
+            entry.index,
             word(entry.generation).load(std::memory_order_relaxed)
         };
     }
@@ -116,18 +121,17 @@ public:
     // device pages before reuse. Zero denotes a free cache entry.
     [[nodiscard]] uptr slot_key(const Entry& entry) const
     {
-        return static_cast<uptr>(&entry - entries()) + 1;
+        return static_cast<uptr>(entry.index) + 1;
     }
 
     // The live, not retiring space a handle names; lock-free inside a window.
     [[nodiscard]] Space* find(const AddressSpace& space) const
     {
-        auto* entries = this->entries();
-        if (entries == nullptr || space.slot >= capacity() || !space.root || !space.generation)
+        if (space.slot >= capacity() || !space.root || !space.generation)
         {
             return nullptr;
         }
-        auto& entry = entries[space.slot];
+        auto& entry = at(space.slot);
         const auto generation = word(entry.generation).load(std::memory_order_acquire);
         if (generation != space.generation || !word(entry.used).load(std::memory_order_acquire)
             || word(entry.root).load(std::memory_order_acquire) != space.root)
@@ -173,6 +177,20 @@ public:
         word(entry->retiring).store(true, std::memory_order_relaxed);
         word(entry->used).store(false, std::memory_order_relaxed);
         word(entry->root).store(0, std::memory_order_relaxed);
+        if (entry->prev)
+        {
+            at(entry->prev - 1).next = entry->next;
+        }
+        else
+        {
+            active_ = entry->next;
+        }
+        if (entry->next)
+        {
+            at(entry->next - 1).prev = entry->prev;
+        }
+        entry->next = free_;
+        free_ = entry->index + 1;
         entry->space = {};
         if (--live_ || fixed)
         {
@@ -181,7 +199,7 @@ public:
         const auto pages = pages_;
         const auto address = reinterpret_cast<uptr>(entries_);
         entries_ = nullptr;
-        capacity_ = pages_ = 0;
+        capacity_ = pages_ = free_ = 0;
         return release_table_pages(address, pages);
     }
 
@@ -194,13 +212,36 @@ public:
         {
             return Status::busy("native address-space slots still hold a space");
         }
+        if constexpr (fixed)
+        {
+            while (capacity_)
+            {
+                const usize last = (capacity_ - 1) / chunk;
+                if (auto status = release_table_pages(reinterpret_cast<uptr>(chunks_[last]), chunk_pages); !status)
+                {
+                    // Rebuild the free list after a partial shutdown.
+                    free_ = 0;
+                    for (usize i = capacity_; i; --i)
+                    {
+                        at(i - 1).next = free_;
+                        free_ = i;
+                    }
+                    return status;
+                }
+                chunks_[last] = nullptr;
+                capacity_ = last * chunk;
+                pages_ -= chunk_pages;
+            }
+            free_ = 0;
+            return {};
+        }
         if (!entries_)
         {
             return Status::success();
         }
         const auto pages = pages_;
         const auto address = reinterpret_cast<uptr>(entries_);
-        capacity_ = pages_ = 0;
+        capacity_ = pages_ = free_ = 0;
         entries_ = nullptr;
         return release_table_pages(address, pages);
     }
@@ -208,13 +249,11 @@ public:
     template <typename F>
     void each(F&& visit) const
     {
-        auto* entries = this->entries();
-        for (usize index = 0; index < capacity_; ++index)
+        for (auto next = active_; next;)
         {
-            if (word(entries[index].used).load(std::memory_order_relaxed))
-            {
-                visit(entries[index].space, word(entries[index].root).load(std::memory_order_relaxed));
-            }
+            auto& entry = at(next - 1);
+            next = entry.next;
+            visit(entry.space, word(entry.root).load(std::memory_order_relaxed));
         }
     }
 
@@ -248,18 +287,49 @@ private:
         return std::atomic_ref<T>{const_cast<T&>(value)};
     }
 
-    [[nodiscard]] Entry* entries() const
+    static constexpr usize chunk_pages = (sizeof(Entry) + page_size - 1) / page_size;
+    static constexpr usize chunk = chunk_pages * page_size / sizeof(Entry);
+    std::array<Entry*, (FixedSlots + chunk - 1) / chunk> chunks_{};
+    u32 free_{}, active_{};
+
+    Entry& at(usize i) const
     {
-        return word(entries_).load(std::memory_order_acquire);
+        if constexpr (fixed)
+        {
+            return chunks_[i / chunk][i % chunk];
+        }
+        else
+        {
+            return entries_[i];
+        }
     }
 
-    [[nodiscard]] Entry* owned(Space& space) const
+    Entry* owned(Space& space) const
     {
-        auto* entry = reinterpret_cast<Entry*>(&space);
-        auto* entries = this->entries();
-        return entry >= entries && entry < entries + capacity_ && word(entry->used).load(std::memory_order_relaxed)
-                   ? entry
-                   : nullptr;
+        const auto addr = reinterpret_cast<uptr>(&space);
+        auto within = [&](Entry* base, usize count) -> Entry*
+        {
+            const auto delta = addr - reinterpret_cast<uptr>(base);
+            if (delta >= count * sizeof(Entry) || delta % sizeof(Entry))
+            {
+                return nullptr;
+            }
+            auto* entry = base + delta / sizeof(Entry);
+            return word(entry->used).load(std::memory_order_relaxed) ? entry : nullptr;
+        };
+        if constexpr (!fixed)
+        {
+            return within(entries_, capacity_);
+        }
+        // Only compare allocated pages. A foreign pointer has no readable header.
+        for (usize i = 0; i < capacity_; i += chunk)
+        {
+            if (auto* e = within(chunks_[i / chunk], capacity_ - i < chunk ? capacity_ - i : chunk))
+            {
+                return e;
+            }
+        }
+        return nullptr;
     }
 
     Status grow()
@@ -267,11 +337,11 @@ private:
         usize pages;
         if constexpr (fixed)
         {
-            pages = (FixedSlots * sizeof(Entry) + page_size - 1) / page_size;
+            pages = chunk_pages;
         }
         else
         {
-            pages = pages_ ? pages_ * 2 : 1;
+            pages = pages_ ? pages_ * 2 : chunk_pages;
             if (pages_ && pages / 2 != pages_)
             {
                 return Status::overflow("native address-space slot table overflow");
@@ -283,14 +353,35 @@ private:
             return storage.status();
         }
         auto* entries = reinterpret_cast<Entry*>(storage.value());
-        const usize capacity = fixed ? FixedSlots : pages * page_size / sizeof(Entry);
-        for (usize index = 0; index < capacity; ++index)
+        const usize capacity = fixed ? (FixedSlots - capacity_ < chunk ? FixedSlots : capacity_ + chunk)
+                                     : pages * page_size / sizeof(Entry);
+        if constexpr (fixed)
         {
-            new (&entries[index]) Entry{index < capacity_ ? entries_[index] : Entry{}};
+            chunks_[capacity_ / chunk] = entries;
+        }
+        else
+        {
+            for (usize i = 0; i < capacity_; ++i)
+            {
+                new (&entries[i]) Entry{entries_[i]};
+            }
+        }
+        for (usize i = capacity; i > capacity_; --i)
+        {
+            auto* entry = new (&entries[i - 1 - (fixed ? capacity_ : 0)]) Entry{};
+            entry->index = i - 1;
+            entry->next = free_;
+            free_ = i;
+        }
+        if constexpr (fixed)
+        {
+            pages_ += pages;
+            // The chunk and its entries must precede every lock-free lookup.
+            word(capacity_).store(capacity, std::memory_order_release);
+            return {};
         }
         const auto previous = reinterpret_cast<uptr>(entries_);
         const auto previous_pages = pages_;
-        // A fixed table publishes its storage once, for lock-free lookups.
         word(capacity_).store(capacity, std::memory_order_relaxed);
         word(entries_).store(entries, std::memory_order_release);
         pages_ = pages;

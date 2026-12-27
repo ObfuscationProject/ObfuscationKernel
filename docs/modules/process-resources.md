@@ -13,6 +13,26 @@ its address-space handle and page ownership list belong to the same process.
 The native runtime must release physical backing and destroy the hardware space
 before reaping. Reaping a process that still owns native pages returns `busy`.
 
+The scheduler allocates one process block before publishing the PID.
+The kernel binds native signal actions, owed signals, timers, file requests
+and record lock waits to this run. The last pin returns it after reap.
+During nonleader exec the caller's pending signals move to the retained
+leader before release of the old lease. Child lineage is rebound after
+installation, once a replacement leader can receive notifications.
+The rescue task manager samples CPU use for up to 64 processes per view.
+Standalone hosted fixtures can supply their own flat runtime tables.
+
+Parent lists use a shared pool with room for both sides of adoption. The
+scheduler validates child identities and duplicate links before changing
+parents. The native group-signal results use 32-bit counters.
+
+Fixed address-space registries acquire stable pages as slots fill. A free
+list supplies vacant entries and an active list drives visits. Idle shutdown
+returns those pages. Retirement records grow in charged batches before
+process publication and stay available for retries. A shrink walks registered
+SHM owners, keeping each rollback directory in its reserved record. No array
+of per-process rollback records is needed on the kernel stack.
+
 Each process keeps its first eight descriptor slots inline for early boot.
 Higher numbers use 128-slot leaves allocated before taking the files lock
 and published after a recheck. Leaves survive close and are returned at
@@ -81,6 +101,10 @@ Normal exit codes and termination signals are stored separately. `wait_status()`
 encodes the low eight bits of a normal exit code, including negative input, or
 the terminating signal without interpreting a negative exit as a signal.
 
+The adoption commit indexes init's child links by process slot in one
+pass. A missing or repeated link or a repeated adoption entry fails the
+batch before any lineage changes.
+
 On user process exit the live designated user PID 1 adopts both live and
 already exited user children before the exit wake, and receives wake-ups for
 any pending child reports. They become waitable by PID 1 under the same rules
@@ -142,10 +166,12 @@ rearms against the original monotonic deadline. Zero milliseconds probes
 once, a negative timeout waits indefinitely, and expiry returns zero if
 nothing is ready.
 
-If the wait-channel pool is full, poll keeps any links it made and retries
-all entries on a 10 ms timer, subject to the original deadline. This also
-covers the any-child channel. Exhausting the separate poll object pool can
-still return ENOMEM. No status is consumed on failure.
+The any-child channel uses the caller's own links. Wide polls can also
+use shared entries and charged overflow pages. Nested channel collection
+uses temporary charged pages for both blocking waits and immediate edge
+checks. Failure to allocate a poll object, scratch page or link page
+returns ENOMEM without consuming a child status. Only sources without a
+channel need periodic readiness checks.
 Use [procfs](procfs.md#native-shutdown-enumeration) for live shutdown targets.
 
 ## Hosted coverage
@@ -233,7 +259,13 @@ for self and children at 100 Hz and returns monotonic elapsed ticks.
 
 CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID read total CPU time
 in the caller's timespec layout. The [scheduler](scheduler.md) measures
-CPU residency and tracks user entry separately. Parked time is excluded.
+CPU residency and tracks user entry separately. Total process CPU time
+includes live residency. For getrusage and times, each thread contributes
+only through the start of any pending entry. Under the task lock, a
+returned trap commits the interval as user time and a refusal leaves it
+as system time. Neither figure includes a tentative charge. The measured
+interval includes the backend's entry and return work, with task-lock
+waits outside it. Parked time is excluded.
 A process clock includes the last slice of an exiting thread until the
 scheduler adds it to the process total. On exec the executing thread keeps
 its own CPU time, including when it takes the leader's identity. The process

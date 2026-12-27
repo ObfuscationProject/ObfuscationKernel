@@ -542,9 +542,19 @@ Status ok_poll_network()
     return kernel_instance().poll_network();
 }
 
+u64 ok_network_deadline()
+{
+    return kernel_instance().network_deadline();
+}
+
 bool ok_userland_idle()
 {
     return user::native::idle();
+}
+
+u64 ok_userland_deadline()
+{
+    return kernel_instance().scheduler().earliest_deadline();
 }
 
 Status ok_userland_status()

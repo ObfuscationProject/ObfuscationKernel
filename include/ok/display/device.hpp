@@ -22,7 +22,7 @@ namespace ok::display
 // build that uses one keeps no vague-linkage copy of a kernel object (the OS
 // packaging step refuses unexported ones, ok/core/kernel_state.hpp).
 constexpr std::string_view scanout_interface{"ok.display.scanout.v1"};
-constexpr std::string_view input_interface{"ok.input.device.v1"};
+constexpr std::string_view input_interface{"ok.input.device.v2"};
 
 struct ScanoutMode
 {
@@ -84,6 +84,27 @@ struct InputRecord
     i32 value{0};
 };
 
+enum class InputOrigin : u8
+{
+    poll,
+    interrupt
+};
+
+// Keep the origin with the record from staging through dequeue.
+struct InputSample
+{
+    InputRecord record{};
+    InputOrigin origin{};
+
+    constexpr InputSample() = default;
+
+    constexpr InputSample(InputRecord value, InputOrigin source)
+        : record(value)
+        , origin(source)
+    {
+    }
+};
+
 // The range of one absolute axis: minimum < maximum, both reachable.
 struct InputAxis
 {
@@ -98,8 +119,8 @@ public:
     // Bit (1 << OK_INPUT_TYPE_*) for every event type the device reports.
     [[nodiscard]] virtual u32 capabilities() const = 0;
     // Moves the events the hardware has delivered since the last call into
-    // `events` (never more than its size). Zero confirms an empty backlog.
-    virtual usize poll(std::span<InputRecord> events) = 0;
+    // `events` (never more than its size) and returns the count. Zero confirms an empty backlog.
+    virtual usize poll(std::span<InputSample> events) = 0;
 
     // A lease starts or ends. A device that shares hardware with the kernel
     // rescue console takes it here and gives it back (lend_rescue_input).
@@ -138,8 +159,66 @@ private:
 
 // The platform's rescue keyboard controller (the PC's i8042) is lent to a
 // driver module while a lease holder reads it: the kernel rescue console then
-// leaves the controller alone. Exported to modules.
-void lend_rescue_input(bool lent);
+// leaves the controller alone. Under the BKL, serialize with the driver's
+// pump and preserve the returned mouse packet size and controller settings.
+struct Ps2Framing
+{
+    usize packet_size{};
+    usize mouse_tail{}, key_tail{};
+
+    // A second loan may precede the end of the first owner's packet.
+    void leave(usize mouse_index, bool extended)
+    {
+        if (mouse_index && mouse_index < packet_size)
+        {
+            mouse_tail = packet_size - mouse_index;
+        }
+        if (extended)
+        {
+            key_tail = 1;
+        }
+    }
+
+    bool discard_mouse()
+    {
+        return consume(mouse_tail);
+    }
+
+    bool discard_key(u8 byte)
+    {
+        if (consume(key_tail))
+        {
+            return true;
+        }
+        if (byte == 0xe1)
+        {
+            key_tail = 5; // Set 1 Pause.
+            return true;
+        }
+        return false;
+    }
+
+private:
+    static bool consume(usize& remaining)
+    {
+        if (!remaining)
+        {
+            return false;
+        }
+        --remaining;
+        return true;
+    }
+};
+
+void lend_rescue_input(bool lent, Ps2Framing& framing);
 [[nodiscard]] bool rescue_input_lent();
+
+// The platform's own transfer that gives a display back to the rescue console
+// (ok_platform_display_reclaim). Without `finish` it only looks: busy while
+// the device still owns the descriptor. With it the call waits for a bounded
+// time and repeats a reclaim that failed: busy when the device still owns the
+// descriptor, io_error when it refused. Success on platforms without one.
+// Under the kernel lock; `finish` only when no lease is left.
+[[nodiscard]] Status settle_rescue_console(bool finish);
 
 } // namespace ok::display

@@ -41,34 +41,39 @@ public:
             return Status::busy("TCP original description has already been selected");
         }
         attempted_ = true;
-        if (scheduler_.native_tcp_service() != &service_ || scheduler_.find(process.pid()) != &process
+        auto* current = scheduler_.find(process.pid());
+        if (scheduler_.native_tcp_service() != &service_ || current != &process
             || process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited)
         {
             return Status::denied("TCP original process/service is not canonical");
         }
-        const auto* slot = process.fd_table().entry(fd);
-        const auto* open = slot && slot->used ? slot->open : nullptr;
-        if (!open || !open->references)
+        if (scheduler_.shutdown_admission_closed())
+        {
+            return Status::denied("scheduler shutdown admission is closed");
+        }
+        auto pin = scheduler_.pin_descriptor(current->resources(), fd, true, {}, &installation_);
+        const auto* open = pin.get();
+        if (!open)
         {
             return TcpDescriptionKind::bad_fd;
         }
         if (!open->native_tcp_handle)
         {
+            if (open->native_udp_handle)
+            {
+                // Socket options share this route. Keep the exact fallback provider.
+                udp_ = open->native_udp_handle;
+                description_ = pin.take_reference();
+            }
             return TcpDescriptionKind::not_socket;
         }
         if (!pure(*open) || !service_.valid(open->native_tcp_handle))
         {
             return Status::io_error("TCP original description has an invalid provider shape");
         }
-        const auto selected = slot->description;
-        if (auto status = scheduler_.retain_description(selected); !status)
-        {
-            return status;
-        }
         pid_ = process.pid();
         fd_ = fd;
-        description_ = selected;
-        installation_ = slot->installation;
+        description_ = pin.take_reference();
         handle_ = open->native_tcp_handle;
         flags_ = open->flags;
         const auto bound = service_.bind_original_operation(
@@ -105,10 +110,9 @@ public:
         {
             return false;
         }
-        const auto* slot = process->fd_table().entry(fd_);
         const auto* open = scheduler_.open_description(description_);
-        return slot && slot->used && slot->description == description_ && slot->installation == installation_ && open
-               && open->references && pure(*open) && open->native_tcp_handle == handle_ && service_.valid(handle_);
+        return process->resources().installed(fd_, description_, installation_) && open && pure(*open)
+               && open->native_tcp_handle == handle_ && service_.valid(handle_);
     }
 
     [[nodiscard]] bool matches(u64 pid, i32 fd) const
@@ -119,6 +123,11 @@ public:
     [[nodiscard]] net::TcpStreamHandle handle() const
     {
         return handle_;
+    }
+
+    [[nodiscard]] u32 udp_socket() const
+    {
+        return udp_;
     }
 
     [[nodiscard]] u32 flags() const
@@ -158,7 +167,7 @@ private:
     i32 fd_{};
     u16 description_{sched::invalid_description};
     net::TcpStreamHandle handle_{};
-    u32 flags_{};
+    u32 flags_{}, udp_{};
     bool attempted_{}, observed_{}, cancelled_{};
 };
 } // namespace ok::user::native

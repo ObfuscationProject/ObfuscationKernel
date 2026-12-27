@@ -11,14 +11,13 @@ namespace
 
 constexpr ok::uptr uart_base = 0x1fe001e0;
 constexpr ok::uptr fw_cfg_base = 0x1e020000;
-constexpr ok::uptr pcie_ecam_base = 0x20000000;
 constexpr ok::uptr pcie_mmio_base = 0x40000000;
 constexpr ok::uptr uart_rbr_thr = uart_base + 0x00;
 constexpr ok::uptr uart_lsr = uart_base + 0x05;
 constexpr ok::u8 uart_lsr_data_ready = 1u << 0;
 constexpr ok::u8 uart_lsr_tx_empty = 1u << 5;
 using RamFb = ok::driver::qemu_virt::RamFbConsole<fw_cfg_base>;
-using VirtioPciInput = ok::driver::qemu_virt::VirtioPciInputDevice<pcie_ecam_base, pcie_mmio_base>;
+using VirtioPciInput = ok::driver::qemu_virt::VirtioPciInputDevice<pcie_mmio_base>;
 
 VirtioPciInput virtio_keyboard;
 VirtioPciInput virtio_mouse;
@@ -42,8 +41,12 @@ void uart_write_char(char value)
     {
         uart_write_char('\r');
     }
-    while ((mmio8(uart_lsr) & uart_lsr_tx_empty) == 0)
+    if (!ok::interrupt::console_tx_ready(
+            [&] { return (mmio8(uart_lsr) & uart_lsr_tx_empty) != 0; },
+            ok::native_shutdown_pending
+        ))
     {
+        return;
     }
     mmio8(uart_rbr_thr) = static_cast<ok::u8>(value);
 }
@@ -216,9 +219,14 @@ extern "C" void ok_platform_console_write_char(char value)
 
 // The seat lease ended: the rescue console's framebuffer becomes the
 // firmware scanout again (an OS ramfb module may have replaced it).
-extern "C" void ok_platform_display_reclaim()
+extern "C" ok::Status ok_platform_display_reclaim()
 {
-    RamFb::reclaim();
+    return RamFb::reclaim();
+}
+
+extern "C" ok::Status ok_platform_display_settle(bool finish)
+{
+    return RamFb::settle(finish);
 }
 
 extern "C" void ok_platform_display_clear()
@@ -369,4 +377,9 @@ extern "C" ok::Status ok_platform_bind_irqs()
 extern "C" int ok_platform_console_poll()
 {
     return uart_ring.take(read_uart, quiet_uart);
+}
+
+extern "C" ok::Status ok_platform_shutdown_input(bool stop)
+{
+    return ok::driver::qemu_virt::shutdown_inputs(virtio_keyboard, virtio_mouse, stop);
 }

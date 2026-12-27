@@ -507,6 +507,14 @@ void shared_allocator_form_respects_other_owners()
         CHECK(pool.release(address));
     }
     CHECK(pool.release_kernel_page(object.value()) && pool.used_count() == 0 && frames.free_frames() == 8);
+
+    NativePagePool shared;
+    CHECK(shared.activate(frames, NativePagePool::Source::qualified_firmware, 1, 7, true));
+    auto first = shared.allocate_kernel_page();
+    auto second = shared.allocate_kernel_page();
+    CHECK(first && second && frames.free_frames() == 6);
+    CHECK(shared.release_kernel_page(first.value()) && shared.release_kernel_page(second.value()));
+    CHECK(frames.free_frames() == 8);
 }
 
 void object_runs_are_aligned_zeroed_and_reserve_bounded()

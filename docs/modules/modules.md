@@ -184,8 +184,8 @@ module must hold no spin lock across it (`module-files.md`). Public UAPI stays
 Later in the same generation (`fix/stale-wait-prune`): `SchedulerState` gains
 the non-virtual `observe_wait`, without a layout change of its own.
 
-The markers, validators and contract tests move to 100 and refuse 84 to 99 and
-101. The OS requires 100 and 0.20.0.
+The markers, validators and contract tests moved to 100 and refuse 84 to 99 and
+101. The OS required 100 and 0.20.0.
 
 ABI99 (`feat/native-windows`) adds the window service (`window-service.md`)
 against ABI98. Public UAPI 0.20.0.
@@ -497,7 +497,7 @@ storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87
 - Display and input mechanism. New `ok/display/device.hpp`
   (`ScanoutDevice`, `InputDevice` with `activate`/`deactivate`,
   `InputRecord`, `ScanoutMode`, the interface names `ok.display.scanout.v1`
-  and `ok.input.device.v1` as internal-linkage constants, so a module keeps
+  and `ok.input.device.v2` as internal-linkage constants, so a module keeps
   no vague-linkage copy of them, `lend_rescue_input`, `rescue_input_lent`) and
   `ok/display/seat.hpp` (`Seat`, `BufferRecord`, `BufferStorage`,
   `PresentResult`, `seat()`, `attach_module_scanout`,
@@ -632,7 +632,7 @@ onto 85.
 - Scheduler. `ok/sched/scheduler.hpp` changes its layout throughout: the new
   `ok/sched/task_table.hpp` (fixed process slots with `task` locks, pins,
   `ThreadHandle`), `wait_hash.hpp` and `group_quiesce.hpp`, and the indexed
-  deadline heap in `deadline.hpp`;
+  deadline tree in `active_tree.hpp`;
   per-CPU `CpuSlot`s, run queues with closed flags and count mirrors,
   per-thread affinity, the broken-affinity ring and an atomic online mask.
   `ok/sched/resources.hpp` adds the `files` and `mm` locks and the address

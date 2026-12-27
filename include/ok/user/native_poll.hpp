@@ -31,8 +31,7 @@ struct PollTimeoutOutput
     PollTimeoutFormat format{PollTimeoutFormat::timespec};
 };
 
-// epoll_wait output (docs/modules/desktop-abi.md): the wait reports ready
-// registrations as struct epoll_event records instead of revents.
+// The wait pins this instance and follows its enabled registrations.
 struct EpollOutput
 {
     u16 epoll{0xffffu};

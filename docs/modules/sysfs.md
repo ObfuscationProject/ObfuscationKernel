@@ -105,7 +105,7 @@ trapped syscall never takes a stored result.
 ## Records and the service
 
 `smp::hotplug::HotplugService<Backend>` (`ok/smp/hotplug.hpp`) holds one
-record per entry-stack lease slot (`KernelEntryStackPool::capacity`, 128). A
+record per allocated entry-stack lease slot. The service takes armed requests from a FIFO list. A
 native thread keeps its lease for its lifetime, so it owns at most one
 request. A record is `{state, sequence, generation, cpu, want, pid, tid,
 ticket, count, result}` under the `hotplug_request` lock (rank 88, a leaf).
@@ -236,7 +236,8 @@ remains only for a process mask that names no configured CPU.
   zero-filled) and keeps only present CPUs. The caller needs euid 0, or an
   euid equal to the target's euid or uid (Linux `check_same_owner`); else
   EPERM. EINVAL if process & mask & online is empty; otherwise the mask is
-  stored. A target running on a CPU outside its new mask is kicked.
+  stored. The scheduler checks the running CPU under the same task lock
+  and kicks an excluded remote CPU after unlocking.
 - `getcpu(cpu, node, cache)`: the current CPU and node 0.
 - An unknown tid is ESRCH; a bad pointer EFAULT.
 

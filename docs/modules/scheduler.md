@@ -37,7 +37,10 @@ accounting is owned by the scheduler rather than by `top`: idle and passive
 kernel daemon records are sampled for scheduling state but are not counted as
 busy work. `cpu_stats(cpu)`, `cpu_usage_percent(cpu)`, and
 `process_usage_percent(pid)` provide the fixed-capacity accounting used by the
-kernel task manager.
+kernel task manager. `cpu_stats(cpu)` reads the PID, TID and dispatch counters
+from one sequence-protected sample. Leaving a CPU clears both IDs and keeps
+its counters. When a worker execs, the sample switches to the leader's
+TID without counting another dispatch.
 
 Subsystems that need to create schedulable work should enter through
 `Scheduler::spawn(ScheduleRequest)`. The request applies the process name,
@@ -91,25 +94,23 @@ tests are not hardware preemption or SMP evidence.
 
 ## Task storage
 
-Processes and threads live in fixed slots (`include/ok/sched/task_table.hpp`,
-smp-scaling WP2). Nothing moves or compacts, so a PCB or TCB pointer stays
-valid memory for the scheduler's lifetime; what it names is checked by id.
+Only the anchors in `include/ok/sched/task_table.hpp` are permanent.
+A PCB and its eight TCBs stay at one address from preparation through last
+unpin. Their address can change when a slot is reused.
 
-- 64 `ProcessSlot`s. Each holds the slot's `task` lock, the `pid` and
-  `lifecycle` words that any CPU may load (free, embryo, live, exiting, zombie,
-  reaped), a pin count, the per-thread affinity words (`thread_affinity`, the
-  sched_setaffinity masks) and the PCB. Allocation walks forward from the last
-  allocated slot, so slot order follows creation order until it wraps. It
-  claims a slot (embryo), builds the PCB in place and publishes the pid,
-  holding `task_table` and then the slot's `task` lock (`claim_free_slot`,
-  `publish_slot` and `release_slot`, which the task-table model drives as
-  well). A free slot that still counts a pin is never claimed; it counts
-  `pin_asserts`. Two atomic 32-bit words index occupied slots. Publication
-  sets the bit before exposing the pid. Freeing clears it after the last pin.
-  Lookups and policy walks visit the set bits in slot order and recheck the
-  slot identity or lifecycle. `find(pid)` requires the kernel lock or the
-  task table (`check_lookup`). Other callers use `pin(pid)`. The
-  `SchedulerPolicy` concept takes the [live, zombie] range from `processes()`.
+Debug scheduler fixtures borrow the boot frame allocator. A scope guard
+vacates their simulated CPUs, exits remaining processes and reaps their
+slots on every return, including early test failures.
+
+- 1,024 `ProcessSlot` anchors hold the task lock, identity, lifecycle, pins,
+  group transition state and placement and affinity mirrors. A next-fit
+  bitmap reserves an embryo before allocation. The PCB and the process's
+  private runtime fields occupy a charged direct-map run. Failed preparation
+  returns the run and slot before the PID can become visible.
+- Publication takes the task table and task locks in that order. Indexed
+  lookups validate the identity and lifecycle. `find(pid)` needs the kernel
+  or table lock unless the caller owns the CPU slot. Other callers use a
+  pin. Scheduling policies iterate visible processes in slot order.
 - `ProcessPin` (`SchedulerState::pin(pid)`) holds a [live, zombie] slot. Reap
   marks the slot reaped and frees it at once when no pin is held; otherwise
   the last unpin frees it. A reaped slot is invisible to lookups but keeps
@@ -120,7 +121,9 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   place), live or exited. `live_threads()` yields live slots,
   `thread_records()` live and exited ones, `leader()` slot 0 whatever its
   state, `main_thread()` the leader while it lives and else the lowest live
-  slot. Thread exit keeps an exited record; a later clone reuses the first
+  slot. Thread creation and exit check the stored process lifecycle without
+  reading siblings' scheduling states. Exit checks the retiring thread's
+  state and CPU under its task lock. A later clone reuses the first
   exited record that holds nothing, and exec clears every sibling slot.
 - `ThreadHandle{index = slot * 8 + thread, tid}` names a thread while that
   slot holds that tid (`thread_at`). `WaitTicket` carries the same index, so
@@ -134,17 +137,24 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   ticket under the task lock. See [locking](locking.md).
 - A pipe or UNIX stream waiter links its ticket before checking the ring
   under the pipe lock. It drops that lock before completing a ready ticket.
+  Each bucket lists one FIFO per channel. A wake looks through FIFO heads
+  and detaches up to 16 tickets from the matching channel. If more remain,
+  it puts that FIFO first for the next batch. The common single-channel
+  wake still takes one lock and needs no allocation. Insertion and owner
+  removal at either end can inspect one head per colliding channel.
   A wake records the bucket's last insertion sequence with its first
   batch. Later batches stop at that cutoff, leaving new and rearmed
   waiters for another wake. Completion runs outside the bucket lock.
   Exit and exec retire a waiter's queue membership and reset its wait under
   the task lock, so a racing completion cannot leave a retired slot queued.
-- A step with due deadlines can expire thread tickets under the signal
-  gate before taking the kernel lock. It puts due process keys back for
-  the serialized timer service, including when the housekeeping turn is
-  busy. CPU 0 still takes the kernel lock for the other sweeps.
+- A step can expire due thread tickets under the signal gate before taking
+  the kernel lock only when display service is not due. Process timer keys remain
+  in their own tree. Both trees contribute to the published minimum.
+  When display service is due, the locked pass
+  publishes [seat readiness](display-input.md) before expiring tickets.
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
-  counters, written by `occupy_cpu`/`vacate_cpu_slot`; occupying a CPU takes a
+  counters. The CPU publishes dispatch counts with its accounting times
+  under the same 32-bit sequence counter. Occupying a CPU takes a
   pin on the process slot that vacating it drops. Exit vacates only the
   calling CPU's binding. Before changing lineage it checks the group's
   placement mirrors and freezes dispatch under the task lock. A remote
@@ -163,9 +173,10 @@ reuse, pins against reap, exited-slot iteration).
 
 ## Per-CPU run queues
 
-`SchedulerState` owns one `CpuRunQueue` per CPU (`include/ok/sched/run_queue.hpp`):
-a bounded queue of `ThreadHandle{index, tid}` entries, never PCB/TCB addresses
-(see Task storage above). Each queue has its own `run_queue` lock (rank 56, a
+`SchedulerState` owns one `ActiveRunQueue` per CPU. It links nodes in
+the queued TCBs. Removal under the queue lock detaches the node before the
+TCB can be recycled. Picks carry only a checked handle across unlock.
+Each queue has its own `run_queue` lock (rank 56, a
 `RankedSpinLock` on every profile so that the exported layout is one),
 selected at build time through `SchedulerRunQueue` and constrained by the
 `RunQueue` concept; every queue operation takes only that lock, so no path
@@ -175,10 +186,9 @@ flag: the queue of an offline CPU refuses pushes.
 
 ### Time fairness
 
-A step ends at every trap, so FIFO turns alone gave a thread that computes a
-10 ms quantum for each single system call or fault of a thread beside it: a
-program making a thousand of them to start took ten seconds. The queues share
-CPU time instead. Each has a virtual clock that advances by the time its CPU
+Under contention each trap ends a turn. Plain FIFO would give a computing
+thread a 10 ms quantum for each short call or fault of a peer. The queues
+share CPU time. Each has a virtual clock that advances by the time its CPU
 gives to threads, divided among those waiting; a thread's `fair_lag_ns` grows
 by the time it runs (system calls and device waits inside them included) and
 shrinks while it sleeps. `pop` takes the thread furthest behind; threads within
@@ -192,6 +202,105 @@ another. A steal takes the entry the victim would run next and carries its lag
 over. Without an accounting clock (the hosted models) the order is plain FIFO.
 There is no weight or priority: `priority` still orders kernel records only.
 
+### Bounded return on CPU 0
+
+Only the unlocked CPU 0 kernel loop can keep a picked thread across
+completed syscalls. The public single step, secondary CPUs and forced
+kernel-lock builds still yield at the first trap. The first repeat requires
+an empty local queue and no eligible steal. Any competitor ends the turn,
+even inside the FIFO granule. The next pick uses the same policy and the
+entire occupied interval is debited once at `put_prev`. A CPU with work
+pinned elsewhere can still repeat.
+
+A fresh syscall must complete, encode its result and keep the same active
+thread and slot. Yield and affinity, signal operations, locked process
+operations, unclassified calls, delay-slot exclusions and continuations take
+the full boundary. A wait arm also ends the turn, even if already satisfied.
+Interrupts, ticks, faults and file slices keep their old exits. Each repeat
+drops dispatch gates, pins and bindings, keeps the slot pin and active step,
+takes a fresh entry-stack lease and repeats the ABI, address-space, user
+accounting and RCU transitions. A frozen trap still defers before dispatch.
+
+The turn starts at the clock sample before housekeeping. Admission to
+another entry stops at 2 ms, at 32 entries even on a stalled clock, or at
+the earliest scheduler, module timer or network deadline. Child waits
+use the scheduler heap. A missing or backwards sample ends the turn.
+These are checks between calls. One call
+or user interval can run longer, as can a single file chunk. A timer trap
+always returns to the outer loop. Thus even an uninterrupted stream of
+short calls gives CPU 0 regular passes for shutdown, hotplug, network
+polling, storage, tasks, RCU, housekeeping and input within the usual
+10 ms tick. Pass-count diagnostics still count passes.
+
+### Publication and return ordering
+
+`smp::return_work[cpu]` is a coalescing word. Only CPU 0 currently uses
+it to repeat. CPU 0 resets before step admission, housekeeping and pick.
+Secondaries reset before checking hotplug, bottom halves and run queues.
+The first repeat checks for peers, pending signals, events, bottom halves,
+hotplug, display service, UDP readiness changes, ready tasks and RCU work.
+It samples the module timer and network deadline. A nonempty UDP send
+queue makes that deadline immediate, or 10 ms ahead without NIC credit. A pending
+shutdown stops every repeat. Each repeat checks a
+fresh clock sample against the earliest limit. An active display lease
+requires a pass between entries so poll sees serviced vblank events.
+Subsequent decisions use time and entry bounds and a final word load.
+Consumers still inspect each source under its own synchronization.
+
+- Producers publish state first. Queue placement posts to the destination.
+  A remote entry that CPU 0 can steal also posts to CPU 0 after both the
+  queue and off-CPU mirrors are visible. Continuing a stopped process
+  posts even if its entries never left their queues. Terminal outbox
+  appends post before the signal drain. Affinity changes, earlier deadlines,
+  signal generation, deferred stops, display lease acquisition, IRQs
+  (including a drain restoring pending work), events, timers, ready
+  tasks, RCU requests, network updates, wall clock changes, hotplug and
+  shutdown invalidate CPU 0's decision.
+- Stop, exit and freeze publish run flags and inspect owners under the
+  same task lock as pick and vacate. A new owner sees the flag at pick,
+  or the writer sees its owner and posts. A signal queued before reset
+  is covered by the normal resume and signal gate checks. The active step
+  stays published throughout. Shutdown closes admission before scanning
+  active steps, paired with active-before-close-check, both sequentially
+  consistent.
+- On the SMP profiles (x86_64, aarch64 and rv64) reset and post are
+  sequentially consistent exchanges. Each reads the preceding modification
+  and carries earlier publications through overlapping posters. A post
+  ordered before reset therefore happens before the source checks. A
+  later post ordered before the final sequentially consistent load leaves
+  the word set, since no reset intervenes. This excludes the store-buffering
+  outcome in which both the source and notification are missed. That load
+  commits the return. A post ordered after it belongs to the next trap,
+  with the existing kicks for running CPUs. No producer waits on this word.
+- i386, arm32, rv32, loongarch64, mips, mips64 and ppc run one CPU.
+  The check runs with interrupts masked. Local ordered 32-bit stores,
+  a compiler barrier and an acquire load suffice without an atomic RMW.
+  The hosted concurrent model selects the SMP protocol.
+- Before halting, every CPU checks its own word. On SMP an atomic
+  transition from clear to sleeping records the owner. An earlier post
+  blocks sleep. The first later remote post kicks that CPU. Sources with
+  a paired wake publish the word before their existing wake so a single
+  event needs only one IPI. CPU 0 also publishes an idle window before
+  sampling scheduler, module and network deadlines. An earlier deadline
+  cancels that window even after the last timer check.
+- Sleep retains separate paired fences. The scheduler publishes idle,
+  fences and checks the queue. The waker pushes, fences and checks idle.
+  Likewise a device waiter publishes the line, fences and checks pending,
+  while a top half publishes pending, fences and checks waiting lines.
+  Each pair rules out two stale reads. An IPI arriving before the halt
+  remains pending. The address-space entry and shootdown handshake also
+  runs on every entry.
+
+The hosted loop model (`scripts/test_loop_cost.py`) injects one producer
+at a time before the final load and at the handoffs from admission to
+the mock backend. It checks that an earlier post vetoes admission and
+a later one survives stack activation, capture, user accounting, space
+publication and RCU entry. The latter allows the committed entry only.
+The model uses separate scheduler, task and shutdown records where a
+producer needs its own owner. It does not exercise hardware delivery.
+
+See [the line-by-line audit and hosted counts](../qualification/ASTRA_LOOP_COST.md).
+
 ### File syscall continuations
 
 A regular file transfer checks elapsed monotonic time after each full
@@ -202,7 +311,7 @@ The queue check consumes no entry or probe. One chunk can take longer.
 The normal end of the step requeues the caller. A new pick continues its
 saved cursor before another trap decode or return to user mode.
 
-Each thread slot has one request with its original counted description,
+Each process allocation includes one request per thread slot with its original counted description,
 arguments, vector descriptors, byte and vector progress, append decision
 and any wait ticket. Buffer contents are copied a chunk at a time. A
 sibling's close or dup2 cannot redirect the transfer. Conflicting writers
@@ -298,6 +407,12 @@ its group is frozen (see group transitions below). After the unlock the waker
 fences and wakes the chosen CPU with a reschedule IPI if that CPU published
 itself idle.
 
+When Linux `rt_sigaction` changes a non-interrupting disposition to an
+interrupting one, the signal gate also covers a fresh probe of eligible
+waits. A shared occurrence retained for a blocked thread can now interrupt
+an unmasked sibling. The probe follows the committed action even if copying
+the previous action back to the caller fails.
+
 - `pick(cpu)` takes the next entry from the CPU's own queue (bounded by the
   count it found plus one), then steals the oldest entry another online queue
   holds for this CPU, try-locking victims in order of length; the steal
@@ -307,7 +422,13 @@ itself idle.
   field alone; one the affinity no longer admits is queued again where it may
   run. A runnable thread becomes running; a probed one stays blocked until its
   resume completes the wait (`resume_current`). Pick fills the `CpuSlot` and
-  takes the slot pin of spec 3.2 (b).
+  takes the slot pin of spec 3.2 (b). The owner consumes a probe only when
+  it starts the recheck. Giving up the pick before then preserves the probe,
+  even when a failed exec thaws a wait whose deadline already expired.
+  A single-threaded pipe or UNIX stream recheck can consume its probe under
+  the signal gate alone. A retry that needs the kernel lock leaves the
+  probe for the locked path, including across a job-control stop.
+  Periodic audits are a safety net. Expiry and thaw need no audit pass.
 - `put_prev(cpu)` (and `vacate_cpu_slot`, which `activate(0)`, exit and exec
   use) turns a running thread back to runnable, queues it if
   it may run, drops the CPU-slot pin and releases `on_cpu` last.
@@ -333,6 +454,9 @@ itself idle.
   queued (orphan_runnable), or is blocked without a pending wait
   (stuck_completed), is made runnable and queued; each repair counts
   `audit_repairs` (OK_SMP_AUDIT), which the gates require to stay 0.
+  The signal audit checks pending signals with timeout selection disabled.
+  A parked timed wait behind the expiry budget remains for the deadline
+  service and does not count as a repair.
 - The poll audit (spec 4.10): every fourth queue audit, `probe_poll_waiters()`
   probes and queues every parked poll. At its pick, `audit_probed_poll`
   (src/user/runtime/wait.cpp) first resolves the owner's poll object, then
@@ -341,11 +465,12 @@ itself idle.
   through classification. A completed channel can identify a continuation
   but cannot authorize another park. Probes, channel links, deadline arms
   and futex moves require a live process and thread with the exact pending
-  ticket under the task lock. A failed readiness probe (including lack of
-  nested epoll scratch space) leaves the ticket pending for a wake or a
-  later probe. Only a successful, nonzero result enters lost-wake accounting.
-  When a poll is ready while its ticket is still pending, the audit
-  distinguishes these cases.
+  ticket under the task lock. A failed readiness probe keeps the ticket
+  pending for a wake or a later probe without charging a lost wake. When a poll is ready while its ticket is still
+  pending, the audit distinguishes these cases.
+  - When only timerfds report readiness and the poll deadline is due, the
+    owner completes a timer wake. This includes nested epoll reports. A
+    simultaneous channel report still goes through the wake audit.
   - **A wake is still owed:** the audit defers. A producer commits a
     channel's condition under the condition's lock and wakes the channel
     after it (spec 4.3 A2). In between, readiness is visible but its wake
@@ -370,6 +495,8 @@ itself idle.
     For [child events](process-resources.md#native-child-events), exit holds
     the kernel lock through adoption and the any-child wake. The poll audit
     takes the same lock, so it cannot observe a pending wake in between.
+    A child-event recheck keeps the original absolute poll timeout. As
+    with epoll, an earlier watched timer can request a retry on that ticket.
 - Completed waits are counted per CPU and per source (`wakes()` sums them).
 - The explicit `enqueue_thread`, `dequeue_thread`, `mark_on_cpu` and
   `clear_on_cpu` remain for the hosted models; they take the same task
@@ -396,9 +523,14 @@ with its status, probes and queues the parked threads and returns the CPUs
 to kick. The group's next picked thread exits it.
 
 A group stop that wins the signal gate before native fork dispatch leaves
-the call pending without building a child. SIGCONT makes the caller
+the call pending without building a child, even while a file writer is
+settling its last slice before the stop report. SIGCONT makes the caller
 eligible to retry from its saved frame. Linux vfork and process-form clone
 use this same path, including the child stack supplied to CLONE_VFORK.
+For Linux callers, an unblocked queued default stop also prevents child
+creation. The caller returns to normal signal delivery in queue order with
+a restart at the captured syscall instruction, or EINTR without a qualified
+instruction.
 A thread clone stays in the same process and shares its stop flag.
 
 Fork builds an embryo outside the visible slot index. Only the builder under
@@ -414,7 +546,10 @@ exit, parent notification or wait.
 No thread joins a group with a pending exit or a transition. A syscall a
 frozen thread trapped stays pending with
 `syscall_deferred` (and its MIPS delay-slot exclusion in
-`syscall_delay_slot`), and its dispatch after a thaw is that trap's. `stopped_processes()` scans the slots' stop flags.
+`syscall_delay_slot`), and its dispatch after a thaw is that trap's.
+Immediate TCP and Linux UDP captures are revalidated before their dispatch
+count changes. A stale capture completes with EBADF.
+`stopped_processes()` scans the slots' stop flags.
 
 The native step uses the queues on every profile, UP and `-smp 1` included
 (queue 0 only on one CPU), in the order above; the earlier `(pid,
@@ -443,6 +578,23 @@ The scheduler's state is split across the locks of [locking](locking.md):
 | The online mask | an atomic word with one writer, CPU 0 |
 | Descriptions, pipes, terminals | `ofd_table` (32), `pipe` (34), `tty` (36) |
 
+All providers read and change shared open-description reference counts
+under `ofd_table`. A pin keeps the description alive across slot replacement.
+It does not serialize count reads. Retained POSIX and PTY operations use
+`referenced_description` before taking the pipe or terminal lock.
+File open finishes the pending description under `ofd_table` before
+publishing the descriptor. It preserves the existing references and
+provider holds. A failed first retain discards the unused entry under
+the same lock.
+TCP open rollback checks ownership and the zero count in the same hold
+before discarding an unpublished description.
+
+Only the last reference outside UNIX queues can strand queued rights.
+That release requests collection when rights are in flight. The collector
+claims the scan under `ofd_table` and clears its active flag in the same
+hold as the final empty scan. Detached references are released outside
+the lock before a fresh scan.
+
 `pick`, `put_prev`, `complete_wait`, the probe and stop/continue take no
 kernel lock. These entry points still require it (`check_bkl`), which is why
 fork, clone, exec, exit and wait still dispatch under the lock:
@@ -466,10 +618,10 @@ matching waiters of that parent. A group change by setpgid or setsid
 wakes the parent's old group channel to recheck eligibility and the new
 one if the child carries an exit, stop or continue report. Unchanged
 membership leaves both channels alone. Explicit reparenting checks the
-destination's ancestry under the task table. A transfer to the source or
-one of its descendants fails before links or waits change. A successful
-transfer wakes the former
-parent's matching waiters to recheck eligibility. Both explicit transfer
+destination's lifecycle and ancestry under the task table. A departed
+destination, the source itself and its descendants are rejected before
+links or waits change. PID zero still detaches children. A successful
+transfer wakes the former parent's matching waiters to recheck eligibility. Both explicit transfer
 and adoption by init notify the new parent of a departed child or a
 pending stop or continue report. This check uses the stored lifecycle
 without scanning live threads. Native adoption and completion use the
@@ -478,3 +630,113 @@ the named parent thread or select the lowest live native TID under
 that process's task lock. The waiting thread retains its original
 selector for restart and status checks. A second waiter in the same parent
 may need to recheck after a sibling consumes the report.
+
+### Pending wait indexes
+
+Housekeeping reads the live object count under each pool lock before
+walking the poll, pipe, PTY and child indexes. A walk of the shared
+pipe continuation table can skip it when both read and write pools are
+empty. A pass over a single kind checks just that pool. UDP scans use
+per-personality receive counts under the network gate, including reservations
+across allocation callbacks. Each index tracks
+published waits in a bitmap so a single pending call visits only its own
+lease. Writers serialize bit updates. Readers still check the identity
+and ticket before acting.
+UDP change notifications still run for poll listeners.
+
+TCP and UDP queues check scheduler tickets under the task lock. They retain
+no pointer to a scheduler registration across passes. The TCP completion
+claim returns the winner under that lock, so a signal racing a packet
+cannot replace the winner or release its description twice. A stream
+deadline requests a probe so the link pass checks readiness first.
+
+## Task indexes
+
+Thread handles, wait tickets, detached wakes and deadline keys use 32-bit
+slot indexes. The all-ones thread index denotes an external registration.
+Process slots have their own 16-bit sentinel. Timer keys follow all thread
+keys. Neither index determines the width of the CPU affinity mask.
+
+A shared PID and TID hash index stores logical slots. The leader keeps its
+PID through final unpin. Embryos reserve space before publication. Reuse
+unlinks the previous identities, and readers validate the slot under its
+task lock. The directory writer is a leaf lock. Process iteration skips
+empty groups of 32 slots. Each PCB tracks live and recorded threads
+separately, including an exited leader until exec or reap.
+
+Ordinary syscall routing checks the caller's lease for PTY, poll, child,
+UDP and VFS state. Linux UDP membership follows that same lease slot.
+
+## Active queues and deadlines
+
+Each queued thread supplies its own AVL node. The tree preserves insertion
+order and tracks the minimum virtual position in each subtree. Local picks
+take the oldest thread within the fairness granule in logarithmic time.
+Steals consider only queued work and apply the destination's affinity rules.
+Each thread owns two channel entries in its control block. Additional
+poll watches borrow shared slots, then charged pages returned on owner
+unlink. Exhausting memory fails the wide poll with ENOMEM. A channel
+wake never needs a retry timer. Poll sources without a channel retain
+their periodic readiness check.
+
+Deadline service detaches up to 32 keys per lock hold and 256 per pass.
+It alternates due threads and timers, taking the oldest due entry in each
+tree. Reinserted timers join the tail even at deadline zero. Both minima
+contribute to the published deadline. The pre-lock pass expires only thread
+tickets, leaving all timer slots for the locked pass. The signal gate
+serializes timer reviews, indexed by nonempty words. Before resolving a
+picked wait, the owner checks its process timer key under the signal gate.
+A due key runs just that process’s interval and POSIX timers. A timed signal
+wait uses the same sample, so a matching signal wins at the deadline even
+when earlier insertions used up the housekeeping budget.
+
+Orphan reaping visits only departed parentless slots other than init.
+Exit, reparenting and autoreap detach update the bitmap. A failed reap
+remains pending until the slot is successfully retired.
+
+Signal generation and parking mark process slots for stop and fatal
+decisions. A blocked recipient can need another review when an eligible
+peer changes its mask or exits. Terminal parks have a separate bitmap.
+The idle check visits registered signal waits only. The periodic queue
+and signal audits still examine all live owners.
+
+## Admission
+
+The logical limit is 1,024 processes with eight TCBs each, or 8,192 thread
+slots. There are 9,216 possible deadline keys. PID and TID allocation still
+uses the existing monotonic namespace. Slot reuse requires a new identity.
+
+A kernel caller can set a lower limit for forks by nonzero real UID with
+`set_uid_process_limit`. The default equals the process ceiling. Hidden
+forks, zombies and pinned reaps count until discard or final release. A
+real UID change moves the charge. A refused fork reports `would_block`.
+Administrative creation and UID changes can cross the configured limit.
+These charges are independent of descriptor and mapping limits.
+
+Each pipe direction, child wait, PTY, native and Linux UDP receive, poll
+and futex pool admits 8,192 objects, subject to physical memory. Futex
+requeue chains candidates under the bucket locks, so the exported 1,024
+waiter guarantee does not cap the number of live waits or transfers.
+The hosted `test_native_wait_ownership.py --storage` model supplies 64 MiB
+of frame storage and exercises admission, refusal, cleanup and reuse.
+Firmware reservations and other consumers reduce the space available
+on a guest.
+
+## Native entry storage
+
+The native runtime acquires a charged supervisor run per lease. It contains
+16 usable stack pages, two mapped canary pages and the owner's runtime
+fields. A separate page charge covers stable registry records and wait
+publication words in batches. Those pages remain at the high-water mark
+because retired views and lock-free scans can still name them. Inactive
+release clears and returns the owner run. A damaged lease stays quarantined.
+The backing byte count covers leased runs and retained registry pages.
+Sparse owner iteration skips empty groups of 32 slots. Wait scans visit
+only leased records, even after a larger workload drains. Thread exit and
+exec cancel waits before returning their leases.
+
+The registry accepts up to 8,192 leases, subject to available contiguous
+frames. The run allocator leaves 32 frames for kernel progress. Stack
+charges are independent of the user and VM object quotas. Hosted flat
+fixtures remain bounded and exercise synthetic owners without a native
+lease. The charged-run model uses real frame bookkeeping over host RAM.

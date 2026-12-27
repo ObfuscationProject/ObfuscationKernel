@@ -30,15 +30,8 @@ namespace ok::user::native
     {
         return false;
     }
-    const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    const auto* description = slot && slot->used ? slot->open : nullptr;
-    const auto* service = scheduler.native_tcp_service();
-    return description && description->references && description->native_tcp_handle && service
-           && service->valid(description->native_tcp_handle) && !description->native_udp_handle
-           && !description->native_shared_file && !description->unix_endpoint && !description->node
-           && description->pipe == sched::invalid_description
-           && description->unix_write_pipe == sched::invalid_description && !description->console
-           && !description->input_console;
+    return scheduler.socket_provider(process.resources(), static_cast<i32>(fd))
+           == sched::SchedulerState::SocketProvider::tcp;
 }
 
 [[nodiscard]] inline abi::linux_user::TcpCall native_tcp_call(
@@ -193,17 +186,13 @@ requires abi::linux_user::SupportedProfile<Selected> && requires(Read read, u64 
         [&](u64 fd)
         {
             using D = typename Socketcall::Descriptor;
-            if (canonical_tcp_fd(scheduler, process, fd))
-            {
-                return D::tcp;
-            }
             if (fd > static_cast<u64>(__INT32_MAX__))
             {
                 return D::other;
             }
-            const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-            const auto* description = slot && slot->used ? slot->open : nullptr;
-            return description && description->references && description->native_udp_handle ? D::udp : D::other;
+            using Provider = sched::SchedulerState::SocketProvider;
+            const auto provider = scheduler.socket_provider(process.resources(), static_cast<i32>(fd));
+            return provider == Provider::tcp ? D::tcp : provider == Provider::udp ? D::udp : D::other;
         }
     );
 }

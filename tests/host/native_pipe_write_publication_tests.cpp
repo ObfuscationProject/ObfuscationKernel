@@ -2,6 +2,7 @@
 #define OK_MIPS64_N64_ADMISSION_MODEL 1
 #define OK_PPC32_ADMISSION_MODEL 1
 #include "../../src/user/native_syscall_restart_publication.hpp"
+#include "native_restart_model_syscall.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -67,6 +68,7 @@ struct ModelAccess
 static n64::detail::ModelAccess n64_issuer;
 static auto ppc_issuer = ppc::detail::ModelAccess::make();
 static Profile selected;
+static const hw::UserFrame* canonical_frame;
 static bool delay_slot{}, code_access = true;
 static hw::AddressSpace live_space{0x1000, 1, 7};
 static constexpr uptr site = hw::user_begin + 0x1000;
@@ -99,6 +101,8 @@ Status hw::copy_from_user(const AddressSpace&, void* target, uptr address, usize
 Result<hw::Trap> hw::enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& view)
 {
     CHECK(view.valid());
+    // Rebind the hosted entry copy before it leaves scope.
+    CHECK(canonical_frame && canonical_frame != &frame);
     hw::Trap trap{
         hw::TrapKind::syscall,
         8,
@@ -110,10 +114,12 @@ Result<hw::Trap> hw::enter_owned(AddressSpace& space, UserFrame& frame, const Ke
     {
         n64_issuer.tracker.invalidate();
         n64_issuer.tracker.publish_owned(frame, space, view, trap);
+        n64_issuer.tracker.rebind(frame, *canonical_frame);
     }
     else
     {
         ppc::detail::ModelAccess::capture(ppc_issuer, frame, space, view, trap);
+        ppc_issuer.rebind(frame, *canonical_frame);
     }
     return trap;
 }
@@ -128,6 +134,10 @@ struct Fixture
     using Identity = typename Pub::Identity;
     memory::KernelEntryStackPool pool;
     Origin origins{pool};
+    alignas(4096) std::array<std::byte, 4096> mapping_arena{};
+    memory::FrameAllocator mapping_frames;
+    memory::FrameMetadataStorage<2048> mapping_frames_metadata;
+    native::NativePagePool mapping_pool;
     sched::Scheduler scheduler;
     sched::ProcessControlBlock& process;
     i32 fd{};
@@ -135,7 +145,7 @@ struct Fixture
 
     static sched::ProcessControlBlock& make(sched::Scheduler& scheduler)
     {
-        const auto result = scheduler.create_user_process("restart-publication", {});
+        const auto result = scheduler.create_init_process({.mode = arch::PrivilegeMode::user});
         CHECK(result && result.value() == 1);
         return *scheduler.find(result.value());
     }
@@ -182,6 +192,14 @@ struct Fixture
         t.kernel_stack_top = top.value();
         auto& resources = process.resources();
         resources.native_space = live_space;
+        const memory::MemoryRegion mapping_region{
+            reinterpret_cast<uptr>(mapping_arena.data()),
+            mapping_arena.size(),
+            memory::RegionType::usable
+        };
+        CHECK(mapping_frames.initialize({&mapping_region, 1}, 4096, mapping_frames_metadata.bytes));
+        CHECK(mapping_pool.activate(mapping_frames, native::NativePagePool::Source::linker_reserved, 1));
+        CHECK(resources.native_pages.bind(mapping_pool));
         resources.personality = sched::UserPersonality::linux;
         const auto pair = scheduler.create_pipe(resources, false, 0);
         CHECK(pair);
@@ -289,10 +307,14 @@ struct Fixture
             }
             f.fp_state[280] = so ? 0x15 : 5;
         }
+        CHECK(scheduler.set_runnable(1));
+        CHECK(scheduler.activate_thread(1, 1));
         const auto view = pool.activate_entry(t.entry_stack, {1, 1}, 0);
         CHECK(view);
         CHECK(readiness.begin_entry(id, f, live_space, view.value(), cap()));
+        canonical_frame = &f;
         CHECK(origins.enter(process, t, view.value(), scheduler));
+        canonical_frame = nullptr;
         if constexpr (is_n64)
         {
             CHECK(readiness.capture(id, f, live_space, view.value(), n64_issuer.tracker.query(f), cap()));

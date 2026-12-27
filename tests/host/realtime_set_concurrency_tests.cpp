@@ -4,7 +4,9 @@
 // interrupt mask or kernel section executes.
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "ok/smp/cpu.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/user/clock_set.hpp"
 
 #include <atomic>
@@ -56,7 +58,19 @@ int main()
     // only an administrator setting makes realtime ready.
     expect(!arch::initialize_realtime(), "hosted x86_64 accepted a boot RTC");
     expect(!arch::realtime(), "realtime ready before a setting");
-    expect(arch::set_realtime_now({100, 0}).ok(), "first setting");
+    smp::return_work[0].begin();
+    sched::idle_window.begin();
+    {
+        const smp::ScopedHostedCpu setter(1);
+        expect(arch::set_realtime_now({100, 0}).ok(), "first setting");
+    }
+    expect(smp::return_work[0].pending(), "retained a stale projection");
+    expect(!sched::idle_window.valid(), "idle admitted a stale projection");
+    sched::idle_window.end();
+    sched::idle_window.reviewing_clock();
+    smp::return_work[0].begin();
+    sched::idle_window.begin();
+    expect(sched::idle_window.valid(), "review did not reopen idle");
     expect(arch::realtime().ok(), "realtime after a setting");
 
     // The hazard set_realtime_now closes: a reading between the setter's
@@ -68,6 +82,8 @@ int main()
         "a commit at a sample older than a reading kept continuity"
     );
     expect(arch::realtime().ok(), "a refused commit invalidated realtime");
+    expect(sched::idle_window.valid() && !smp::return_work[0].pending(), "refused setting cancelled idle");
+    sched::idle_window.end();
 
     // The kernel's form refuses a value before elapsed monotonic time and
     // checks range and authority before it samples.

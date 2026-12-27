@@ -140,6 +140,136 @@ std::vector<Tcp> burst(C& c, u64 now, std::deque<Packet>& store)
     return out;
 }
 
+void wrapped_copy()
+{
+    Connection<600, 600, 536> c;
+    establish(c);
+    const auto data = pattern(500);
+    CHECK(c.write(data).value() == 500);
+    take(c, 101);
+    input(c, peer({0, 0, irs + 1, iss + 501, tcp_ack, 60000}, data), 102);
+    std::array<std::byte, 500> output{};
+    CHECK(c.read(output).value() == 500);
+    const auto part = Bytes{data}.first(200);
+    input(c, peer({0, 0, irs + 501, iss + 501, tcp_ack, 60000}, part), 103);
+    CHECK(!c.transfer<false>(
+        200,
+        0,
+        false,
+        [](Bytes first, Bytes tail)
+        {
+            CHECK(first.size() == 100 && tail.size() == 100);
+            return Status::fault();
+        }
+    ));
+    CHECK(c.snapshot().receive_buffered == 200);
+    CHECK(c.read(output).value() == 200 && std::equal(part.begin(), part.end(), output.begin()));
+    auto fill = [&](std::span<std::byte> first, std::span<std::byte> tail)
+    {
+        CHECK(first.size() == 100 && tail.size() == 100);
+        std::copy_n(part.begin(), 100, first.begin());
+        std::copy_n(part.begin() + 100, 100, tail.begin());
+        return Status{};
+    };
+    CHECK(c.transfer<true>(200, 0, false, fill).value() == 200);
+    Packet blocked;
+    auto offer = c.prepare(blocked.bytes, 104);
+    CHECK(offer && offer.value());
+    CHECK(c.complete_transmit(offer.value()->token, false, 104));
+    auto retry = seen(take(c, 105));
+    CHECK(
+        retry.fields.sequence == iss + 501
+        && std::equal(part.begin(), part.end(), retry.payload.begin(), retry.payload.end())
+    );
+    auto retransmit = seen(take(c, 2105));
+    CHECK(
+        retransmit.fields.sequence == iss + 501
+        && std::equal(part.begin(), part.end(), retransmit.payload.begin(), retransmit.payload.end())
+    );
+}
+
+void acknowledgments()
+{
+    Connection<16384, 16384, 1460> c;
+    establish(c);
+    const auto data = pattern(45 * 1460);
+    std::array<std::byte, 1460> output{};
+    u64 now = 100;
+    usize replies = 0, frames = 0;
+    for (usize offset = 0; offset < data.size();)
+    {
+        const auto n = std::min(output.size(), data.size() - offset);
+        input(
+            c,
+            peer({0, 0, irs + 1 + static_cast<u32>(offset), iss + 1, tcp_ack, 60000}, Bytes{data}.subspan(offset, n)),
+            ++now
+        );
+        auto sent = next(c, now);
+        CHECK(bool(sent) == (++frames % 2 == 0));
+        offset += n;
+        if (sent)
+        {
+            CHECK(sent->parsed().fields.acknowledgment == irs + 1 + offset);
+            ++replies;
+        }
+        CHECK(c.read(output).value() == n);
+        CHECK(!next(c, now));
+    }
+    CHECK(frames == 45 && replies == 22 && !next(c, now + 39));
+    CHECK(c.next_deadline() == now + 40);
+    Packet blocked;
+    now += 40;
+    auto offer = c.prepare(blocked.bytes, now);
+    CHECK(offer && offer.value() && c.complete_transmit(offer.value()->token, false, now));
+    CHECK(!c.next_deadline() && c.next_deadline(~u64{0}) == ~u64{0});
+    CHECK(seen(take(c, now)).fields.acknowledgment == irs + 1 + data.size());
+    CHECK(!next(c, now));
+    CHECK(c.next_deadline() == ~u64{0});
+    const auto one = Bytes{data}.first(1);
+    const auto seq = irs + 1 + static_cast<u32>(data.size());
+    input(c, peer({0, 0, seq, iss + 1, tcp_ack, 60000}, Bytes{data}.first(1460)), now);
+    CHECK(!next(c, now));
+    CHECK(c.write(one));
+    CHECK(!c.next_deadline());
+    auto piggyback = seen(take(c, now));
+    CHECK(piggyback.payload.size() == 1 && piggyback.fields.acknowledgment == seq + 1460);
+    CHECK(c.next_deadline() == c.snapshot().retransmit_deadline);
+    CHECK(!next(c, now + 40));
+
+    // FIN consumes space too, even when attached to the last byte.
+    Connection<32, 8, 8> filled;
+    establish(filled);
+    input(filled, peer({0, 0, irs + 1, iss + 1, tcp_ack | tcp_fin, 60000}, Bytes{data}.first(8)), 101);
+    CHECK(!filled.snapshot().eof && seen(take(filled, 101)).fields.acknowledgment == irs + 9);
+
+    Connection<32, 8, 8> small;
+    establish(small);
+    input(small, peer({0, 0, irs + 1, iss + 1, tcp_ack, 60000}, Bytes{data}.first(8)), 101);
+    CHECK(seen(take(small, 101)).fields.window == 0);
+    CHECK(small.read(std::span{output}.first(1)).value() == 1);
+    CHECK(!next(small, 102));
+    input(small, peer({0, 0, irs + 9, iss + 1, tcp_ack, 60000}, one), 103);
+    auto withheld = seen(take(small, 103));
+    CHECK(!withheld.fields.window && withheld.fields.acknowledgment == irs + 9);
+    CHECK(small.write(one) && !seen(take(small, 103)).fields.window);
+    CHECK(small.read(std::span{output}.first(3)).value() == 3);
+    CHECK(seen(take(small, 103)).fields.window == 4);
+
+    // A read after an ACK has not yet extended the edge the sender sees.
+    Connection<32, 28, 8> edge;
+    establish(edge);
+    auto part = Bytes{data}.first(8);
+    input(edge, peer({0, 0, irs + 1, iss + 1, tcp_ack, 60000}, part), 101);
+    CHECK(!next(edge, 101));
+    input(edge, peer({0, 0, irs + 9, iss + 1, tcp_ack, 60000}, part), 102);
+    CHECK(seen(take(edge, 102)).fields.window == 12);
+    CHECK(edge.read(std::span{output}.first(8)).value() == 8 && !next(edge, 103));
+    input(edge, peer({0, 0, irs + 17, iss + 1, tcp_ack, 60000}, part), 104);
+    CHECK(seen(take(edge, 104)).fields.window == 12);
+    input(edge, peer({0, 0, irs + 25, iss + 1, tcp_ack, 60000}, one), 105);
+    CHECK(seen(take(edge, 105)).fields.acknowledgment == irs + 26);
+}
+
 void slow_start_and_peer_window()
 {
     Big c;
@@ -228,9 +358,12 @@ void fast_retransmit_and_recovery()
     CHECK(hole.fields.sequence == base + 3 * 536 && hole.payload[0] == data[2144 + 3 * 536]);
     // The full ACK ends recovery with the window at the threshold.
     const u32 high = c.snapshot().send_next;
+    // Another partial ACK and the full ACK arrive before output.
+    input(c, ack(base + 4 * 536), 229);
     input(c, ack(high), 230);
     CHECK(!c.snapshot().recovering && c.snapshot().congestion_window <= flight_bytes / 2 + 536);
     CHECK(c.snapshot().congestion_window >= 536);
+    CHECK(seen(take(c, 230)).fields.sequence == high);
 }
 
 void timeout_goes_back()
@@ -311,6 +444,193 @@ void reassembly()
     CHECK(d.read(got).value() == 1300 && std::equal(got.begin(), got.end(), many.begin()));
 }
 
+void simultaneous_probes()
+{
+    Connection<32, 8, 8> a, b;
+    CHECK(b.passive_open(right, irs, 0) && a.active_open(left, right, iss, 0));
+    input(b, take(a, 0), 1);
+    input(a, take(b, 1), 2);
+    input(b, take(a, 2), 3);
+    CHECK(a.write(pattern(9)) && b.write(pattern(9)));
+    auto exchange = [&](u64 now)
+    {
+        auto pa = take(a, now), pb = take(b, now);
+        input(a, pb, now);
+        input(b, pa, now);
+    };
+    exchange(4);
+    exchange(5);
+    CHECK(!next(a, 6) && !next(b, 6));
+    u64 now = 1006;
+    for (usize i = 0; i < 12; ++i)
+    {
+        exchange(now);
+        exchange(now);
+        CHECK(!next(a, now) && !next(b, now));
+        CHECK(!a.snapshot().retransmissions && !b.snapshot().retransmissions);
+        now = a.snapshot().retransmit_deadline;
+    }
+    auto pa = take(a, now), pb = take(b, now);
+    std::array<std::byte, 8> read{};
+    CHECK(a.read(read).value() == 8 && b.read(read).value() == 8);
+    input(a, pb, now);
+    input(b, pa, now);
+    exchange(now);
+    // The first ACKs crossed one byte behind the new receive heads.
+    CHECK(a.snapshot().send_buffered == 1 && b.snapshot().send_buffered == 1);
+    exchange(now);
+    CHECK(!a.snapshot().send_buffered && !b.snapshot().send_buffered);
+    CHECK(!next(a, now) && !next(b, now));
+    CHECK(a.read(read).value() == 1 && b.read(read).value() == 1);
+}
+
+void persist_shrink()
+{
+    Big c;
+    establish(c);
+    CHECK(c.write(pattern(64)));
+    CHECK(seen(take(c, 101)).payload.size() == 64);
+    input(c, ack(iss + 1, 0), 102);
+    auto probe = seen(take(c, 1102));
+    CHECK(probe.payload.size() == 1 && probe.fields.sequence == iss + 1);
+    // The whole earlier flight can still be acknowledged.
+    input(c, ack(iss + 65, 0), 1103);
+    CHECK(!c.snapshot().send_buffered && !c.snapshot().flight);
+}
+
+void persist_deadlines()
+{
+    Big c;
+    establish(c, 0);
+    CHECK(c.write(pattern(2)) && !next(c, 101));
+    CHECK(c.next_deadline() == 1101);
+    take(c, 1101);
+    for (usize i = 0; i < Big::max_retransmissions; ++i)
+    {
+        take(c, c.snapshot().retransmit_deadline);
+    }
+    const u64 due = c.snapshot().retransmit_deadline;
+    input(c, ack(iss + 1, 1), due - 1);
+    Packet failed;
+    auto plan = c.prepare(failed.bytes, due - 1);
+    CHECK(plan && plan.value() && c.complete_transmit(plan.value()->token, false, due - 1));
+    CHECK(!c.snapshot().retransmissions && c.tick(due));
+    CHECK(seen(take(c, due + 1)).payload.size() == 1);
+    CHECK(c.snapshot().retransmit_deadline == due + 1 + c.snapshot().rto_ms && !next(c, due + 2));
+
+    Big f;
+    establish(f, 0);
+    CHECK(f.shutdown_write() && !next(f, 101));
+    input(f, peer({0, 0, irs + 1, iss + 1, tcp_ack, 0}, pattern(1)), 1101);
+    auto reply = seen(take(f, 1101));
+    CHECK(reply.fields.sequence == iss + 1 && reply.fields.acknowledgment == irs + 2);
+    u64 now = 1101;
+    for (usize i = 0; i < 2 * Big::max_retransmissions; ++i)
+    {
+        auto probe = seen(take(f, now));
+        CHECK(probe.fields.sequence == iss && probe.fields.acknowledgment == irs + 2);
+        input(f, peer({0, 0, irs + 2, iss + 1, tcp_ack, 0}), now + 1);
+        CHECK(!f.snapshot().retransmissions && f.snapshot().state == State::established);
+        now = f.snapshot().retransmit_deadline;
+    }
+    for (usize i = 0; i <= Big::max_retransmissions; ++i)
+    {
+        auto probe = seen(take(f, now));
+        CHECK(probe.fields.sequence == iss && probe.fields.acknowledgment == irs + 2);
+        now = f.snapshot().retransmit_deadline;
+    }
+    CHECK(f.tick(now) && f.snapshot().failure == Failure::timed_out);
+}
+
+void stale_window()
+{
+    Big c;
+    establish(c, 100);
+    CHECK(c.write(pattern(200)));
+    CHECK(seen(take(c, 101)).payload.size() == 100);
+    input(c, peer({0, 0, irs + 2, iss + 1, tcp_ack, 100}, pattern(1)), 102);
+    take(c, 102);
+    input(c, peer({0, 0, irs + 1, iss + 101, tcp_ack, 0}, pattern(1)), 103);
+    CHECK(c.snapshot().send_unacknowledged == iss + 101 && !c.snapshot().peer_window);
+    CHECK(seen(take(c, 103)).payload.empty() && !next(c, 103));
+}
+
+void fin_window()
+{
+    Big c;
+    establish(c, 1);
+    CHECK(c.write(pattern(1)) && c.shutdown_write());
+    CHECK(seen(take(c, 101)).payload.size() == 1);
+    CHECK(!next(c, 102));
+    input(c, ack(iss + 2, 0), 103);
+    CHECK(!next(c, 103));
+    CHECK(seen(take(c, 1103)).fields.flags == tcp_ack);
+    input(c, ack(iss + 2, 1), 1104);
+    CHECK(seen(take(c, 1104)).fields.flags == (tcp_fin | tcp_ack));
+}
+
+void fin_persist()
+{
+    Big c;
+    establish(c, 0);
+    CHECK(c.shutdown_write());
+    CHECK(!next(c, 101) && !next(c, 1100));
+    Packet pending;
+    auto prepared = c.prepare(pending.bytes, 1101);
+    CHECK(prepared && prepared.value());
+    CHECK(c.complete_transmit(prepared.value()->token, false, 1101));
+    auto probe = seen(take(c, 1101));
+    CHECK(probe.fields.flags == tcp_ack && probe.payload.empty() && probe.fields.sequence == iss);
+    CHECK(c.snapshot().send_next == iss + 1 && !c.snapshot().flight && !next(c, 1101));
+    input(c, ack(iss + 1, 0), 1102);
+    CHECK(!next(c, 3100));
+    probe = seen(take(c, 3101));
+    CHECK(probe.fields.sequence == iss && probe.fields.flags == tcp_ack && probe.payload.empty());
+    input(c, ack(iss + 1, 1), 3102);
+    auto fin = seen(take(c, 3102));
+    CHECK(fin.fields.sequence == iss + 1 && fin.fields.flags == (tcp_ack | tcp_fin));
+    input(c, ack(iss + 2), 3103);
+    CHECK(c.snapshot().state == State::fin_wait_2 && !next(c, 10000));
+}
+
+void responsive_zero_window()
+{
+    Big c;
+    establish(c, 0);
+    const auto data = pattern(3);
+    CHECK(c.write(data) && !next(c, 101));
+    const auto cwnd = c.snapshot().congestion_window;
+    u64 now = 1101;
+    for (usize i = 0; i < 2 * Big::max_retransmissions; ++i)
+    {
+        auto probe = seen(take(c, now));
+        CHECK(probe.payload.size() == 1 && probe.fields.sequence == iss + 1);
+        input(c, ack(iss + 1, 0), now + 1);
+        const auto state = c.snapshot();
+        CHECK(state.state == State::established && state.send_buffered == data.size());
+        CHECK(!state.duplicate_acks && !state.retransmissions && state.congestion_window == cwnd);
+        CHECK(!next(c, now + 1));
+        now = state.retransmit_deadline;
+    }
+    input(c, ack(iss + 1, 1), now - 1);
+    auto retry = seen(take(c, now - 1));
+    CHECK(retry.fields.sequence == iss + 1 && retry.payload.size() == 1 && retry.payload[0] == data[0]);
+    CHECK(c.tick(now) && !next(c, now));
+    input(c, ack(iss + 2), now + 1);
+    CHECK(seen(take(c, now + 1)).payload.size() == 2);
+
+    Big silent;
+    establish(silent, 0);
+    CHECK(silent.write(data) && !next(silent, 101));
+    take(silent, 1101);
+    for (usize i = 0; i < Big::max_retransmissions; ++i)
+    {
+        take(silent, silent.snapshot().retransmit_deadline);
+    }
+    CHECK(silent.tick(silent.snapshot().retransmit_deadline));
+    CHECK(silent.snapshot().failure == Failure::timed_out);
+}
+
 void zero_window_probe()
 {
     Big c;
@@ -329,11 +649,11 @@ void zero_window_probe()
     auto probe = seen(take(c, 1150));
     CHECK(probe.payload.size() == 1 && probe.fields.sequence == iss + 1 + 2144 && probe.payload[0] == data[2144]);
     // An unanswered probe is retransmitted with backoff.
-    auto again = seen(take(c, 2150));
-    CHECK(again.fields.sequence == iss + 1 + 2144 && c.snapshot().rto_ms == 2000);
+    auto again = seen(take(c, 3150));
+    CHECK(again.fields.sequence == iss + 1 + 2144 && c.snapshot().retransmit_deadline == 7150);
     // The window reopens with the probe byte acknowledged.
-    input(c, ack(iss + 1 + 2145, 4096), 2200);
-    auto rest = burst(c, 2200, store);
+    input(c, ack(iss + 1 + 2145, 4096), 3200);
+    auto rest = burst(c, 3200, store);
     usize sent = 0;
     for (const auto& s : rest)
     {
@@ -346,6 +666,16 @@ void zero_window_probe()
 // families and refuses mixed endpoints.
 void ipv6_endpoints()
 {
+    Connection<4096, 4096, 1460> small;
+    CHECK(small.active_open(left6, right6, 100, 0));
+    Packet request;
+    auto plan = small.prepare(request.bytes, 0, 1, 1280);
+    CHECK(plan && plan.value());
+    request.length = plan.value()->length;
+    auto offer = tcp<Ipv6Family>(ipv6(request.view()).value());
+    CHECK(offer && offer.value().options.size() == 4 && be16(offer.value().options, 2) == 1220);
+    CHECK(small.complete_transmit(plan.value()->token, true, 0));
+
     Connection<> mixed;
     CHECK(!mixed.active_open(left6, right, 1, 0) && !mixed.active_open(left, right6, 1, 0));
     Connection<> client;
@@ -368,6 +698,11 @@ void ipv6_endpoints()
         }
     } iss;
 
+    auto corrupt = syn;
+    corrupt.bytes[56] ^= std::byte{1};
+    CHECK(!table.ingest(corrupt.view(), 1, iss));
+    CHECK(!table.ingest(syn.view().first(syn.length - 1), 1, iss));
+    CHECK(!table.pools().connections);
     auto ingested = table.ingest(syn.view(), 1, iss);
     CHECK(ingested && ingested.value().allocated && !ingested.value().dropped);
     // An IPv4 SYN for the same port does not reach the IPv6 listener.
@@ -393,6 +728,10 @@ void ipv6_endpoints()
     input(client, reply, 4);
     CHECK(client.snapshot().state == State::established);
     auto final = take(client, 4);
+    corrupt = final;
+    corrupt.bytes[56] ^= std::byte{1};
+    CHECK(!table.ingest(corrupt.view(), 5, iss));
+    CHECK(!table.accept(listener.value()));
     CHECK(table.ingest(final.view(), 5, iss));
     auto child = table.accept(listener.value());
     CHECK(child);
@@ -683,13 +1022,14 @@ void icmp_errors()
         CHECK(r.error.kind == K::mtu && r.error.mtu == 1000);
         auto taken = c.icmp_error(r.error, r.quote.sequence, 110);
         CHECK(taken && taken.value());
-        CHECK(c.snapshot().peer_mss == 960 && c.snapshot().state == State::established);
+        CHECK(c.snapshot().peer_mss == 1460 && c.snapshot().state == State::established);
         const auto resent = seen(take(c, 111));
         CHECK(resent.fields.sequence == iss + 1 && resent.payload.size() == 960);
         // A report below the IPv4 minimum is clamped to 576.
         taken = c.icmp_error({K::mtu, false, 68}, iss + 1, 112);
         CHECK(taken && taken.value());
-        CHECK(c.snapshot().peer_mss == 536);
+        CHECK(c.snapshot().peer_mss == 1460);
+        CHECK(seen(take(c, 113)).payload.size() == 536);
     }
     // A path MTU learned during the handshake survives the SYN-ACK's MSS option.
     {
@@ -718,7 +1058,10 @@ void icmp_errors()
         synack.length = n.value();
         input(c, synack, 100);
         take(c, 100);
-        CHECK(c.snapshot().state == State::established && c.snapshot().peer_mss == 960);
+        CHECK(c.snapshot().state == State::established && c.snapshot().peer_mss == 1460);
+        CHECK(c.snapshot().congestion_window == 3840);
+        CHECK(c.write(pattern(1460)));
+        CHECK(seen(take(c, 101)).payload.size() == 960);
     }
     // IPv6: port unreachable refuses the handshake; parameter problem is hard too.
     {
@@ -765,12 +1108,266 @@ void icmp_errors()
     CHECK(classify_icmp_error<Ipv4Family>(Icmp{icmpv4::echo_reply, 0, 0, {}, {}}).kind == K::none);
 }
 
+void persist_recovery()
+{
+    Big c;
+    establish(c);
+    CHECK(c.write(pattern(4096)));
+    std::deque<Packet> store;
+    CHECK(burst(c, 101, store).size() == 4);
+    for (int i = 0; i < 3; ++i)
+    {
+        input(c, ack(iss + 1), 102);
+    }
+    CHECK(c.snapshot().recovering);
+    take(c, 102);
+    input(c, ack(iss + 1, 0), 103);
+    input(c, ack(iss + 537, 80), 104);
+    auto resumed = burst(c, 104, store);
+    CHECK(resumed.size() == 1 && resumed.front().payload.size() == 80);
+    CHECK(resumed.front().fields.sequence == iss + 537 && !c.snapshot().recovering);
+    CHECK(c.snapshot().retransmit_deadline == 104 + c.snapshot().rto_ms);
+    input(c, ack(iss + 537, 20), 105);
+    CHECK(seen(take(c, c.snapshot().retransmit_deadline)).payload.size() == 20);
+
+    // Only the first 80 bytes have rejoined the flight when credit grows.
+    Big r;
+    establish(r);
+    CHECK(r.write(pattern(4096)));
+    CHECK(burst(r, 101, store).size() == 4);
+    input(r, ack(iss + 1, 0), 102);
+    input(r, ack(iss + 1, 80), 103);
+    CHECK(seen(take(r, 103)).payload.size() == 80);
+    for (int i = 0; i < 4; ++i)
+    {
+        input(r, ack(iss + 1, 1200), 104);
+    }
+    CHECK(r.snapshot().recovering);
+    u32 cursor = iss + 1;
+    for (auto packet : burst(r, 104, store))
+    {
+        CHECK(packet.fields.sequence == cursor);
+        cursor += packet.payload.size();
+    }
+    CHECK(cursor == iss + 1201);
+}
+
+void probe_window()
+{
+    Connection<16384, 16384, 1460> c;
+    establish(c, 0);
+    auto data = pattern(16384);
+    u32 seq = irs + 1;
+    const auto send = [&](u32 n)
+    {
+        input(c, peer({0, 0, seq, iss + 1, tcp_ack, 0}, Bytes{data}.first(n)), 101);
+        seq += n;
+    };
+    for (int i = 0; i < 10; ++i)
+    {
+        send(1460);
+    }
+    send(324);
+    CHECK(seen(take(c, 101)).fields.window == 1460);
+    CHECK(c.read(std::span{data}.first(1460)).value() == 1460);
+    CHECK(c.write(pattern(1)) && !next(c, 101));
+    auto probe = seen(take(c, 1101));
+    CHECK(probe.payload.size() == 1 && probe.fields.window == 2920);
+    for (u32 size : {1000, 1000, 920})
+    {
+        input(c, peer({0, 0, seq, iss + 1, tcp_ack, 0}, Bytes{data}.first(size)), 1102);
+        seq += size;
+        CHECK(c.snapshot().receive_next == seq);
+    }
+}
+
+// Plain sender ledger: one lost ACK, then a late report during a local outage.
+void route_ledger()
+{
+    constexpr u64 retry[]{0, 1, 1001, 3001, 7001, 15001, 31001, 63001, 123001};
+    u32 seed = 0x5ac90u;
+    const auto draw = [&] { return seed = seed * 1664525u + 1013904223u; };
+    for (unsigned run = 0; run < 512; ++run)
+    {
+        Big c;
+        establish(c);
+        const u32 sent = 2 + draw() % 500;
+        CHECK(c.write(pattern(sent)).value() == sent);
+        CHECK(take(c, 101).parsed().payload.size() == sent);
+        const u64 start = 1101;
+        const unsigned failures = 2 + (draw() >> 16) % 7;
+        const auto attempt = [&](u64 now, bool up)
+        {
+            Packet p;
+            auto plan = c.prepare(p.bytes, now);
+            CHECK(plan && plan.value());
+            p.length = plan.value()->length;
+            CHECK(c.complete_transmit(plan.value()->token, up, now, !up));
+            return p;
+        };
+        for (unsigned i = 0; i < failures; ++i)
+        {
+            attempt(start + retry[i], false);
+            CHECK(c.snapshot().failure == Failure::none);
+        }
+        const auto mode = (draw() >> 16) % 6;
+        // A partial ACK restarts the wire timer. Leave one RTO before the next retry.
+        const auto gap = retry[failures] - retry[failures - 1];
+        const auto report = start + retry[failures - 1] + draw() % (mode ? gap : gap - 999);
+        const u32 accepted = mode == 0 ? 1 + draw() % (sent - 1) : sent;
+        const bool queued = mode == 1, closing = mode == 2, owes_ack = mode == 3;
+        if (queued)
+        {
+            CHECK(c.write(pattern(10)));
+        }
+        if (closing)
+        {
+            CHECK(c.shutdown_write());
+        }
+        if (owes_ack)
+        {
+            input(c, peer({0, 0, irs + 1, iss + 1, tcp_ack, 60000}, pattern(1)), report);
+        }
+        input(c, peer({0, 0, irs + 1 + owes_ack, iss + 1 + accepted, tcp_ack, 60000}), report);
+        CHECK(c.snapshot().send_buffered == sent - accepted + (queued ? 10 : 0));
+        if (accepted < sent || queued || closing || owes_ack)
+        {
+            // Partial progress cannot buy another budget on a dead route.
+            for (unsigned i = failures; i < std::size(retry); ++i)
+            {
+                CHECK(!next(c, start + retry[i] - 1));
+                CHECK(c.snapshot().failure == Failure::none);
+                const auto packet = attempt(start + retry[i], false);
+                const auto segment = packet.parsed();
+                CHECK(segment.fields.sequence == iss + 1 + accepted);
+                CHECK(segment.fields.acknowledgment == irs + 1 + owes_ack);
+                CHECK(bool(segment.fields.flags & tcp_fin) == closing);
+                CHECK(segment.payload.size() == sent - accepted + (queued ? 10 : 0));
+            }
+            CHECK(c.snapshot().failure == Failure::network_unreachable);
+        }
+        else
+        {
+            CHECK(c.write(pattern(1)));
+            const bool recovered = mode == 4;
+            CHECK(attempt(report, recovered).parsed().payload.size() == 1);
+            if (!recovered)
+            {
+                attempt(report + 1, true);
+            }
+            CHECK(c.snapshot().state == State::established && c.snapshot().failure == Failure::none);
+            CHECK(c.snapshot().send_next == iss + 2 + sent);
+        }
+    }
+}
+
+void route_failure()
+{
+    auto fail = [](auto& c, u64 now)
+    {
+        Packet packet;
+        auto plan = c.prepare(packet.bytes, now);
+        CHECK(plan && plan.value());
+        CHECK(c.complete_transmit(plan.value()->token, false, now, true));
+        CHECK(!next(c, now));
+    };
+    auto exhaust = [&](auto& c, u64 now)
+    {
+        fail(c, now);
+        for (u64 delay : {1, 1000, 2000, 4000, 8000, 16000, 32000, 60000})
+        {
+            now += delay;
+            CHECK(c.next_deadline() == now);
+            CHECK(!next(c, now - 1));
+            fail(c, now);
+            CHECK(!c.snapshot().retransmissions);
+        }
+    };
+    for (bool fin : {false, true})
+    {
+        Big c;
+        establish(c, 0);
+        if (fin)
+        {
+            CHECK(c.shutdown_write());
+        }
+        else
+        {
+            CHECK(c.write(pattern(3)));
+        }
+        CHECK(!next(c, 101));
+        exhaust(c, 1101);
+        CHECK(c.snapshot().failure == Failure::network_unreachable && c.snapshot().error_pending);
+    }
+    Big a, b;
+    CHECK(a.active_open(left, right, iss, 0) && b.passive_open(right, irs, 0));
+    fail(a, 0);
+    CHECK(!a.snapshot().flight && a.snapshot().send_next == iss);
+    input(b, take(a, 1), 1);
+    exhaust(b, 2);
+    CHECK(b.snapshot().state == State::listen && !b.snapshot().listener_armed);
+
+    Big active, listener;
+    CHECK(active.active_open(left, right, iss, 0));
+    exhaust(active, 0);
+    CHECK(active.snapshot().failure == Failure::network_unreachable);
+    CHECK(listener.passive_open(left, iss, 0));
+    input(listener, ack(irs), 1);
+    fail(listener, 1);
+    CHECK(!next(listener, 60001) && listener.snapshot().listener_armed);
+
+    Big orphan;
+    establish(orphan);
+    CHECK(orphan.shutdown_write());
+    take(orphan, 101);
+    input(orphan, ack(iss + 2), 102);
+    CHECK(orphan.orphan(103));
+    CHECK(orphan.next_deadline() == 103 + Big::fin_timeout_ms);
+
+    Big closing;
+    establish(closing);
+    CHECK(closing.shutdown_write());
+    CHECK(seen(take(closing, 101)).fields.flags & tcp_fin);
+    input(closing, peer({0, 0, irs + 1, iss + 2, tcp_ack | tcp_fin, 60000}), 102);
+    const auto until = closing.snapshot().time_wait_deadline;
+    CHECK(until == 102 + 2 * Big::msl_ms);
+    exhaust(closing, 102);
+    CHECK(closing.next_deadline() == until);
+    CHECK(!next(closing, until - 1) && closing.snapshot().state == State::time_wait);
+    CHECK(closing.tick(until) && closing.snapshot().state == State::closed);
+
+    Big c;
+    establish(c);
+    CHECK(c.write(pattern(3)));
+    fail(c, 101);
+    CHECK(!c.snapshot().flight && c.snapshot().send_next == iss + 1);
+    fail(c, 102);
+    CHECK(!next(c, 103));
+    CHECK(seen(take(c, 1102)).payload.size() == 3);
+    input(c, peer({0, 0, irs + 1, iss + 4, tcp_ack, 4096}, pattern(1)), 1103);
+    fail(c, 1103);
+    CHECK(seen(take(c, 1104)).fields.acknowledgment == irs + 2);
+}
+
 int main()
 {
+    persist_recovery();
+    probe_window();
+    route_failure();
+    route_ledger();
+    acknowledgments();
+    wrapped_copy();
     slow_start_and_peer_window();
     fast_retransmit_and_recovery();
     timeout_goes_back();
     reassembly();
+    simultaneous_probes();
+    persist_shrink();
+    persist_deadlines();
+    stale_window();
+    fin_window();
+    fin_persist();
+    responsive_zero_window();
     zero_window_probe();
     lossy_transfer(1, 0, left, right);
     for (u32 seed = 2; seed < 12; ++seed)

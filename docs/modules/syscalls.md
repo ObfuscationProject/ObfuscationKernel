@@ -26,7 +26,9 @@ Implemented baseline syscall groups:
   `getcwd`, `access`, `faccessat`, `faccessat2`, `getdents64`.
 - Time and identity: `getpid`, `getppid`, `gettid`, uid/gid queries,
   `clock_gettime`, `clock_getres`, `nanosleep`, `clock_nanosleep`,
-  `gettimeofday`, `time`, `uname`, `sysinfo`.
+  `gettimeofday`, `time`, `uname`, `sysinfo`. Native and Linux `sysinfo`
+  read uptime from the live monotonic accounting clock. Without a clock
+  sample the POSIX service uses its stored time, as in the hosted model.
 - glibc startup support: `brk`, `mmap`, `mprotect`, `munmap`, `arch_prctl`,
   `futex`, `getrandom`, `getrlimit`, `prlimit64`, `set_tid_address`,
   `set_robust_list`, `rseq`, `rt_sigaction`, `rt_sigprocmask`, `sched_yield`,

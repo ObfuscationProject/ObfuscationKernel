@@ -43,7 +43,7 @@ def main():
             output = Path(directory) / f"{name}-{arch}"
             subprocess.run([
                 *shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                "-fno-exceptions", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", *flags,
+                "-DOK_ENABLE_TEST_POINTS", "-fno-exceptions", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", *flags,
                 f"-DOK_ARCH_TARGET_{arch.upper()}", *defines, f"-I{root / 'include'}",
                 str(root / "tests/host/native_vm_tests.cpp"), str(root / "src/sched/process.cpp"),
                 str(root / "src/memory/memory.cpp"), "-o", str(output),

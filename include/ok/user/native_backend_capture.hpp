@@ -164,6 +164,9 @@ public:
             return Status::denied("shared backend capture has no current canonical native owner");
         }
         const u64 pid = thread->owner, tid = thread->tid;
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(epoch);
+#endif
         const auto epoch = pool_->active_epoch(thread->entry_stack, {pid, tid}, view);
         if (!epoch)
         {
@@ -183,6 +186,9 @@ public:
         Space space = process->resources().native_space;
         // Consume the epoch even on backend failure; replay requires a new entry.
         entry = {lease, epoch.value(), sequence, 0};
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(frame);
+#endif
         Frame frame = thread->native_frame;
         const auto translations = process->resources().mm.translation_sequence.load(std::memory_order_acquire);
         auto trap =
@@ -286,7 +292,7 @@ public:
     )
     {
         auto* owner = observation.authority_;
-        if (!owner || observation.lease_.pool != owner->pool_ || observation.lease_.slot >= Pool::capacity
+        if (!owner || observation.lease_.pool != owner->pool_ || observation.lease_.slot >= owner->entries_.size()
             || !observation.sequence_ || !canonical(scheduler, process, thread) || !thread.native_active
             || thread.syscall_pending || thread.state != sched::ProcessState::running
             || thread.entry_stack != observation.lease_ || thread.owner != observation.pid_
@@ -318,6 +324,11 @@ public:
         return a.root == b.root && a.slot == b.slot && a.generation == b.generation;
     }
 
+    void fields(auto&& visit)
+    {
+        visit(entries_);
+    }
+
 private:
     static bool canonical(
         sched::SchedulerState& scheduler,
@@ -340,7 +351,7 @@ private:
     Pool* pool_{};
     Entry entry_{};
     // By lease slot: only the CPU the lease is active on touches its record.
-    std::array<Record, Pool::capacity> entries_{};
+    memory::LeaseTable<Record> entries_{};
     // Per CPU (spec 4.14): each CPU tags the sequences of its own entries.
     smp::PerCpuSequence sequence_{};
 };

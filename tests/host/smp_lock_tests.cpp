@@ -702,6 +702,7 @@ void check_rank_table()
         && smp::LockRank::hotplug_request < smp::LockRank::console
         && smp::LockRank::console < smp::LockRank::runtime_status
         && smp::LockRank::runtime_status < smp::LockRank::driver_abi
+        && smp::LockRank::driver_abi < smp::LockRank::pci_config
     );
     static_assert(smp::bottom_half_floor == smp::LockRank::device && smp::top_half_floor == smp::LockRank::irq_router);
     static_assert(

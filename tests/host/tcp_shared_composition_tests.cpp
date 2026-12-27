@@ -250,8 +250,11 @@ void authority_controls(bool old)
         f.unchanged();
     }
     {
+        const auto before = f.process().fd_table().occupied();
         auto reservation = f.scheduler->prepare_descriptor(f.pid);
         CHECK(reservation);
+        const auto fd = reservation.value().descriptor();
+        CHECK(f.process().fd_table().occupied().from(fd).before(fd + 1) == sched::SlotIndices{u64{1} << fd});
         const auto token = f.process().fd_table().entry(reservation.value().descriptor())->reservation;
         const u16 id = [&]
         {
@@ -271,6 +274,7 @@ void authority_controls(bool old)
         CHECK(reservation.value().validate().ok() == old);
         description->native_shared_file = {};
         CHECK(reservation.value().cancel());
+        CHECK(f.process().fd_table().occupied() == before);
         f.unchanged();
     }
     {
@@ -335,6 +339,7 @@ void shared_rights_and_accept()
         shared->used && shared->description == f.file_id && shared->close_on_exec && shared->installation == unix_token
     );
     CHECK(listener->used && listener->description == f.listener_id && listener->close_on_exec);
+    CHECK(f.process().fd_table().occupied().from(tcp_fd).before(tcp_fd + 1) == sched::SlotIndices{u64{1} << tcp_fd});
     CHECK(connection->used && connection->installation == tcp_token && connection->close_on_exec);
     CHECK(
         !f.scheduler->open_description(connection->description)->native_shared_file
