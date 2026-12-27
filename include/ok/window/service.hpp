@@ -5,7 +5,7 @@
 // the events each connection has still to read.
 //
 // This class is pure state, as the display's seat is: it allocates nothing,
-// copies nothing from user space, wakes nobody and knows no process. The node
+// copies nothing from user space and wakes nobody. The node
 // (src/window/node.cpp) brings the memory of every record, checks who calls,
 // and gives back what a request retired once the service's lock is dropped.
 // Every call runs under that lock.
@@ -37,7 +37,10 @@ inline constexpr usize buffer_page_size = 4096;
 inline constexpr u32 buffer_offset_shift = 12;
 inline constexpr u32 last_buffer_number = 0xffff;
 // Connections one user other than root may hold open, in all roles.
-inline constexpr u32 user_connection_capacity = 128;
+inline constexpr u32 user_connection_capacity = 224;
+inline constexpr u32 desktop_connection_capacity = 224;
+inline constexpr u32 process_connection_capacity = 64;
+inline constexpr u32 process_window_capacity = OK_WINDOW_MAX_DESKTOP_WINDOWS / 2;
 // Keys and buttons held down at the same time; a further press is ignored.
 inline constexpr usize pressed_capacity = 32;
 // Two presses on a title bar within this time are a double click.
@@ -67,9 +70,20 @@ enum class BufferState : u8
     screen,  // Replaced, but the compositor's scene still shows it.
 };
 
+// Shared by opens from one process. A picture mapping can outlive every open.
+struct Account
+{
+    Account* next{};
+    u32 pid{};
+    u32 connections{};
+    u32 windows{};
+    usize pages{};
+};
+
 struct Buffer
 {
-    Buffer* next{}; // Only in a Retired list.
+    Account* account{};
+    Buffer* next{}; // Held picture bucket or Retired list.
     u32 number{};
     u32 width{};
     u32 height{};
@@ -88,6 +102,10 @@ struct Buffer
 struct Window
 {
     Window* next{}; // Its connection's windows, newest first; or a Retired list.
+    Window* popup_next{};
+    Window** popup_link{};
+    Window* scene_next{};
+    Window** scene_link{};
     Window* below{};
     Window* above{};
     Connection* connection{};
@@ -128,24 +146,46 @@ struct Window
     bool configure_unread{};
     bool close_unread{};
     bool dismissed_unread{};
+    bool frame_unread{};
     u32 dismissed_serial{};
     bool pointer_unread{};
     bool pointer_inside{};
+    u8 pointer_modifiers{};
+    u8 wheel_modifiers{};
     i32 pointer_x{};
     i32 pointer_y{};
     u32 pointer_time{};
-    u8 pointer_modifiers{};
-    u8 wheel_modifiers{};
     i32 wheel_x{};
     i32 wheel_y{};
     u32 wheel_time{};
-    bool frame_unread{};
     u32 frame_time{};
     i32 wheel_up{}; // Steps, both 0: read.
     i32 wheel_right{};
     u32 serial{}; // Of the newest CONFIGURE, with its size:
     u32 width{};
     u32 height{};
+};
+
+// Each bit represents one stable window slot. Compare 32 rectangles in parallel.
+struct WindowIndex
+{
+    using Edge = std::array<u32, 13>;
+
+    struct Block
+    {
+        u32 visible{};
+        u32 focusable{};
+        Edge left{}, right{}, top{}, bottom{};
+        std::array<u32, 8> rank{};
+    };
+
+    std::array<Block, OK_WINDOW_MAX_DESKTOP_WINDOWS / 32> blocks{};
+    std::array<Window*, OK_WINDOW_MAX_DESKTOP_WINDOWS> slots{};
+
+    void insert(Window& window, u32 rank);
+    void erase(Window& window);
+    u32 rank(const Window& window) const;
+    Window* highest(i32 x, i32 y, bool focus) const;
 };
 
 struct Desktop
@@ -163,6 +203,8 @@ struct Desktop
     u32 retiring{}; // Only the outstanding blanks this lock must wait for.
     u32 connections{};
     u32 windows{};
+    WindowIndex* index{};
+    Window* popups{};
     Window* bottom{}; // Stacking order, linked through above and below.
     Window* top{};
     Window* focus{}; // A toplevel; has the keys while the desktop is shown.
@@ -205,6 +247,7 @@ struct SceneWindows
 struct Connection
 {
     Connection* next{};
+    Account* account{};
     void* file{}; // The node's: whom to wake.
     u32 owner{};  // The uid that opened it.
     u32 role{};
@@ -226,11 +269,16 @@ struct Connection
     u32 queue_count{};
     bool queue_lost{}; // An event found no room: SYNC_LOST comes after the queue.
     u8 recovery_modifiers{};
+    // Modifier snapshots recorded since the most recent loss of sync.
+    using Updated = std::array<u32, OK_WINDOW_MAX_DESKTOP_WINDOWS / 32>;
+    Updated pointer_updated{}, wheel_updated{};
 };
 
 // Records a request took out of the service, for the node to free.
 struct Retired
 {
+    WindowIndex* index{};
+    Account* accounts{};
     Window* windows{};
     Buffer* buffers{};
 };
@@ -254,11 +302,12 @@ public:
 
     // `uid`: the caller's effective user, here and in connect. `seat`: whether the
     // caller holds the seat lease.
-    Status open(Connection& connection, u32 uid, void* file);
+    // The node lends a fresh account. Only the first open retains it.
+    Status open(Connection& connection, u32 uid, void* file, Account* candidate = nullptr);
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
-    Status create_desktop(const Connection& manager, ok_window_desktop& request);
+    Status create_desktop(const Connection& manager, ok_window_desktop& request, WindowIndex& index);
     Status end_desktop(const Connection& manager, uptr number, Retired& retired);
     Status show_desktop(const Connection& manager, uptr number);
     Status lock_desktop(const Connection& manager, uptr number, u64 nanoseconds);
@@ -454,6 +503,8 @@ private:
 
     [[nodiscard]] static bool visible(const Window& window);
     [[nodiscard]] static Area content_area(const Window& window);
+    void index_window(Window& window);
+    void index_group(Window& window);
     [[nodiscard]] Hit hit() const;
     void press(u32 code, u32 milliseconds, u32 devices);
     void press_button(Pressed& pressed, bool first, u32 milliseconds);
@@ -476,6 +527,7 @@ private:
     void keep_reachable(Window& toplevel) const;
     void dismiss_others(Desktop& desktop, const Window* kept);
     void dismiss_popup(Window& popup);
+    void dismiss_one(Window& popup);
     // After any change: who has the focus and what the pointer is over.
     void settle();
     void rehover();
@@ -486,6 +538,7 @@ private:
     void remove_all(Connection& connection, Retired& retired);
     void drop_buffer(Buffer& buffer, Retired& retired);
     void uncharge(const Buffer& buffer);
+    void release_account(Account& account, Retired& retired);
     Status charge(Desktop& desktop, usize pages, Buffer& record);
     [[nodiscard]] bool newest_press(const Connection& connection, u32 serial) const;
     // Tells the program with the focus about an item it does not know.
@@ -500,7 +553,10 @@ private:
     // once, or when the compositor lets go of it.
     void give_back(Window& window, Buffer& buffer);
     // The compositor's scene ends.
-    void let_go(bool superseded);
+    void let_go(bool superseded, u32 milliseconds = 0);
+    Window* composing_{};
+    std::array<Buffer*, OK_WINDOW_MAX_DESKTOP_WINDOWS> held_{};
+    void release_picture(Buffer& buffer);
     void compositor_gone();
     [[nodiscard]] bool lock_waits() const;
     void complete_lock(bool blanked);
@@ -508,6 +564,7 @@ private:
     [[nodiscard]] u32 next_picture();
 
     std::array<Desktop, OK_WINDOW_MAX_DESKTOPS> desktops_{};
+    Account* accounts_{};
     Connection* connections_{};
     Connection* manager_{};
     Connection* compositor_{};

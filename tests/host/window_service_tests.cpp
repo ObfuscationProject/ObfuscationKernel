@@ -66,6 +66,25 @@ struct Translations
     std::set<const void*> installed{};
     std::set<uptr> quiesced{};
 
+    usize pages_in_use{};
+    bool fail_growth{};
+
+    void* allocate_page()
+    {
+        if (fail_growth)
+        {
+            return nullptr;
+        }
+        ++pages_in_use;
+        return ::operator new(arch::execution::page_size);
+    }
+
+    void release_page(void* page)
+    {
+        --pages_in_use;
+        ::operator delete(page);
+    }
+
     uptr clear(const void* owner, uptr, usize)
     {
         installed.erase(owner);
@@ -237,6 +256,7 @@ ok_window_present show(u32 window, u32 buffer)
 struct Model
 {
     Service service{};
+    std::vector<std::unique_ptr<WindowIndex>> indexes{};
     usize records{};
 
     Model()
@@ -332,7 +352,8 @@ struct Model
         auto record = sized<ok_window_desktop>();
         record.uid = uid;
         record.flags = flags;
-        CHECK(service.create_desktop(manager, record));
+        indexes.push_back(std::make_unique<WindowIndex>());
+        CHECK(service.create_desktop(manager, record, *indexes.back()));
         return record.desktop;
     }
 
@@ -382,8 +403,9 @@ void roles_and_desktops()
     CHECK(service.open(manager, 0, nullptr) && service.open(second, 0, nullptr) && service.open(alice, 1000, nullptr));
     CHECK(service.open(bob, 1001, nullptr) && service.open(stranger, 1000, nullptr));
 
+    WindowIndex spare{};
     auto request = sized<ok_window_desktop>();
-    CHECK(code(service.create_desktop(manager, request)) == StatusCode::permission);
+    CHECK(code(service.create_desktop(manager, request, spare)) == StatusCode::permission);
     CHECK(code(service.connect(alice, 1000, role(OK_WINDOW_ROLE_MANAGER))) == StatusCode::permission);
     CHECK(code(service.connect(manager, 0, role(OK_WINDOW_ROLE_MANAGER, 1))) == StatusCode::invalid_argument);
     auto wrong = role(OK_WINDOW_ROLE_MANAGER);
@@ -399,7 +421,7 @@ void roles_and_desktops()
 
     const u32 home = model.desktop(manager, 1000);
     request.flags = 2;
-    CHECK(code(service.create_desktop(manager, request)) == StatusCode::invalid_argument);
+    CHECK(code(service.create_desktop(manager, request, spare)) == StatusCode::invalid_argument);
     CHECK(code(service.connect(alice, 1000, role(OK_WINDOW_ROLE_PROGRAM, home + 1))) == StatusCode::no_device);
     CHECK(code(service.connect(alice, 1000, role(OK_WINDOW_ROLE_PROGRAM, 0))) == StatusCode::no_device);
     CHECK(code(service.connect(bob, 1001, role(OK_WINDOW_ROLE_PROGRAM, home))) == StatusCode::permission);
@@ -415,10 +437,10 @@ void roles_and_desktops()
         numbers.insert(model.desktop(manager, 2000 + i));
     }
     request.flags = 0;
-    CHECK(code(service.create_desktop(manager, request)) == StatusCode::no_space);
+    CHECK(code(service.create_desktop(manager, request, spare)) == StatusCode::no_space);
     numbers.insert(model.desktop(manager, 0, OK_WINDOW_DESKTOP_GREETER));
     request.flags = OK_WINDOW_DESKTOP_GREETER;
-    CHECK(code(service.create_desktop(manager, request)) == StatusCode::busy);
+    CHECK(code(service.create_desktop(manager, request, spare)) == StatusCode::busy);
     CHECK(numbers.size() == OK_WINDOW_MAX_DESKTOPS && !numbers.contains(0));
 
     CHECK(service.show_desktop(manager, home) && service.shown() == home);
@@ -2469,6 +2491,8 @@ void random_requests(u32 seed)
             std::set<const Window*> roots, seen;
             for (const auto* window = desktop.bottom; window; window = window->above)
             {
+                CHECK(desktop.index->rank(*window) == seen.size());
+                CHECK(desktop.index->slots[window->number % OK_WINDOW_MAX_DESKTOP_WINDOWS] == window);
                 const auto* top = window;
                 while (top->parent)
                 {
@@ -2521,7 +2545,7 @@ void random_requests(u32 seed)
 
 struct Machine
 {
-    static constexpr usize page = 4096, pages = 4096;
+    static constexpr usize page = 4096, pages = 8192;
     std::unique_ptr<std::byte[]> ram{new (std::align_val_t{page * 16}) std::byte[pages * page]};
     memory::FrameMetadataStorage<pages> metadata;
     memory::FrameAllocator frames;
@@ -2533,7 +2557,7 @@ struct Machine
     {
         const memory::MemoryRegion region{reinterpret_cast<uptr>(ram.get()), pages * page, memory::RegionType::usable};
         CHECK(code(start_service()) == StatusCode::not_initialized);
-        CHECK(frames.initialize({&region, 1}, page, metadata.bytes) && slab.initialize(frames, 512, 0));
+        CHECK(frames.initialize({&region, 1}, page, metadata.bytes) && slab.initialize(frames, 1024, 0));
         CHECK(native_module_loader().module_memory().bind(frames, &slab, 0));
         CHECK(start_service() && code(start_service()) == StatusCode::already_exists);
         node = *table.find_node(-1, "windows");
@@ -2558,9 +2582,10 @@ struct Program
     ModuleCall call{};
     ModuleFile* file{};
 
-    Program(Machine& from, u32 uid)
+    Program(Machine& from, u32 uid, u32 pid = 1)
         : machine(from)
     {
+        call.pid = pid;
         call.euid = uid;
         auto handle = machine.table.open_node(machine.node, 2, call);
         CHECK(handle);
@@ -2633,7 +2658,7 @@ void through_the_node(Machine& machine)
     CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == -OK_EFAULT && machine.free() == before_buffer);
     CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0 && buffer.length == 1280 * 800 * 4);
     auto big = picture(window.window, 1280, 801);
-    CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, big) == -OK_ENOSPC); // A quarter of the memory.
+    CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, big) == -OK_ENOSPC); // The process limit.
 
     ModuleMapping mapping{};
     auto& operations = *program.file->operations;
@@ -2698,6 +2723,7 @@ void through_the_node(Machine& machine)
     }
     CHECK(user(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0);
     user.close();
+    CHECK(second.number(OK_WINDOW_IOC_END_DESKTOP, desktop.desktop) == 0);
     second.close();
     CHECK(machine.free() == free_before);
 }
@@ -3311,6 +3337,335 @@ void through_the_seat(Machine& machine)
     }
 }
 
+// Three buffers per window, one compositor view and one open per client.
+void full_desktop(Machine& machine)
+{
+    const auto before = machine.frames.free_frames();
+    auto& seat = display::seat();
+    CHECK(seat.acquire(7, [](display::SeatPid) { return true; }));
+    Program manager(machine, 0, 2), compositor(machine, 71, 7);
+    auto connect = role(OK_WINDOW_ROLE_MANAGER);
+    auto desktop = sized<ok_window_desktop>();
+    desktop.uid = 1000;
+    CHECK(manager(OK_WINDOW_IOC_CONNECT, connect) == 0 && manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == 0);
+    CHECK(manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, desktop.desktop) == 0);
+    connect = role(OK_WINDOW_ROLE_COMPOSITOR);
+    CHECK(compositor(OK_WINDOW_IOC_CONNECT, connect) == 0);
+    auto screen = Desk::screen(800, 600);
+    CHECK(compositor(OK_WINDOW_IOC_SET_SCREEN, screen) == 0);
+    connect = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
+    std::vector<std::unique_ptr<Program>> clients;
+    constexpr usize count = OK_WINDOW_MAX_DESKTOP_WINDOWS;
+    std::array<int, 8> owners{};
+    static_assert(count >= 256 && desktop_connection_capacity >= 200);
+    for (usize i = 0; i < desktop_connection_capacity; ++i)
+    {
+        clients.push_back(std::make_unique<Program>(machine, desktop.uid, 100 + i % owners.size()));
+        CHECK((*clients.back())(OK_WINDOW_IOC_CONNECT, connect) == 0);
+    }
+    CHECK(code(machine.table.open_node(machine.node, 2, clients.front()->call).status()) == StatusCode::no_space);
+    Program extra(machine, 0, 3);
+    extra.call.euid = desktop.uid;
+    CHECK(extra(OK_WINDOW_IOC_CONNECT, connect) == -OK_ENOSPC);
+    extra.close();
+    auto map = [&](Program& program, const void* owner, usize index, u64 offset)
+    {
+        ModuleMapping mapping{};
+        const bool view = &program == &compositor;
+        CHECK(
+            program.file->operations->mmap(*program.file, program.call, {offset, 4096, view ? 1U : 3U, 1}, mapping) == 0
+        );
+        CHECK(mapping.read_only == view && areas.backend().reference(program.file));
+        const uptr address = 0x100000 + index * 4096;
+        CHECK(areas.add(owner, address, 1, program.file, mapping.object, 0, arch::execution::page_read, view));
+        auto ticket = areas.prepare(owner, address);
+        ModuleFault answer{};
+        CHECK(ticket && program.file->operations->fault(*program.file, ticket->object, 0, answer) == 0);
+        CHECK(areas.commit(*ticket, {0, answer.frame.address, 0, 0, 0}) == user::ModuleCommit::installed);
+        CHECK(areas.finish(*ticket));
+        return answer.frame.address;
+    };
+    std::vector<u32> numbers;
+    std::vector<uptr> frames;
+    for (usize i = 0; i < count; ++i)
+    {
+        auto& client = *clients[i % clients.size()];
+        auto window = toplevel(32, 32);
+        CHECK(client(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
+        numbers.push_back(window.window);
+        for (usize j = 0; j < OK_WINDOW_MAX_BUFFERS; ++j)
+        {
+            auto buffer = picture(window.window, 32, 32);
+            CHECK(client(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0);
+            const auto address = map(client, &owners[i % owners.size()], i * OK_WINDOW_MAX_BUFFERS + j, buffer.offset);
+            if (!j)
+            {
+                frames.push_back(address);
+                auto present = show(window.window, buffer.buffer);
+                CHECK(client(OK_WINDOW_IOC_PRESENT, present) == 0);
+            }
+        }
+    }
+    auto full = toplevel();
+    CHECK((*clients.front())(OK_WINDOW_IOC_CREATE_WINDOW, full) == -OK_ENOSPC);
+    std::vector<ok_window_scene_window> entries(count);
+    auto scene = sized<ok_window_scene>();
+    scene.capacity = count - 1;
+    scene.windows = reinterpret_cast<uptr>(entries.data());
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == -OK_ENOSPC);
+    scene.capacity = count;
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0 && scene.count == count);
+    for (usize i = 0; i < count; ++i)
+    {
+        CHECK(entries[i].window == numbers[i] && entries[i].damage_count);
+        CHECK(map(compositor, &compositor, i, entries[i].offset) == frames[i]);
+    }
+    // Invisible windows keep their pictures but do not join the delivered frame.
+    auto hidden = sized<ok_window_desktop>();
+    hidden.uid = 1001;
+    CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, hidden) == 0);
+    connect = role(OK_WINDOW_ROLE_PROGRAM, hidden.desktop);
+    std::vector<std::unique_ptr<Program>> others;
+    for (usize i = 0; i < count / OK_WINDOW_MAX_WINDOWS; ++i)
+    {
+        others.push_back(std::make_unique<Program>(machine, hidden.uid, 200 + i));
+        auto& client = *others.back();
+        CHECK(client(OK_WINDOW_IOC_CONNECT, connect) == 0);
+        for (usize j = 0; j < OK_WINDOW_MAX_WINDOWS; ++j)
+        {
+            auto window = toplevel(32, 32);
+            CHECK(client(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
+            auto buffer = picture(window.window, 32, 32);
+            CHECK(client(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0);
+            CHECK(map(client, &client, j, buffer.offset));
+            auto present = show(window.window, buffer.buffer);
+            CHECK(client(OK_WINDOW_IOC_PRESENT, present) == 0);
+        }
+    }
+    CHECK(areas.statistics().areas == count * 5);
+    auto* desk = static_cast<Connection*>(clients.front()->file->private_data)->desktop;
+    CHECK(desk->index->highest(799, 599, false) == nullptr);
+    CHECK(desk->index->highest(32, 34, false)->number == numbers[count - 8]);
+    CHECK(desk->index->highest(0, 0, true)->number == numbers.back());
+    // Compare the index to the scene, including frame edges and misses.
+    for (i32 y = 0; y < 600; y += 7)
+    {
+        for (i32 x = 0; x < 800; x += 11)
+        {
+            u32 expected = 0;
+            for (const auto& entry : entries)
+            {
+                if (x >= entry.x - Desk::grip && x < entry.x + 32 + Desk::grip
+                    && y >= entry.y - Desk::title - Desk::grip && y < entry.y + 32 + Desk::grip)
+                {
+                    expected = entry.window;
+                }
+            }
+            const auto* hit = desk->index->highest(x, y, false);
+            CHECK((hit ? hit->number : 0) == expected);
+        }
+    }
+    for (usize i = 0; i < count; i += 2)
+    {
+        CHECK(clients[i % clients.size()]->number(OK_WINDOW_IOC_DESTROY_WINDOW, numbers[i]) == 0);
+    }
+    CHECK((*clients.front())(OK_WINDOW_IOC_CREATE_WINDOW, full) == 0 && full.window != numbers.front());
+    CHECK(clients.front()->number(OK_WINDOW_IOC_DESTROY_WINDOW, numbers.front()) == -OK_ENXIO);
+    ModuleMapping stale{};
+    CHECK(
+        compositor.file->operations->mmap(*compositor.file, compositor.call, {entries[0].offset, 4096, 1, 1}, stale)
+        == -OK_ENXIO
+    );
+    auto done = sized<ok_window_frame>();
+    done.serial = scene.serial;
+    CHECK(compositor(OK_WINDOW_IOC_FRAME_DONE, done) == 0);
+    for (auto& client : others)
+    {
+        auto* connection = static_cast<Connection*>(client->file->private_data);
+        CHECK(connection->windows->frame_wanted && !connection->windows->frame_unread);
+        CHECK(areas.detach(client.get()));
+        client->close();
+    }
+    CHECK(manager.number(OK_WINDOW_IOC_END_DESKTOP, hidden.desktop) == 0);
+    for (auto& client : clients)
+    {
+        client->close();
+    }
+    CHECK(manager.number(OK_WINDOW_IOC_END_DESKTOP, desktop.desktop) == 0);
+    for (auto& owner : owners)
+    {
+        CHECK(areas.detach(&owner));
+    }
+    CHECK(areas.detach(&compositor) && areas.backend().pages_in_use == 0);
+    CHECK(seat.release(7));
+    compositor.close();
+    manager.close();
+    CHECK(machine.frames.free_frames() == before);
+}
+
+void process_limits(Machine& machine)
+{
+    const auto before = machine.frames.free_frames();
+    Program manager(machine, 0, 2), peer(machine, 1000, 3);
+    auto connect = role(OK_WINDOW_ROLE_MANAGER);
+    auto desktop = sized<ok_window_desktop>();
+    desktop.uid = 1000;
+    CHECK(manager(OK_WINDOW_IOC_CONNECT, connect) == 0 && manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == 0);
+    connect = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
+    std::vector<std::unique_ptr<Program>> clients;
+    for (usize i = 0; i < process_connection_capacity; ++i)
+    {
+        clients.push_back(std::make_unique<Program>(machine, 1000, 17));
+        CHECK((*clients.back())(OK_WINDOW_IOC_CONNECT, connect) == 0);
+    }
+    auto& first = *clients.front();
+    CHECK(code(machine.table.open_node(machine.node, 2, first.call).status()) == StatusCode::no_space);
+    auto window = toplevel();
+    for (usize i = 0; i < process_window_capacity; ++i)
+    {
+        CHECK((*clients[i % clients.size()])(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
+    }
+    CHECK(first(OK_WINDOW_IOC_CREATE_WINDOW, window) == -OK_ENOSPC);
+    CHECK(peer(OK_WINDOW_IOC_CONNECT, connect) == 0 && peer(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
+    clients.back()->close();
+    clients.pop_back();
+    Program reopened(machine, 1000, 17);
+    CHECK(reopened(OK_WINDOW_IOC_CONNECT, connect) == 0 && reopened(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
+    auto big = picture(window.window, 1024, 1022);
+    CHECK(reopened(OK_WINDOW_IOC_CREATE_BUFFER, big) == 0);
+    ModuleMapping mapping{};
+    CHECK(reopened.file->operations->mmap(*reopened.file, reopened.call, {big.offset, 4096, 3, 1}, mapping) == 0);
+    CHECK(reopened.number(OK_WINDOW_IOC_DESTROY_BUFFER, big.buffer) == 0);
+    auto small = picture(static_cast<Connection*>(first.file->private_data)->windows->number, 1, 1);
+    CHECK(first(OK_WINDOW_IOC_CREATE_BUFFER, small) == -OK_ENOSPC);
+    reopened.file->operations->map_close(*reopened.file, mapping.object);
+    CHECK(first(OK_WINDOW_IOC_CREATE_BUFFER, small) == 0);
+    reopened.close();
+    for (auto& client : clients)
+    {
+        client->close();
+    }
+    peer.close();
+    CHECK(manager.number(OK_WINDOW_IOC_END_DESKTOP, desktop.desktop) == 0);
+    manager.close();
+    CHECK(machine.frames.free_frames() == before);
+}
+
+// An old compositor view can be the last reference to a program's account.
+void release_orders(Machine& machine)
+{
+    auto& seat = display::seat();
+    CHECK(seat.acquire(7, [](display::SeatPid) { return true; }));
+    Program manager(machine, 0, 2), compositor(machine, 71, 7);
+    auto connect = role(OK_WINDOW_ROLE_MANAGER);
+    CHECK(manager(OK_WINDOW_IOC_CONNECT, connect) == 0);
+    connect = role(OK_WINDOW_ROLE_COMPOSITOR);
+    CHECK(compositor(OK_WINDOW_IOC_CONNECT, connect) == 0);
+    const auto usage = [] { return native_module_loader().module_memory().usage(memory::kernel_memory_slot); };
+    auto scene = sized<ok_window_scene>();
+    ok_window_scene_window entry{};
+    scene.capacity = 1;
+    scene.windows = reinterpret_cast<uptr>(&entry);
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0);
+    const auto before = usage();
+    std::array<int, 5> order{0, 1, 2, 3, 4};
+    do
+    {
+        Program client(machine, 1000, 9);
+        auto desktop = sized<ok_window_desktop>();
+        desktop.uid = 1000;
+        CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == 0);
+        CHECK(manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, desktop.desktop) == 0);
+        connect = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
+        CHECK(client(OK_WINDOW_IOC_CONNECT, connect) == 0);
+        auto window = toplevel();
+        CHECK(client(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
+        auto buffer = picture(window.window, 16, 16);
+        CHECK(client(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0);
+        auto present = show(window.window, buffer.buffer);
+        CHECK(client(OK_WINDOW_IOC_PRESENT, present) == 0);
+        CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0 && scene.count == 1);
+        auto frame = sized<ok_window_frame>();
+        frame.serial = scene.serial;
+        const auto map = [&](Program& program, u64 offset)
+        {
+            ModuleMapping mapping{};
+            CHECK(program.file->operations->mmap(*program.file, program.call, {offset, 4096, 1, 1}, mapping) == 0);
+            CHECK(areas.backend().reference(program.file));
+            CHECK(areas.add(
+                &program,
+                0x100000,
+                1,
+                program.file,
+                mapping.object,
+                0,
+                arch::execution::page_read,
+                mapping.read_only
+            ));
+        };
+        map(client, buffer.offset);
+        map(compositor, entry.offset);
+        for (const auto action : order)
+        {
+            switch (action)
+            {
+                case 0:
+                    client.close();
+                    break;
+                case 1:
+                    CHECK(areas.detach(&client));
+                    break;
+                case 2:
+                    CHECK(areas.detach(&compositor));
+                    break;
+                case 3:
+                    CHECK(manager.number(OK_WINDOW_IOC_END_DESKTOP, desktop.desktop) == 0);
+                    break;
+                case 4:
+                    CHECK(compositor(OK_WINDOW_IOC_FRAME_DONE, frame) == 0);
+                    break;
+            }
+        }
+        const auto after = usage();
+        CHECK(after.heap_bytes == before.heap_bytes && after.heap_objects == before.heap_objects);
+        CHECK(after.pages == before.pages && after.page_runs == before.page_runs && !areas.backend().pages_in_use);
+    } while (std::next_permutation(order.begin(), order.end()));
+    CHECK(seat.release(7));
+    compositor.close();
+    manager.close();
+}
+
+void picture_exhaustion()
+{
+    Session model;
+    model.service.limit({100000, 100000, 0});
+    const u32 window = model.window(model.program, toplevel()).value();
+    std::vector<Buffer*> held;
+    for (u32 i = 0; i < last_buffer_number; ++i)
+    {
+        auto record = model.buffer(model.program, picture(window, 1, 1)).value();
+        auto mapped = model.service.map_buffer(model.program, record.offset, record.length, false);
+        CHECK(mapped && mapped.value()->picture == i + 1);
+        held.push_back(mapped.value());
+        CHECK(model.destroy_buffer(model.program, record.buffer));
+    }
+    CHECK(code(model.buffer(model.program, picture(window, 1, 1)).status()) == StatusCode::no_space);
+    CHECK(model.service.pages() == held.size());
+    Retired retired{};
+    model.service.unmap_buffer(*held.back(), retired);
+    held.pop_back();
+    model.collect(retired);
+    CHECK(model.buffer(model.program, picture(window, 1, 1)));
+    CHECK(model.program.windows->buffers[0]->picture == last_buffer_number);
+    model.close(model.program);
+    for (auto* buffer : held)
+    {
+        model.service.unmap_buffer(*buffer, retired);
+    }
+    model.collect(retired);
+    CHECK(!model.records && !model.service.pages());
+}
+
 void fragmented_scene(Machine& machine)
 {
     auto& seat = display::seat();
@@ -3350,6 +3705,8 @@ void fragmented_scene(Machine& machine)
         taken.push_back(machine.frames.allocate(hog).value());
     }
     CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == -OK_ENOMEM);
+    auto another = sized<ok_window_desktop>();
+    CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, another) == -OK_ENOMEM);
     std::erase_if(
         taken,
         [&](const auto& frame)
@@ -3570,6 +3927,10 @@ int main()
     through_the_node(*machine);
     through_the_seat(*machine);
     fragmented_scene(*machine);
+    picture_exhaustion();
+    release_orders(*machine);
+    process_limits(*machine);
+    full_desktop(*machine);
 #if defined(OK_HOSTED_LOCK_MODEL)
     race(*machine);
 #endif

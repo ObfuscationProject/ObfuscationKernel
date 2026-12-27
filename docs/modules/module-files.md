@@ -418,15 +418,27 @@ the module keeps a frame it answered until it zapped it or the object's last
   record and no other area occupies, or the `MAP_FIXED` range after an
   unmap of what was there, under one hold of `mm`. The new area's slot is
   taken before the unmap (`reserve`, `fill`): a few spare slots serve a
-  replacement in a full table while a fault keeps the old area's slot. An area is not records: nothing is staged, the
-  memory account charges nothing, and no page is translated. A success of
+  replacement in a full table while a fault keeps the old area's slot.
+  The area takes a metadata slot. It stages no native page records and
+  installs no translation until a fault. A success of
   the module's `mmap` is always balanced by one `map_close`, even when the
   area cannot be placed. `mmap` of a file runs under the kernel lock, like
   every file-backed mapping (it is rare); faults and zaps do not.
 - **The table** (`ok::user::ModuleMappingTable`, `ok/user/module_mappings.hpp`,
   header-inline so the hosted model runs the same code; the kernel's instance
-  is the runtime's `module_mappings`). One record per area, at most 256 in
-  the system: the process (its resources, which never move), the range, the
+  is the runtime's `module_mappings`). Up to 4,096 areas system-wide,
+  1,024 per process and eight extra slots for replacements. A directory
+  of 128 entries points to pages of 64 records, one process per page.
+  Each page comes from the native kernel object reserve on demand and
+  returns when its last slot loses its last pin. Reservations, split
+  tails, fork copies and removed areas with pending pins count against
+  their owners. The owner is the address space mapping the file, even
+  for an inherited file. A failed growth returns `ENOMEM`. A split gets
+  its tail and file reference before clearing any translation. Fork
+  failure tears down any copies already made with the unpublished child.
+  The slot number addresses the directory and page directly, so growth
+  never moves an outstanding fault ticket's record.
+  Each record holds the process (its resources never move), the range, the
   file (a reference), the object, the first object page, the access, a
   generation, a pin count and a zap count. The records are also the reverse
   map a zap walks. One lock, `module_maps` (rank 44, class A).
@@ -477,11 +489,11 @@ the module keeps a frame it answered until it zapped it or the object's last
   mapping makes both `PROT_WRITE` and `PROT_READ | PROT_WRITE` fail with
   `EACCES` before the general rejection of write-only module mappings
   (`ENOSYS` on Linux). `brk` and `mremap` never grow into an area.
-  A range that also holds native pages changes those first, for only they
-  can run out of memory: a refused `munmap`, `mprotect` or `MAP_FIXED` of a
-  module file changes nothing. `MAP_FIXED` of memory over an area removes
-  the area last before the page tables change; when that update itself runs
-  out of memory the range is left unmapped.
+  A range that also holds native pages changes those first. A module
+  area split can only be needed for a cut entirely inside that area.
+  `MAP_FIXED` of memory over an area removes the area just before the
+  page tables change. If that update runs out of memory the range is
+  left unmapped.
   These operations hold the process's `mm` and batch up to sixteen calls
   (`ModulePendingCalls`). A close deferred to a fault runs outside `mm`.
 - **Other mappings.** `mmap`, `munmap`, `mprotect` and `brk` elsewhere in the
@@ -524,9 +536,10 @@ Hosted models (scope=model):
   processes, a zap that clears both and quiesces both spaces, a fault racing
   a zap (the commit is stale and the fault asks again), `munmap` trimming
   and splitting an area (`map_open` for the tail), `fork`, `mprotect`, exit
-  and exec closing every mapping once, a full table refusing before it
-  changes anything, file references balancing; the uniprocessor backends'
-  page cache (keys, replacement, eviction, clears). The race build has host
+  and exec closing every mapping once, per-owner and system exhaustion,
+  failed growth at a page boundary and balanced file references.
+  It also checks the uniprocessor backends' page cache (keys, replacement,
+  eviction, clears). The race build has host
   threads faulting in two processes, zapping, and unmapping and remapping.
   It also holds a callback open while a sibling unmaps the last area and
   checks that the close runs once and the stale fault installs nothing.
@@ -615,7 +628,7 @@ personalities, are the ObfuscationOS module files gate's.
 
 ## Not yet
 
-- Row 15: device memory (a BAR aperture) as a fault answer; more than 256
+- Row 15: device memory (a BAR aperture) as a fault answer; more than 4,096
   areas, or 256 cached driver-backed pages on the record-refill profiles;
   `mremap` of an area; a kernel copy racing a zap of its page may fail with
   `EFAULT`; `mmap` of a module file runs under the kernel lock; the

@@ -151,6 +151,15 @@ bool fill_buffer(Buffer& buffer)
 
 void discard(Retired& retired)
 {
+    if (retired.index)
+    {
+        discard(retired.index);
+    }
+    while (auto* account = retired.accounts)
+    {
+        retired.accounts = account->next;
+        discard(account);
+    }
     while (auto* window = retired.windows)
     {
         retired.windows = window->next;
@@ -247,8 +256,15 @@ Status create_desktop(Connection& connection, const ModuleCall& call, uptr argum
     {
         return status;
     }
-    if (auto status = run([&](Retired&) { return service.create_desktop(connection, record); }); !status)
+    static_assert(sizeof(WindowIndex) <= buffer_page_size);
+    auto* index = make<WindowIndex>();
+    if (!index)
     {
+        return Status::no_memory("desktop index");
+    }
+    if (auto status = run([&](Retired&) { return service.create_desktop(connection, record, *index); }); !status)
+    {
+        discard(index);
         return status;
     }
     const auto stored = store(call, argument, record);
@@ -599,7 +615,18 @@ public:
         {
             return Status::no_memory("window connection");
         }
-        const auto status = run([&](Retired&) { return service.open(*connection, call.euid, &file); });
+        auto* candidate = make<Account>();
+        if (!candidate)
+        {
+            discard(connection);
+            return Status::no_memory("window account");
+        }
+        candidate->pid = call.pid;
+        const auto status = run([&](Retired&) { return service.open(*connection, call.euid, &file, candidate); });
+        if (connection->account != candidate)
+        {
+            discard(candidate);
+        }
         if (!status)
         {
             discard(connection);

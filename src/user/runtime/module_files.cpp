@@ -191,6 +191,17 @@ i64 restart_module_call(Kernel& kernel, sched::ProcessControlBlock& process, i32
 
 constinit ModuleMappings module_mappings{};
 
+void* RuntimeMappingBackend::allocate_page()
+{
+    auto run = page_pool.allocate_object_run(1, hw::page_size, false);
+    return run ? reinterpret_cast<void*>(run.value()) : nullptr;
+}
+
+void RuntimeMappingBackend::release_page(void* page)
+{
+    static_cast<void>(page_pool.release_object_run(reinterpret_cast<uptr>(page), 1));
+}
+
 uptr RuntimeMappingBackend::clear(const void* owner, uptr address, usize pages)
 {
     const auto& resources = *static_cast<const sched::ProcessResources*>(owner);

@@ -53,6 +53,25 @@ Recording recording;
 
 struct RecordingBackend
 {
+    usize pages_in_use{};
+    bool fail_growth{};
+
+    void* allocate_page()
+    {
+        if (fail_growth)
+        {
+            return nullptr;
+        }
+        ++pages_in_use;
+        return ::operator new(arch::execution::page_size);
+    }
+
+    void release_page(void* page)
+    {
+        --pages_in_use;
+        ::operator delete(page);
+    }
+
     uptr clear(const void* owner, uptr address, usize pages)
     {
         const std::lock_guard guard(recording.lock);
@@ -327,8 +346,21 @@ void mappings()
 
     // A full table refuses an add, a copy and a split before changing anything.
     usize made = 0;
-    for (; made < user::module_mapping_capacity; ++made)
+    for (; made < user::module_mapping_owner_limit; ++made)
     {
+        if (made == user::module_mapping_chunk)
+        {
+            CHECK(table.backend().pages_in_use == 1);
+            table.backend().fail_growth = true;
+            CHECK(!table.add(other, base + made * 4 * page, 3, &file, &object, 0, 1));
+            CHECK(!table.reserve(other, base, base + 3 * page));
+            Table::Pending calls;
+            usize at = 0;
+            CHECK(!table.remove(other, base + page, base + 2 * page, calls, at));
+            const auto pinned = table.prepare(other, base + page);
+            CHECK(pinned && table.finish(*pinned));
+            table.backend().fail_growth = false;
+        }
         take();
         CHECK(table.add(other, base + made * 4 * page, 3, &file, &object, 0, 1));
     }
@@ -338,6 +370,16 @@ void mappings()
     usize cursor = 0;
     Table::Pending pending;
     CHECK(table.remove(other, base + page, base + 2 * page, pending, cursor).status().code() == StatusCode::no_memory);
+    CHECK(made >= 512 && table.statistics().areas == made);
+    CHECK(!table.reserve(other, 0x70000000, 0x70000000 + page));
+    const auto spare = table.reserve(child, base, base + page);
+    CHECK(spare);
+    table.cancel(spare.value());
+    int owners[user::module_mapping_capacity / user::module_mapping_owner_limit - 1]{};
+    for (auto& owner : owners)
+    {
+        CHECK(table.drain([&](Table::Pending& calls, usize& at) { return table.copy(other, &owner, calls, at); }));
+    }
     CHECK(table.copy(other, child, pending, cursor).status().code() == StatusCode::no_memory);
     CHECK(table.statistics().areas == user::module_mapping_capacity);
     // A replacement has room in a full table, also while a fault keeps the
@@ -362,6 +404,11 @@ void mappings()
     // Exit drains far more areas than one pending batch holds.
     const auto closes_before = buffer.closes.load();
     CHECK(table.detach(other));
+    for (auto& owner : owners)
+    {
+        CHECK(table.detach(&owner));
+    }
+    CHECK(table.backend().pages_in_use == 0);
     CHECK(buffer.closes == closes_before + user::module_mapping_capacity);
     CHECK(recording.references.load() == 0 && table.statistics().areas == 0);
 }

@@ -12,7 +12,7 @@ composes from (step 3). The compositor itself is a program of ObfuscationOS.
 | File | |
 | --- | --- |
 | `ok/uapi/window.h` | The records, requests, limits and errors |
-| `ok/window/service.hpp`, `src/window/service.cpp` | The state, without memory, users' addresses or processes |
+| `ok/window/service.hpp`, `src/window/service.cpp` | State, indexes and owner accounting without allocation or user copies |
 | `ok/window/input.hpp` | From a device's records to the pointer and the keys |
 | `ok/window/node.hpp`, `src/window/node.cpp` | The node: memory, copies, wakes, mappings |
 
@@ -219,11 +219,93 @@ Its second value is 1 if the kernel actually blanked an active display for
 the lock, including on a retirement retry. With no display to blank it is 0.
 A confirmed blank suffices even if deactivation is still pending.
 
-## Limits
+## Limits and memory
 
-`ok/uapi/window.h` has the counts. Buffer memory: half of the frames together, a
-quarter for one desktop, an eighth kept for the login screen's desktop. One user
-other than root may have 128 connections open; the system has 256.
+The native GUI in ObfuscationOS (`lib/gui/native/window.c` and `window.h`)
+opens one file per toplevel and has two pictures. A compositor view adds a
+third mapping when both program pictures are mapped. The former system table
+of 256 mappings held at most 85 such windows, or 64 with three program
+buffers and a view, before other mappings and fork copies. The desktop also
+admitted only 64 program connections. A failure around 50 alone does not
+identify which resource ran out. Check the failed operation and errno.
+A program opening one descriptor per window can still hit its file limit.
+Starting a new process per window can still fill the process table.
+
+The v1 records, numbers, offsets and header are unchanged. The kernel admits
+more connections than the original `OK_WINDOW_MAX_CONNECTIONS` value of 64.
+That constant sizes no wire array. The compositor uses
+`OK_WINDOW_MAX_DESKTOP_WINDOWS` for its scene, picture and title arrays.
+A desktop still has at most 256 windows, including popups and hidden windows.
+The 32-bit window number includes an eight-bit index. Lookups check the
+whole number and the connection. Picture and buffer numbers use values
+1 through 65,535, so page offsets still fit a 32-bit byte count.
+
+| Admission | Bound | Charge and release |
+| --- | --- | --- |
+| Connections | 64 per opening PID, 224 per non-root opening uid (formerly 128), 224 programs per desktop (formerly 64) | All roles count on open. A desktop counts a program on connection. The 256 kernel files include the manager and compositor. |
+| Windows | 64 per connection, 128 per opening PID, 256 per desktop | One record on creation, returned on destruction, parent removal, desktop end or final file release. |
+| Buffer storage | Half of RAM globally, a quarter per desktop, an eighth of RAM reserved within the total for the greeter | Data pages include clipboard items. An opener can hold at most half the desktop allowance in buffer data **and page tables** across all its connections. Clipboard items belong to the desktop. The kernel module page account also bounds data, tables and the revocation page together at half of RAM. |
+| Module mappings | 1,024 per address-space owner, 4,096 system-wide, eight temporary replacement slots | Charged on reservation through the last fault pin. Split tails and fork copies take their own slots. See [module files](module-files.md). |
+
+The two 224 limits leave 32 of the kernel's 256 file slots outside
+any one desktop or non-root uid. Several users together can still fill
+the kernel file table. The opener's account follows the file through
+duplication, passing and fork.
+A mapping charges its own address space for the area. A compositor mapping
+can keep the opener's buffer charge even after the program file is gone.
+The last buffer reference releases that charge. Failed reservations, failed
+allocation and failed create answer copies leave no new charge. A service
+limit gives `ENOSPC`, failed storage or mapping admission gives `ENOMEM`,
+and full process or global file tables give `EMFILE` or `ENFILE`. A short
+scene array gives `ENOSPC` without taking the previous scene.
+
+### Storage inventory
+
+Bytes below are hosted x86_64 C++23 `sizeof` values, excluding allocator
+headers and page fragmentation. Nested arrays are included in their
+enclosing record. Pointer and native word sizes vary by profile. The
+page size is 4,096 bytes on all ten. Only the v1 wire sizes are portable.
+Together, the service and empty mapping table dropped from 27,504 to
+15,896 B in this model. The desktop index and mapping pages are extra
+only while allocated.
+
+| Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
+| --- | --- |
+| Service | 12,712 B resident, formerly 10,504. Includes nine desktop slots of 160 B (1,440 B), one manager and one compositor pointer. |
+| Desktop index | One 4,032 B object per created desktop, freed on desktop end. 256 pointers (2,048 B) and eight 248 B blocks for geometry, visibility, focus and stacking rank. |
+| Connection and account | One 7,496 B record per open (formerly 7,424 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
+| Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, buttons and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 48 B = 768 B. A wake batch holds 256 file pointers (2,048 B). |
+| Input | 32 simultaneous press records × 24 B = 768 B. Eight device decoders × 32 B = 256 B. |
+| Native windows and surfaces | One 1,024 B record per window (formerly 1,000 B), including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
+| Buffer records and pictures | Each buffer is 72 B (formerly 64 B), a 128 B slab charge. A compositor view is 32 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. A full bitmap refuses attachment. The current scene uses 256 picture bucket heads (2,048 B). |
+| Buffer pages | At most 8,192 × 8,192 × 4 B = 256 MiB each. For P data pages and W bytes per pointer, allocate T = ceil(P / (4,096 / W)) table pages and T × W bytes for their pointers. At maximum, 128 tables and 1,024 B on 64-bit, 64 tables and 256 B on 32-bit. One shared zero page for revoked views. |
+| Clipboard | One item per desktop, at most 1 MiB of data and a 64 B media type. Same page layout as buffers. |
+| Scene snapshot | 256 × 336 B = 86,016 B payload. Each connection has 22 page pointers (176 B). The compositor grows its snapshot by one page of 12 records at a time, at most 90,112 B cached. Concurrent copies borrow separate pages. |
+
+| Other bounds | Entries and bytes |
+| --- | --- |
+| Module mappings (`ok/user/module_mappings.hpp`) | Formerly 264 × 64 B = 16,896 B inline. Now 128 directory entries × 24 B = 3,072 B, plus 0–128 owner pages (at most 512 KiB), each holding 64 areas. A pending batch of 16 calls and eight roots is 472 B. Commit indexes the pinned slot directly. |
+| Translation cache (`ok/arch/execution_spaces.hpp`) | Where used, 256 × 32 B plus counters = 8,208 B. Eviction causes a refault and frees no area. |
+| Module files (`ok/fs/module_file_table.hpp`) | 256 kernel and 128 module slots × 72 B = 27,648 B. One window node uses one of 16 node records (80 B each) and one of eight regions (120 B each). |
+| Scheduler (`ok/sched/resources.hpp`, `scheduler.hpp`) | 64 process slots × 19,232 B. Each descriptor table has 64 × 32 B = 2,048 B. The 512 shared open descriptions use 512 × 304 B = 155,648 B. The ordinary VM area limit does not count module mappings. |
+| Optional descriptor events (`ok/sched/desktop_objects.hpp`) | 16 epolls × 2,064 B including 64 registrations each, 32 eventfds × 24 B, 64 timerfds × 48 B and 16 signalfds × 24 B. Native windows require none of these. |
+| Seat (`ok/display/seat.hpp`) | Eight input queues of 512 × 16 B = 65,536 B total. Four displays each have 16 flips × 16 B and 16 events × 32 B. The 16 display buffers use 72 B each plus up to 8,294,400 B of pixels each. These are scanout buffers. The 64 revocation records use 24 B each. Input drains in batches of 16, up to 16 batches per device per pass. |
+| ObfuscationOS window compositor | 256 scene answers × 336 B, two scenes of 256 × 336 B items, 256 × 40 B picture entries and 256 × 40 B title entries plus masks. Damage merges at 24 rectangles (408 B including bounds and count). |
+| Rescue GUI (`ok/gui`) | Separate from the native node. 12 surfaces × 518,488 B including 480 × 270 × 4 B of pixels each, one 518,400 B frame and one pending 20 B event. Eight shared buffers × 4,120 B including 4,096 B of data each. Clipboard text has 256 B of room. |
+| Rescue diagnostics (`ok/core/kernel.hpp`, `ok/apps/shell.hpp`) | Four vectors of 12 entries each. The shell window, file manager, task manager and close attempt records take 4,536, 176, 3,440 and 6 B respectively, excluding vector counts and padding. |
+
+### Lookup and delivery
+
+For each block of 32 slots the index stores each bit of the four clipped
+rectangle edges in a separate word. Comparisons give a mask of hits.
+Eight rank bits select the uppermost hit, including when all rectangles
+overlap. A second mask selects the next focusable toplevel. Moving a group
+updates its own rectangles and shifts ranks with word operations. A press
+outside menus visits the live popups. Key releases use the recorded number.
+`PRESENT` looks up the window and checks only its three buffers. `GET_SCENE`
+still walks stacking order to produce the snapshot. Completion visits only
+members of that scene still alive, including pictures replaced since capture.
+Destroying a member unlinks it before its storage goes away.
 
 ## Locking
 
@@ -249,5 +331,11 @@ lock per desktop waits for a measurement that asks for it.
   fragment free memory, take another scene, present black and attempt
   completion during copy. Five threads use the real lock while desktops end
   under their programs and the compositor.
+  The large node model fills two desktops with 512 windows, 224 program
+  opens on the shown desktop and 1,280 mappings. It checks quota isolation,
+  stale numbers, short snapshots, growth failure and reclamation. A separate
+  run tries all 120 orders of closing the client, unmapping the two views,
+  ending the desktop and completing the frame. The state model holds all
+  65,535 picture numbers through retirement, frees one and reuses it.
   `--sanitize` adds the address, undefined behaviour and thread sanitizers.
 - Guest: the ObfuscationOS window probe, on the ten profiles.

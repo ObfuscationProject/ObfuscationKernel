@@ -980,6 +980,8 @@ inline constexpr usize stack_gap = 256 * hw::page_size;
 // move); clear and insert reach its live space.
 struct RuntimeMappingBackend
 {
+    void* allocate_page();
+    void release_page(void* page);
     uptr clear(const void* owner, uptr address, usize pages);
     Status insert(const void* owner, const hw::PageMapping& page);
     void quiesce(uptr root);

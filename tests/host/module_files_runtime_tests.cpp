@@ -283,7 +283,8 @@ void check_failed_fork(Kernel& kernel, sched::ProcessControlBlock& process)
     auto file = fs::kernel_module_files.create_anonymous(0, operations, nullptr, OK_O_RDWR, "fork");
     CHECK(file);
     auto& mappings = native::module_mappings;
-    constexpr usize count = user::module_mapping_capacity / 2 + 1;
+    const usize before = native::page_pool.object_count();
+    constexpr usize count = user::module_mapping_owner_limit;
     for (usize i = 0; i < count; ++i)
     {
         CHECK(!i || mappings.backend().reference(file.value()));
@@ -291,11 +292,22 @@ void check_failed_fork(Kernel& kernel, sched::ProcessControlBlock& process)
             mappings.add(&parent, hw::user_begin + (i + 1) * hw::page_size, 1, file.value(), nullptr, i, hw::page_read)
         );
     }
+    static sched::ProcessResources peers[user::module_mapping_capacity / count - 1];
+    for (auto& peer : peers)
+    {
+        CHECK(mappings.drain([&](auto& pending, usize& at) { return mappings.copy(&parent, &peer, pending, at); }));
+    }
+    CHECK(native::page_pool.object_count() == before + user::module_mapping_capacity / user::module_mapping_chunk);
     mock::fork_parent = &parent.mm;
     bool complete = true;
     CHECK(native::fork_process(kernel, process.pid(), &process, process.leader().tid, complete) == -12);
     CHECK(!mock::fork_parent && native::runtime_status() && mappings.areas_of(&parent) == count);
+    for (auto& peer : peers)
+    {
+        CHECK(mappings.detach(&peer));
+    }
     CHECK(mappings.detach(&parent) && operations.releases == 1);
+    CHECK(native::page_pool.object_count() == before);
     native::release(parent.native_space, parent.native_pages);
 }
 

@@ -184,9 +184,11 @@ mutex.
 **Driver-backed user mappings (GPU plan K2 row 15).** `ModuleMappingTable`
 (`ok/user/module_mappings.hpp`) takes `module_maps` (44). A fault holds the
 process's `mm` (22) and `module_maps` to find and pin its area and again
-to commit. The module's `fault` runs between, with no lock held. The commit's
-`insert_device_page` takes `arch_spaces` (64) and may allocate a leaf table
-(`page_pool`, 70). A zap (`native_module_unmap_mapping_range`) holds
+to commit. The module's `fault` runs between, with no lock held. The
+table acquires or releases a metadata page under `module_maps` through
+`page_pool` (70) when a process needs another page or empties one.
+At commit, `insert_device_page` takes `arch_spaces` (64) and may
+allocate a leaf table (`page_pool`, 70). A zap (`native_module_unmap_mapping_range`) holds
 `module_maps` alone, clears translations with `clear_device_pages`
 (`arch_spaces` inside) and runs `quiesce_root` after dropping it: it never
 takes an `mm`, so a module that zaps while holding its own mutex cannot
