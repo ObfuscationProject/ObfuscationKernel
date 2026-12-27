@@ -204,10 +204,7 @@ void prune_poll_waits(Kernel& kernel)
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
         if (!process || !thread || !thread->native_active || process->state() == sched::ProcessState::zombie
             || process->state() == sched::ProcessState::exited || thread->state == sched::ProcessState::exited
-            || thread->wait_registration.ticket() != wait.ticket
-            || (thread->wait_registration.active()
-                && (thread->state != sched::ProcessState::blocked
-                    || thread->wait_reason != sched::ThreadWaitReason::poll)))
+            || !kernel.scheduler().observe_wait(*process, *thread, wait.ticket, sched::ThreadWaitReason::poll))
         {
             cancel_poll(kernel, object);
         }
@@ -1193,11 +1190,14 @@ void prune_child_waits(Kernel& kernel)
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
         if (!process || !thread || !thread->native_active || !thread->syscall_pending
             || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited || thread->wait_registration.ticket() != wait.ticket
-            || (thread->wait_registration.active()
-                && (thread->state != sched::ProcessState::blocked
-                    || thread->wait_reason != sched::ThreadWaitReason::child
-                    || thread->wait_key != child_wait_key(wait.operation))))
+            || thread->state == sched::ProcessState::exited
+            || !kernel.scheduler().observe_wait(
+                *process,
+                *thread,
+                wait.ticket,
+                sched::ThreadWaitReason::child,
+                child_wait_key(wait.operation)
+            ))
         {
             cancel_child_wait(kernel, object);
             continue;

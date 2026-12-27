@@ -3879,6 +3879,32 @@ bool SchedulerState::wait_pending(WaitTicket ticket)
            && thread.wait_registration.pending(ticket);
 }
 
+std::optional<WaitCompletion> SchedulerState::observe_wait(
+    const ProcessControlBlock& process,
+    const ThreadControlBlock& thread,
+    WaitTicket ticket,
+    ThreadWaitReason reason,
+    std::optional<u64> key
+) const
+{
+    if (!in_table(process))
+    {
+        return std::nullopt;
+    }
+    TaskHold hold{const_cast<SchedulerState*>(this)->task_slot(process)};
+    if (thread.wait_registration.ticket() != ticket)
+    {
+        return std::nullopt;
+    }
+    if (!thread.wait_registration.active())
+    {
+        return thread.wait_registration.completion();
+    }
+    const bool parked =
+        thread.state == ProcessState::blocked && thread.wait_reason == reason && (!key || thread.wait_key == *key);
+    return parked ? std::optional{WaitCompletion::none} : std::nullopt;
+}
+
 void SchedulerState::settle_waits(const ProcessControlBlock& process) const
 {
     if (in_table(process))
