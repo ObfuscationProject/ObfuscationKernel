@@ -57,12 +57,14 @@ takes, and the kernel decides that from the caller's effective uid.
   repeats and unmatched releases are ignored. Recovery retains only the
   desktop's lock modifiers. Destroying a window drops its logical presses
   and queued events immediately and preserves the order of the others.
+  A frame press belongs to the grabbed window too. Its destruction frees
+  the pointer without sending a client a release for a press it never saw.
 - **Copying answers.** For an event read or `GET_SCENE`, the node checks the
   destinations before taking anything. It then takes the events or scene once.
   If a thread removes write access during the copy, the call can return
   `EFAULT` and lose only that connection's answer. The node does not restore the
-  records or retry. A failed copy of a newly created desktop, window or
-  buffer still undoes the creation.
+  records. A lost scene answer requests a fresh scene. A failed copy of a
+  newly created desktop, window or buffer still undoes the creation.
 - **No log line** carries a title or an application id.
 
 ## Input
@@ -75,7 +77,12 @@ keys. When the lease ends, by the rescue chord too, its connection ends (`ENXIO`
 compositor nothing changes for `/dev/input`. Raw reads and readiness follow
 the connection immediately, including between seat passes. The seat removes
 each batch only when the service accepts it under the window lock. If the
-compositor has left, the raw reader can still take the records.
+compositor has left, the raw reader can still take the records. Both paths
+merge queue heads by timestamp, breaking ties by device number and keeping
+each device's order. A driver reporting loss drops only its device's queued
+records, unfinished motion and holds. A shared key or button stays down until
+the last device releases it or reports loss. Losing the last button cancels
+the grab without clicking a frame button.
 
 - **Who gets it.** Only the shown desktop. Keys go to the window with the focus,
   the pointer to the uppermost window under it. From the first button's press to
@@ -140,6 +147,10 @@ time and find every window as it was.
    faults. The connection keeps up to 22 separate pages for the snapshot.
    Overlapping calls use separate storage. The node fills the whole snapshot
    under the lock and copies it out a page at a time after dropping the lock.
+   After the final header store it checks the connection, serial and cover
+   generation under the lock. Only a complete, current answer can lift the
+   cover and qualify a scene for lock completion. A failed or stale copy
+   requests another `SCENE` without restoring consumed damage.
 3. It maps a picture at the scene's `offset` read only. A writable mapping
    fails with `EACCES`, as does a later `mprotect` of the whole picture with
    `PROT_WRITE` or `PROT_READ | PROT_WRITE`. A picture's number names no other while
@@ -162,26 +173,40 @@ time and find every window as it was.
 
 A title is read apart (`GET_TITLE`), when its number in the scene changes.
 
-After `LOCK`, the manager reads `LOCKED` only when the session has left every
-screen. A post-lock scene and `FRAME_DONE` count once every display that might
-show the old picture has had a full successful present. A partial update or a
-failed flush cannot clear that display's obligation.
+## Lock and display transitions
 
-`LOCK` returns without waiting. The first pending lock sets a monotonic
-deadline one second from acceptance. Overlapping locks keep that deadline.
-The service requests black on the first pass at or after the deadline, or
-as soon as the compositor connection ends with a picture still on screen.
-The seat clears and flushes each active display outside the window lock. The
-service checks the lock generation again before publishing `LOCKED`. A failed
-flush keeps the request pending for another pass. This also applies if the
-connection closed before `LOCK` and the lease is still held. With no compositor
-and no remaining image the service can acknowledge immediately. The second
-`LOCKED` value is 1 when the kernel blanked an active display, including
-during lease release or a later retry.
+`LOCK` hides the desktop immediately. The first lock waiting for the current
+lease sets a one-second deadline. Overlapping locks keep that deadline.
+A fresh scene and `FRAME_DONE` can satisfy the lock once every exposed display
+has had a full successful post-lock present. A partial update or failed flush
+leaves the display outstanding.
 
-Blanking requests a fresh `SCENE` even when the compositor already read the
-greeter scene and is waiting for vblank. Presents from the old scene show
-black until a new `GET_SCENE` succeeds.
+| State | Trigger | Result |
+| --- | --- | --- |
+| Open or covered | Watchdog deadline, or no compositor with an exposed image | Start blanking the current lease. |
+| Open | Compositor closes with no exposed image | Enter covered without a flush. |
+| Blanking | Failed flush or stale confirmation | Keep substituting black and retry on the next pass. |
+| Blanking | All current scanouts cleared for the same generation | Enter covered, advance the generation and request a fresh scene. |
+| Covered | Present or incomplete, stale or failed scene copy | Keep showing black. A failed or stale copy requests a new scene. |
+| Covered | Current scene copied out in full | Open. A copy finishing during blanking cannot open the cover. |
+| Any cover state | Lease ends | Open for the successor. Transfer outstanding blanks to the affected locks. |
+| Idle scanout | First present | Flush black before activation. On failure stay idle. On success enter active. |
+| Active scanout | Lease ends | Start the retirement blank. |
+| Retirement blank | Flush black | On failure retry this step. On success proceed to deactivate. |
+| Deactivating scanout | Driver confirms | Return to idle. On failure retry only deactivation. |
+
+`LOCK`, `UNLOCK`, lease loss and confirmed cover advance the cover generation.
+The seat flushes outside the window lock. Only active displays of the current
+lease participate in its watchdog. Housekeeping retries retirement separately.
+A retiring display refuses `PRESENT` and `SET_MODE` with `EAGAIN`. Other
+displays can show the new owner's pictures immediately.
+
+Each lock waits for the current image to leave and for the retirement blanks
+it depends on. A later lease cannot add displays to a finished lease's lock.
+With no compositor or remaining image the manager can read `LOCKED` immediately.
+Its second value is 1 if the kernel actually blanked an active display for
+the lock, including on a retirement retry. With no display to blank it is 0.
+A confirmed blank suffices even if deactivation is still pending.
 
 ## Limits
 

@@ -743,13 +743,15 @@ Status snapshot(
         storage.pages[i] = &pages[i];
     }
     scene.capacity = static_cast<u32>(windows.size());
-    auto status = service.take_scene(compositor, scene, storage);
+    u64 generation{};
+    auto status = service.take_scene(compositor, scene, storage, generation);
     if (status)
     {
         for (usize i = 0; i < scene.count; ++i)
         {
             windows[i] = storage[i];
         }
+        service.finish_scene(compositor, scene.serial, generation, true);
     }
     return status;
 }
@@ -1108,6 +1110,58 @@ void grabs_and_buttons()
     desk.go(410, 410);
     desk.release(left_button);
     CHECK(desk.events(desk.program).empty());
+    desk.finish();
+}
+
+void lost_grabs()
+{
+    Desk desk;
+    auto& service = desk.service;
+    const auto survivor = desk.shown(desk.program, 400, 100);
+    for (const i32 x : {110, 98})
+    {
+        const auto removed = desk.shown(desk.other, 100, 100);
+        desk.go(x, x == 110 ? 90 : 120);
+        desk.press(left_button);
+        desk.press(OK_INPUT_BTN_MIDDLE);
+        CHECK(desk.only(desk.other, OK_WINDOW_EVENT_BUTTON).empty());
+        CHECK(desk.destroy_window(desk.other, removed));
+        desk.go(410, 110);
+        CHECK(!desk.only(desk.program, OK_WINDOW_EVENT_POINTER).empty());
+        desk.press(left_button); // Still physically held.
+        desk.press(OK_INPUT_BTN_RIGHT);
+        desk.release(left_button);
+        desk.release(OK_INPUT_BTN_MIDDLE);
+        desk.release(OK_INPUT_BTN_RIGHT);
+        const auto buttons = desk.only(desk.program, OK_WINDOW_EVENT_BUTTON);
+        CHECK(buttons.size() == 2 && buttons[0].window == survivor && buttons[0].values[0] == OK_INPUT_BTN_RIGHT);
+        CHECK(buttons[0].values[1] && !buttons[1].values[1] && desk.events(desk.other).empty());
+    }
+    desk.click(410, 90);
+    CHECK(desk.only(desk.program, OK_WINDOW_EVENT_BUTTON).empty());
+
+    // Losing one device leaves the other device's grab and Shift intact.
+    desk.go(410, 110);
+    desk.drain();
+    for (u32 device : {0U, 1U})
+    {
+        service.key(key_shift, true, 1, device);
+        service.key(left_button, true, 1, device);
+    }
+    CHECK(desk.events(desk.program).size() == 2);
+    service.input_lost(1, 2);
+    CHECK(desk.events(desk.program).empty());
+    desk.go(10, 10);
+    CHECK(desk.events(desk.program).at(0).modifiers == OK_WINDOW_MODIFIER_SHIFT);
+    service.input_lost(0, 3);
+    const auto up = desk.events(desk.program);
+    CHECK(up.size() == 3 && up[0].type == OK_WINDOW_EVENT_KEY && up[1].type == OK_WINDOW_EVENT_BUTTON);
+    CHECK(!up[0].modifiers && !up[0].values[1] && !up[1].values[1] && up[1].milliseconds == 3);
+    CHECK(up[2].type == OK_WINDOW_EVENT_POINTER && !up[2].values[2]);
+    desk.go(590, 90);
+    desk.press(left_button);
+    service.input_lost(0, 4);
+    CHECK(!desk.at(survivor).close_unread && desk.only(desk.program, OK_WINDOW_EVENT_BUTTON).empty());
     desk.finish();
 }
 
@@ -1604,7 +1658,7 @@ void lock_and_frame()
     CHECK(!service.cover(11 * second - 1) && locked() == -1);
     const auto decision = service.cover(11 * second);
     CHECK(decision && locked() == -1);
-    service.confirm_cover(decision);
+    service.confirm_cover(decision, true);
     CHECK(locked() == 1 && service.covered() && !service.cover(12 * second));
     CHECK(desk.done(desk.scene.serial) && service.covered() && locked() == -1);
     static_cast<void>(desk.look());
@@ -1617,7 +1671,7 @@ void lock_and_frame()
     CHECK(!service.cover(20 * second) && !service.readable(desk.compositor));
     const auto timeout = service.cover(21 * second);
     CHECK(timeout && locked() == -1 && desk.done(desk.scene.serial) && locked() == -1);
-    service.confirm_cover(timeout);
+    service.confirm_cover(timeout, true);
     CHECK(locked() == 1 && service.covered() && service.readable(desk.compositor));
     CHECK(desk.done(desk.scene.serial) && service.readable(desk.compositor));
 
@@ -1629,9 +1683,9 @@ void lock_and_frame()
     CHECK(stale);
     open();
     lock();
-    service.confirm_cover(stale);
+    service.confirm_cover(stale, true);
     CHECK(locked() == -1);
-    service.confirm_cover(service.cover(27 * second));
+    service.confirm_cover(service.cover(27 * second), true);
     CHECK(locked() == 1);
 
     // A lock while one waits: both wait for the newer frame.
@@ -1669,6 +1723,88 @@ void lock_and_frame()
     open();
     lock();
     CHECK(locked() == 0 && !service.cover(50 * second));
+    desk.finish();
+}
+
+void cover_transitions()
+{
+    Desk desk;
+    auto& service = desk.service;
+    const auto lock = [&](u32 number) { CHECK(service.lock_desktop(desk.manager, number, 0)); };
+    const auto unlock = [&] { CHECK(service.unlock_desktop(desk.manager, desk.desktop_number)); };
+    const auto locked = [&](u32 number)
+    {
+        const auto events = desk.events(desk.manager);
+        CHECK(events.size() == 1 && events[0].values[0] == static_cast<i32>(number) && events[0].values[1]);
+    };
+    // A scene taken during a blank cannot uncover it, even when the last
+    // store finishes after confirmation of that same decision.
+    lock(desk.desktop_number);
+    const auto decision = service.cover(cover_nanoseconds);
+    auto scene = sized<ok_window_scene>();
+    u64 generation{};
+    CHECK(decision && service.take_scene(desk.compositor, scene, {}, generation));
+    service.finish_scene(desk.compositor, scene.serial, generation, true);
+    CHECK(!service.begin_present(0) && service.readable(desk.compositor));
+    CHECK(service.take_scene(desk.compositor, scene, {}, generation));
+    service.confirm_cover(decision, true);
+    locked(desk.desktop_number);
+    static_cast<void>(desk.events(desk.compositor));
+    service.finish_scene(desk.compositor, scene.serial, generation, true);
+    CHECK(service.covered() && service.readable(desk.compositor));
+    unlock();
+
+    // The newer copy faults. Finishing the older one cannot lift the cover.
+    CHECK(service.take_scene(desk.compositor, scene, {}, generation));
+    const auto first = scene.serial;
+    CHECK(service.take_scene(desk.compositor, scene, {}, generation));
+    service.finish_scene(desk.compositor, scene.serial, generation, false);
+    static_cast<void>(desk.events(desk.compositor));
+    service.finish_scene(desk.compositor, first, generation, true);
+    CHECK(service.covered() && service.readable(desk.compositor));
+    static_cast<void>(desk.look());
+    CHECK(service.begin_present(0));
+
+    // A second lease retires a different display. The first lock does not
+    // acquire an extra dependency, and neither lock covers the next lease.
+    lock(desk.desktop_number);
+    CHECK(service.cover(cover_nanoseconds));
+    service.seat_lost(1);
+    CHECK(!service.cover(cover_nanoseconds) && service.begin_present(1) && !service.readable(desk.manager));
+    const auto other = desk.desktop(desk.manager, 1002, 0);
+    lock(other);
+    CHECK(service.cover(cover_nanoseconds));
+    service.seat_lost(3);
+    CHECK(!service.cover(cover_nanoseconds) && !service.readable(desk.manager));
+    service.retirement_blanked(1);
+    locked(desk.desktop_number);
+    unlock();
+    lock(desk.desktop_number);
+    CHECK(!service.readable(desk.manager) && !service.cover(cover_nanoseconds));
+    unlock();
+    service.retirement_blanked(2);
+    locked(other);
+    CHECK(!service.readable(desk.manager));
+
+    // Closing with no exposed image covers immediately. A late completion
+    // from that connection cannot uncover its replacement's screen.
+    Connection old{}, next{};
+    const auto connect = [&](Connection& connection)
+    {
+        CHECK(service.open(connection, 71, nullptr));
+        CHECK(service.connect(connection, 71, role(OK_WINDOW_ROLE_COMPOSITOR), true));
+    };
+    connect(old);
+    CHECK(service.take_scene(old, scene, {}, generation));
+    desk.close(old);
+    CHECK(service.covered() && !service.cover(cover_nanoseconds));
+    connect(next);
+    static_cast<void>(desk.events(next));
+    service.finish_scene(old, scene.serial, generation, true);
+    CHECK(service.covered() && service.readable(next));
+    service.seat_lost();
+    CHECK(!service.covered());
+    desk.close(next);
     desk.finish();
 }
 
@@ -1993,7 +2129,7 @@ void random_requests(u32 seed)
             if (const auto decision = service.cover(clock))
             {
                 CHECK(!locking.empty() && !service.readable(manager));
-                service.confirm_cover(decision);
+                service.confirm_cover(decision, true);
                 CHECK(service.covered());
                 settle_locks(1);
             }
@@ -2536,6 +2672,7 @@ class FakeKeyboard final : public display::InputDevice
 {
 public:
     std::vector<display::InputRecord> pending{};
+    bool lost{};
 
     [[nodiscard]] u32 capabilities() const override
     {
@@ -2544,6 +2681,12 @@ public:
 
     usize poll(std::span<display::InputRecord> events) override
     {
+        if (std::exchange(lost, false))
+        {
+            pending.clear();
+            report_loss();
+            return 0;
+        }
         const usize count = std::min(events.size(), pending.size());
         std::copy_n(pending.begin(), count, events.begin());
         pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(count));
@@ -2557,7 +2700,7 @@ public:
     }
 };
 
-FakeKeyboard keyboard;
+FakeKeyboard keyboard, second_keyboard;
 
 class FakeScreen final : public display::ScanoutDevice
 {
@@ -2566,6 +2709,8 @@ public:
     usize flushes{};
     Program* waiting{};
     bool fail{};
+    bool busy{};
+    usize stops{};
     std::array<u32, 8> host{};
 
     [[nodiscard]] display::ScanoutMode mode() const override
@@ -2599,7 +2744,9 @@ public:
 
     Status deactivate() override
     {
-        return {};
+        ++stops;
+        CHECK(host == (std::array<u32, 8>{}));
+        return busy ? Status::io_error("deactivation stalled") : Status::success();
     }
 };
 
@@ -2611,6 +2758,7 @@ void through_the_seat(Machine& machine)
 {
     auto& seat = display::seat();
     const u32 index = seat.add_input(keyboard, "keyboard").value();
+    CHECK(seat.add_input(second_keyboard, "second keyboard").value() == 1);
     const auto alive = [](display::SeatPid) { return true; };
     CHECK(seat.acquire(7, alive) && seat.recent_holder() == 7);
     Program manager(machine, 0), program(machine, 1000), compositor(machine, 71), intruder(machine, 0);
@@ -2634,8 +2782,16 @@ void through_the_seat(Machine& machine)
     static_cast<void>(seat.service(1));
     CHECK(seat.input_readable(7, index) && seat.read_input(7, index, 1, raw).value() == 2 && program.poll() == 0);
 
-    keyboard.type(31, 1);
-    CHECK(!seat.service(2'000'000) && seat.input_readable(7, index));
+    // Before CONNECT, Shift surrounds A across two queues. Device 0 wins a tie.
+    second_keyboard.type(key_shift, 1);
+    CHECK(!seat.service(100'000));
+    keyboard.type(30, 1);
+    keyboard.type(30, 0);
+    CHECK(!seat.service(200'000));
+    second_keyboard.type(key_shift, 0);
+    keyboard.type(32, 1);
+    keyboard.type(32, 0);
+    CHECK(!seat.service(300'000) && seat.input_readable(7, index));
     intruder.call.pid = 8;
     compositor.call.pid = 7;
     connect = role(OK_WINDOW_ROLE_COMPOSITOR);
@@ -2643,6 +2799,36 @@ void through_the_seat(Machine& machine)
     auto screen = Desk::screen(800, 600);
     CHECK(compositor(OK_WINDOW_IOC_SET_SCREEN, screen) == 0 && program(OK_WINDOW_IOC_SET_SCREEN, screen) == -OK_EPERM);
     CHECK(!seat.input_readable(7, index));
+    CHECK(code(seat.read_input(7, index, 400'000, raw).status()) == StatusCode::would_block);
+    CHECK(program.read(events, sizeof(events)) == 6 * sizeof(events[0]));
+    CHECK(events[0].values[0] == key_shift && events[1].values[0] == 30 && events[2].values[0] == 30);
+    CHECK(events[1].modifiers == OK_WINDOW_MODIFIER_SHIFT && events[3].values[0] == 32);
+    CHECK(events[4].modifiers == OK_WINDOW_MODIFIER_SHIFT && events[5].values[0] == key_shift && !events[5].modifiers);
+
+    // A lost keyboard leaves neither rescue modifiers nor unfinished motion.
+    auto pointer = sized<ok_window_scene>();
+    ok_window_scene_window visible{};
+    pointer.capacity = 1;
+    pointer.windows = reinterpret_cast<uptr>(&visible);
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, pointer) == 0);
+    const auto x = pointer.pointer_x;
+    second_keyboard.type(display::chord_left_ctrl, 1);
+    second_keyboard.type(display::chord_left_alt, 1);
+    second_keyboard.pending.push_back({OK_INPUT_TYPE_REL, OK_INPUT_REL_X, 15});
+    CHECK(!seat.service(500'000));
+    second_keyboard.lost = true;
+    CHECK(!seat.service(600'000));
+    CHECK(program.read(events, sizeof(events)) == 4 * sizeof(events[0]));
+    CHECK(!events[2].values[1] && !events[3].values[1] && !events[3].modifiers);
+    second_keyboard.type(display::chord_key, 1);
+    second_keyboard.type(display::chord_key, 0);
+    CHECK(!seat.service(700'000) && seat.holds(7));
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, pointer) == 0 && pointer.pointer_x == x);
+    auto input_frame = sized<ok_window_frame>();
+    input_frame.serial = pointer.serial;
+    CHECK(compositor(OK_WINDOW_IOC_FRAME_DONE, input_frame) == 0);
+    CHECK(program.read(events, sizeof(events)) == 3 * sizeof(events[0]));
+    keyboard.type(31, 1);
     keyboard.type(31, 0);
     const usize woken = wakes;
     CHECK(code(seat.read_input(7, index, 2'000'000, raw).status()) == StatusCode::would_block);
@@ -2725,7 +2911,7 @@ void through_the_seat(Machine& machine)
     CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == -OK_EFAULT && !windows[0].window);
     read_only_record = 0;
     CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0 && machine.free() == before);
-    CHECK(windows[0].damage_count && scene.serial == 1);
+    CHECK(windows[0].damage_count && scene.serial == pointer.serial + 1);
     CHECK(scene.count == 1 && windows[0].window == window.window && windows[1].window == 0);
     auto& operations = *compositor.file->operations;
     ModuleMapping mapping{};
@@ -2790,6 +2976,17 @@ void through_the_seat(Machine& machine)
     desktop.flags = OK_WINDOW_DESKTOP_GREETER;
     const u32 user = desktop.desktop;
     CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == 0 && seat.add_scanout(fake_screen, "screen"));
+    // No active scanout: the watchdog completes without reporting a blank.
+    now_ns = 0;
+    CHECK(manager.number(OK_WINDOW_IOC_LOCK, user) == 0 && !seat.service(second));
+    CHECK(manager.read(events, sizeof(events)) == sizeof(events[0]) && !events[0].values[1]);
+    CHECK(manager.number(OK_WINDOW_IOC_UNLOCK, user) == 0 && manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, user) == 0);
+    stores_until_fault = 0; // The first array page.
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == -OK_EFAULT && compositor.poll() == module_poll_in);
+    stores_until_fault = 1; // The header after a complete array.
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == -OK_EFAULT && compositor.poll() == module_poll_in);
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0);
+    static_cast<void>(program.read(events, sizeof(events)));
     auto* const pixels = seat.reserve_buffer(7, 0, 4, 2, OK_DISPLAY_FORMAT_XRGB8888, 0).value();
     CHECK(seat.commit_buffer(*pixels, {}));
     std::array<u32, 8> picture_of_desktop;
@@ -2841,15 +3038,25 @@ void through_the_seat(Machine& machine)
     read_only_record = reinterpret_cast<uptr>(&scene);
     CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == -OK_EFAULT && compositor.poll() == module_poll_in);
     read_only_record = 0;
+    stores_until_fault = 0; // No windows on the greeter: fail the final header.
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == -OK_EFAULT && compositor.poll() == module_poll_in);
     const auto black = flip(4 * second, OK_DISPLAY_PRESENT_EVENT);
     CHECK(black && fake_screen.pixels == (std::array<u32, 8>{}));
     ok_display_event vblank{};
     CHECK(seat.read_display_events(7, 0, black.value().deadline_ns, {&vblank, 1}).value() == 1);
     CHECK(vblank.type == OK_DISPLAY_EVENT_VBLANK && vblank.sequence == black.value().sequence);
-    frame.serial = scene.serial;
+    frame.serial = scene.serial + 1; // The late failure consumed this serial.
     CHECK(compositor(OK_WINDOW_IOC_FRAME_DONE, frame) == 0);
     const auto after_black = program.read(events, sizeof(events));
     CHECK(after_black == sizeof(events[0]) && events[0].type == OK_WINDOW_EVENT_FOCUS);
+    // A newer lock during the store invalidates an otherwise good answer.
+    during_copy = [&]
+    {
+        CHECK(flip(4 * second) && fake_screen.host == (std::array<u32, 8>{}));
+        CHECK(manager.number(OK_WINDOW_IOC_LOCK, user) == 0);
+    };
+    CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0 && compositor.poll() == module_poll_in);
+    CHECK(flip(4 * second) && fake_screen.host == (std::array<u32, 8>{}));
     CHECK(compositor(OK_WINDOW_IOC_GET_SCENE, scene) == 0 && scene.count == 0 && scene.desktop == desktop.desktop);
     CHECK(flip(5 * second) && fake_screen.pixels == picture_of_desktop && seat.service(6 * second) == 0);
     CHECK(manager.number(OK_WINDOW_IOC_UNLOCK, user) == 0);
@@ -2967,24 +3174,68 @@ void through_the_seat(Machine& machine)
         &deferred
     ));
     CHECK(
-        retired == 2 && code(deferred) == StatusCode::io_error && seat.blank_pending() && !manager.poll()
+        retired == 2 && code(deferred) == StatusCode::io_error && seat.retirement_pending() && !manager.poll()
         && !seat.holder()
     );
-    CHECK(!seat.service(second) && !manager.poll());
+    // Another lease can show a picture on the second display while the first
+    // still owes a blank for the old lock. Its own lock is independent.
+    CHECK(seat.acquire(8, alive));
+    auto* const good = seat.reserve_buffer(8, 1, 4, 2, OK_DISPLAY_FORMAT_XRGB8888, 0).value();
+    auto* const stuck = seat.reserve_buffer(8, 0, 4, 2, OK_DISPLAY_FORMAT_XRGB8888, 0).value();
+    CHECK(seat.commit_buffer(*good, {}) && seat.commit_buffer(*stuck, {}));
+    const auto show_next = [&](const display::BufferRecord& record)
+    {
+        return seat.present(
+            8,
+            record.display,
+            record.handle,
+            OK_DISPLAY_PRESENT_EVENT,
+            second,
+            [&](const display::BufferStorage&, usize)
+            { return reinterpret_cast<const std::byte*>(picture_of_desktop.data()); }
+        );
+    };
+    CHECK(code(show_next(*stuck).status()) == StatusCode::would_block);
+    CHECK(show_next(*good) && second_screen.host == picture_of_desktop);
+    const auto shown = second_screen.flushes;
+    CHECK(!seat.service(100 * second) && !manager.poll() && second_screen.flushes == shown);
+    CHECK(intruder(OK_WINDOW_IOC_CONNECT, connect) == 0 && intruder(OK_WINDOW_IOC_GET_SCENE, scene) == 0);
+    now_ns = 101 * second;
+    auto another = sized<ok_window_desktop>();
+    another.uid = 1001;
+    CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, another) == 0);
+    CHECK(manager.number(OK_WINDOW_IOC_LOCK, another.desktop) == 0);
+    const auto stops = fake_screen.stops;
     fake_screen.fail = false;
-    CHECK(!seat.service(second + 1) && fake_screen.host == (std::array<u32, 8>{}));
+    fake_screen.busy = true;
+    CHECK(!seat.service(now_ns) && fake_screen.host == (std::array<u32, 8>{}));
+    CHECK(fake_screen.stops == stops + 1 && second_screen.flushes == shown && seat.retirement_pending());
     CHECK(manager.read(events, sizeof(events)) == sizeof(events[0]) && events[0].values[1]);
-    CHECK(!seat.blank_pending());
+    CHECK(events[0].values[0] == static_cast<i32>(user) && !manager.poll());
+    CHECK(code(show_next(*stuck).status()) == StatusCode::would_block && show_next(*good));
+    const auto flushed = fake_screen.flushes;
+    CHECK(!seat.service(now_ns + second) && fake_screen.flushes == flushed);
+    CHECK(second_screen.host == (std::array<u32, 8>{}));
+    CHECK(manager.read(events, sizeof(events)) == sizeof(events[0]) && events[0].values[1]);
+    CHECK(events[0].values[0] == static_cast<i32>(another.desktop));
+    fake_screen.busy = false;
+    CHECK(!seat.service(now_ns + second + 1) && !seat.retirement_pending() && fake_screen.flushes == flushed);
+    CHECK(intruder(OK_WINDOW_IOC_GET_SCENE, scene) == 0 && show_next(*stuck) && fake_screen.host == picture_of_desktop);
+    CHECK(manager.number(OK_WINDOW_IOC_END_DESKTOP, another.desktop) == 0);
     exiting.close();
     CHECK(manager.number(OK_WINDOW_IOC_END_DESKTOP, desktop.desktop) == 0);
     desktop.desktop = user;
+    CHECK(seat.retire(8, [](const auto&) { return Status::success(); }) && intruder.poll() == module_poll_hup);
     CHECK(seat.acquire(8, alive));
     keyboard.type(32, 1);
     static_cast<void>(seat.service(4));
     CHECK(seat.input_readable(8, index) && seat.read_input(8, index, 4, raw).value() == 2);
-    CHECK(intruder(OK_WINDOW_IOC_CONNECT, connect) == 0); // It holds the seat now.
     // Another program gets the seat between two passes.
-    CHECK(seat.release(8) && seat.acquire(9, alive) && seat.service(5) == 0 && intruder.poll() == module_poll_hup);
+    Program last(machine, 71);
+    last.call.pid = 8;
+    CHECK(last(OK_WINDOW_IOC_CONNECT, connect) == 0);
+    CHECK(seat.release(8) && seat.acquire(9, alive) && seat.service(5) == 0 && last.poll() == module_poll_hup);
+    last.close();
     CHECK(seat.release(9) && manager.number(OK_WINDOW_IOC_END_DESKTOP, desktop.desktop) == 0);
     for (auto* each : {&manager, &program, &compositor, &intruder})
     {
@@ -3073,6 +3324,7 @@ void fragmented_scene(Machine& machine)
     {
         CHECK(windows[i].window == expected[i]);
     }
+    CHECK(compositor.poll() == module_poll_in); // Superseded while copying.
     CHECK(seat.release(7) && manager.number(OK_WINDOW_IOC_END_DESKTOP, desktop.desktop) == 0);
     program.close();
     compositor.close();
@@ -3234,10 +3486,12 @@ int main()
     keys_and_focus();
     retired_and_minimized();
     grabs_and_buttons();
+    lost_grabs();
     pointer_and_frame();
     lock_and_seat();
     scenes();
     lock_and_frame();
+    cover_transitions();
     clipboard();
     decoding();
     for (u32 seed = 1; seed <= 20; ++seed)

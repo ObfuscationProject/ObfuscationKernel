@@ -309,7 +309,7 @@ void Service::close(Connection& connection, Retired& retired)
     if (compositor_ == &connection)
     {
         compositor_gone();
-        if (!blanking_)
+        if (cover_ != Cover::blanking)
         {
             complete_lock(false);
         }
@@ -524,16 +524,17 @@ Status Service::lock_desktop(const Connection& manager, uptr number, u64 nanosec
     }
     // Even a desktop hidden before may be on the screen until the next frame.
     desktop->cover_wanted = true;
+    desktop->retiring = retiring_;
+    desktop->blanked = false;
     desktop->locked_unread = false;
     lock_scene_ = false;
     if (compositor_)
     {
         scene_changed();
     }
-    else if (exposed_ || blanking_)
+    else if (exposed_ || cover_ == Cover::blanking)
     {
-        covered_ |= exposed_ != 0;
-        blanking_ = true;
+        cover_ = Cover::blanking;
     }
     else
     {
@@ -556,6 +557,7 @@ Status Service::unlock_desktop(const Connection& manager, uptr number)
     ++cover_generation_;
     desktop->locked = false;
     desktop->cover_wanted = false;
+    desktop->retiring = 0;
     desktop->locked_unread = false;
     return Status::success();
 }
@@ -1026,7 +1028,12 @@ Status Service::check_compositor(const Connection& connection) const
     return compositor_ == &connection ? Status::success() : Status::permission("not the compositor");
 }
 
-Status Service::take_scene(const Connection& compositor, ok_window_scene& request, const SceneWindows& windows)
+Status Service::take_scene(
+    const Connection& compositor,
+    ok_window_scene& request,
+    const SceneWindows& windows,
+    u64& generation
+)
 {
     if (auto status = check_compositor(compositor); !status)
     {
@@ -1092,8 +1099,8 @@ Status Service::take_scene(const Connection& compositor, ok_window_scene& reques
     }
     scene_ = scene_ == ~u32{0} ? 1 : scene_ + 1;
     compositor_->scene_unread = false;
-    lock_scene_ = true;
-    covered_ = false;
+    lock_scene_ = false;
+    generation = cover_generation_;
     request.serial = scene_;
     request.desktop = shown_;
     request.count = static_cast<u32>(count);
@@ -1101,6 +1108,18 @@ Status Service::take_scene(const Connection& compositor, ok_window_scene& reques
     request.pointer_x = pointer_x_;
     request.pointer_y = pointer_y_;
     return Status::success();
+}
+
+void Service::finish_scene(const Connection& compositor, u32 serial, u64 generation, bool copied)
+{
+    if (!copied || compositor_ != &compositor || serial != scene_ || generation != cover_generation_
+        || cover_ == Cover::blanking)
+    {
+        scene_changed();
+        return;
+    }
+    cover_ = Cover::open;
+    lock_scene_ = true;
 }
 
 Status Service::frame_done(const Connection& compositor, const ok_window_frame& request)
@@ -1114,7 +1133,7 @@ Status Service::frame_done(const Connection& compositor, const ok_window_frame& 
         return Status::invalid_argument("not the newest scene");
     }
     // A vblank for black still ends the scene, but cannot pace its windows.
-    let_go(covered_ || blanking_);
+    let_go(covered());
     for (auto& desktop : desktops_)
     {
         for (auto* window = desktop.bottom; window; window = window->above)
@@ -1128,7 +1147,7 @@ Status Service::frame_done(const Connection& compositor, const ok_window_frame& 
             }
         }
     }
-    if (lock_scene_ && !uncovered_ && !blanking_)
+    if (lock_scene_ && !uncovered_ && !covered())
     {
         complete_lock(false);
     }
@@ -1161,7 +1180,7 @@ Status Service::read_title(const Connection& compositor, ok_window_title& reques
 // A present can race LOCK between its first pixel and the driver's flush.
 bool Service::begin_present(u32 display)
 {
-    if (covered_ || blanking_)
+    if (covered())
     {
         return false;
     }
@@ -1181,7 +1200,7 @@ void Service::presented(u32 display)
 
 u64 Service::cover(u64 nanoseconds)
 {
-    if (!blanking_)
+    if (cover_ != Cover::blanking)
     {
         if (!lock_waits())
         {
@@ -1191,23 +1210,24 @@ u64 Service::cover(u64 nanoseconds)
         {
             return 0;
         }
-        blanking_ = true;
+        cover_ = Cover::blanking;
     }
     return cover_generation_;
 }
 
-void Service::confirm_cover(u64 generation)
+void Service::confirm_cover(u64 generation, bool performed)
 {
-    if (!blanking_ || generation != cover_generation_)
+    if (cover_ != Cover::blanking || generation != cover_generation_)
     {
         return;
     }
-    blanking_ = false;
+    ++cover_generation_; // A scene still being copied predates this blank.
+    cover_ = Cover::covered;
     exposed_ = uncovered_ = 0;
-    covered_ |= compositor_ != nullptr;
+    lock_scene_ = false;
     // Even a greeter already awaiting vblank was erased.
     scene_changed();
-    complete_lock(true);
+    complete_lock(performed);
 }
 
 bool Service::lock_waits() const
@@ -1227,12 +1247,21 @@ void Service::complete_lock(bool blanked)
         if (desktop.cover_wanted)
         {
             desktop.cover_wanted = false;
-            desktop.locked_unread = true;
-            desktop.blanked = blanked;
-            if (manager_)
-            {
-                notify(*manager_);
-            }
+            desktop.retiring = retiring_;
+            desktop.blanked |= blanked;
+            publish_lock(desktop);
+        }
+    }
+}
+
+void Service::publish_lock(Desktop& desktop)
+{
+    if (!desktop.cover_wanted && !desktop.retiring)
+    {
+        desktop.locked_unread = true;
+        if (manager_)
+        {
+            notify(*manager_);
         }
     }
 }
@@ -1332,8 +1361,7 @@ void Service::compositor_gone()
     compositor_ = nullptr;
     let_go(true);
     lock_scene_ = false;
-    covered_ = true;
-    blanking_ |= exposed_ != 0;
+    cover_ = exposed_ || cover_ == Cover::blanking ? Cover::blanking : Cover::covered;
 }
 
 // A number no other buffer has, a retired one that is still mapped included:
@@ -1390,7 +1418,7 @@ Status Service::set_screen(const Connection& compositor, const ok_window_screen&
     return Status::success();
 }
 
-void Service::seat_lost(bool cleared, bool blanked)
+void Service::seat_lost(u32 pending, bool blanked)
 {
     if (compositor_)
     {
@@ -1399,13 +1427,51 @@ void Service::seat_lost(bool cleared, bool blanked)
         compositor_gone();
         settle();
     }
-    blanking_ = !cleared;
-    covered_ = false;
-    if (cleared)
+    ++cover_generation_;
+    cover_ = Cover::open;
+    exposed_ = uncovered_ = 0;
+    retiring_ = pending;
+    complete_lock(blanked);
+}
+
+void Service::retirement_blanked(u32 displays)
+{
+    retiring_ &= ~displays;
+    for (auto& desktop : desktops_)
     {
-        exposed_ = uncovered_ = 0;
-        complete_lock(blanked);
+        if (desktop.retiring & displays)
+        {
+            desktop.retiring &= ~displays;
+            desktop.blanked = true;
+            publish_lock(desktop);
+        }
     }
+}
+
+void Service::input_lost(u32 device, u32 milliseconds)
+{
+    if (device >= OK_INPUT_MAX_DEVICES)
+    {
+        return;
+    }
+    const u32 bit = 1U << device;
+    now_ = milliseconds;
+    for (auto& down : pressed_)
+    {
+        if (down.devices & bit)
+        {
+            down.devices &= ~bit;
+            if (!down.devices)
+            {
+                release(down, milliseconds);
+            }
+        }
+    }
+    if (!button_down())
+    {
+        grab_ = {}; // Unplugging must not click a frame button.
+    }
+    settle();
 }
 
 // Every key and button is up again and the pointer over no window.
@@ -1530,6 +1596,7 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
             return;
         }
         auto& toplevel = const_cast<Window&>(root_of(*target.window));
+        pressed.window = target.window->number;
         activate(toplevel);
         settle(); // The focus is told before the press.
         if (target.part == Part::content)
@@ -1553,8 +1620,13 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
             }
         }
     }
+    if (grab_.window)
+    {
+        pressed.window = grab_.window->number;
+    }
     if (grab_.part != Part::content)
     {
+        pressed.frame = true;
         return;
     }
     const auto area = content_area(*grab_.window);
@@ -1566,7 +1638,6 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
     event.milliseconds = milliseconds;
     event.x = pointer_x_ - area.x;
     event.y = pointer_y_ - area.y;
-    pressed.window = grab_.window->number;
     grab_.window->connection->last_serial = pressed.serial;
     send(*grab_.window, event);
 }
@@ -1575,7 +1646,7 @@ void Service::release(Pressed& pressed, u32 milliseconds)
 {
     const auto was = pressed;
     pressed = {};
-    auto* window = was.window ? find_window(was.window) : nullptr;
+    auto* window = was.window && !was.frame ? find_window(was.window) : nullptr;
     if (!window)
     {
         return;

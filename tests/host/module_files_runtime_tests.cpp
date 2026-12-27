@@ -420,6 +420,9 @@ struct ExitScreen final : display::ScanoutDevice
 {
     u32 pixel{};
     bool fail{};
+    bool busy{};
+    usize deactivations{};
+    usize flushes{};
 
     display::ScanoutMode mode() const override
     {
@@ -438,11 +441,13 @@ struct ExitScreen final : display::ScanoutDevice
 
     Status deactivate() override
     {
-        return {};
+        ++deactivations;
+        return busy ? Status::io_error("command pending") : Status::success();
     }
 
     Status flush(u32, u32, u32, u32) override
     {
+        ++flushes;
         return fail ? Status::io_error("exit flush") : Status::success();
     }
 };
@@ -458,19 +463,38 @@ void display_exit(Kernel& kernel)
     static ExitScreen screen;
     auto& seat = display::seat();
     CHECK(seat.add_scanout(screen, "test") && seat.acquire(owner, [](display::SeatPid) { return true; }));
+    CHECK(kernel.posix().activate(owner));
+    const auto fd = kernel.posix().open("/dev/display0", posix::o_RDWR);
+    CHECK(fd);
+    const auto id = kernel.scheduler().find(owner)->fd_table().entry(fd.value())->description;
+    CHECK(seat.revoke(mock::now) == owner && seat.take_revocation() == owner);
+    const auto alive = [](display::SeatPid) { return true; };
+    CHECK(seat.acquire(owner + 1, alive));
+    u16 ready{};
+    CHECK(native::display_poll_events(kernel, owner, id, OK_POLLIN, ready) && ready == OK_POLLIN);
+    ok_display_event event{};
+    CHECK(seat.read_display_events(owner, 0, mock::now, {&event, 1}) && event.type == OK_DISPLAY_EVENT_LEASE_REVOKED);
+    CHECK(native::display_poll_events(kernel, owner, id, OK_POLLIN, ready) && ready == OK_POLLERR);
+    CHECK(seat.release(owner + 1) && seat.acquire(owner, alive));
     auto buffer = seat.reserve_buffer(owner, 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0);
     CHECK(buffer);
     auto storage = native::allocate_storage(buffer.value()->length, 0, 0);
     CHECK(storage && seat.commit_buffer(*buffer.value(), storage.value()));
     CHECK(seat.present(owner, 0, buffer.value()->handle, 0, mock::now, native::storage_page));
-    screen.fail = true;
+    screen.fail = screen.busy = true;
     native::release_process(kernel, owner);
     CHECK(native::runtime_failure && !seat.holder() && !seat.buffer_count());
     CHECK(kernel.scheduler().exit_process(owner, 0));
     CHECK(native::display_service_due() && native::display_service(kernel, mock::now));
+    CHECK(!screen.deactivations && seat.active(0));
     screen.fail = false;
-    CHECK(!native::display_service(kernel, mock::now) && !seat.blank_pending());
-    std::puts("PASS hosted display exit with deferred blank");
+    CHECK(native::display_service(kernel, mock::now) && screen.deactivations == 1 && seat.active(0));
+    const auto flushed = screen.flushes;
+    CHECK(native::display_service(kernel, mock::now) && native::runtime_failure);
+    screen.busy = false;
+    CHECK(!native::display_service(kernel, mock::now) && !seat.retirement_pending());
+    CHECK(!seat.active(0) && screen.deactivations == 3 && screen.flushes == flushed);
+    std::puts("PASS hosted display exit with deferred blank and deactivation");
 }
 
 constexpr i64 at_fdcwd = -100;

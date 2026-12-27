@@ -113,6 +113,19 @@ relocatable objects placed, relocated and initialized at run time, with
 dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
+## Window service changes pending the merge ABI bump
+
+- `ok/display/device.hpp` adds protected nonvirtual `InputDevice::report_loss()`
+  and a private flag. This changes the base layout. The poll signature,
+  driver vtable and `ok.input.device.v1` name stay the same.
+- `ok/display/seat.hpp` changes the seat layout and the kernel's
+  `InputTaker` callbacks for device loss, retirement masks and actual blanking.
+  `revocation_pending(pid, display)` replaces `revoked()` and
+  `retirement_pending()` replaces `blank_pending()`.
+- `ok/window/service.hpp` changes the service and desktop state and splits
+  scene capture from copy completion. No new module export symbol, user
+  record, ioctl number or UAPI version is required.
+
 ## ABI history
 
 ABI102 (`feat/window-compositor`) gives the compositor its scene

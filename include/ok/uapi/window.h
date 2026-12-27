@@ -32,7 +32,8 @@
  * state and are updated in place until taken. For read() and GET_SCENE the
  * node checks the destinations first, then takes the events or scene once.
  * If a thread withdraws a destination during the copy, EFAULT can lose
- * only that connection's answer. The node neither restores it nor retries.
+ * only that connection's answer. A failed scene copy requests a new scene
+ * without restoring damage. Only a complete, current answer lifts a cover.
  *
  * Press serials are local to the desktop. A request that takes the
  * user's attention needs the serial of the newest one, which only the program

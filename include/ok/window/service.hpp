@@ -157,9 +157,10 @@ struct Desktop
     bool num_lock{};
     bool greeter{};
     bool locked{};
-    bool cover_wanted{};  // Its last picture may still be on the screen.
+    bool cover_wanted{};  // The current lease still owes a frame or blank.
     bool locked_unread{}; // What the manager has not read, with:
     bool blanked{};
+    u32 retiring{}; // Only the outstanding blanks this lock must wait for.
     u32 connections{};
     u32 windows{};
     Window* bottom{}; // Stacking order, linked through above and below.
@@ -305,22 +306,30 @@ public:
     [[nodiscard]] Status check_compositor(const Connection& connection) const;
     Status set_screen(const Connection& compositor, const ok_window_screen& request);
     // The compositor lost the seat: its connection ends.
-    void seat_lost(bool cleared = true, bool blanked = false);
+    void seat_lost(u32 pending = 0, bool blanked = false);
+    void retirement_blanked(u32 displays);
+    void input_lost(u32 device, u32 milliseconds);
     bool begin_present(u32 display);
     void presented(u32 display);
 
     // The shown desktop in stacking order. Check capacity before releasing
     // the previous scene's pictures.
-    Status take_scene(const Connection& compositor, ok_window_scene& request, const SceneWindows& windows);
+    Status take_scene(
+        const Connection& compositor,
+        ok_window_scene& request,
+        const SceneWindows& windows,
+        u64& generation
+    );
+    void finish_scene(const Connection& compositor, u32 serial, u64 generation, bool copied);
     Status frame_done(const Connection& compositor, const ok_window_frame& request);
     Status read_title(const Connection& compositor, ok_window_title& request);
     // The seat confirms the same decision only after every flush succeeds.
     u64 cover(u64 nanoseconds);
-    void confirm_cover(u64 generation);
+    void confirm_cover(u64 generation, bool performed);
 
     [[nodiscard]] bool covered() const
     {
-        return covered_;
+        return cover_ != Cover::open;
     }
 
     [[nodiscard]] bool takes_input() const
@@ -432,6 +441,7 @@ private:
         u32 window{};
         u32 desktop{};
         u32 serial{};
+        bool frame{};
     };
 
     struct Area
@@ -494,6 +504,7 @@ private:
     void compositor_gone();
     [[nodiscard]] bool lock_waits() const;
     void complete_lock(bool blanked);
+    void publish_lock(Desktop& desktop);
     [[nodiscard]] u32 next_picture();
 
     std::array<Desktop, OK_WINDOW_MAX_DESKTOPS> desktops_{};
@@ -508,10 +519,16 @@ private:
     PageLimits limits_{};
 
     u32 scene_{};             // The newest scene the compositor took.
-    bool lock_scene_{};       // It took one since the last LOCK.
+    bool lock_scene_{};       // It received one since the last LOCK.
     u64 cover_nanoseconds_{}; // Deadline of the first outstanding LOCK.
-    bool covered_{};
-    bool blanking_{};
+    enum class Cover : u8
+    {
+        open,
+        blanking,
+        covered,
+    };
+    Cover cover_{};
+    u32 retiring_{}; // Unconfirmed blanks from former leases.
     u64 cover_generation_{1};
     u32 exposed_{};   // Displays that may still show a desktop.
     u32 uncovered_{}; // Those still awaiting a full post-lock present.

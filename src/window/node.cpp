@@ -509,13 +509,14 @@ Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
             break;
         }
     }
+    u64 generation{};
     if (status)
     {
-        status = run(
-            [&](Retired&)
-            { return revoking ? Status::no_device("seat lost") : service.take_scene(connection, record, snapshot); }
-        );
+        const Guard guard(lock);
+        status =
+            revoking ? Status::no_device("seat lost") : service.take_scene(connection, record, snapshot, generation);
     }
+    const bool taken = status.ok();
     for (usize at = 0; status && at < record.count; at += SceneWindows::per_page)
     {
         const usize left = record.count - at;
@@ -529,6 +530,10 @@ Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
     }
     {
         const Guard guard(lock);
+        if (taken)
+        {
+            service.finish_scene(connection, record.serial, generation, status && !revoking);
+        }
         for (usize i = 0; i < snapshot.pages.size(); ++i)
         {
             if (!connection.snapshot.pages[i])
@@ -538,6 +543,7 @@ Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
         }
     }
     discard(snapshot);
+    wake();
     return status;
 }
 
@@ -852,7 +858,7 @@ public:
         return service.takes_input() && !revoking;
     }
 
-    void seat_lost(bool cleared, bool blanked) override
+    void seat_lost(u32 pending, bool blanked) override
     {
         // Redirect faults first. Keep the scene until every translation is gone.
         for (;;)
@@ -864,7 +870,7 @@ public:
                 if (!view)
                 {
                     revoking = false;
-                    service.seat_lost(cleared, blanked);
+                    service.seat_lost(pending, blanked);
                     decoders = {};
                     break;
                 }
@@ -882,7 +888,7 @@ public:
             if (!zapped)
             {
                 retry_ = true;
-                cleared_ = cleared;
+                pending_ = pending;
                 blanked_ = blanked;
                 return;
             }
@@ -895,17 +901,31 @@ public:
     {
         if (retry_)
         {
-            seat_lost(cleared_, blanked_);
+            seat_lost(pending_, blanked_);
         }
         const Guard guard(lock);
-        return service.cover(nanoseconds);
+        return revoking ? 0 : service.cover(nanoseconds);
     }
 
-    void blanked(u64 generation) override
+    void retirement_blanked(u32 displays) override
+    {
+        if (retry_)
+        {
+            pending_ &= ~displays;
+            blanked_ = true;
+        }
+        {
+            const Guard guard(lock);
+            service.retirement_blanked(displays);
+        }
+        wake();
+    }
+
+    void blanked(u64 generation, bool performed) override
     {
         {
             const Guard guard(lock);
-            service.confirm_cover(generation);
+            service.confirm_cover(generation, performed);
         }
         wake();
     }
@@ -920,6 +940,16 @@ public:
     {
         const Guard guard(lock);
         service.presented(display);
+    }
+
+    void input_lost(u32 device, u64 now_ns) override
+    {
+        {
+            const Guard guard(lock);
+            decoders[device] = {};
+            service.input_lost(device, static_cast<u32>(now_ns / 1'000'000));
+        }
+        wake();
     }
 
     bool input(
@@ -945,7 +975,7 @@ public:
 
 private:
     bool retry_{};
-    bool cleared_{};
+    u32 pending_{};
     bool blanked_{};
 };
 

@@ -370,8 +370,7 @@ void wake_node(Kernel& kernel, fs::DisplayNode node, bool all)
     {
         return;
     }
-    if (!all && !node_readable(seat.holder(), node, serviced_ns)
-        && !(seat.revoked() && node_readable(seat.revoked(), node, serviced_ns)))
+    if (!all && !node_readable(seat.holder(), node, serviced_ns))
     {
         return;
     }
@@ -402,7 +401,6 @@ void report_revocation(display::SeatPid pid)
     {
         return;
     }
-    display::reclaim_rescue_console();
     emit("OK_SEAT_REVOKE scope=hardware reason=rescue-chord pid=");
     emit_number(pid);
     emit(display::rescue_input_lent() ? " rescue_input=lent\n" : " rescue_input=returned\n");
@@ -429,12 +427,13 @@ bool display_service(Kernel& kernel, u64 now)
     auto& seat = display::seat();
     const auto revoked = seat.service(now);
     serviced_ns = now;
+    display::reclaim_rescue_console();
     report_revocation(seat.take_revocation());
     wake_nodes(kernel, revoked != 0);
     // A lease holder's readers wait for input from polled controllers
     // (xHCI, PS/2 without a line) and for vblank deadlines: the step keeps
-    // its pass going while one is held or a failed blank needs retrying.
-    const bool due = seat.holder() != 0 || seat.revoked() != 0 || seat.blank_pending();
+    // its pass going while one is held or a scanout is retiring.
+    const bool due = seat.holder() != 0 || seat.retirement_pending();
     service_due.store(due, std::memory_order_relaxed);
     return due;
 }
@@ -474,7 +473,9 @@ bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description_i
     {
         events = OK_POLLERR;
     }
-    else if (!seat.holds(pid) && pid != seat.revoked())
+    else if (
+        !seat.holds(pid) && !(node.kind == fs::DisplayNodeKind::display && seat.revocation_pending(pid, node.index))
+    )
     {
         events = OK_POLLERR;
     }
@@ -503,6 +504,10 @@ bool display_ioctl(
         case fs::DisplayNodeKind::seat:
             // A lease change makes every node of the former holder ready (POLLERR).
             result = seat_control(kernel, process, a[1], a[2]);
+            if (display::seat().retirement_pending())
+            {
+                service_due.store(true, std::memory_order_relaxed);
+            }
             wake_nodes(kernel, true);
             return true;
         case fs::DisplayNodeKind::display:
@@ -613,7 +618,13 @@ bool display_read(
         {
             const usize step = wanted - copied < chunk.size() ? wanted - copied : chunk.size();
             auto count = read(std::span<Event>{chunk.data(), step});
-            report_revocation(display::seat().take_revocation());
+            if (const auto revoked = display::seat().take_revocation())
+            {
+                display::reclaim_rescue_console();
+                report_revocation(revoked);
+                wake_nodes(kernel, true);
+                service_due.store(display::seat().retirement_pending(), std::memory_order_relaxed);
+            }
             if (!count && copied)
             {
                 break;
