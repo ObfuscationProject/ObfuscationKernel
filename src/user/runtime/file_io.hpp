@@ -19,6 +19,8 @@ enum class Kind : u8
     seek,
     linux_seek,
     wide_seek,
+    sync,
+    sync_persistent,
     truncate,
     ftruncate,
     relative_lock
@@ -44,7 +46,7 @@ struct Request
     i32 fd{};
     u16 description{sched::invalid_description};
     u64 writer{};
-    bool position{}, owns{}, contested{}, unlocked{};
+    bool admitted{}, position{}, owns{}, contested{}, unlocked{};
     Request* next{};
     sched::WaitTicket ticket{};
     fs::SyncTicket sync{};
@@ -71,34 +73,6 @@ inline constinit std::array<bool, sched::max_processes> exec_drain{};
 inline u64 exec_channel(const sched::ProcessControlBlock& process)
 {
     return 0x5400000000000000ULL | process.pid();
-}
-
-inline std::optional<i64> admit(
-    sched::SchedulerState& scheduler,
-    const sched::ProcessControlBlock& process,
-    const Request& request,
-    bool& complete
-)
-{
-    if (request.caller.tid)
-    {
-        return -16;
-    }
-    if (!exec_drain[process.process_slot()])
-    {
-        return std::nullopt;
-    }
-    const auto wait = scheduler.register_current_wait(
-        sched::ThreadWaitReason::device_read,
-        exec_channel(process),
-        sched::WaitClass::deferred
-    );
-    if (!wait)
-    {
-        return error(wait.status());
-    }
-    complete = false;
-    return 0;
 }
 
 inline void end_drain(sched::SchedulerState& scheduler, const sched::ProcessControlBlock& process)
@@ -330,35 +304,10 @@ inline i64 park_sync(sched::SchedulerState& scheduler, Request& request, bool& c
     return 0;
 }
 
-inline i64 sync(
-    Kernel& kernel,
-    sched::ProcessControlBlock& process,
-    sched::ThreadControlBlock& thread,
-    i32 fd,
-    bool persistent,
-    bool& complete
-)
+inline i64 run_sync(Kernel& kernel, Request& request, bool& complete)
 {
-    auto& service = kernel.posix();
     auto& scheduler = kernel.scheduler();
-    const auto pin = service.pin(fd);
-    const posix::PosixService::FileBinding binding(service, fd, &pin);
-    const auto invoke = [&] { return persistent ? service.sync_persistent(fd) : service.fsync(fd); };
-    if (!pin || !pin->node)
-    {
-        return sync_result(invoke(), persistent);
-    }
-    auto& request = requests[process.thread_index(thread)];
-    if (const auto deferred = admit(scheduler, process, request, complete))
-    {
-        return *deferred;
-    }
-    if (auto status = scheduler.retain_description(pin.id()); !status)
-    {
-        return error(status);
-    }
-    publish(request, {process.pid(), thread.tid});
-    request.description = pin.id();
+    const bool persistent = request.call.kind == Kind::sync_persistent;
     if (const auto now = arch::monotonic_nanoseconds(); now)
     {
         request.sync.started = now.value();
@@ -366,8 +315,16 @@ inline i64 sync(
     }
     const auto status = [&]
     {
-        const fs::SyncScope scope(pin->node, request.sync);
-        return invoke();
+        if (request.sync.mount)
+        {
+            return request.sync.poll();
+        }
+        auto& service = kernel.posix();
+        auto* open = scheduler.open_description(request.description);
+        const sched::PinnedDescription pin{scheduler, request.description, open, false};
+        const posix::PosixService::FileBinding binding(service, request.fd, &pin);
+        const fs::SyncScope scope(open->node, request.sync);
+        return persistent ? service.sync_persistent(request.fd) : service.fsync(request.fd);
     }();
     if (request.sync.mount)
     {
@@ -410,6 +367,30 @@ template <lu::Profile Profile = lu::configured_native_profile()>
 i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, bool& complete)
 {
     auto& scheduler = kernel.scheduler();
+    // Captured calls wait outside the FIFO and cannot hold up exec.
+    if (!request.admitted && exec_drain[process.process_slot()])
+    {
+        const auto wait = scheduler.register_current_wait(
+            sched::ThreadWaitReason::device_read,
+            exec_channel(process),
+            sched::WaitClass::deferred
+        );
+        if (!wait)
+        {
+            release(scheduler, request);
+            return error(wait.status());
+        }
+        request.ticket = wait.value();
+        complete = false;
+        return 0;
+    }
+    request.admitted = true;
+    const auto fd = request.fd;
+    const auto& call = request.call;
+    if (call.kind == Kind::sync || call.kind == Kind::sync_persistent)
+    {
+        return run_sync(kernel, request, complete);
+    }
     if (request.owns && stop_signal(request).load(std::memory_order_acquire))
     {
         const auto done = request.progress.done;
@@ -426,8 +407,6 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
         complete = false;
         return 0;
     }
-    const auto fd = request.fd;
-    const auto& call = request.call;
     if (call.kind == Kind::truncate)
     {
         const auto result = kernel.posix().finish_truncate(request.truncation, call.size);
@@ -481,6 +460,8 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
     }
     linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, open};
     auto* const caller = scheduler.current_thread();
+    // Only this thread arms a new generation. A wake can beat the return.
+    const auto previous_generation = caller ? caller->wait_registration.ticket().generation : 0;
     Slice slice{scheduler, request};
     bool blocked{};
     const auto transfer = [&]() -> i64
@@ -539,11 +520,21 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
         complete = false;
         return 0;
     }
-    release(scheduler, request);
-    if (blocked && caller && scheduler.wait_snapshot(process, *caller).active)
+    if (blocked && caller)
     {
-        complete = false;
+        const auto wait = scheduler.wait_snapshot(process, *caller);
+        if (wait.ticket.generation != previous_generation)
+        {
+            // No byte moved. Keep the call but let other owners and exec pass.
+            drop_claims(scheduler, request);
+            request.owns = false;
+            request.admitted = false;
+            request.ticket = wait.ticket;
+            complete = false;
+            return result;
+        }
     }
+    release(scheduler, request);
     return result;
 }
 
@@ -564,9 +555,9 @@ i64 begin(
         return -9;
     }
     auto& request = requests[process.thread_index(*thread)];
-    if (const auto deferred = admit(scheduler, process, request, complete))
+    if (request.caller.tid)
     {
-        return *deferred;
+        return -16;
     }
     if (auto status = scheduler.retain_description(pin.id()); !status)
     {
@@ -580,6 +571,18 @@ i64 begin(
         call.kind != Kind::positioned && call.kind != Kind::linux_positioned && call.kind != Kind::ftruncate;
     request.writer = call.writing ? sched::lock_file_key(pin.id(), *pin.get()) : 0;
     return run<Profile>(kernel, process, request, complete);
+}
+
+inline i64 sync(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool persistent, bool& complete)
+{
+    auto& service = kernel.posix();
+    const auto pin = service.pin(fd);
+    if (!pin || !pin->node)
+    {
+        const posix::PosixService::FileBinding binding(service, fd, &pin);
+        return sync_result(persistent ? service.sync_persistent(fd) : service.fsync(fd), persistent);
+    }
+    return begin(kernel, process, pin, fd, {.kind = persistent ? Kind::sync_persistent : Kind::sync}, complete);
 }
 
 template <lu::Profile Profile>
@@ -651,9 +654,9 @@ struct FileCalls
             return -9;
         }
         auto& request = requests[process.thread_index(*thread)];
-        if (const auto deferred = admit(scheduler, process, request, complete))
+        if (request.caller.tid)
         {
-            return *deferred;
+            return -16;
         }
         auto& pending = request.truncation;
         const auto result = invoke(pending);
@@ -768,21 +771,6 @@ inline i64 resume(
         const auto done = request.progress.done;
         release(kernel.scheduler(), request);
         return done ? static_cast<i64>(done) : -4;
-    }
-    if (request.sync.mount)
-    {
-        const auto now = arch::monotonic_nanoseconds();
-        if (now)
-        {
-            request.sync.started = now.value();
-        }
-        const auto status = request.sync.poll();
-        if (request.sync.mount)
-        {
-            return park_sync(kernel.scheduler(), request, complete);
-        }
-        release(kernel.scheduler(), request);
-        return sync_result(status, false);
     }
     return run(kernel, process, request, complete);
 }

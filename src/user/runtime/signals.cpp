@@ -3700,7 +3700,15 @@ PrivateTimerSend private_timer_signal(
     {
         return PrivateTimerSend::departed;
     }
-    // SIGEV_THREAD_ID uses the same admission and fatal decision as other directed signals.
+    // Even SIGKILL and job-control effects require a live SIGEV_THREAD_ID target.
+    if (tid)
+    {
+        const auto* target = kernel.scheduler().find_thread(process.pid(), tid);
+        if (!target || !target->native_active || !kernel.scheduler().wait_snapshot(process, *target).live())
+        {
+            return PrivateTimerSend::departed;
+        }
+    }
     switch (private_generate_signal(kernel, process, {info, tid, tid != 0, true, replay}))
     {
         case JobSignalOutcome::accepted:

@@ -199,8 +199,10 @@ Both legacy and journalled write-through record it after each filesystem
 block, including a partial first block. If a legacy inode update fails,
 only overwritten bytes already mapped inside the old file size count.
 Journalled write-through stages the inode before overwriting data in
-place. A later allocation failure can return the completed prefix only
-if the transaction retains it.
+place. If a later block fails and the batch is lost, the count still
+includes the contiguous prefix overwritten through committed mappings
+inside the committed file size. It stops at the first byte that needs a
+discarded allocation or size change.
 A failed batch commit takes precedence over the allocation error and
 leaves the description position unchanged for that operation. An accepted
 write can still require a later sync for durability.

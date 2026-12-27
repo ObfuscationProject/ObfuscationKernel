@@ -40,7 +40,10 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
 - Signals: `ITIMER_REAL` sends `SIGALRM` as `SI_KERNEL` to the process
   (`it_real_fn`). A POSIX timer queues one record with `si_code` `SI_TIMER`
   (-2; -3 on MIPS, where -2 is `SI_ASYNCIO`), `si_timerid`, `si_overrun` and
-  `si_value`, to the process or its `SIGEV_THREAD_ID` thread. Admission is
+  `si_value`, to the process or its `SIGEV_THREAD_ID` thread. Each directed
+  attempt checks that the target is live and active before any signal
+  effect. If the target has exited, even a first expiry for `SIGKILL`,
+  stop or continue leaves the surviving threads alone. Admission is
   that of `kill` and `tgkill`: an ignored, unblocked signal is dropped, and an
   expiry no thread can take yet (every unblocked thread in a wait that does
   not admit signals) stays owed and is retried on the next step. A SIGCONT or

@@ -651,6 +651,24 @@ void realtime_timers(Kernel& kernel)
     retire(kernel, g);
 }
 
+void departed_target(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    mock::now = 29000 * ms;
+    sigevent(0, 9, 4, static_cast<u32>(g.peer));
+    expect(call(kernel, g, g.pid, Op::timer_create, {1, event, id_out}) == 0);
+    itimerspec(spec, 0, ms);
+    expect(call(kernel, g, g.pid, Op::timer_settime, {0, 0, spec, 0}) == 0);
+    auto& target = thread(kernel, g.pid, g.peer);
+    CHECK(native::retire_native_thread(target));
+    target.native_active = false;
+    CHECK(kernel.scheduler().exit_thread(g.pid, g.peer));
+    service(kernel, 29001 * ms);
+    expect(!kernel.scheduler().exit_pending(g.pid));
+    expect(native::find_posix(native::find_timers(g.pid), 0)->stalled);
+    retire(kernel, g);
+}
+
 void lifecycle(Kernel& kernel)
 {
     const auto g = create(kernel);
@@ -702,6 +720,7 @@ int main()
     itimer_real(kernel);
     posix_timers(kernel);
     realtime_timers(kernel);
+    departed_target(kernel);
     lifecycle(kernel);
     const auto counters = native::private_timer_counters();
     expect(counters.armed && counters.expired && counters.signalled && counters.dequeued && counters.retried);

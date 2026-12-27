@@ -67,7 +67,7 @@ Status wait_for_file_requests(sched::SchedulerState& scheduler, sched::ProcessCo
     for (auto& request :
          std::span{file_io::requests}.subspan(process.thread_index(process.leader()), sched::max_threads_per_process))
     {
-        if (request.caller.pid == process.pid())
+        if (request.caller.pid == process.pid() && request.admitted)
         {
             sched::WaitTicket ticket{};
             const auto status = file_io::wait_for(scheduler, request, ticket);
@@ -483,7 +483,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         {
             return -9;
         }
-        return file_io::sync(kernel, *process, *caller, static_cast<posix::Fd>(a[0]), true, complete);
+        return file_io::sync(kernel, *process, static_cast<posix::Fd>(a[0]), true, complete);
     }
     if (number == N::console_claim || number == N::console_revoke || number == N::console_flush)
     {
@@ -1518,7 +1518,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         }
         if (number == N::fsync || number == N::fdatasync)
         {
-            return file_io::sync(kernel, *process, *caller, fd, false, complete);
+            return file_io::sync(kernel, *process, fd, false, complete);
         }
         return file_io::begin(
             kernel,
@@ -2961,7 +2961,7 @@ i64 free_file_call(
         const auto& a = call.arguments;
         if (name == S::fsync || name == S::fdatasync)
         {
-            return file_io::sync(kernel, process, thread, route.fd, false, complete);
+            return file_io::sync(kernel, process, route.fd, false, complete);
         }
         if (name == S::read || name == S::write)
         {
@@ -3017,7 +3017,7 @@ i64 free_file_call(
             );
         case S::fsync:
         case S::fdatasync:
-            return file_io::sync(kernel, process, thread, route.fd, false, complete);
+            return file_io::sync(kernel, process, route.fd, false, complete);
         default:
             return -38;
     }

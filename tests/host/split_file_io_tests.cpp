@@ -63,6 +63,7 @@ struct File final : fs::Node
     }
 
     sched::SchedulerState* kill_during_write{};
+    mutable sched::SchedulerState* park_read{};
 
     std::string_view name() const override
     {
@@ -103,6 +104,11 @@ struct File final : fs::Node
 
     Result<fs::FileBuffer> read(usize at, usize count) const override
     {
+        if (auto* scheduler = std::exchange(park_read, nullptr))
+        {
+            CHECK(scheduler->register_current_wait(sched::ThreadWaitReason::device_read, 71));
+            return Status::would_block("waiting for input");
+        }
         mock::now += cost;
         fs::FileBuffer result{};
         if (at < size)
@@ -252,12 +258,19 @@ void exercise(Kernel& kernel)
     {
         auto pin = kernel.posix().pin(shared);
         bool complete = true;
-        const native::lu::Call call{.arguments = {shared, input, 2 * page, 0}, .argument_count = 4};
+        native::lu::Call call{.arguments = {shared, input, 2 * page, 0}, .argument_count = 4};
+        io::exec_drain[process.process_slot()] = true;
         CHECK(
             io::linux_offset<
                 native::lu::Profile::x86_64>(kernel, process, pin, shared, call, false, false, true, complete)
             == 0
         );
+        CHECK(!complete && !io::owners && !a.progress.done);
+        call.arguments = {};
+        io::end_drain(scheduler, process);
+        scheduler.settle_wait_links(0);
+        complete = true;
+        CHECK(io::resume(kernel, process, first, a, complete) == 0);
         CHECK(!complete && a.progress.done == page && a.progress.append);
         first.syscall_pending = true;
     }
@@ -274,11 +287,19 @@ void exercise(Kernel& kernel)
     CHECK(resume(first, a) == 2 * page && !second.wait_registration.active());
     // The woken exec has not reclaimed the group yet.
     const auto size = file.size;
-    CHECK(submit(first, N::write, other, input, 2 * page) == 0 && first.syscall_pending);
-    CHECK(first.wait_registration.active() && !a.caller.tid && file.size == size);
+    std::memcpy(user(info_address), vectors.data(), sizeof(vectors));
+    CHECK(submit(first, N::writev, other, info_address, 1) == 0 && first.syscall_pending);
+    CHECK(first.wait_registration.active() && !io::owners && file.size == size);
+    std::memset(user(info_address), 0xff, sizeof(vectors));
+    activate(kernel, pid, tid);
+    CHECK(kernel.posix().duplicate_to(shared, other));
     CHECK(submit(second, N::execve, 0, 0, 0) < 0 && !second.syscall_pending);
     CHECK(!first.wait_registration.active());
-    CHECK(submit(first, N::write, other, input, 1) == 1 && !first.syscall_pending);
+    CHECK(resume(first, a) == 17 && !first.syscall_pending);
+    CHECK(independent->offset == size + 17 && file.size == size + 17);
+    activate(kernel, pid, tid);
+    CHECK(kernel.posix().duplicate_to(fd, other));
+    CHECK(kernel.posix().activate(0));
 
     // Admission is FIFO even when a younger caller runs first after wake.
     auto& third = *scheduler.find_thread(pid, peer(kernel, pid));
@@ -352,7 +373,11 @@ void exercise(Kernel& kernel)
         std::memset(user(info_address), 0xff, 32);
         CHECK(kernel.posix().activate(0));
     };
+    io::exec_drain[process.process_slot()] = true;
     relative_lock(6, 0);
+    CHECK(!a.next);
+    io::end_drain(scheduler, process);
+    CHECK(resume(second, b) == 0 && b.ticket.thread == tid);
     CHECK(resume(first, a) == 2 * page && resume(second, b) == 0);
     const auto outsider = create(kernel);
     auto& owner = scheduler.find(outsider)->resources();
@@ -415,6 +440,35 @@ void exercise(Kernel& kernel)
     CHECK(native::step(kernel));
     CHECK(!io::owners && !native::file_request_count());
     CHECK(!scheduler.open_description(id) && !scheduler.open_description(replacement_id.value()));
+    release(kernel, pid);
+}
+
+void provider_retry(Kernel& kernel)
+{
+    File file;
+    auto& s = kernel.scheduler();
+    const auto pid = create(kernel);
+    auto& p = *s.find(pid);
+    auto& t = p.leader();
+    file.park_read = &s;
+    file.size = 1;
+    file.bytes[0] = std::byte{'R'};
+    *user(output) = std::byte{};
+    const auto id = s.allocate_description({.readable = true, .node = &file});
+    CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+    t.native_frame.registers[14] = 0;
+    t.native_frame.registers[9] = 4;
+    t.native_frame.registers[10] = output;
+    t.native_frame.registers[11] = 1;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    CHECK(native::step(kernel) && t.syscall_pending && t.wait_registration.active() && !io::owners);
+    mock::entry_trap = {hw::TrapKind::timer};
+    CHECK(s.close_descriptor(p.resources(), 4));
+    t.native_frame.registers[10] = 0;
+    s.wake_waiters(sched::ThreadWaitReason::device_read, 71);
+    CHECK(native::step(kernel) && !t.syscall_pending);
+    CHECK(t.native_frame.registers[14] == 1 && *user(output) == std::byte{'R'});
+    CHECK(!s.open_description(id.value()) && !native::file_request_count());
     release(kernel, pid);
 }
 
@@ -493,6 +547,7 @@ void path_truncation(Kernel& kernel, const char* path, i64 expected)
         complete = true;
         const uptr flags = posix::o_RDWR | posix::o_TRUNC | posix::o_CLOEXEC;
         const bool relative = operation == N::openat;
+        io::exec_drain[p.process_slot()] = relative;
         CHECK(
             native::dispatch(
                 kernel,
@@ -509,6 +564,11 @@ void path_truncation(Kernel& kernel, const char* path, i64 expected)
         );
         auto& b = io::requests[p.thread_index(t)];
         CHECK(b.ticket.thread && node->metadata().size == page);
+        if (relative)
+        {
+            CHECK(!io::owners->next);
+            io::end_drain(s, p);
+        }
         activate(kernel, pid, pid);
         CHECK(kernel.posix().unlink(path));
         auto fresh = kernel.posix().open(path, posix::o_CREAT | posix::o_RDWR, 0666);
@@ -894,8 +954,13 @@ void sibling_exec(Kernel& kernel)
     CHECK(p.record_count() == 2 && p.resources().native_space.root == before && file.size == page);
     CHECK(native::step(kernel) && file.size == 2 * page && !native::file_request_count());
     CHECK(!std::memcmp(file.bytes.data(), user(input), 2 * page));
+    activate(kernel, pid, pid);
+    complete = true;
+    CHECK(native::dispatch(kernel, pid, {OK_SYS_FTRUNCATE, {4, 0}}, complete) == 0 && !complete);
+    CHECK(s.close_descriptor(p.resources(), 4) && s.open_description(id.value()) && !io::owners);
     replace();
     CHECK(p.record_count() == 1 && p.resources().native_space.root != before && !io::owners);
+    CHECK(!s.open_description(id.value()) && !native::file_request_count() && file.size == 2 * page);
     release(kernel, pid);
 }
 
@@ -908,7 +973,7 @@ struct Disk final
     std::vector<u64> trace;
     std::span<const driver::BlockWrite> borrowed{};
     usize submits{}, barriers{}, fail_at{};
-    bool active{}, delayed{}, refuse_writes{}, fail_journal{}, fail_inode{}, failed_read{};
+    bool active{}, delayed{}, refuse_writes{}, fail_journal{}, fail_inode{}, failed_read{}, fail_after_write{};
     u64 inode_sector{~u64{0}};
 
     explicit Disk(const std::vector<std::byte>& bytes)
@@ -935,11 +1000,12 @@ struct Disk final
             inode_sector = first;
         }
         else if (
-            (fail_inode && first == inode_sector) || (fail_journal && !std::memcmp(data, "\xc0\x3b\x39\x98\0\0\0\4", 8))
+            (fail_after_write && !trace.empty()) || (fail_inode && first == inode_sector)
+            || (fail_journal && !std::memcmp(data, "\xc0\x3b\x39\x98\0\0\0\4", 8))
         )
         {
             failed_read = true;
-            return Status::io_error("injected metadata read failure");
+            return Status::io_error("injected read failure");
         }
         std::memcpy(out.data(), data, out.size());
         return {};
@@ -1053,6 +1119,37 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
         const auto last = node->read(offset, 2);
         CHECK(last && last.value().size == 1 && last.value().data[0] == std::byte{'Y'});
     }
+    // Fail the next block after an overwrite, extension or hole fill.
+    for (usize size : {page, usize{1023}, usize{1022}, usize{0}})
+    {
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(disk, fs::Ext4MountOptions{.batch_operations = 32}));
+        auto* node = populate(*volume);
+        CHECK(node->truncate(size));
+        if (!size)
+        {
+            CHECK(node->write(1024, {user(input), 1}));
+        }
+        CHECK(node->sync());
+        auto& s = kernel.scheduler();
+        const auto pid = create(kernel);
+        activate(kernel, pid, pid);
+        const auto id = s.allocate_description({.writable = true, .offset = 1022, .node = node});
+        CHECK(id && s.install_descriptor(s.find(pid)->resources(), 4, id.value()));
+        disk.trace.clear();
+        disk.fail_after_write = true;
+        std::memset(user(output), 'Z', 3);
+        bool done = true;
+        const auto count = native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, output, 3}}, done);
+        CHECK(disk.failed_read && disk.trace.size() == 1);
+        CHECK(disk.image[disk.trace.front() * 512 + 1022] == std::byte{'Z'});
+        const i64 visible = size == page ? 2 : size == 1023 ? 1 : 0;
+        CHECK(done && count == (visible ? visible : -5));
+        CHECK(s.open_description(id.value())->offset == 1022 + static_cast<usize>(visible));
+        CHECK(kernel.posix().activate(0));
+        release(kernel, pid);
+    }
     Disk baseline(image);
     {
         auto fs = std::make_unique<fs::Ext4FileSystem>();
@@ -1101,9 +1198,16 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
             disk.fail_at = failure ? 4 : 0;
             t.syscall_pending = true;
             bool complete = true;
+            io::exec_drain[p.process_slot()] = !failure;
             CHECK(native::dispatch(kernel, pid, {static_cast<uptr>(operation), {4}}, complete) == 0 && !complete);
             CHECK(s.close_descriptor(p.resources(), 4));
             CHECK(kernel.posix().activate(0));
+            if (!failure)
+            {
+                CHECK(!disk.active && !io::owners && s.open_description(id.value()));
+                io::end_drain(s, p);
+                CHECK(native::step(kernel) && t.syscall_pending);
+            }
             if (operation == N::fsync)
             {
                 action(kernel, pid, handler);
@@ -1306,6 +1410,7 @@ int main(int argc, char** argv)
     mock::spaces_enabled = true;
     const auto violations = smp::lock_violation_count(0);
     scheduled_writers(kernel);
+    provider_retry(kernel);
     exercise(kernel);
     partial_exit(kernel);
     path_truncation(kernel, "/truncate-sliced", page);

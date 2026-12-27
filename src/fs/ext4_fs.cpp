@@ -239,8 +239,7 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
         open_gate();
         return {};
     }
-    // A failed durable action leaves no trace: the blocks it staged are
-    // restored to their state before it inside the running batch. Cleanup
+    // Undo restores staged metadata since the last checkpoint. Cleanup
     // and the batch policy then run for the operation's successful part.
     if (durable() && !succeeded)
     {
@@ -409,13 +408,12 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
         }
         return write_active(offset, input, &accepted);
     }();
-    // Undo preserves a prefix only within the batch. Its commit can still fail.
-    const bool aborted = fs_->durable() && (fs_->failed_ || fs_->undo_overflow_);
+    // A failed final commit takes precedence over a short write.
     if (auto finished = fs_->finish_operation(action.ok()); !finished)
     {
         return finished;
     }
-    if (!action && (!accepted || aborted))
+    if (!action && !accepted)
     {
         return action;
     }
@@ -3264,6 +3262,23 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
         return status;
     }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, fs_->maintained());
+
+    // A lost batch cannot undo data already visible through the old inode.
+    struct Prefix
+    {
+        Ext4FileSystem& fs;
+        usize* accepted;
+        usize committed{};
+
+        ~Prefix()
+        {
+            if (accepted && fs.durable() && (fs.failed_ || fs.undo_overflow_))
+            {
+                *accepted = committed;
+            }
+        }
+    } prefix{*fs_, accepted};
+
     if (fs_->write_back())
     {
         // Write-back: blocks are allocated in the batch, bytes land in dirty
@@ -3337,6 +3352,11 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
             {
                 return status;
             }
+            // Either reservation can commit the preceding blocks.
+            if (!fs_->transaction_count_)
+            {
+                prefix.committed = done;
+            }
             auto allocation = fs_->allocate(false);
             if (!allocation)
             {
@@ -3399,6 +3419,10 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
         if (auto status = fs_->write_data_block(physical, buffer); !status)
         {
             return status;
+        }
+        if (accepted && fs_->durable() && prefix.committed == done && mapped.value() && position < old_size)
+        {
+            prefix.committed += end > old_size ? old_size - position : length;
         }
         if (!fs_->durable())
         {

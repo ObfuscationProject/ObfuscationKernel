@@ -202,9 +202,13 @@ when parking and before another slice. The settle pass revisits a
 shared default if the last eligible peer exits or masks the signal.
 A stop closes admission and removes queued claims. Active transfers settle the completed prefix
 before the stop report. A continued contender rejoins at the tail.
-Group retirement drops claims and references. While exec drains existing
-requests, fresh sibling calls park before acquiring a claim, even across
-thaws. The quiescer reopens admission on drain completion or cancellation.
+Group retirement drops claims and references. While exec drains admitted
+requests, fresh sibling calls park with their decoded call and retained
+description or truncation target. They stay outside the ownership queue
+and exec skips them on every retry. The quiescer reopens admission on
+drain completion or cancellation. A provider that arms a wait before
+moving any bytes also releases the claims. On wake the saved call
+rechecks admission and reacquires its claims before retrying the provider.
 Shutdown counts a published word per slot through final reference release
 or transfer to a range waiter. Detailed wait accounting runs only after
 admission closes and runtime steps have drained.
