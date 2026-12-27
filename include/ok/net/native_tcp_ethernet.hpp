@@ -204,6 +204,11 @@ public:
             add(submitted_);
             return true;
         };
+        // Reserve control slots for due solicitations before queuing RX replies.
+        if (auto timed = nic->tick(now, false); !timed)
+        {
+            return retire(tcp, waits, timed);
+        }
         const usize receive_budget = pass.device ? budget : 0;
         usize frames = 0;
         for (; frames < receive_budget; ++frames)
@@ -303,9 +308,9 @@ public:
             }
         }
         // A timely conflict can still be behind the last frame in this batch.
-        if (auto timed = nic->tick(now, pass.device && frames < budget); !timed)
+        if (pass.device && frames < budget)
         {
-            return retire(tcp, waits, timed);
+            nic->finish_receive();
         }
         backlog_ = (pass.device && frames == budget) || nic->dad_needs_rx();
         if (auto drained = tcp.drain_closes(); !drained)

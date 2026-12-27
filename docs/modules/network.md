@@ -22,7 +22,9 @@ Layers:
   The DAD interval starts at the first clock sample after the driver
   accepts the solicitation. After one second, promotion waits for a
   device pass to drain RX. An idle or budget-limited pass requests
-  another device pass. A full control queue retries on a later tick.
+  another device pass. Due solicitations get control slots before RX
+  replies. ARP and IPv6 neighbour probes share the remaining slots.
+  A full control queue defers probes without spending an attempt.
   Administrative down discards queued controls and invalidates tentative
   probes. Detection restarts on up. An address that failed DAD cannot
   receive unicast traffic.

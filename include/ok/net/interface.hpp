@@ -709,16 +709,7 @@ public:
                         a.dad_deadline = deadline(now_, dad_retransmit_ms);
                         continue;
                     }
-                    if (!receive_drained)
-                    {
-                        dad_needs_rx_ = true;
-                        continue;
-                    }
-                    a.state = now_ >= a.preferred_until ? Ipv6AddressState::deprecated : Ipv6AddressState::preferred;
-                    if (wire::link_local(a.address))
-                    {
-                        solicit_deadline_ = now_;
-                    }
+                    dad_needs_rx_ = true;
                     continue;
                 }
                 auto built = wire::build_neighbor_solicitation(
@@ -735,23 +726,13 @@ public:
                 }
             }
         }
-        if (config_.ipv6 && solicitations_ < router_solicitations && now_ >= solicit_deadline_ && !router_seen_)
+        if (receive_drained)
         {
-            auto from = source(wire::all_routers);
-            if (from)
-            {
-                auto built =
-                    wire::build_router_solicitation(std::span{scratch_}.subspan(14), from.value(), config_.mac);
-                if (built)
-                {
-                    static_cast<void>(send(built.value()));
-                }
-                ++solicitations_;
-                solicit_deadline_ = deadline(now_, router_solicitation_interval_ms);
-            }
+            finish_receive();
         }
-        std::array<Solicitation<wire::Ipv4>, 4> arp{};
-        auto due4 = arp_.tick(now_, arp);
+        solicit_router();
+        std::array<Solicitation<wire::Ipv4>, control_capacity> arp{};
+        auto due4 = arp_.tick(now_, std::span{arp}.first(control_capacity - control_count_));
         if (!due4)
         {
             return due4.status();
@@ -760,8 +741,8 @@ public:
         {
             solicit(arp[i]);
         }
-        std::array<Solicitation<wire::Ipv6>, 4> nd{};
-        auto due6 = nd_.tick(now_, nd);
+        std::array<Solicitation<wire::Ipv6>, control_capacity> nd{};
+        auto due6 = nd_.tick(now_, std::span{nd}.first(control_capacity - control_count_));
         if (!due6)
         {
             return due6.status();
@@ -771,6 +752,30 @@ public:
             solicit(nd[i]);
         }
         return Status::success();
+    }
+
+    // Only promotion needs proof that no conflict is waiting in RX.
+    void finish_receive()
+    {
+        if (!dad_needs_rx_)
+        {
+            return;
+        }
+        dad_needs_rx_ = false;
+        for (auto& a : addresses_)
+        {
+            if (!a.used || a.state != Ipv6AddressState::tentative || !a.dad_sent || a.dad_clock_pending
+                || now_ < a.dad_deadline)
+            {
+                continue;
+            }
+            a.state = now_ >= a.preferred_until ? Ipv6AddressState::deprecated : Ipv6AddressState::preferred;
+            if (wire::link_local(a.address))
+            {
+                solicit_deadline_ = now_;
+                solicit_router();
+            }
+        }
     }
 
     [[nodiscard]] std::optional<u64> next_deadline() const
@@ -1524,6 +1529,25 @@ private:
         {
             add(stats_.icmp_errors);
             static_cast<void>(send(built.value()));
+        }
+    }
+
+    void solicit_router()
+    {
+        if (config_.ipv6 && solicitations_ < router_solicitations && now_ >= solicit_deadline_ && !router_seen_)
+        {
+            auto from = source(wire::all_routers);
+            if (from)
+            {
+                auto built =
+                    wire::build_router_solicitation(std::span{scratch_}.subspan(14), from.value(), config_.mac);
+                if (built && control_count_ < control_capacity)
+                {
+                    static_cast<void>(send(built.value()));
+                    ++solicitations_;
+                    solicit_deadline_ = deadline(now_, router_solicitation_interval_ms);
+                }
+            }
         }
     }
 

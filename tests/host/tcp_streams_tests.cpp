@@ -1019,6 +1019,29 @@ void ethernet_unsent_ack()
     CHECK(f.scheduler.close_descriptor(f.process().resources(), fd));
 }
 
+void solicitation_under_load()
+{
+    auto owner = fixture();
+    auto& f = *owner;
+    Device device;
+    const wire::Ipv4 target{192, 0, 2, 8};
+    CHECK(f.nic.ping<wire::Ipv4Family>(target, 1, 1, {}));
+    for (u32 i = 0; i < 3; ++i)
+    {
+        device.sent = 0;
+        for (usize j = 0; j < f.nic.control_capacity; ++j)
+        {
+            device.push(arp_request());
+        }
+        CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, i * 1000));
+        CHECK(device.sent == f.nic.control_capacity);
+        auto eth = wire::ethernet(device.outgoing[0].view());
+        CHECK(eth && eth.value().type == wire::ethertype_arp);
+        auto request = wire::arp(eth.value().payload);
+        CHECK(request && request.value().operation == 1 && request.value().target_ip == target);
+    }
+}
+
 void dad_receive_backlog()
 {
     auto owner = std::make_unique<Fixture>(true);
@@ -1392,6 +1415,7 @@ int main()
     ethernet_reply_fairness();
     ethernet_missing_route();
     ethernet_unsent_ack();
+    solicitation_under_load();
     dad_receive_backlog();
     ethernet_ack_batch();
     ethernet_integration();
