@@ -1287,6 +1287,22 @@ extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
     }
 }
 
+extern "C" [[noreturn]] void ok_x86_fatal_trap(uptr vector, uptr pc, uptr error)
+{
+    console("OK_NATIVE_KERNEL_FAULT vector=");
+    console_hex(vector);
+    console(" pc=");
+    console_hex(pc);
+    console(" error=");
+    console_hex(error);
+    console("\n");
+    outb(0xf4, 0x11);
+    for (;;)
+    {
+        asm volatile("cli; hlt" : : : "memory");
+    }
+}
+
 // Interrupts the kernel takes in its explicit waits, on any CPU: the tick,
 // device lines routed here, the local timer and IPIs. A secondary CPU's local
 // timer ends its interrupt wait, as an IPI does (receive_ipi()).
@@ -1311,18 +1327,7 @@ extern "C" void ok_x86_execution_kernel_trap(const SavedTrap* saved)
         }
         return;
     }
-    console("OK_NATIVE_KERNEL_FAULT vector=");
-    console_hex(saved->vector);
-    console(" pc=");
-    console_hex(saved->pc);
-    console(" error=");
-    console_hex(saved->error);
-    console("\n");
-    outb(0xf4, 0x11);
-    for (;;)
-    {
-        asm volatile("cli; hlt" : : : "memory");
-    }
+    ok_x86_fatal_trap(vector, saved->pc, saved->error);
 }
 
 } // namespace ok::arch::execution

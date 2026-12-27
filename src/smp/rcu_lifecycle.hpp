@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/smp.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/rcu.hpp"
 
@@ -20,9 +21,23 @@ inline void retire_participant(CpuRecord& record)
     }
 }
 
+[[nodiscard]] inline bool claim_secondary(CpuRecord& record, CpuId cpu)
+{
+    while (record.state.load(std::memory_order_acquire) == static_cast<u8>(CpuState::starting))
+    {
+        arch::ArchOperations::spin_pause();
+    }
+    if (!change_state(record, CpuState::admitted, CpuState::joining))
+    {
+        return false;
+    }
+    arch::smp::setup_local(cpu);
+    return true;
+}
+
 [[nodiscard]] inline bool admit_secondary(CpuRecord& record, CpuId cpu, u64 hardware)
 {
-    if (!change_state(record, CpuState::starting, CpuState::joining))
+    if (!claim_secondary(record, cpu))
     {
         return false;
     }
@@ -41,15 +56,43 @@ inline void retire_participant(CpuRecord& record)
     return true;
 }
 
-// Only a CPU still in starting can be reset remotely. Once joining, it
-// might hold the coordinator lock.
+// Once joining, the target might hold the coordinator lock.
 inline CpuState finish_start(CpuRecord& record)
 {
-    if (change_state(record, CpuState::starting, CpuState::offline))
+    if (change_state(record, CpuState::starting, CpuState::offline)
+        || change_state(record, CpuState::admitted, CpuState::offline))
     {
         return CpuState::offline;
     }
     change_state(record, CpuState::joining, CpuState::halted);
     return static_cast<CpuState>(record.state.load(std::memory_order_acquire));
 }
+
+inline bool finish_admission(CpuId cpu)
+{
+    auto& record = cpu_record(cpu);
+    const auto state = finish_start(record);
+    if (state == CpuState::offline)
+    {
+        arch::smp::abandon(cpu, record.hardware_id);
+    }
+    return state == CpuState::online;
+}
+
+inline Status launch_secondary(CpuId cpu)
+{
+    auto& record = cpu_record(cpu);
+    record.state.store(static_cast<u8>(CpuState::starting), std::memory_order_release);
+    auto status = arch::smp::start(cpu, record.hardware_id, record.stack_lower, record.stack_top);
+    if (status)
+    {
+        record.state.store(static_cast<u8>(CpuState::admitted), std::memory_order_release);
+    }
+    else
+    {
+        finish_admission(cpu);
+    }
+    return status;
+}
+
 } // namespace ok::smp::detail

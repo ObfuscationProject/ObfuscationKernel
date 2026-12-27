@@ -250,17 +250,6 @@ bool start_answered(CpuId cpu)
     return state == CpuState::online || state == CpuState::halted;
 }
 
-bool finish_admission(CpuId cpu)
-{
-    auto& record = cpu_record(cpu);
-    const auto state = detail::finish_start(record);
-    if (state == CpuState::offline)
-    {
-        arch::smp::abandon(cpu, record.hardware_id);
-    }
-    return state == CpuState::online;
-}
-
 // The CPU leaving, at a loop pass outside user code (stop_secondary_cpu),
 // while its requester holds the hotplug turn. It takes no kernel lock
 // (WP7b): its runtime hook touches only this CPU's slot and records, and the
@@ -469,15 +458,13 @@ Status start_secondary_cpus(Kernel& kernel)
         }
         record.stack_lower = stack.value().address;
         record.stack_top = stack.value().address + secondary_stack_pages * arch::execution::page_size;
-        set_state(logical, CpuState::starting);
-        if (auto status = arch::smp::start(logical, cpu.hardware_id, record.stack_lower, record.stack_top); !status)
+#if defined(OK_ARCH_SMP_START)
+        if (!detail::launch_secondary(logical))
         {
-            set_state(logical, CpuState::offline);
             continue;
         }
-#if defined(OK_ARCH_SMP_START)
         wait_for([&] { return start_answered(logical); }, start_timeout_ns);
-        if (finish_admission(logical))
+        if (detail::finish_admission(logical))
         {
             started_mask |= u32{1} << logical;
         }
@@ -623,15 +610,13 @@ Status restart_secondary_cpu([[maybe_unused]] Kernel& kernel, [[maybe_unused]] C
     // Same stack, same start path; the counters stay cumulative.
     record.ipi_pending.store(0, std::memory_order_relaxed);
     record.reported_id.store(~uptr{0}, std::memory_order_relaxed);
-    set_state(cpu, CpuState::starting);
-    if (auto status = arch::smp::start(cpu, record.hardware_id, record.stack_lower, record.stack_top); !status)
+    if (auto status = detail::launch_secondary(cpu); !status)
     {
-        set_state(cpu, CpuState::offline);
         const auto reason = arch::smp::start_failure(cpu);
         return failed(reason.empty() ? std::string_view{"start-error"} : reason, status);
     }
     wait_unlocked([&] { return start_answered(cpu); }, start_timeout_ns);
-    if (!finish_admission(cpu))
+    if (!detail::finish_admission(cpu))
     {
         if (state_of(cpu) == CpuState::halted)
         {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hosted RCU model with real ranked locks and simulated CPUs. No AP or trap runs."""
+"""Hosted RCU model with real ranked locks and simulated CPUs. No AP startup or hardware trap delivery."""
 import argparse
 import os
 import shlex
@@ -17,6 +17,11 @@ def check_entry(root):
             if not found:
                 raise RuntimeError(f"{source}: missing or out-of-order {step}")
 
+    ordered("x86_64/smp.cpp", "void follow_tsc_sync(", "CpuState::starting", "channel.answer.store(",
+            "ok::arch::smp::follow_tsc_sync(cpu)", "ok_smp_secondary_main(cpu)")
+    ordered("x86_64/smp.cpp", "Status start(", "send_icr(hardware_id, delivery_init_assert)",
+            "send_icr(hardware_id, delivery_init_deassert)", "delay_ns(10'000'000)",
+            "execution::x86::prepare_cpu(", "send_icr(hardware_id, delivery_startup")
     ordered("x86_64/execution.S", "ok_x86_syscall_entry:", "swapgs", "%gs:CPU_USER_RSP")
     ordered("x86_64/execution.S", "ok_x86_trap_common:", "swapgs", "ok_x86_trap_user:",
             "%gs:CPU_ACTIVE_FRAME", "call ok_x86_execution_trap")
@@ -58,7 +63,7 @@ def check_link(root, out, cxx, flags):
         hooks = {"image": ["detail::rcu_enter", "detail::rcu_resume"],
                  "boot": ["detail::rcu_enter", "detail::rcu_resume"],
                  "sdk": ["rcu_guard_enter", "rcu_guard_valid", "rcu_guard_leave"],
-                 "module": ["detail::rcu_check", "detail::rcu_checkpoint"]}
+                 "module": ["detail::rcu_check", "detail::rcu_checkpoint", "rcu_guard_enter", "rcu_guard_leave"]}
         for hook in hooks[name]:
             symbol = f"ok::smp::{hook}("
             if " U " + symbol not in symbols or " T " + symbol not in core:
@@ -75,7 +80,7 @@ def check_link(root, out, cxx, flags):
                     "-Wl,--gc-sections", "-o", out / "link"], check=True)
     subprocess.run([out / "link"], check=True, timeout=30)
     subprocess.run([*common, "-DOK_KERNEL_FREESTANDING", root / "tests/host/rcu_trap_tests.cpp",
-                    "-Wl,--gc-sections", "-o", out / "traps"], check=True)
+                    root / "src/arch/x86_64/execution.S", "-no-pie", "-Wl,--gc-sections", "-o", out / "traps"], check=True)
     subprocess.run([out / "traps"], check=True, timeout=10)
 
 

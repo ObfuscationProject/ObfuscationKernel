@@ -163,17 +163,24 @@ type check. `unload(name)` is refused (`busy`) while:
 
 An absent `exit` returns `denied`. The module can drain callbacks during
 `exit`. If that call fails the module stays live and can still submit.
-Successful exit and failed initialization close the slot's RCU generation
-under the coordinator lock. An earlier submission is visible to cleanup.
-A later submission cannot reach the FIFO, even after slot reuse with a
-different generation.
+Successful exit and failed initialization close the slot generation for
+task and queue creation, timers, delayed work and RCU callbacks. A producer
+that passed admission counts until it finishes publishing. Cleanup checks
+for producers, registered tasks (including workers), armed or running
+timers and queued, ready or executing RCU callbacks before any destructor.
+Admission stays closed through destruction.
 
-An armed or running timer or a queued, ready or executing RCU callback
-makes the module `defunct` before destructors run. Its objects, code and
-frames remain live. Exit must also withdraw devices. Cleanup checks timers
-and callbacks again after destructors, along with memory, mappings and file
-ownership, before releasing dependency references and frames. A defunct
-entry retains its name and storage.
+Cleanup withdraws every unreferenced device even when the module must stay
+resident. A referenced device keeps its name until the last release. Exit
+must still withdraw devices itself. Leftover devices at successful exit,
+references or outstanding execution make the module `defunct` without
+running destructors. Its name, objects, image and dependencies remain.
+After destruction the loader checks memory, mappings and file ownership
+before releasing dependencies and frames.
+
+Module loads and device publications share one nonzero 32-bit generation
+sequence. A failed placement can consume a generation. Once the last is
+issued, further allocations return `overflow` without reusing an identity.
 
 All calls are serialized under the kernel lock. Module code may run on any
 CPU once its device is acquired.

@@ -394,6 +394,20 @@ public:
         return Status::success();
     }
 
+    // Workers and sleeping tasks can still reach module objects.
+    [[nodiscard]] bool owns_tasks(u8 owner) const
+    {
+        TaskGuard guard(tasks_lock_);
+        for (const auto* task : registry_)
+        {
+            if (task && task->owner == owner)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Whether `task` is a task of this kernel (any state but free).
     [[nodiscard]] bool known(const KernelTask* task) const
     {

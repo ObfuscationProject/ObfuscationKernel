@@ -90,7 +90,7 @@ has them all.
 | 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity, CPU residency, user time and reaped child totals |
 | 53 | `module_wait` | A (word lock) | per object | A module wait queue, completion or mutex |
 | 54 | `deadline` | A | 1 | Indexed deadline heap and its earliest mirror |
-| 55 | `module_tasks` | A | 1 | Kernel task states, the task registry and the task run queue |
+| 55 | `module_tasks` | A | 2 | Kernel task states, registry and run queue. A separate lock covers work queues and module submission counts. |
 | 56 | `run_queue` | A | per CPU | Queue ring, closed flag, count mirror |
 | 57 | `module_timers` | A | 1 | Native module one-shot timers (a deadline-ordered list) |
 | 58 | `ipi` | A | | Reserved |

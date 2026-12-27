@@ -177,8 +177,9 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     usize max_active
 );
 Status native_module_workqueue_destroy(const NativeModuleContext& context, ModuleWorkQueue* queue);
-// False when the item was pending already.
+// False when the item was pending already or admission is closed.
 bool native_module_queue_work(ModuleWorkQueue* queue, WorkItem& item);
+// Delayed work and its queue must belong to the same module.
 bool native_module_queue_delayed_work(
     const NativeModuleContext& context,
     ModuleWorkQueue* queue,
@@ -202,7 +203,7 @@ Result<bool> native_module_cancel_delayed_work_sync(DelayedWork& work);
 
 // Row 9: one-shot timers and sleeps. `deadline_ns` is absolute monotonic
 // time (arch::monotonic_nanoseconds); callbacks run on CPU 0 within a tick
-// of it, in atomic context. True when the timer was armed before.
+// of it, in atomic context. True on re-arm. Closed owners leave it unchanged.
 bool native_module_timer_arm(const NativeModuleContext& context, KernelTimer& timer, u64 deadline_ns);
 // True when it was armed and will not run now; _sync also waits for a
 // running callback.

@@ -76,6 +76,7 @@ struct Backend
         {
             case CpuState::stopping:
             case CpuState::starting:
+            case CpuState::admitted:
             case CpuState::joining:
             case CpuState::boot:
                 return hotplug::Refusal::busy;
@@ -251,7 +252,8 @@ void refusals()
     model.shutdown = true;
     CHECK(service->submit(backend, 0, request(3, false, 41, 2)).result == -hotplug::errno_busy);
     model.shutdown = false;
-    for (const auto state : {CpuState::stopping, CpuState::starting, CpuState::boot})
+    for (const auto state :
+         {CpuState::stopping, CpuState::starting, CpuState::admitted, CpuState::joining, CpuState::boot})
     {
         model.state[3] = state;
         CHECK(service->submit(backend, 0, request(3, true, 41, 3)).result == -hotplug::errno_busy);
@@ -267,7 +269,7 @@ void refusals()
         service->submit(backend, hotplug::record_capacity, request(3, true, 41, 5)).result == -hotplug::errno_invalid
     );
     const auto statistics = service->statistics();
-    CHECK(statistics.busy == 5 && statistics.failures == 1 && statistics.requests == 6);
+    CHECK(statistics.busy == 7 && statistics.failures == 1 && statistics.requests == 8);
 }
 
 // The service maps the CPU state first, then the Status.

@@ -6,16 +6,17 @@ using namespace ok;
 using namespace ok::smp;
 
 #if defined(OK_NATIVE_MODULE_BUILD)
-void module_reader(void (*inspect)())
+void module_reader(void (*inspect)(), const char* site)
 {
+    rcu_checkpoint(site);
+    RcuReadGuard guard(site);
     native_module_rcu_read_lock();
-    if (rcu_check(RcuCheck::block, __func__))
+    if (rcu_check(RcuCheck::block, site))
     {
         __builtin_trap();
     }
-    rcu_checkpoint();
-    inspect();
     native_module_rcu_read_unlock();
+    inspect();
 }
 #elif defined(OK_TEST_BOOT_CLIENT)
 bool boot_idle(void (*inspect)())

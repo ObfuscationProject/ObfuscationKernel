@@ -666,27 +666,31 @@ Status NativeModuleLoader::place(std::span<const std::byte> image, Record& entry
 // consumer are withdrawn; anything still reaching its memory makes it defunct.
 Status NativeModuleLoader::discard(Record& entry, usize slot, bool run_fini)
 {
-    sched::set_rcu_owner_generation(slot, 0);
+    const bool left_devices = entry.state == NativeModuleState::exiting && entry.devices != 0;
+    entry.state = NativeModuleState::exiting;
+    sched::set_task_owner_generation(slot, 0);
+    for (auto& device : devices_)
+    {
+        if (device.generation != 0 && device.owner == slot && !device.references)
+        {
+            device = {};
+            --entry.devices;
+        }
+    }
+    if (entry.devices || left_devices)
+    {
+        entry.state = NativeModuleState::defunct;
+        return Status::busy(
+            entry.devices ? "native module device is still referenced" : "native module exit left published devices"
+        );
+    }
     if (!sched::kernel_tasks_clean(slot))
     {
         entry.state = NativeModuleState::defunct;
         console("OK_MODULE_REFUSED reason=callbacks module=");
         console(entry.name.view());
         console("\n");
-        return Status::busy("native module callbacks still own live objects");
-    }
-    for (auto& device : devices_)
-    {
-        if (device.generation != 0 && device.owner == slot)
-        {
-            if (device.references != 0)
-            {
-                entry.state = NativeModuleState::defunct;
-                return Status::busy("native module device is still referenced");
-            }
-            device = {};
-            --entry.devices;
-        }
+        return Status::busy("native module tasks or callbacks still own live objects");
     }
     if (entry.base != 0 && interrupt_handlers_within(entry.base, entry.bytes) != 0)
     {
@@ -713,15 +717,6 @@ Status NativeModuleLoader::discard(Record& entry, usize slot, bool run_fini)
         console(entry.name.view());
         console("\n");
         return Status::busy("native module left kernel memory allocated");
-    }
-    // An armed timer or a pending RCU callback would run its code.
-    if (!sched::kernel_tasks_clean(slot))
-    {
-        entry.state = NativeModuleState::defunct;
-        console("OK_MODULE_REFUSED reason=callbacks module=");
-        console(entry.name.view());
-        console("\n");
-        return Status::busy("native module left a timer armed or an RCU callback pending");
     }
     // A live kernel mapping may still be reached through its code.
     if (mappings_.bound() && !mappings_.clean(slot))
@@ -753,6 +748,16 @@ Status NativeModuleLoader::discard(Record& entry, usize slot, bool run_fini)
     return Status::success();
 }
 
+Result<u32> NativeModuleLoader::allocate_generation()
+{
+    // Zero stays exhausted so a stale context can never match again.
+    if (!next_generation_)
+    {
+        return Status::overflow("native module generations exhausted");
+    }
+    return next_generation_++;
+}
+
 Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> image)
 {
     smp::check_bkl("module.load");
@@ -773,6 +778,11 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
     {
         return Status::overflow("native module table is full");
     }
+    const auto generation = allocate_generation();
+    if (!generation)
+    {
+        return generation.status();
+    }
     auto& entry = modules_[slot];
     entry = {};
     if (memory_.bound())
@@ -790,11 +800,7 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
         }
     }
     entry.state = NativeModuleState::initializing;
-    entry.generation = next_generation_++;
-    if (next_generation_ == 0)
-    {
-        next_generation_ = 1;
-    }
+    entry.generation = generation.value();
     if (auto status = place(image, entry, slot); !status)
     {
         if (entry.base != 0)
@@ -808,7 +814,7 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
         return status;
     }
     NativeModuleContext context{static_cast<u32>(slot), entry.generation};
-    sched::set_rcu_owner_generation(slot, entry.generation);
+    sched::set_task_owner_generation(slot, entry.generation);
     auto status = entry.init(context);
     if (!status)
     {
@@ -866,12 +872,6 @@ Status NativeModuleLoader::unload(std::string_view name)
         fs::kernel_module_files.end_unload(static_cast<u16>(slot));
         return status;
     }
-    if (entry->devices != 0)
-    {
-        sched::set_rcu_owner_generation(slot, 0);
-        entry->state = NativeModuleState::defunct;
-        return Status::busy("native module exit left published devices");
-    }
     return discard(*entry, slot, true);
 }
 
@@ -910,11 +910,12 @@ Status NativeModuleLoader::publish_device(
     {
         return Status::overflow("module device table is full");
     }
-    *free = Device{next_generation_++, context.slot, device_class, name, interface, object, 0};
-    if (next_generation_ == 0)
+    const auto generation = allocate_generation();
+    if (!generation)
     {
-        next_generation_ = 1;
+        return generation.status();
     }
+    *free = Device{generation.value(), context.slot, device_class, name, interface, object, 0};
     ++owner->devices;
     return Status::success();
 }
@@ -989,7 +990,13 @@ Status NativeModuleLoader::release_device(ModuleDeviceRef& reference)
         return Status::invalid_argument("device reference is stale");
     }
     --device.references;
-    --modules_[device.owner].references;
+    auto& owner = modules_[device.owner];
+    --owner.references;
+    if (!device.references && owner.state == NativeModuleState::defunct)
+    {
+        device = {};
+        --owner.devices;
+    }
     reference = {};
     return Status::success();
 }

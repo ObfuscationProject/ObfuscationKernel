@@ -444,8 +444,9 @@ queueing until a worker takes it; queueing a pending item does nothing.
 `flush_work` and `flush_workqueue` queue a barrier item and wait for it (an
 ordered queue) or wait until the item, or everything queued before, has
 run. `cancel_work_sync` removes a pending item or waits for a running one.
-Delayed work is a timer that queues the item. Destroying a queue drains it
-and stops its workers. Creation checks wait admission before allocating.
+Delayed work uses a timer to queue the item on a queue owned by the same
+module. Destroying a queue drains it and stops its workers. Creation checks
+wait admission before allocating.
 If construction fails, it unregisters never-started workers without waiting
 before freeing their stacks, records and queue.
 
@@ -464,16 +465,19 @@ context. A callback may requeue its head or free it. The loader counts
 queued, ready and executing callbacks. `native_module_rcu_barrier` waits
 for every callback submitted before its captured boundary to return.
 The module must stop producers and requeues before its last barrier.
-After a failed init or successful exit, the loader closes admission under
-the same lock that checks the slot generation and enqueues a callback.
-It checks pending, ready and running callbacks before destructors and
-checks again before releasing memory. A failed exit keeps admission open.
+Task and work queue creation, timer arms, delayed work and RCU submissions
+share a generation check under the work queue registry lock. Each submission
+counts until it finishes, including the interval before taking the timer
+or RCU lock. A failed exit keeps admission open. Failed initialization or
+successful exit closes it before checking for producers, tasks, timers
+and callbacks. Any of these keeps destructors from running. Cancellation
+and draining remain available during exit.
 
 ### Locks
 
 New ranks, all class A, never held across a switch: `module_rcu` (49),
 `module_workqueue` (51), `module_wait` (53, every wait queue, completion and
-mutex), `module_tasks` (55, task states and the ready queue) and
+mutex), `module_tasks` (55, task states, ready queue and module admission) and
 `module_timers` (57). A wake takes `module_wait` then `module_tasks`;
 callbacks run with no lock held; IPIs are sent after the locks are dropped.
 

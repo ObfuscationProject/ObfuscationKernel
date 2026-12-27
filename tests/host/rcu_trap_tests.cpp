@@ -1,19 +1,30 @@
-// Exercise the real classifier. Stop at the first raw diagnostic byte,
+// Exercise the real classifier. Stop after the raw diagnostic line,
 // before privileged I/O, with CPU identity deliberately unavailable.
 #include "../../src/arch/x86_64/execution.cpp"
 
 #include <cassert>
 #include <csetjmp>
 #include <cstdio>
+#include <cstring>
 
 using namespace ok;
 
 static std::jmp_buf fault;
 static bool resumed;
 
-extern "C" void ok_platform_console_write_char(char)
+static char line[128];
+static usize used;
+
+extern "C" void ok_platform_console_write_char(char ch)
 {
-    std::longjmp(fault, 1);
+    assert(used < sizeof(line) - 1);
+    line[used++] = ch;
+    if (ch == '\n')
+    {
+        line[used] = 0;
+        used = 0;
+        std::longjmp(fault, 1);
+    }
 }
 
 u32 arch::detail::NativeInstructions<arch::Architecture::x86_64>::cpu_index() noexcept
@@ -64,6 +75,27 @@ void check_fault(uptr vector)
     assert(!resumed);
 }
 
+// Enter the actual IST stubs with a synthetic PC and saved CS.
+void check_ist(uptr vector, uptr cs)
+{
+    if (!setjmp(fault))
+    {
+        asm volatile("pushq $0; pushq $0; pushq $2; pushq %0; pushq $0x1234; jmp *%1"
+                     :
+                     : "r"(cs), "r"(arch::execution::ok_x86_execution_vectors[vector])
+                     : "memory");
+        __builtin_unreachable();
+    }
+    char expected[sizeof(line)];
+    std::snprintf(
+        expected,
+        sizeof(expected),
+        "OK_NATIVE_KERNEL_FAULT vector=%016lx pc=0000000000001234 error=0000000000000000\n",
+        static_cast<unsigned long>(vector)
+    );
+    assert(!resumed && std::strcmp(line, expected) == 0);
+}
+
 int main()
 {
     for (uptr vector = 0; vector < 32; ++vector)
@@ -71,6 +103,11 @@ int main()
         check_fault(vector);
     }
     check_fault(512);
+    for (auto vector : {2, 18})
+    {
+        check_ist(vector, 0x23);
+        check_ist(vector, 8);
+    }
     arch::execution::SavedTrap saved{};
     saved.vector = 255;
     arch::execution::ok_x86_execution_kernel_trap(&saved);

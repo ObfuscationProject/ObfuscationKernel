@@ -215,6 +215,7 @@ private:
     [[nodiscard]] Record* find(std::string_view name);
     [[nodiscard]] const Record* find(std::string_view name) const;
     [[nodiscard]] Result<uptr> module_export(std::string_view symbol, usize& provider) const;
+    [[nodiscard]] Result<u32> allocate_generation();
     Status place(std::span<const std::byte> image, Record& entry, usize slot);
     Status discard(Record& entry, usize slot, bool run_fini);
     void release_memory(Record& entry);

@@ -1,5 +1,6 @@
 #include "../../src/arch/riscv_common/clint.hpp"
 #include "../../src/arch/tlb_tags.hpp"
+#include "../../src/smp/rcu_lifecycle.hpp"
 #include "device_pages_probe.hpp"
 #include "execution_table_pages.hpp"
 #include "ok/arch/execution.hpp"
@@ -264,6 +265,10 @@ u64 hart_one_memory_pass()
 extern "C" [[noreturn]] void ok_smp_secondary_main(smp::CpuId cpu)
 {
     auto& record = smp::cpu_record(cpu);
+    if (!ok::smp::detail::claim_secondary(record, cpu))
+    {
+        ok::arch::smp::park_self(cpu);
+    }
     hart_one_identity.store(smp::current_cpu() == cpu, std::memory_order_relaxed);
     record.reported_id.store(static_cast<uptr>(arch::smp::current_hardware_id()), std::memory_order_release);
     record.state.store(static_cast<u8>(smp::CpuState::online), std::memory_order_release);
@@ -555,8 +560,9 @@ extern "C" [[noreturn]] void kernel_main()
     auto& hart_one = smp::cpu_record(1);
     hart_one.hardware_id = 1;
     hart_one_space = second.value();
-    const auto stack_lower = reinterpret_cast<uptr>(hart_one_stack.data());
-    check(arch::smp::start(1, 1, stack_lower, stack_lower + hart_one_stack.size()).ok(), "hart start request");
+    hart_one.stack_lower = reinterpret_cast<uptr>(hart_one_stack.data());
+    hart_one.stack_top = hart_one.stack_lower + hart_one_stack.size();
+    check(smp::detail::launch_secondary(1).ok(), "hart start request");
     check(
         wait_for([&]
                  { return hart_one.state.load(std::memory_order_acquire) == static_cast<u8>(smp::CpuState::online); })

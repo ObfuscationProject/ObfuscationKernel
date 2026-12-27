@@ -171,7 +171,7 @@ struct RcuPlatform
 };
 
 constinit smp::RcuState<RcuPlatform> rcu_state{};
-constinit smp::BasicRcu<RcuPlatform, max_native_modules> rcu{rcu_state};
+constinit smp::BasicRcu<RcuPlatform> rcu{rcu_state};
 using KernelTasks = sched::BasicKernelTasks<sched::FifoTaskPolicy, Switch, Platform, decltype(rcu)>;
 constinit KernelTasks tasks_instance{rcu};
 
@@ -197,8 +197,50 @@ struct QueueAllocation
     std::array<WorkerArgument, sched::work_queue_max_active> workers{};
 };
 
-constinit smp::FineLock<smp::LockRank::module_tasks> queues_lock{};
+using RegistryLock = smp::FineLock<smp::LockRank::module_tasks>;
+constinit RegistryLock registry_lock{};
 constinit std::array<ModuleWorkQueue*, max_work_queues> queues{};
+
+struct TaskOwner
+{
+    u32 generation{};
+    usize submitting{};
+};
+
+constinit std::array<TaskOwner, max_native_modules> owners{};
+
+// Cover the gap between checking the generation and publishing to any queue.
+// Never hold the registry lock across allocation, enqueue or a wake.
+class Submission final : NonCopyable
+{
+public:
+    explicit Submission(const NativeModuleContext& context)
+    {
+        RegistryLock::Guard guard(registry_lock);
+        if (context.slot < owners.size() && context.generation && owners[context.slot].generation == context.generation)
+        {
+            owner_ = &owners[context.slot];
+            ++owner_->submitting;
+        }
+    }
+
+    ~Submission()
+    {
+        if (owner_)
+        {
+            RegistryLock::Guard guard(registry_lock);
+            --owner_->submitting;
+        }
+    }
+
+    explicit operator bool() const
+    {
+        return owner_ != nullptr;
+    }
+
+private:
+    TaskOwner* owner_{};
+};
 
 memory::ModuleMemory& services()
 {
@@ -286,28 +328,44 @@ int worker_entry(void* argument)
     {
         return false;
     }
-    smp::FineLock<smp::LockRank::module_tasks>::Guard guard(queues_lock);
+    RegistryLock::Guard guard(registry_lock);
     for (const auto* entry : queues)
     {
         if (entry == queue)
         {
-            return true;
+            return queue->owner < owners.size() && owners[queue->owner].generation != 0;
         }
     }
     return false;
 }
 } // namespace
 
+// Hosted models have no kernel image bounds.
+extern "C" char _kernel_start[] __attribute__((weak)), _kernel_file_end[] __attribute__((weak));
+
+static const char* diagnostic_site(const char* site, [[maybe_unused]] const char* fallback)
+{
+#if defined(OK_LOCK_DEBUG)
+    // A module may unload before a diagnostic or stall snapshot is printed.
+    const auto address = reinterpret_cast<uptr>(site);
+    if (address < reinterpret_cast<uptr>(_kernel_start) || address >= reinterpret_cast<uptr>(_kernel_file_end))
+    {
+        return fallback;
+    }
+#endif
+    return site;
+}
+
 namespace smp::detail
 {
 void rcu_checkpoint(const char* site)
 {
-    rcu_state.checkpoint(site);
+    rcu_state.checkpoint(diagnostic_site(site, __func__));
 }
 
 bool rcu_check(RcuCheck check, const char* site)
 {
-    return rcu_state.outside(check, site);
+    return rcu_state.outside(check, diagnostic_site(site, __func__));
 }
 
 bool rcu_enter(RcuMode mode, const char* site)
@@ -348,7 +406,7 @@ void smp::call_rcu(RcuHead& head, void (*function)(RcuHead*))
 
 smp::CpuId smp::rcu_guard_enter(const char* site)
 {
-    if (!rcu.read_lock(site))
+    if (!rcu.read_lock(diagnostic_site(site, __func__)))
     {
         __builtin_trap();
     }
@@ -428,15 +486,28 @@ bool kernel_tasks_pending()
     return tasks_instance.pending();
 }
 
-void set_rcu_owner_generation(usize slot, u32 generation)
+void set_task_owner_generation(usize slot, u32 generation)
 {
-    rcu.set_owner_generation(slot, generation);
+    RegistryLock::Guard guard(registry_lock);
+    if (slot >= owners.size() || (generation && (owners[slot].generation || owners[slot].submitting)))
+    {
+        __builtin_trap();
+    }
+    owners[slot].generation = generation;
 }
 
 bool kernel_tasks_clean(usize slot)
 {
+    {
+        RegistryLock::Guard guard(registry_lock);
+        if (slot >= owners.size() || owners[slot].submitting)
+        {
+            return false;
+        }
+    }
     const auto owner = static_cast<u8>(slot);
-    return tasks_instance.armed_timers(owner) == 0 && rcu.pending_callbacks(owner) == 0;
+    return !tasks_instance.owns_tasks(owner) && tasks_instance.armed_timers(owner) == 0
+           && rcu.pending_callbacks(owner) == 0;
 }
 
 KernelTaskStatistics kernel_task_statistics()
@@ -459,12 +530,12 @@ Result<KernelTask*> native_module_task_create(
     std::string_view name
 )
 {
-    auto slot = slot_of(context);
-    if (!slot)
+    const Submission submission(context);
+    if (!submission)
     {
-        return slot.status();
+        return Status::denied("module task admission is closed");
     }
-    return create_task(slot.value(), entry, argument, name);
+    return create_task(context.slot, entry, argument, name);
 }
 
 Status native_module_task_wake(KernelTask* task)
@@ -533,10 +604,10 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     {
         return Status::denied("cannot create a work queue in this context");
     }
-    auto slot = slot_of(context);
-    if (!slot)
+    const Submission submission(context);
+    if (!submission)
     {
-        return slot.status();
+        return Status::denied("module task admission is closed");
     }
     const usize workers = kind == WorkQueueKind::ordered ? 1 : max_active;
     if ((kind != WorkQueueKind::ordered && kind != WorkQueueKind::unbound) || workers == 0
@@ -544,7 +615,7 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     {
         return Status::invalid_argument("work queue kind or max_active is invalid");
     }
-    auto object = services().allocate(slot.value(), sizeof(QueueAllocation), memory::AllocationContext::kernel);
+    auto object = services().allocate(context.slot, sizeof(QueueAllocation), memory::AllocationContext::kernel);
     if (!object)
     {
         return object.status();
@@ -561,7 +632,7 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     for (; made < workers; ++made)
     {
         allocation->workers[made] = {&queue, made};
-        auto task = create_task(slot.value(), &worker_entry, &allocation->workers[made], name);
+        auto task = create_task(context.slot, &worker_entry, &allocation->workers[made], name);
         if (!task)
         {
             status = task.status();
@@ -572,7 +643,7 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     bool registered = false;
     if (status)
     {
-        smp::FineLock<smp::LockRank::module_tasks>::Guard guard(queues_lock);
+        RegistryLock::Guard guard(registry_lock);
         for (auto& entry : queues)
         {
             if (entry == nullptr)
@@ -589,7 +660,7 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     }
     if (status)
     {
-        status = tasks_instance.start_work_queue(queue, kind, {created.data(), workers}, static_cast<u8>(slot.value()));
+        status = tasks_instance.start_work_queue(queue, kind, {created.data(), workers}, static_cast<u8>(context.slot));
     }
     if (!status)
     {
@@ -603,7 +674,7 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
         }
         if (registered)
         {
-            smp::FineLock<smp::LockRank::module_tasks>::Guard guard(queues_lock);
+            RegistryLock::Guard guard(registry_lock);
             for (auto& entry : queues)
             {
                 if (entry == &queue)
@@ -612,7 +683,7 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
                 }
             }
         }
-        if (auto freed = services().free(slot.value(), object.value(), sizeof(QueueAllocation)); !freed)
+        if (auto freed = services().free(context.slot, object.value(), sizeof(QueueAllocation)); !freed)
         {
             return freed;
         }
@@ -644,7 +715,7 @@ Status native_module_workqueue_destroy(const NativeModuleContext& context, Modul
         }
     }
     {
-        smp::FineLock<smp::LockRank::module_tasks>::Guard guard(queues_lock);
+        RegistryLock::Guard guard(registry_lock);
         for (auto& entry : queues)
         {
             if (entry == queue)
@@ -669,12 +740,12 @@ bool native_module_queue_delayed_work(
     u64 delay_ns
 )
 {
-    auto slot = slot_of(context);
-    if (!slot || !known_queue(queue) || work.work.function == nullptr)
+    const Submission submission(context);
+    if (!submission || !known_queue(queue) || queue->owner != context.slot || work.work.function == nullptr)
     {
         return false;
     }
-    return tasks_instance.queue_delayed(*queue, work, delay_ns, static_cast<u8>(slot.value()));
+    return tasks_instance.queue_delayed(*queue, work, delay_ns, static_cast<u8>(context.slot));
 }
 
 bool native_module_mod_delayed_work(
@@ -684,12 +755,12 @@ bool native_module_mod_delayed_work(
     u64 delay_ns
 )
 {
-    auto slot = slot_of(context);
-    if (!slot || !known_queue(queue) || work.work.function == nullptr)
+    const Submission submission(context);
+    if (!submission || !known_queue(queue) || queue->owner != context.slot || work.work.function == nullptr)
     {
         return false;
     }
-    return tasks_instance.modify_delayed(*queue, work, delay_ns, static_cast<u8>(slot.value()));
+    return tasks_instance.modify_delayed(*queue, work, delay_ns, static_cast<u8>(context.slot));
 }
 
 Status native_module_flush_workqueue(ModuleWorkQueue* queue)
@@ -725,12 +796,12 @@ Result<bool> native_module_cancel_delayed_work_sync(DelayedWork& work)
 
 bool native_module_timer_arm(const NativeModuleContext& context, KernelTimer& timer, u64 deadline_ns)
 {
-    auto slot = slot_of(context);
-    if (!slot || timer.callback == nullptr)
+    const Submission submission(context);
+    if (!submission || timer.callback == nullptr)
     {
         return false;
     }
-    return tasks_instance.arm_timer(timer, deadline_ns, static_cast<u8>(slot.value()));
+    return tasks_instance.arm_timer(timer, deadline_ns, static_cast<u8>(context.slot));
 }
 
 bool native_module_timer_cancel(KernelTimer& timer)
@@ -829,12 +900,13 @@ Status native_module_synchronize_rcu()
 
 void native_module_call_rcu(const NativeModuleContext& context, RcuHead& head, void (*function)(RcuHead*))
 {
-    if (context.slot >= max_native_modules)
+    const Submission submission(context);
+    if (!submission)
     {
         rcu_state.violation(smp::RcuCheck::retire, "native_module_call_rcu");
         return;
     }
-    rcu.call_rcu(head, function, static_cast<u8>(context.slot), context.generation);
+    rcu.call_rcu(head, function, static_cast<u8>(context.slot));
 }
 
 Status native_module_rcu_barrier()

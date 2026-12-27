@@ -425,7 +425,7 @@ inline u32 quiesce_root(uptr root) noexcept
 } // namespace ok::smp
 
 // Architecture secondary entry calls this on the new CPU's own stack, with its
-// per-CPU registers, translation and interrupt controller interface set up.
+// per-CPU registers and translation set up.
 extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu);
 // The native runtime's work for a secondary CPU, once it serves user threads.
 // Returns false when there was nothing to run.

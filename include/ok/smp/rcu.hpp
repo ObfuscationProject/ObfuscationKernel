@@ -19,7 +19,7 @@ namespace ok::smp
 {
 using sched::RcuHead;
 
-template <RcuPolicy Platform, usize Owners = 0>
+template <RcuPolicy Platform>
 class BasicRcu final
 {
 public:
@@ -166,31 +166,11 @@ public:
         return true;
     }
 
-    // Admission and enqueue share the coordinator. Never consult a loader
-    // record that could already belong to a newer module.
-    void set_owner_generation(usize slot, u32 generation)
-    {
-        RcuGuard guard(rcu_lock_);
-        if (slot >= Owners || (generation && owner_generations_[slot]))
-        {
-            __builtin_trap();
-        }
-        owner_generations_[slot] = generation;
-    }
-
     // Queues `head` to run function(head) after the next full grace period.
-    void call_rcu(RcuHead& head, void (*function)(RcuHead*), u8 owner = 0xff, u32 generation = 0)
+    void call_rcu(RcuHead& head, void (*function)(RcuHead*), u8 owner = 0xff)
     {
         {
             RcuGuard guard(rcu_lock_);
-            if constexpr (Owners != 0)
-            {
-                if (owner != 0xff && (owner >= Owners || !generation || owner_generations_[owner] != generation))
-                {
-                    state.violation(RcuCheck::retire, "closed RCU owner");
-                    return;
-                }
-            }
             if (!function || head.target != 0)
             {
                 state.violation(RcuCheck::retire, "call_rcu");
@@ -485,7 +465,6 @@ private:
     }
 
     mutable Coordinator rcu_lock_{};
-    std::array<u32, Owners> owner_generations_{};
     bool executing_{false};
     u8 executing_owner_{0xff};
     std::array<u32, RcuState<Platform>::capacity> rcu_snapshot_{};

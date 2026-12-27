@@ -67,10 +67,11 @@ Choose one retirement path after dropping locks that conflict with it.
   then check `smp::rcu_barrier()`. It waits for the FIFO prefix captured on
   entry, including a callback executing on CPU 0. A later enqueue may still
   be pending. The module loader counts the executing owner through return.
-  After failed init or successful exit it closes the slot generation under
-  the enqueue lock. Pending, ready or executing callbacks prevent even
-  the first destructor from running. A late submission or an old generation
-  cannot enqueue after closure.
+  Failed init or successful exit closes the same generation for timers,
+  delayed work, tasks and RCU. A producer admitted before closure counts
+  through enqueue. These producers and pending, ready or executing callbacks
+  prevent the first destructor from running. Generation exhaustion refuses
+  new loads and device publications, so stale contexts cannot match again.
 
 Both waits check admission before requesting a period or capturing a prefix.
 Readers, atomic callbacks and secondary CPUs holding the BKL are refused.
@@ -158,16 +159,17 @@ native vector checks MPP before using the saved kernel stack and restores
 kernel `tp` before reinstalling `mtvec` or enabling interrupts. Both resume
 before IRQ dispatch, including masked idle wake. On x86_64 user entries
 swap GS before per-CPU access. Only maskable kernel IRQs resume RCU.
-Fatal kernel exceptions can interrupt either GS transition and use raw
-diagnostics without consulting GS. The common user wrapper also closes a
+NMI and machine check use fatal IST stubs at both privilege levels.
+They bypass thread capture and use raw diagnostics without consulting GS,
+including in either GS transition. The common user wrapper also closes a
 failed entry. Translation windows, TLB invalidations and page pins retain
 their own rules.
 
-CPU 0 participates permanently. A secondary validates identity and joins
-before acknowledging startup. A cancelled join must retire locally if it
-succeeded. A failed departure traps with the record halted. Scheduler
-removal and stop timeouts cannot retire another CPU. Restart preserves
-period and FIFO history.
+CPU 0 participates permanently. A secondary waits for explicit admission,
+then claims `joining`, validates identity and joins before acknowledging
+startup. A cancelled join must retire locally if it succeeded. A failed
+departure traps with the record halted. Scheduler removal and stop timeouts
+cannot retire another CPU. Restart preserves period and FIFO history.
 
 The seven UP profiles select one record, an UP lock and relaxed local
 pass loads and stores. Callbacks still require a safe boundary and a later
@@ -185,19 +187,22 @@ returns to the task loop.
 
 Lock-debug builds report block, switch, depth, context, retire, hotplug and
 barrier assertions on `OK_SMP_KERNEL_CHECKS`. `OK_SMP_RCU_SITE` names the
-CPU, first offending operation and outer reader when present. The module
-fixture verifies its intentional violations separately. A debug poll after
-100 ms and again after one second can emit `OK_RCU_STALL` with the period,
-elapsed time, CPU, depth, reader and last checkpoint. Timeouts never grant
-permission to reclaim.
+CPU, first offending operation and outer reader when present. Exported
+hooks replace sites outside the kernel image with permanent hook names
+before recording a reader, violation or checkpoint. This also keeps stall
+snapshots valid after unload. The module fixture verifies its intentional
+violations separately. A debug poll after 100 ms and again after one second
+can emit `OK_RCU_STALL` with the period, elapsed time, CPU, depth, reader
+and last checkpoint. Timeouts never grant permission to reclaim.
 
 `scripts/test_rcu.py` and `scripts/test_kernel_tasks.py` exercise hosted
 models with simulated CPUs, including real ranked locks in the concurrent
 builds. The RCU runner also inspects freestanding object imports, links
 separate boot, SDK and module callers against the hosted kernel service,
-checks assembly ordering and calls the x86 classifier with synthetic
-frames. Actual trap entry, idle wake, CPU parking and restart, the module
-fixture and the SMP grace period require guest qualification.
+checks x86 reset and assembly ordering and exercises the x86 classifier
+and fatal stubs with synthetic frames. Actual trap entry, idle wake, CPU
+parking and restart, the module fixture and the SMP grace period require
+guest qualification.
 
 ## What can keep its current ownership
 
