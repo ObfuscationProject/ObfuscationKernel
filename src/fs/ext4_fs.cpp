@@ -2247,6 +2247,8 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
             const auto bitmap = is_inode ? group_layout_[group].inode_bitmap : group_layout_[group].block_bitmap;
             // A synthesized bitmap has no checksum in the old descriptor.
             const ext4_detail::BitmapChecksum checksum(d, is_inode, desc_size_, metadata_csum_ && !uninitialized);
+            // This mount sealed a staged bitmap itself; only bytes from the disk are checked.
+            const bool staged = transaction_slot(bitmap) < transaction_count_;
             MetadataCache cache(nodes_[0].cache_, cache_memory_, cache_account_);
             if (auto status = cache.read(
                     {bitmap,
@@ -2255,11 +2257,14 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
                      checksum.expected},
                     1,
                     {buffer.data(), block_size_},
-                    failed_ || report_.frozen || checkpoint_.phase != Phase::idle
-                        || transaction_slot(bitmap) < transaction_count_,
+                    failed_ || report_.frozen || checkpoint_.phase != Phase::idle || staged,
                     [&] { return read_block(bitmap, buffer); },
                     [&]() -> Status
                     {
+                        if (staged)
+                        {
+                            return {};
+                        }
                         return checksum
                             .verify(csum_seed_, buffer.data(), (is_inode ? inodes_per_group_ : blocks_per_group_) / 8);
                     }
@@ -2403,6 +2408,8 @@ Status Ext4FileSystem::free_number(u32 number, bool is_inode, bool directory)
         const auto bitmap = is_inode ? group_layout_[group].inode_bitmap : group_layout_[group].block_bitmap;
         const ext4_detail::BitmapChecksum
             checksum(buffer.data() + descriptor_offset(group), is_inode, desc_size_, metadata_csum_);
+        // This mount sealed a staged bitmap itself; only bytes from the disk are checked.
+        const bool staged = transaction_slot(bitmap) < transaction_count_;
         MetadataCache cache(nodes_[0].cache_, cache_memory_, cache_account_);
         if (auto status = cache.read(
                 {bitmap,
@@ -2411,11 +2418,14 @@ Status Ext4FileSystem::free_number(u32 number, bool is_inode, bool directory)
                  checksum.expected},
                 1,
                 {buffer.data(), block_size_},
-                failed_ || report_.frozen || checkpoint_.phase != Phase::idle
-                    || transaction_slot(bitmap) < transaction_count_,
+                failed_ || report_.frozen || checkpoint_.phase != Phase::idle || staged,
                 [&] { return read_block(bitmap, buffer); },
                 [&]() -> Status
                 {
+                    if (staged)
+                    {
+                        return {};
+                    }
                     return checksum
                         .verify(csum_seed_, buffer.data(), (is_inode ? inodes_per_group_ : blocks_per_group_) / 8);
                 }
