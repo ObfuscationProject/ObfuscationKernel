@@ -239,7 +239,7 @@ public:
         {
             return status;
         }
-        if (epoch != epoch_ || pcm.size() != period_bytes)
+        if (pcm.size() != period_bytes)
         {
             return Status::invalid_argument();
         }
@@ -247,7 +247,7 @@ public:
         {
             return Status::broken_pipe();
         }
-        if (state_ != State::prepared && state_ != State::running)
+        if (epoch != epoch_ || (state_ != State::prepared && state_ != State::running))
         {
             return Status::invalid_argument();
         }

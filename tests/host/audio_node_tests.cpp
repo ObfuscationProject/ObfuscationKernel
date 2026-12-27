@@ -258,11 +258,15 @@ void contracts()
     assert(!a.poll() && status.completed_frames == periods * period_frames && !status.error && !d.last_discard);
     assert(!a.control(OK_AUDIO_IOC_PREPARE, lease));
     a.start(lease);
-    while (d.depth)
+    during_load = [&]
     {
-        assert(d.consume());
-    }
-    poll_device();
+        while (d.depth)
+        {
+            assert(d.consume());
+        }
+        assert(poll_device());
+    };
+    assert(a.write() == -OK_EPIPE);
     assert(a.poll() == (module_poll_err | module_poll_in) && a.write() == -OK_EPIPE);
     status = a.status(lease);
     assert(
@@ -271,8 +275,12 @@ void contracts()
     assert(a.poll() == module_poll_err);
     assert(!a.control(OK_AUDIO_IOC_PREPARE, lease));
     a.start(lease);
-    assert(d.post({d.tokens[d.head], 0, Outcome::underrun}));
-    poll_device();
+    during_load = [&]
+    {
+        assert(d.post({d.tokens[d.head], 0, Outcome::underrun}));
+        assert(poll_device() && !a.control(OK_AUDIO_IOC_PREPARE, lease));
+    };
+    assert(a.write() == -OK_EINVAL);
     assert(a.status(lease).underruns == 1 && !d.depth);
     assert(!a.control(OK_AUDIO_IOC_RELEASE, lease));
     auto fresh = a.acquire(1);

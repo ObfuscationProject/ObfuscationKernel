@@ -129,7 +129,9 @@ during a PCM copy prevents submission to a successor.
 
 Use nonblocking writes of one complete period. The module file dispatcher
 also applies this rule to each nonempty writev vector. A full queue or
-driver backpressure returns EAGAIN. XRUN returns EPIPE until recovery.
+driver backpressure returns EAGAIN. XRUN returns EPIPE until recovery,
+including when detected during the user copy. A period copied across
+recovery has a stale epoch and fails with EINVAL.
 No capture or mapped buffers are provided.
 
 Poll and epoll inspect the open description. POLLOUT indicates room during
