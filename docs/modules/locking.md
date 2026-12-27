@@ -316,7 +316,8 @@ So does every syscall whose `bkl_required` row is `unlocked`
    `configure_cpus` and `start_secondary_cpus`.
 2. **Modules and extensions.** Module load and unload, driver attach,
    and rebinding of the UDP, TCP and shared-memory services.
-   Delayed NIC IRQ binding can run under `net_service` instead.
+   Delayed NIC IRQ binding takes `net_service`. Delayed block and RNG
+   binding take the device's `block_request` gate.
    The native module loader (`NativeModuleLoader`: load, load by
    VFS path, unload, device publication, acquisition and release) checks it
    at every entry (`check_bkl("module.*")`); its code publication reaches
@@ -391,8 +392,9 @@ just before it admits secondary CPUs (`arm_bkl_checks`):
   above, the syscall origin and VFS stat continuation tables, and
   `syscall::Table::dispatch`.
 - `require_bkl(site)` is the same check in every build. `bind_platform_irq`
-  checks it unless this CPU owns `net_service`. Both paths take `irq_router`
-  to publish the handler. Binding never acquires the BKL inside the gate.
+  always checks it, even inside network service. `bind_network_irq` checks
+  `net_service` ownership. `bind_request_irq` checks the supplied request
+  gate. All paths take `irq_router` to publish the handler.
 - `check_owner_or_bkl(pid, tid, site)` marks a thread's lease-indexed
   records. The CPU that runs the thread may touch them without the lock;
   any other CPU needs it.

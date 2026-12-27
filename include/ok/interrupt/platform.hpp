@@ -2,6 +2,7 @@
 
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/sched/wait_registration.hpp"
+#include "ok/smp/gate.hpp"
 #include "ok/time/latency_histogram.hpp"
 
 namespace ok::interrupt
@@ -9,7 +10,7 @@ namespace ok::interrupt
 
 // Platform interrupt service over the profile's PlatformIrqChip. Top halves
 // arrive from the architecture trap paths of the CPU a line is routed to,
-// with interrupts disabled. Bottom halves run under the kernel lock on any CPU
+// with interrupts disabled. Bottom halves run with or without the kernel lock on any CPU
 // that drains: the boot CPU's kernel loop, a secondary CPU's runtime step and
 // a driver waiting inside a syscall. The boot CPU's loop consumes the event
 // sources and idles in idle_until_interrupt() when nothing is runnable. Every
@@ -38,9 +39,17 @@ Status start_platform_irqs();
 // True when this profile has a controller driver and can idle on interrupts.
 [[nodiscard]] bool platform_irqs_supported();
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
+// Delayed attachment under the NIC service gate or the device's request gate.
+Status bind_network_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
+Status bind_request_irq(
+    const smp::ServingGate<smp::LockRank::block_request>& gate,
+    IrqLine line,
+    IrqTrigger trigger,
+    IrqHandler handler,
+    void* context
+);
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
-// Runs pending bottom halves; the caller holds the kernel lock. Inside a
-// kernel section it runs nothing (and bind_platform_irq refuses).
+// Runs pending bottom halves on the calling CPU.
 usize drain_platform_irqs();
 // From a user-mode TrapKind::interrupt on boards whose trap path does not claim
 // the line itself (Malta): claims the controller's pending line and runs its

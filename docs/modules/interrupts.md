@@ -41,8 +41,10 @@ index/data register pair) under one
 handler runs. A drain claims a line's pending flag by atomic exchange, so one
 CPU at a time runs that line's handlers, and the line stays masked from its
 top half until they return. Driver attachment normally holds the kernel
-lock. The link poller can bind its NIC under the network service gate,
-with the router lock inside it. The boot loop, a secondary runtime pass
+lock and uses `bind_platform_irq`. For delayed attachment ObfuscationOS
+must use `bind_network_irq` under the network service gate for the NIC
+and `bind_request_irq` with the held device request gate for block and RNG.
+A nested entropy call gets the same checks as a direct one. The boot loop, a secondary runtime pass
 and a driver waiting inside a syscall can drain bottom halves without the
 kernel lock. The boot CPU alone consumes the event sources;
 a post made on another CPU that finds its source idle sends CPU 0 an IPI

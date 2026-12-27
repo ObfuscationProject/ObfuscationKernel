@@ -345,7 +345,8 @@ the runtime just before it admits secondary CPUs (`arm_bkl_checks`):
   scheduler entry points of process creation, fork, exec, exit and reap, the
   syscall origin and VFS stat continuation tables, and
   `syscall::Table::dispatch`. `require_bkl` is the same check in every build
-  (`bind_platform_irq` accepts the network service gate for delayed NIC attachment).
+  (`bind_platform_irq`). Delayed attachment uses the gate checks in
+  `bind_network_irq` and `bind_request_irq`.
 - `check_owner_or_bkl(pid, tid, site)` marks a thread's lease-indexed runtime
   records: the CPU that runs the thread touches them without the lock, any
   other CPU holds it.

@@ -222,6 +222,8 @@ namespace
 #endif
     OK_MODULE_EXPORT(interrupt::platform_irqs_started);
     OK_MODULE_EXPORT(interrupt::bind_platform_irq);
+    OK_MODULE_EXPORT(interrupt::bind_network_irq);
+    OK_MODULE_EXPORT(interrupt::bind_request_irq);
     OK_MODULE_EXPORT(interrupt::unbind_platform_irq);
     OK_MODULE_EXPORT(interrupt::drain_platform_irqs);
     OK_MODULE_EXPORT(interrupt::wait_for_interrupt);

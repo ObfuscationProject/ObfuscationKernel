@@ -505,19 +505,47 @@ bool platform_irqs_supported()
 #endif
 }
 
-Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context)
+namespace
 {
-    // The link poller can attach its NIC lazily under net_service.
-    // Taking the BKL here would invert that order.
-    if (!net::service_gate.owned_by_current_cpu())
-    {
-        static_cast<void>(smp::require_bkl("bind_platform_irq"));
-    }
+Status bind_line(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context)
+{
     if (!platform_irqs_started())
     {
         return Status::not_initialized("platform interrupts are not started");
     }
     return router.bind(line, trigger, handler, context, spread_target(line, ~u32{0}));
+}
+
+} // namespace
+
+Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context)
+{
+    static_cast<void>(smp::require_bkl("bind_platform_irq"));
+    return bind_line(line, trigger, handler, context);
+}
+
+Status bind_network_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context)
+{
+    if (!net::service_gate.owned_by_current_cpu())
+    {
+        return Status::denied("NIC attachment requires the network service gate");
+    }
+    return bind_line(line, trigger, handler, context);
+}
+
+Status bind_request_irq(
+    const smp::ServingGate<smp::LockRank::block_request>& gate,
+    IrqLine line,
+    IrqTrigger trigger,
+    IrqHandler handler,
+    void* context
+)
+{
+    if (!gate.owned_by_current_cpu())
+    {
+        return Status::denied("device attachment requires its request gate");
+    }
+    return bind_line(line, trigger, handler, context);
 }
 
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context)
