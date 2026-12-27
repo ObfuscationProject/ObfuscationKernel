@@ -109,7 +109,8 @@ the device that began it is lost, whatever other devices hold.
   focus; `FOCUS` is told before the press. When the window goes, the next one on
   top has it. A new window takes the focus with its first picture, unless the user
   pressed something after the program made it. In that case it opens right
-  behind. An explicitly minimized window stays minimized on first presentation.
+  behind, even when the first picture arrives on a hidden desktop.
+  An explicitly minimized window stays minimized on first presentation.
   Restoring it with `SET_WINDOW` puts its group behind the focused group.
 - **Asking for attention.** `ACT` needs the serial of the newest press, and that
   press must have gone to the same connection. So no program comes to the front,

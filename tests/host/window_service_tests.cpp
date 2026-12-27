@@ -2182,6 +2182,20 @@ void random_requests(u32 seed)
         CHECK(desk.done(current) && desk.only(desk.manager, OK_WINDOW_EVENT_LOCKED).size() == 1);
         desk.finish();
     }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        const auto first = desk.shown(desk.program, 100, 100);
+        const auto slow = desk.window(desk.other, toplevel(80, 40)).value();
+        const auto key = 30 + random() % 4;
+        desk.press(key);
+        desk.release(key);
+        CHECK(state.show_desktop(desk.manager, desk.greeter));
+        desk.draw(desk.other, slow, 80, 40);
+        CHECK(state.show_desktop(desk.manager, desk.desktop_number));
+        CHECK(state.focused()->number == first && desk.stacking(desk.desktop_number).back() == first);
+        desk.finish();
+    }
     Model model;
     auto& service = model.service;
     Connection manager;

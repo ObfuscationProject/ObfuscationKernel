@@ -2570,7 +2570,7 @@ void Service::appear(Window& toplevel)
     {
         return;
     }
-    if (!desktop.focus || desktop.number != shown_ || toplevel.born == desktop.input_serial)
+    if (!desktop.focus || toplevel.born == desktop.input_serial)
     {
         activate(toplevel);
     }
