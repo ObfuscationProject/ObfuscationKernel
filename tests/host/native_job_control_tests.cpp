@@ -708,6 +708,42 @@ void own_group_orphan(Kernel& kernel, bool child_member)
     release(kernel, q);
 }
 
+void many_orphan_groups(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    const auto parent = create(kernel);
+    std::array<u64, 48> members{};
+    for (usize i = 0; i < members.size(); ++i)
+    {
+        const auto pid = members[i] = fork(kernel, parent);
+        grouped(kernel, parent, pid);
+        if (i % 3 == 0)
+        {
+            handle(kernel, pid, 1);
+            CHECK(scheduler.stop_process(pid, 19));
+        }
+    }
+    raw_exit(kernel, parent, parent, 0, true);
+    for (usize i = 0; i < members.size(); ++i)
+    {
+        const auto pid = members[i];
+        expect(!job(kernel, pid).stopped && job(kernel, pid).continue_report == (i % 3 == 0));
+        expect(shared(pid).pending_mask().contains(1) == (i % 3 == 0));
+    }
+    CHECK(scheduler.stop_process(members.back(), 19));
+    native::OrphanGroups groups{scheduler};
+    expect(groups.take(members.back(), 0).size() == 1);
+    expect(groups.take(members.back(), 0).empty());
+    expect(groups.take(members.front(), 0).empty());
+    CHECK(scheduler.stop_process(members.front(), 19));
+    expect(groups.take(members.front(), 0).empty());
+    for (auto pid : members)
+    {
+        release(kernel, pid);
+    }
+    CHECK(scheduler.reap_process(parent));
+}
+
 // A reader that bypasses task returns without ever contending.
 template <class Read>
 void under_task(Kernel& kernel, u64 pid, Read&& read)
@@ -1425,6 +1461,7 @@ int main()
     orphan_pass(kernel, false);
     own_group_orphan(kernel, true);
     own_group_orphan(kernel, false);
+    many_orphan_groups(kernel);
     unpublished_indexes(kernel);
     task_locked_readers(kernel);
     proc_readers(kernel);

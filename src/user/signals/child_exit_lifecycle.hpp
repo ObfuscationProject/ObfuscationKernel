@@ -317,6 +317,41 @@ struct ChildExitLifecycle
         return Status::success();
     }
 
+    // During an orphan pass the task table keeps parent lists stable.
+    // Several continued siblings need the same link validation.
+    struct JobLinks
+    {
+        std::array<u8, sched::max_processes> counts{};
+        std::array<u32, sched::max_processes / 32> visited{};
+
+        bool unique(
+            sched::SchedulerState& scheduler,
+            const sched::ProcessControlBlock& parent,
+            const sched::ProcessControlBlock& child
+        )
+        {
+            const auto slot = parent.process_slot();
+            const auto bit = u32{1} << (slot % 32);
+            auto& word = visited[slot / 32];
+            if (!(word & bit))
+            {
+                word |= bit;
+                for (const auto id : parent.children())
+                {
+                    if (const auto* linked = scheduler.find(id); linked && linked->parent_pid() == parent.pid())
+                    {
+                        auto& n = counts[linked->process_slot()];
+                        if (n < 2)
+                        {
+                            ++n;
+                        }
+                    }
+                }
+            }
+            return counts[child.process_slot()] == 1;
+        }
+    };
+
     // CLD_STOPPED or CLD_CONTINUED (Linux do_notify_parent_cldstop). Lineage
     // and ownership are validated as prepare does. Only a Linux child of a
     // Linux parent notifies, and only when SIGCHLD is caught or blocked by the
@@ -329,7 +364,8 @@ struct ChildExitLifecycle
         sched::ChildExitStatus status,
         Lookup&& lookup,
         RealBlocked&& real_blocked,
-        Notification& notification
+        Notification& notification,
+        JobLinks* checked = nullptr
     )
     {
         notification = Notification::skipped;
@@ -363,9 +399,16 @@ struct ChildExitLifecycle
             return Status::fault("private child job state lineage");
         }
         usize links = 0;
-        for (const auto id : parent->children())
+        if (checked)
         {
-            links += id == pid;
+            links = checked->unique(scheduler, *parent, *child);
+        }
+        else
+        {
+            for (const auto id : parent->children())
+            {
+                links += id == pid;
+            }
         }
         const auto* thread = scheduler.find_thread(child->parent_pid(), owner->lineage.parent_tid);
         if (links != 1 || !thread || !scheduler.live_native_tid(*parent, thread->tid))

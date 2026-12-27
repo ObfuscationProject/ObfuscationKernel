@@ -181,7 +181,12 @@ bool jobctl_owe(const PrivateSignalActions& state, u32 signal)
 
 // CLD_STOPPED/CLD_CONTINUED to a Linux parent; `status` carries the signal in
 // the child's numbering. The child-key wakes already came from the overlay.
-void jobctl_notify_parent(Kernel& kernel, const sched::ProcessControlBlock& child, sched::ChildExitStatus status)
+void jobctl_notify_parent(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& child,
+    sched::ChildExitStatus status,
+    PrivateChildExit::JobLinks* links = nullptr
+)
 {
     const auto* parent = kernel.scheduler().find(child.parent_pid());
     if (!parent || parent->resources().personality != Personality::linux)
@@ -203,7 +208,8 @@ void jobctl_notify_parent(Kernel& kernel, const sched::ProcessControlBlock& chil
             translated,
             private_signal_find,
             [](const sched::ThreadControlBlock& thread) { return signal_waits.real_blocked(thread); },
-            notification
+            notification,
+            links
         );
         !result)
     {
@@ -376,7 +382,126 @@ JobSignalOutcome jobctl_enqueue(
                : JobSignalOutcome::invalid;
 }
 
-// Linux kill_orphaned_pgrp at exit, after the exit's own terminal hangups.
+// Slot order within each group also determines signal order. Group IDs
+// can outlive their leaders, so they cannot be indexed by leader slot.
+class OrphanGroups
+{
+public:
+    explicit OrphanGroups(sched::SchedulerState& scheduler)
+        : scheduler_(scheduler)
+    {
+        bool stopped = false;
+        for (const auto& process : scheduler_.processes())
+        {
+            order_[count_++] = process.process_slot();
+            stopped |= process.job_control().stopped;
+        }
+        if (!stopped)
+        {
+            count_ = 0;
+            return;
+        }
+        // Stable radix passes over the four bytes of a task ID.
+        std::array<u16, sched::max_processes> scratch;
+        auto* from = order_.data();
+        auto* to = scratch.data();
+        for (unsigned shift = 0; shift < 32; shift += 8)
+        {
+            std::array<u16, 256> offsets{};
+            const auto digit = [&](u16 index) { return static_cast<u8>(process(index).process_group_id() >> shift); };
+            for (usize i = 0; i < count_; ++i)
+            {
+                ++offsets[digit(from[i])];
+            }
+            u16 start = 0;
+            for (auto& offset : offsets)
+            {
+                const auto size = offset;
+                offset = start;
+                start += size;
+            }
+            for (usize i = 0; i < count_; ++i)
+            {
+                to[offsets[digit(from[i])]++] = from[i];
+            }
+            auto* previous = from;
+            from = to;
+            to = previous;
+        }
+    }
+
+    bool empty() const
+    {
+        return !count_;
+    }
+
+    const sched::ProcessControlBlock& process(u16 slot) const
+    {
+        return scheduler_.slot_process(slot * sched::max_threads_per_process);
+    }
+
+    // Visit even a rejected group's members at most once.
+    std::span<const u16> take(sched::ProcessId group, sched::ProcessId ignored)
+    {
+        usize first = 0, last = count_;
+        while (first < last)
+        {
+            const auto middle = first + (last - first) / 2;
+            if (process(order_[middle]).process_group_id() < group)
+            {
+                first = middle + 1;
+            }
+            else
+            {
+                last = middle;
+            }
+        }
+        if (first == count_ || process(order_[first]).process_group_id() != group)
+        {
+            return {};
+        }
+        const auto bit = u32{1} << (first % 32);
+        auto& word = seen_[first / 32];
+        if (word & bit)
+        {
+            return {};
+        }
+        word |= bit;
+        bool stopped = false;
+        for (; last < count_; ++last)
+        {
+            const auto& member = process(order_[last]);
+            if (member.process_group_id() != group)
+            {
+                break;
+            }
+            stopped |= member.job_control().stopped;
+            if (member.pid() == ignored || member.departed() || member.parent_pid() == sched::user_init_pid)
+            {
+                continue;
+            }
+            const auto* parent = scheduler_.find(member.parent_pid());
+            if (parent && parent->process_group_id() != group && parent->session_id() == member.session_id())
+            {
+                return {};
+            }
+        }
+        if (!stopped)
+        {
+            return {};
+        }
+        return {order_.data() + first, last - first};
+    }
+
+private:
+    sched::SchedulerState& scheduler_;
+    std::array<u16, sched::max_processes> order_;
+    std::array<u32, sched::max_processes / 32> seen_{};
+    usize count_{};
+};
+
+// Terminal hangups precede the orphan signals. Signal generation posts
+// exits for a later pick, so the slot snapshot lasts through both sends.
 void jobctl_orphan_pass(
     Kernel& kernel,
     sched::ProcessId pid,
@@ -384,53 +509,49 @@ void jobctl_orphan_pass(
     const PrivateChildExit::Adoption& adoption
 )
 {
+    const SignalHold signals;
     auto& scheduler = kernel.scheduler();
-    if (!scheduler.stopped_processes())
-    {
-        return;
-    }
+    const TaskTableHold table{scheduler.task_table_lock(), true};
     const auto* exited = scheduler.find(pid);
     if (!exited)
     {
         return;
     }
     const auto group = exited->process_group_id(), session = exited->session_id();
-    std::array<u32, sched::max_process_children + 1> groups;
-    usize count{};
+    const auto* parent = scheduler.find(parent_pid);
+    const bool own = parent && parent->process_group_id() != group && parent->session_id() == session;
+    if (!own && adoption.live_children.empty())
+    {
+        return;
+    }
+    OrphanGroups groups{scheduler};
+    if (groups.empty())
+    {
+        return;
+    }
+    PrivateChildExit::JobLinks links;
     const auto consider = [&](sched::ProcessId candidate, sched::ProcessId ignored)
     {
-        for (usize i = 0; i < count; ++i)
+        const auto members = groups.take(candidate, ignored);
+        for (auto signal : {job::native.hup, job::native.cont})
         {
-            if (groups[i] == candidate)
+            for (auto slot : members)
             {
-                return;
+                static_cast<void>(send_kernel_process_signal(kernel, groups.process(slot).pid(), signal, &links));
             }
         }
-        if (count < groups.size() && scheduler.process_group_orphaned(candidate, ignored)
-            && scheduler.process_group_has_stopped(candidate))
-        {
-            groups[count++] = candidate;
-        }
     };
-    // The exiting process's own group, while its parent held it.
-    if (const auto* parent = scheduler.find(parent_pid);
-        parent && parent->process_group_id() != group && parent->session_id() == session)
+    if (own)
     {
         consider(group, pid);
     }
-    // Each adopted child whose group the exiting process held.
     for (const auto id : adoption.live_children)
     {
         if (const auto* child = scheduler.find(id);
-            child && !jobctl_completed(*child) && child->process_group_id() != group && child->session_id() == session)
+            child && !child->departed() && child->process_group_id() != group && child->session_id() == session)
         {
             consider(child->process_group_id(), 0);
         }
-    }
-    for (usize i = 0; i < count; ++i)
-    {
-        static_cast<void>(send_kernel_group_signal(kernel, groups[i], job::native.hup));
-        static_cast<void>(send_kernel_group_signal(kernel, groups[i], job::native.cont));
     }
 }
 } // namespace
@@ -587,7 +708,12 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
             settle_slots.set(recipient.process_slot(), true);
             if (scheduler.continue_process(pid))
             {
-                jobctl_notify_parent(kernel, recipient, sched::ChildExitStatus::continued(numbering.cont));
+                jobctl_notify_parent(
+                    kernel,
+                    recipient,
+                    sched::ChildExitStatus::continued(numbering.cont),
+                    request.links
+                );
                 // A native fatal default decided while stopped applies now.
                 if (state->deferred_fatal)
                 {
@@ -874,7 +1000,12 @@ bool private_jobctl_admit_blocked(
            || job::stop_family(numbering, value) || private_wait_interruptible(kernel, recipient, target, wait);
 }
 
-KernelSignalSend send_kernel_process_signal(Kernel& kernel, sched::ProcessId pid, u32 signal)
+KernelSignalSend send_kernel_process_signal(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    u32 signal,
+    PrivateChildExit::JobLinks* links
+)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     auto* recipient = kernel.scheduler().find(pid);
@@ -888,7 +1019,7 @@ KernelSignalSend send_kernel_process_signal(Kernel& kernel, sched::ProcessId pid
     {
         return KernelSignalSend::ignored;
     }
-    switch (private_generate_signal(kernel, *recipient, {{translated, 128, 0, 0}, 0, false, true, false}))
+    switch (private_generate_signal(kernel, *recipient, {{translated, 128, 0, 0}, 0, false, true, false, links}))
     {
         case JobSignalOutcome::accepted:
             return KernelSignalSend::sent;

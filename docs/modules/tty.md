@@ -641,6 +641,11 @@ in Linux.
 | A process exit orphans a group with stopped members | SIGHUP then SIGCONT to that group, after any terminal hangup signals | landed (S3) |
 | Window size change | SIGWINCH to the foreground group | landed (S4 console, S5 PTY) |
 
+When a stop exists, the exit pass groups visible slots by process group
+once. It checks each affected group once, including rejected groups.
+A qualifying group receives HUP in slot order and then CONT in slot
+order. Continued siblings share a single check of their parent's links.
+
 Terminal and orphan signals are kernel-originated (SI_KERNEL, code 128). They
 bypass permission checks and are translated per recipient. The kernel sender
 API (`send_kernel_process_signal`, `send_kernel_group_signal`, native numbers)

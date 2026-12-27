@@ -2306,6 +2306,7 @@ struct JobSignalRequest
     bool directed{};         // Only `named` may take the signal (tkill, tgkill, SIGEV_THREAD_ID).
     bool kernel{};           // A caught signal no thread can take now is retried, not refused.
     bool replay{};           // Owed retry: the CONT/stop side effects already ran.
+    PrivateChildExit::JobLinks* links{};
 };
 
 JobSignalOutcome private_generate_signal(
@@ -2369,7 +2370,12 @@ enum class KernelSignalSend : u8
     departed,
     owed
 };
-KernelSignalSend send_kernel_process_signal(Kernel& kernel, sched::ProcessId pid, u32 signal);
+KernelSignalSend send_kernel_process_signal(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    u32 signal,
+    PrivateChildExit::JobLinks* links = nullptr
+);
 
 struct KernelGroupSignal
 {
