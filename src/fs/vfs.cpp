@@ -3545,6 +3545,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     std::string_view segment;
     while (next_segment(pending.view(), cursor, segment))
     {
+        smp::rcu_checkpoint();
         if (!current.node)
         {
             return Status::not_directory("path component has no node");

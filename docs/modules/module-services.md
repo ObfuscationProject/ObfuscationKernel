@@ -366,8 +366,8 @@ yields or exits:
   preemption. A stack canary at the stack's bottom is checked at every
   switch.
 - One task CPU in K1. Tasks run on CPU 0 (`interrupt::event_consumer`),
-  from its kernel loop with the kernel lock released, after the bottom
-  halves (`run_kernel_tasks`). The task CPU is a constant of the template
+  after the bottom halves (`run_kernel_tasks`). Boot and forced BKL
+  dispatch can run the loop under the kernel lock. The task CPU is a constant of the template
   (`task_cpu`); a runner per CPU is later work that changes no caller. Wakes may come from any CPU (a bottom half, another
   task, a timer) and are SMP-safe: a wake from another CPU sends CPU 0 an
   IPI, which ends its idle wait.
@@ -380,8 +380,8 @@ yields or exits:
 
 The run policy is a concept as well (`TaskRunPolicy`: push, pop, empty);
 the kernel instantiates `BasicKernelTasks<FifoTaskPolicy, arch switch,
-kernel clock>` and the hosted model its own clock and switch. There is no
-virtual interface.
+kernel clock, shared RCU domain>` and the hosted model its own clock, switch
+and domain. There is no virtual interface.
 
 ### Contexts that may wait
 
@@ -389,8 +389,14 @@ virtual interface.
 | --- | --- |
 | A kernel task | blocks: the task switches back to the loop and a wake makes it ready again |
 | CPU 0 outside a task (module `init`, the debug test points, a module call under the kernel lock) | drives: it runs CPU 0's due timers, ready tasks and RCU work until the condition holds or the timeout passes |
-| Another CPU outside a task | spins: it serves its own interrupts and re-checks, without running tasks (they belong to CPU 0) |
+| Another CPU outside a task, without the BKL | Serves its own interrupts and rechecks while CPU 0 runs tasks |
+| A secondary holding the BKL, an RCU reader or a lock-debug class A holder | Returns `denied` before trying to wait |
 | A timer or RCU callback, or code inside a driven step | refused (`denied`): atomic context |
+
+Use `native_module_may_wait()` to choose an unlocked path. A secondary
+holding the BKL could prevent CPU 0 from reaching the dispatcher. The
+service leaves the caller's lock in place. A nonblocking try can still
+succeed.
 
 Driving keeps `init` able to wait for a work item, a firmware load or a
 grace period, as Linux probe code does. The driver must hold no spin lock
@@ -438,37 +444,40 @@ queueing until a worker takes it; queueing a pending item does nothing.
 `flush_work` and `flush_workqueue` queue a barrier item and wait for it (an
 ordered queue) or wait until the item, or everything queued before, has
 run. `cancel_work_sync` removes a pending item or waits for a running one.
-Delayed work is a timer that queues the item. Destroying a queue drains it
-and stops its workers.
+Delayed work uses a timer to queue the item on a queue owned by the same
+module. Destroying a queue drains it and stops its workers. Creation checks
+wait admission before allocating.
+If construction fails, it unregisters never-started workers without waiting
+before freeing their stacks, records and queue.
 
 ### RCU
 
-Read-side sections are non-preemptible and may not block: `rcu_read_lock`
-only counts a per-CPU nesting depth (a block inside a section is refused
-and counted). A grace period ends when every online CPU passed a quiescent
-state after it started:
+The module exports use the [kernel RCU domain](rcu.md). Read locks nest
+on one CPU. A failed void lock acquisition traps, including on overflow.
+A block or yield in a reader is refused and counted.
+`native_module_synchronize_rcu` waits for a full period. A request made
+during a period needs the next one. User and idle intervals can cover
+several periods, and a leaving CPU participates through its final report.
 
-- each CPU counts passes through its loop (CPU 0 also counts every task
-  switch and every driver step); a CPU is quiescent there because no module
-  code is running;
-- a CPU in an idle wait is in an extended quiescent state (a flag set
-  before the halt and cleared after it, with a full fence on both sides);
-- a CPU outside the online mask is ignored.
-
-The grace-period state (`module_rcu` lock) keeps the completed count, the
-requested count and, for the period in progress, a snapshot of every CPU's
-pass count and idle flag. Any CPU may poll it; CPU 0 polls from its loop and
-from drivers. `synchronize_rcu` waits on a completion that a callback of
-the next full period completes; `call_rcu` queues a callback for after the
-next full period, run by CPU 0 in atomic context; `rcu_barrier` waits until
-every callback queued before it has run. The hosted model races reader
-threads against updaters that free what readers might still hold.
+`native_module_call_rcu` validates the module context and tags the head
+with the owner's slot. CPU 0 runs callbacks in FIFO order in atomic
+context. A callback may requeue its head or free it. The loader counts
+queued, ready and executing callbacks. `native_module_rcu_barrier` waits
+for every callback submitted before its captured boundary to return.
+The module must stop producers and requeues before its last barrier.
+Task and work queue creation, timer arms, delayed work and RCU submissions
+share a generation check under the work queue registry lock. Each submission
+counts until it finishes, including the interval before taking the timer
+or RCU lock. A failed exit keeps admission open. Failed initialization or
+successful exit closes it before checking for producers, tasks, timers
+and callbacks. Any of these keeps destructors from running. Cancellation
+and draining remain available during exit.
 
 ### Locks
 
 New ranks, all class A, never held across a switch: `module_rcu` (49),
 `module_workqueue` (51), `module_wait` (53, every wait queue, completion and
-mutex), `module_tasks` (55, task states and the ready queue) and
+mutex), `module_tasks` (55, task states, ready queue and module admission) and
 `module_timers` (57). A wake takes `module_wait` then `module_tasks`;
 callbacks run with no lock held; IPIs are sent after the locks are dropped.
 

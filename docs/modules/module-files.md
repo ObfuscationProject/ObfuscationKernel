@@ -169,7 +169,9 @@ kernel lock on the paths a process uses (`locking.md`):
   lock, no class B gate. The module serializes itself with its own mutexes
   and spin locks (rows 10 and 11). A handler that is reached under the BKL
   anyway (a continuation, the `smp_unlocked=n` arm) works the same way; the
-  module must not assume either.
+  module must not assume either. A secondary holding the BKL cannot wait
+  for CPU 0 to dispatch work. Check `native_module_may_wait()` and defer
+  blocking work to an unlocked context when the check fails.
 - **`module_files`** (rank 45, class A, one lock) guards the three tables:
   slot allocation, generations, reference counts, region and node state.
   It is a leaf: no other lock is taken inside it, no module code runs under
@@ -181,7 +183,7 @@ kernel lock on the paths a process uses (`locking.md`):
   device filesystem, so the table must have one layout in both.
 - **Release** runs from the unlocked phase of `release_description` (no
   scheduler lock held), which may be a free close, a locked close or process
-  teardown under the BKL. `release` may wait (a DRM release takes mutexes).
+  teardown under the BKL. The same wait restrictions apply to `release`.
 - **Waits.** A read asks the module first. When a blocking read gets
   `-EAGAIN`, it links the caller's wait on the file's channel
   (`ThreadWaitReason::device_read`, key `0x4d46 << 48 | generation << 16 |

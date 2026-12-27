@@ -1186,6 +1186,10 @@ bool SchedulerState::steal_eligible(ThreadHandle handle, smp::CpuId victim, smp:
 
 std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
 {
+    if (!smp::rcu_check(smp::RcuCheck::transition, __func__))
+    {
+        return std::nullopt;
+    }
     if (shutdown_admission_closed_ || cpu >= smp::max_cpus || !cpu_online(cpu) || cpu_slots_[cpu].occupied())
     {
         return std::nullopt;
@@ -1386,6 +1390,7 @@ bool SchedulerState::resume_current(smp::CpuId cpu)
 
 void SchedulerState::settle_park(smp::CpuId cpu, WaitClass wait_class, bool probe)
 {
+    smp::require_outside_reader(smp::RcuCheck::transition, __func__);
     if (cpu >= smp::max_cpus)
     {
         return;
@@ -1643,6 +1648,7 @@ void SchedulerState::forget_queued_locked(ProcessSlot& slot, ThreadControlBlock&
 
 void SchedulerState::vacate_cpu_slot(usize cpu)
 {
+    smp::require_outside_reader(smp::RcuCheck::transition, __func__);
     auto& current = cpu_slots_[cpu];
     auto* process = current.process;
     auto* thread = current.thread;
@@ -3505,6 +3511,10 @@ ThreadControlBlock* SchedulerState::current_thread()
 
 Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason, u64 key, WaitClass initial)
 {
+    if (!smp::rcu_check(smp::RcuCheck::block, __func__))
+    {
+        return Status::denied("a reader cannot arm a scheduler wait");
+    }
     // The CPU's own thread arms under its task lock; no kernel lock is needed.
     if (shutdown_admission_closed_)
     {

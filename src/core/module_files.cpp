@@ -283,7 +283,10 @@ Status native_module_unmap_mapping_range(const NativeModuleContext& context, voi
     {
         return Status::invalid_argument("unmap_mapping_range needs an object");
     }
-    static_cast<void>(smp::check_class_wait("unmap_mapping_range under a spin lock"));
+    if (!smp::check_class_wait("unmap_mapping_range under a spin lock"))
+    {
+        return Status::denied("cannot wait in this context");
+    }
     // Without the native runtime no process maps anything.
     if (&user::native::zap_module_mappings == nullptr)
     {

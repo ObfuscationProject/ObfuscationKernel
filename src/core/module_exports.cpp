@@ -146,6 +146,11 @@ namespace
     OK_MODULE_EXPORT(native_module_mutex_lock);
     OK_MODULE_EXPORT(native_module_mutex_trylock);
     OK_MODULE_EXPORT(native_module_mutex_unlock);
+    OK_MODULE_EXPORT(smp::rcu_check);
+    OK_MODULE_EXPORT(smp::rcu_checkpoint);
+    OK_MODULE_EXPORT(smp::rcu_guard_enter);
+    OK_MODULE_EXPORT(smp::rcu_guard_valid);
+    OK_MODULE_EXPORT(smp::rcu_guard_leave);
     OK_MODULE_EXPORT(native_module_rcu_read_lock);
     OK_MODULE_EXPORT(native_module_rcu_read_unlock);
     OK_MODULE_EXPORT(native_module_synchronize_rcu);

@@ -384,17 +384,11 @@ void check_gate_debug()
             const auto classes = smp::check_cpus[11].counts[static_cast<usize>(smp::KernelCheck::class_rule)].load();
             smp::RankedSpinLock<smp::LockRank::task> task;
             task.lock();
-            expect(provider.enter().ok(), "a free gate refused under a task lock");
-            expect(
-                reports == 1 && last.kind == smp::LockViolationKind::order && last.held == smp::LockRank::task
-                    && last.wanted == smp::LockRank::fs_provider,
-                "a gate below a held rank not reported"
-            );
+            expect(!provider.enter() && !provider.held(), "a gate admitted a task lock holder");
             expect(
                 smp::check_cpus[11].counts[static_cast<usize>(smp::KernelCheck::class_rule)].load() == classes + 1,
                 "a gate entered under a spin lock not counted as a class violation"
             );
-            provider.leave();
             task.unlock();
             reports = 0;
             provider.leave();

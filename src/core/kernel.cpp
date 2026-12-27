@@ -793,6 +793,7 @@ Status Kernel::transmit_datagram(std::span<const std::byte> frame)
 
 Status Kernel::poll_network()
 {
+    smp::rcu_checkpoint();
     // The link poller is network service work (net/service_gate.hpp): it runs
     // without the kernel lock once native userland started (WP7a).
     const net::ServiceScope net_service;

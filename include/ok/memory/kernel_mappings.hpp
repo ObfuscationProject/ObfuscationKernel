@@ -529,6 +529,11 @@ Status KernelMappings::purge(bool wait)
         {
             return Status::success();
         }
+        if (!smp::check_class_wait("kernel mapping shootdown"))
+        {
+            return Status::denied("cannot wait for a shootdown in this context");
+        }
+        smp::rcu_checkpoint();
         B::kick(pending);
         if (B::now_ns() > deadline)
         {

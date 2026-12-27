@@ -6,6 +6,16 @@ the order. `docs/modules/smp.md` covers the CPU side (bring-up, IPIs,
 interrupts, hotplug). `docs/qualification/SMP_SCALING_WP*.md` records how
 each package of `feat/smp-scaling` moved its state under these locks.
 
+[RCU readers](rcu.md) borrow immutable objects on one CPU. No serving
+acquisition, user copy, wait or switch may occur inside a reader. The
+rank-49 coordinator lock is absent from reader entry, exit and checkpoints.
+Blocking gates and faultable user accesses refuse a reader before touching
+protected state. The mm, signal and network scopes borrow an existing hold
+only on its owning CPU. Otherwise they must acquire or trap. Infallible
+blocking lock, quiescence and switch paths trap on reader misuse. Try
+operations remain available. Lock-debug builds also refuse class A holders
+at wait admission, including RCU synchronization and barriers.
+
 ## Classes
 
 Every ranked lock is an `ok::smp::LockRank` (`include/ok/smp/lock.hpp`). A CPU
@@ -76,13 +86,13 @@ has them all.
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
 | 47 | `file_io::lock` | A | 1 | Sleeping position and writer owners, wait registration and removal |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
-| 49 | `module_rcu` | A | 1 | Native modules' RCU grace-period state and callback lists (`module-services.md`) |
+| 49 | `module_rcu` | A | 1 | Kernel and module [RCU](rcu.md) membership, grace periods and callback lists |
 | 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
 | 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity, CPU residency, user time and reaped child totals |
 | 53 | `module_wait` | A (word lock) | per object | A module wait queue, completion or mutex |
 | 54 | `deadline` | A | 1 | Indexed deadline heap and its earliest mirror |
-| 55 | `module_tasks` | A | 1 | Kernel task states, the task registry and the task run queue |
+| 55 | `module_tasks` | A | 2 | Kernel task states, registry and run queue. A separate lock covers work queues and module submission counts. |
 | 56 | `run_queue` | A | per CPU | Queue ring, closed flag, count mirror |
 | 57 | `module_timers` | A | 1 | Native module one-shot timers (a deadline-ordered list) |
 | 58 | `ipi` | A | | Reserved |

@@ -187,7 +187,7 @@ def main():
             if name not in hashes:freeze(root/name,name)
         prefix=(a.toolchain_dir.resolve() if a.toolchain_dir else root/'toolchains')/cfg['triple']/'bin'/cfg['triple'];tools={n:Path(str(prefix)+'-'+n) for n in ['gcc','g++','ld','objcopy']}
         if subprocess.check_output([str(tools['gcc']),'-dumpmachine'],text=True).strip()!=cfg['triple'] or subprocess.check_output([str(tools['gcc']),'-dumpfullversion'],text=True).strip()!=cfg['compiler']['version']:raise ValueError('compiler identity mismatch')
-        window=windows.get(arch,(0,0));defines=cfg['defines']+[f'OK_PROBE_ARCH={arch}',f'OK_PROBE_PROTOCOL={protocols[arch]}',f'OK_PROBE_WINDOW_START={window[0]}ULL',f'OK_PROBE_WINDOW_END={window[1]}ULL']
+        window=windows.get(arch,(0,0));defines=cfg['defines']+['OK_ISOLATED_EXECUTION_PROBE', f'OK_PROBE_ARCH={arch}',f'OK_PROBE_PROTOCOL={protocols[arch]}',f'OK_PROBE_WINDOW_START={window[0]}ULL',f'OK_PROBE_WINDOW_END={window[1]}ULL']
         if a.header_only:defines+=['OK_PROBE_HEADER_ONLY']
         commands=[]
         def run(cmd,log):

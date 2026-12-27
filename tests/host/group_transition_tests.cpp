@@ -10,7 +10,9 @@
 #include "../../src/user/runtime/step_lock.hpp"
 #include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/kernel_lock.hpp"
+#include "ok/smp/rcu.hpp"
 #include "race_coverage.hpp"
+#include "rcu_trap.hpp"
 
 #include <array>
 #include <atomic>
@@ -185,6 +187,40 @@ struct ModelHost
 };
 
 static_assert(QuiesceHost<ModelHost>);
+
+#if defined(OK_LOCK_DEBUG)
+void reader_discipline()
+{
+    Fixture f;
+    const auto pid = f.process();
+    f.run(0, pid, pid);
+    const auto sibling = f.add_thread(pid);
+    f.run(1, pid, sibling);
+
+    struct Host : ModelHost
+    {
+        Scheduler* scheduler{};
+
+        void serve()
+        {
+            smp::ScopedHostedCpu other(1);
+            scheduler->put_prev(1);
+        }
+    } host;
+
+    host.scheduler = &f.scheduler;
+    smp::RcuReadGuard outer, inner;
+    CHECK(f.scheduler.register_current_wait(ThreadWaitReason::pipe_read, 1).status().code() == StatusCode::denied);
+    expect_trap([&] { wait_group_quiesced(f.scheduler, pid, pid, host); });
+    expect_trap([&] { f.scheduler.settle_park(0, WaitClass::none, false); });
+    expect_trap([&] { f.scheduler.put_prev(0); });
+    CHECK(!f.scheduler.pick(0));
+    const auto local = smp::rcu_diagnostics(0);
+    CHECK(local.counts[static_cast<usize>(smp::RcuCheck::block)] == 1);
+    CHECK(local.counts[static_cast<usize>(smp::RcuCheck::transition)] == 1);
+    CHECK(std::string_view(local.first_site) == "register_current_wait");
+}
+#endif
 
 Scheduler* frozen_scheduler{};
 
@@ -1260,6 +1296,12 @@ void stop_continue_versus_wake()
 // those, for repeating one under a pinned or loaded host.
 int main(int argc, char** argv)
 {
+#if defined(OK_LOCK_DEBUG)
+    if (argc < 2)
+    {
+        reader_discipline();
+    }
+#endif
     constexpr std::array<std::pair<std::string_view, void (*)()>, 8> models{{
         {"exec_quiesces_user_siblings", exec_quiesces_user_siblings},
         {"exec_quiesces_free_siblings", exec_quiesces_free_siblings},

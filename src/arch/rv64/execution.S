@@ -345,6 +345,9 @@ ok_rv64_native_trap:
     ld t0, 352(sp)
     csrw fcsr, t0
 6:
+    # Restore kernel identity before reinstalling the kernel vector.
+    ld gp, 104(sp)
+    ld tp, 112(sp)
     ld t0, 136(sp)
     csrw mtvec, t0
     ld t0, 144(sp)
@@ -372,9 +375,6 @@ ok_rv64_native_trap:
     ld s9, 80(sp)
     ld s10, 88(sp)
     ld s11, 96(sp)
-    ld gp, 104(sp)
-    ld tp, 112(sp)
-    # Restore kernel GP/TP before an already-pending kernel IRQ can run.
     ld t0, 128(sp)
     csrw mie, t0
     ld t0, 120(sp)

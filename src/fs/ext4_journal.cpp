@@ -462,6 +462,7 @@ Status Ext4FileSystem::recover_journal()
         Block block{}, payload{};
         while (scanned < ring)
         {
+            smp::rcu_checkpoint();
             if (auto status = journal_read(position, block); !status)
             {
                 return status;
@@ -557,6 +558,7 @@ Status Ext4FileSystem::recover_journal()
         Block block{};
         for (u32 index = 0; index < committed;)
         {
+            smp::rcu_checkpoint();
             if (auto status = journal_read(position, block); !status)
             {
                 return status;
@@ -999,6 +1001,7 @@ Status Ext4FileSystem::journal_commit(SyncTicket* ticket, bool quiesce)
     usize live = 0;
     for (usize index = 0; index < transaction_count_; ++index)
     {
+        smp::rcu_checkpoint();
         if (transaction_blocks_[index] == ~u32{0})
         {
             continue;
@@ -1076,6 +1079,7 @@ Status Ext4FileSystem::journal_commit(SyncTicket* ticket, bool quiesce)
     u32 position = journal_.head;
     for (usize d = 0; d < descriptors; ++d)
     {
+        smp::rcu_checkpoint();
         const usize first = d * per, last = first + per < count ? first + per : count;
         block = {};
         put_be32(block.data(), jbd2_magic);

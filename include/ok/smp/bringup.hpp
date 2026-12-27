@@ -245,6 +245,7 @@ inline void local_tick() noexcept
 // that space.
 inline void begin_user(uptr root) noexcept
 {
+    require_outside_reader(RcuCheck::transition, "begin_user");
     auto& record = cpu_record(current_cpu());
     record.user_root.store(root, std::memory_order_relaxed);
     record.user_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -346,7 +347,7 @@ public:
 // windows before, so it is not waited for either. Returns the CPUs waited for.
 inline u32 quiesce_root(uptr root) noexcept
 {
-    static_cast<void>(check_class_wait("quiesce_root under a spin lock"));
+    require_class_wait("quiesce_root under a spin lock");
     if (lock_debug_holds_above(current_cpu(), LockRank::mm))
     {
         detail::kernel_assert(&KernelCpu::depth_asserts, "quiesce_root above mm");
@@ -424,7 +425,7 @@ inline u32 quiesce_root(uptr root) noexcept
 } // namespace ok::smp
 
 // Architecture secondary entry calls this on the new CPU's own stack, with its
-// per-CPU registers, translation and interrupt controller interface set up.
+// per-CPU registers and translation set up.
 extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu);
 // The native runtime's work for a secondary CPU, once it serves user threads.
 // Returns false when there was nothing to run.

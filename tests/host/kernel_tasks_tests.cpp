@@ -10,6 +10,7 @@
 // execution check.
 
 #include "ok/sched/kernel_tasks.hpp"
+#include "ok/smp/kernel_lock.hpp"
 
 #include <array>
 #include <atomic>
@@ -93,7 +94,7 @@ static_assert(TaskSwitch<HostedSwitch>);
 
 struct ModelPlatform
 {
-    static inline std::atomic<u32> online{1};
+    static constexpr bool concurrent = true;
     static inline std::atomic<u64> kicks{0};
 
     static u64 now_ns()
@@ -109,9 +110,9 @@ struct ModelPlatform
         return smp::current_cpu();
     }
 
-    static u32 online_mask()
+    static void kick()
     {
-        return online.load();
+        kick(0);
     }
 
     static void kick(smp::CpuId)
@@ -119,8 +120,14 @@ struct ModelPlatform
         kicks.fetch_add(1);
     }
 
+    static inline std::atomic<bool> relaxed{};
+
     static void relax()
     {
+        if (cpu() == 1)
+        {
+            relaxed = true;
+        }
         std::this_thread::yield();
     }
 
@@ -152,7 +159,9 @@ void interrupt_cpu(smp::CpuId cpu, bool on)
 }
 
 using Tasks = BasicKernelTasks<FifoTaskPolicy, HostedSwitch, ModelPlatform>;
-Tasks tasks;
+smp::RcuState<ModelPlatform> model_state;
+smp::BasicRcu<ModelPlatform> domain{model_state};
+Tasks tasks{domain};
 
 struct Owned
 {
@@ -698,11 +707,11 @@ void rcu()
 {
     static std::atomic<int> callbacks{0};
     static RcuHead head{};
-    const u64 periods = tasks.grace_periods();
-    tasks.call_rcu(head, [](RcuHead*) { callbacks.fetch_add(1); }, 4);
-    CHECK(tasks.pending_callbacks(4) == 1);
+    const u64 periods = domain.grace_periods();
+    domain.call_rcu(head, [](RcuHead*) { callbacks.fetch_add(1); }, 4);
+    CHECK(domain.pending_callbacks(4) == 1);
     CHECK(tasks.rcu_barrier());
-    CHECK(callbacks.load() == 1 && tasks.pending_callbacks(4) == 0 && tasks.grace_periods() > periods);
+    CHECK(callbacks.load() == 1 && domain.pending_callbacks(4) == 0 && domain.grace_periods() > periods);
     // synchronize_rcu from a task and from outside.
     auto& syncer = spawn(
         [](void*)
@@ -718,10 +727,13 @@ void rcu()
     CHECK(tasks.synchronize_rcu());
     // A second online CPU that never reports holds the period open; its
     // idle state or a report ends it.
-    ModelPlatform::online = 3;
-    const u64 before = tasks.grace_periods();
+    {
+        const smp::ScopedHostedCpu other(1);
+        CHECK(domain.join());
+    }
+    const u64 before = domain.grace_periods();
     static RcuHead held{};
-    tasks.call_rcu(held, [](RcuHead*) { callbacks.fetch_add(1); }, 4);
+    domain.call_rcu(held, [](RcuHead*) { callbacks.fetch_add(1); }, 4);
     for (int i = 0; i < 50; ++i)
     {
         tasks.run_pending();
@@ -729,25 +741,149 @@ void rcu()
     CHECK(callbacks.load() == 1);
     {
         const smp::ScopedHostedCpu other(1);
-        tasks.report_quiescent();
+        domain.report_quiescent();
     }
     drive([&] { return callbacks.load() == 2; });
-    CHECK(tasks.grace_periods() > before);
+    CHECK(domain.grace_periods() > before);
     {
         const smp::ScopedHostedCpu other(1);
-        tasks.enter_idle();
+        CHECK(model_state.enter(smp::RcuMode::idle));
     }
     CHECK(tasks.synchronize_rcu());
     {
         const smp::ScopedHostedCpu other(1);
-        tasks.leave_idle();
+        model_state.resume();
     }
-    ModelPlatform::online = 1;
+    {
+        const smp::ScopedHostedCpu other(1);
+        CHECK(domain.depart());
+    }
+    // A request during an active period needs another full pass.
+    CHECK(domain.read_lock());
+    CHECK(domain.read_lock());
+    const auto first = domain.request_period();
+    tasks.poll_grace_period();
+    domain.call_rcu(
+        head,
+        [](RcuHead* h)
+        {
+            CHECK(domain.pending_callbacks(4) == 1);
+            CHECK(domain.callbacks_run() < domain.barrier_target());
+            domain.call_rcu(*h, [](RcuHead*) { ++callbacks; }, 4);
+            CHECK(domain.pending_callbacks(4) == 2);
+        },
+        4
+    );
+    CHECK(head.target == first + 1);
+    domain.read_unlock();
+    domain.report_quiescent();
+    tasks.poll_grace_period();
+    CHECK(domain.grace_periods() < first);
+    domain.read_unlock();
+    domain.report_quiescent();
+    tasks.poll_grace_period();
+    CHECK(domain.grace_periods() == first && !domain.ready());
+    CHECK(tasks.rcu_barrier());
+    CHECK(domain.pending_callbacks(4) == 1);
+    CHECK(tasks.rcu_barrier());
+    CHECK(callbacks.load() == 3);
+
+#if defined(OK_HOSTED_LOCK_MODEL)
+    // The barrier on CPU 1 has tested its prefix when it first relaxes.
+    static std::atomic<bool> entered{}, returned{};
+    std::thread waiter(
+        []
+        {
+            const smp::ScopedHostedCpu other(1);
+            while (!entered.load())
+            {
+                std::this_thread::yield();
+            }
+            CHECK(tasks.rcu_barrier());
+            returned = true;
+        }
+    );
+    domain.call_rcu(
+        head,
+        [](RcuHead*)
+        {
+            ModelPlatform::relaxed = false;
+            entered = true;
+            while (!ModelPlatform::relaxed.load() && !returned.load())
+            {
+                std::this_thread::yield();
+            }
+            CHECK(!returned.load() && domain.pending_callbacks(4) == 1);
+        },
+        4
+    );
+    CHECK(tasks.rcu_barrier());
+    waiter.join();
+    CHECK(returned.load());
+#endif
+    {
+        const smp::ScopedHostedCpu other(1);
+        smp::BklGuard locked;
+        CHECK(tasks.rcu_barrier().code() == StatusCode::denied);
+        CHECK(!tasks.may_wait());
+        CHECK(tasks.sleep(0).code() == StatusCode::denied);
+        CHECK(tasks.synchronize_rcu().code() == StatusCode::denied);
+    }
+    CHECK(!domain.work_pending());
+#if defined(OK_LOCK_DEBUG)
+    {
+        smp::RankedSpinLock<smp::LockRank::files> spin;
+        const decltype(spin)::Guard locked(spin);
+        CHECK(tasks.synchronize_rcu().code() == StatusCode::denied);
+        CHECK(tasks.rcu_barrier().code() == StatusCode::denied);
+        CHECK(!tasks.may_wait());
+    }
+    CHECK(!domain.work_pending());
+#endif
+
     // A read-side section refuses to block.
-    tasks.read_lock();
+    CHECK(domain.read_lock());
     CHECK(tasks.sleep(1 * ms).code() == StatusCode::denied);
-    tasks.read_unlock();
+    domain.read_unlock();
     CHECK(tasks.statistics().read_side_blocks == 1);
+    const auto live = tasks.statistics().live;
+    auto& unstarted = spawn(
+        [](void*)
+        {
+            std::abort();
+            return 0;
+        },
+        nullptr
+    );
+    {
+        decltype(domain)::ReadGuard reader(domain);
+        CHECK(tasks.rollback_created(unstarted));
+    }
+    CHECK(!tasks.known(&unstarted) && tasks.statistics().live == live);
+    auto* owned = static_cast<Owned*>(unstarted.storage);
+    delete reinterpret_cast<ucontext_t*>(unstarted.context.sp);
+    std::free(owned->stack);
+    delete owned;
+#if defined(OK_LOCK_DEBUG)
+    auto errors = [](smp::RcuCheck check) { return model_state.local().counts[static_cast<usize>(check)].load(); };
+    {
+        decltype(domain)::ReadGuard outer(domain);
+        decltype(domain)::ReadGuard inner(domain);
+        CHECK(!tasks.may_wait());
+        CHECK(!tasks.synchronize_rcu());
+        CHECK(!tasks.rcu_barrier());
+        KernelMutex mutex{};
+        CHECK(!tasks.lock(mutex, WaitMode::uninterruptible));
+        CHECK(tasks.try_lock(mutex) && tasks.unlock(mutex));
+        tasks.yield();
+        CHECK(!tasks.run_pending());
+        CHECK(errors(smp::RcuCheck::transition) == 2);
+        CHECK(errors(smp::RcuCheck::block) == 4);
+    }
+    domain.call_rcu(head, [](RcuHead*) { CHECK(!tasks.rcu_barrier()); });
+    CHECK(tasks.rcu_barrier());
+    CHECK(errors(smp::RcuCheck::barrier) == 1);
+#endif
 }
 
 #if defined(OK_HOSTED_LOCK_MODEL)
@@ -843,7 +979,11 @@ void interrupted_race()
 
 void concurrent()
 {
-    ModelPlatform::online = 0xf;
+    for (smp::CpuId cpu = 1; cpu < 4; ++cpu)
+    {
+        const smp::ScopedHostedCpu other(cpu);
+        CHECK(domain.join());
+    }
     published = new Object{};
     published.load()->alive = 1;
     auto& updater = spawn(
@@ -888,7 +1028,7 @@ void concurrent()
             test::Sequence random{cpu * 7919u};
             while (!stop_readers.load())
             {
-                tasks.read_lock();
+                CHECK(domain.read_lock());
                 auto* object = published.load();
                 for (int i = 0; i < 8; ++i)
                 {
@@ -897,9 +1037,9 @@ void concurrent()
                         poisoned_reads.fetch_add(1);
                     }
                 }
-                tasks.read_unlock();
+                domain.read_unlock();
                 reads.fetch_add(1);
-                tasks.report_quiescent();
+                domain.report_quiescent();
                 tasks.poll_grace_period();
                 if (random.next() % 4 == 0)
                 {
@@ -914,9 +1054,9 @@ void concurrent()
                 }
                 if (cpu == 2 && random.next() % 16 == 0)
                 {
-                    tasks.enter_idle();
+                    CHECK(model_state.enter(smp::RcuMode::idle));
                     std::this_thread::yield();
-                    tasks.leave_idle();
+                    model_state.resume();
                 }
                 if (updater.state == KernelTaskState::exited)
                 {
@@ -937,12 +1077,16 @@ void concurrent()
     CHECK(race_counter >= 200 && race_mutex.owner == nullptr);
     CHECK(ModelPlatform::kicks.load() > 0); // Wakes from other CPUs kick the task CPU.
     CHECK(test::lock_violations() == 0);
-    ModelPlatform::online = 1;
+    for (smp::CpuId cpu = 1; cpu < 4; ++cpu)
+    {
+        const smp::ScopedHostedCpu other(cpu);
+        CHECK(domain.depart());
+    }
     interrupted_race();
     std::printf(
         "race: reads=%llu grace_periods=%llu pings=%u\n",
         static_cast<unsigned long long>(reads.load()),
-        static_cast<unsigned long long>(tasks.grace_periods()),
+        static_cast<unsigned long long>(domain.grace_periods()),
         pings.load()
     );
 }

@@ -144,7 +144,7 @@ def lua_args(values):
 def project(snap, arch, cfg, tools):
     flags = cfg['cxxflags'] + ['-fno-builtin', '-Werror', '-ffunction-sections', '-fdata-sections']
     window = firmware.windows.get(arch, (0,0))
-    defines = cfg['defines'] + [f'OK_PROBE_ARCH={arch}', f'OK_PROBE_PROTOCOL={firmware.protocols[arch]}', f'OK_PROBE_WINDOW_START={window[0]}ULL', f'OK_PROBE_WINDOW_END={window[1]}ULL']
+    defines = cfg['defines'] + ['OK_ISOLATED_EXECUTION_PROBE', f'OK_PROBE_ARCH={arch}', f'OK_PROBE_PROTOCOL={firmware.protocols[arch]}', f'OK_PROBE_WINDOW_START={window[0]}ULL', f'OK_PROBE_WINDOW_END={window[1]}ULL']
     sources = ['probe.cpp', 'user.S', *kernel_units(arch)]
     code = '\n'.join([
         'set_project("object-isolation")', 'set_languages("c++23")',

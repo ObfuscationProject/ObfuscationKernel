@@ -12,13 +12,11 @@ namespace ok::sched
 // CPU 0's loop, each pass: a quiescent state, due timers, ready tasks,
 // grace periods and RCU callbacks. True when it did work.
 bool run_kernel_tasks();
-// Ready tasks, due timers or ready RCU callbacks: the loop should not idle.
+// Ready tasks, due timers or outstanding RCU work: the loop should not idle.
 [[nodiscard]] bool kernel_tasks_pending();
-// A secondary CPU's loop passed a quiescent state.
-void kernel_tasks_quiescent();
-// Around an idle wait (an extended quiescent state).
-void kernel_tasks_idle(bool entering);
-// No armed timer and no pending RCU callback of the module in `slot`.
+// Open the slot before init. Zero closes submissions before destruction.
+void set_task_owner_generation(usize slot, u32 generation);
+// No producer, registered task, timer or RCU callback for this slot.
 [[nodiscard]] bool kernel_tasks_clean(usize slot);
 [[nodiscard]] KernelTaskStatistics kernel_task_statistics();
 [[nodiscard]] u64 kernel_grace_periods();

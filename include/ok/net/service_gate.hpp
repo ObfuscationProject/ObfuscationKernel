@@ -25,11 +25,7 @@ class ServiceScope final
 public:
     ServiceScope() noexcept
     {
-        if (service_gate.owned_by_current_cpu())
-        {
-            return;
-        }
-        entered_ = service_gate.enter().ok();
+        entered_ = service_gate.enter_scope();
     }
 
     ~ServiceScope()

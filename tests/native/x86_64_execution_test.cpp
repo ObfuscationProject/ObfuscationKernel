@@ -1,6 +1,7 @@
 #include "../../src/arch/tlb_tags.hpp"
 #include "../../src/arch/x86_64/ioapic.hpp"
 #include "../../src/interrupt/isa_irq.hpp"
+#include "../../src/smp/rcu_lifecycle.hpp"
 #include "device_pages_probe.hpp"
 #include "execution_table_pages.hpp"
 #include "ok/arch/clock.hpp"
@@ -373,7 +374,7 @@ void check_secondary_cpu()
     record.stack_lower = reinterpret_cast<uptr>(secondary_stack);
     record.stack_top = reinterpret_cast<uptr>(secondary_stack + sizeof(secondary_stack));
     ok::smp::detail::ipi_sender = &ok::arch::smp::send_ipi;
-    require(ok::arch::smp::start(1, hardware_id, record.stack_lower, record.stack_top).ok(), "issue INIT-SIPI");
+    require(ok::smp::detail::launch_secondary(1).ok(), "issue INIT-SIPI");
     require(
         wait_for([&] { return secondary_phase.load(std::memory_order_acquire) >= secondary_started; }, 2'000'000'000)
             && record.reported_id.load(std::memory_order_acquire) == hardware_id,
@@ -960,6 +961,10 @@ void check_fault(native::AddressSpace& space, const u8* entry, native::TrapKind 
 extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
 {
     auto& record = ok::smp::cpu_record(cpu);
+    if (!ok::smp::detail::claim_secondary(record, cpu))
+    {
+        ok::arch::smp::park_self(cpu);
+    }
     record.reported_id.store(static_cast<uptr>(ok::arch::smp::current_hardware_id()), std::memory_order_release);
     record.state.store(static_cast<u8>(ok::smp::CpuState::online), std::memory_order_release);
     secondary_phase.store(secondary_started, std::memory_order_release);

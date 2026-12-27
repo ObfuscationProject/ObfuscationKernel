@@ -9,7 +9,7 @@
 // Static dispatch: BasicKernelTasks is instantiated with a run policy
 // (TaskRunPolicy), a context switch (TaskSwitch: the per-profile assembly
 // routine in the kernel, ucontext in the hosted model) and a platform
-// (TaskPlatform: clock, CPU identity, online mask, IPI). No virtual calls.
+// (TaskPlatform: clock, CPU identity, IPI). No virtual calls.
 //
 // The objects a module embeds (TaskWaitQueue, Completion, KernelMutex,
 // KernelTimer, WorkItem, DelayedWork, RcuHead) have a fixed layout on every
@@ -19,6 +19,7 @@
 #include "ok/core/types.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/lock.hpp"
+#include "ok/smp/rcu.hpp"
 
 #include <array>
 #include <atomic>
@@ -127,15 +128,6 @@ struct DelayedWork
     ModuleWorkQueue* target{nullptr};
 };
 
-// A callback that runs after a grace period (call_rcu).
-struct RcuHead
-{
-    RcuHead* next{nullptr};
-    void (*function)(RcuHead* head){nullptr};
-    u64 target{0};
-    u8 owner{0xff};
-};
-
 enum class WorkQueueKind : u8
 {
     ordered = 1, // One worker: items run one at a time, in queueing order.
@@ -238,7 +230,6 @@ template <typename P>
 concept TaskPlatform = requires(smp::CpuId cpu) {
     { P::now_ns() } -> std::same_as<u64>;
     { P::cpu() } -> std::convertible_to<smp::CpuId>;
-    { P::online_mask() } -> std::convertible_to<u32>;
     // Ends `cpu`'s idle wait so its loop runs its ready tasks.
     { P::kick(cpu) } -> std::same_as<void>;
     // One step of a non-task wait on a CPU that runs no tasks.
@@ -336,18 +327,15 @@ struct KernelTaskStatistics
     u64 canary_failures{0};
 };
 
-// Per-CPU RCU reports.
-struct alignas(64) RcuCpu
-{
-    std::atomic<usize> passes{0}; // Quiescent states passed (word-sized: no 64-bit atomics on 32-bit profiles).
-    std::atomic<u32> idle{0};     // In an extended quiescent state (idle wait).
-    std::atomic<u32> nesting{0};  // Read-side depth (this CPU only).
-};
-
-template <TaskRunPolicy Policy, TaskSwitch Switch, TaskPlatform Platform>
+template <TaskRunPolicy Policy, TaskSwitch Switch, TaskPlatform Platform, typename Domain = smp::BasicRcu<Platform>>
 class BasicKernelTasks final
 {
 public:
+    explicit constexpr BasicKernelTasks(Domain& domain)
+        : rcu_(domain)
+    {
+    }
+
     // The CPU that runs tasks (K1: CPU 0, the kernel loop's event consumer).
     static constexpr smp::CpuId task_cpu = 0;
 
@@ -406,6 +394,20 @@ public:
         return Status::success();
     }
 
+    // Workers and sleeping tasks can still reach module objects.
+    [[nodiscard]] bool owns_tasks(u8 owner) const
+    {
+        TaskGuard guard(tasks_lock_);
+        for (const auto* task : registry_)
+        {
+            if (task && task->owner == owner)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Whether `task` is a task of this kernel (any state but free).
     [[nodiscard]] bool known(const KernelTask* task) const
     {
@@ -436,6 +438,10 @@ public:
     // code; the caller then frees the task (release).
     Result<int> stop(KernelTask& task)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
         if (&task == current_task())
         {
             return Status::invalid_argument("a task cannot stop itself");
@@ -471,23 +477,37 @@ public:
     // Forgets an exited task; its storage may be freed afterwards.
     Status release(KernelTask& task)
     {
+        return unregister(task, KernelTaskState::exited);
+    }
+
+    // Construction failed before any worker was made runnable.
+    Status rollback_created(KernelTask& task)
+    {
+        return unregister(task, KernelTaskState::created);
+    }
+
+private:
+    Status unregister(KernelTask& task, KernelTaskState expected)
+    {
         TaskGuard guard(tasks_lock_);
-        if (task.state != KernelTaskState::exited)
+        if (task.state != expected)
         {
-            return Status::busy("kernel task has not exited");
+            return Status::busy("kernel task cannot be released in this state");
         }
         for (auto& entry : registry_)
         {
             if (entry == &task)
             {
                 entry = nullptr;
+                task.state = KernelTaskState::free;
+                --statistics_.live;
+                return Status::success();
             }
         }
-        task.state = KernelTaskState::free;
-        --statistics_.live;
-        return Status::success();
+        return Status::invalid_argument("kernel task is not registered");
     }
 
+public:
     // The task running on this CPU, or null outside every task.
     [[nodiscard]] KernelTask* current_task() const
     {
@@ -503,9 +523,21 @@ public:
     // Whether the caller may block or drive a wait.
     [[nodiscard]] bool may_wait() const
     {
-        if (Platform::cpu() != task_cpu)
+        if (rcu_.state.reading())
         {
-            return true;
+            return false;
+        }
+        const auto cpu = Platform::cpu();
+#if defined(OK_LOCK_DEBUG)
+        if (smp::detail::lock_debug_holds_spin(cpu))
+        {
+            return false;
+        }
+#endif
+        // A secondary cannot drive the task CPU past its next BKL acquisition.
+        if (cpu != task_cpu)
+        {
+            return !(smp::cpu_mode(cpu) & smp::cpu_mode_bkl_held);
         }
         return current_ != nullptr || atomic_depth_ == 0;
     }
@@ -514,7 +546,7 @@ public:
     void yield()
     {
         auto* task = current_task();
-        if (rcu_cpus_[cpu_index()].nesting.load(std::memory_order_relaxed) != 0)
+        if (!rcu_.state.outside(smp::RcuCheck::transition, "kernel task yield"))
         {
             read_side_blocks_.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -541,19 +573,34 @@ public:
     // switches), grace periods and RCU callbacks. True when it did work.
     bool run_pending(usize budget = 64)
     {
+        if (!rcu_.state.outside(smp::RcuCheck::transition, "run kernel tasks"))
+        {
+            return false;
+        }
         if (Platform::cpu() != task_cpu || current_ != nullptr || atomic_depth_ != 0)
         {
             return false;
         }
         bool worked = false;
-        report_quiescent();
+        rcu_.report_quiescent();
         worked |= run_timers();
         for (usize i = 0; i < budget && run_one(); ++i)
         {
             worked = true;
         }
         poll_grace_period();
-        worked |= run_rcu_callbacks();
+        if (rcu_.run_callbacks(
+                [this](auto function, RcuHead* head)
+                {
+                    ++atomic_depth_;
+                    function(head);
+                    --atomic_depth_;
+                }
+            ))
+        {
+            worked = true;
+            wake_up(rcu_waiters_, 0);
+        }
         return worked;
     }
 
@@ -571,8 +618,7 @@ public:
         {
             return true;
         }
-        RcuGuard guard(rcu_lock_);
-        return rcu_ready_head_ != nullptr;
+        return rcu_.work_pending();
     }
 
     // ---- Waits ------------------------------------------------------------------------
@@ -586,6 +632,10 @@ public:
     // (module-services.md).
     Status wait(TaskWaitQueue& queue, WaitCondition condition, void* data, WaitMode mode, u64 timeout_ns)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
         if (condition == nullptr)
         {
             return Status::invalid_argument("wait needs a condition");
@@ -595,11 +645,6 @@ public:
         if (task == nullptr)
         {
             return wait_outside_task(condition, data, mode, deadline);
-        }
-        if (rcu_cpus_[task_cpu].nesting.load(std::memory_order_relaxed) != 0)
-        {
-            read_side_blocks_.fetch_add(1, std::memory_order_relaxed);
-            return Status::denied("a task may not block inside an RCU read-side section");
         }
         for (;;)
         {
@@ -734,6 +779,10 @@ public:
 
     Status lock(KernelMutex& mutex, WaitMode mode)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
         if (try_lock(mutex))
         {
             return Status::success();
@@ -820,6 +869,10 @@ public:
     // itself.
     Result<bool> cancel_timer_sync(KernelTimer& timer)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
         const bool cancelled = cancel_timer(timer);
         while (running_timer_.load(std::memory_order_acquire) == &timer)
         {
@@ -827,12 +880,13 @@ public:
             {
                 return Status::denied("a timer callback cannot wait for itself");
             }
+            rcu_.state.checkpoint();
             Platform::relax();
         }
         return cancelled;
     }
 
-    // Owner `owner`'s armed timers (the loader's liveness check).
+    // Count a callback until it returns, even after unlinking the timer.
     [[nodiscard]] usize armed_timers(u8 owner) const
     {
         usize count = 0;
@@ -841,12 +895,17 @@ public:
         {
             count += timer->owner == owner;
         }
-        return count;
+        const auto* running = running_timer_.load(std::memory_order_relaxed);
+        return count + (running && running->owner == owner);
     }
 
     // Sleeps `ns` nanoseconds at least.
     Status sleep(u64 ns)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
         TaskWaitQueue none{};
         auto status = wait(none, [](void*) { return false; }, nullptr, WaitMode::uninterruptible, ns);
         return status.code() == StatusCode::would_block ? Status::success() : status;
@@ -967,6 +1026,11 @@ public:
     // Waits until everything queued on `queue` before the call has run.
     Status flush(ModuleWorkQueue& queue)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
+
         struct Flush
         {
             ModuleWorkQueue* queue;
@@ -1009,6 +1073,10 @@ public:
     // been pending or running.
     Result<bool> flush_work(WorkItem& item)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
         auto* queue = item.queue;
         if (queue == nullptr)
         {
@@ -1047,6 +1115,10 @@ public:
     // Removes a pending item (true) or waits for a running one (false).
     Result<bool> cancel_work_sync(WorkItem& item)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
         auto* queue = item.queue;
         if (queue == nullptr)
         {
@@ -1184,6 +1256,10 @@ public:
 
     Result<bool> cancel_delayed_sync(DelayedWork& work)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
         const bool was = cancel_delayed(work);
         if (auto status = cancel_timer_sync(work.timer); !status)
         {
@@ -1199,75 +1275,22 @@ public:
 
     // ---- RCU -----------------------------------------------------------------------------------------
 
-    void read_lock()
+    void poll_grace_period()
     {
-        rcu_cpus_[cpu_index()].nesting.fetch_add(1, std::memory_order_relaxed);
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-    }
-
-    void read_unlock()
-    {
-        std::atomic_signal_fence(std::memory_order_seq_cst);
-        rcu_cpus_[cpu_index()].nesting.fetch_sub(1, std::memory_order_relaxed);
-    }
-
-    // This CPU passed a quiescent state (outside every read-side section).
-    void report_quiescent()
-    {
-        auto& cpu = rcu_cpus_[cpu_index()];
-        if (cpu.nesting.load(std::memory_order_relaxed) != 0)
+        if (rcu_.poll_grace_period())
         {
-            return;
+            wake_up(rcu_waiters_, 0);
         }
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        cpu.passes.fetch_add(1, std::memory_order_release);
-    }
-
-    // Around an idle wait: an extended quiescent state.
-    void enter_idle()
-    {
-        auto& cpu = rcu_cpus_[cpu_index()];
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        cpu.idle.store(1, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-    }
-
-    void leave_idle()
-    {
-        auto& cpu = rcu_cpus_[cpu_index()];
-        cpu.idle.store(0, std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        cpu.passes.fetch_add(1, std::memory_order_release);
-    }
-
-    // Queues `head` to run function(head) after the next full grace period.
-    void call_rcu(RcuHead& head, void (*function)(RcuHead*), u8 owner)
-    {
-        head.function = function;
-        head.owner = owner;
-        head.next = nullptr;
-        RcuGuard guard(rcu_lock_);
-        head.target = request_locked();
-        ++rcu_callbacks_queued_;
-        if (rcu_tail_ != nullptr)
-        {
-            rcu_tail_->next = &head;
-        }
-        else
-        {
-            rcu_head_ = &head;
-        }
-        rcu_tail_ = &head;
     }
 
     // Waits for a full grace period.
     Status synchronize_rcu()
     {
-        u64 target;
+        if (!wait_allowed(__func__))
         {
-            RcuGuard guard(rcu_lock_);
-            target = request_locked();
+            return Status::denied("cannot wait in this context");
         }
+        const u64 target = rcu_.request_period();
 
         struct Period
         {
@@ -1275,15 +1298,14 @@ public:
             u64 target;
         } period{this, target};
 
-        report_quiescent();
+        rcu_.report_quiescent();
         return wait(
             rcu_waiters_,
             [](void* data)
             {
                 auto* p = static_cast<Period*>(data);
                 p->self->poll_grace_period();
-                RcuGuard guard(p->self->rcu_lock_);
-                return p->self->rcu_completed_ >= p->target;
+                return p->self->rcu_.grace_periods() >= p->target;
             },
             &period,
             WaitMode::uninterruptible,
@@ -1294,11 +1316,16 @@ public:
     // Waits until every callback queued before the call has run.
     Status rcu_barrier()
     {
-        u64 target;
+        if (Platform::cpu() == task_cpu && atomic_depth_ != 0)
         {
-            RcuGuard guard(rcu_lock_);
-            target = rcu_callbacks_queued_;
+            rcu_.state.violation(smp::RcuCheck::barrier, "rcu_barrier from callback");
+            return Status::denied("cannot wait for callbacks in atomic context");
         }
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait in this context");
+        }
+        const u64 target = rcu_.barrier_target();
 
         struct Barrier
         {
@@ -1312,8 +1339,7 @@ public:
             {
                 auto* b = static_cast<Barrier*>(data);
                 b->self->poll_grace_period();
-                RcuGuard guard(b->self->rcu_lock_);
-                return b->self->rcu_callbacks_run_ >= b->target;
+                return b->self->rcu_.callbacks_run() >= b->target;
             },
             &barrier,
             WaitMode::uninterruptible,
@@ -1321,83 +1347,28 @@ public:
         );
     }
 
-    // Callbacks of `owner` that have not run yet (the loader's liveness check).
-    [[nodiscard]] usize pending_callbacks(u8 owner) const
-    {
-        usize count = 0;
-        RcuGuard guard(rcu_lock_);
-        for (const auto* head = rcu_head_; head != nullptr; head = head->next)
-        {
-            count += head->owner == owner;
-        }
-        for (const auto* head = rcu_ready_head_; head != nullptr; head = head->next)
-        {
-            count += head->owner == owner;
-        }
-        return count;
-    }
-
-    // Advances the grace-period state; any CPU may call it.
-    void poll_grace_period()
-    {
-        bool completed = false;
-        {
-            RcuGuard guard(rcu_lock_);
-            if (rcu_active_ && period_passed_locked())
-            {
-                rcu_active_ = false;
-                ++rcu_completed_;
-                ++statistics_.grace_periods;
-                completed = true;
-                // Callbacks whose period is over move to the ready list.
-                while (rcu_head_ != nullptr && rcu_head_->target <= rcu_completed_)
-                {
-                    auto* head = rcu_head_;
-                    rcu_head_ = head->next;
-                    if (rcu_head_ == nullptr)
-                    {
-                        rcu_tail_ = nullptr;
-                    }
-                    head->next = nullptr;
-                    if (rcu_ready_tail_ != nullptr)
-                    {
-                        rcu_ready_tail_->next = head;
-                    }
-                    else
-                    {
-                        rcu_ready_head_ = head;
-                    }
-                    rcu_ready_tail_ = head;
-                }
-            }
-            if (!rcu_active_ && rcu_requested_ > rcu_completed_)
-            {
-                start_period_locked();
-            }
-        }
-        if (completed)
-        {
-            wake_up(rcu_waiters_, 0);
-        }
-    }
-
-    [[nodiscard]] u64 grace_periods() const
-    {
-        RcuGuard guard(rcu_lock_);
-        return rcu_completed_;
-    }
-
     [[nodiscard]] KernelTaskStatistics statistics() const
     {
         auto copy = statistics_;
+        copy.grace_periods = rcu_.grace_periods();
+        copy.rcu_callbacks = rcu_.callbacks_run();
         copy.read_side_blocks = read_side_blocks_.load(std::memory_order_relaxed);
         return copy;
     }
 
 private:
+    bool wait_allowed(const char* site)
+    {
+        if (!rcu_.state.outside(smp::RcuCheck::block, site))
+        {
+            read_side_blocks_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        return smp::check_class_wait(site) && may_wait();
+    }
+
     using TaskGuard = typename smp::FineLock<smp::LockRank::module_tasks>::Guard;
     using TimerGuard = typename smp::FineLock<smp::LockRank::module_timers>::Guard;
-    using RcuGuard = typename smp::FineLock<smp::LockRank::module_rcu>::Guard;
 
     [[nodiscard]] static usize cpu_index()
     {
@@ -1422,7 +1393,7 @@ private:
         {
             return task;
         }
-        return &rcu_cpus_[cpu_index()];
+        return &cpu_holders_[cpu_index()];
     }
 
     // The first frame of every task: runs its entry, then switches away for
@@ -1572,6 +1543,10 @@ private:
 
     void switch_out(KernelTask& task)
     {
+        if (!rcu_.state.outside(smp::RcuCheck::transition, "switch out kernel task"))
+        {
+            __builtin_trap();
+        }
         ++task.switches;
         Switch::switch_to(task.context, runner_);
     }
@@ -1594,7 +1569,7 @@ private:
         Switch::switch_to(runner_, task->context);
         current_ = nullptr;
         ++statistics_.switches;
-        report_quiescent();
+        rcu_.report_quiescent();
         if (*reinterpret_cast<const u64*>(task->stack_low) != kernel_task_canary)
         {
             ++statistics_.canary_failures;
@@ -1627,11 +1602,6 @@ private:
         {
             return Status::denied("cannot wait in atomic context");
         }
-        if (rcu_cpus_[cpu_index()].nesting.load(std::memory_order_relaxed) != 0)
-        {
-            read_side_blocks_.fetch_add(1, std::memory_order_relaxed);
-            return Status::denied("cannot wait inside an RCU read-side section");
-        }
         for (;;)
         {
             if (condition(data))
@@ -1656,7 +1626,7 @@ private:
             }
             else
             {
-                report_quiescent();
+                rcu_.report_quiescent();
                 poll_grace_period();
                 Platform::relax();
             }
@@ -1703,7 +1673,9 @@ private:
                 running_timer_.store(timer, std::memory_order_release);
             }
             ++atomic_depth_;
+            rcu_.state.local().callback = true;
             timer->callback(timer);
+            rcu_.state.local().callback = false;
             --atomic_depth_;
             {
                 TimerGuard guard(timers_lock_);
@@ -1713,6 +1685,7 @@ private:
                 }
                 running_timer_.store(nullptr, std::memory_order_release);
             }
+            rcu_.state.checkpoint();
             ++statistics_.timers_fired;
             fired = true;
         }
@@ -1735,92 +1708,8 @@ private:
         return false;
     }
 
-    // The grace period that starts after now: its number.
-    u64 request_locked()
-    {
-        const u64 target = rcu_active_ ? rcu_completed_ + 2 : rcu_completed_ + 1;
-        if (rcu_requested_ < target)
-        {
-            rcu_requested_ = target;
-        }
-        return target;
-    }
-
-    void start_period_locked()
-    {
-        rcu_active_ = true;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        const u32 online = Platform::online_mask();
-        for (usize cpu = 0; cpu < smp::max_cpus; ++cpu)
-        {
-            rcu_snapshot_[cpu] = rcu_cpus_[cpu].passes.load(std::memory_order_acquire);
-            rcu_snapshot_idle_[cpu] =
-                (online & (u32{1} << cpu)) == 0 || rcu_cpus_[cpu].idle.load(std::memory_order_relaxed) != 0;
-        }
-    }
-
-    [[nodiscard]] bool period_passed_locked() const
-    {
-        const u32 online = Platform::online_mask();
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-        for (usize cpu = 0; cpu < smp::max_cpus; ++cpu)
-        {
-            if ((online & (u32{1} << cpu)) == 0 || rcu_snapshot_idle_[cpu])
-            {
-                continue;
-            }
-            if (rcu_cpus_[cpu].idle.load(std::memory_order_relaxed) != 0)
-            {
-                continue;
-            }
-            if (rcu_cpus_[cpu].passes.load(std::memory_order_acquire) == rcu_snapshot_[cpu])
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    bool run_rcu_callbacks()
-    {
-        bool ran = false;
-        for (;;)
-        {
-            RcuHead* head;
-            {
-                RcuGuard guard(rcu_lock_);
-                head = rcu_ready_head_;
-                if (head == nullptr)
-                {
-                    break;
-                }
-                rcu_ready_head_ = head->next;
-                if (rcu_ready_head_ == nullptr)
-                {
-                    rcu_ready_tail_ = nullptr;
-                }
-                head->next = nullptr;
-            }
-            ++atomic_depth_;
-            head->function(head);
-            --atomic_depth_;
-            {
-                RcuGuard guard(rcu_lock_);
-                ++rcu_callbacks_run_;
-            }
-            ++statistics_.rcu_callbacks;
-            ran = true;
-        }
-        if (ran)
-        {
-            wake_up(rcu_waiters_, 0);
-        }
-        return ran;
-    }
-
     mutable smp::FineLock<smp::LockRank::module_tasks> tasks_lock_{};
     mutable smp::FineLock<smp::LockRank::module_timers> timers_lock_{};
-    mutable smp::FineLock<smp::LockRank::module_rcu> rcu_lock_{};
     Policy policy_{};
     TaskContext runner_{};
     KernelTask* current_{nullptr};
@@ -1830,18 +1719,8 @@ private:
     KernelTimer* timers_{nullptr};
     std::atomic<KernelTimer*> running_timer_{nullptr};
     // RCU.
-    mutable std::array<RcuCpu, smp::max_cpus> rcu_cpus_{};
-    std::array<usize, smp::max_cpus> rcu_snapshot_{};
-    std::array<bool, smp::max_cpus> rcu_snapshot_idle_{};
-    bool rcu_active_{false};
-    u64 rcu_completed_{0};
-    u64 rcu_requested_{0};
-    u64 rcu_callbacks_queued_{0};
-    u64 rcu_callbacks_run_{0};
-    RcuHead* rcu_head_{nullptr};
-    RcuHead* rcu_tail_{nullptr};
-    RcuHead* rcu_ready_head_{nullptr};
-    RcuHead* rcu_ready_tail_{nullptr};
+    std::array<u8, smp::max_cpus> cpu_holders_{};
+    Domain& rcu_;
     TaskWaitQueue rcu_waiters_{};
     KernelTaskStatistics statistics_{};
     std::atomic<usize> read_side_blocks_{0};

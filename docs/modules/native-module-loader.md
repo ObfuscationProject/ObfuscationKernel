@@ -110,10 +110,10 @@ file in frames and releases them afterwards):
 The required modules are checked in step 2, from the file bytes.
 
 Any failure before `init` releases the frames and leaves no table entry. A
-failed `init` unwinds the module (devices it published are withdrawn,
-destructors run, dependencies dropped, frames released); the returned status
-keeps its code, and a message that pointed into the released module is
-replaced.
+failed `init` closes RCU submissions and checks callback ownership before
+unwinding. A clean unwind withdraws published devices, runs destructors,
+drops dependencies and releases frames. The returned status keeps its code
+and a message that pointed into the released module is replaced.
 
 The relocation engine (`src/core/module_elf.hpp`) is header-only and free of
 kernel state. The profile is a template argument (`Rules<A>`, `Profile<A>`):
@@ -161,17 +161,26 @@ type check. `unload(name)` is refused (`busy`) while:
 - a bound interrupt handler or handler context lies in its memory
   (`IrqRouter::handlers_within`).
 
-Otherwise it calls `exit` (absent: `denied`, the module stays loaded). An
-`exit` that fails leaves the module live. Something may still reach the
-module's memory, and so the module becomes `defunct` (its memory is never
-released and its name is never reused) when either of these is left after
-`exit` and its destructors:
+An absent `exit` returns `denied`. The module can drain callbacks during
+`exit`. If that call fails the module stays live and can still submit.
+Successful exit and failed initialization close the slot generation for
+task and queue creation, timers, delayed work and RCU callbacks. A producer
+that passed admission counts until it finishes publishing. Cleanup checks
+for producers, registered tasks (including workers), armed or running
+timers and queued, ready or executing RCU callbacks before any destructor.
+Admission stays closed through destruction.
 
-- a published device;
-- kernel memory charged to it (`module-services.md`).
+Cleanup withdraws every unreferenced device even when the module must stay
+resident. A referenced device keeps its name until the last release. Exit
+must still withdraw devices itself. Leftover devices at successful exit,
+references or outstanding execution make the module `defunct` without
+running destructors. Its name, objects, image and dependencies remain.
+After destruction the loader checks memory, mappings and file ownership
+before releasing dependencies and frames.
 
-A clean exit is followed by the destructor tables, the release of its
-dependency references and its frames.
+Module loads and device publications share one nonzero 32-bit generation
+sequence. A failed placement can consume a generation. Once the last is
+issued, further allocations return `overflow` without reusing an identity.
 
 All calls are serialized under the kernel lock. Module code may run on any
 CPU once its device is acquired.

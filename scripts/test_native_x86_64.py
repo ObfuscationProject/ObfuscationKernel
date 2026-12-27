@@ -31,7 +31,7 @@ def main() -> int:
              "-Wall", "-Wextra", "-Werror", "-I", str(project / "include")]
     # The backend, the secondary-CPU start path and the interrupt service (on
     # the I/O APIC) run as in the kernel.
-    kernel = ["-DOK_KERNEL_FREESTANDING", "-DOK_ARCH_TARGET_X86_64"]
+    kernel = ["-DOK_KERNEL_FREESTANDING", "-DOK_ISOLATED_EXECUTION_PROBE", "-DOK_ARCH_TARGET_X86_64"]
     objects = []
     for name, source in (("boot", "src/arch/x86_64/boot.S"), ("handoff", "src/boot/raw_handoff.cpp"), ("execution", "src/arch/x86_64/execution.cpp"), ("irq", "src/interrupt/platform_irq.cpp"),
                          ("entry", "src/arch/x86_64/execution.S"), ("ops", "src/arch/x86_64/ops.cpp"),

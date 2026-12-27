@@ -1,7 +1,9 @@
 # SMP
 
-`ok::smp::CpuTopology` tracks boot, starting, online, stopping, halted, and
-offline CPUs. The kernel starts with the boot CPU online; secondary bring-up
+The scheduler-facing `ok::smp::CpuTopology` records boot, starting, online,
+halted and offline CPUs. Hotplug follows the atomic `CpuRecord::state`,
+which also distinguishes `admitted`, `joining` and `stopping`. The kernel
+starts with the boot CPU online. Secondary bring-up
 publishes the CPUs it discovered and the ones that came online
 (`Kernel::publish_cpu_topology`). x86_64, aarch64 and rv64 start secondaries,
 run native threads and kernel work without the big kernel lock on them,
@@ -125,9 +127,9 @@ it to the point of coherency and issues CPU_ON with that block as the context.
 `ok_aarch64_secondary_entry` (`boot.S`) masks DAIF, leaves EL2 through the same
 `DROP_TO_EL1` macro as the boot entry, sets SP and `TPIDR_EL1`, and enables the
 MMU before it touches any shared object; BSS is never cleared there.
-`ok_aarch64_secondary_start` then resets the CPU's banked GIC state, records its
-GIC interface number (the banked `GICD_ITARGETSR0` byte) and calls
-`ok_smp_secondary_main`.
+In `ok_smp_secondary_main` the secondary waits for admission. Once it claims
+`joining`, `setup_local` resets the banked GIC state and records the GIC
+interface number (the banked `GICD_ITARGETSR0` byte).
 
 IPIs are SGI 1, written to `GICD_SGIR` with the target's interface bit after
 `dsb ishst`; the receiver completes the full IAR value before it drains the
@@ -159,9 +161,9 @@ discovers the CPUs through `ok/arch/smp.hpp` (each SMP profile's
 `src/arch/<arch>/smp.cpp`; `src/arch/smp_stub.cpp` elsewhere). With more than
 one, it initializes the execution backend and clock early, gives every enabled
 secondary 256 KiB of frame-allocator stack and starts it. A secondary counts
-online only once it ran `ok_smp_secondary_main` and published the hardware id
-it read from its own registers; bring-up then sends each one an IPI and waits
-for it. It prints, before `OK_TEST_PASS`:
+online once `ok_smp_secondary_main` has validated the hardware and logical
+CPU identities, joined RCU and acknowledged startup. The boot CPU then sends
+each secondary an IPI and waits for it. Before `OK_TEST_PASS` it prints
 
 ```
 OK_SMP scope=hardware cpus=<discovered> online=<online> ap_start=<method> ipi=<pass|fail|unsupported> [reason=<token>] [tsc=<sync|adjusted|offset>]
@@ -192,9 +194,11 @@ Discovery reads the ACPI MADT through the identity map (fw_cfg's CPU count
 only bounds it) and marks the boot CPU by its own APIC id. A 16-bit trampoline
 copied to 0x8000 takes each AP to long mode on the boot PML4 (INIT, 10 ms,
 SIPI, a second SIPI only if it has not arrived). Every CPU has a per-CPU block
-reached through `GS_BASE` with its own GDT, TSS, #DF stack and default rsp0
-stack; user GS goes through `IA32_KERNEL_GS_BASE` and `swapgs` on every CPL3
-transition. The xAPIC page and the I/O APIC page are mapped uncached in the
+reached through `GS_BASE` with its own GDT, TSS, default rsp0 stack and IST
+stacks for double fault, NMI and machine check. Ordinary CPL3 transitions
+exchange GS with `IA32_KERNEL_GS_BASE` using `swapgs`. NMI and machine check
+halt through GS-independent diagnostics at either privilege level.
+The xAPIC page and the I/O APIC page are mapped uncached in the
 boot tables. IPIs use vector 0xF0 and each AP's local timer is the LAPIC timer
 at 0xEF, calibrated once against the TSC. Once the interrupt service starts on
 the I/O APIC, the 8259s and the boot CPU's LINT0 are masked and the PIT
@@ -213,26 +217,25 @@ plus a 100 ns slack is corrected through `IA32_TSC_ADJUST` when both CPUs have
 it, otherwise (or when that did not verify) through a per-CPU offset the clock
 read subtracts, and every correction is verified by measuring again. A CPU that
 cannot be verified (no answer, an unanswered correction, a bound that stays too
-wide, or a residual beyond the tolerance) is never admitted: it finds its
-channel closed and parks with interrupts masked before it reads the clock, and
-bring-up marks it offline. `start()` then fails, and `arch::smp::start_failure()`
-names why: `tsc-absent` (the CPU did not join within 2 s), `tsc-silent` (an
-answer took over 100 ms), `tsc-loose` (no round within 50 us), `tsc-refused`
-or `tsc-uncorrected` (`tsc::Failure`). The first three are timing: on a
-loaded QEMU TCG host the two vCPU threads are rarely scheduled together, and
-every round spans host scheduling latencies. A user hotplug restart reports
+wide, or a residual beyond the tolerance) is refused. Clock answers never
+grant admission. The AP waits on the startup record before using the shared
+clock. On failure `arch::smp::start_failure()` reports `tsc-absent` (no
+CPU within 2 s), `tsc-silent` (an answer took over 100 ms), `tsc-loose`
+(no round within 50 us), `tsc-refused` or `tsc-uncorrected` (`tsc::Failure`).
+The first three depend on timing. On a loaded QEMU TCG host the two vCPU
+threads are rarely scheduled together, and every round spans host scheduling
+latencies. A user hotplug restart reports
 the reason in `OK_SMP_HOTPLUG_FAIL` (docs/modules/sysfs.md).
 
 The APs share one start block in the trampoline page. It names the APIC id it
 was written for (stored as id + 1, so a cleared block matches no CPU), and the
 trampoline compares that with the CPU's own CPUID initial APIC id before it
 loads the stack, halting on a mismatch: a late AP never runs on another CPU's
-stack or per-CPU block. A CPU bring-up or a restart gives up on after
-`start()` launched it (an unverified clock, never online, or online with
-another id) gets INIT through `arch::smp::abandon()` and counts as parked, so
-the page can be rewritten and the CPU restarted later. aarch64 and rv64 cannot
-stop another CPU: there an abandoned CPU idles outside the online mask and is
-not restarted.
+stack or per-CPU block. A failed x86 clock handshake or a start cancelled
+while still `starting` or `admitted` permits INIT through
+`arch::smp::abandon()`. Once the target claims `joining` it may hold the
+RCU coordinator lock. No requester resets it then.
+On aarch64 and rv64 only the target can park itself.
 
 Each AP prints one line before `OK_SMP`:
 
@@ -559,10 +562,25 @@ smp-scaling WP7b the calls take no kernel lock; a caller that holds it (the
 `smp_hotplug_test` knob, the boot check) has it released while the call
 waits (rule W0).
 
-Stop marks the CPU `stopping`, removes it from the scheduler's online set
+[Kernel RCU](rcu.md) tracks a separate participant set. At boot and restart
+the requester publishes `starting` and calls the architecture start routine.
+Success publishes `admitted`. Every start error uses the same cancellation
+as a timeout, moving an unclaimed record to `offline`. Only an admitted
+secondary can claim `joining`. It then sets up local delivery, checks both IDs and
+joins RCU before changing the record to `online`. Only that acknowledgement
+allows the requester to publish its online bit or admit it to the scheduler.
+An identity or join failure leaves the CPU halted and outside the mask.
+A timeout in `joining` cancels the acknowledgement. If the join succeeds
+late, the target retires its own membership before parking. User
+and idle intervals publish ordered quiescent states. Serving waits and long
+kernel loops have lock-free checkpoints. A stop timeout cannot remove an
+RCU participant.
+
+Stop first removes the CPU from the scheduler's online set
 (`SchedulerState::offline_cpu`: a process whose mask has no other online CPU
 makes it fail with `EBUSY`; the queue is closed and its threads move under
-their `task` locks) and kicks the CPU out of user mode. At its next loop
+their `task` locks). Only after successful removal does it mark the CPU
+`stopping` and kick it out of user mode. At its next loop
 pass, outside user code and holding nothing, the CPU:
 
 - clears its runtime per-CPU state (`ok_smp_cpu_leaving`, which touches only
@@ -573,18 +591,24 @@ pass, outside user code and holding nothing, the CPU:
   (`retarget_platform_irqs_away`);
 - serves what its controller already accepted, stops its local timer and
   clears `ipi_pending`;
+- reports its final RCU pass at zero depth and retires its membership;
 - parks: x86 halts with interrupts masked (`cli; hlt`) until INIT; aarch64
   turns its GIC CPU interface off and calls PSCI CPU_OFF, which the requester
   confirms with AFFINITY_INFO; rv64 returns to the `boot.S` park loop through
   `ok_rv64_hart_park`, which clears its mailbox entry.
 
-The requester waits up to 2 s for the park; on a timeout it marks the
+If RCU refuses the final departure the target publishes `halted` and traps
+with its obligation intact. It cannot be restarted as an offline CPU.
+The requester waits up to 2 s for the park. On a timeout it marks the
 topology entry halted, so `Kernel::tick` does not schedule on that CPU.
+A halted x86 CPU still uses its GDT, TSS and IST stacks for exceptions.
+The requester sends INIT and waits for reset before rebuilding them for SIPI.
 Restart reuses the CPU's stack and the architecture's start path (x86 repeats
 INIT-SIPI and the TSC handshake, printing no second `OK_TSC_SYNC` line, and
 fails with the CPU parked when the handshake does not verify), waits
 for it to come online with its reported id, puts it back in the online mask,
-requires an IPI answer and then calls `scheduler.online_cpu`. Device lines are
+checks IPI delivery and calls `scheduler.online_cpu`. A missing IPI answer
+reports an error while the admitted CPU stays online. Device lines are
 not rebalanced onto it. Nothing a parked CPU could touch is freed, and
 `OK_SMP_CPUS`, `OK_SMP_IRQS` and `OK_SMP_KERNEL` keep listing it with its
 cumulative counters.

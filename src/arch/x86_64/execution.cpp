@@ -118,6 +118,9 @@ alignas(16) InterruptGate idt[256]{};
 alignas(16) u8 interrupt_stack[64 * 1024]{};
 alignas(16) u8 secondary_interrupt_stacks[smp::max_cpus - 1][16 * 1024]{};
 alignas(16) u8 emergency_stacks[smp::max_cpus][8 * 1024]{};
+// NMIs and machine checks can arrive before SYSCALL switches stacks.
+alignas(16) u8 nmi_stacks[smp::max_cpus][8 * 1024]{};
+alignas(16) u8 machine_check_stacks[smp::max_cpus][8 * 1024]{};
 
 extern "C" void ok_x86_execution_enter(UserFrame*);
 extern "C" void ok_x86_syscall_entry();
@@ -291,6 +294,8 @@ void fill_descriptors(CpuLocal& cpu, uptr rsp0, uptr ist)
     cpu.gdt[6] = tss_address >> 32;
     cpu.tss.rsp[0] = rsp0;
     cpu.tss.ist[0] = ist;
+    cpu.tss.ist[1] = reinterpret_cast<uptr>(nmi_stacks[cpu.logical] + sizeof(nmi_stacks[0]));
+    cpu.tss.ist[2] = reinterpret_cast<uptr>(machine_check_stacks[cpu.logical] + sizeof(machine_check_stacks[0]));
     cpu.stack_top = rsp0;
 }
 
@@ -560,7 +565,7 @@ Status initialize()
     }
     for (usize i = 0; i < ioapic::vector_base + ioapic::max_lines; ++i)
     {
-        install_gate(i, ok_x86_execution_vectors[i], i == 8 ? 1 : 0);
+        install_gate(i, ok_x86_execution_vectors[i], i == 8 ? 1 : i == 2 ? 2 : i == 18 ? 3 : 0);
     }
     install_gate(lapic::timer_vector, reinterpret_cast<uptr>(ok_x86_trap_239));
     install_gate(lapic::ipi_vector, reinterpret_cast<uptr>(ok_x86_trap_240));
@@ -615,6 +620,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     }
     for (const auto& mapping : mappings)
     {
+        ok::smp::rcu_checkpoint();
         if (!admissible(mapping))
         {
             return Status::invalid_argument("invalid native user-page mapping or writable executable page");
@@ -659,6 +665,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present | writable | user;
     for (const auto& mapping : mappings)
     {
+        ok::smp::rcu_checkpoint();
         if (mapping.flags == 0)
         {
             continue; // PROT_NONE owns backing without a PTE.
@@ -706,6 +713,7 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
     usize changed = 0, moved = 0, done = 0;
     for (; done < mappings.size(); ++done)
     {
+        ok::smp::rcu_checkpoint();
         const auto& mapping = mappings[done];
         if (mapping.flags == 0)
         {
@@ -934,6 +942,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     usize cleared = 0;
     for (usize index = 0; index < pages; ++index)
     {
+        ok::smp::rcu_checkpoint();
         auto* entry = leaf_word(*value, address + index * page_size);
         if (entry == nullptr || (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & present) == 0)
         {
@@ -1234,6 +1243,7 @@ Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntr
 
 extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
 {
+    ok::smp::rcu_resume();
     auto& cpu = this_cpu();
     auto& frame = *cpu.active_frame;
     for (usize i = 0; i < 15; ++i)
@@ -1268,36 +1278,47 @@ extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
     }
 }
 
-// Interrupts the kernel takes in its explicit waits, on any CPU: the tick,
-// device lines routed here, the local timer and IPIs. A secondary CPU's local
-// timer ends its interrupt wait, as an IPI does (receive_ipi()).
-extern "C" void ok_x86_execution_kernel_trap(const SavedTrap* saved)
+extern "C" [[noreturn]] void ok_x86_fatal_trap(uptr vector, uptr pc, uptr error)
 {
-    if (platform_vector(saved->vector))
-    {
-        complete_irq(saved->vector, interrupt::TimerWake::idle);
-        return;
-    }
-    if (complete_local(saved->vector))
-    {
-        if (saved->vector == lapic::timer_vector)
-        {
-            ok_interrupt_wake();
-        }
-        return;
-    }
     console("OK_NATIVE_KERNEL_FAULT vector=");
-    console_hex(saved->vector);
+    console_hex(vector);
     console(" pc=");
-    console_hex(saved->pc);
+    console_hex(pc);
     console(" error=");
-    console_hex(saved->error);
+    console_hex(error);
     console("\n");
     outb(0xf4, 0x11);
     for (;;)
     {
         asm volatile("cli; hlt" : : : "memory");
     }
+}
+
+// Interrupts the kernel takes in its explicit waits, on any CPU: the tick,
+// device lines routed here, the local timer and IPIs. A secondary CPU's local
+// timer ends its interrupt wait, as an IPI does (receive_ipi()).
+extern "C" void ok_x86_execution_kernel_trap(const SavedTrap* saved)
+{
+    // Only maskable IRQs exclude both SWAPGS windows. Fault reporting
+    // uses the saved frame and raw serial I/O without consulting GS.
+    const auto vector = saved->vector;
+    if (platform_vector(vector))
+    {
+        ok::smp::rcu_resume();
+        complete_irq(vector, interrupt::TimerWake::idle);
+        return;
+    }
+    if (vector == lapic::timer_vector || vector == lapic::ipi_vector || vector == lapic::spurious_vector)
+    {
+        ok::smp::rcu_resume();
+        complete_local(vector);
+        if (vector == lapic::timer_vector)
+        {
+            ok_interrupt_wake();
+        }
+        return;
+    }
+    ok_x86_fatal_trap(vector, saved->pc, saved->error);
 }
 
 } // namespace ok::arch::execution

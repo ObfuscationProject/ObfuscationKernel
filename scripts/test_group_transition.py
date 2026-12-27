@@ -24,7 +24,7 @@ import sys
 import tempfile
 
 ARCHITECTURES = ('i386', 'x86_64', 'aarch64', 'arm32', 'rv64', 'rv32', 'loongarch64', 'mips', 'mips64', 'ppc')
-SOURCES = ('tests/host/group_transition_tests.cpp', 'src/sched/scheduler.cpp', 'src/sched/descriptions.cpp', 'src/sched/process.cpp',
+SOURCES = ('tests/host/group_transition_tests.cpp', 'src/core/module_tasks.cpp', 'src/sched/scheduler.cpp', 'src/sched/descriptions.cpp', 'src/sched/process.cpp',
            'src/memory/memory.cpp', 'src/net/native_udp.cpp', 'src/fs/vfs.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp')
 
 
@@ -86,6 +86,7 @@ def run_suite(args):
         files.update((root / 'src').rglob('*.inc'))
         files.add(Path(__file__).resolve())
         files.add(root / 'tests/host/race_coverage.hpp')
+        files.add(root / 'tests/host/rcu_trap.hpp')
         for path in sorted(files):
             relative = str(path.relative_to(root))
             digest = sha(path)

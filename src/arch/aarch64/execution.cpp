@@ -449,6 +449,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     }
     for (const auto& mapping : mappings)
     {
+        ok::smp::rcu_checkpoint();
         if (!admissible(mapping))
         {
             return Status::invalid_argument("invalid native user-page mapping or writable executable page");
@@ -488,6 +489,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     populate_kernel(*value.root, *value.directory);
     for (const auto& mapping : mappings)
     {
+        ok::smp::rcu_checkpoint();
         if (mapping.flags == 0)
         {
             continue; // PROT_NONE owns backing without a PTE.
@@ -555,6 +557,7 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
     usize changed = 0, moved = 0, done = 0;
     for (; done < mappings.size(); ++done)
     {
+        ok::smp::rcu_checkpoint();
         const auto& mapping = mappings[done];
         if (mapping.flags == 0)
         {
@@ -801,6 +804,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     usize cleared = 0;
     for (usize index = 0; index < pages; ++index)
     {
+        ok::smp::rcu_checkpoint();
         const uptr page = address + index * page_size;
         auto* entry = leaf_word(*value, page);
         if (entry == nullptr || (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & valid) == 0)
@@ -1078,6 +1082,7 @@ Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntr
 
 extern "C" void ok_arm_execution_trap(u64 vector, uptr capture_sp)
 {
+    ok::smp::rcu_resume();
     u64 syndrome, fault_address;
     asm volatile("mrs %0, esr_el1; mrs %1, far_el1" : "=r"(syndrome), "=r"(fault_address));
     auto& cpu = this_cpu();

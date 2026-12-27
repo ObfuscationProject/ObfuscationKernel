@@ -24,10 +24,12 @@ Status prepare_boot_cpu(const boot::CpuTopologyMap& map);
 // This CPU's identity as the firmware tables name it (APIC id, MPIDR affinity,
 // hart id), read from its own registers.
 [[nodiscard]] u64 current_hardware_id() noexcept;
-// Start logical CPU `cpu` with firmware identity `hardware_id`. It runs the
-// architecture's secondary entry on [stack_lower, stack_top) and then calls
-// ok_smp_secondary_main(cpu). Returns once the start request was issued.
+// Called by launch_secondary with the record in starting. The target
+// reaches ok_smp_secondary_main(cpu) on [stack_lower, stack_top) and
+// waits for the requester's decision before local setup.
 Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr stack_lower, uptr stack_top);
+// On the secondary after it claims admission, before joining RCU.
+void setup_local(ok::smp::CpuId cpu) noexcept;
 // How the started CPUs' clock counters agree with the boot CPU's, for the
 // OK_SMP line's tsc= field (x86_64: sync, adjusted or offset, the worst over
 // the online secondaries; start() fails for a CPU it could not verify), or
@@ -47,15 +49,13 @@ void stop_local() noexcept;
 // touching its stack again. start() starts it again.
 [[noreturn]] void park_self(ok::smp::CpuId cpu) noexcept;
 // On the requesting CPU: `cpu` no longer runs (or never ran) and its stack and
-// start block may be reused: x86 its parked flag, aarch64 PSCI AFFINITY_INFO
+// start block may be reused: x86 its cleared release flag, aarch64 PSCI AFFINITY_INFO
 // OFF, rv64 its cleared start mailbox entry.
 [[nodiscard]] bool parked(ok::smp::CpuId cpu, u64 hardware_id) noexcept;
-// On the requesting CPU, for a CPU that start() launched but bring-up or a
-// restart then gave up on (it never came online, or with another id): send
+// On the requesting CPU, on a start error or cancellation before joining, send
 // it back to a parked state where the architecture can stop another CPU (x86:
 // INIT, after which parked() is true and start() may run again). aarch64 and
-// rv64 cannot; such a CPU idles outside the online mask and parked() stays
-// false, so it is not restarted.
+// rv64 cannot; a late target parks itself.
 void abandon(ok::smp::CpuId cpu, u64 hardware_id) noexcept;
 // On the requesting CPU: why the latest start() of `cpu` failed, as a report
 // token (x86_64: "tsc-absent", "tsc-silent", "tsc-loose", "tsc-refused" or

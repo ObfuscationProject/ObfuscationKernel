@@ -475,6 +475,10 @@ Result<usize> resolve_withheld(
 
 bool resolve_user_fault(sched::ProcessResources& resources, const hw::Trap& trap, u32 translations)
 {
+    if (!smp::check_class_wait(__func__))
+    {
+        return false;
+    }
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     if (resources.mm.dead)
     {
@@ -634,6 +638,7 @@ Status discharge_quarantine(QuarantinedSpace& saved, bool all, uptr begin, usize
     Status result{};
     for (usize index = 0; index < saved.pages.size(); ++index)
     {
+        smp::rcu_checkpoint();
         const auto& page = saved.pages[index];
         const bool selected = all || (size && page.virtual_address >= begin && page.virtual_address - begin < size);
         if (selected && saved.ownership(index) == Ownership::borrowed)
@@ -647,6 +652,7 @@ Status discharge_quarantine(QuarantinedSpace& saved, bool all, uptr begin, usize
     }
     for (usize index = 0; index < saved.pages.size(); ++index)
     {
+        smp::rcu_checkpoint();
         const auto& page = saved.pages[index];
         auto ownership = saved.ownership(index);
         if (ownership != Ownership::pending)
@@ -694,6 +700,7 @@ Status finish_quarantine(QuarantinedSpace& saved, bool retry_owners)
     Status result = retry_owners ? discharge_quarantine(saved) : Status{};
     for (usize index = 0; index < saved.pages.size(); ++index)
     {
+        smp::rcu_checkpoint();
         if (saved.ownership(index) == QuarantinedSpace::Ownership::pending)
         {
             continue;
@@ -724,6 +731,7 @@ Status finish_quarantine(QuarantinedSpace& saved, bool retry_owners)
     }
     for (usize index = 0; index < saved.pages.size(); ++index)
     {
+        smp::rcu_checkpoint();
         if (saved.ownership(index) == QuarantinedSpace::Ownership::pending || saved.pin_held(index))
         {
             return result ? Status::busy("quarantine still owns failed frame retirement") : result;
@@ -1393,6 +1401,7 @@ public:
         }
         for (usize mapping_offset = 0; mapping_offset < size; mapping_offset += hw::page_size)
         {
+            smp::rcu_checkpoint();
             Status status{};
             if (named && offset + mapping_offset >= file_size)
             {
@@ -1434,6 +1443,7 @@ public:
             std::array<std::byte, hw::page_size> page{};
             for (usize mapping_offset = 0; mapping_offset < size; mapping_offset += hw::page_size)
             {
+                smp::rcu_checkpoint();
                 auto read = shared_files.read(shared_file, offset + mapping_offset, page);
                 if (!read)
                 {
@@ -1460,6 +1470,7 @@ public:
         usize copied = 0;
         while (copied < file_bytes)
         {
+            smp::rcu_checkpoint();
             const usize chunk = file_bytes - copied < fs::max_file_data ? file_bytes - copied : fs::max_file_data;
             auto read = source->read(offset + copied, chunk);
             if (!read)
@@ -2422,6 +2433,7 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
     const usize last = record_at(resources.native_pages, address + rounded.value());
     for (usize index = first; index < last; ++index)
     {
+        smp::rcu_checkpoint();
         const auto& page = resources.native_pages[index];
         const auto* frame = owned_frame(resources.native_pages, page);
         if (!frame)
@@ -2476,6 +2488,7 @@ Status native_mprotect(sched::ProcessResources& resources, uptr address, usize l
     Pages candidate = std::move(copied.value());
     for (usize index = first; index < last; ++index)
     {
+        smp::rcu_checkpoint();
         auto& page = candidate[index];
         if (page.shm & shm_revoked)
         {
@@ -2525,6 +2538,7 @@ Status native_munmap(sched::ProcessResources& resources, uptr address, usize len
     const usize last = record_at(pages, address + rounded.value());
     for (usize index = first; index < last; ++index)
     {
+        smp::rcu_checkpoint();
         if (!owns_pool_page(pages, pages[index]))
         {
             return Status::fault("native unmap page has no pool owner");
@@ -2863,6 +2877,7 @@ Result<uptr> native_mremap(
     }
     for (usize index = first; index < last; ++index)
     {
+        smp::rcu_checkpoint();
         const auto* frame = owned_frame(pages, pages[index]);
         if (!frame)
         {
@@ -3038,6 +3053,7 @@ i64 fork_process(
         bool named = false;
         for (const auto& page : parent.native_pages)
         {
+            smp::rcu_checkpoint();
             const auto* source_frame = owned_frame(parent.native_pages, page);
             if (!source_frame)
             {
@@ -3236,6 +3252,10 @@ ok::Status ok::user::native::resolve_user_access(
     const uaccess::Attempt* attempt
 )
 {
+    if (!smp::check_class_wait(__func__))
+    {
+        return Status::denied("cannot resolve user access in this context");
+    }
     auto* owner = space_owner(space);
     if (!owner)
     {

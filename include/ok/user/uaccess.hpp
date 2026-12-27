@@ -125,7 +125,10 @@ inline Status recover(
 
 [[nodiscard]] inline Status copy_from_user(const hw::AddressSpace& space, void* destination, uptr source, usize size)
 {
-    static_cast<void>(smp::check_class_wait("copy_from_user under a spin lock"));
+    if (!smp::check_class_wait("copy_from_user under a spin lock"))
+    {
+        return Status::denied("cannot wait in this context");
+    }
     auto once = [&] { return hw::copy_from_user(space, destination, source, size); };
     auto status = once();
     return status ? status : detail::recover(space, source, size, false, Attempt{once}, status);
@@ -138,7 +141,10 @@ inline Status recover(
     usize size
 )
 {
-    static_cast<void>(smp::check_class_wait("copy_to_user under a spin lock"));
+    if (!smp::check_class_wait("copy_to_user under a spin lock"))
+    {
+        return Status::denied("cannot wait in this context");
+    }
     auto once = [&] { return hw::copy_to_user(space, destination, source, size); };
     auto status = once();
     return status ? status : detail::recover(space, destination, size, true, Attempt{once}, status);
@@ -148,7 +154,10 @@ inline Status recover(
 // write: the check a caller makes before committing to a later copy.
 [[nodiscard]] inline bool user_range(const hw::AddressSpace& space, uptr address, usize size, bool write = false)
 {
-    static_cast<void>(smp::check_class_wait("user_range under a spin lock"));
+    if (!smp::check_class_wait("user_range under a spin lock"))
+    {
+        return false;
+    }
     auto once = [&]
     { return hw::user_range(space, address, size, write) ? Status{} : Status::fault("user range is not accessible"); };
     auto status = once();
@@ -159,7 +168,10 @@ inline Status recover(
 // write. Valid only while the caller holds the owning mm.
 [[nodiscard]] inline Result<u32*> user_word(const hw::AddressSpace& space, uptr address, bool write)
 {
-    static_cast<void>(smp::check_class_wait("user_word under a spin lock"));
+    if (!smp::check_class_wait("user_word under a spin lock"))
+    {
+        return Status::denied("cannot wait in this context");
+    }
     Result<u32*> word = Status::fault();
     auto once = [&]() -> Status
     {

@@ -234,12 +234,14 @@ namespace ok::detail
         {
             // Other CPUs serve their threads while this one waits.
             ok::smp::bkl_unlock();
-            ok::sched::kernel_tasks_idle(true);
             waited = (!native_userland_started || ok::ok_userland_idle()) && ok::interrupt::idle_until_interrupt();
-            ok::sched::kernel_tasks_idle(false);
             if (!waited)
             {
-                desktop_idle();
+                if (ok::smp::rcu_enter(ok::smp::RcuMode::idle))
+                {
+                    desktop_idle();
+                    ok::smp::rcu_resume();
+                }
             }
             ok::interrupt::lock_kernel_serving_interrupts();
         }
