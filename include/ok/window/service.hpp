@@ -140,6 +140,13 @@ struct Window
     bool frame_wanted{};   // Presented, and in no scene yet.
     bool frame_composed{}; // In a scene that is not on the screen yet.
     bool dismissed{};
+    bool undecorated{};
+
+    [[nodiscard]] bool framed() const
+    {
+        return kind == OK_WINDOW_KIND_TOPLEVEL && !undecorated;
+    }
+
     u32 born{}; // The newest press when it was created.
     // Its place and size before it was maximized.
     i32 normal_x{};

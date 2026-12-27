@@ -4049,6 +4049,7 @@ void race(Machine& machine)
     CHECK(machine.free() == free_before && test::lock_violations() == 0);
 }
 #endif
+#include "window_shell_tests.hpp"
 } // namespace
 
 int main()
@@ -4065,6 +4066,7 @@ int main()
         && sizeof(ok_window_title) == 272 && offsetof(ok_window_scene, windows) == 8
         && offsetof(ok_window_scene_window, length) == 48
     );
+    shell_tests();
     roles_and_desktops();
     windows();
     buffers();

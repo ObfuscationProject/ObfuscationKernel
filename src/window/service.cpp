@@ -433,9 +433,9 @@ void Service::index_window(Window& window)
         block.focusable |= bit;
     }
     const auto area = content_area(window);
-    const i64 grip = window.parent ? 0 : window.state & OK_WINDOW_STATE_MAXIMIZED ? screen_.border : screen_.grip;
+    const i64 grip = !window.framed() ? 0 : window.state & OK_WINDOW_STATE_MAXIMIZED ? screen_.border : screen_.grip;
     const i64 left = area.x - grip;
-    const i64 top = area.y - grip - (window.parent ? 0 : screen_.title);
+    const i64 top = area.y - grip - (window.framed() ? screen_.title : 0);
     const i64 right = i64{area.x} + area.width + grip - 1;
     const i64 bottom = i64{area.y} + area.height + grip - 1;
     constexpr i64 last = OK_WINDOW_MAX_EDGE - 1;
@@ -796,8 +796,9 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     const bool popup = request.kind == OK_WINDOW_KIND_POPUP;
     constexpr i32 far = OK_WINDOW_MAX_EDGE;
     if ((!popup && request.kind != OK_WINDOW_KIND_TOPLEVEL) || !edge(request.width) || !edge(request.height)
-        || !zero(request.reserved) || (!popup && (request.parent || request.x || request.y)) || request.x < -far
-        || request.x > far || request.y < -far || request.y > far)
+        || (request.flags & ~(popup ? 0U : OK_WINDOW_CREATE_UNDECORATED)) || !zero(request.reserved)
+        || (!popup && (request.parent || request.x || request.y)) || request.x < -far || request.x > far
+        || request.y < -far || request.y > far)
     {
         return Status::invalid_argument("window record");
     }
@@ -828,6 +829,7 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     } while (!last_window_ || desktop.index->slots[slot_of(last_window_)] || find_window(last_window_));
     record.number = last_window_;
     record.kind = request.kind;
+    record.undecorated = request.flags & OK_WINDOW_CREATE_UNDECORATED;
     record.connection = &connection;
     record.born = desktop.input_serial;
     record.x = request.x;
@@ -1369,6 +1371,7 @@ Status Service::take_scene(
         entry.kind = window->kind;
         entry.state = window->state;
         entry.flags = focused_ == window ? OK_WINDOW_SCENE_FOCUSED : 0U;
+        entry.flags |= window->undecorated ? OK_WINDOW_SCENE_UNDECORATED : 0U;
         entry.x = area.x;
         entry.y = area.y;
         entry.width = picture.width;
@@ -2243,7 +2246,7 @@ Service::Hit Service::hit() const
         {
             return {window, Part::content};
         }
-        if (window->parent)
+        if (!window->framed())
         {
             return {};
         }
@@ -2354,7 +2357,7 @@ void Service::keep_reachable(Window& window) const
     constexpr i64 part = 48;
     const i64 width = window.content ? window.content->width : window.width;
     const i64 left = (width < part ? width : part) - width;
-    const i64 top = i64{screen_.title} + screen_.border;
+    const i64 top = window.framed() ? i64{screen_.title} + screen_.border : 0;
     const i64 last = i64{screen_.width} - (part < screen_.width ? part : screen_.width);
     window.x = bounded(window.x, left < last ? left : last, last);
     window.y = bounded(window.y, top, i64{screen_.height} - 1);
@@ -2362,6 +2365,12 @@ void Service::keep_reachable(Window& window) const
 
 void Service::fill_screen(Window& window)
 {
+    if (!window.framed())
+    {
+        window.x = window.y = 0;
+        configure(window, screen_.width, screen_.height);
+        return;
+    }
     window.x = static_cast<i32>(screen_.border);
     window.y = static_cast<i32>(screen_.border + screen_.title);
     configure(window, screen_.width - 2 * screen_.border, screen_.height - 2 * screen_.border - screen_.title);

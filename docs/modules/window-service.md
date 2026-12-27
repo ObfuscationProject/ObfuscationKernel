@@ -44,6 +44,11 @@ takes, and the kernel decides that from the caller's effective uid.
   no request names a window or buffer of another connection.
 - **Stacking.** A new toplevel goes on top. A popup goes above its toplevel's
   other popups and leaves with its parent.
+- **Client decorations.** Set `OK_WINDOW_CREATE_UNDECORATED` in the first former
+  reserved word of `ok_window_create` for a toplevel. The compositor must omit
+  its frame when the scene carries `OK_WINDOW_SCENE_UNDECORATED`. Hit testing
+  stops at the content edge. Maximization reserves no frame space. A client
+  can still use `ACT` with a content press for move and resize.
 - **Buffers.** The kernel allocates and clears the pages, so no program sees
   another's picture and nobody can shorten a buffer that is being read. A
   presented buffer cannot be presented or destroyed until the next one replaces
@@ -240,7 +245,7 @@ identify which resource ran out. Check the failed operation and errno.
 A program opening one descriptor per window can still hit its file limit.
 Starting a new process per window can still fill the process table.
 
-The v1 records, request numbers and offsets are unchanged.
+Existing v1 record sizes, request numbers and offsets are unchanged.
 `OK_WINDOW_MAX_CONNECTIONS` now gives the service's limit of 224 programs
 per desktop. That constant sizes no wire array. The compositor uses
 `OK_WINDOW_MAX_DESKTOP_WINDOWS` for its scene, picture and title arrays.

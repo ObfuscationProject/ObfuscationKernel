@@ -88,6 +88,8 @@ struct ok_window_desktop
 #define OK_WINDOW_KIND_TOPLEVEL 1U
 #define OK_WINDOW_KIND_POPUP 2U /* bound to a parent, above it, gone with it */
 
+#define OK_WINDOW_CREATE_UNDECORATED 1U /* toplevel with client-side decorations */
+
 struct ok_window_create
 {
     uint32_t size;   /* sizeof(struct ok_window_create) */
@@ -98,7 +100,8 @@ struct ok_window_create
     int32_t x; /* popup: relative to the parent; toplevel: must be 0 */
     int32_t y;
     uint32_t window; /* out: its number, never 0 */
-    uint32_t reserved[4];
+    uint32_t flags;  /* OK_WINDOW_CREATE_* */
+    uint32_t reserved[3];
 };
 
 #define OK_WINDOW_SET_TITLE 1U
@@ -267,11 +270,12 @@ struct ok_window_clipboard
 
 /* One window of the scene that has a picture and is not hidden. */
 #define OK_WINDOW_SCENE_FOCUSED 1U
+#define OK_WINDOW_SCENE_UNDECORATED 2U /* omit the server frame */
 
 struct ok_window_scene_window
 {
     uint32_t window;
-    uint32_t kind;  /* OK_WINDOW_KIND_*: a toplevel has a frame around it */
+    uint32_t kind;  /* OK_WINDOW_KIND_*: only decorated toplevels have frames */
     uint32_t state; /* OK_WINDOW_STATE_* */
     uint32_t flags; /* OK_WINDOW_SCENE_* */
     int32_t x;      /* of the picture on the screen; the frame is outside it */
