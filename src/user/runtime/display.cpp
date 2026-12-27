@@ -121,6 +121,15 @@ bool store_display(const hw::AddressSpace& space, uptr address, const T& value)
     return static_cast<bool>(uaccess::copy_to_user(space, address, &value, sizeof(value)));
 }
 
+void publish_seat_inputs(bool active)
+{
+    for (u32 index = 0; index < display::max_inputs; ++index)
+    {
+        const auto* device = active ? display::seat().input_device(index) : nullptr;
+        interrupt::seat_inputs[index].store(device, std::memory_order_release);
+    }
+}
+
 i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr request, uptr argument)
 {
     auto& space = process.resources().native_space;
@@ -146,7 +155,7 @@ i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr reque
     }
     const bool held = seat.holds(process.pid());
     // Arm before the first poll can bind the input line.
-    interrupt::seat_input_active.store(seat.input_count() != 0, std::memory_order_release);
+    publish_seat_inputs(true);
     auto generation = seat.acquire(process.pid(), [&](display::SeatPid pid) { return alive(kernel, pid); });
     display::reclaim_rescue_console(); // A dead holder's displays, if any.
     if (!generation)
@@ -397,11 +406,14 @@ void wake_nodes(Kernel& kernel)
     static constinit display::SeatPid last_holder{};
     static constinit u64 last_generation{};
     const auto& seat = display::seat();
-    interrupt::seat_input_active.store(seat.holder() && seat.input_count(), std::memory_order_release);
     const bool all = last_holder != seat.holder() || last_generation != seat.generation();
     if (!all && !seat.holder())
     {
         return;
+    }
+    if (all)
+    {
+        publish_seat_inputs(seat.holder() != 0);
     }
     last_holder = seat.holder();
     last_generation = seat.generation();
@@ -532,6 +544,10 @@ bool display_ioctl(
         case fs::DisplayNodeKind::seat:
             // A lease change makes every node of the former holder ready (POLLERR).
             result = seat_control(kernel, process, a[1], a[2]);
+            if (!display::seat().holder())
+            {
+                publish_seat_inputs(false);
+            }
             wake_nodes(kernel);
             return true;
         case fs::DisplayNodeKind::display:
@@ -758,7 +774,7 @@ Status retire_display_owner(sched::ProcessId pid)
     const auto status = display::seat().retire(pid, release_storage);
     if (!display::seat().holder())
     {
-        interrupt::seat_input_active.store(false, std::memory_order_release);
+        publish_seat_inputs(false);
     }
     display::reclaim_rescue_console();
     return status;

@@ -4,6 +4,8 @@
 
 #include "ok/display/seat.hpp"
 
+#include <atomic>
+
 // A platform whose rescue console scans out from kernel memory (ramfb) points
 // the display back at it; platforms without one leave this undefined.
 extern "C" void ok_platform_display_reclaim() __attribute__((weak));
@@ -13,7 +15,7 @@ namespace ok::display
 namespace
 {
 constinit Seat seat_instance{};
-constinit bool rescue_input_lent_{false};
+constinit std::atomic<bool> rescue_input_lent_{};
 } // namespace
 
 void lend_rescue_input(bool lent)

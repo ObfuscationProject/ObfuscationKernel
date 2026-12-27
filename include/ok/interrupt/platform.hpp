@@ -5,6 +5,11 @@
 #include "ok/smp/gate.hpp"
 #include "ok/time/latency_histogram.hpp"
 
+namespace ok::display
+{
+class InputDevice;
+} // namespace ok::display
+
 namespace ok::interrupt
 {
 
@@ -49,6 +54,8 @@ Status bind_request_irq(
     void* context
 );
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
+// A seat driver's bottom half reports only records it just staged for poll().
+void post_input_records(IrqLine line, const display::InputDevice& device, usize added);
 // Runs pending bottom halves on the calling CPU.
 usize drain_platform_irqs();
 // From a user-mode TrapKind::interrupt on boards whose trap path does not claim
@@ -188,6 +195,10 @@ struct PlatformLine
     IrqTrigger trigger{IrqTrigger::level};
 };
 
+#if defined(__x86_64__) || defined(__i386__)
+// Shared PS/2 lines follow the same firmware overrides as the rescue handlers.
+[[nodiscard]] Result<PlatformLine> isa_irq_line(u8 irq, IrqTrigger trigger);
+#endif
 // QEMU virt's virtio-mmio transport `slot` (arm32, aarch64, rv64, rv32).
 [[nodiscard]] Result<PlatformLine> virtio_mmio_line(usize slot);
 // PCI bus 0 device `device`, interrupt pin `pin` (1 = INTA .. 4 = INTD).

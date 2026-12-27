@@ -1,11 +1,12 @@
 #include "ok/interrupt/platform.hpp"
 
 #include "../../interrupt/console_ring.hpp"
-#include "../../interrupt/isa_irq.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/types.hpp"
 #include "ok/display/device.hpp"
 #include "ok/driver/qemu_virt/ramfb.hpp"
+
+#include <atomic>
 
 namespace
 {
@@ -557,8 +558,15 @@ void com1_interrupt(void*, ok::interrupt::IrqLine)
 
 // PS/2 keyboard (line 1) and mouse (line 12) bytes: the loop reads the 8042
 // only after one of them interrupted, until its output buffer is empty.
+constinit std::atomic<bool> lent_before{};
+
 void ps2_interrupt(void*, ok::interrupt::IrqLine)
 {
+    if (ok::display::rescue_input_lent())
+    {
+        lent_before.store(true, std::memory_order_release);
+        return;
+    }
     ok::interrupt::post_event(ok::interrupt::EventSource::input);
 }
 
@@ -605,15 +613,13 @@ extern "C" int ok_platform_input_poll()
     // A seat lease holder reads the 8042 through a driver module meanwhile.
     // The module may reprogram the mouse (standard packets): set it up again
     // once the controller comes back.
-    static bool lent_before = false;
     if (ok::display::rescue_input_lent())
     {
         lent_before = true;
         return -1;
     }
-    if (lent_before)
+    if (lent_before.exchange(false, std::memory_order_acq_rel))
     {
-        lent_before = false;
         ps2_extended_scancode = false;
         ps2_mouse_init();
         // ps2_mouse_init masks the auxiliary line; ok_platform_bind_irqs had both on.

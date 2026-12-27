@@ -154,6 +154,11 @@ public:
         return index < max_inputs && inputs_[index].device;
     }
 
+    [[nodiscard]] const InputDevice* input_device(u32 index) const
+    {
+        return has_input(index) ? inputs_[index].device : nullptr;
+    }
+
     [[nodiscard]] usize scanout_count() const
     {
         usize count = 0;

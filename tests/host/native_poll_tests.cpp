@@ -173,6 +173,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     {
         bool rescue{};
         bool key_ready{};
+        bool incoming{};
 
         u32 capabilities() const override
         {
@@ -253,23 +254,43 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     }
     CHECK(native::display_service(kernel, 2) && sequence() == wakes);
     CHECK(interrupt::start_platform_irqs());
-    const auto handler = +[](void* context, interrupt::IrqLine) { static_cast<Keyboard*>(context)->key_ready = true; };
+    const auto handler = +[](void* context, interrupt::IrqLine line)
+    {
+        auto& device = *static_cast<Keyboard*>(context);
+        if (device.incoming)
+        {
+            device.key_ready = true;
+        }
+        interrupt::post_input_records(line, device, device.incoming ? 1 : 0);
+    };
+    static Keyboard foreign;
+    const auto unrelated = +[](void*, interrupt::IrqLine line) { interrupt::post_input_records(line, foreign, 1); };
+    const auto nic = +[](void*, interrupt::IrqLine) { interrupt::post_event(interrupt::EventSource::network); };
+    CHECK(interrupt::bind_platform_irq(6, interrupt::IrqTrigger::level, unrelated, nullptr));
     CHECK(interrupt::bind_platform_irq(5, interrupt::IrqTrigger::level, handler, &keyboard));
+    CHECK(interrupt::bind_platform_irq(7, interrupt::IrqTrigger::level, nic, nullptr));
     static usize kicks{};
     smp::detail::online.store(3);
     smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
     {
-        CHECK(cpu == 0 && keyboard.key_ready);
+        CHECK(cpu == 0);
         ++kicks;
     };
-    const auto deliver = []
+    const auto deliver = [](interrupt::IrqLine line = 5)
     {
         const smp::ScopedHostedCpu secondary{1};
-        ok_interrupt_top_half(5);
+        ok_interrupt_top_half(line);
         CHECK(interrupt::drain_platform_irqs() == 1);
     };
     read_input();
     CHECK(!complete && process.leader().wait_registration.active());
+    interrupt::post_input_records(5, keyboard, 1); // Outside a handler.
+    CHECK(!interrupt::events_posted());
+    deliver(6);
+    CHECK(!kicks && !interrupt::events_posted());
+    deliver(); // A shared line with no records for the keyboard.
+    CHECK(!kicks && !interrupt::events_posted());
+    keyboard.incoming = true;
     deliver();
     deliver();
     CHECK(kicks == 1 && interrupt::events_posted());
@@ -287,13 +308,23 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     CHECK(kicks == 2 && interrupt::events_posted());
     CHECK(native::display_service(kernel, 2) && sequence() == ++wakes);
     CHECK(!interrupt::events_posted());
+    // Servicing the seat between NIC completions must not add an IPI.
+    for (usize n = 1; n <= 2; ++n)
+    {
+        deliver(7);
+        CHECK(kicks == 2 + n && interrupt::take_event(interrupt::EventSource::network));
+        CHECK(!interrupt::events_posted());
+        CHECK(native::display_service(kernel, 2) && sequence() == ++wakes);
+    }
     control(OK_SEAT_IOC_RELEASE);
     deliver();
-    CHECK(kicks == 2 && !interrupt::events_posted());
+    CHECK(kicks == 4 && !interrupt::events_posted());
     smp::detail::ipi_sender = nullptr;
     smp::detail::online.store(1);
     smp::cpu_record(0).ipi_pending.store(0);
     CHECK(interrupt::unbind_platform_irq(5, handler, &keyboard));
+    CHECK(interrupt::unbind_platform_irq(6, unrelated, nullptr));
+    CHECK(interrupt::unbind_platform_irq(7, nic, nullptr));
     CHECK(!native::display_service(kernel, 3) && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     read_input();

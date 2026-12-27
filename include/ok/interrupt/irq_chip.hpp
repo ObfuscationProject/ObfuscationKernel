@@ -554,6 +554,12 @@ public:
         return line < max_irq_lines && lines_[line].running.load(std::memory_order_acquire) != 0;
     }
 
+    [[nodiscard]] bool running_here(IrqLine line) const
+    {
+        return line < max_irq_lines
+               && lines_[line].running.load(std::memory_order_relaxed) == running_value(smp::current_cpu());
+    }
+
     // Some line may be pending (sequentially consistent with the top half's
     // store, so a waiter that published itself first cannot miss it).
     [[nodiscard]] bool pending() const

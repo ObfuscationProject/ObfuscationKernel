@@ -90,12 +90,20 @@ change, the pass updates the readiness clock and skips node wakes, even
 while a revocation event remains readable. A mode change wakes from its
 ioctl. A woken read re-dispatches.
 
-A lease with input devices arms a seat wake. Module handlers can stage input
-without posting the rescue console's input event. After a nonempty IRQ drain
-the kernel therefore marks seat work pending. A remote drain that sets the
-mark sends CPU 0 a device IPI. This may also wake the seat for an unrelated
-device. CPU 0 checks the mark before idling and clears it before polling, so
-a handler racing the poll leaves work for another pass. Housekeeping samples
+While a lease is active the kernel publishes the attached input devices
+for IRQ handlers. ObfuscationOS input drivers must call
+`interrupt::post_input_records(line, device, added)` from the bottom half
+after publishing new records for `poll()`. Pass the number actually queued.
+An empty harvest, an unrelated device, or a call outside that line's
+handler on the calling CPU cannot post seat work. On the PC, while the
+8042 is lent, the rescue handlers skip their input post. The PS/2 driver
+must share ISA IRQs 1 and 12 (resolve each with `isa_irq_line` and edge
+trigger), serialize harvesting across both lines and notify for records
+it staged. Drivers without an IRQ continue to use periodic service.
+
+The first remote post sends CPU 0 a device IPI. CPU 0 checks the mark
+before idling and clears it before polling, so a handler racing the poll
+leaves work for another pass. Housekeeping samples
 the service clock after taking its turn and keeps the readiness time
 monotonic. Idle ticks still serve polled controllers and software vblank.
 

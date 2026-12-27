@@ -553,6 +553,25 @@ Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context)
     return router.unbind(line, handler, context);
 }
 
+void post_input_records(IrqLine line, const display::InputDevice& device, usize added)
+{
+    if (!added || !router.running_here(line))
+    {
+        return;
+    }
+    for (const auto& input : seat_inputs)
+    {
+        if (input.load(std::memory_order_acquire) == &device)
+        {
+            if (!seat_work_pending.exchange(true, std::memory_order_acq_rel) && smp::current_cpu() != event_consumer)
+            {
+                smp::send_ipi(event_consumer, smp::ipi_device);
+            }
+            return;
+        }
+    }
+}
+
 usize drain_platform_irqs()
 {
     if (retired.load(std::memory_order_acquire))
@@ -565,13 +584,6 @@ usize drain_platform_irqs()
     const usize serviced = router.drain();
     if (serviced != 0)
     {
-        // A module handler can stage input without posting a rescue event.
-        // Publish after the handlers so the next seat pass sees that input.
-        if (seat_input_active.load(std::memory_order_acquire)
-            && !seat_work_pending.exchange(true, std::memory_order_acq_rel) && smp::current_cpu() != event_consumer)
-        {
-            smp::send_ipi(event_consumer, smp::ipi_device);
-        }
         bump(local_interrupts().serviced, serviced);
         smp::bkl_mark_work();
     }

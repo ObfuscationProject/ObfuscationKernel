@@ -97,8 +97,8 @@ lock while it waits. An x86_64 boot left on the 8259 fallback polls there. The b
 `idle_until_interrupt()`, which top halves on other CPUs do not end: a
 secondary CPU drains the lines it took in its next runtime step (before the
 runtime admits it, whenever the kernel lock is free), and the event posts of
-those bottom halves reach CPU 0 as IPIs. While seat0 has a lease and input
-devices, a nonempty drain also posts a separate seat wake. The first remote
+those bottom halves reach CPU 0 as IPIs. Only a bottom half reporting new
+records from a leased input device with `post_input_records` posts seat work. The first remote
 post of a burst sends a device IPI. CPU 0 checks for pending seat work before
 halting and consumes it at the next seat service pass
 ([display and input](display-input.md)).
@@ -144,7 +144,7 @@ Line N is GSI N on vector 32 + N (`execution.S` has stubs for vectors
 trigger mode comes from the binding, polarity from the MADT (an override,
 else ISA active high, else PCI active low). The CPU that took the vector
 completes it with a local APIC EOI, which also clears a level line's Remote
-IRR. `isa_irq_line()` (`src/interrupt/isa_irq.hpp`) and `pci_intx_line()`
+IRR. `isa_irq_line()` (`ok/interrupt/platform.hpp`) and `pci_intx_line()`
 translate an ISA IRQ through the overrides. The user trap path and the
 kernel's waits (`halt_until_interrupt()`, `wait_local()` and the
 `sti; nop; cli` window of `serve_local_interrupts()`) run top halves on any
