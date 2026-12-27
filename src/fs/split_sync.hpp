@@ -19,6 +19,7 @@ struct SyncTicket
     bool (*yield)(u64){};
     u64 started{};
     bool waiting{};
+    bool draining{};
     bool retry{}; // Joined before admission. The original operation still has to run.
     u64 request{};
     bool (*ready)(void*, u64, u64){};
@@ -28,7 +29,8 @@ struct SyncTicket
     Status poll(bool drain = false)
     {
         waiting = false;
-        auto status = advance(mount, serial, drain ? nullptr : this);
+        draining = drain;
+        auto status = advance(mount, serial, this);
         if (status.code() != StatusCode::would_block)
         {
             mount = nullptr;

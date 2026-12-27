@@ -1200,13 +1200,17 @@ Status Ext4FileSystem::empty_log()
 Status Ext4FileSystem::start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce)
 {
     auto& state = checkpoint_;
+    if (failed_)
+    {
+        return Status::io_error("ext4 checkpoint failed");
+    }
+    if (!state.serial)
+    {
+        state.serial = 1;
+    }
     if (state.serial == ~u64{0})
     {
         ticket = nullptr;
-    }
-    else
-    {
-        ++state.serial;
     }
     state.phase = phase;
     state.quiesce = quiesce;
@@ -1447,6 +1451,11 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
             default:
                 return fail(Status::fault("invalid ext4 checkpoint phase"));
         }
+    }
+    // Only successful checkpoints retire their serial. Failure quarantines the mount.
+    if (state.serial != ~u64{0})
+    {
+        ++state.serial;
     }
     return {};
 }

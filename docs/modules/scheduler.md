@@ -216,8 +216,9 @@ admission on drain completion or cancellation.
 A captured ext4 write can also suspend inside a chunk. It keeps both
 claims and the resolved append offset. On resume the thread finishes the
 pending checkpoint before staging more input. A successful checkpoint
-advances the saved prefix and any sequential offset exactly once. A
-failure returns the earlier prefix or EIO. A call that joined another
+advances the saved prefix and any sequential offset exactly once, even
+if another checkpoint fails before the caller resumes or exits. Failure
+of the pending chunk returns the earlier prefix or EIO. A call that joined another
 checkpoint returns any completed prefix or retries its first chunk after
 that generation.
 An arriving fsync then runs its own synchronization.

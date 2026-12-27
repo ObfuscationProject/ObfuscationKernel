@@ -158,7 +158,7 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
 
 Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
 {
-    if (ticket)
+    if (!ticket->draining)
     {
         if (!gate_.try_enter())
         {
@@ -173,8 +173,13 @@ Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
     {
         // A helper finished this generation. Even this short gate hold
         // can owe a last release its detached-inode drain.
+        const bool written = ticket->accepted && !ticket->retry && serial < checkpoint_.serial;
         const bool failed = failed_;
         const auto finished = finish_operation();
+        if (written)
+        {
+            return {};
+        }
         return failed ? Status::io_error("ext4 checkpoint failed") : finished;
     }
     return finish_checkpoint(ticket);
@@ -182,8 +187,13 @@ Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
 
 Status Ext4FileSystem::finish_checkpoint(SyncTicket* ticket)
 {
-    auto status = advance_checkpoint(ticket);
+    auto status = advance_checkpoint(ticket && ticket->draining ? nullptr : ticket);
     const auto finished = finish_operation(status.ok());
+    // Reclaiming a detached inode can fail after the write is durable.
+    if (status && ticket && ticket->accepted && !ticket->retry)
+    {
+        return {};
+    }
     return status ? finished : status;
 }
 

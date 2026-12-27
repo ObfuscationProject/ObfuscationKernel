@@ -1151,6 +1151,8 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
         joined_prefix,
         failed,
         prefix,
+        late,
+        late_exit,
         killed,
         stopped,
         exec
@@ -1164,6 +1166,8 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
           Case::joined_prefix,
           Case::failed,
           Case::prefix,
+          Case::late,
+          Case::late_exit,
           Case::killed,
           Case::stopped,
           Case::exec})
@@ -1234,7 +1238,30 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
             CHECK(s.close_descriptor(p.resources(), 4));
             std::memset(user(info_address), 0, sizeof(vectors));
             std::memset(user(input), 'Z', page);
-            if (scenario == Case::killed)
+            const bool late = scenario == Case::late || scenario == Case::late_exit;
+            if (late)
+            {
+                // Another fsync finishes the append, then fails its own log flush.
+                fs::SyncTicket helper{};
+                {
+                    const fs::SyncScope scope(node, helper);
+                    CHECK(!node->sync() && helper.retry && helper.serial == request.sync.serial);
+                }
+                CHECK(helper.poll(true) && volume->durable_report().commits == before.commits + 1);
+                disk.fail_at = disk.barriers + 1;
+                helper = {};
+                {
+                    const fs::SyncScope scope(node, helper);
+                    CHECK(!node->sync() && helper.mount && !helper.retry);
+                }
+                for (usize turn = 0; helper.mount && turn < 64; ++turn)
+                {
+                    static_cast<void>(helper.poll());
+                }
+                CHECK(!helper.mount && !node->sync() && open->offset == 17);
+            }
+            const bool killed = scenario == Case::killed || scenario == Case::late_exit;
+            if (killed)
             {
                 static_cast<void>(s.request_group_exit(pid, {0, 9}));
             }
@@ -1261,13 +1288,13 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
                 }
                 CHECK(native::step(kernel));
             }
-            const bool one = scenario == Case::killed || scenario == Case::stopped || scenario == Case::prefix;
+            const bool one = killed || late || scenario == Case::stopped || scenario == Case::prefix;
             const auto expected = one || scenario == Case::joined_prefix ? page : 2 * page;
             const bool failed = scenario == Case::failed;
             CHECK(!disk.active && !io::owners && !io::polling && !request.caller.tid);
             CHECK(!other.mount || other.poll());
             CHECK(open->offset == (failed || positioned ? 17 : expected));
-            if (scenario != Case::killed)
+            if (!killed)
             {
                 CHECK(
                     !t.syscall_pending
@@ -1278,7 +1305,7 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
             {
                 CHECK(p.job_control().stopped);
             }
-            if (failed || scenario == Case::prefix)
+            if (failed || late || scenario == Case::prefix)
             {
                 CHECK(!node->sync() && volume->durable_report().commits == before.commits + (failed ? 0 : 1));
             }

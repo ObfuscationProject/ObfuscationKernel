@@ -173,7 +173,10 @@ serializes pollers and protects the retired result until a finisher consumes
 it. The runtime completes exact scheduler tickets after releasing the
 provider and device gates. It rechecks after registration and keeps a 1 ms
 retry deadline for lost interrupts. Late polls cannot advance another
-checkpoint. A failed mount also reports failure to late waiters.
+checkpoint. The mount advances its checkpoint serial only on success.
+A late writer, including one being cancelled, counts a chunk from a
+retired generation even if a later device request failed. The failure
+still reaches sync waiters and subsequent operations.
 
 CPU 0 advances a periodic ticket on each housekeeping pass and starts new
 age checks at most once per second. Without a submission companion the same
@@ -189,8 +192,8 @@ PREPARE and refused COMMIT leave housekeeping running.
 
 Group exit drains a captured write or sync before releasing its original
 description and claims. A successful pending sequential write publishes
-its resolved end offset even if the caller exits. A failed commit leaves
-that chunk out of both the count and position. Native shared file mappings
+its resolved end offset even if the caller exits. Failure of the chunk's
+own commit leaves it out of both the count and position. Native shared file mappings
 use shared memory and cannot map an ext4 file.
 
 ### Driver and SDK boundary

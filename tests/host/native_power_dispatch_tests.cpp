@@ -326,7 +326,7 @@ void periodic_shutdown(Kernel& kernel, std::string_view mode)
             ticket->advance = [](void* mount, u64, fs::SyncTicket* next)
             {
                 // To the end in one call: the driver, not the kernel, gives up.
-                CHECK(!next && native::steps_closed.load() && storage_pending);
+                CHECK(next && next->draining && native::steps_closed.load() && storage_pending);
                 const auto status = *static_cast<Status*>(mount);
                 storage_pending = status.message() == "periodic request timed out";
                 return status;
