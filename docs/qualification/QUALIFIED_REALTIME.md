@@ -79,9 +79,9 @@ from the EFI configuration table (virt) or ePAPR r3 (ppce500). It requires
 one enabled matching device with enabled ancestors, translates the complete
 register extent through bus `ranges` and checks the supervisor mapping before
 MMIO. Missing, malformed or ambiguous descriptions have no fixed-address
-fallback. Discovery starts the monotonic clock and acquires the one-shot
-anchor before root mount, including on standalone boots. Calling
-`read_epoch_source` before discovery refuses without touching the device.
+fallback. Discovery reads the clock once for its boot line and publishes
+nothing: the one-shot anchor is acquired where the other boards acquire it.
+Calling `read_epoch_source` before discovery refuses without touching the device.
 
 - The `loongson,ls7a-rtc` node supplies a word-aligned `reg` in the virt I/O
   window (normally `0x100d0100`, length `0x100`). Direct `-kernel` boot

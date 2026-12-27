@@ -24,8 +24,8 @@ struct CmosClock
 };
 
 // Boot only, while firmware memory is still mapped (src/arch/platform_power.cpp):
-// installs the PC and Malta CMOS clocks, or discovers and anchors the FDT
-// clock on LoongArch virt and ppce500. Until then read_epoch_source refuses
+// installs the PC and Malta CMOS clocks, or finds the FDT clock
+// on LoongArch virt and ppce500. Until then read_epoch_source refuses
 // on those profiles without a device access. Reports OK_RTC_PLATFORM.
 void discover_realtime_source(void (*write)(std::string_view text)) noexcept;
 void install_cmos_clock(CmosClock clock) noexcept;

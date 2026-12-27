@@ -5,7 +5,6 @@
 // what it found. Nothing here writes a power register.
 //
 // Clock discovery reuses these ACPI and FDT handoffs.
-#include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/boot/acpi.hpp"
@@ -395,17 +394,13 @@ void discover_realtime_source([[maybe_unused]] void (*write)(std::string_view te
     const auto base = blob.empty() ? Result<uptr>{Status::unsupported(reason)} : rtc_registers(blob, device);
     install_fdt_clock(base ? base.value() : 0);
 
-    // Standalone boots have no user runtime to acquire the anchor.
-    auto status = initialize_clock();
-    if (status)
-    {
-        status = initialize_realtime();
-    }
     if (!write)
     {
         return;
     }
-    const auto now = status ? realtime() : Result<time::EpochTime>{status};
+    // A reading for the log only: the runtime publishes the time, once
+    // (initialize_realtime).
+    const auto now = read_epoch_source();
     write("OK_RTC_PLATFORM device=");
     write(!base ? "none" : device == boot::FdtRtc::ls7a ? "ls7a" : "ds1338");
     write(" description=fdt");
@@ -417,7 +412,7 @@ void discover_realtime_source([[maybe_unused]] void (*write)(std::string_view te
     else
     {
         write(" available=1 epoch_seconds=");
-        auto seconds = static_cast<u64>(now.value().seconds);
+        auto seconds = static_cast<u64>(now.value().time.seconds);
         char digits[20];
         usize start = sizeof(digits);
         do
