@@ -130,7 +130,15 @@ Status SchedulerState::shutdown_endpoint_status() const
     {
         return Status::busy("shutdown retains a prepared descriptor or endpoint operation");
     }
-    return unix_endpoint_count() ? Status::busy("shutdown retains a pathname UNIX endpoint") : Status{};
+    // Check endpoints in the same table snapshot as the reservations.
+    for (const auto& endpoint : unix_endpoints_)
+    {
+        if (endpoint.used)
+        {
+            return Status::busy("shutdown retains a pathname UNIX endpoint");
+        }
+    }
+    return {};
 }
 
 Result<i32> SchedulerState::create_unix_socket(ProcessResources& resources, bool close_on_exec, u32 status_flags)

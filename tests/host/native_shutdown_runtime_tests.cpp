@@ -2,7 +2,6 @@
 #define OK_SHUTDOWN_RUNTIME_MODEL 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_NATIVE_SIGNAL_RUNTIME 1
-#define OK_ENABLE_TEST_POINTS 1
 #include "native_clock_model.hpp"
 
 #include <string_view>

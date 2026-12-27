@@ -135,6 +135,9 @@ Result<hw::Trap> enter_unlocked(
     u64
 )
 {
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(backend);
+#endif
     if (!smp::rcu_check(smp::RcuCheck::transition, __func__))
     {
         return Status::denied("user entry inside an RCU reader");
@@ -150,10 +153,22 @@ Result<hw::Trap> enter_unlocked(
     {
         smp::bkl_unlock();
     }
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(account);
+#endif
     runtime_kernel->scheduler().account_user_mode(Entry::begin);
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(space);
+#endif
     smp::begin_user(space.root);
     // Trap handlers can resume earlier. Always close failed entries here.
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(rcu);
+#endif
     const bool entered = smp::rcu_enter(smp::RcuMode::user);
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(enter);
+#endif
     auto trap = entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
     if (entered)
     {
@@ -254,6 +269,7 @@ void wait_other_steps(Kernel& kernel)
     // before its check (both sequentially consistent): a step either sees
     // the close and leaves, or is seen active here and waited for.
     steps_closed.store(true, std::memory_order_seq_cst);
+    smp::return_work[0].post();
     const auto self = smp::current_cpu();
     auto busy = [&]
     {
@@ -428,9 +444,7 @@ extern "C" bool ok_smp_secondary_step(ok::smp::CpuId cpu)
     if (!secondary_admission.load(std::memory_order_acquire))
     {
         // Not serving threads yet: drain a line this CPU took only while the
-        // kernel lock is free (the boot CPU idles), since that idle wait does
-        // not end for top halves taken here; boot still attaches drivers
-        // under the lock.
+        // kernel lock is free. Boot still attaches drivers under the lock.
         if (ok::interrupt::platform_irq_pending() && ok::smp::bkl_try_lock())
         {
             static_cast<void>(ok::interrupt::drain_platform_irqs());
@@ -475,7 +489,7 @@ bool step_from_kernel_loop(Kernel& kernel)
     {
         smp::bkl_unlock();
     }
-    const bool stepped = step(kernel);
+    const bool stepped = run_step(kernel, true);
     if (held)
     {
         interrupt::lock_kernel_serving_interrupts();

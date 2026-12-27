@@ -1,4 +1,5 @@
 #include "../arch/clock_counter.hpp"
+#include "../smp/cpu_time.hpp"
 #include "idle_deadline.hpp"
 #include "isa_irq.hpp"
 #include "ok/arch/clock.hpp"
@@ -7,6 +8,7 @@
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "ok/smp/return_work.hpp"
 
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
 #include "../arch/x86_64/ioapic.hpp"
@@ -224,10 +226,19 @@ smp::CpuId spread_target(IrqLine line, u32 allowed)
     return interrupt::idle_arm(idle, timer, arch::detail::monotonic_at_counter, arch::detail::read_clock_counter);
 }
 
+void begin_idle_wait(const IdleDeadline* idle)
+{
+    // Device waits inside syscalls still belong to the caller.
+    if (idle)
+    {
+        smp::cpu_time[smp::current_cpu()].begin_idle_wait();
+    }
+}
+
 bool idle_clear()
 {
-    return sched::idle_window.valid() && !router.pending() && !events_posted()
-           && !local_interrupts().woken.load(std::memory_order_relaxed);
+    return sched::idle_window.valid() && !smp::return_work[smp::current_cpu()].pending() && !router.pending()
+           && !events_posted() && !local_interrupts().woken.load(std::memory_order_relaxed);
 }
 
 [[maybe_unused]] bool admit_halt(const IdleDeadline* idle)
@@ -325,6 +336,13 @@ using arch::riscv::Clint;
 using arch::riscv::mie_meie, arch::riscv::mie_msie, arch::riscv::mie_mtie;
 #endif
 
+void finish_idle_wait()
+{
+#if defined(OK_PLATFORM_IRQ_WAIT) || defined(OK_IRQ_WAIT_TIME_MODEL)
+    smp::cpu_time[smp::current_cpu()].end_idle_wait();
+#endif
+}
+
 bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
 {
 #if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || defined(__i386__))
@@ -332,6 +350,7 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     {
         return false;
     }
+    begin_idle_wait(idle);
     asm volatile("sti; hlt; cli" : : : "memory");
 #elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__arm__) || defined(__aarch64__))
     // WFI wakes on a pending IRQ even with the IRQ mask set, so the kernel
@@ -346,7 +365,9 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
         disarm_idle_tick();
         return false;
     }
+    begin_idle_wait(idle);
     asm volatile("dsb sy\nwfi" : : : "memory");
+    finish_idle_wait();
     smp::rcu_resume();
     const u32 acknowledge = PlatformIrqChip::claim();
     const u32 id = acknowledge & 0x3ff;
@@ -402,7 +423,9 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
         asm volatile("csrs mstatus, %0" : : "r"(status & uptr{8}) : "memory");
         return false;
     }
+    begin_idle_wait(idle);
     asm volatile("csrw mie, %0\nwfi\ncsrw mie, zero" : : "r"(mie_mtie | mie_meie | mie_msie) : "memory");
+    finish_idle_wait();
     smp::rcu_resume();
     uptr pending;
     asm volatile("csrr %0, mip" : "=r"(pending));
@@ -468,7 +491,9 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     }
     if (sleep)
     {
+        begin_idle_wait(idle);
         asm volatile("dbar 0\nidle 0" : : : "memory");
+        finish_idle_wait();
     }
     uptr estat;
     asm volatile("csrrd %0, 0x5" : "=r"(estat));
@@ -515,7 +540,9 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
         asm volatile("mtc0 %0, $11\n\tehb" : : "r"(u32{0}) : "memory");
         return false;
     }
+    begin_idle_wait(idle);
     ok_mips_idle(0x8400);
+    finish_idle_wait();
     u32 cause, now;
     asm volatile("mfc0 %0, $13" : "=r"(cause));
     asm volatile("mfc0 %0, $9" : "=r"(now));
@@ -561,7 +588,9 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
         return false;
     }
     asm volatile("mtspr 340, %0\n\tisync" : : "r"(die) : "memory");
+    begin_idle_wait(idle);
     ok_ppc_idle(msr | 0x8000u | 0x00040000u);
+    finish_idle_wait();
     u32 tsr;
     asm volatile("mfspr %0, 336" : "=r"(tsr));
     asm volatile("mtspr 340, %0\n\tmtspr 336, %1\n\tmtspr 1008, %2\n\tisync"
@@ -913,7 +942,9 @@ bool wait_here(u32 waits, IdleDeadline* idle = nullptr)
     // spurious claim) halts again rather than returning with nothing to do.
     while (!self.woken.load(std::memory_order_relaxed))
     {
-        if (idle && (!sched::idle_window.valid() || router.pending() || events_posted()))
+        if (idle
+            && (!sched::idle_window.valid() || smp::return_work[smp::current_cpu()].pending() || router.pending()
+                || events_posted()))
         {
             break;
         }
@@ -923,6 +954,7 @@ bool wait_here(u32 waits, IdleDeadline* idle = nullptr)
             return false;
         }
         const bool halted = halt_until_interrupt(idle);
+        finish_idle_wait(); // Also covers a spurious wake.
         smp::rcu_resume();
         if (!halted)
         {
@@ -968,6 +1000,10 @@ bool wait_for_line(IrqLine line)
 bool idle_until_interrupt(u64 deadline)
 {
     if (!platform_irqs_started() || !platform_irqs_supported())
+    {
+        return false;
+    }
+    if (!smp::return_work[smp::current_cpu()].try_idle())
     {
         return false;
     }
@@ -1126,7 +1162,9 @@ void post_event(EventSource source)
     {
         bump(local_interrupts().events[index].posted);
     }
-    if (!posted[index].exchange(true, std::memory_order_acq_rel) && smp::current_cpu() != event_consumer)
+    const bool wake = !posted[index].exchange(true, std::memory_order_acq_rel);
+    smp::return_work[event_consumer].post_before_wake();
+    if (wake && smp::current_cpu() != event_consumer)
     {
         smp::send_ipi(event_consumer, smp::ipi_device);
     }
@@ -1282,6 +1320,7 @@ IrqStatistics platform_irq_statistics()
 // and other CPUs waiting in wait_for_interrupt() are sent an IPI.
 extern "C" void ok_interrupt_top_half(ok::interrupt::IrqLine line)
 {
+    ok::interrupt::finish_idle_wait();
     using namespace ok::interrupt;
     // Top halves take only ranks from irq_router up (top_half_asserts).
     const ok::smp::TopHalfScope top_half;
@@ -1291,18 +1330,22 @@ extern "C" void ok_interrupt_top_half(ok::interrupt::IrqLine line)
     self.woken.store(true, std::memory_order_relaxed);
     if (pending)
     {
+        ok::smp::return_work[0].post();
         wake_waiters(ok::smp::current_cpu(), line);
     }
 }
 
 extern "C" void ok_interrupt_tick()
 {
+    ok::interrupt::finish_idle_wait();
     auto& self = ok::interrupt::local_interrupts();
     ok::interrupt::bump(self.ticks);
+    ok::smp::return_work[0].post();
     self.woken.store(true, std::memory_order_relaxed);
 }
 
 extern "C" void ok_interrupt_wake()
 {
+    ok::interrupt::finish_idle_wait();
     ok::interrupt::local_interrupts().woken.store(true, std::memory_order_relaxed);
 }

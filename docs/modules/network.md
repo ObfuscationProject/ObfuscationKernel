@@ -260,8 +260,10 @@ scheduler heap. DNS resolution runs outside this stack. A resolver waiting
 on a socket uses the same receive or poll deadline as any other caller.
 
 Queued output with credit, loopback work, deferred closes and undelivered
-readiness changes require another pass. An update on a secondary CPU
-cancels CPU 0's published idle window and kicks it once. The first link
+readiness changes require another pass. CPU 0 also checks the network
+deadline before repeating a syscall and keeps it as a limit for the turn.
+A socket update on any CPU posts CPU 0 and cancels its published idle
+window. The first remote cancellation sends one kick. The first link
 pass obtains initial credit. A driven link then uses device posts for RX
 and TX completions. A full control queue defers new solicitations until
 space returns, while expiry still runs. A link without a bound line

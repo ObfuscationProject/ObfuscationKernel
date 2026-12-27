@@ -126,13 +126,14 @@ void mixed_clients()
         static unsigned calls{};
         RcuHead head{};
         const ScopedHostedCpu boot(0);
+        return_work[0].begin();
         sched::idle_window.begin();
         assert(!sched::kernel_tasks_pending() && sched::kernel_timer_deadline() == ~u64{0});
         assert(rcu_enter(RcuMode::idle));
         {
             const ScopedHostedCpu producer(1);
             call_rcu(head, [](RcuHead*) { ++calls; });
-            assert(!sched::idle_window.valid());
+            assert(!sched::idle_window.valid() && return_work[0].pending());
             assert(!rcu.poll_grace_period());
             rcu_report();
             assert(rcu.poll_grace_period());
@@ -255,7 +256,11 @@ void submissions()
     auto& live = loader.modules_[5];
     live.state = NativeModuleState::live;
     live.generation = 52;
+    return_work[0].begin();
+    sched::idle_window.begin();
     assert(native_module_queue_delayed_work({5, 52}, &queue, work, 10));
+    assert(return_work[0].pending() && !sched::idle_window.valid() && sched::kernel_timer_deadline() == 10);
+    sched::idle_window.end();
     // The timer still has to use the queue, which stays open and allocated.
     assert(native_module_workqueue_destroy({5, 52}, &queue).code() == StatusCode::busy);
     assert(native_module_mod_delayed_work({5, 52}, &queue, work, 10));

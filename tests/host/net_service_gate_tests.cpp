@@ -303,16 +303,30 @@ int main()
 {
     scope_nesting();
     {
-        const smp::ScopedHostedCpu other{1};
+        const smp::ScopedHostedCpu boot{0};
+        smp::return_work[0].begin();
         sched::idle_window.begin();
+        CHECK(smp::return_work[0].try_idle());
+        static unsigned wakes{};
+        smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+        {
+            CHECK(cpu == 0 && smp::return_work[0].pending());
+            ++wakes;
+        };
+        const smp::ScopedHostedCpu other{1};
         {
             const net::ServiceScope read;
         }
-        CHECK(sched::idle_window.valid());
+        CHECK(sched::idle_window.valid() && !smp::return_work[0].pending());
         {
             const net::ServiceScope write{net::ServiceScope::Access::update};
         }
-        CHECK(!sched::idle_window.valid());
+        CHECK(!sched::idle_window.valid() && smp::return_work[0].pending());
+        {
+            const net::ServiceScope again{net::ServiceScope::Access::update};
+        }
+        CHECK(wakes == 1);
+        smp::detail::ipi_sender = nullptr;
         sched::idle_window.end();
     }
     transmit_versus_poller();

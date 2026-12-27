@@ -8,6 +8,7 @@
 #include "ok/uapi/syscall.h"
 #include "ok/user/native_power_profile.hpp"
 #include "ok/user/runtime.hpp"
+#include "shutdown_commit.hpp"
 
 extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem&, ok::SystemPowerAction)
     __attribute__((weak));
@@ -190,8 +191,7 @@ Status commit_native_shutdown(Kernel& kernel, ShutdownTicket ticket)
     {
         return Status::denied("shutdown kernel instance differs");
     }
-    auto caller = user::native::shutdown_caller(kernel);
-    return caller ? coordinator.commit(caller.value(), ticket) : caller.status();
+    return detail::commit_and_notify(coordinator, user::native::shutdown_caller(kernel), ticket);
 }
 
 Result<u32> prepare_native_power(Kernel& kernel, u32 action)

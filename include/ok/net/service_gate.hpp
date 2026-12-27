@@ -16,6 +16,7 @@
 #include "ok/sched/idle_window.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/gate.hpp"
+#include "ok/smp/return_work.hpp"
 
 namespace ok::net
 {
@@ -43,10 +44,14 @@ public:
         {
             service_gate.leave();
         }
-        // An AP may have queued output after CPU 0 sampled the link.
-        if (access_ == Access::update && smp::current_cpu() != 0 && sched::idle_window.interrupt())
+        // A socket call can advance the deadline cached by CPU 0.
+        if (access_ == Access::update)
         {
-            smp::send_ipi(0, smp::ipi_kick);
+            smp::return_work[0].post_before_wake();
+            if (sched::idle_window.earlier(smp::current_cpu() != 0))
+            {
+                smp::send_ipi(0, smp::ipi_kick);
+            }
         }
     }
 

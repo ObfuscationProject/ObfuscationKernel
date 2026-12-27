@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/smp/lock.hpp"
+#include "ok/smp/return_work.hpp"
 
 namespace ok::sched
 {
@@ -194,6 +195,7 @@ public:
                 rcu_head_ = &head;
             }
             rcu_tail_ = &head;
+            return_work[0].post_before_wake();
         }
         if constexpr (Platform::concurrent)
         {
@@ -207,7 +209,9 @@ public:
     [[nodiscard]] u64 request_period()
     {
         RcuGuard guard(rcu_lock_);
-        return request_locked();
+        const auto target = request_locked();
+        return_work[0].post();
+        return target;
     }
 
     [[nodiscard]] u64 barrier_target() const

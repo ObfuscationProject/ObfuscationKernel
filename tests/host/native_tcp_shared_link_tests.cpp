@@ -426,7 +426,21 @@ void idle_deadlines(Kernel& kernel, Link& extension)
     CHECK(kernel.poll_network());
     const auto deadline = table.state(client.value()).value().transport.retransmit_deadline;
     expect(extension.submissions == 4 && deadline * 1'000'000 == kernel.network_deadline());
-    mock::now = kernel.network_deadline();
+    // A retained turn may start just before an otherwise quiet TCP timeout.
+    const auto group = create(kernel);
+    auto& owner = *kernel.scheduler().find(group.pid);
+    mock::now = kernel.network_deadline() - 1;
+    CHECK(udp.close(socket.value()) && udp.changes_pending());
+    smp::return_work[0].begin();
+    native::ReturnBudget changed{mock::now, ~u64{0}};
+    expect(!changed.available(kernel, owner, owner.leader()));
+    CHECK(native::notify_udp_receives(kernel));
+    smp::return_work[0].begin();
+    native::ReturnBudget turn{mock::now, ~u64{0}};
+    expect(turn.available(kernel, owner, owner.leader()));
+    ++mock::now;
+    expect(!turn.available(kernel, owner, owner.leader()));
+    retire(kernel, group);
     CHECK(kernel.poll_network());
     expect(extension.submissions == 5 && extension.reaps == reaps && kernel.network_deadline() > mock::now);
     // At zero credit the RTO still runs, then the ring owns the wake.

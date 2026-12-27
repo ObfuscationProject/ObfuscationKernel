@@ -73,7 +73,7 @@ has them all.
 | 21 | `shm_gate` | B (gate) | 1 | Named mapping owners, mapping publication, fork, teardown and truncate invalidation |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
 | 30 | `files` | A | per process | Descriptor table, reservations, cwd, umask |
-| 32 | `ofd_table` | A | 1 | Description allocation and references, per-UID pipe capacity, POSIX record locks and their wait graph, AF_UNIX endpoints, rights records and their garbage collection marks; the desktop objects (epoll registrations, eventfd counters, timerfd timers, signalfd masks, flock locks, `desktop-abi.md`), whose parking calls register their wait (task, wait_hash) inside the hold; a timerfd reader arms its wait deadline (deadline) after the hold |
+| 32 | `ofd_table` | A | 1 | Description allocation and references, per-UID pipe capacity, POSIX record locks and their wait graph, AF_UNIX endpoints, rights records and their garbage collection marks (shutdown checks live endpoints and reservations under one hold); the desktop objects (epoll registrations, eventfd counters, timerfd timers, signalfd masks, flock locks, `desktop-abi.md`), whose parking calls register their wait (task, wait_hash) inside the hold; a timerfd reader arms its wait deadline (deadline) after the hold |
 | 34 | `pipe` | A | per pipe | Ring, sender ranges, shutdown, reader and writer counts, revision and on-demand pages (inner lock `page_pool`) |
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |

@@ -21,6 +21,7 @@
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/lock.hpp"
 #include "ok/smp/rcu.hpp"
+#include "ok/smp/return_work.hpp"
 
 #include <array>
 #include <atomic>
@@ -598,6 +599,7 @@ public:
             TaskGuard guard(tasks_lock_);
             task->state = KernelTaskState::ready;
             policy_.push(task);
+            smp::return_work[task_cpu].post();
         }
         switch_out(*task);
     }
@@ -891,6 +893,14 @@ public:
             }
             timer.next = *link;
             *link = &timer;
+            if (earlier)
+            {
+                smp::return_work[task_cpu].post_before_wake();
+            }
+            else if (timers_ == &timer)
+            {
+                smp::return_work[task_cpu].post();
+            }
         }
         if (earlier && idle_window.earlier(Platform::cpu() != task_cpu))
         {
@@ -1413,6 +1423,7 @@ private:
             {
                 task.state = KernelTaskState::ready;
                 policy_.push(&task);
+                smp::return_work[task_cpu].post_before_wake();
                 kick = Platform::cpu() != task_cpu;
             }
             else if (task.state == KernelTaskState::running || task.state == KernelTaskState::ready)

@@ -596,8 +596,9 @@ void child_events(Kernel& kernel)
     CHECK(pipe);
     fds[2] = {pipe.value()[0], OK_POLLIN, 0};
     sched::idle_window.begin();
+    smp::return_work[0].begin();
     poll(200, 0, true);
-    CHECK(!sched::idle_window.valid());
+    CHECK(!sched::idle_window.valid() && smp::return_work[0].pending());
     sched::idle_window.end();
     const auto deadline = mock::now + 200'000'000;
     CHECK(scheduler.earliest_deadline() == deadline);

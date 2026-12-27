@@ -318,7 +318,9 @@ syscall on a secondary CPU halts there until its line, an IPI or the local
 tick arrives; a free syscall's driver that polls with interrupts masked calls
 `smp::serve_while_polling()` on every pass, which serves the CPU's top halves. The global tick, `ok_interrupt_tick()` and the timer latency histogram
 stay on CPU 0. `docs/modules/interrupts.md` describes the router, the wake
-protocol and `OK_SMP_IRQS`.
+protocol and `OK_SMP_IRQS`. A drain that gives a pending line back to
+a running handler or leaves it pending at the pass limit posts CPU 0
+again, even when it ran no handlers.
 
 ## The kernel lock and free kernel work
 
@@ -563,7 +565,13 @@ holds the lock (the `smp_unlocked=n` arm, the hosted step models) has it
 released for user mode and taken again, serving its interrupts while it
 waits. Secondaries step only once the runtime admitted them, each through
 `ok_smp_secondary_step` from `ok_smp_secondary_main`, and CPU 0's kernel loop
-releases the lock around its userland step (`step_from_kernel_loop`).
+releases the lock around its userland step (`step_from_kernel_loop`). The
+unlocked CPU 0 step can [retain the slot](scheduler.md#bounded-return-on-cpu-0)
+for a bounded run of completed calls. Each user entry still opens and
+closes its own user window. The [CPU time counters](procfs.md) change
+mode at each entry and trap. On a secondary, returning from WFI or
+taking a kernel interrupt ends idle before local timer or IPI work.
+The guarded close on return from the backend also covers spurious wakes.
 
 A CPU never retires a thread running elsewhere. Exec and exit_group claim
 their group under its `task` lock and quiesce it: the claim freezes the

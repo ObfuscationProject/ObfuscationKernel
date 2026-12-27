@@ -4,6 +4,8 @@
 #include "file_io.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
+#include "ok/sched/kernel_task_loop.hpp"
+#include "ok/smp/hotplug.hpp"
 #include "private.hpp"
 #include "step_lock.hpp"
 
@@ -3253,6 +3255,75 @@ bool resume_needs_lock(
     return false;
 }
 
+// Read under the network gate, even for changes that predate this turn.
+bool udp_work_pending(Kernel& kernel)
+{
+    return kernel.native_udp().changes_pending() || udp_executor_wake_owed(kernel, true);
+}
+
+// The first completed call checks work already present at admission. Later
+// posts invalidate the whole turn, including any cached future deadline.
+struct ReturnBudget
+{
+    static constexpr unsigned max_entries = 32;
+    u64 start;
+    u64 deadline;
+    unsigned entries{1};
+
+    bool available(Kernel& kernel, const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+    {
+        if (entries == max_entries)
+        {
+            return false;
+        }
+        if (entries++ == 1)
+        {
+            auto& scheduler = kernel.scheduler();
+            if (!scheduler.run_queue(0).empty() || scheduler.has_peer(0) || interrupt::platform_irq_pending()
+                || interrupt::events_posted() || smp::hotplug::pending() || sched::kernel_tasks_pending()
+                || display_service_due())
+            {
+                return false;
+            }
+#if defined(OK_STEP_SIGNALS)
+            {
+                const SignalHold signals;
+                if (private_signal_maybe_pending(kernel, process, thread))
+                {
+                    return false;
+                }
+            }
+#else
+            static_cast<void>(process);
+            static_cast<void>(thread);
+#endif
+            {
+                const net::ServiceScope net;
+                if (udp_work_pending(kernel))
+                {
+                    return false;
+                }
+                const auto network = kernel.network_deadline();
+                if (network < deadline)
+                {
+                    deadline = network;
+                }
+            }
+            const auto timer = sched::kernel_timer_deadline();
+            if (timer < deadline)
+            {
+                deadline = timer;
+            }
+        }
+        const auto now = arch::monotonic_nanoseconds();
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(checking);
+#endif
+        return now && now.value() - start < static_cast<u64>(sched::fair_granule_ns) && now.value() < deadline
+               && !smp::return_work[0].pending();
+    }
+};
+
 std::atomic<bool> interrupt_reported{}, timer_reported{};
 } // namespace
 
@@ -3261,13 +3332,13 @@ std::atomic<bool> interrupt_reported{}, timer_reported{};
 bool idle()
 {
     const auto cpu = smp::current_cpu();
-    if (!runtime_kernel)
+    if (!runtime_kernel || smp::return_work[cpu].pending() || (cpu == 0 && display_service_due()))
     {
         return false;
     }
     {
         const net::ServiceScope net;
-        if (runtime_kernel->native_udp().changes_pending() || udp_executor_wake_owed(*runtime_kernel, true))
+        if (udp_work_pending(*runtime_kernel))
         {
             return false;
         }
@@ -3297,9 +3368,21 @@ void (*before_signal_delivery)(Kernel&, sched::ThreadControlBlock&){};
 // then the next thread from the run queues: its resume, its user entry, its
 // trap and its syscall, then put_prev. It runs without the big kernel lock
 // and takes it only where StepLock says.
+// The public step and secondary CPUs still yield at the first trap.
+// Only the unlocked kernel loop on CPU 0 can keep the slot across calls.
 bool step(Kernel& kernel)
 {
+    return run_step(kernel, false);
+}
+
+bool runtime_detail::run_step(Kernel& kernel, bool direct)
+{
     const auto cpu = smp::current_cpu();
+    direct = direct && cpu == 0;
+    if (cpu == 0)
+    {
+        smp::return_work[cpu].begin();
+    }
     if (runtime_kernel != nullptr)
     {
         runtime_kernel->scheduler().leave_idle(cpu);
@@ -3360,8 +3443,9 @@ bool step(Kernel& kernel)
     {
         return false;
     }
-    bool waiting_deadline = kernel.scheduler().earliest_deadline() != sched::DeadlineHeap<sched::deadline_keys>::never
-                            || (cpu == 0 && display_service_due());
+    ReturnBudget budget{now.value(), kernel.scheduler().earliest_deadline()};
+    bool waiting_deadline =
+        budget.deadline != sched::DeadlineHeap<sched::deadline_keys>::never || (cpu == 0 && display_service_due());
 #ifdef OK_PRIVATE_POLL_MASK
     if (lock.held())
     {
@@ -3585,6 +3669,11 @@ bool step(Kernel& kernel)
         running->syscall_deferred = false;
         running->syscall_delay_slot = false;
     }
+user_entry:
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(resume);
+#endif
+    bool completed = false;
     if (!running->syscall_pending)
     {
         running->unix_connect = {};
@@ -3620,12 +3709,18 @@ bool step(Kernel& kernel)
         // User code runs without the lock (enter_unlocked releases a lock the
         // caller holds, the smp_unlocked=n arm).
         lock.release();
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(owner);
+#endif
         if (running->owner != chosen.pid || running->tid != chosen.tid)
         {
             runtime_failure = Status::denied("entry stack owner disagrees with selected thread");
             started = false;
             return false;
         }
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(lease);
+#endif
         auto active =
             entry_stacks.activate_entry(running->entry_stack, {chosen.pid, chosen.tid}, cpu, running->kernel_stack_top);
         if (!active)
@@ -3634,6 +3729,9 @@ bool step(Kernel& kernel)
             started = false;
             return false;
         }
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(abi);
+#endif
         const auto view = active.value();
 #ifdef OK_PRIVATE_MIPS64_N64_SIGNAL
         if (!private_n64_begin(*process, *running, view))
@@ -3662,8 +3760,14 @@ bool step(Kernel& kernel)
             return false;
         }
 #endif
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(translations);
+#endif
         // Before the entry: a fault on a translation changed meanwhile resumes.
         const auto translations = process->resources().mm.translation_sequence.load(std::memory_order_acquire);
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(capture);
+#endif
         auto trap =
             shared_capture.enter(syscall_origins, vfs_continuations, process, running, view, kernel.scheduler());
         const auto capture = trap ? trap.value().kernel_stack_pointer : 0;
@@ -4307,12 +4411,34 @@ bool step(Kernel& kernel)
                 runtime_failure = status;
                 finish(kernel, chosen.pid, 127);
             }
+            else
+            {
+                // Keep yield, mask changes and process replacement at a full boundary.
+                completed = direct && fresh && after == process && resumed == running && route.family != F::affinity
+                            && route.family != F::signal && route.family != F::other
+                            && (route.free || route.family != F::process)
+                            && kernel.scheduler().cpu_slot(cpu).thread == resumed;
+            }
         }
         file_binding.reset();
         drop_route_pin(route);
         if (after && resumed && resumed->native_active)
         {
             file_io::settle_stop(kernel, *after);
+        }
+    }
+    if (completed && runtime_failure && started)
+    {
+        // Keep the pin. All dispatch scopes and the old entry lease have ended.
+        lock.release();
+        if (budget.available(kernel, *process, *running))
+        {
+#ifdef OK_RETURN_POINT
+            OK_RETURN_POINT(admitted);
+#endif
+            trapped_this_step = false;
+            owned_settled = false;
+            goto user_entry;
         }
     }
     settle_park(kernel, lock, cpu);

@@ -8,6 +8,7 @@
 #include "ok/sched/idle_window.hpp"
 #include "ok/sched/scheduler.hpp"
 #include "ok/smp/bringup.hpp"
+#include "ok/smp/return_work.hpp"
 #include "race_coverage.hpp"
 
 #include <algorithm>
@@ -232,13 +233,16 @@ void remote_deadline()
         const smp::ScopedHostedCpu remote{1};
         f.scheduler.set_process_deadline(0, 100);
     }
+    smp::return_work[0].begin();
     idle_window.begin();
     CHECK(idle_window.valid() && f.scheduler.earliest_deadline() == 100 && !kicks);
+    CHECK(smp::return_work[0].try_idle());
     {
         const smp::ScopedHostedCpu remote{1};
         f.scheduler.set_process_deadline(1, 200);
-        CHECK(!kicks);
+        CHECK(!kicks && !smp::return_work[0].pending());
         CHECK(f.scheduler.arm_wait_deadline(ticket, 50));
+        CHECK(smp::return_work[0].pending());
         f.scheduler.set_process_deadline(1, 40);
     }
     CHECK(kicks == 1 && !idle_window.valid());

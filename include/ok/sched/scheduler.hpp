@@ -2292,6 +2292,11 @@ public:
         accounting_clock_ = clock;
     }
 
+    [[nodiscard]] u64 accounting_now() const
+    {
+        return accounting_clock_ ? accounting_clock_() : 0;
+    }
+
     // Everything charged to a process, and to a CPU, up to now.
     [[nodiscard]] u64 process_cpu_ns(const ProcessControlBlock& process);
 
@@ -2705,11 +2710,6 @@ private:
     std::array<CpuSlot, smp::max_cpus> cpu_slots_{};
     AccountingClock accounting_clock_{};
     u64 created_processes_{};
-
-    [[nodiscard]] u64 accounting_now() const
-    {
-        return accounting_clock_ ? accounting_clock_() : 0;
-    }
 
     // CPU 0 (configuration and the hotplug turn) is its single writer, by
     // store; selection on every CPU loads it without a lock (spec 6.6).

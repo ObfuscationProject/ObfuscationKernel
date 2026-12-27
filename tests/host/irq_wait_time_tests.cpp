@@ -11,10 +11,12 @@
 #include "ok/sched/wait_queue.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/time/clocksource.hpp"
 #include "ok/time/interval_timer.hpp"
 #include "ok/time/latency_histogram.hpp"
 #include "ok/user/native_signal_info.hpp"
+#include "smp/cpu_time.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -33,6 +35,96 @@ using namespace ok;
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
+
+static u64 idle_now;
+static unsigned idle_reads;
+
+Result<u64> ok::arch::monotonic_nanoseconds()
+{
+    ++idle_reads;
+    return idle_now;
+}
+
+static void check_idle_wake()
+{
+    auto& cpu = smp::cpu_time[0];
+    idle_now = 100;
+    cpu.begin_idle_wait();
+    idle_now = 150;
+    ok_interrupt_tick();
+    idle_now = 200;
+    cpu.end_idle_wait();
+    CHECK(cpu.sample([] { return idle_now; }).idle == 50 && idle_reads == 2);
+    cpu.begin_idle_wait();
+    idle_now = 225;
+    ok_interrupt_wake();
+    idle_now = 250;
+    ok_interrupt_top_half(8);
+    CHECK(cpu.sample([] { return idle_now; }).idle == 75 && idle_reads == 4);
+    cpu.begin_idle_wait();
+    idle_now = 275;
+    ok_interrupt_top_half(8);
+    idle_now = 300;
+    cpu.end_idle_wait();
+    CHECK(cpu.sample([] { return idle_now; }).idle == 100 && idle_reads == 6);
+    smp::detail::ipi_wake = []() noexcept
+    {
+        const auto& record = smp::cpu_record(0);
+        CHECK(!record.ipis_received.load() && !record.local_ticks.load());
+        ok_interrupt_wake();
+    };
+    cpu.begin_idle_wait();
+    idle_now = 325;
+    smp::local_tick();
+    idle_now = 350;
+    cpu.end_idle_wait();
+    CHECK(cpu.sample([] { return idle_now; }).idle == 125 && idle_reads == 8);
+    CHECK(smp::cpu_record(0).local_ticks.exchange(0) == 1);
+    cpu.begin_idle_wait();
+    idle_now = 375;
+    smp::cpu_record(0).ipi_pending.store(smp::ipi_kick);
+    CHECK(smp::receive_ipi() == smp::ipi_kick);
+    idle_now = 400;
+    cpu.end_idle_wait();
+    CHECK(cpu.sample([] { return idle_now; }).idle == 150 && idle_reads == 10);
+    smp::detail::ipi_wake = nullptr;
+}
+
+static void check_cpu_snapshots()
+{
+    using Mode = smp::CpuTime::Mode;
+    smp::CpuTime cpu{Mode::system};
+    constexpr u64 stride = (u64{1} << 32) - 1;
+    std::atomic<u64> now{};
+    const auto clock = [&] { return now.load(); };
+    std::atomic<bool> done{};
+    std::thread writer(
+        [&]
+        {
+            for (unsigned i = 0; i < 10000; ++i)
+            {
+                for (const auto mode : {Mode::idle, Mode::system, Mode::user, Mode::system})
+                {
+                    now += stride;
+                    cpu.transition(mode, clock);
+                }
+            }
+            done = true;
+        }
+    );
+    smp::CpuTime::Totals previous{};
+    do
+    {
+        const auto sample = cpu.sample(clock);
+        CHECK(sample.user >= previous.user && sample.system >= previous.system && sample.idle >= previous.idle);
+        CHECK(!(sample.user % stride) && !(sample.system % stride) && !(sample.idle % stride));
+        CHECK(sample.user + sample.system + sample.idle <= clock());
+        previous = sample;
+    } while (!done);
+    writer.join();
+    const auto sample = cpu.sample(clock);
+    CHECK(sample.user == 10000 * stride && sample.idle == sample.user && sample.system == 2 * sample.user);
+}
 
 struct Serviced
 {
@@ -758,10 +850,12 @@ static void check_irq_unbind_waits_for_running()
     {
         std::this_thread::yield();
     }
+    smp::return_work[0].begin();
     {
         smp::ScopedHostedCpu hosted(2);
         CHECK(router.drain() == 0 && router.pending());
     }
+    CHECK(smp::return_work[0].pending());
     edge.release.store(true);
     runner.join();
     CHECK(first.load() == 2 && edge.calls.load() == 2 && router.serviced(6) == 2 && !router.running(6));
@@ -827,7 +921,9 @@ static void check_irq_flood_bounded()
     CHECK(router.bind(8, interrupt::IrqTrigger::edge, flooding_service, &state).ok());
     smp::ScopedHostedCpu hosted(1);
     CHECK(router.top_half(8));
+    smp::return_work[0].begin();
     CHECK(router.drain() == 2 && state.calls == 2 && router.pending() && !router.running(8));
+    CHECK(smp::return_work[0].pending());
     CHECK(router.drain() == 2 && state.calls == 4 && router.pending());
     CHECK(router.serviced(8) == 4 && !chip.masked(8));
     CHECK(router.unbind(8, flooding_service, &state).ok());
@@ -932,7 +1028,12 @@ static void check_event_sources()
     using interrupt::EventSource;
     // Undriven: served on every pass; a repost is not counted but keeps the
     // loop from idling until the next pass takes it.
+    smp::return_work[0].begin();
     interrupt::post_event(EventSource::network);
+    CHECK(smp::return_work[0].pending());
+    smp::return_work[0].begin();
+    ok_interrupt_tick();
+    CHECK(smp::return_work[0].pending());
     CHECK(interrupt::events_posted());
     CHECK(interrupt::take_event(EventSource::network) && !interrupt::events_posted());
     CHECK(interrupt::take_event(EventSource::network));
@@ -1557,6 +1658,8 @@ static void check_latency_histogram()
 
 int main()
 {
+    check_idle_wake();
+    check_cpu_snapshots();
     check_entry_pic();
     check_irq_router();
     check_irq_retirement();

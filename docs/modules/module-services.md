@@ -430,11 +430,13 @@ One-shot timers keep an absolute monotonic deadline in a list sorted by
 deadline under the `module_timers` lock. CPU 0 runs due callbacks from its
 loop (or a driver) in atomic context. The loop can read the head deadline
 under the same lock, including the timers of sleeping tasks and delayed
-work. An earlier head cancels CPU 0's idle window. The [idle timer](interrupts.md)
-uses the earlier of this head and the scheduler deadline on one-shot
-platforms. Callback latency also depends on progress through the kernel
-loop. `msleep` and `usleep_range` are
-timed waits on no condition; `usleep_range` waits at least its minimum.
+work. Publishing a new head ends a retained syscall turn. An earlier
+head also cancels CPU 0's idle window. Both the [idle timer](interrupts.md)
+and the [syscall turn](scheduler.md#bounded-return-on-cpu-0) use the
+earliest of this head and the scheduler and network deadlines. Callback
+latency also depends on progress through the kernel loop. `msleep` and
+`usleep_range` are timed waits on no condition. `usleep_range` waits at
+least its minimum.
 `cancel` reports whether the timer was pending; `cancel_sync` also waits for
 a running callback.
 

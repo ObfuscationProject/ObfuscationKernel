@@ -2,6 +2,7 @@
 // (Node::concurrent_io is false), but path walks, stat and directory listings
 // run without it. The table protects lineage, task protects thread state
 // and mm protects the command and mapping count.
+#include "../smp/cpu_time.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/core/kernel.hpp"
@@ -184,9 +185,8 @@ fs::ProcSystem describe_system(void* context)
     {
         if (out.online_cpus & (u32{1} << cpu))
         {
-            const auto time = scheduler.cpu_time(cpu);
-            out.cpu_busy_ns[cpu] = time.busy_ns;
-            out.cpu_idle_ns[cpu] = time.idle_ns;
+            const auto time = smp::cpu_time[cpu].sample();
+            out.times[cpu] = {time.user, time.system, time.idle};
         }
     }
     return out;

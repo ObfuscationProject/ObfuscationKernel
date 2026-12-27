@@ -97,9 +97,10 @@ window, `NTty<4096, 512>` ldisc, session, foreground, console lease epoch, an
 8-entry signal outbox and the hung-up flag), `TerminalRef` (0 = console, 1 +
 slot = PTY slave), `TerminalSide`, `TerminalSubject` (keyed by the open file
 description) and `TerminalJobFacts`. The scheduler owns the console terminal
-and queues terminal signals in its outbox; the runtime drains the outbox at
-the top of every step, after every terminal path and in the exit commit
-(before the orphaned-group signals). Lease claim, revoke and retirement reset
+and queues terminal signals in its outbox. A new entry posts CPU 0 under
+the tty lock. The runtime sends outside that lock during housekeeping,
+after locked terminal paths and in the exit commit (before orphaned-group
+signals). An unlocked write must leave the retained turn for the drain. Lease claim, revoke and retirement reset
 the whole console terminal: compat termios, wiped ldisc, 24×80 window, no
 association.
 

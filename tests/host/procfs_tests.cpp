@@ -3,6 +3,7 @@
 // modes and owners through the actual PosixService as root and uid 1000,
 // descriptors that outlive their process, more processes than one listing,
 // and CPU time on a stepped clock. Hosted model only; no guest claim.
+#include "../../src/smp/cpu_time.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/posix/posix.hpp"
 
@@ -45,8 +46,7 @@ struct Model
         .processes = 3,
         .running = 1,
         .online_cpus = 0b101,
-        .cpu_busy_ns = {2'000'000'000, 5, 340'000'000},
-        .cpu_idle_ns = {10'340'000'000, 1'000'000'000, 12'000'000'000}
+        .times = {{{1'500'000'000, 500'000'000, 10'340'000'000}, {5, 5, 5}, {300'000'000, 40'000'000, 12'000'000'000}}}
     };
 
     fs::ProcProcess& add(u64 pid, std::string_view name, u32 uid)
@@ -159,8 +159,8 @@ void tree()
     constant.attach(model.source());
     CHECK(text(at(constant, "stat"))
               .starts_with(
-                  "cpu  234 0 0 2234 0 0 0 0 0 0\n"
-                  "cpu0 200 0 0 1034 0 0 0 0 0 0\ncpu2 34 0 0 1200 0 0 0 0 0 0\n"
+                  "cpu  180 0 54 2234 0 0 0 0 0 0\n"
+                  "cpu0 150 0 50 1034 0 0 0 0 0 0\ncpu2 30 0 4 1200 0 0 0 0 0 0\n"
               ));
     CHECK(has(text(at(constant, "stat")), "\nctxt 99\nbtime 1700000000\nprocesses 7\nprocs_running 1\n"));
     CHECK(text(at(constant, "meminfo")).starts_with("MemTotal:          65536 kB\nMemFree:           40960 kB\n"));
@@ -404,10 +404,43 @@ void accounting()
     CHECK(pa.start_ns() == 1000 && scheduler->process_cpu_ns(pa) == 0);
     CHECK(scheduler->set_runnable(a.value()) && scheduler->set_runnable(b.value()));
     CHECK(scheduler->mark_on_cpu(a.value(), a.value(), 0));
+    clock_now = 1100;
+    scheduler->account_user_mode(sched::SchedulerState::UserEntry::begin);
+    auto& cpu = smp::cpu_time[0];
+    CHECK(cpu.sample([] { return u64{1200}; }).user == 100);
+    clock_now = 1400;
+    scheduler->account_user_mode(sched::SchedulerState::UserEntry::trapped);
     clock_now = 1500;
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 0 && scheduler->cpu_busy_ns(0) == 500);
     CHECK(scheduler->clear_on_cpu(a.value(), a.value(), 0));
-    clock_now = 1700; // idle
+    // An empty slot still runs system work. Only the actual wait is idle.
+    using Mode = smp::CpuTime::Mode;
+    const auto clock = [] { return clock_now; };
+    clock_now = 1550;
+    cpu.transition(Mode::idle, clock);
+    clock_now = 1600;
+    auto sample = cpu.sample(clock);
+    CHECK(sample.user == 300 && sample.system == 1250 && sample.idle == 50);
+    unsigned reads = 0;
+    sample = cpu.sample(
+        [&]
+        {
+            if (++reads == 1)
+            {
+                clock_now = 1650;
+                cpu.transition(Mode::system, clock);
+                clock_now = 1700;
+            }
+            return clock_now;
+        }
+    );
+    CHECK(reads == 2 && sample.user == 300 && sample.system == 1300 && sample.idle == 100);
+    CHECK(scheduler->cpu_usage(pa, 0).system == 200);
+    smp::CpuTime secondary;
+    secondary.transition(Mode::system, [] { return u64{100}; });
+    secondary.transition(Mode::offline, [] { return u64{200}; });
+    secondary.transition(Mode::system, [] { return u64{500}; });
+    CHECK(secondary.sample([] { return u64{600}; }).system == 200);
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 500 && scheduler->cpu_busy_ns(0) == 500);
     CHECK(scheduler->mark_on_cpu(b.value(), b.value(), 0));
     CHECK(scheduler->cpu_slot(0).times.read().dispatches == 2);
@@ -416,10 +449,19 @@ void accounting()
     counts.write({123, 456, 0xffffffff, 0xfffffffe});
     counts.dispatch(true, 789);
     counts.dispatch(true, 999);
-    const auto sample = counts.read();
-    CHECK(sample.since_ns == 999 && sample.busy_ns == 456);
-    CHECK(sample.dispatches == 0x100000001 && sample.busy_dispatches == 0x100000000);
+    const auto dispatch = counts.read();
+    CHECK(dispatch.since_ns == 999 && dispatch.busy_ns == 456);
+    CHECK(dispatch.dispatches == 0x100000001 && dispatch.busy_dispatches == 0x100000000);
+    // A refused entry closes the CPU mode without charging process user time.
+    clock_now = 1720;
+    scheduler->account_user_mode(sched::SchedulerState::UserEntry::begin);
+    clock_now = 1770;
+    scheduler->account_user_mode(sched::SchedulerState::UserEntry::refused);
     clock_now = 1800;
+    sample = cpu.sample(clock);
+    CHECK(sample.user == 350 && sample.system == 1350 && sample.idle == 100);
+    const auto refused = scheduler->cpu_usage(pb, 0);
+    CHECK(refused.user == 0 && refused.system == 100);
     CHECK(
         scheduler->process_cpu_ns(pa) == 500 && scheduler->process_cpu_ns(pb) == 100 && scheduler->cpu_busy_ns(0) == 600
     );

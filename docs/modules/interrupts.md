@@ -45,20 +45,23 @@ retry deadline.
 lists, statistics and every controller read-modify-write sequence (GICD_ICFGR,
 the PLIC enable words and thresholds, the 8259 mask shadow, the I/O APIC's
 index/data register pair) under one
-`irq_router` lock, taken with interrupts masked and never held while a
-handler runs. Under that one hold a drain takes the pending flag, claims the
-line and copies its handlers, so one CPU at a time runs a line's handlers,
-and the line stays masked from its top half until they returned. An event
-belongs to the handlers bound when it arrived: `pending_count` is their
-number, removing one of them lowers it, and a sharer that joins later waits
-for the next interrupt. The last unbind drops the pending event and marks the
-line `retired`, so a drain that still runs the old handlers does not unmask a
-line that has a new binding by then. The driver still quiesces its device
-before it unbinds. Any CPU drains, with or without the kernel lock: the boot
-CPU's loop, a secondary CPU's runtime step and a driver waiting inside a
-syscall. The boot CPU alone consumes the event sources;
-a post made on another CPU that finds its source idle sends CPU 0 an IPI
-(`ipi_device`), so its idle wait ends.
+`irq_router` lock, taken with interrupts masked and released before a
+handler runs. Under one hold a drain claims the pending line and copies
+its handlers. Only one CPU runs them at a time. The line stays masked
+from its top half until the handlers return.
+`pending_count` covers the handlers bound when the event arrived. Removing
+one lowers it. A sharer joining later waits for the next interrupt.
+The last unbind drops the pending event and marks the line `retired`,
+so a drain still running the old handlers cannot unmask a new binding.
+The driver still quiesces its device before it unbinds.
+
+If the line is already running, a drain leaves it pending. Both that
+path and the two-pass limit republish the summary and post CPU 0.
+The boot loop, a secondary step or a driver waiting in a syscall can
+drain without the kernel lock. Only the boot CPU
+consumes event sources. A remote post that finds a source idle sends
+CPU 0 an IPI (`ipi_device`). A remote bottom half that needs another
+pass also wakes CPU 0 if it already committed to sleep.
 
 On controllers that can target CPUs (`RoutableIrqChip`: GICv2 through
 GICD_ITARGETSR, one target per line; the PLIC through hart h's M-mode context
@@ -102,11 +105,13 @@ before it reads who waits and sends each waiter an IPI, which stays pending at
 the waiter's controller until its halt claims it, so no wake is lost. On
 aarch64, rv64 and x86_64 (on the I/O APIC) a driver waiting inside a
 syscall on a secondary CPU halts there instead of polling; it keeps the kernel
-lock while it waits. An x86_64 boot left on the 8259 fallback polls there. The boot CPU's kernel loop idles in
-`idle_until_interrupt()`, which top halves on other CPUs do not end: a
-secondary CPU drains the lines it took in its next runtime step (before the
-runtime admits it, whenever the kernel lock is free), and the event posts of
-those bottom halves reach CPU 0 as IPIs.
+lock while it waits. An x86_64 boot left on the 8259 fallback polls there.
+
+The boot loop calls `idle_until_interrupt()`. A remote top half publishes
+the pending line and posts CPU 0. This prevents a halt or kicks CPU 0
+if it has committed to sleep. A secondary can also drain the line at
+its next step. Before runtime admission it drains only while it can
+take the kernel lock.
 
 `count_device_wait()` records how a driver waited for its device (on its
 bound line, rechecking only after its own interrupt, or polled), and `record_timer_latency()` how
@@ -158,8 +163,9 @@ CPU; a secondary's local timer in a kernel wait ends that wait.
 The I/O APIC drops an edge that arrives while its entry is masked, so the
 router leaves edge-triggered lines unmasked in the top half on this chip
 (`loses_masked_edges()`): an edge during the bottom half makes the line
-pending again and its handlers run once more. Level-triggered lines are
-masked as on the other chips.
+pending again and its handlers run once more. At the two-pass limit a
+drain leaves a further edge pending and posts CPU 0 again. Level-triggered
+lines are masked as on the other chips.
 
 ## Device event sources
 
