@@ -2099,7 +2099,7 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     {
         prune_pipe_waits(kernel);
     }
-    if (!lock.held() && scheduler.earliest_deadline() <= now)
+    if (!lock.held() && !display_service_due() && scheduler.earliest_deadline() <= now)
     {
         // Expire thread tickets even while another CPU holds the BKL.
         // Zero stays due even for a timer service with an earlier clock sample.

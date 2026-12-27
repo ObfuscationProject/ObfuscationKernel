@@ -144,10 +144,11 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   waiters for another wake. Completion runs outside the bucket lock.
   Exit and exec retire a waiter's queue membership and reset its wait under
   the task lock, so a racing completion cannot leave a retired slot queued.
-- A step with due deadlines can expire thread tickets under the signal
-  gate before taking the kernel lock. It republishes due process keys at
-  zero so the serialized timer service sees them even if housekeeping is
-  busy. CPU 0 still takes the kernel lock for the other sweeps.
+- A step can expire due thread tickets under the signal gate before taking
+  the kernel lock only when display service is not due. It republishes due
+  process keys at zero so the serialized timer service sees them even if
+  housekeeping is busy. When display service is due, the locked pass
+  publishes [seat readiness](display-input.md) before expiring tickets.
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
   counters. The CPU publishes dispatch counts with its accounting times
   under the same 32-bit sequence counter. Occupying a CPU takes a

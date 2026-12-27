@@ -113,9 +113,11 @@ holds the same lock. Devices attach only through the module loader
 The poll audit reads the last published readiness time (spec 4.10).
 A vblank deadline alone never makes a parked poll ready without a wake.
 An owed-wake mark covers each wake until `wake_waiters` returns.
-Service samples the clock under the housekeeping
-locks before draining input. After the drain it publishes vblank readiness
-and wakes readers at the same monotonic instant used to expire waits.
+When display service is due, housekeeping skips early expiry on every CPU.
+Under the kernel lock it samples the clock, drains input, then publishes
+vblank readiness and wakes readers at the sample used to expire waits.
+This lets a key already at the device wake an overdue poll before another
+CPU can resume it with a timeout.
 A channel wake can remove a poll deadline before vblank. An owner resuming
 at or past timeout advances vblank readiness through its clock sample
 under the kernel lock and wakes newly readable displays before evaluating

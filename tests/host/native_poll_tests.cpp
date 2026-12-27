@@ -442,6 +442,29 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         CHECK(kernel.posix().close(timer) && kernel.posix().close(epoll));
         CHECK(device.destroy_buffer(process.pid(), 0, handle, [](auto) { return Status{}; }));
         CHECK(kernel.posix().close(fd.value()));
+        // A key is waiting at the device when housekeeping finds the poll overdue.
+        ok_pollfd keys{input.value(), OK_POLLIN, 0};
+        std::memcpy(mock::memory.data(), &keys, sizeof(keys));
+        complete = true;
+        CHECK(
+            native::dispatch(kernel, process.pid(), {OK_SYS_POLL, {hw::user_begin, 1, 11}}, complete) == 0 && !complete
+        );
+        keyboard.key = true;
+        mock::now += 12'000'000;
+        {
+            native::StepLock lock;
+            CHECK(!lock.held() && native::display_service_due());
+            CHECK(native::housekeeping(kernel, lock, 0, mock::now));
+        }
+        CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
+        CHECK(kernel.posix().activate(process.pid()));
+        complete = true;
+        CHECK(native::resume_owned_wait(kernel, process, process.leader(), complete) == 1 && complete);
+        std::memcpy(&keys, mock::memory.data(), sizeof(keys));
+        CHECK(keys.revents == OK_POLLIN && sequence() == ++wakes);
+        read_input();
+        CHECK(complete && result == sizeof(ok_input_event));
+
         const auto latest = mock::now;
         mock::now -= 12000000;
         keyboard.key = true;
