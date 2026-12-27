@@ -102,7 +102,13 @@ Layers:
 - `NetworkStack`/`SocketTable` (`net.hpp`) remain the loopback debug stack of
   the rescue shell and task manager.
 - A datagram blocked by a full NIC ring waits in a four-frame FIFO.
-  A full FIFO refuses another frame with ENOBUFS. A queued send posts the
+  On a live configured link, UDP reports POLLOUT while the FIFO has room,
+  even before the first NIC sample. A send updates that count after offering
+  older frames first. A full FIFO refuses another frame with ENOBUFS.
+  The poller publishes the space left after its last flush. Reopening a
+  full FIFO wakes UDP poll waiters. The space is shared, so a competing
+  sender can take it before a waiter resumes. TCP and interface control
+  frames use only NIC credit. A queued send posts the
   network source. While the FIFO remains blocked, each ordinary link pass
   samples TX completions even without a post, then retries the FIFO. This
   recovers a missed completion interrupt without keeping the CPU awake.

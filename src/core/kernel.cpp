@@ -782,23 +782,31 @@ Status Kernel::transmit_datagram(std::span<const std::byte> frame)
     {
         return Status::not_initialized("native UDP transmitter is unavailable");
     }
+    Status offered;
+    usize available;
+    bool queued;
     {
         // Try-transmit under net_stack: the NIC's ring takes the frame now or
         // it waits in the backlog, behind any older one (spec 4.13).
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
-        const auto offered = transmit_backlog_.offer(
+        offered = transmit_backlog_.offer(
             frame,
             [&](std::span<const std::byte> bytes) { return owner->network_try_transmit(*this, bytes); }
         );
-        // Sent, refused by the NIC for good, or the backlog full: nothing waits.
-        if (!offered || !transmit_backlog_.size())
-        {
-            return offered;
-        }
+        available = transmit_backlog_.available();
+        queued = !transmit_backlog_.empty();
+    }
+    // An offer can also drain older frames. Retirement cannot undo an accepted send.
+    if (native_udp_.configured() && available != native_udp_executor_.state().transmit_credit)
+    {
+        static_cast<void>(publish_udp_admission(available));
     }
     // The poller offers the backlog again on its next pass.
-    interrupt::post_event(interrupt::EventSource::network);
-    return {};
+    if (offered && queued)
+    {
+        interrupt::post_event(interrupt::EventSource::network);
+    }
+    return offered;
 }
 
 Kernel::NetworkStatistics Kernel::network_statistics()
@@ -958,12 +966,14 @@ Status Kernel::poll_network()
     {
         interrupt::post_event(EventSource::network);
     }
+    usize available;
     {
         // The pass reaped finished transmits: the backlog gets the freed
         // ring slots now. Frames the ring still refuses wait for the next
         // pass (a transmit completion or the idle tick), not a busy loop.
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
         static_cast<void>(flush_transmit_backlog_locked());
+        available = transmit_backlog_.available();
     }
     if (network_probe_.armed() && !state.retired)
     {
@@ -984,8 +994,15 @@ Status Kernel::poll_network()
             }
         );
     }
+    const auto observed = publish_udp_admission(available);
+    return observed ? result : observed;
+}
+
+Status Kernel::publish_udp_admission(usize available)
+{
+    const auto state = native_ethernet_executor_.state();
     const auto observed = native_udp_executor_.observe_shared_link(
-        state.credit,
+        available,
         state.controls,
         state.dropped_control,
         state.retired ? Status{state.cause, "common Ethernet link is retired"} : Status{}
@@ -997,7 +1014,7 @@ Status Kernel::poll_network()
             failure.failed ? Status{failure.failure_cause, "UDP shared link observer is retired"} : observed
         );
     }
-    return result;
+    return {};
 }
 
 Status Kernel::retire_native_link(Status cause)

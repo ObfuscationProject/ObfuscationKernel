@@ -191,7 +191,16 @@ public:
         // Neighbour, address and protocol timers run on the network clock from
         // the first pass on, whichever socket family brought the link up.
         auto now = native_tcp_now();
-        return now ? Status{} : now.status();
+        if (!now)
+        {
+            return now.status();
+        }
+        usize available;
+        {
+            const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+            available = transmit_backlog_.available();
+        }
+        return publish_udp_admission(available);
     }
 
     Result<u64> native_tcp_now();
@@ -546,6 +555,7 @@ private:
     net::TransmitBacklog<> transmit_backlog_{};
     // Under net_stack: offers the backlog to the NIC; true when it is empty.
     bool flush_transmit_backlog_locked();
+    Status publish_udp_admission(usize available);
     net::LinkProbe network_probe_;
     ModuleManager kernel_modules_;
     driver::DriverManager drivers_;

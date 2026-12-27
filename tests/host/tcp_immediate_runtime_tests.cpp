@@ -67,6 +67,15 @@ public:
     Result<net::NativeUdpTransmitState> network_poll_transmit(Kernel&, usize budget) override
     {
         expect(budget == 8);
+        if (bounded && !failed)
+        {
+            expect(completed <= count);
+            head = (head + completed) % outgoing.size();
+            count -= completed;
+            const net::NativeUdpTransmitState state{completed, outgoing.size() - count};
+            completed = 0;
+            return state;
+        }
         return failed ? Result<net::NativeUdpTransmitState>{Status::io_error("hosted NIC failure")}
                       : Result<net::NativeUdpTransmitState>{net::NativeUdpTransmitState{0, 8}};
     }
@@ -89,6 +98,10 @@ public:
     Status network_try_transmit(Kernel&, std::span<const std::byte> frame) override
     {
         ++submissions;
+        if (bounded && count == outgoing.size())
+        {
+            return Status::would_block();
+        }
         expect(frame.size() <= outgoing[0].size() && count < outgoing.size());
         const usize slot = (head + count) % outgoing.size();
         std::copy(frame.begin(), frame.end(), outgoing[slot].begin());
@@ -162,6 +175,8 @@ public:
     std::array<usize, 8> lengths{};
     usize queries{}, receives{}, submissions{}, incoming_head{}, incoming_count{}, head{}, count{};
     bool failed{};
+    bool bounded{};
+    usize completed{};
 };
 
 Entropy entropy;
@@ -2024,8 +2039,16 @@ void late_interface(Kernel& kernel)
     expect(fd >= 3 && extension.queries == 1 && kernel.native_udp().configured());
     expect(kernel.native_udp().reachable(link.peer_ip));
 
-    // The first NIC pass has not supplied any transmit credit.
-    expect(!kernel.native_udp_executor().state().transmit_credit);
+    // The FIFO admits sends even before the first NIC sample.
+    expect(poll_now(kernel, group, fd, OK_POLLOUT) == OK_POLLOUT);
+    extension.bounded = true;
+    extension.count = extension.outgoing.size();
+    const std::array<std::byte, 64> frame{};
+    for (usize i = 0; i < 4; ++i)
+    {
+        CHECK(kernel.transmit_datagram(frame));
+    }
+    expect(poll_now(kernel, group, fd, OK_POLLOUT) == 0);
     CHECK(native::notify_udp_receives(kernel));
     ok_pollfd watch{static_cast<i32>(fd), OK_POLLOUT, 0};
     std::memcpy(mock::memory.data() + 896, &watch, sizeof(watch));
@@ -2042,7 +2065,61 @@ void late_interface(Kernel& kernel)
     static_cast<void>(native::step(kernel));
     std::memcpy(&watch, mock::memory.data() + 896, sizeof(watch));
     expect(!thread->syscall_pending && watch.revents == OK_POLLOUT);
+    extension.completed = extension.count;
+    CHECK(kernel.poll_network() && kernel.transmit_backlog().empty());
+    extension.bounded = false;
+    extension.head = extension.count = 0;
     expect(invoke(kernel, group, 3, {static_cast<uptr>(fd)}) == 0);
+    retire(kernel, group);
+}
+
+void udp_backlog(Kernel& kernel)
+{
+    const auto group = create(kernel, true);
+    const auto fd = invoke(kernel, group, 41, {2, OK_SOCK_DGRAM, 0});
+    CHECK(fd >= 3);
+    extension.head = extension.count = 0;
+    CHECK(kernel.poll_network());
+    extension.bounded = true;
+    extension.head = extension.count = 0;
+    interrupt::drive_events(interrupt::EventSource::network);
+    address(link.peer_ip, 9000);
+    const auto send = [&]
+    { return invoke(kernel, group, 44, {static_cast<uptr>(fd), payload_pointer, 1, 0, address_pointer, 16}); };
+    for (usize i = 0; i < 12; ++i)
+    {
+        expect(send() == 1);
+    }
+    CHECK(kernel.transmit_backlog().full());
+    for (bool posted : {true, false})
+    {
+        CHECK(kernel.poll_network());
+        expect(poll_now(kernel, group, fd, OK_POLLOUT) == 0);
+        invoke(kernel, group, 7, {hw::user_begin + 896, 1, ~uptr{0}}, true);
+        auto* thread = kernel.scheduler().find_thread(group.pid, group.pid);
+        CHECK(thread && thread->wait_registration.active());
+        if (posted)
+        {
+            interrupt::post_event(interrupt::EventSource::network);
+        }
+        extension.completed = 1;
+        CHECK(kernel.poll_network() && kernel.transmit_backlog().size() == 3);
+        CHECK(native::notify_udp_receives(kernel));
+        expect(thread->wait_registration.completion() == sched::WaitCompletion::ready);
+        // A second TX sample sees no descriptor before the waiter resumes.
+        CHECK(kernel.poll_network() && !kernel.native_ethernet_executor().state().credit);
+        mock::entry_trap = {hw::TrapKind::timer};
+        static_cast<void>(native::step(kernel));
+        ok_pollfd watch{};
+        std::memcpy(&watch, mock::memory.data() + 896, sizeof(watch));
+        expect(!thread->syscall_pending && watch.revents == OK_POLLOUT);
+        expect(send() == 1 && kernel.transmit_backlog().full());
+        expect(poll_now(kernel, group, fd, OK_POLLOUT) == 0);
+    }
+    extension.completed = extension.count;
+    CHECK(kernel.poll_network() && kernel.transmit_backlog().empty());
+    extension.bounded = false;
+    extension.head = extension.count = 0;
     retire(kernel, group);
 }
 
@@ -2172,9 +2249,11 @@ int main()
     udp_configuration(kernel);
     blocking_streams(kernel);
     blocking_connect(kernel);
+    udp_backlog(kernel);
     const auto before = kernel.native_udp_executor().state();
     expect(before.active && !before.failed);
     extension.failed = true;
+    interrupt::post_event(interrupt::EventSource::network);
     expect(!kernel.poll_network());
     const auto after = kernel.native_udp_executor().state();
     expect(after.failed && after.readiness_sequence > before.readiness_sequence);

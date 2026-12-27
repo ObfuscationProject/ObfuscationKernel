@@ -114,6 +114,7 @@ public:
         return {};
     }
 
+    // Shared credit counts free FIFO places. Only the Ethernet pump spends NIC credit.
     Status observe_shared_link(usize credit, usize controls, u64 dropped, Status outcome = {})
     {
         if (!shared_link_)
@@ -137,7 +138,8 @@ public:
         {
             static_cast<void>(retire(outcome));
         }
-        if (before.active != active_ || before.failed != !failure_.ok() || before.transmit_credit != credit_
+        // Filling the last place revokes writability without waking a waiter.
+        if (before.active != active_ || before.failed != !failure_.ok() || (!before.transmit_credit && credit_)
             || before.failure_cause != failure_cause_)
         {
             if (!readiness_sequence_.advance())

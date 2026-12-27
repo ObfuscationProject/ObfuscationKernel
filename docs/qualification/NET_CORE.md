@@ -167,8 +167,10 @@ also honours the receive timeout.
   then recheck readiness before sleeping. A connected local UDP socket is
   writable independently of device transmit credit. Binding, connecting
   or disconnecting advances the UDP readiness sequence and marks the socket
-  for wakeup whenever local writability changes. A failed executor wakes
-  its waiters.
+  for wakeup whenever local writability changes. On a configured link the
+  shared UDP observer reports free transmit FIFO places. A full FIFO that
+  gains space wakes poll waiters even if the NIC has no credit left after
+  the flush. A failed executor wakes its waiters.
 - A failure is reported once, as Linux `sock_error` clears `sk_err`.
   - TCP: the next read, write, connect or `getsockopt(SO_ERROR)` takes it.
     Afterwards the closed connection reads EOF, writes EPIPE and polls

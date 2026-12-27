@@ -44,6 +44,10 @@ public:
 
     Status network_try_transmit(Kernel&, std::span<const std::byte>) override
     {
+        if (!credit)
+        {
+            return Status::would_block();
+        }
         ++submissions;
         return {};
     }
@@ -185,6 +189,14 @@ void readiness_exhaustion_wakes_both(Kernel& kernel, Link& extension)
     expect(saved.value()->phase == native::NativeUdpOwnerPhase::published && saved.value()->observed_executor == 1);
     expect(udp_thread->syscall_pending && udp_thread->wait_registration.pending(udp_ticket));
 
+    // A full FIFO becoming writable exhausts the observer's last sequence.
+    extension.credit = 0;
+    const std::array<std::byte, 64> datagram{};
+    for (usize i = 0; i < 4; ++i)
+    {
+        CHECK(kernel.transmit_datagram(datagram));
+    }
+    CHECK(kernel.transmit_backlog().full() && !observer.state().transmit_credit);
     extension.credit = 4;
     expect(!kernel.poll_network());
     terminal(kernel, StatusCode::overflow);
