@@ -297,6 +297,12 @@ group exits. A kill never waits: `request_group_exit` sets `pending_exit`
 with its status, probes and queues the parked threads and returns the CPUs
 to kick. The group's next picked thread exits it.
 
+A group stop that wins the signal gate before native fork dispatch leaves
+the call pending without building a child. SIGCONT makes the caller
+eligible to retry from its saved frame. Linux vfork and process-form clone
+use this same path, including the child stack supplied to CLONE_VFORK.
+A thread clone stays in the same process and shares its stop flag.
+
 Fork builds an embryo outside the visible slot index. Only the builder under
 the kernel lock uses `staged_fork`. Native
 mappings, module references, entry stack and signal state are ready before

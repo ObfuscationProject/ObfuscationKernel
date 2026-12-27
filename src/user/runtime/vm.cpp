@@ -3007,6 +3007,12 @@ i64 fork_process(
     // A vfork-style clone's child stack (linux_vfork), taken before any
     // failure path so that it never outlives this call.
     const uptr vfork_stack = linux_bootstrap::take_vfork_stack();
+    // A stop won the signal gate before dispatch. SIGCONT requeues the caller.
+    if (process->job_control().stopped)
+    {
+        complete = false;
+        return 0;
+    }
     auto result = kernel.posix().fork(pid, false);
     if (!result)
     {
