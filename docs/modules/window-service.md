@@ -40,7 +40,8 @@ Mode 0666: anyone may open it. What a connection may do depends on the role it
 takes, and the kernel decides that from the caller's effective uid.
 
 For input-method authorization each open identifies one live process
-image. Userland startup binds the scheduler's retirement callback.
+image. Both the original one-argument `ok_start_userland(archive)` SDK
+entry and the standard kernel startup install window identity retirement.
 Exit, successful exec and a change of effective UID retire that identity
 under the window lock. Passed files and mappings retain charges against
 the opening PID. Even with the same PID a new image needs a fresh open.

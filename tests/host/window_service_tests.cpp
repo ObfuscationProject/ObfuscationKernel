@@ -5,6 +5,7 @@
 // a memcpy, and, in the race build, threads as CPUs. scope=model: no trap and
 // no page table; the ObfuscationOS guest probe is the execution check.
 #include "ok/arch/clock.hpp"
+#include "ok/core/entry.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/display/seat.hpp"
 #include "ok/fs/module_file_table.hpp"
@@ -219,6 +220,7 @@ Status native_module_copy_to_user(const ModuleCall&, uptr to, const void* from, 
 
 namespace
 {
+static_assert(requires(fs::BootArchive archive) { ok_start_userland(archive); });
 constinit Service constant_service; // Kernel contract: no dynamic initializer.
 
 template <typename Record>
