@@ -108,10 +108,12 @@ Layers:
   refuses a UDP endpoint that outlived them. In-flight work refuses PREPARE:
   the poller's own pass and datagrams still queued for the NIC (EBUSY), any
   TCP owner and a retired link (EOPNOTSUPP). The distribution answers for its
-  NIC in its own `shutdown_preflight`. Before that final check a configured
-  link has up to 65536 `shutdown_transmit_idle` samples for submitted TX
-  to complete. Only would_block is transient. No RX, new submissions or
-  other preflight retries are allowed. The distribution retains the NIC and stops it in `shutdown_stop_producers`.
+  NIC in its own `shutdown_preflight`. At COMMIT the caller holds net_service across the decision and
+  up to 65536 TX-only samples. Each reaps completions and reports the
+  outstanding count. Only would_block is transient. Offer accepted frames
+  oldest first between samples. Count residual software frames as dropped
+  and unconfirmed submissions as abandoned. A device error or outstanding
+  DMA at timeout prevents a clean seal. The distribution retains the NIC and stops it in `shutdown_stop_producers`.
 
 Limits: no dual-stack (IPv4-mapped addresses are refused), no IPv6 flow
 labels or scope selection (one interface), no fragmentation, no forwarding. TCP sends a sliding window

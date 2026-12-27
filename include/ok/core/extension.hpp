@@ -82,8 +82,8 @@ public:
     // PREPARE runs alongside unlocked requests, including getrandom.
     virtual Status shutdown_capability(Kernel&) = 0;
 
-    // Sample only submitted TX. would_block requests another bounded sample.
-    virtual Status shutdown_transmit_idle(Kernel&) = 0;
+    // COMMIT, under net_service on any CPU. Reap TX only and report remaining owners even on error.
+    virtual Status shutdown_transmit_idle(Kernel&, usize&) = 0;
 
     // Revalidate the inventory and idle queues after native steps drain.
     virtual Status shutdown_preflight(Kernel&) = 0;

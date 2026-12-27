@@ -4,6 +4,7 @@
 #include "ok/core/kernel.hpp"
 #include "ok/core/shutdown_storage.hpp"
 #include "ok/net/service_gate.hpp"
+#include "ok/smp/bringup.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/uapi/syscall.h"
 #include "ok/user/native_power_profile.hpp"
@@ -20,6 +21,8 @@ public:
     ShutdownOwner owner{};
     ShutdownTicket ticket{};
     u32 power_token{};
+    usize abandoned_frames{};
+    Status transmit_status{};
     const NativeShutdownBoundary* boundary{};
 
     Status preflight(SystemPowerAction action)
@@ -43,6 +46,10 @@ public:
         const bool revalidating = native_shutdown_pending();
         if (revalidating)
         {
+            if (!transmit_status)
+            {
+                return transmit_status;
+            }
             if (auto status = native::shutdown_check_commit(*kernel, owner); !status)
             {
                 return status;
@@ -147,7 +154,7 @@ namespace
 // Freestanding entry does not run hosted dynamic initialization. Require the
 // service reference and all admission state to exist in the linked image.
 // Unlocked steps never inspect the coordinator's BKL-owned phase.
-constinit std::atomic<bool> pending{};
+constinit std::atomic<bool> pending{}, abandoned{};
 constinit user::NativeShutdownServices services{};
 constinit ShutdownCoordinator<user::NativeShutdownServices> coordinator{services};
 } // namespace
@@ -191,12 +198,17 @@ Status commit_native_shutdown(Kernel& kernel, ShutdownTicket ticket)
     {
         return caller.status();
     }
+    // Finish the last ordinary poll before the irreversible decision.
+    const net::ServiceScope service;
     auto status = coordinator.commit(caller.value(), ticket);
-    if (status)
+    if (status && !native_shutdown_pending())
     {
-        // Finish any admitted poll before publishing the cut to the next one.
-        const net::ServiceScope service;
         pending.store(true, std::memory_order_release);
+        services.transmit_status = kernel.shutdown_drain_transmit(services.abandoned_frames);
+        if (smp::current_cpu())
+        {
+            smp::send_ipi(0, smp::ipi_device);
+        }
     }
     return status;
 }
@@ -249,6 +261,31 @@ Status commit_native_power(Kernel& kernel, u32 token)
         return Status::invalid_argument("native power token is not the original reservation");
     }
     return commit_native_shutdown(kernel, services.ticket);
+}
+
+ShutdownLoss native_shutdown_loss()
+{
+    return {services.abandoned_frames, coordinator.abandoned_stages()};
+}
+
+SystemPowerAction consume_failed_shutdown(const NativeShutdownBoundary&)
+{
+    const auto action = smp::current_cpu() == 0 ? coordinator.consume_failed_action() : SystemPowerAction::none;
+    if (action != SystemPowerAction::none)
+    {
+        // A failure before hotplug may leave secondaries asleep in their outer loops.
+        abandoned.store(true, std::memory_order_release);
+        for (smp::CpuId cpu = 1; cpu < smp::max_cpus; ++cpu)
+        {
+            smp::send_ipi(cpu, smp::ipi_kick);
+        }
+    }
+    return action;
+}
+
+bool native_shutdown_abandoned()
+{
+    return abandoned.load(std::memory_order_acquire);
 }
 
 bool native_shutdown_pending()

@@ -44,8 +44,12 @@ void uart_write_char(char value)
     {
         uart_write_char('\r');
     }
-    while ((mmio32(uart_fr) & uart_fr_txff) != 0)
+    if (!ok::interrupt::console_tx_ready(
+            [&] { return (mmio32(uart_fr) & uart_fr_txff) == 0; },
+            ok::native_shutdown_pending
+        ))
     {
+        return;
     }
     mmio32(uart_dr) = static_cast<ok::u32>(static_cast<unsigned char>(value));
 }

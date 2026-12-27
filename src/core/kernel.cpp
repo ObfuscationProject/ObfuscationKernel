@@ -770,6 +770,11 @@ bool Kernel::flush_transmit_backlog_locked()
 
 Status Kernel::transmit_datagram(std::span<const std::byte> frame)
 {
+    const net::ServiceScope service;
+    if (native_shutdown_pending() || shutdown_admission_closed_)
+    {
+        return Status::denied("transmit admission is closed");
+    }
     auto* owner = extension();
     if (!owner)
     {
@@ -2399,6 +2404,56 @@ Status Kernel::register_builtin_interrupts(driver::TimerDriver& timer)
     );
 }
 
+Status Kernel::shutdown_drain_transmit(usize& abandoned)
+{
+    net::check_service_gate("shutdown transmit drain");
+    auto* active = extension();
+    u64 dropped{};
+    bool empty{};
+    {
+        const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+        dropped = transmit_backlog_.dropped();
+        empty = transmit_backlog_.empty();
+    }
+    usize pending{};
+    Status status{};
+    if (active && (native_udp_.configured() || !empty))
+    {
+        constexpr usize samples = 65536;
+        for (usize left = samples; left; --left)
+        {
+            status = active->shutdown_transmit_idle(*this, pending);
+            if (!status && status.code() != StatusCode::would_block)
+            {
+                break;
+            }
+            if (empty && status && !pending)
+            {
+                break;
+            }
+            // Reserve the last sample to account for every submission.
+            if (left == 1)
+            {
+                if (pending || !status)
+                {
+                    status = Status::busy("NIC transmit drain timed out");
+                }
+                break;
+            }
+            {
+                const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+                empty = flush_transmit_backlog_locked();
+            }
+            smp::serve_while_spinning();
+            arch::ArchOperations::spin_pause();
+        }
+    }
+    const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+    transmit_backlog_.flush([](auto) { return Status::busy("shutdown abandoned queued frame"); });
+    abandoned = pending + static_cast<usize>(transmit_backlog_.dropped() - dropped);
+    return status;
+}
+
 Status Kernel::shutdown_preflight_producers(bool revalidating)
 {
     if (!booted_)
@@ -2473,29 +2528,6 @@ Status Kernel::shutdown_preflight_producers(bool revalidating)
     if (!revalidating)
     {
         return active->shutdown_capability(*this);
-    }
-    if (native_udp_.configured())
-    {
-        // Observe device progress without processing RX or starting another TX.
-        constexpr usize samples = 65536;
-        for (usize attempt = 0;; ++attempt)
-        {
-            const auto status = active->shutdown_transmit_idle(*this);
-            if (status)
-            {
-                break;
-            }
-            if (status.code() != StatusCode::would_block)
-            {
-                return status;
-            }
-            if (attempt + 1 == samples)
-            {
-                return Status::busy("NIC transmit drain timed out");
-            }
-            smp::serve_while_spinning();
-            arch::ArchOperations::spin_pause();
-        }
     }
     return active->shutdown_preflight(*this);
 }

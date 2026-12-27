@@ -12,7 +12,7 @@ public:
         return Status::unsupported("hosted producer");
     }
 
-    Status shutdown_transmit_idle(Kernel&) override
+    Status shutdown_transmit_idle(Kernel&, usize&) override
     {
         return Status::unsupported("hosted producer");
     }

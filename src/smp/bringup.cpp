@@ -114,7 +114,9 @@ bool wait_for(Done done, u64 timeout_ns)
     {
         return done();
     }
-    for (;;)
+    // A stopped clock must not block the committed action.
+    const bool shutdown = native_shutdown_pending();
+    for (usize left = 100000000; !shutdown || left; --left)
     {
         if (done())
         {
@@ -127,6 +129,7 @@ bool wait_for(Done done, u64 timeout_ns)
         }
         arch::ArchOperations::spin_pause();
     }
+    return done();
 }
 
 void set_state(CpuId cpu, CpuState state)
@@ -780,6 +783,10 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
     for (;;)
     {
 #if defined(OK_ARCH_SMP_START)
+        if (ok::native_shutdown_abandoned())
+        {
+            ok::arch::smp::park_self(cpu);
+        }
         // Hotplug: between steps, so outside user code and holding nothing.
         if (admitted && record.state.load(std::memory_order_acquire) == static_cast<ok::u8>(CpuState::stopping))
         {

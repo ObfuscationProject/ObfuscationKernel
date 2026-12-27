@@ -438,6 +438,8 @@ public:
     }
 
 private:
+    friend Status commit_native_shutdown(Kernel&, ShutdownTicket);
+    Status shutdown_drain_transmit(usize& abandoned);
     Status retire_native_link(Status cause);
     Status refresh_extension(bool focus);
     Status extension_surface_action(gui::SurfaceId surface, ExtensionSurfaceAction action);

@@ -256,6 +256,24 @@ public:
         return ticket_.action;
     }
 
+    // Failed cleanup cannot authorize a clean seal. Consume only the committed action.
+    SystemPowerAction consume_failed_action()
+    {
+        if (active_ || phase_ != ShutdownPhase::failed)
+        {
+            return SystemPowerAction::none;
+        }
+        phase_ = ShutdownPhase::dispatched;
+        return ticket_.action;
+    }
+
+    [[nodiscard]] usize abandoned_stages() const
+    {
+        return failed_at_ == ShutdownPhase::idle
+                   ? 0
+                   : 1 + static_cast<usize>(ShutdownPhase::ready) - static_cast<usize>(failed_at_);
+    }
+
     [[nodiscard]] ShutdownPhase phase() const
     {
         return phase_;

@@ -64,6 +64,7 @@ ok::SystemPowerAction forced_action{};
 bool runtime_ok{true};
 bool native_userland_started{};
 Queued queued{};
+bool commit_at_idle{}, committed{};
 } // namespace
 
 namespace ok
@@ -76,13 +77,171 @@ SystemPowerAction ok_system_power_action()
 int ok_debug_shell_show_gui() { ++observation.gui; return 0; }
 int ok_poll_network() { ++observation.network; return 0; }
 int ok_step_userland() { ++observation.userland; return 0; }
-Status ok_userland_status() { ++observation.status_queries; return {runtime_ok}; }
-void ok_userland_input(char) {}
+Status ok_userland_status() { ++observation.status_queries; return {runtime_ok};
+}
+
+namespace interrupt
+{
+enum class EventSource
+{
+    console,
+    input
+};
+
+bool take_event(EventSource)
+{
+    return true;
+}
+
+int event_wake_source(EventSource)
+{
+    return 0;
+}
+
+bool events_posted()
+{
+    return false;
+}
+
+bool idle_until_interrupt()
+{
+    if (committed)
+    {
+        throw Stop::idle;
+    }
+    return false;
+}
+
+void lock_kernel_serving_interrupts()
+{
+}
+
+void drain_platform_irqs()
+{
+}
+} // namespace interrupt
+
+namespace smp
+{
+void bkl_unlock()
+{
+}
+
+void bkl_mark_work()
+{
+}
+
+void hotplug_service_pass()
+{
+}
+
+namespace hotplug
+{
+int pending()
+{
+    return 0;
+}
+} // namespace hotplug
+} // namespace smp
+
+namespace sched
+{
+bool kernel_tasks_pending()
+{
+    return false;
+}
+
+bool run_kernel_tasks()
+{
+    return false;
+}
+
+void kernel_tasks_idle(bool entering)
+{
+    if (entering && commit_at_idle)
+    {
+        committed = true;
+    }
+}
+} // namespace sched
+
+namespace arch
+{
+struct Clock
+{
+    operator bool() const
+    {
+        return true;
+    }
+
+    u64 value() const
+    {
+        return 1;
+    }
+};
+
+Clock monotonic_nanoseconds()
+{
+    return {};
+}
+} // namespace arch
+
+namespace fs
+{
+struct Housekeeping : Status
+{
+    explicit operator bool() const
+    {
+        return true;
+    }
+};
+
+Housekeeping run_storage_housekeeping(u64)
+{
+    return {};
+}
+} // namespace fs
+
+struct Loss
+{
+    unsigned frames, stages;
+};
+
+Loss native_shutdown_loss()
+{
+    return ((queued == Queued::entry_failure && observation.boundary == 1)
+            || (queued == Queued::post_failure && observation.boundary == 2))
+               ? Loss{12, 3}
+               : Loss{};
+}
+
+SystemPowerAction consume_failed_shutdown(const NativeShutdownBoundary&)
+{
+    return SystemPowerAction::poweroff;
+}
+
+bool native_shutdown_pending()
+{
+    return committed;
+}
+
+bool ok_userland_idle()
+{
+    return true;
+}
+
+void ok_userland_input(char, int)
+{
+}
 int ok_gui_key_event(int) { ++observation.key_events; return 0; }
 int ok_debug_shell_tick() { ++observation.ticks; return 0; }
 PowerResult ok_advance_native_shutdown(const NativeShutdownBoundary &)
 {
     const auto point = ++observation.boundary;
+    if (committed)
+    {
+        return {true, SystemPowerAction::halt};
+    }
     if ((point == 1 && queued == Queued::entry_halt) ||
         (point == 2 && queued == Queued::post_halt)) return {true, SystemPowerAction::halt};
     if ((point == 1 && queued == Queued::entry_reboot) ||
@@ -104,6 +263,9 @@ namespace arch
 
 namespace
 {
+void report_interrupts()
+{
+}
 void platform_write(std::string_view text) { observation.output += text; }
 void ok_platform_debug_exit(ok::u32 code)
 {
@@ -170,17 +332,22 @@ bool run_queued(Queued request, bool healthy, bool show_shell)
     const bool entry = request == Queued::entry_halt || request == Queued::entry_reboot || request == Queued::entry_failure;
     const bool failure = request == Queued::entry_failure || request == Queued::post_failure;
     const bool reboot = request == Queued::entry_reboot || request == Queued::post_reboot;
-    return observation.boundary == (entry ? 1u : 2u) &&
-           observation.network == (entry ? 0u : 1u) && observation.userland == (entry ? 0u : 1u) &&
-           observation.gui == static_cast<unsigned>(show_shell) &&
-           observation.terminal == 1 && observation.terminal_action ==
-               (failure ? ok::SystemPowerAction::none : reboot ? ok::SystemPowerAction::reboot : ok::SystemPowerAction::halt) &&
-           observation.output == (failure ? "OK_SHUTDOWN failed=injected-runtime-failure\n" :
-                                 reboot ? "OK_SHUTDOWN clean=1 action=reboot\n" : "OK_SHUTDOWN clean=1 action=halt\n") &&
-           observation.power_queries == 0 && observation.reboot == 0 && observation.debug_exits == 0 &&
-           observation.halts == 0 && observation.idle == 0 && observation.status_queries == 0 &&
-           observation.console_polls == 0 && observation.input_polls == 0 &&
-           observation.key_events == 0 && observation.ticks == 0;
+    return observation.boundary == (entry ? 1u : 2u) && observation.network == (entry ? 0u : 1u)
+           && observation.userland == (entry ? 0u : 1u) && observation.gui == static_cast<unsigned>(show_shell)
+           && observation.terminal == 1
+           && observation.terminal_action
+                  == (failure  ? ok::SystemPowerAction::poweroff
+                      : reboot ? ok::SystemPowerAction::reboot
+                               : ok::SystemPowerAction::halt)
+           && observation.output
+                  == (failure ? "OK_SHUTDOWN abandoned_frames=12 abandoned_stages=3\nOK_SHUTDOWN clean=0 "
+                                "failed=injected-runtime-failure\n"
+                      : reboot ? "OK_SHUTDOWN clean=1 action=reboot\n"
+                               : "OK_SHUTDOWN clean=1 action=halt\n")
+           && observation.power_queries == 0 && observation.reboot == 0 && observation.debug_exits == 0
+           && observation.halts == 0 && observation.idle == 0 && observation.status_queries == 0
+           && observation.console_polls == 0 && observation.input_polls == 0 && observation.key_events == 0
+           && observation.ticks == 0;
 }
 } // namespace
 
@@ -211,5 +378,21 @@ int main()
                     std::cerr << "hosted queued shutdown boundary failed\n";
                     return 1;
                 }
+    observation = {};
+    queued = Queued::none;
+    runtime_ok = commit_at_idle = true;
+    try
+    {
+        ok::detail::desktop_loop(false);
+    }
+    catch (Stop stop)
+    {
+        if (stop != Stop::terminal || observation.terminal_action != ok::SystemPowerAction::halt
+            || observation.boundary != 3 || observation.userland != 1)
+        {
+            return 1;
+        }
+    }
+    std::cout << "hosted remote commit before idle passed\n";
     std::cout << "hosted desktop power boundary: legacy=24 queued=24 passed; no platform execution claim\n";
 }

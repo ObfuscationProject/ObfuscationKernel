@@ -1,11 +1,29 @@
 #pragma once
 
+#include "ok/core/native_shutdown.hpp"
 #include "ok/interrupt/platform.hpp"
 
 #include <array>
 
 namespace ok::interrupt
 {
+
+// A stalled diagnostic port must not veto a committed power action.
+template <class Ready, class Pending>
+bool console_tx_ready(Ready ready, Pending pending)
+{
+    do
+    {
+        for (usize attempt = 0; attempt < 100000; ++attempt)
+        {
+            if (ready())
+            {
+                return true;
+            }
+        }
+    } while (!pending());
+    return false;
+}
 
 // Console bytes a UART receive interrupt's bottom half moved out of the FIFO.
 // fill() runs from the bound handler and posts EventSource::console; take()

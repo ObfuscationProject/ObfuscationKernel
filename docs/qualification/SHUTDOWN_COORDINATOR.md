@@ -1,10 +1,8 @@
 # Shutdown coordinator candidate
 
-This editable successor connects the bounded mechanism to the native runtime,
-original OS storage owner and an x86_64 terminal halt backend. It has no power
-UAPI or service-control command yet. Its internal adapters require guest clean
-halt and restart qualification before promotion. Installed SDKs remain unchanged.
-Every complete M0-M12 gate remains open.
+The native power UAPI connects the original PID 1, distribution storage
+owner and platform terminal backend. Guest shutdown and restart still
+require qualification with the matching distribution SDK.
 
 `ShutdownCoordinator<Services>` uses static dispatch and fixed storage. Its
 adapter is a trusted Kernel runtime owner and must outlive the coordinator. The
@@ -25,7 +23,7 @@ PREPARE performs read-only capability and exact-owner admission before services
 retire. Unsupported preflight returns to idle without publishing an action. A
 repeat PREPARE for the prepared action returns the same ticket; conflicts fail.
 COMMIT reauthenticates the caller and checks actual service/child quiescence
-through the adapter, then only queues work. Repeated queued COMMIT acknowledges
+through the adapter, then closes network admission and queues cleanup. Repeated queued COMMIT acknowledges
 the same ticket without executing callbacks again.
 
 The outer boot loop must observe the queued latch before network, GUI, module
@@ -37,7 +35,10 @@ be minted in the actual desktop loop. The loop checks before polling and again
 immediately after the entire native step returns, before input or GUI work.
 
 COMMIT publishes pending under the network service gate. A poll already
-inside finishes first. The next poll refuses under that gate. The loop
+inside finishes first. The committing CPU drains accepted frames under
+that gate with a finite TX-only budget and kicks CPU 0 if remote. See
+`docs/modules/network.md` for the loss counters. A clean marker attests
+storage retirement and does not guarantee datagram delivery. The next poll refuses under that gate. The loop
 checks pending again at storage housekeeping and kernel task admission.
 The boot CPU finishes any admitted work before reaching the boundary.
 
@@ -45,17 +46,16 @@ Advancement checks the boundary, revalidates capabilities, closes admission,
 stops producers, retires native owners, drains scheduler/VFS resources and seals
 storage, in that order. Each callback must be bounded and consume its owners at
 most once. Any advancement failure records its exact phase and first status,
-holds ordinary work and permanently suppresses power. No later request retries
-cleanup. Action consumption rechecks the outer boundary and succeeds once.
+counts that stage and its dependent stages as abandoned, skips unsafe
+cleanup and dispatches the committed action once with clean=0. No later
+request retries cleanup. A refused request has no terminal action. Action consumption rechecks the outer boundary and succeeds once.
 `ready_action()` is diagnostic readiness, not evidence of platform execution.
 No coordinator operation calls debug-exit, halt, reboot or poweroff.
 
 The legacy `Kernel::request_power_action` now rejects invalid enum values and
 returns unsupported for every valid action. The desktop loop has no enum-to-
 platform consumer. Diagnostic boot/test/runtime-failure exits remain separate.
-The typed internal handoff consumes the coordinator action once. The currently
-supported x86_64 halt disables interrupts and permanently holds with `cli; hlt`.
-HALT holds the CPU on every profile; REBOOT and POWEROFF use the platform
+The typed internal handoff consumes the coordinator action once. HALT holds the CPU on every profile. REBOOT and POWEROFF use the platform
 control discovered at boot on all ten (`docs/modules/platform-power.md`) and
 are refused at PREPARE where discovery found none. Debug-exit is never a
 clean platform action.
@@ -154,13 +154,16 @@ passes skip IRQ drains and runtime entry. A step already admitted checks
 the latch again after picking a thread. It vacates the CPU slot before
 resuming a syscall or entering user mode if COMMIT requeued the leader.
 CPU 0 closes step admission and
-allows two seconds for active steps to leave. A successful scan remains
+allows up to two seconds or one million rounds for active steps to leave. A successful scan remains
 valid for that CPU because admission never reopens. A late remote guard
 cannot pass the close check. Later boundary and retirement checks still
 test the caller's guard and all active entries.
 CPU 0 waits for a park acknowledgement
 from each started secondary through the hotplug backend before closing local
 interrupt delivery. A timeout or missing acknowledgement fails shutdown before
-producer reset. With IRQ drains and device waits closed, the block driver must
+producer reset. On failure the boot CPU publishes abandonment and wakes
+secondary loops to park without another wait. Shutdown diagnostics stop
+waiting for a stalled UART after a bounded number of register reads.
+With IRQ drains and device waits closed, the block driver must
 poll completions through the seal's final FLUSH. Hosted checks of the pending
 flag and drain refusal do not exercise controller delivery or secondary park.

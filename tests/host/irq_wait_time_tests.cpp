@@ -909,6 +909,17 @@ struct ModelUart
 
 static void check_console_ring()
 {
+    usize samples{};
+    CHECK(!interrupt::console_tx_ready(
+        [&]
+        {
+            ++samples;
+            return false;
+        },
+        [] { return true; }
+    ));
+    CHECK(samples == 100000);
+    CHECK(interrupt::console_tx_ready([&] { return ++samples > 200000; }, [] { return false; }));
     using interrupt::EventSource;
     ModelUart uart;
     const auto read = [&] { return uart.read(); };

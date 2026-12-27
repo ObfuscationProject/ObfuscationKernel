@@ -86,34 +86,56 @@ namespace ok::detail
     {
         NativeShutdownBoundary boundary;
         auto action = ok_advance_native_shutdown(boundary);
+        if (action && action.value() == SystemPowerAction::none)
+        {
+            return;
+        }
+        const auto loss = native_shutdown_loss();
+        if (loss.frames || loss.stages)
+        {
+            const auto number = [](u64 value)
+            {
+                char digits[20];
+                auto* end = digits + sizeof(digits);
+                auto* begin = end;
+                do
+                {
+                    *--begin = static_cast<char>('0' + value % 10);
+                    value /= 10;
+                } while (value);
+                platform_write({begin, static_cast<std::size_t>(end - begin)});
+            };
+            platform_write("OK_SHUTDOWN abandoned_frames=");
+            number(loss.frames);
+            platform_write(" abandoned_stages=");
+            number(loss.stages);
+            platform_write("\n");
+        }
         if (!action)
         {
-            platform_write("OK_SHUTDOWN failed=");
+            platform_write("OK_SHUTDOWN clean=0 failed=");
             platform_write(action.status().message());
             platform_write("\n");
+            arch::terminal_power_action(consume_failed_shutdown(boundary));
+        }
+        report_interrupts();
+        if (action.value() == SystemPowerAction::halt)
+        {
+            platform_write("OK_SHUTDOWN clean=1 action=halt\n");
+        }
+        else if (action.value() == SystemPowerAction::reboot)
+        {
+            platform_write("OK_SHUTDOWN clean=1 action=reboot\n");
+        }
+        else if (action.value() == SystemPowerAction::poweroff)
+        {
+            platform_write("OK_SHUTDOWN clean=1 action=poweroff\n");
+        }
+        else
+        {
             arch::terminal_power_action(SystemPowerAction::none);
         }
-        if (action.value() != SystemPowerAction::none)
-        {
-            report_interrupts();
-            if (action.value() == SystemPowerAction::halt)
-            {
-                platform_write("OK_SHUTDOWN clean=1 action=halt\n");
-            }
-            else if (action.value() == SystemPowerAction::reboot)
-            {
-                platform_write("OK_SHUTDOWN clean=1 action=reboot\n");
-            }
-            else if (action.value() == SystemPowerAction::poweroff)
-            {
-                platform_write("OK_SHUTDOWN clean=1 action=poweroff\n");
-            }
-            else
-            {
-                arch::terminal_power_action(SystemPowerAction::none);
-            }
-            arch::terminal_power_action(action.value());
-        }
+        arch::terminal_power_action(action.value());
     };
     // Device interrupts and the idle wait need the native backend's trap
     // vectors, so the native runtime starts the interrupt service before it
@@ -238,9 +260,11 @@ namespace ok::detail
             // Other CPUs serve their threads while this one waits.
             ok::smp::bkl_unlock();
             ok::sched::kernel_tasks_idle(true);
-            waited = (!native_userland_started || ok::ok_userland_idle()) && ok::interrupt::idle_until_interrupt();
+            // A secondary can commit as soon as we drop the kernel lock.
+            waited = !native_shutdown_pending() && (!native_userland_started || ok::ok_userland_idle())
+                     && ok::interrupt::idle_until_interrupt();
             ok::sched::kernel_tasks_idle(false);
-            if (!waited)
+            if (!waited && !native_shutdown_pending())
             {
                 desktop_idle();
             }

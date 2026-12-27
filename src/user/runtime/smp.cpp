@@ -282,6 +282,7 @@ Status wait_other_steps(Kernel& kernel)
     const auto start = arch::monotonic_nanoseconds();
     Status result{};
     u32 kicked = 0;
+    usize rounds = 1000000;
     while (busy())
     {
         for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
@@ -300,7 +301,7 @@ Status wait_other_steps(Kernel& kernel)
             arch::ArchOperations{}.spin_pause();
         }
         const auto now = arch::monotonic_nanoseconds();
-        if (busy() && (!start || !now || now.value() - start.value() >= sched::quiesce_report_ns))
+        if (busy() && (!--rounds || !start || !now || now.value() - start.value() >= sched::quiesce_report_ns))
         {
             smp::count_check(smp::KernelCheck::quiesce_timeouts, "shutdown step wait expired");
             result = Status::busy("shutdown could not quiesce runtime steps");

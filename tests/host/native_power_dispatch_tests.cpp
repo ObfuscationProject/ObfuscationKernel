@@ -136,11 +136,21 @@ public:
     }
 
     usize tx_samples{}, busy_samples{};
+    bool tx_fault{};
 
-    Status shutdown_transmit_idle(Kernel&) override
+    Status shutdown_transmit_idle(Kernel&, usize& pending) override
     {
-        CHECK(net::service_gate.owned_by_current_cpu() && native_shutdown_pending());
-        return ++tx_samples <= busy_samples ? Status::would_block() : Status{};
+        CHECK(net::service_gate.owned_by_current_cpu());
+        pending = ++tx_samples <= busy_samples ? 2 : 0;
+        if (tx_fault)
+        {
+            return Status::fault("TX ownership fault");
+        }
+        if (!pending && release_credit)
+        {
+            transmit = {};
+        }
+        return pending ? Status::would_block() : Status{};
     }
 
     Status shutdown_preflight(Kernel& kernel) override
@@ -167,7 +177,7 @@ public:
     usize links{}, submissions{}, preflights{}, revalidations{}, stops{};
     Status transmit{}, during_poll{};
     StatusCode poll_failure{StatusCode::ok};
-    bool probe_during_poll{};
+    bool probe_during_poll{}, release_credit{};
 };
 
 class LegacyExtension final : public KernelExtension
@@ -488,7 +498,7 @@ void pending(Kernel& kernel)
     // The hosted backend cannot park an online secondary.
     smp::detail::online.store(3);
     advance(kernel);
-    CHECK(!boundary_status && boundary_action == SystemPowerAction::none);
+    CHECK(!boundary_status && boundary_action == SystemPowerAction::halt);
     CHECK(!native::shutdown_report(kernel).retirement_started && !storage_seals);
 }
 
@@ -618,12 +628,12 @@ void reboot_preflight(Kernel& kernel)
     CHECK(prepare(kernel, OK_POWER_REBOOT) == 1 && commit(kernel) == 0);
     arch::hosted_power::reboot_status = Status::busy("controller changed after reservation");
     advance(kernel);
-    CHECK(boundary_status.code() == StatusCode::busy && boundary_action == SystemPowerAction::none);
+    CHECK(boundary_status.code() == StatusCode::busy && boundary_action == SystemPowerAction::reboot);
     CHECK(native_shutdown_pending() && !storage_seals && storage_preflights == 1);
     CHECK(!arch::hosted_power::interrupt_closures && !native::shutdown_report(kernel).retirement_started);
     const auto before = arch::hosted_power::preflights;
     advance(kernel);
-    CHECK(boundary_status.code() == StatusCode::busy && arch::hosted_power::preflights == before);
+    CHECK(!boundary_status && boundary_action == SystemPowerAction::none && arch::hosted_power::preflights == before);
 }
 
 i64 call(Kernel& kernel, syscall::Number number, std::array<uptr, 6> arguments)
@@ -1140,7 +1150,11 @@ namespace ok::detail
     NativeShutdownBoundary boundary;
     auto result = advance_native_shutdown(*boundary_kernel, boundary);
     boundary_status = result ? Status{} : result.status();
-    boundary_action = result ? result.value() : SystemPowerAction::none;
+    boundary_action = result ? result.value() : consume_failed_shutdown(boundary);
+    if (!result)
+    {
+        CHECK(native_shutdown_abandoned() && consume_failed_shutdown(boundary) == SystemPowerAction::none);
+    }
     std::longjmp(boundary_escape, 1);
 }
 } // namespace ok::detail
@@ -1272,14 +1286,50 @@ int main(int argc, char** argv)
     {
         udp_closed(kernel);
     }
+    else if (mode == "udp-fault")
+    {
+        static_cast<void>(udp_socket(kernel));
+        CHECK(prepare(kernel) == 1);
+        network.transmit = Status::would_block();
+        network.busy_samples = 1;
+        network.tx_fault = true;
+        const std::array<std::byte, 64> frame{};
+        CHECK(kernel.transmit_datagram(frame));
+        CHECK(commit(kernel) == 0 && network.tx_samples == 1);
+        CHECK(!kernel.network_statistics().pending && native_shutdown_loss().frames == 3);
+        advance(kernel);
+        CHECK(boundary_status.code() == StatusCode::fault && !storage_seals);
+        CHECK(native_shutdown_loss().stages && boundary_action == SystemPowerAction::halt);
+    }
     else if (mode == "udp-stuck")
     {
         static_cast<void>(udp_socket(kernel));
-        CHECK(prepare(kernel) == 1 && commit(kernel) == 0);
         network.busy_samples = ~usize{};
+        CHECK(prepare(kernel) == 1 && commit(kernel) == 0);
         advance(kernel);
         CHECK(boundary_status.code() == StatusCode::busy && network.tx_samples && !network.revalidations);
-        CHECK(!network.stops && !storage_seals);
+        CHECK(!network.stops && !storage_seals && network.tx_samples == 65536);
+        CHECK(boundary_action == SystemPowerAction::halt);
+        CHECK(native_shutdown_loss().frames == 2 && native_shutdown_loss().stages);
+    }
+    else if (mode == "udp-late" || mode == "udp-giveup")
+    {
+        static_cast<void>(udp_socket(kernel));
+        CHECK(prepare(kernel) == 1);
+        network.transmit = Status::would_block();
+        network.release_credit = mode == "udp-late";
+        network.busy_samples = 2;
+        const std::array<std::byte, 64> frame{};
+        CHECK(kernel.transmit_datagram(frame) && kernel.transmit_datagram(frame));
+        CHECK(commit(kernel) == 0 && !kernel.transmit_datagram(frame));
+        const auto samples = network.tx_samples;
+        CHECK(commit(kernel) == 0 && network.tx_samples == samples);
+        const auto stats = kernel.network_statistics();
+        CHECK(!stats.pending && stats.flushed + stats.dropped == 2);
+        CHECK(stats.dropped == (network.release_credit ? 0u : 2u));
+        CHECK(native_shutdown_loss().frames == stats.dropped && samples <= 65536);
+        advance(kernel);
+        CHECK(boundary_status && storage_seals && boundary_action == SystemPowerAction::halt);
     }
     else if (mode == "udp-secondary")
     {

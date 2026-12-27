@@ -42,8 +42,12 @@ void uart_write_char(char value)
     {
         uart_write_char('\r');
     }
-    while ((mmio8(uart_lsr) & uart_lsr_tx_empty) == 0)
+    if (!ok::interrupt::console_tx_ready(
+            [&] { return (mmio8(uart_lsr) & uart_lsr_tx_empty) != 0; },
+            ok::native_shutdown_pending
+        ))
     {
+        return;
     }
     mmio8(uart_rbr_thr) = static_cast<ok::u8>(value);
 }
