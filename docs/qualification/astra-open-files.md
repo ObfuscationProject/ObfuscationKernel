@@ -28,6 +28,8 @@ objects, allocator reserves and live frame use.
 The bootstrap storage covers eight descriptions, eight slots per process
 and 128 global wait links. Additional 4 KiB object frames each hold eight
 descriptions, 128 descriptor slots, 32 epoll registrations or 128 links.
+(With the wake sequence of the wait table a link takes 40 bytes, so the
+bootstrap storage and each further frame now hold 102 links.)
 The first descriptor leaf starts at fd 8. At 1024 slots the last leaf is
 partly used. Only descriptor leaves remain until process teardown after
 their last entry closes. The object quota can refuse allocations before a
