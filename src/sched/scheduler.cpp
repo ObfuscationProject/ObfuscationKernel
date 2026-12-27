@@ -3427,6 +3427,10 @@ Status SchedulerState::reparent_children(ProcessId from, ProcessId to)
     {
         return Status::not_found("reparent process not found");
     }
+    if (target && target->departed())
+    {
+        return Status::invalid_argument("reparent destination has exited");
+    }
     // Reject descendants before waking any waiter or moving the first child.
     usize depth = 0;
     for (const auto* ancestor = target; ancestor; ancestor = find(ancestor->parent_pid()))

@@ -376,10 +376,10 @@ matching waiters of that parent. A group change by setpgid or setsid
 wakes the parent's old group channel to recheck eligibility and the new
 one if the child carries an exit, stop or continue report. Unchanged
 membership leaves both channels alone. Explicit reparenting checks the
-destination's ancestry under the task table. A transfer to the source or
-one of its descendants fails before links or waits change. A successful
-transfer wakes the former
-parent's matching waiters to recheck eligibility. Both explicit transfer
+destination's lifecycle and ancestry under the task table. A departed
+destination, the source itself and its descendants are rejected before
+links or waits change. PID zero still detaches children. A successful
+transfer wakes the former parent's matching waiters to recheck eligibility. Both explicit transfer
 and adoption by init notify the new parent of a departed child or a
 pending stop or continue report. This check uses the stored lifecycle
 without scanning live threads. Native adoption and completion use the
