@@ -340,7 +340,12 @@ public:
             if (slot.used && !slot.terminal && !slot.core->local().address.loopback())
             {
                 const auto local = slot.core->local();
+                const auto before = slot.core->window();
                 slot.core->update_mss(Core::payload_limit(local, interface_mtu(local)));
+                if (slot.core->window() != before)
+                {
+                    bump(slot);
+                }
             }
         }
         return {};

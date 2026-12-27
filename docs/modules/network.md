@@ -151,12 +151,15 @@ Layers:
   another full segment within the last window advertised. The sender
   gets a prompt ACK for a short segment, a second segment, a gap or gap
   fill, a FIN or a zero-window probe. Other in-order data waits at most
-  40 ms. Reads accumulate space until the smaller of one local MSS
-  and half the buffer is free beyond the last advertised edge (RFC 9293
+  40 ms. Full segments and receive-window updates use the current
+  local MSS, independent of the peer and path send limits. Reads
+  accumulate space until the smaller of one local MSS and half the
+  buffer is free beyond the last advertised edge (RFC 9293
   §3.8.6.2.2). Until then even an immediate ACK holds that edge fixed.
   A blocking peek returns its contiguous prefix if the window stays
   closed. Reads request a standalone update when the old window is
-  small or half a buffer has opened. Every successfully submitted ACK,
+  small or half a buffer has opened. An MTU decrease can reopen a
+  closed window without a further read. Every successfully submitted ACK,
   including a probe, commits its window. Only a non-probe ACK cancels
   the delay.
   A neighbour queue can accept a packet for later transmission.

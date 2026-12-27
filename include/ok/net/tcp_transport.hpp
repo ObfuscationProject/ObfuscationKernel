@@ -570,7 +570,7 @@ private:
     // Delay only while the peer still has room for another full segment.
     bool can_delay_ack(usize arriving = 0) const
     {
-        return advertised_ >= arriving + local_mss();
+        return advertised_ >= arriving + local_mss_;
     }
 
     void consume(usize count)
@@ -578,6 +578,11 @@ private:
         rx_head_ = (rx_head_ + count) % ReceiveCapacity;
         rx_size_ -= count;
         receive_consumed_ += count;
+        request_window_update();
+    }
+
+    void request_window_update()
+    {
         if (!eof_ && state_ != State::closed && window() > advertised_
             && (!can_delay_ack() || window() >= advertised_ + (ReceiveCapacity + 1) / 2))
         {
@@ -1271,7 +1276,7 @@ private:
     {
         // Keep the right edge fixed until the receiver can offer a useful increment.
         const usize free = ReceiveCapacity - rx_size_;
-        const usize threshold = min(local_mss(), (ReceiveCapacity + 1) / 2);
+        const usize threshold = min(local_mss_, (ReceiveCapacity + 1) / 2);
         return static_cast<u16>(free >= advertised_ + threshold ? free : advertised_);
     }
 
@@ -1310,6 +1315,15 @@ private:
         if (segment() != previous)
         {
             adjust_window(previous);
+        }
+        // A smaller MSS can make space freed by an earlier read usable.
+        if (sending())
+        {
+            request_window_update();
+            if (ack_deadline_ && !can_delay_ack())
+            {
+                pending_ack_ = true;
+            }
         }
     }
 
@@ -1615,11 +1629,6 @@ private:
         queue_reset(peer_, sequence);
     }
 
-    [[nodiscard]] usize local_mss() const
-    {
-        return local_.address.v6() ? min(SegmentCapacity, 1440) : SegmentCapacity;
-    }
-
     void negotiate_mss(const wire::Tcp& seg)
     {
         peer_mss_ = 536;
@@ -1809,8 +1818,8 @@ private:
         }
         // RFC 5681 4.2: ACK above a hole and on every partial or complete fill.
         if (pending_ack_ || ack_deadline_ || fin || eof_ || ooo_count_ || f.sequence != rcv_nxt_
-            || seg.payload.size() < local_mss() || !can_delay_ack(seg.payload.size())
-            || seg.payload.size() >= 2 * local_mss())
+            || seg.payload.size() < local_mss_ || !can_delay_ack(seg.payload.size())
+            || seg.payload.size() >= 2u * local_mss_)
         {
             pending_ack_ = true;
         }

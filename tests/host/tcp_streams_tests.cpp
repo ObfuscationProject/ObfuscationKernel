@@ -1226,6 +1226,50 @@ void interface_mss(typename IP::Address self, typename IP::Address remote, u16 m
     const auto state = [&] { return table.state(handle.value()).value().transport; };
     CHECK(state().peer_mss == peer_limit && state().congestion_window == initial_window(mss));
     std::array<std::byte, 8192> data{};
+    // Count full segments independently of the peer's send limit.
+    constexpr u32 capacity = 16384;
+    u32 received{};
+    bool delayed{};
+    while (received < capacity)
+    {
+        const u32 n = std::min(offered, capacity - received);
+        ingress(201 + received, 701, tcp_ack, 1, wire::Bytes{data}.first(n));
+        received += n;
+        delayed = !delayed && n == offered && capacity - received >= offered;
+        if (delayed)
+        {
+            quiet(1);
+        }
+        else
+        {
+            auto reply = f.take(1);
+            auto fields = parse(reply).fields;
+            CHECK(fields.acknowledgment == 201 + received && fields.window == capacity - received);
+        }
+    }
+    CHECK(!state().receive_window);
+    const bool shrink = v6 && mtu == 1500 && passive;
+    const u32 threshold = shrink ? 1220 : offered;
+    CHECK(table.read(handle.value(), std::span{data}.first(threshold - 1)).value() == threshold - 1);
+    quiet(1);
+    ingress(201 + received, 701, tcp_ack, 1, wire::Bytes{data}.first(1));
+    CHECK(!parse(f.take(1)).fields.window);
+    CHECK(table.read(handle.value(), std::span{data}.first(1)).value() == 1);
+    if (shrink)
+    {
+        // The smaller MTU alone makes already freed space useful.
+        quiet(1);
+        device.push(router_mtu(1280));
+        poll(1);
+    }
+    CHECK(state().receive_window == threshold);
+    CHECK(parse(f.take(1)).fields.window == threshold);
+    quiet(1);
+    if (shrink)
+    {
+        device.push(router_mtu(1500));
+        poll(1);
+    }
     CHECK(table.write(handle.value(), data).value() == data.size());
     const auto flight = [&](u64 now, u32 bytes, u32 limit)
     {
@@ -1260,7 +1304,13 @@ void interface_mss(typename IP::Address self, typename IP::Address remote, u16 m
         quiet(3004);
         const auto raised = std::min(mss, 1340u);
         flight(7002, raised, raised);
-        ingress(201, 701 + initial_window(mss), tcp_ack, 7003);
+        // The path-sized segment is short after the local MTU rises.
+        CHECK(table.read(handle.value(), data).value() == data.size());
+        CHECK(parse(f.take(7002)).fields.window == threshold + data.size());
+        ingress(201 + received, 701, tcp_ack, 7002, wire::Bytes{data}.first(1340));
+        received += 1340;
+        CHECK(parse(f.take(7002)).fields.acknowledgment == 201 + received);
+        ingress(201 + received, 701 + initial_window(mss), tcp_ack, 7003);
         auto p = f.take(7003);
         CHECK(parse(p).payload.size() == raised);
     }

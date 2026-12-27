@@ -481,9 +481,10 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
 
 ## Not yet
 
-- TCP: no window scaling, timestamps, SACK or delayed ACKs. Path MTU
-  discovery only lowers the MSS on an ICMP report (segments carry DF); the
-  learned path limit is never raised and there is no black-hole detection.
+- TCP has no window scaling, timestamps or SACK. Delayed ACKs and
+  receive-window reopening use the current local MSS. Path MTU discovery
+  only lowers the send limit on an ICMP report (segments carry DF).
+  The learned path limit is never raised and there is no black-hole detection.
 
 - An ICMP error is not checked against the packet's original destination
   beyond the quoted endpoints. There is no `IP_RECVERR` error queue.
