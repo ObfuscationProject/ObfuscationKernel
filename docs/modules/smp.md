@@ -391,8 +391,9 @@ its own lock ([locking](locking.md)); among them:
   (ext4, journalled ext4, simplefs, FAT; rank `fs_provider`). The owning CPU
   re-entering gets `busy`; another CPU waits, marked `SPINNING` and serving
   its interrupts, then repeats its identity checks
-  (`docs/modules/ext4-storage.md`). Only a node that reports
-  `concurrent_io()` serves free file I/O; any other one is a bail-out.
+  (`docs/modules/ext4-storage.md`). A scalar or vectored transfer through
+  a node needs `concurrent_io()` to run free. A module file uses its own
+  callbacks even when the description also holds a device node.
 - **Device waits.** A free syscall waits like a kernel-lock holder and drains
   its own bottom halves. A driver that polls with interrupts masked calls
   `serve_while_polling()`, which serves the CPU's top halves in

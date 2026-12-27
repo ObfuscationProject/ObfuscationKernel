@@ -62,6 +62,7 @@ alignas(16) std::array<std::byte, 96 * 1024> memory{};
 // The register the profile under test passes its first argument in, as the
 // native trap decoder reports it.
 ok::usize first_argument_slot{};
+ok::uptr native_number{};
 // Runs once after the next copy to user memory: between two chunks of a read.
 std::function<void()> after_copy_out;
 // Runs once after the next copy from user memory: before a chunk of a write.
@@ -149,6 +150,7 @@ UserFrame initial_frame(uptr pc, uptr sp)
 Syscall syscall(const UserFrame& f)
 {
     Syscall call{};
+    call.number = mock::native_number;
     call.arguments[0] = f.registers[mock::first_argument_slot];
     return call;
 }
@@ -225,7 +227,9 @@ public:
     usize size{};
     usize syncs{};
     bool concurrent{true};
+    fs::DisplayNode display{};
     std::function<void()> after_write;
+    std::function<void()> inspect;
 
     std::string_view name() const override
     {
@@ -280,8 +284,17 @@ public:
         return Status::success();
     }
 
+    fs::DisplayNode display_node() const override
+    {
+        return display;
+    }
+
     bool concurrent_io() const override
     {
+        if (inspect)
+        {
+            inspect();
+        }
         return concurrent;
     }
 
@@ -605,7 +618,7 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
     CHECK(both(O::write, {0, memory_end - 5, 9000}) == -14 && seek(0, 1) == 4096);
     CHECK(both(O::pwrite64, {0, memory_end - 5000, 9000, 0}, 3) == 4096);
     CHECK(both(O::pread64, {0, memory_end - 5000, 9000, 0}, 3) == 4096);
-    // Vectored calls take the kernel lock only: chunks cross the ranges, and
+    // Vectored calls through the locked dispatcher: chunks cross the ranges, and
     // empty ranges anywhere are skipped.
     {
         const auto vectors = [&](std::initializer_list<std::pair<uptr, usize>> ranges)
@@ -651,13 +664,41 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
     na.concurrent = false;
     model.bails(model.frame(O::read, {fa, output, 1}));
     model.bails(model.frame(O::fsync, {fa}));
-    for (auto op : {O::readv, O::writev})
+    const auto check_routes = [&](bool free, bool referenced)
     {
-        auto route = model.route(model.frame(op, {fa, record, 1}));
-        CHECK(route.pinned && route.pinned->get() == description(a.value()) && !route.free && route.bail_out);
-        native::drop_route_pin(route);
-    }
+        using N = syscall::Number;
+        for (const auto& [op, number] :
+             {std::pair{O::read, N::read}, {O::write, N::write}, {O::readv, N::readv}, {O::writev, N::writev}})
+        {
+            const auto check = [&](native::SyscallRoute route)
+            {
+                CHECK(route.pinned && route.pinned->get() == description(a.value()));
+                CHECK(route.pinned->referenced() == referenced);
+                CHECK(route.free == free && route.bail_out != free);
+                native::drop_route_pin(route);
+            };
+            check(model.route(model.frame(op, {fa, record, 1})));
+            mock::native_number = static_cast<uptr>(number);
+            check(native::route_native(kernel, process, t));
+            mock::native_number = 0;
+        }
+    };
+    check_routes(false, false);
+    // A character device has both a module handle and a non-concurrent node.
+    description(a.value())->module_file = {0, 1};
+    check_routes(true, false);
+    description(a.value())->module_file = {};
     na.concurrent = true;
+    check_routes(true, false);
+    description(a.value())->desktop = {sched::DesktopKind::eventfd, 0, 1};
+    check_routes(false, false);
+    description(a.value())->desktop = {};
+    description(a.value())->input_console = true;
+    check_routes(false, false);
+    description(a.value())->input_console = false;
+    na.display = {fs::DisplayNodeKind::display, 0};
+    check_routes(false, false);
+    na.display = {};
     // Identity through the kernel-lock path (the free path runs the same
     // dispatcher for it).
     CHECK(
@@ -927,6 +968,17 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
         // Replace the routed slot after one chunk. The route still owns the original.
         const auto peer = kernel.scheduler().create_thread(pid, t.context);
         CHECK(peer && process.live_count() == 2);
+        na.concurrent = false;
+        check_routes(false, true);
+        const auto tasks = [] { return smp::lock_stat_total(smp::LockStat::task, false); };
+        const auto before = tasks();
+        auto vector = model.route(model.frame(O::readv, {fa, record, 1}));
+        CHECK(tasks() == before + 1 && !vector.free && vector.bail_out);
+        native::drop_route_pin(vector);
+        shared->module_file = {0, 1};
+        check_routes(true, true);
+        shared->module_file = {};
+        na.concurrent = true;
         for (const auto op : {O::write, O::pwrite64, O::read, O::pread64, O::writev, O::readv})
         {
             const bool reading = op == O::read || op == O::pread64 || op == O::readv;
@@ -968,7 +1020,18 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
             CHECK(kernel.posix().duplicate_to(dup.value(), a.value()));
         }
         CHECK(smp::lock_violation_count(0) + smp::lock_violation_count(1) == violations);
-        CHECK(kernel.scheduler().exit_thread(pid, peer.value()));
+        // The sibling retires between pinning and the final routing decision.
+        na.inspect = [&]
+        {
+            const smp::ScopedHostedCpu cpu(1);
+            CHECK(kernel.scheduler().exit_thread(pid, peer.value()));
+        };
+        auto retiring = model.route(model.frame(O::readv, {fa, record, 1}));
+        na.inspect = {};
+        CHECK(process.live_count() == 1 && !retiring.free && retiring.bail_out);
+        CHECK(retiring.pinned && retiring.pinned->referenced());
+        native::drop_route_pin(retiring);
+        CHECK(smp::lock_violation_count(0) + smp::lock_violation_count(1) == violations);
         CHECK(kernel.posix().close(dup.value()));
     }
     // Teardown: the RAM nodes return before their descriptions close.
@@ -991,6 +1054,7 @@ int main()
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
+    CHECK(kernel.scheduler().configure_cpus(2) && kernel.scheduler().set_online_cpus(3));
     auto made = kernel.scheduler().create_user_process(
         "file-io-model",
         kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})

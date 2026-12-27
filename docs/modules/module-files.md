@@ -154,16 +154,17 @@ sees it.
 
 ### Locking: off the big kernel lock
 
-GPU ioctls sleep for milliseconds, so module files never run under the big
-kernel lock on the paths a process uses (`locking.md`):
+GPU ioctls can sleep for milliseconds. With unlocked dispatch enabled,
+fresh module transfers and ioctls run without the big kernel lock
+(`locking.md`).
 
-- **The route.** `ioctl`, `read` and `write` on a module file are free calls
-  even when the caller has sibling threads. The route pins the description
-  (`pin_descriptor` with a reference when a sibling could close the slot),
-  marks the route `module_file` and runs `free_module_call`, which hands the
-  pinned description to the handler; no other lookup of the descriptor
-  happens. `poll` and `epoll_wait` keep their family's rule (free for a
-  caller without siblings).
+- **The route.** Fresh `ioctl`, `read`, `write`, `pread64`, `pwrite64`,
+  `readv` and `writev` calls run free even beside sibling threads. The route
+  pins the description with a reference when a sibling could close the slot.
+  Scalar and vectored transfers use that description throughout. The device
+  node's `concurrent_io()` does not apply to the module's callbacks, which
+  can wait for work on CPU 0. `poll` and `epoll_wait` keep their family's
+  rule (free for a caller without siblings).
 - **The handlers** take a reference on the file (under `module_files`), drop
   the lock and call the module with no kernel lock held: no BKL, no class A
   lock, no class B gate. The module serializes itself with its own mutexes

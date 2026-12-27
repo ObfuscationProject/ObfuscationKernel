@@ -944,6 +944,16 @@ bool SchedulerState::repair_affinity(ProcessControlBlock& process, ThreadControl
     return true;
 }
 
+bool SchedulerState::single_threaded(const ProcessControlBlock& process)
+{
+    if (!in_table(process))
+    {
+        return process.live_count() == 1;
+    }
+    TaskHold hold{task_slot(process)};
+    return process.live_count() == 1;
+}
+
 Status SchedulerState::set_thread_affinity(ProcessControlBlock& process, ThreadControlBlock& thread, u16 mask)
 {
     if ((process.cpu_affinity_mask() & mask & online_cpus()) == 0)

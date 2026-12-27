@@ -1427,8 +1427,8 @@ bool display_mmap(
 // An exiting process's seat lease ends and its dumb buffers are destroyed.
 Status retire_display_owner(sched::ProcessId pid);
 // module_files.cpp: descriptors naming a native module's file
-// (docs/modules/module-files.md). Each returns false when the descriptor
-// names no module file; the module runs with no kernel lock held. A call
+// (docs/modules/module-files.md). Transfers borrow the caller's pinned
+// description. ioctl and mmap return false for a non-module file. A call
 // whose module returned -ERESTARTSYS parks for its restart or EINTR
 // (`complete` false; module-files.md "Signals").
 bool module_file_ioctl(
@@ -1442,6 +1442,7 @@ bool module_file_ioctl(
 bool module_file_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::OpenFileDescription& open,
     const std::array<uptr, 6>& arguments,
     bool writing,
     bool& complete,
@@ -1452,6 +1453,7 @@ bool module_file_io(
 bool module_file_vector_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
+    const sched::OpenFileDescription& open,
     uptr fd,
     std::span<const PipeVector> vectors,
     bool writing,

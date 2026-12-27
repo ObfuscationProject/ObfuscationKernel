@@ -1014,6 +1014,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             static_cast<void>(module_file_vector_io(
                 kernel,
                 *process,
+                *description,
                 a[0],
                 {vectors.data(), a[2]},
                 writing,
@@ -1182,6 +1183,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         static_cast<void>(module_file_io(
             kernel,
             *process,
+            *description,
             a,
             number == N::write || number == N::pwrite64,
             complete,
@@ -2182,10 +2184,7 @@ void bind_descriptor_wait(Kernel& kernel, sched::ProcessControlBlock& process, s
     ));
 }
 
-// A newly trapped syscall's route (spec 1 and 7): its family and whether it
-// runs without the kernel lock. A descriptor call is free only on a regular
-// file whose provider serves concurrent I/O, pinned for the call; a call of
-// an unlocked row that such a runtime check sends to the lock is a bail-out.
+// A newly trapped syscall's family and whether it runs without the kernel lock.
 struct SyscallRoute
 {
     smp::KernelFamily family{smp::KernelFamily::other};
@@ -2194,40 +2193,51 @@ struct SyscallRoute
     std::optional<smp::FreeSyscall> named{};
     i32 fd{-1};
     std::optional<sched::PinnedDescription> pinned{};
-    // The descriptor needs the kernel lock even for a single caller.
-    bool locked_descriptor{};
 };
 
-// What a descriptor names, for a call of the file_io rows: free on a regular
-// file whose provider serves concurrent I/O; a bail-out on another node; the
-// family of what it names otherwise (pipes, terminals, sockets...).
-void route_descriptor(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, SyscallRoute& route)
+// Whether the thread owns the state of a call in progress (a wait object, a
+// console wait epoch): such a call resumes under the kernel lock, and a new
+// trap beside it (never expected) takes the lock too.
+bool owns_call_state(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+{
+    const auto pid = process.pid();
+    const auto tid = thread.tid;
+    return thread.console_wait_epoch || pipe_read_object(pid, tid).pool || pipe_write_object(pid, tid).pool
+           || pty_wait_object(pid, tid).pool || poll_object(pid, tid).pool || child_wait_object(pid, tid).pool
+           || native_udp_receive_object(pid, tid).pool || linux_udp_receive_object(pid, tid).pool
+           || syscall_origins.has_tcp_immediate(thread)
+           || vfs_continuations.pending(pid, tid) != decltype(vfs_continuations.pending(pid, tid)){};
+}
+
+// The console lease, desktop objects and seat state need the kernel lock.
+bool locked_device(const sched::OpenFileDescription& open)
+{
+    return open.console || open.input_console || open.desktop
+           || (open.node && open.node->display_node().kind != fs::DisplayNodeKind::none);
+}
+
+// Route scalar and vectored transfers against the same description the handler
+// will use. A sibling can close the slot, so take a reference after dropping task.
+void route_descriptor(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    i32 fd,
+    SyscallRoute& route
+)
 {
     using F = smp::KernelFamily;
+    const bool single = kernel.scheduler().single_threaded(process);
     route.fd = fd;
-    // PosixService::pin for the CPU's own caller: a reference only when a
-    // sibling thread could close the slot meanwhile.
-    // The route keeps the pin whatever it decides: the step drops it, and
-    // its reference may be the description's last (a sibling closed the
-    // slot); that release needs no kernel lock (drop_route_pin).
-    auto& pinned =
-        route.pinned.emplace(kernel.scheduler().pin_descriptor(process.resources(), fd, process.live_count() > 1));
-    const auto* description = pinned.get();
-    if (!description || !description->used)
+    const auto* open = route.pinned.emplace(kernel.scheduler().pin_descriptor(process.resources(), fd, !single)).get();
+    if (!open || !open->used)
     {
-        // A closed descriptor fails EBADF in the handler, without the lock.
-        route.free = !pinned.referenced();
-        route.bail_out = !route.free;
-        if (route.free)
-        {
-            route.pinned.reset();
-        }
+        // Bind even an empty pin: a replacement must not change EBADF.
+        route.free = true;
         return;
     }
-    if (description->control.kind == fs::ControlNodeKind::cpu_online)
+    if (open->control.kind == fs::ControlNodeKind::cpu_online)
     {
-        // A cpuN/online write files a hotplug request without the kernel lock
-        // (WP7b); another call on the attribute is a sysfs node's (a bail-out).
         if (route.named == smp::FreeSyscall::write || route.named == smp::FreeSyscall::pwrite64)
         {
             route.family = F::hotplug;
@@ -2239,73 +2249,41 @@ void route_descriptor(Kernel& kernel, sched::ProcessControlBlock& process, i32 f
         }
         return;
     }
-    // A module file runs free even beside sibling threads: the pin holds the
-    // description, and the module serializes itself (module-files.md).
-    if (description->module_file)
+    // Module callbacks serialize themselves and can wait for CPU 0's worker.
+    if (open->module_file)
     {
         route.family = F::fd;
         route.free = true;
         return;
     }
-    if (description->unix_endpoint)
+    if (open->unix_endpoint)
     {
         route.family = F::unix_socket;
-        return;
     }
-    if (description->pipe != sched::invalid_description || description->unix_write_pipe != sched::invalid_description)
+    else if (open->pipe != sched::invalid_description || open->unix_write_pipe != sched::invalid_description)
     {
         route.family = F::pipe;
-        return;
     }
-    if (description->pty_endpoint || description->console || description->input_console)
+    else if (open->pty_endpoint || open->console || open->input_console)
     {
         route.family = F::tty;
-        route.locked_descriptor = description->console || description->input_console;
-        return;
     }
-    if (description->native_udp_handle || description->native_tcp_handle)
+    else if (open->native_udp_handle || open->native_tcp_handle)
     {
         route.family = F::net;
-        return;
     }
-    if (description->native_shared_file || !description->node)
+    else if (open->native_shared_file || open->desktop || !open->node)
     {
         route.family = F::fd;
-        return;
     }
-    if (!description->node->concurrent_io())
+    else if (!open->node->concurrent_io())
     {
         route.bail_out = true;
         return;
     }
-    route.free = true;
-}
-
-// An ioctl on a module file runs free like its read and write (route_descriptor;
-// module-files.md); any other descriptor keeps its family's rule.
-bool route_module_file(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, SyscallRoute& route)
-{
-    if (fd < 0 || fd >= static_cast<i32>(sched::max_process_fds))
-    {
-        return false;
-    }
-    const auto* slot = process.fd_table().entry(fd);
-    const auto* open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-    if (!open || !open->module_file)
-    {
-        return false;
-    }
-    route_descriptor(kernel, process, fd, route);
-    if (route.free && route.pinned && route.pinned->get() && route.pinned->get()->module_file)
-    {
-        return true;
-    }
-    // Closed or replaced meanwhile: the ordinary rule decides.
-    route.pinned.reset();
-    route.fd = -1;
-    route.free = route.bail_out = false;
-    route.family = smp::KernelFamily::fd;
-    return false;
+    // Only the scalar file_io dispatcher supports concurrent regular-file calls.
+    route.free = !locked_device(*open) && (route.family == F::file_io || (single && !owns_call_state(process, thread)));
+    route.bail_out = !route.free;
 }
 
 // Drops a route's pin (spec 3.6) with or without the kernel lock. A last
@@ -2320,9 +2298,9 @@ void drop_route_pin(SyscallRoute& route)
 
 // The single-threaded caller rule of the mm rows: a sibling thread's syscall
 // origin record follows a replaced address space (SMP_SCALING_WP6.md).
-void route_space(const sched::ProcessControlBlock& process, SyscallRoute& route)
+void route_space(Kernel& kernel, const sched::ProcessControlBlock& process, SyscallRoute& route)
 {
-    route.free = process.live_count() == 1;
+    route.free = kernel.scheduler().single_threaded(process);
     route.bail_out = !route.free;
 }
 
@@ -2332,20 +2310,6 @@ void route_space(const sched::ProcessControlBlock& process, SyscallRoute& route)
     using F = smp::KernelFamily;
     return family == F::fd || family == F::vfs || family == F::pipe || family == F::unix_socket || family == F::tty
            || family == F::net || family == F::poll;
-}
-
-// Whether the thread owns the state of a call in progress (a wait object, a
-// console wait epoch): such a call resumes under the kernel lock, and a new
-// trap beside it (never expected) takes the lock too.
-bool owns_call_state(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
-{
-    const auto pid = process.pid();
-    const auto tid = thread.tid;
-    return thread.console_wait_epoch || pipe_read_object(pid, tid).pool || pipe_write_object(pid, tid).pool
-           || pty_wait_object(pid, tid).pool || poll_object(pid, tid).pool || child_wait_object(pid, tid).pool
-           || native_udp_receive_object(pid, tid).pool || linux_udp_receive_object(pid, tid).pool
-           || syscall_origins.has_tcp_immediate(thread)
-           || vfs_continuations.pending(pid, tid) != decltype(vfs_continuations.pending(pid, tid)){};
 }
 
 // Whether the thread owns a socket call's state (a UDP receive owner, a TCP
@@ -2433,46 +2397,33 @@ bool linux_wait_mask(const hw::UserFrame& frame, lu::Operation operation)
     return !call || call.value().arguments[select ? 5 : 3] != 0;
 }
 
-// A newly trapped call of an I/O family (WP7a): free when its caller has no
-// sibling thread (the runtime's descriptor paths read the caller's slots
-// without a pin; only its own thread changes them) and no call state in
-// progress; every other call is a bail-out. Network calls bail out until
-// their services run under the network gate.
-//
-// The console stays under the lock (a bail-out): its lease checks read the
-// lease leader's process record. So do the display, input and seat nodes:
-// seat0's state is kernel lock state (docs/modules/display-input.md). `fd`:
-// a descriptor argument to check for them (fd-family calls name their
-// descriptor first). Only a caller without siblings reads the node: its
-// table cannot change meanwhile, and any other caller bails out anyway.
-void route_fd(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool vectored, SyscallRoute& route)
+// Other I/O families use the caller's slots directly. A single task snapshot
+// decides both whether they can be inspected and whether the call can run free.
+void route_io(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    SyscallRoute& route,
+    i32 fd = -1,
+    bool ioctl = false
+)
 {
-    if (process.live_count() != 1 || fd < 0 || fd >= static_cast<i32>(sched::max_process_fds))
+    const bool single = kernel.scheduler().single_threaded(process);
+    route.free = single && !owns_call_state(process, thread);
+    if ((single || ioctl) && fd >= 0 && fd < static_cast<i32>(sched::max_process_fds))
     {
-        return;
+        auto pin = kernel.scheduler().pin_descriptor(process.resources(), fd, !single);
+        if (ioctl && pin && pin->module_file)
+        {
+            route.fd = fd;
+            route.pinned.emplace(std::move(pin));
+            route.free = true;
+        }
+        else if (pin && locked_device(*pin.get()))
+        {
+            route.free = false;
+        }
     }
-    const sched::OpenFileDescription* open{};
-    if (vectored)
-    {
-        route.fd = fd;
-        open = route.pinned.emplace(kernel.scheduler().pin_descriptor(process.resources(), fd, false)).get();
-    }
-    else
-    {
-        const auto* slot = process.fd_table().entry(fd);
-        open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-    }
-    // Desktop descriptors (eventfd, epoll) stay under the lock as well.
-    route.locked_descriptor = open
-                              && (open->console || open->input_console || open->desktop
-                                  || (open->node
-                                      && (open->node->display_node().kind != fs::DisplayNodeKind::none
-                                          || (vectored && !open->node->concurrent_io()))));
-}
-
-void route_io(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread, SyscallRoute& route)
-{
-    route.free = process.live_count() == 1 && !owns_call_state(process, thread) && !route.locked_descriptor;
     route.bail_out = !route.free;
 }
 
@@ -2494,7 +2445,7 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
             socket && !dispatch_policy::bkl_dispatch_forced)
         {
             route.family = *socket;
-            route_io(process, thread, route);
+            route_io(kernel, process, thread, route);
         }
         return route;
     }
@@ -2531,32 +2482,32 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
             break;
         case O::read:
             route.named = S::read;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case O::write:
             route.named = S::write;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case O::pread64:
             route.named = S::pread64;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case O::pwrite64:
             route.named = S::pwrite64;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case O::lseek:
         case O::_llseek:
             route.named = S::lseek;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case O::fsync:
             route.named = S::fsync;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case O::fdatasync:
             route.named = S::fdatasync;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case O::mmap:
         case O::mmap2:
@@ -2568,13 +2519,13 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
                 route.bail_out = true;
                 break;
             }
-            route_space(process, route);
+            route_space(kernel, process, route);
             break;
         }
         case O::munmap:
         case O::mprotect:
         case O::brk:
-            route_space(process, route);
+            route_space(kernel, process, route);
             break;
         case O::sched_getaffinity:
         case O::sched_setaffinity:
@@ -2591,38 +2542,31 @@ SyscallRoute route_linux(Kernel& kernel, sched::ProcessControlBlock& process, co
         case O::pselect6:
         case O::pselect6_time64:
             // A signal mask for the wait is signal state, still under the lock.
-            route_io(process, thread, route);
+            route_io(kernel, process, thread, route);
             if (route.free && linux_wait_mask<Profile>(thread.native_frame, *operation))
             {
                 route.free = false;
                 route.bail_out = true;
             }
             break;
+        case O::readv:
+        case O::writev:
+            route_descriptor(kernel, process, thread, fd, route);
+            break;
         default:
-            if (*operation == O::ioctl && route_module_file(kernel, process, fd, route))
-            {
-                break;
-            }
             if (route.family == smp::KernelFamily::fd)
             {
-                route_fd(kernel, process, fd, *operation == O::readv || *operation == O::writev, route);
+                route_io(kernel, process, thread, route, fd, *operation == O::ioctl);
             }
-            if (io_family(route.family) || *operation == O::getrandom)
+            else if (io_family(route.family) || *operation == O::getrandom)
             {
-                route_io(process, thread, route);
+                route_io(kernel, process, thread, route);
             }
             else
             {
                 route.free = true;
             }
             break;
-    }
-    // A descriptor call on a pipe, terminal, socket or other description
-    // (route_descriptor named it) follows its family's rule.
-    if (route.family != smp::KernelFamily::file_io && io_family(route.family) && route.fd >= 0 && !route.free
-        && !route.bail_out)
-    {
-        route_io(process, thread, route);
     }
     return route;
 }
@@ -2639,7 +2583,7 @@ SyscallRoute route_native(Kernel& kernel, sched::ProcessControlBlock& process, c
         route.family = *socket;
         if (!dispatch_policy::bkl_dispatch_forced)
         {
-            route_io(process, thread, route);
+            route_io(kernel, process, thread, route);
         }
         return route;
     }
@@ -2669,31 +2613,31 @@ SyscallRoute route_native(Kernel& kernel, sched::ProcessControlBlock& process, c
             break;
         case N::read:
             route.named = S::read;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case N::write:
             route.named = S::write;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case N::fsync:
             route.named = S::fsync;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case N::fdatasync:
             route.named = S::fdatasync;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case N::lseek:
             route.named = S::lseek;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case N::pread64:
             route.named = S::pread64;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case N::pwrite64:
             route.named = S::pwrite64;
-            route_descriptor(kernel, process, fd, route);
+            route_descriptor(kernel, process, thread, fd, route);
             break;
         case N::mmap:
             if ((a[3] & posix::map_ANONYMOUS) == 0)
@@ -2701,42 +2645,36 @@ SyscallRoute route_native(Kernel& kernel, sched::ProcessControlBlock& process, c
                 route.bail_out = true;
                 break;
             }
-            route_space(process, route);
+            route_space(kernel, process, route);
             break;
         case N::munmap:
         case N::mprotect:
         case N::brk:
-            route_space(process, route);
+            route_space(kernel, process, route);
             break;
         case N::sched_getaffinity:
         case N::sched_setaffinity:
             route.free = a[0] == 0 || a[0] == thread.tid;
             route.bail_out = !route.free;
             break;
+        case N::readv:
+        case N::writev:
+            route_descriptor(kernel, process, thread, fd, route);
+            break;
         default:
-            if (static_cast<N>(call.number) == N::ioctl && route_module_file(kernel, process, fd, route))
-            {
-                break;
-            }
             if (route.family == smp::KernelFamily::fd)
             {
-                const auto operation = static_cast<N>(call.number);
-                route_fd(kernel, process, fd, operation == N::readv || operation == N::writev, route);
+                route_io(kernel, process, thread, route, fd, static_cast<N>(call.number) == N::ioctl);
             }
-            if (io_family(route.family) || static_cast<N>(call.number) == N::getrandom)
+            else if (io_family(route.family) || static_cast<N>(call.number) == N::getrandom)
             {
-                route_io(process, thread, route);
+                route_io(kernel, process, thread, route);
             }
             else
             {
                 route.free = true;
             }
             break;
-    }
-    if (route.family != smp::KernelFamily::file_io && io_family(route.family) && route.fd >= 0 && !route.free
-        && !route.bail_out)
-    {
-        route_io(process, thread, route);
     }
     return route;
 }
@@ -2782,7 +2720,7 @@ void refine_held_route(
     if (route.family == smp::KernelFamily::file_io)
     {
         SyscallRoute named;
-        route_descriptor(kernel, process, static_cast<i32>(static_cast<u32>(first)), named);
+        route_descriptor(kernel, process, thread, static_cast<i32>(static_cast<u32>(first)), named);
         route.family = named.family;
         if (named.pinned && *named.pinned && (named.pinned->get()->native_shared_file || named.pinned->get()->node))
         {
@@ -3615,8 +3553,7 @@ bool step(Kernel& kernel)
             );
         }
         std::optional<posix::PosixService::FileBinding> file_binding;
-        if (route.pinned && *route.pinned && (!route.free || route.family != smp::KernelFamily::file_io)
-            && (route.pinned->get()->native_shared_file || route.pinned->get()->node))
+        if (route.pinned && (!route.free || route.family != smp::KernelFamily::file_io))
         {
             file_binding.emplace(kernel.posix(), route.fd, &*route.pinned);
         }

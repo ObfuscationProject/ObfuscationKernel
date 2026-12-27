@@ -1395,6 +1395,8 @@ public:
     [[nodiscard]] bool release_unless_last(u16 id);
     Status install_descriptor(ProcessResources& resources, i32 fd, u16 description, bool close_on_exec = false);
     Status close_descriptor(ProcessResources& resources, i32 fd);
+    // Sample before taking descriptor locks: a sibling can retire on another CPU.
+    [[nodiscard]] bool single_threaded(const ProcessControlBlock& process);
     // pin(fd) (spec 3.6): the description slot `fd` of `resources` names, read
     // under the files lock. `shared`: the caller's process may run another
     // thread (more than one live thread, or an unknown caller); the pin then
