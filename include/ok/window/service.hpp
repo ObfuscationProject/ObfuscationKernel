@@ -289,6 +289,7 @@ struct Retired
     Account* accounts{};
     Window* windows{};
     Buffer* buffers{};
+    usize pages{}; // Still charged until the node frees the buffers.
 };
 
 // Buffer pages: all together, one desktop alone, and the part of the total
@@ -331,7 +332,8 @@ public:
     Status reserve_buffer(Connection& connection, ok_window_buffer& request, Buffer& record);
     Status attach_buffer(Connection& connection, ok_window_buffer& request, Buffer& record);
     Status finish_buffer(Connection& connection, Buffer& record, bool publish, Retired& retired);
-    void cancel_buffer(const Buffer& record);
+    void cancel_buffer(Buffer& record, Retired& retired);
+    void refund_pages(Retired& retired);
     Status destroy_buffer(Connection& connection, uptr number, Retired& retired);
     Status present(Connection& connection, const ok_window_present& request);
 
@@ -545,7 +547,6 @@ private:
     void remove_window(Window& window, Retired& retired);
     void remove_all(Connection& connection, Retired& retired);
     void drop_buffer(Buffer& buffer, Retired& retired);
-    void uncharge(const Buffer& buffer);
     void release_account(Account& account, Retired& retired);
     Status charge(Desktop& desktop, usize pages, Buffer& record);
     [[nodiscard]] bool newest_press(const Connection& connection, u32 serial) const;

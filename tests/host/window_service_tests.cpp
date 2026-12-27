@@ -278,6 +278,7 @@ struct Model
             delete buffer;
             --records;
         }
+        service.refund_pages(retired);
     }
 
     Result<u32> window(Connection& connection, ok_window_create request)
@@ -299,15 +300,16 @@ struct Model
         {
             return status;
         }
+        Retired retired{};
+        ++records;
         if (auto status = service.attach_buffer(connection, request, *record); !status)
         {
-            service.cancel_buffer(*record);
+            service.cancel_buffer(*record.release(), retired);
+            collect(retired);
             return status;
         }
-        Retired retired{};
         CHECK(service.finish_buffer(connection, *record, true, retired) && !retired.buffers);
         static_cast<void>(record.release());
-        ++records;
         return request;
     }
 
@@ -734,6 +736,19 @@ void buffers()
     CHECK(code(pages(users[0], 400)) == StatusCode::no_space && pages(users[0], 399) && pages(users[1], 399));
     CHECK(code(pages(users[2], 100)) == StatusCode::no_space && pages(users[2], 99));
     CHECK(code(pages(users[2], 1)) == StatusCode::no_space && service.pages() == 900);
+    // Another CPU may try to spend the charge before the node frees the pages.
+    Retired waiting{};
+    CHECK(service.destroy_buffer(users[2], users[2].windows->buffers[0]->number, waiting));
+    CHECK(waiting.buffers && code(pages(users[2], 99)) == StatusCode::no_space && service.pages() == 900);
+    model.collect(waiting);
+    Buffer* cancelled = new Buffer{};
+    ++model.records;
+    auto request = picture(users[2].windows->number, 1024, 99);
+    CHECK(service.pages() == 800 && service.reserve_buffer(users[2], request, *cancelled));
+    service.cancel_buffer(*cancelled, waiting);
+    CHECK(code(pages(users[2], 99)) == StatusCode::no_space && service.pages() == 900);
+    model.collect(waiting);
+    CHECK(service.pages() == 800 && pages(users[2], 99));
     CHECK(service.open(greeter, 0, nullptr));
     const u32 login = model.desktop(model.manager, 0, OK_WINDOW_DESKTOP_GREETER);
     CHECK(service.connect(greeter, 0, role(OK_WINDOW_ROLE_PROGRAM, login)) && model.window(greeter, toplevel()));
@@ -1894,10 +1909,10 @@ void clipboard()
         }
         Retired retired{};
         const auto status = service.set_clipboard(connection, record, pages.get(), retired);
-        desk.records += status && pages;
+        desk.records += pages != nullptr;
         if (!status && pages)
         {
-            service.cancel_buffer(*pages);
+            service.cancel_buffer(*pages.release(), retired);
         }
         else
         {
@@ -2777,6 +2792,11 @@ void greeter_reserve(Machine& machine)
         CHECK(client(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0);
         CHECK(buffer.length == u64{buffer.height} * Machine::page);
         CHECK(usage() == (i + 1) * 2048 + (i < 2));
+        ModuleMapping mapping{};
+        auto& operations = *client.file->operations;
+        CHECK(operations.mmap(*client.file, client.call, {buffer.offset, buffer.length, 3, 1}, mapping) == 0);
+        CHECK(mapping.greeter == (i == 3) && !mapping.read_only);
+        operations.map_close(*client.file, mapping.object);
     }
     for (auto& client : clients)
     {

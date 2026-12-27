@@ -662,7 +662,8 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
         mapping.first_page,
         flags,
         mapping.read_only,
-        call.euid
+        call.euid,
+        mapping.greeter
     );
     if (!placed)
     {

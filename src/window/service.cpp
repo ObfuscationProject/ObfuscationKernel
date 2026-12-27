@@ -1079,9 +1079,10 @@ Status Service::finish_buffer(Connection& connection, Buffer& record, bool publi
     return Status::success();
 }
 
-void Service::cancel_buffer(const Buffer& record)
+void Service::refund_pages(Retired& retired)
 {
-    uncharge(record);
+    pages_ -= retired.pages;
+    retired.pages = 0;
 }
 
 Status Service::destroy_buffer(Connection& connection, uptr number, Retired& retired)
@@ -2992,31 +2993,28 @@ void Service::drop_buffer(Buffer& buffer, Retired& retired)
     {
         return;
     }
-    uncharge(buffer);
-    if (buffer.account)
-    {
-        release_account(*buffer.account, retired);
-    }
     if (buffer.picture)
     {
         pictures_[buffer.picture / 64] &= ~(u64{1} << (buffer.picture % 64));
     }
-    buffer.next = retired.buffers;
-    retired.buffers = &buffer;
+    cancel_buffer(buffer, retired);
 }
 
-void Service::uncharge(const Buffer& buffer)
+void Service::cancel_buffer(Buffer& buffer, Retired& retired)
 {
     const usize storage = storage_pages(buffer.pages);
     if (buffer.account)
     {
         buffer.account->pages -= storage;
+        release_account(*buffer.account, retired);
     }
-    pages_ -= storage;
     if (auto* desktop = find_desktop(buffer.desktop))
     {
         desktop->pages -= storage;
     }
+    retired.pages += storage;
+    buffer.next = retired.buffers;
+    retired.buffers = &buffer;
 }
 
 void Service::configure(Window& window, u32 width, u32 height)

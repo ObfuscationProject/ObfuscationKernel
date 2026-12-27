@@ -246,14 +246,17 @@ whole number and the connection. Picture and buffer numbers use values
 | Connections | 64 per opening PID, 224 per non-root opening UID (formerly 128), 224 programs per desktop (formerly 64) | All roles count on open. A desktop counts a program on connection. The 256 kernel files include the manager and compositor. |
 | Windows | 64 per connection, 128 per opening PID, 256 per desktop | One record on creation, returned on destruction, parent removal, desktop end or final file release. |
 | Buffer storage | Half of managed RAM less the shared revocation page globally, a quarter per desktop, an eighth reserved within the global allowance for the greeter | Data and table pages count together at every level. One opening PID can hold half a desktop allowance across all its connections. Clipboard storage counts against the desktop and global limits. Mapping lengths cover data only. |
-| Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
+| Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views, eight greeter mappings and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
 
 With 64 MiB of managed RAM, the module page allowance is 8,192 pages.
 The shared revocation page leaves 8,191 for storage. Ordinary desktops
 can use at most 6,143, leaving 2,048 for the greeter. A 64 × 48 picture
 uses three data pages and one table page. The reserve protects quota.
 Physical allocation, record allocation and the other admission limits
-can still prevent creation.
+can still prevent creation. Even when users fill all ordinary mapping slots,
+programs on the greeter desktop share eight slots for direct mappings of
+their own buffers. The node checks the desktop at mmap time, so this also
+works for a non-root greeter. Old mappings occupy their slots until released.
 
 The two 224 limits leave 32 of the kernel's 256 file slots outside
 any one desktop or non-root UID. Several users together can still fill
@@ -262,7 +265,8 @@ duplication, passing and fork. A process using connections from two
 opening PIDs can therefore hold more than 128 windows.
 A mapping charges its own address space for the area. A compositor mapping
 can keep the opener's buffer charge even after the program file is gone.
-The last buffer reference releases that charge. Failed buffer reservations,
+The last buffer reference releases the opener and desktop charges. The
+system charge stays until the node frees the pages. Failed buffer reservations,
 allocations and buffer reply copies leave no new charge. Old compositor
 views occupy their slots until the last pin drops. A service limit
 gives `ENOSPC`, failed storage or mapping admission gives `ENOMEM`,
@@ -276,7 +280,7 @@ headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
 page size is 4,096 bytes on all ten. Only the v1 wire sizes are portable.
 Together, the service and empty mapping table dropped from 27,504 to
-13,936 B in this model. The desktop index and mapping pages are extra
+14,496 B in this model. The desktop index and mapping pages are extra
 only while allocated.
 
 | Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
@@ -294,7 +298,7 @@ only while allocated.
 
 | Other bounds | Entries and bytes |
 | --- | --- |
-| Module mappings (`ok/user/module_mappings.hpp`) | 1,224 B fixed, including 69 directory entries × 16 B. Up to 69 shared pages (276 KiB), each holding 64 areas of 64 B. A pending batch of 16 calls and eight roots is 472 B. A zap collects up to 64 roots in 544 B. Commit indexes the pinned slot directly. |
+| Module mappings (`ok/user/module_mappings.hpp`) | 1,784 B fixed, including 69 directory entries × 24 B with owner and UID summaries. Up to 69 shared pages (276 KiB), each holding 64 areas of 64 B. A pending batch of 16 calls and eight roots is 472 B. A zap collects up to 64 roots in 544 B. Commit indexes the pinned slot directly. |
 | Translation cache (`ok/arch/execution_spaces.hpp`) | Where used, 256 × 32 B plus counters = 8,208 B. Eviction causes a refault and frees no area. |
 | Module files (`ok/fs/module_file_table.hpp`) | 256 kernel and 128 module slots × 72 B = 27,648 B. One window node uses one of 16 node records (80 B each) and one of eight regions (120 B each). |
 | Scheduler (`ok/sched/resources.hpp`, `scheduler.hpp`) | 64 process slots × 19,232 B. Each descriptor table has 64 × 32 B = 2,048 B. The 512 shared open descriptions use 512 × 304 B = 155,648 B. The ordinary VM area limit does not count module mappings. |
@@ -330,6 +334,9 @@ a number and slot under the lock and holds a reference during copyout.
 Mapping, presentation and destruction reject the pending buffer. The node
 then publishes it or cancels it under the lock. If the window disappeared,
 the node drops the reply reference without touching a reused number.
+The node frees retired data and table pages outside the lock, then takes
+it once to refund the batch's system charge. Failed allocations and
+cancelled clipboard writes follow the same order.
 
 ## Tests
 
@@ -340,7 +347,9 @@ the node drops the reply reference without touching a reused number.
   memory that runs out inside a buffer, a failed create reply with a sibling
   attempting to use the buffer, and a window closed during copyout. On 64 MiB
   of modeled RAM it fills the ordinary allowance and allocates the full
-  greeter reserve. It also checks seat input handoff, two fake screens with
+  greeter reserve. The model checks that retired and cancelled buffers
+  still count before disposal and that only greeter programs get the
+  mapping grant. It also checks seat input handoff, two fake screens with
   failed flushes, late copy faults and a mapping table with a recording
   backend for fork and revocation. Scene tests fragment free memory,
   take another scene, present black and attempt completion during copy.

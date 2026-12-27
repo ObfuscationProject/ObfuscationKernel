@@ -432,17 +432,25 @@ the module keeps a frame it answered until it zapped it or the object's last
   caller, even on an inherited file. A split tail keeps the area's UID.
   Fork copies charge the child's effective UID. Each reservation counts
   immediately and each removed area stays charged through its last pin.
-  Eight extra slots allow temporary overlap when replacing whole areas
-  in the same account.
-  The first 256 direct compositor views have separate capacity, enough
-  for one full scene even when ordinary slots are exhausted. Only the
-  kernel window node's permanently read-only grants qualify. Further
-  views, split tails and fork copies use ordinary slots. Retained views
-  still occupy their slots across compositor restarts.
+  Two pools remain available when ordinary slots fill. The kernel window
+  node's permanently read-only grants have 256 slots for compositor views,
+  enough for one full scene. The node marks direct mappings of a greeter
+  desktop's own buffers with `ModuleMapping::greeter`. These have eight
+  slots regardless of UID. Both reserves apply to mmap and MAP_FIXED.
+  Further grants, split tails and fork copies use ordinary slots. Retained
+  mappings still occupy their slots across restarts. All three pools
+  share eight temporary slots for replacing whole areas in the same account.
   A directory of 69 entries points to pages of 64 records. Any owner
   can use a free record on any page. Each page comes from the native
   kernel object reserve on demand and returns when its last slot loses
-  its last pin. A limit or failed growth returns `ENOMEM`. A split gets
+  its last pin. A 64-bit mask per page lets owner lookups skip pages
+  without that owner's bit. A hash collision or a bit left until the page
+  empties only adds a scan. Each candidate still needs an exact owner match.
+  A page charged to one UID contributes its count directly. Mixed pages use
+  a UID mask to skip unrelated pages and count exact matches on candidates.
+  Fork computes the child's allowance once per batch under `module_maps`
+  and checks it again after dropping the lock for callbacks.
+  A limit or failed growth returns `ENOMEM`. A split gets
   its tail and file reference before clearing any translation. Fork
   failure tears down any copies already made with the unpublished child.
   The slot number addresses the directory and page directly, so growth
@@ -541,17 +549,18 @@ Hosted models (scope=model):
   anonymous file installed by an ioctl, `fget` back through a second ioctl,
   `dup`, `SCM_RIGHTS` to a socket pair, close and process exit releasing
   every file exactly once. The runtime model also checks failed fork cleanup
-  at the UID and global limits and admission to the compositor reserve.
+  at the UID and global limits and admission to both window reserves.
 - `tests/host/module_mappings_tests.cpp` (same runner, plus a race build):
   row 15's table with a recording page-table backend -- faults in two
   processes, a zap that clears both and quiesces both spaces, a fault racing
   a zap (the commit is stale and the fault asks again), `munmap` trimming
   and splitting an area (`map_open` for the tail), `fork`, `mprotect`, exit
   and exec closing every mapping once, sparse pages shared across owners,
-  owner, UID and system exhaustion, compositor capacity, failed growth
-  at a page boundary and balanced file references. A split during the
-  first quiescence puts the ninth root's tail into an earlier slot and
-  checks that its old translation is gone.
+  owner, UID and system exhaustion, compositor and greeter capacity, failed
+  growth at a page boundary and balanced file references. Guarded pages
+  detect scans of unrelated owners and recounts within a fork batch.
+  A split during the first quiescence puts the ninth root's tail into
+  an earlier slot and checks that its old translation is gone.
   It also checks the uniprocessor backends' page cache (keys, replacement,
   eviction, clears). The race build has host
   threads faulting in two processes, zapping, and unmapping and remapping.

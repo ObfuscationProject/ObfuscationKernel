@@ -109,6 +109,7 @@ struct ModuleMapping
     void* object;
     u64 first_page;
     bool read_only{false};
+    bool greeter{false}; // Only the window node can grant greeter buffer slots.
 };
 
 // What fault answers for one page: a module page frame (from

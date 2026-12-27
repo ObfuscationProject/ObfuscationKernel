@@ -17,6 +17,8 @@
 #include <map>
 #include <mutex>
 #include <utility>
+
+#include <sys/mman.h>
 #if defined(OK_HOSTED_LOCK_MODEL)
 #include "hosted_race.hpp"
 
@@ -466,6 +468,83 @@ void shared_slots()
     CHECK(!table.backend().pages_in_use && !recording.references);
 }
 
+void owner_lookup()
+{
+    struct Guarded : RecordingBackend
+    {
+        void* last{};
+        void* first_child{};
+        void* full{};
+        bool copying{};
+
+        void* allocate_page()
+        {
+            // Once a batch grows past a full child page it must not recount it.
+            if (first_child)
+            {
+                full = first_child;
+                CHECK(mprotect(full, page, PROT_NONE) == 0);
+            }
+            last = mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            CHECK(last != MAP_FAILED);
+            if (copying && !first_child)
+            {
+                first_child = last;
+            }
+            ++pages_in_use;
+            return last;
+        }
+
+        void release_page(void* storage)
+        {
+            CHECK(munmap(storage, page) == 0);
+            --pages_in_use;
+        }
+    };
+
+    user::ModuleMappingTable<Guarded> table;
+    auto& backend = table.backend();
+    Buffer buffer;
+    ModuleFile file{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+    alignas(256) u32 owners[3]{};
+    constexpr uptr base = 0x40000000;
+    constexpr usize count = user::module_mapping_chunk;
+    for (usize i = 0; i < count; ++i)
+    {
+        CHECK(backend.reference(&file));
+        CHECK(table.add(&owners[0], base + i * page, 1, &file, &buffer, 0, 1, false, 10 + i % 2));
+    }
+    void* unrelated = backend.last;
+    CHECK(mprotect(unrelated, page, PROT_NONE) == 0);
+    for (usize i = 0; i < 2 * count; ++i)
+    {
+        CHECK(backend.reference(&file));
+        CHECK(table.add(&owners[1], base + i * page, 1, &file, &buffer, 0, 1, false, 12));
+    }
+    auto ticket = table.prepare(&owners[1], base);
+    CHECK(ticket && table.finish(*ticket));
+    backend.copying = true;
+    CHECK(table.drain(
+        [&](auto& calls, usize& at)
+        {
+            auto result = table.copy(&owners[1], &owners[2], calls, at, 12);
+            if (backend.full && backend.copying)
+            {
+                CHECK(mprotect(backend.full, page, PROT_READ | PROT_WRITE) == 0);
+                backend.copying = false;
+            }
+            return result;
+        }
+    ));
+    CHECK(backend.full && table.areas_of(&owners[2]) == 2 * count);
+    CHECK(mprotect(unrelated, page, PROT_READ | PROT_WRITE) == 0);
+    for (auto& owner : owners)
+    {
+        CHECK(table.detach(&owner));
+    }
+    CHECK(!backend.pages_in_use && !recording.references);
+}
+
 void mapping_allowances()
 {
     Table table;
@@ -512,6 +591,30 @@ void mapping_allowances()
         CHECK(table.add(&compositor, base + i * page, 1, &file, &buffer, 0, 1, true, uid, true));
     }
     CHECK(!table.reserve(&compositor, base - page, base, uid, true));
+    // Both users and the compositor are full. Only direct greeter grants qualify.
+    int greeter{}, forked{};
+    for (usize i = 0; i < user::module_mapping_greeter_reserve; ++i)
+    {
+        CHECK(table.backend().reference(&file));
+        CHECK(table.add(&greeter, base + i * page, 1, &file, &buffer, 0, 1, false, uid, false, true));
+    }
+    CHECK(!table.reserve(&greeter, base - page, base, uid, false, true));
+    CHECK(!table.reserve(&greeter, base, base + page, uid));
+    CHECK(!table.drain([&](auto& calls, usize& at) { return table.copy(&greeter, &forked, calls, at); }));
+    auto fixed = table.reserve(&greeter, base, base + page, uid, false, true);
+    CHECK(fixed);
+    table.cancel(fixed.value());
+    auto held = table.prepare(&greeter, base);
+    CHECK(
+        held
+        && table.drain([&](auto& calls, usize& at) { return table.remove(&greeter, base, base + page, calls, at); })
+    );
+    CHECK(!table.reserve(&greeter, base, base + page, uid, false, true));
+    CHECK(table.finish(*held));
+    auto again = table.reserve(&greeter, base, base + page, uid, false, true);
+    CHECK(again);
+    table.cancel(again.value());
+    CHECK(table.detach(&greeter));
     CHECK(table.detach(&compositor) && table.detach(&peer) && table.detach(other));
     CHECK(table.detach(parent) && table.detach(child) && !recording.references);
 }
@@ -759,6 +862,7 @@ int main()
     device_page_cache();
     mappings();
     shared_slots();
+    owner_lookup();
     mapping_allowances();
     split_during_zap();
     fault_pins();

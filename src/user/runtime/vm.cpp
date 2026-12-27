@@ -2034,7 +2034,8 @@ Result<uptr> native_mmap_module(
     u64 first_page,
     u8 flags,
     bool read_only,
-    u32 uid
+    u32 uid,
+    bool greeter
 )
 {
     if (!size || (size & (hw::page_size - 1)))
@@ -2059,10 +2060,12 @@ Result<uptr> native_mmap_module(
     }
     // Only compositor views of the kernel window node are permanently read-only.
     static_assert(module_mapping_compositor_reserve >= OK_WINDOW_MAX_DESKTOP_WINDOWS);
-    const bool compositor = read_only && file->major == fs::window_major && file->minor == fs::window_minor;
+    const bool window = file->major == fs::window_major && file->minor == fs::window_minor;
+    const bool compositor = window && read_only;
+    greeter = window && !read_only && greeter;
     if (fixed)
     {
-        const auto slot = module_mappings.reserve(&resources, hint, hint + size, uid, compositor);
+        const auto slot = module_mappings.reserve(&resources, hint, hint + size, uid, compositor, greeter);
         if (!slot)
         {
             return slot.status();
@@ -2103,7 +2106,8 @@ Result<uptr> native_mmap_module(
         flags,
         read_only,
         uid,
-        compositor
+        compositor,
+        greeter
     );
     if (!added)
     {

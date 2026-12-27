@@ -333,7 +333,7 @@ void check_failed_fork(Kernel& kernel, sched::ProcessControlBlock& process)
     // The reserve follows the node's grant, even for MAP_FIXED.
     static sched::ProcessResources view;
     ModuleFile window{&operations, nullptr, nullptr, fs::window_major, fs::window_minor, 0, 0};
-    const auto place = [&](ModuleFile* source, bool read_only, bool fixed)
+    const auto place = [&](ModuleFile* source, bool read_only, bool fixed, bool greeter = false)
     {
         return native::native_mmap_module(
             view,
@@ -345,12 +345,16 @@ void check_failed_fork(Kernel& kernel, sched::ProcessControlBlock& process)
             0,
             hw::page_read,
             read_only,
-            uid
+            uid,
+            greeter
         );
     };
     CHECK(!place(file.value(), true, false) && !place(&window, false, true));
     for (bool fixed : {false, true})
     {
+        CHECK(!place(file.value(), false, fixed, true));
+        CHECK(place(&window, false, fixed, true));
+        CHECK(!mappings.detach(&view) && mappings.areas_of(&view) == 0);
         CHECK(place(&window, true, fixed));
         // The synthetic node has no file table reference to put.
         CHECK(!mappings.detach(&view) && mappings.areas_of(&view) == 0);

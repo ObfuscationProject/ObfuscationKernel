@@ -168,6 +168,11 @@ void discard(Retired& retired)
         retired.buffers = buffer->next;
         discard_buffer(buffer);
     }
+    if (retired.pages)
+    {
+        const Guard guard(lock);
+        service.refund_pages(retired);
+    }
 }
 
 void discard(SceneWindows& snapshot)
@@ -319,20 +324,19 @@ Status create_buffer(Connection& connection, const ModuleCall& call, uptr argume
     }
     const bool filled = fill_buffer(*buffer);
     const auto attached = run(
-        [&](Retired&)
+        [&](Retired& retired)
         {
             const auto status =
                 filled ? service.attach_buffer(connection, record, *buffer) : Status::no_memory("buffer pages");
             if (!status)
             {
-                service.cancel_buffer(*buffer);
+                service.cancel_buffer(*buffer, retired);
             }
             return status;
         }
     );
     if (!attached)
     {
-        discard_buffer(buffer);
         return attached;
     }
     const auto stored = store(call, argument, record);
@@ -417,22 +421,17 @@ Status set_clipboard(Connection& connection, const ModuleCall& call, uptr argume
     {
         status = store(call, argument, answer);
     }
-    status = run(
+    return run(
         [&](Retired& retired)
         {
             const auto set = status ? service.set_clipboard(connection, record, item, retired, answer.item) : status;
             if (!set && item)
             {
-                service.cancel_buffer(*item);
+                service.cancel_buffer(*item, retired);
             }
             return set;
         }
     );
-    if (!status && item)
-    {
-        discard_buffer(item);
-    }
-    return status;
 }
 
 Status get_clipboard(Connection& connection, const ModuleCall& call, uptr argument)
@@ -780,7 +779,7 @@ public:
                 {
                     return result(buffer.status());
                 }
-                mapping = {buffer.value(), 0, false};
+                mapping = {buffer.value(), 0, false, connection.desktop->greeter};
                 return 0;
             }
         }
