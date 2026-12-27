@@ -124,7 +124,9 @@ tree and a classic orphan link in one transaction. A file unlinked while
 open stays at its existing place on the chain. Each step saves the updated
 tree, checksums, block counts and allocation state before checkpointing.
 After replay, writable mount resumes a linked regular file at its recorded
-size and frees an unlinked inode completely. Only the final step retires
+size and frees an unlinked inode completely. Inode flags that refuse writes
+(chattr +A) do not stop it. A linked file without a plain extent tree keeps
+its blocks and only leaves the list. Only the final step retires
 the marker. A cut during recovery can repeat this process. Truncates that
 fit one step need no new orphan link.
 

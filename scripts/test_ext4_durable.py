@@ -374,6 +374,33 @@ def crowded_orphans(app, tmp):
     print('PASS 100 victims in one orphan-file block and linked truncate, e2fsck -fn clean', flush=True)
 
 
+def foreign_orphans(app, tmp):
+    # Interrupted Linux truncates of files this writer does not write: one with
+    # the noatime flag, one block-mapped. Neither may keep the volume from mounting.
+    data = tmp / 'foreign-data'
+    data.write_bytes(b'x' * 20000)
+    for kind in ('noatime', 'block-mapped'):
+        image = tmp / f'foreign-{kind}.img'
+        mkfs(image, '1024', PROFILES['csum-htree'], '16M', 512)
+        if kind == 'block-mapped':
+            debugfs(image, 'feature -extent', write=True)
+        debugfs(image, f'write {data} linked', write=True)
+        debugfs(image, 'feature extent', write=True)
+        if kind == 'noatime':
+            debugfs(image, 'sif /linked flags 0x80080', write=True)
+        ino = int(re.search(r'Inode: (\d+)', debugfs(image, 'stat /linked'))[1])
+        debugfs(image, 'sif /linked size 5000', write=True)
+        debugfs(image, f'ssv last_orphan {ino}', write=True)
+        assert 'orphans=1' in run([app, image, 'replay']).stdout
+        assert 'orphans=0' in run([app, image, 'replay']).stdout
+        stat = debugfs(image, 'stat /linked')
+        assert debugfs(image, 'cat /linked') == 'x' * 5000 and 'Links: 1' in stat, stat
+        if kind == 'noatime':
+            assert 'Flags: 0x80080' in stat and 'Blockcount: 10' in stat, stat
+            fsck_clean(image, 'flagged truncate')
+    print('PASS interrupted Linux truncates of flagged and block-mapped files mount', flush=True)
+
+
 def orphan_file(app, tmp, block_size):
     # orphan_file (mke2fs 1.47): Linux's orphans live in the orphan file's
     # blocks. A file is unlinked by debugfs with its inode left at link count
@@ -627,6 +654,7 @@ def main():
     for block_size, profile in (('4096', 'csum-htree'), ('1024', 'wide'), ('4096', 'uninit')):
         attributes(app, tmp, block_size, profile)
     crowded_orphans(app, tmp)
+    foreign_orphans(app, tmp)
     for block_size in ('4096', '1024'):
         orphan_file(app, tmp, block_size)
     for profile in ('csum-htree', 'plain-journal'):
