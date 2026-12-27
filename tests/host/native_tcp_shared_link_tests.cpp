@@ -247,20 +247,24 @@ void udp_clock(Kernel& kernel, Link& extension)
     auto socket = udp.open();
     CHECK(socket);
     CHECK(kernel.poll_network());
+    const auto address = net::wire::link_local_from_mac(link.local_mac);
+    expect(!udp.interface()->local(address));
+    extension.credit = 0;
     std::array<std::byte, net::NativeUdpService::frame_capacity> frame{};
     auto sent = udp.build_datagram(socket.value(), net::wire::Ipv4{192, 0, 2, 9}, 9000, {}, frame);
     expect(sent && !sent.value());
-    CHECK(kernel.poll_network());
-    const auto address = net::wire::link_local_from_mac(link.local_mac);
-    expect(extension.arp == 1 && !udp.interface()->local(address));
-    // No answer to the first request. Hold the retry until credit returns.
-    extension.credit = 0;
-    mock::now = 1000000000;
-    CHECK(kernel.poll_network());
-    expect(extension.arp == 1 && udp.interface()->local(address));
+    for (usize pending = 1; pending <= 3; ++pending)
+    {
+        CHECK(kernel.poll_network());
+        // Completing DAD also queues a router solicitation.
+        const auto controls = pending + (pending > 1);
+        expect(!extension.arp && kernel.native_udp_executor().state().pending_control == controls);
+        mock::now += 1000000000;
+    }
+    expect(udp.interface()->local(address));
     extension.credit = 8;
     CHECK(kernel.poll_network());
-    expect(extension.arp == 2);
+    expect(extension.arp == 3 && !kernel.native_udp_executor().state().pending_control);
     const auto reads = mock::clock_reads;
     std::array<std::byte, net::NativeUdpService::datagram_capacity> payload{};
     for (usize left = 65536; left;)

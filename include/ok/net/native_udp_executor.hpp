@@ -130,7 +130,7 @@ public:
         }
         const auto before = state();
         active_ = true;
-        if (credit > transmit_capacity || controls > control_capacity)
+        if (credit > transmit_capacity || controls > EthernetInterface::control_capacity)
         {
             outcome = Status::io_error("shared Ethernet ledger exceeds its contract");
         }
