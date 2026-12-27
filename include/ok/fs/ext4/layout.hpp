@@ -350,7 +350,23 @@ private:
     };
     Result<Metadata> query_metadata_active() const;
     Result<FileBuffer> read_active(usize offset, usize count) const;
-    Status write_active(usize offset, std::span<const std::byte> data, usize* accepted = nullptr);
+
+    struct WritePrefix
+    {
+        usize accepted{}, committed{}, visible{};
+        u64 commits{};
+
+        void observe(u64 count)
+        {
+            if (commits != count)
+            {
+                committed = visible = accepted;
+                commits = count;
+            }
+        }
+    };
+
+    Status write_active(usize offset, std::span<const std::byte> data, WritePrefix* prefix = nullptr);
     Status truncate_active(usize size);
     Result<Node*> lookup_active(std::string_view child, bool retained, bool exposed);
     Result<Node*> create_active(std::string_view name, const InitialNodeAttributes& attributes, bool retained);
@@ -650,7 +666,7 @@ private:
         Inode& inode,
         usize offset,
         std::span<const std::byte> in,
-        usize* accepted
+        Ext4Node::WritePrefix* prefix
     );
 
     // The overwrite pass retires fresh whole pages without a second write.

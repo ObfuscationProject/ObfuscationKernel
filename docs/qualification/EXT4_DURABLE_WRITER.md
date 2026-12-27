@@ -175,10 +175,10 @@ failure reaches the shutdown coordinator. `freeze_clean()` runs in the
 shutdown seal under the BKL with every other CPU stopped, and takes the
 gate after it.
 
-A failed write-back is an I/O error: the mount is quarantined, the call that
-triggered it (a commit at the end of an operation, sync, fsync, freeze) and
-every later call fail, dirty data not yet written is lost, and the last
-committed transaction stays consistent on disk for recovery.
+A failed write-back quarantines the mount. Barriers and subsequent I/O
+fail. A counted write still reports its prefix from earlier successful
+checkpoints, including those forced by reclaim or reservations. Unwritten
+dirty data can be lost. The last committed transaction remains recoverable.
 
 ## Durability points
 

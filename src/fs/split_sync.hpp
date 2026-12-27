@@ -29,7 +29,7 @@ struct SyncTicket
     u64 request{};
     bool (*ready)(void*, u64, u64){};
     // A pending write already copied the input and resolved append.
-    usize offset{}, accepted{}, length{};
+    usize offset{}, accepted{}, length{}, committed{};
 
     Status poll(bool drain = false)
     {
@@ -39,6 +39,12 @@ struct SyncTicket
         if (status.code() != StatusCode::would_block)
         {
             mount = nullptr;
+            if (!status && !retry && length && committed)
+            {
+                // A failed final batch cannot revoke an earlier checkpoint.
+                accepted = committed;
+                return {};
+            }
         }
         return status;
     }

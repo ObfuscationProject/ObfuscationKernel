@@ -2098,6 +2098,39 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
         }
         CHECK(blocks >= 9 && !disk.submits && !mount->durable_report().dirty_pages);
     }
+    // Reclaim checkpoints byte one. The next page's parked commit fails.
+    {
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(
+            disk,
+            fs::Ext4MountOptions{.page_memory = &memory, .cache_pages = 1, .batch_operations = 1, .submission = &disk}
+        ));
+        auto* file = populate(*volume);
+        CHECK(file->write(page, {user(input), page}) && file->sync());
+        const auto before = volume->durable_report().commits;
+        const auto pid = create(kernel);
+        auto& s = kernel.scheduler();
+        auto& p = *s.find(pid);
+        auto& t = p.leader();
+        activate(kernel, pid, pid);
+        const auto id = s.allocate_description({.writable = true, .offset = page - 1, .node = file});
+        CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+        disk.fail_at = 1;
+        disk.delay = 3;
+        t.syscall_pending = true;
+        bool done = true;
+        CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, input, 2}}, done) == 0 && !done);
+        CHECK(kernel.posix().activate(0));
+        for (usize turn = 0; t.syscall_pending && turn < 64; ++turn)
+        {
+            CHECK(native::step(kernel));
+        }
+        CHECK(!t.syscall_pending && t.native_frame.registers[14] == 1);
+        CHECK(s.open_description(id.value())->offset == page);
+        CHECK(volume->durable_report().commits == before + 1 && !file->sync());
+        release(kernel, pid);
+    }
     automatic_writes(kernel, image, memory);
     competing_calls(kernel, image, memory);
     joined_read(kernel, image);

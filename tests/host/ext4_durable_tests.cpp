@@ -515,6 +515,75 @@ void short_mapping(const std::vector<std::byte>& image, bool fits)
     CHECK(data && data.value().data[0] == std::byte{'X'});
 }
 
+void prefix_faults(const std::vector<std::byte>& image, bool pressure)
+{
+    RecordingDevice setup(image);
+    {
+        fs::Ext4FileSystem volume;
+        CHECK_OK(volume.mount(setup, options(true)));
+        auto file = make(*volume.root(), "prefix");
+        CHECK_OK(file->write(0, bytes(pattern(8192, 12))));
+        CHECK_OK(file->sync());
+    }
+    const auto run = [&](usize fault, bool split)
+    {
+        DelayedDisk disk(setup.image());
+        fs::Ext4FileSystem volume;
+        auto config = options(true);
+        // With a short ring the second reservation forces the same boundary.
+        config.cache_pages = pressure ? 256 : 1;
+        config.batch_operations = 1;
+        config.submission = split ? &disk : nullptr;
+        CHECK_OK(volume.mount(disk, config));
+        auto file = find(*volume.root(), "prefix");
+        CHECK(file);
+        disk.trace.clear();
+        disk.fault = fault;
+        const auto before = volume.durable_report().commits;
+        usize offset = 4095;
+        fs::SyncTicket ticket{};
+        auto count = [&]
+        {
+            const fs::SyncScope scope(file.node, ticket);
+            return file->write_some(offset, bytes("XY"), false);
+        }();
+        if (ticket.mount)
+        {
+            CHECK(count.status().code() == StatusCode::would_block);
+            CHECK_OK(ticket.poll(true));
+            count = ticket.accepted;
+        }
+        if (fault)
+        {
+            CHECK(volume.durable_report().commits == before + 1);
+            CHECK(count && count.value() == 1);
+            CHECK(!file->sync());
+        }
+        else
+        {
+            CHECK(count && count.value() == 2 && volume.durable_report().commits == before + 2);
+        }
+        return disk.trace;
+    };
+    for (bool split : {false, true})
+    {
+        const auto trace = run(0, split);
+        usize flushes = 0;
+        for (usize k = 0; k < trace.size(); ++k)
+        {
+            // The first read after the first home barrier fills the second page.
+            if (flushes == 4 && !(trace[k] >> 63))
+            {
+                run(k + 1, split);
+                break;
+            }
+            flushes += trace[k] == ~u64{0};
+        }
+        CHECK(flushes == 4 && trace.back() == ~u64{0});
+        run(trace.size(), split);
+    }
+}
+
 void automatic(const std::vector<std::byte>& image)
 {
     const auto run = [](DelayedDisk& disk, bool submit, usize fault, usize pages)
@@ -1971,6 +2040,11 @@ int main(int argc, char** argv)
     if (mode == "short-mapping")
     {
         short_mapping(load(argv[1]), std::atoi(argv[3]) != 0);
+        return 0;
+    }
+    if (mode == "prefix" || mode == "pressure-prefix")
+    {
+        prefix_faults(load(argv[1]), mode == "pressure-prefix");
         return 0;
     }
     if (mode == "short-log")

@@ -14,9 +14,8 @@
 //   - when the page account is exhausted (then clean pages are evicted) and
 //     before a truncation drops pages, through the same commit.
 // A page's blocks past EOF and its holes are never written. A failed
-// write-back is an I/O error: the mount is quarantined, the triggering call and
-// every later one fail, unwritten dirty data is lost, and the last committed
-// transaction stays consistent on disk.
+// write-back quarantines the mount. A counted write still reports the
+// prefix that earlier checkpoints made durable.
 
 #include "ext4/credits.hpp"
 #include "mapped_file.hpp"
@@ -192,7 +191,7 @@ Status Ext4FileSystem::cache_write(
     Inode& inode,
     usize offset,
     std::span<const std::byte> in,
-    usize* accepted
+    Ext4Node::WritePrefix* prefix
 )
 {
     for (usize done = 0; done < in.size();)
@@ -272,9 +271,10 @@ Status Ext4FileSystem::cache_write(
         }
         // This page is part of the batch now; only later pages can be undone.
         undo_checkpoint();
-        if (accepted)
+        if (prefix)
         {
-            *accepted = done;
+            prefix->observe(report_.commits);
+            prefix->accepted = done;
         }
         if (mapped::operations)
         {

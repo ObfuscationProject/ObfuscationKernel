@@ -402,6 +402,8 @@ def short_mappings(app, tmp):
         for ring in rings:
             shorten_log(image, ring)
             run([app, image, 'short-mapping', int(ring >= minimum)], mode='batched')
+            if ring == 124 and not inline:
+                run([app, image, 'pressure-prefix'], mode='batched')
     print('PASS short rings, mapping admission and write-through fallback', flush=True)
 
 
@@ -642,6 +644,7 @@ def main():
     image = tmp / 'reservations.img'
     mkfs(image, '1024', PROFILES['csum-htree'], '8M')
     run([app, image, 'reuse'], mode='batched')
+    run([app, image, 'prefix'], mode='batched')
     run([app, image, 'reservations'], mode='batched')
     fsck_clean(image, 'journal reservations')
     image = tmp / 'short-log.img'

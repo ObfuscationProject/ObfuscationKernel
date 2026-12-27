@@ -498,7 +498,7 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
     {
         return status;
     }
-    usize accepted{};
+    WritePrefix prefix{.commits = fs_->report_.commits};
     const auto action = [&]() -> Status
     {
         if (at_end)
@@ -510,9 +510,11 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
             }
             offset = current.value().size;
         }
-        return write_active(offset, input, &accepted);
+        return write_active(offset, input, &prefix);
     }();
-    // A failed final commit takes precedence over a short write.
+    // Reclaim may have committed earlier pages even when this fill failed.
+    prefix.observe(fs_->report_.commits);
+    const auto accepted = fs_->durable() && (fs_->failed_ || fs_->undo_overflow_) ? prefix.visible : prefix.accepted;
     auto* ticket = action || accepted ? SyncScope::current(this) : nullptr;
     if (auto finished = fs_->finish_operation(action.ok(), ticket); !finished)
     {
@@ -521,6 +523,11 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
             ticket->offset = offset;
             ticket->accepted = action ? input.size() : accepted;
             ticket->length = input.size();
+            ticket->committed = prefix.committed;
+        }
+        else if (prefix.committed)
+        {
+            return prefix.committed;
         }
         return finished;
     }
@@ -3571,7 +3578,7 @@ Status Ext4FileSystem::read_regular(Ext4Node& node, const Inode& record, usize o
     return {};
 }
 
-Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, usize* accepted)
+Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, WritePrefix* prefix)
 {
     if (!fs_ || !ino_)
     {
@@ -3626,22 +3633,6 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
     }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, fs_->maintained());
 
-    // A lost batch cannot undo data already visible through the old inode.
-    struct Prefix
-    {
-        Ext4FileSystem& fs;
-        usize* accepted;
-        usize committed{};
-
-        ~Prefix()
-        {
-            if (accepted && fs.durable() && (fs.failed_ || fs.undo_overflow_))
-            {
-                *accepted = committed;
-            }
-        }
-    } prefix{*fs_, accepted};
-
     if (fs_->write_back())
     {
         // Only fresh blocks go home before the log. Overwrites wait for commit.
@@ -3652,7 +3643,7 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
                 return status;
             }
         }
-        if (auto status = fs_->cache_write(*this, ino_, node, offset, input, accepted); !status.ok())
+        if (auto status = fs_->cache_write(*this, ino_, node, offset, input, prefix); !status.ok())
         {
             return status;
         }
@@ -3712,11 +3703,6 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
             if (auto status = fs_->reserve_blocks(8); !status)
             {
                 return status;
-            }
-            // Either reservation can commit the preceding blocks.
-            if (!fs_->transaction_count_)
-            {
-                prefix.committed = done;
             }
             auto allocation = fs_->allocate(false);
             if (!allocation)
@@ -3779,30 +3765,34 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
         {
             return status;
         }
-        if (accepted && fs_->durable() && prefix.committed == done && mapped.value() && position < old_size)
+        if (prefix)
         {
-            prefix.committed += end > old_size ? old_size - position : length;
+            prefix->observe(fs_->report_.commits);
+        }
+        if (prefix && fs_->durable() && prefix->visible == done && mapped.value() && position < old_size)
+        {
+            prefix->visible += end > old_size ? old_size - position : length;
         }
         if (!fs_->durable())
         {
             if (auto status = fs_->save_inode(ino_, node); !status)
             {
                 // Only an existing mapping inside the old EOF survived.
-                if (accepted && mapped.value() && position < old_size)
+                if (prefix && mapped.value() && position < old_size)
                 {
-                    *accepted = done + (end > old_size ? old_size - position : length);
+                    prefix->accepted = done + (end > old_size ? old_size - position : length);
                 }
                 return status;
             }
         }
         done += length;
-        if (accepted)
+        if (prefix)
         {
             if (fs_->durable())
             {
                 fs_->undo_checkpoint();
             }
-            *accepted = done;
+            prefix->accepted = done;
         }
     }
     mutation.committed = true;

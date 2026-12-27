@@ -534,8 +534,9 @@ PREPARE and refused COMMIT leave housekeeping running.
 Group exit drains a captured write, truncate or sync before releasing its
 original references and claims. Cancellation drops an unpublished open
 slot even when the truncate itself committed. A successful pending sequential write publishes
-its resolved end offset even if the caller exits. Failure of the chunk's
-own commit leaves it out of both the count and position.
+its resolved end offset even if the caller exits. If the final batch fails, the count and position
+still include the chunk’s prefix checkpointed under cache, space or
+journal pressure. This also applies when the next page fill fails.
 
 ### Driver and SDK boundary
 
@@ -565,8 +566,8 @@ place. If a later block fails and the batch is lost, the count still
 includes the contiguous prefix overwritten through committed mappings
 inside the committed file size. It stops at the first byte that needs a
 discarded allocation or size change.
-A failed batch commit takes precedence over the allocation error. The
-description position still reflects any earlier completed chunks. An accepted
+When a batch fails, the description position includes earlier completed
+chunks and any checkpointed prefix within the current chunk. An accepted
 write can still require a later sync for durability.
 The exported mount options, durable report and filesystem layout change. Apply the
 worktree's single module ABI bump at merge and rebuild the paired
