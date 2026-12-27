@@ -1462,6 +1462,7 @@ Status Service::ask_close(u32 number)
     {
         return Status::invalid_argument("a popup is dismissed");
     }
+    window->dismissed_serial = 0;
     window->close_unread = true;
     notify(*window->connection);
     return Status::success();
@@ -2170,7 +2171,11 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
             if (focused_ && (!candidate_ || target.window != candidate_) && focused_->layer == OK_WINDOW_LAYER_OVERLAY
                 && (!target.window || &root_of(*target.window) != focused_))
             {
-                focused_->close_unread = true;
+                if (!focused_->close_unread)
+                {
+                    focused_->dismissed_serial = pressed.serial;
+                    focused_->close_unread = true;
+                }
                 notify(*focused_->connection);
             }
             dismiss_others(*desktop, target.part == Part::content ? target.window : nullptr);
@@ -3143,7 +3148,9 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         auto frame = event_of(OK_WINDOW_EVENT_FRAME, window->number);
         frame.milliseconds = window->frame_time;
         put(window->frame_unread, frame);
-        put(window->close_unread, event_of(OK_WINDOW_EVENT_CLOSE, window->number));
+        auto close = event_of(OK_WINDOW_EVENT_CLOSE, window->number);
+        close.serial = window->dismissed_serial;
+        put(window->close_unread, close);
         auto dismissed = event_of(OK_WINDOW_EVENT_DISMISSED, window->number);
         dismissed.serial = window->dismissed_serial;
         put(window->dismissed_unread, dismissed);

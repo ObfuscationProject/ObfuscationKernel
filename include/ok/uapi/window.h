@@ -232,7 +232,7 @@ struct ok_window_present
 /* Popup and candidate CONFIGURE: width, height, resolved x and y.
  * Popup coordinates are parent-relative, candidate coordinates are on screen. */
 #define OK_WINDOW_EVENT_CONFIGURE 1U       /* values: width, height, OK_WINDOW_STATE_* */
-#define OK_WINDOW_EVENT_CLOSE 2U           /* the user asked; the program decides */
+#define OK_WINDOW_EVENT_CLOSE 2U           /* overlay outside press: its serial, otherwise zero */
 #define OK_WINDOW_EVENT_BUFFER_RELEASED 3U /* values[0]: the buffer */
 #define OK_WINDOW_EVENT_DISMISSED 4U       /* the user closed a popup: hidden for good, destroy it */
 #define OK_WINDOW_EVENT_DESKTOP_ENDED 5U   /* window 0; every later request is ENXIO */

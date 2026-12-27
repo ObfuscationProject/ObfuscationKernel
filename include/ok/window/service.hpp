@@ -168,7 +168,7 @@ struct Window
     bool close_unread{};
     bool dismissed_unread{};
     bool frame_unread{};
-    u32 dismissed_serial{};
+    u32 dismissed_serial{}; // DISMISSED for popups, outside CLOSE for overlays.
     bool pointer_unread{};
     bool pointer_inside{};
     u8 pointer_modifiers{};

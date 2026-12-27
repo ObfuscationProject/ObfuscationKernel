@@ -175,8 +175,10 @@ Bottom to top, the bands are background, applications, panel, overlay and
 lock. Only the greeter desktop permits lock. Each root keeps its popups
 together. NONE leaves keyboard focus alone, ON_DEMAND takes it on a click
 and the highest mapped EXCLUSIVE layer overrides normal focus until it
-leaves. An outside press asks a focused overlay to close. Shell policy
-decides what to do with the request.
+leaves. An outside press asks a focused overlay to close. Its CLOSE
+carries the first such press serial until read. Compare it with the panel
+BUTTON serial to avoid reopening the same launcher or power menu. An
+ordinary CLOSE has serial zero. The shell decides whether to close.
 
 `GET_OUTPUT` returns output 0, scale 1, the pixel extent (zero before
 `SET_SCREEN`) and this desktop's work rectangle. Reading once subscribes
@@ -266,6 +268,17 @@ current at one instant. Read coalesced `LIST_CHANGED` and repeat the pass
 when the list changes. Use the full window number for `TASK`. ACTIVATE
 restores and raises, MINIMIZE hides, CLOSE asks the owner to save and exit.
 The session chooses its grace period and whether to end a process or desktop.
+
+For `lib/gui/shell.h`, translate SCENE_FOCUSED to GUI_TOPLEVEL_ACTIVATED
+and STATE_MINIMIZED to GUI_TOPLEVEL_MINIMIZED. Pass `application` as the
+app ID. The desktop matches it to the icon in the local launcher entries.
+Diff complete passes by window number for removals. The list covers one
+desktop including minimized tasks, excluding the shell's layers. Use its
+count for logout confirmation. Send the logout request to the session
+manager. Only that manager can END_DESKTOP, which wakes the clients with
+DESKTOP_ENDED and hangup. The shell can ask individual tasks to close.
+Use the output's work rectangle for the area left by the panel. Translate
+the toolkit's anchor bits by edge name, since their numeric values differ.
 
 The oldest unread ordered event makes its connection UNRESPONSIVE after
 five seconds on the seat's monotonic clock. The mark appears in both list
