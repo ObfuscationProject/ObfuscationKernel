@@ -93,7 +93,8 @@ Exercise both storage and extension hooks together with
 live requests and again after they drain. Check the producer inventory and original entropy source without
 requiring an idle RNG. The network gate protects the NIC only. Use the RNG
 request gate for any mutable entropy state. Repeat the checks and require
-idle queues in `shutdown_preflight` after the native step drain.
+idle queues in `shutdown_preflight` after the native step drain. Only NIC
+transmissions the drain gave up may remain, until the stop's checked reset.
 
 The native loader checks every live owner separately from built-in modules.
 Its final check freezes device publication and references. After IRQ retirement

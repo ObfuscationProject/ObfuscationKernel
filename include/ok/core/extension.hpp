@@ -83,9 +83,11 @@ public:
     virtual Status shutdown_capability(Kernel&) = 0;
 
     // COMMIT, under net_service on any CPU. Reap TX only and report remaining owners even on error.
+    // The kernel gives up what still would_block at its bound. Any other failure prevents a clean seal.
     virtual Status shutdown_transmit_idle(Kernel&, usize&) = 0;
 
-    // Revalidate the inventory and idle queues after native steps drain.
+    // Revalidate the inventory and idle queues after native steps drain. Frames the
+    // drain gave up may still belong to the NIC, whose acknowledged reset retires them.
     virtual Status shutdown_preflight(Kernel&) = 0;
 
     // Called once after global admission closes; storage/serial stay alive.

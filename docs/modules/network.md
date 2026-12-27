@@ -112,8 +112,11 @@ Layers:
   up to 65536 TX-only samples. Each reaps completions and reports the
   outstanding count. Only would_block is transient. Offer accepted frames
   oldest first between samples. Count residual software frames as dropped
-  and unconfirmed submissions as abandoned. A device error or outstanding
-  DMA at timeout prevents a clean seal. The distribution retains the NIC and stops it in `shutdown_stop_producers`.
+  and unconfirmed submissions as abandoned. A device error prevents a clean
+  seal. Frames the device still holds at the bound do not (a NIC without a
+  peer never takes any). The distribution's final `shutdown_preflight` admits
+  them and `shutdown_stop_producers` resets the NIC. The reset must be
+  acknowledged before storage is sealed, as for the posted receive buffers.
 
 Limits: no dual-stack (IPv4-mapped addresses are refused), no IPv6 flow
 labels or scope selection (one interface), no fragmentation, no forwarding. TCP sends a sliding window

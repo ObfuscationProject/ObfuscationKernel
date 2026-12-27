@@ -1307,10 +1307,10 @@ int main(int argc, char** argv)
         network.busy_samples = ~usize{};
         CHECK(prepare(kernel) == 1 && commit(kernel) == 0);
         advance(kernel);
-        CHECK(boundary_status.code() == StatusCode::busy && network.tx_samples && !network.revalidations);
-        CHECK(!network.stops && !storage_seals && network.tx_samples == 65536);
-        CHECK(boundary_action == SystemPowerAction::halt);
-        CHECK(native_shutdown_loss().frames == 2 && native_shutdown_loss().stages);
+        // A cable nobody listens on costs its frames, not the clean storage.
+        CHECK(boundary_status && network.tx_samples == 65536 && network.revalidations == 1);
+        CHECK(network.stops == 1 && storage_seals == 1 && boundary_action == SystemPowerAction::halt);
+        CHECK(native_shutdown_loss().frames == 2 && !native_shutdown_loss().stages);
     }
     else if (mode == "udp-late" || mode == "udp-giveup")
     {

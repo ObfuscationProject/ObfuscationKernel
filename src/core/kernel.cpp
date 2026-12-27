@@ -2435,10 +2435,9 @@ Status Kernel::shutdown_drain_transmit(usize& abandoned)
             // Reserve the last sample to account for every submission.
             if (left == 1)
             {
-                if (pending || !status)
-                {
-                    status = Status::busy("NIC transmit drain timed out");
-                }
+                // The NIC reset retires what the device never took, as it does
+                // the receive buffers. Lost frames say nothing about storage.
+                status = {};
                 break;
             }
             {
