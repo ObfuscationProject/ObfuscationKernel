@@ -2830,6 +2830,19 @@ int main(int argc, char** argv)
         auto file = find(*root, "sealed.txt");
         CHECK(file && read_all(*file.node) == pattern(block_size * 3 + 11, 21));
         CHECK(!filesystem.retain_root());
+        {
+            // An open file refuses the seal, but a disk that fails meanwhile
+            // is what the caller must learn: waiting for the file is no use.
+            RecordingDevice broken(disk.image());
+            fs::Ext4FileSystem volume;
+            CHECK_OK(volume.mount(broken, options(true)));
+            auto open = make(*volume.root(), "open");
+            CHECK_OK(open->write(0, bytes(pattern(4096, 31))));
+            CHECK_OK(volume.root()->remove("open", false));
+            broken.fail_write_after(0);
+            CHECK(volume.freeze_clean().code() == StatusCode::io_error);
+            CHECK(!volume.retain_root() && !volume.durable_report().frozen);
+        }
         std::printf("PASS durable freeze: refused while referenced, sealed clean, writes refused afterwards\n");
         save(argv[1], disk.image());
         return 0;

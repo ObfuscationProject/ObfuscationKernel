@@ -1268,14 +1268,15 @@ Status Ext4FileSystem::freeze_clean()
                 // next mount goes through recovery, as after a power cut.
                 barrier = set_recovery_flag(true);
             }
-            if (!admission)
-            {
-                return admission;
-            }
-            if (!barrier)
+            // A failed disk is final: a file that is still open must not hide it.
+            if (!barrier && (admission || failed_))
             {
                 root_retention_.stop_admission();
                 return barrier;
+            }
+            if (!admission)
+            {
+                return admission;
             }
             writable_ = false;
             static_cast<void>(nodes_[0].cache_.clear());
@@ -1283,7 +1284,7 @@ Status Ext4FileSystem::freeze_clean()
             return Status::success();
         }
     );
-    return transfer ? sealed : transfer;
+    return transfer || sealed.code() == StatusCode::io_error ? sealed : transfer;
 }
 
 Ext4DurableReport Ext4FileSystem::durable_report() const
