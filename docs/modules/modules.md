@@ -126,7 +126,13 @@ module must hold no spin lock across it (`module-files.md`). Public UAPI stays
 0.20.0.
 
 Later in the same generation (`fix/stale-wait-prune`): `SchedulerState` gains
-the non-virtual `observe_wait`. No layout changes.
+the non-virtual `observe_wait`, without a layout change of its own.
+
+Since then the branches for waits, shared memory, split file calls and RCU
+changed exported layouts, among them `PageMapping`, `ThreadControlBlock`,
+`ProcessControlBlock`, `OpenFileDescription`, `SchedulerState` and `Kernel`. A
+module built against the released ABI100 SDK does not fit this kernel. The new
+ABI number follows at the release.
 
 The markers, validators and contract tests move to 100 and refuse 84 to 99 and
 101. The OS requires 100 and 0.20.0.
