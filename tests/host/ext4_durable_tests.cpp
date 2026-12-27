@@ -584,6 +584,45 @@ void prefix_faults(const std::vector<std::byte>& image, bool pressure)
     }
 }
 
+void late_mutation(const std::vector<std::byte>& image)
+{
+    std::mt19937 rng(0x7469636b);
+    for (usize i = 0; i < 8; ++i)
+    {
+        DelayedDisk disk(image);
+        fs::Ext4FileSystem volume;
+        auto config = options(true);
+        config.submission = &disk;
+        config.batch_operations = 1;
+        CHECK_OK(volume.mount(disk, config));
+        auto file = make(*volume.root(), "late");
+        CHECK_OK(file->write(0, bytes(pattern(4096, 45))));
+        fs::SyncTicket owner{}, peer{};
+        const auto size = i ? rng() % 4096 : 0;
+        {
+            const fs::SyncScope scope(file.node, owner);
+            CHECK(file->truncate(size).code() == StatusCode::would_block);
+        }
+        {
+            const fs::SyncScope scope(file.node, peer);
+            CHECK(file->sync().code() == StatusCode::would_block);
+        }
+        CHECK(peer.retry && !owner.retry && owner.serial == peer.serial);
+        auto joiner = peer;
+        for (auto polls = rng() % 3; polls; --polls)
+        {
+            CHECK(peer.poll().code() == StatusCode::would_block);
+        }
+        CHECK_OK(peer.poll(true));
+        CHECK(file->metadata().size == size);
+        disk.fail_write_after(0);
+        CHECK(file->chmod(0600).code() == StatusCode::io_error);
+        CHECK_OK(owner.poll(rng() & 1));
+        CHECK(joiner.poll().code() == StatusCode::io_error);
+        CHECK(!file->sync());
+    }
+}
+
 void automatic(const std::vector<std::byte>& image)
 {
     const auto run = [](DelayedDisk& disk, bool submit, usize fault, usize pages)
@@ -2045,6 +2084,11 @@ int main(int argc, char** argv)
     if (mode == "prefix" || mode == "pressure-prefix")
     {
         prefix_faults(load(argv[1]), mode == "pressure-prefix");
+        return 0;
+    }
+    if (mode == "late")
+    {
+        late_mutation(load(argv[1]));
         return 0;
     }
     if (mode == "short-log")

@@ -515,9 +515,10 @@ it. The runtime completes exact scheduler tickets after releasing the
 provider and device gates. It rechecks after registration and keeps a 1 ms
 retry deadline for lost interrupts. Late polls cannot advance another
 checkpoint. The mount advances its checkpoint serial only on success.
-A late writer, including one being cancelled, counts a chunk from a
-retired generation even if a later device request failed. The failure
-still reaches sync waiters and subsequent operations.
+A write or truncate ticket records ownership independently of its byte
+count. Successful retirement survives a later device or last-close error,
+including during cancellation. Admission joiners, explicit sync waiters
+and subsequent operations still see the failure.
 
 CPU 0 advances a periodic ticket on each housekeeping pass and starts new
 age checks at most once per second. Without a submission companion the same

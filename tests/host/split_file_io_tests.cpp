@@ -1567,12 +1567,13 @@ void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, mem
         descriptor,
         path,
         opening,
+        late_open,
         killed
     };
-    for (auto scenario : {Case::descriptor, Case::path, Case::opening, Case::killed})
+    for (auto scenario : {Case::descriptor, Case::path, Case::opening, Case::late_open, Case::killed})
     {
         const bool path = scenario == Case::path;
-        const bool opening = scenario == Case::opening || scenario == Case::killed;
+        const bool opening = scenario == Case::opening || scenario == Case::late_open || scenario == Case::killed;
         Disk disk(image);
         auto volume = std::make_unique<fs::Ext4FileSystem>();
         CHECK(volume->mount(
@@ -1661,6 +1662,13 @@ void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, mem
         CHECK(request.sync.waiting && !request.sync.retry && disk.active);
         CHECK(!opening || request.truncation.slot);
         const auto commits = volume->durable_report().commits;
+        if (scenario == Case::late_open)
+        {
+            // A peer finishes the truncate, then fails its own sync.
+            CHECK(other->query_metadata() && !disk.active && !target->query_metadata().value().size);
+            disk.fail_journal = true;
+            CHECK(!other->sync() && disk.failed_read);
+        }
         if (scenario == Case::killed)
         {
             static_cast<void>(s.request_group_exit(pid, {0, 9}));
@@ -1679,7 +1687,8 @@ void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, mem
             continue;
         }
         CHECK(!t.syscall_pending);
-        CHECK(t.native_frame.registers[14] == (opening ? 4u : 0u) && !target->metadata().size);
+        CHECK(t.native_frame.registers[14] == (opening ? 4u : 0u));
+        CHECK(scenario == Case::late_open || !target->metadata().size);
         if (path)
         {
             CHECK(kernel.posix().publish_truncate(request.truncation).status().code() == StatusCode::bad_descriptor);

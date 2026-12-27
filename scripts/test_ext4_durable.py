@@ -645,6 +645,7 @@ def main():
     mkfs(image, '1024', PROFILES['csum-htree'], '8M')
     run([app, image, 'reuse'], mode='batched')
     run([app, image, 'prefix'], mode='batched')
+    run([app, image, 'late'], mode='batched')
     run([app, image, 'reservations'], mode='batched')
     fsck_clean(image, 'journal reservations')
     image = tmp / 'short-log.img'

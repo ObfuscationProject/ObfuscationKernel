@@ -193,10 +193,10 @@ Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
     {
         // A helper finished this generation. Even this short gate hold
         // can owe a last release its detached-inode drain.
-        const bool written = ticket->accepted && !ticket->retry && serial < checkpoint_.serial;
+        const bool committed = ticket->mutation && serial < checkpoint_.serial;
         const bool failed = failed_;
         const auto finished = finish_operation();
-        if (written)
+        if (committed)
         {
             return {};
         }
@@ -209,8 +209,8 @@ Status Ext4FileSystem::finish_checkpoint(SyncTicket* ticket)
 {
     auto status = advance_checkpoint(ticket && ticket->draining ? nullptr : ticket);
     const auto finished = finish_operation(status.ok());
-    // Reclaiming a detached inode can fail after the write is durable.
-    if (status && ticket && ticket->accepted && !ticket->retry)
+    // Last-close cleanup may fail after the caller's mutation is durable.
+    if (status && ticket && ticket->mutation)
     {
         return {};
     }
@@ -520,6 +520,7 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
     {
         if (ticket && ticket->mount)
         {
+            ticket->mutation = true;
             ticket->offset = offset;
             ticket->accepted = action ? input.size() : accepted;
             ticket->length = input.size();
@@ -571,7 +572,11 @@ Status Ext4Node::truncate(usize size)
         result = status;
     }
     // A parked owner has already changed the size. Peers may finish its checkpoint.
-    if ((result || (ticket && ticket->mount && !ticket->retry)) && cache_.bound() && mapped::operations)
+    if (ticket && ticket->mount)
+    {
+        ticket->mutation = true;
+    }
+    if ((result || (ticket && ticket->mutation)) && cache_.bound() && mapped::operations)
     {
         mapped::operations->resized(*this, size);
     }
