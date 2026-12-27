@@ -183,12 +183,9 @@ using IrqHandler = void (*)(void* context, IrqLine line);
 //
 // SMP: line records, handler lists, statistics and every chip
 // read-modify-write sequence sit under one irq_router lock, taken with
-// interrupts masked and never held while a handler runs. A drain claims a
-// line's pending flag by atomic exchange and then, under the lock, the line's
-// `running` word (the draining CPU), so one CPU at a time runs that line's
-// handlers, from a snapshot. A drain that finds the line running elsewhere
-// gives the pending flag back and skips it; the running CPU, after clearing
-// `running`, checks `pending` again and serves the line once more. Handlers
+// interrupts masked and never held while a handler runs. A drain claims
+// pending work, running ownership and a handler snapshot under that lock.
+// Other drains leave a running line pending for its owner's recheck. Handlers
 // of different lines run concurrently on different CPUs.
 //
 // A chip that drops edges arriving while a line is masked (the x86 I/O APIC;
@@ -293,17 +290,8 @@ public:
                 {
                     continue;
                 }
-                for (usize j = i + 1; j < entry.count; ++j)
-                {
-                    entry.handlers[j - 1] = entry.handlers[j];
-                }
-                entry.handlers[--entry.count] = {};
-                result = Status::success();
-                if (entry.count == 0)
-                {
-                    reset(entry);
-                    result = chip_.mask(line);
-                }
+                erase(entry, i);
+                result = entry.count == 0 ? chip_.mask(line) : Status::success();
                 break;
             }
         }
@@ -409,6 +397,7 @@ public:
 
     [[nodiscard]] bool bound(IrqLine line) const
     {
+        Guard guard(lock_);
         return line < max_irq_lines && lines_[line].count != 0;
     }
 
@@ -463,6 +452,8 @@ public:
                     bump(controller_errors_);
                 }
                 bump(delivered_[line]);
+                // New sharers append after the handlers eligible for this event.
+                lines_[line].pending_count = lines_[line].count;
                 lines_[line].pending.store(true, std::memory_order_release);
                 any_pending_.store(true, std::memory_order_seq_cst);
                 claimed = true;
@@ -491,7 +482,7 @@ public:
             auto& entry = lines_[line];
             // The recheck after the handlers: an edge that arrived while they
             // ran (an unmasked I/O APIC line), or a pending flag a concurrent
-            // drain gave back, is served now, once. A line that is pending
+            // drain left pending, is served now, once. A line that is pending
             // again after that (a device that keeps edging) is left for the
             // next drain, so it cannot hold this one on a single line.
             for (usize pass = 0; entry.pending.load(std::memory_order_relaxed); ++pass)
@@ -501,28 +492,30 @@ public:
                     any_pending_.store(true, std::memory_order_seq_cst);
                     break;
                 }
-                if (!entry.pending.exchange(false, std::memory_order_acq_rel))
-                {
-                    break;
-                }
                 // This CPU owns the line until it unmasks it and clears
                 // `running`. The handlers run from a snapshot, without the lock.
                 std::array<Handler, max_line_handlers> handlers{};
                 usize count = 0;
                 {
                     Guard guard(lock_);
+                    // An unbind may have dropped the event since the scan.
+                    if (!entry.pending.load(std::memory_order_relaxed))
+                    {
+                        break;
+                    }
                     if (entry.running.load(std::memory_order_relaxed) != 0)
                     {
                         // Another CPU (or this one, from inside a handler)
                         // runs the line: it serves the flag at its recheck.
-                        entry.pending.store(true, std::memory_order_relaxed);
                         any_pending_.store(true, std::memory_order_seq_cst);
                         break;
                     }
+                    entry.pending.store(false, std::memory_order_relaxed);
+                    entry.retired = false;
                     entry.running.store(self, std::memory_order_relaxed);
                     running_lines_.store(running_lines_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                     handlers = entry.handlers;
-                    count = entry.count;
+                    count = entry.pending_count;
                 }
                 // A handler may be module code bound since this CPU last
                 // synchronized (ok/arch/code_publication.hpp).
@@ -534,7 +527,7 @@ public:
                 Guard guard(lock_);
                 bump(serviced_[line]);
                 ++serviced;
-                if (entry.count != 0 && !chip_.unmask(line).ok())
+                if (!entry.retired && !entry.pending.load(std::memory_order_relaxed) && !chip_.unmask(line).ok())
                 {
                     bump(controller_errors_);
                 }
@@ -602,6 +595,11 @@ private:
         std::atomic<smp::CpuId> target{0};
         // Placed by retarget(), which follow() leaves alone.
         bool pinned{false};
+        // The last unbind sets it: a drain that still runs the old handlers
+        // must not unmask the line, which may have a new binding by then.
+        bool retired{false};
+        // The first handlers, those bound when the pending event arrived.
+        usize pending_count{0};
         std::atomic<bool> pending{false};
         // The CPU running the handlers (running_value), 0 when none. Set and
         // cleared under the lock; unbind() waits for it without the lock.
@@ -658,6 +656,24 @@ private:
         }
     }
 
+    // The removed handler takes its share of a pending event along.
+    static void erase(Line& entry, usize i)
+    {
+        for (usize j = i + 1; j < entry.count; ++j)
+        {
+            entry.handlers[j - 1] = entry.handlers[j];
+        }
+        if (i < entry.pending_count)
+        {
+            --entry.pending_count;
+        }
+        entry.handlers[--entry.count] = {};
+        if (entry.count == 0)
+        {
+            reset(entry);
+        }
+    }
+
     static void reset(Line& entry)
     {
         entry.handlers = {};
@@ -665,11 +681,13 @@ private:
         entry.trigger = IrqTrigger::edge;
         entry.target.store(0, std::memory_order_relaxed);
         entry.pinned = false;
+        entry.retired = true;
+        entry.pending_count = 0;
         entry.pending.store(false, std::memory_order_relaxed);
     }
 
     Chip& chip_;
-    smp::RankedSpinLock<smp::LockRank::irq_router> lock_{};
+    mutable smp::RankedSpinLock<smp::LockRank::irq_router> lock_{};
     std::array<Line, max_irq_lines> lines_{};
     std::array<std::atomic<usize>, max_irq_lines> delivered_{};
     std::array<std::atomic<usize>, max_irq_lines> serviced_{};

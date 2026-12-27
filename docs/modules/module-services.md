@@ -444,12 +444,51 @@ A work queue owns worker tasks: one for an ordered queue (items run one at a
 time in queueing order), up to `max_active` for an unbound one (items may
 run concurrently at their blocking points). A work item is pending from
 queueing until a worker takes it; queueing a pending item does nothing.
-`flush_work` and `flush_workqueue` queue a barrier item and wait for it (an
-ordered queue) or wait until the item, or everything queued before, has
-run. `cancel_work_sync` removes a pending item or waits for a running one.
+The item may queue itself again while it runs, on the same queue or another
+one, but it never runs twice at once: an unbound queue passes over an item
+that still runs, an ordered queue waits for it.
+
+Every submission has a serial that is never used again, and ends when its
+function returned or when it was removed. The kernel follows submissions in
+records of its own under the work lock: `WorkRun` for a function that runs,
+`WorkWait` for a caller that waits, both by serial. It does not look at an
+item once its function started, so the function may free the item, also while
+others flush or cancel it, or use the storage for a new one. A new item
+(`WorkItem{}`) has serial 0 and is not taken for the old one. Initialize the
+storage of a live item again only while it is idle.
+
+`flush_work` waits for what the item had when it was called: the run in
+progress and the pending submission, also when someone cancels the pending one
+meanwhile. It does not wait for a submission made later. `flush_workqueue` waits until everything
+queued before has run or was removed.
+`cancel_work_sync` removes a pending item, waits for a running one, and
+refuses to queue the item until it returns: the caller may then free it. Its
+result says whether the item was pending, also when it had to wait as well.
+A function gets `invalid_argument` when it would wait for its own return: a
+cancel or flush of its own item, a flush or destroy of its own queue or of a
+queue that lists its item for the next run, or a flush of an item an ordered
+queue holds behind that one. Circles that
+close later are not detected: two functions that wait for each other, or a
+function that flushes delayed work whose timer still runs, when its own item
+gets on the same ordered queue ahead of that work, by a caller or by a timer.
+A producer
+whose item is refused sees the same `false` as for a pending item. Delayed
+work needs `cancel_delayed_work_sync`, which covers the timer too.
+
 Delayed work uses a timer to queue the item on a queue owned by the same
-module. Destroying a queue drains it and stops its workers. Creation checks
-wait admission before allocating.
+module. The queue counts the items whose timer still has to use it.
+Destroying a queue is refused with `busy` while that count is not zero, and
+the queue stays as it was: the module cancels its delayed work first. An exit
+function that returns this failure leaves the module live, and the unload can
+be tried again; one that ignores it leaves the module defunct. Otherwise the queue closes and drains. Until everything queued before
+the call has run, its own work functions may still queue items on it, but arm
+no delayed work; everyone else gets `false`, and so does the item whose
+function called destroy. Then the workers stop. Calls
+that found the queue earlier (a flush on another CPU) are counted in `users`,
+and the memory is freed after the last one returned. `mod_delayed_work` for a
+queue that takes nothing returns `false` and leaves the item as it was.
+
+Creation checks wait admission before allocating.
 If construction fails, it unregisters never-started workers without waiting
 before freeing their stacks, records and queue.
 
@@ -508,7 +547,19 @@ template on `ucontext` stacks behind `TaskSwitch` and the host clock behind
 - timers in deadline order, re-arm, cancel, cancel_sync, a callback's wait
   refused;
 - ordered queues in order, cancel of a pending item, an unbound queue whose
-  two items overlap, delayed work after its delay, cancel and modify;
+  two items overlap, an item that queues itself again and is cancelled, one
+  that moves between queues while it runs, one that frees itself, delayed
+  work after its delay, cancel and modify, a stop that is refused under
+  delayed work and one that drains a chain, queues another CPU destroys;
+- work items at random on four CPUs, on an ordered and an unbound queue in a
+  module that unloads: one call at a time against a prediction of every item,
+  then from three threads while items and timers run on CPU 0 (`--tsan` runs
+  this under the thread sanitizer);
+- 1500 short random runs in which tasks and the work functions themselves
+  flush, cancel and destroy, on two queues with one to three workers, while
+  functions free their item or make a new one in its place. Every wait is
+  compared with the submissions it had to cover, and at the end of each run
+  nothing but an idle worker may be asleep;
 - RCU callbacks after a period, barriers, synchronize in and outside a task,
   a second online CPU that holds a period open until it reports or idles, a
   read-side section that refuses to block.

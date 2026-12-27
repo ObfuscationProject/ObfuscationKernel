@@ -295,14 +295,18 @@ writes window entries and invalidates TLBs outside it, and a shootdown's
 wait for other CPUs holds no lock.
 
 **Blocking contexts (GPU plan K1 rows 8 to 11).** The objects a module
-embeds (wait queues, completions, mutexes, work queues) carry a word lock
+embeds (wait queues, completions, mutexes) carry a word lock
 that `WordLock<rank>` takes with an atomic exchange and records under its
 rank in lock-debug builds, so their layout does not depend on the build.
-A wake takes `module_wait` (53) and inside it `module_tasks` (55); a work
-queue's `module_workqueue` (51) and the timer list's `module_timers` (57)
-are never held across a wake; timer and RCU callbacks run with no lock held;
-IPIs to the task CPU are sent after every lock is dropped; no lock is held
-across a task switch.
+A wake takes `module_wait` (53) and inside it `module_tasks` (55). One
+`module_workqueue` word lock (51) covers the items, runs and cancels of every
+work queue, because an item can go from one queue to another. It is held
+while a new item wakes a worker, and around `module_timers` (57) while
+delayed work is armed, disarmed or handed over by its timer, so an item is
+always with its timer or on a queue. `module_timers` is not held across a
+wake; timer, work and RCU callbacks run with no lock held; no lock is held
+across a task switch. The IPI to the task CPU is sent after `module_tasks` is
+dropped.
 
 **Module files (GPU plan K2).** `ModuleFileTable` (`module-files.md`) takes
 `module_files` (45) alone, a `RankedSpinLock` on every profile (its layout
