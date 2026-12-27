@@ -27,6 +27,12 @@ cannot be reused. The native C++ ABI generation, the public user-space UAPI
 version and the manifest schema are three separate contracts. The generation
 history is recorded at the end of this document.
 
+The pending [process jobs](process-jobs.md) batch adds
+`native_process_jobs_profile` to the SDK manifest and
+`ok/user/native_process_jobs_profile.hpp` to the SDK. It changes scheduler,
+PCB and open description headers. The version bump belongs to the batch
+merge. Rebuild the paired OS consumer against that SDK.
+
 The manager rejects unsupported ABI versions, duplicate module names, dependency
 cycles, missing required dependencies, missing required services, duplicate
 service publication, capability mismatches, and resource budgets that cannot

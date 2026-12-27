@@ -44,7 +44,9 @@ aliases by description and checks reference overflow before taking any
 references. It holds the parent's files lock and the description table lock
 across both passes. A number reserved by an open in progress stays with the
 parent and is free in the child. Process-local
-[child event descriptors](#native-child-events) are skipped as well. A
+[child event descriptors](#native-child-events) and [job control
+descriptors](process-jobs.md) are skipped as well. Job membership itself
+passes to the child at publication and lasts until exit. A
 prepared descriptor operation or UNIX receive makes fork return busy.
 If native construction or publication fails, the builder drains the
 embryo's descriptors and retained cwd before freeing its hidden slot.

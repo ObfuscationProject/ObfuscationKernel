@@ -5,6 +5,7 @@
 #include "ok/time/realtime_clock.hpp"
 #include "ok/uapi/syscall.h"
 #include "ok/user/clock_set.hpp"
+#include "ok/user/native_process_jobs_profile.hpp"
 #include "roadmap_tests.hpp"
 
 #include <array>
@@ -35,6 +36,13 @@ static_assert(OK_SYS_CONSOLE_FLUSH == static_cast<u64>(syscall::Number::console_
 static_assert(OK_SYS_SYNC_PERSISTENT == static_cast<u64>(syscall::Number::sync_persistent));
 static_assert(OK_NATIVE_CHILD_EVENTS_VERSION == 1 && OK_SYS_CHILD_EVENTS == 1036ULL);
 static_assert(OK_SYS_CHILD_EVENTS == static_cast<u64>(syscall::Number::child_events));
+static_assert(user::native_process_jobs_module_abi == kernel_module_abi_version);
+static_assert(user::native_process_jobs_version == OK_NATIVE_PROCESS_JOBS_VERSION);
+static_assert(user::native_process_jobs_capacity == sched::max_process_jobs);
+static_assert(user::native_process_jobs_depth == sched::max_job_depth);
+static_assert(user::native_process_jobs_process_capacity == sched::max_processes);
+static_assert(user::native_process_jobs_delivery_budget == sched::job_signal_budget);
+static_assert(user::native_process_jobs_info_bytes == sizeof(ok_job_info));
 static_assert(OK_NATIVE_PROCESS_JOBS_VERSION == 1 && sizeof(ok_job_info) == 8 && offsetof(ok_job_info, flags) == 4);
 static_assert(OK_SYS_JOB_CREATE == static_cast<u64>(syscall::Number::job_create));
 static_assert(OK_SYS_JOB_FORK == static_cast<u64>(syscall::Number::job_fork));
