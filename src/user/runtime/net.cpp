@@ -1425,19 +1425,6 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
             return linux_udp_receive_invariant(Status::fault("duplicate Linux UDP receive ownership"));
         }
     }
-    bool available = false;
-    for (const auto& entry : linux_udp_receive_waits)
-    {
-        if (!entry.pid)
-        {
-            available = true;
-            break;
-        }
-    }
-    if (!available)
-    {
-        return immediate(Status::no_memory("Linux UDP receive membership pressure"));
-    }
 #ifndef OK_KERNEL_FREESTANDING
     if (auto status = activate_pool(); !status)
     {

@@ -1,7 +1,104 @@
 // Exercise charged native fields with a finite host memory map and no user entry.
 #define OK_HOSTED_OWNER_ROWS 1
 #define OK_NATIVE_SIGNAL_RUNTIME 1
+#define OK_SYSCALL_ORIGIN_MODEL 1
+#define OK_FRAME_SYSCALL_MODEL 1
 #include "native_clock_model.hpp"
+
+#if defined(OK_ARCH_TARGET_X86_64)
+static void blocking_receives(Kernel& kernel, usize count)
+{
+    auto& scheduler = kernel.scheduler();
+    const auto endpoint = kernel.native_udp().open();
+    CHECK(endpoint && kernel.native_udp().bind(endpoint.value(), {}, 57000));
+    const auto description = scheduler.allocate_description(
+        {.used = true,
+         .readable = true,
+         .writable = true,
+         .flags = posix::o_RDWR,
+         .native_udp_handle = endpoint.value()}
+    );
+    CHECK(description);
+    std::array<sched::ProcessId, 300> owners{};
+    for (usize i = 0; i < count; ++i)
+    {
+        const auto made = scheduler.create_user_process("udp", {.mode = arch::PrivilegeMode::user});
+        CHECK(made);
+        const auto pid = owners[i] = made.value();
+        auto& p = *scheduler.find(pid);
+        auto& t = p.leader();
+        p.resources().personality = sched::UserPersonality::linux;
+        p.resources().native_space = {0x100000 + pid * 4096, static_cast<u32>(pid % 16), 1};
+        CHECK(native::prepare_native_thread(t));
+        t.native_active = true;
+        CHECK(scheduler.install_descriptor(p.resources(), 3, description.value()));
+        CHECK(scheduler.set_runnable(pid) && scheduler.activate_thread(pid, pid));
+        auto& frame = t.native_frame;
+        frame.pc = hw::user_begin + 256;
+        frame.sp = hw::user_begin + 4096;
+        frame.registers[14] = *lu::UdpConstants<lu::Profile::x86_64>::syscall_number(lu::UdpCall::recvfrom);
+        frame.registers[9] = 3;
+        frame.registers[10] = hw::user_begin + 128;
+        frame.registers[11] = 8;
+        const auto active = native::entry_stacks.activate_entry(t.entry_stack, {pid, pid}, 0);
+        CHECK(active);
+        mock::entry_trap = {hw::TrapKind::syscall, 256};
+        CHECK(
+            native::shared_capture
+                .enter(native::syscall_origins, native::vfs_continuations, p, t, active.value(), scheduler)
+        );
+        CHECK(native::entry_stacks.deactivate_entry(t.entry_stack, {pid, pid}, 0));
+        t.syscall_pending = true;
+        CHECK(native::dispatch_linux_udp(kernel, p, t));
+        CHECK(t.syscall_pending && t.wait_registration.active() && native::linux_receivers == i + 1);
+        scheduler.settle_park(0, sched::WaitClass::interruptible, false);
+        scheduler.put_prev(0);
+    }
+    CHECK(native::scan_table(native::linux_udp_receive_waits, false).size() == count);
+    CHECK(scheduler.open_description(description.value())->references == 2 * count);
+    // The last owner also exercises the overflow scan on a shared socket.
+    static net::NativeUdpService peer;
+    if (!peer.configured())
+    {
+        CHECK(peer.configure({{2, 6, 7, 8, 9, 10}, {2, 1, 2, 3, 4, 5}, {192, 0, 2, 1}, {192, 0, 2, 2}}));
+    }
+    const auto sender = peer.open();
+    CHECK(sender && peer.bind(sender.value(), {}, 41000));
+    std::array<std::byte, net::NativeUdpService::frame_capacity> packet{}, reply{};
+    constexpr std::array payload{std::byte{42}};
+    const auto built = peer.build_datagram(sender.value(), {192, 0, 2, 2}, 57000, payload, packet);
+    CHECK(built && kernel.native_udp().ingest({packet.data(), built.value()}, reply));
+    CHECK(peer.close(sender.value()));
+    CHECK(native::notify_udp_receives(kernel));
+    CHECK(native::scan_linux_udp_receives(kernel));
+    for (usize i = 0; i < count; ++i)
+    {
+        const auto pid = owners[i];
+        auto& p = *scheduler.find(pid);
+        auto& t = p.leader();
+        CHECK(t.wait_registration.completion() == sched::WaitCompletion::ready);
+        if (i + 1 == count)
+        {
+            CHECK(scheduler.activate_thread(pid, pid));
+            const auto object = native::linux_udp_receive_object(pid, pid);
+            CHECK(native::resume_linux_udp_receive(kernel, p, t, object));
+            CHECK(!t.syscall_pending && t.native_frame.registers[14] == 1 && mock::memory[128] == payload[0]);
+            scheduler.put_prev(0);
+        }
+        CHECK(native::retire_linux_udp_receives(kernel, pid, {}, native::LinuxUdpReceiveRetirement::process_exit));
+        CHECK(native::linux_receivers == count - i - 1);
+        t.syscall_pending = t.native_active = false;
+        p.resources().native_space = {};
+        CHECK(scheduler.close_descriptor(p.resources(), 3));
+        CHECK(native::retire_group_stacks(p));
+        native::private_signal_retire(pid);
+        CHECK(scheduler.exit_process(pid, 0) && scheduler.reap_process(pid));
+    }
+    CHECK(!native::linux_udp_receive_objects.accounting().live_objects && !kernel.native_udp().active_sockets());
+    CHECK(native::notify_udp_receives(kernel));
+    std::printf("PASS hosted blocking Linux UDP waiters=%zu\n", count);
+}
+#endif
 
 int main()
 {
@@ -141,5 +238,14 @@ int main()
     native::private_signal_actions[pcb->process_slot()].pid = next.value();
     release(next.value());
     CHECK(frames.free_frames() == idle);
+#if defined(OK_ARCH_TARGET_X86_64)
+    CHECK(kernel.posix().initialize(kernel.vfs(), kernel.console(), scheduler));
+    CHECK(kernel.native_udp().configure({{2, 1, 2, 3, 4, 5}, {2, 6, 7, 8, 9, 10}, {192, 0, 2, 2}, {192, 0, 2, 1}}));
+    for (usize n : {1, 256, 300})
+    {
+        blocking_receives(kernel, n);
+        CHECK(frames.free_frames() == idle);
+    }
+#endif
     std::printf("PASS hosted task storage admitted=%zu retained_pages=%zu guest=0\n", admitted, count - idle);
 }

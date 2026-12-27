@@ -143,6 +143,9 @@ Layers:
   and validate slots under the files lock followed by the shared
   description table lock. The latter protects the global reservation count
   and the allocation of a placeholder with its token already installed.
+- An empty blocking Linux UDP receive reserves the caller’s stack lease
+  slot. The pending bitmap lists occupied slots only. Reservations count
+  during allocation, and poll notifications continue with no receivers.
 - `SO_RCVTIMEO` limits Linux TCP receives, accept and UDP recvfrom.
   `SO_SNDTIMEO` also limits TCP sends. Zero disables the deadline.
   With no progress, expiry gives EAGAIN and a caught signal gives EINTR.
