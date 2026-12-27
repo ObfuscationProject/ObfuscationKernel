@@ -139,11 +139,20 @@ Layers:
   Neither a targeted reply nor loopback moves the Ethernet TCP cursor.
   All transmissions depend on credit. Attempts at the same millisecond
   reuse the connection's timer decisions.
-- A zero-window probe backs off while the window stays closed. Valid
-  replies repeating the cumulative ACK keep the connection alive without
-  triggering fast retransmit. Silence still spends the retry budget.
-  If the window opens without accepting the probe byte, TCP resends it
-  immediately.
+- TCP uses one persist timer for queued data and an unsent FIN (RFC 9293
+  §3.8.6.1 and RFC 1122 §4.2.2.17). Each probe carries the current ACK.
+  A pending ACK goes first because the peer may reject the probe sequence.
+
+  | State and event | Action |
+  |---|---|
+  | Window closed with queued or outstanding data or FIN | Wait one RTO. Preserve the highest sequence sent. |
+  | Deadline, data available | Probe with one byte at SND.UNA. Extend SND.MAX only, keeping the reply sequence acceptable. |
+  | Deadline, only FIN left | Send an empty probe one sequence number back. |
+  | Probe submitted | Double the interval up to 60 s. Count only submitted retries. |
+  | Answer without room | Clear unanswered retries and retain backoff. |
+  | Room again | Disarm persist. Resume at the first unaccepted byte or FIN and start a fresh RTO on submission. |
+  | Silence after eight retries | Report timeout or the saved soft error. |
+
 - TCP releases an implicit binding if listen or connect fails before
   allocating an endpoint. Explicit bindings survive. Shutdown validates the
   state and directions together. During a handshake it returns `ENOTCONN`

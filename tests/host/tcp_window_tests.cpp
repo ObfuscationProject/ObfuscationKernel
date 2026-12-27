@@ -428,6 +428,91 @@ void reassembly()
     CHECK(d.read(got).value() == 1300 && std::equal(got.begin(), got.end(), many.begin()));
 }
 
+void simultaneous_probes()
+{
+    Connection<32, 8, 8> a, b;
+    CHECK(b.passive_open(right, irs, 0) && a.active_open(left, right, iss, 0));
+    input(b, take(a, 0), 1);
+    input(a, take(b, 1), 2);
+    input(b, take(a, 2), 3);
+    CHECK(a.write(pattern(9)) && b.write(pattern(9)));
+    auto exchange = [&](u64 now)
+    {
+        auto pa = take(a, now), pb = take(b, now);
+        input(a, pb, now);
+        input(b, pa, now);
+    };
+    exchange(4);
+    exchange(5);
+    CHECK(!next(a, 6) && !next(b, 6));
+    u64 now = 1006;
+    for (usize i = 0; i < 12; ++i)
+    {
+        exchange(now);
+        exchange(now);
+        CHECK(!next(a, now) && !next(b, now));
+        CHECK(!a.snapshot().retransmissions && !b.snapshot().retransmissions);
+        now = a.snapshot().retransmit_deadline;
+    }
+}
+
+void persist_shrink()
+{
+    Big c;
+    establish(c);
+    CHECK(c.write(pattern(64)));
+    CHECK(seen(take(c, 101)).payload.size() == 64);
+    input(c, ack(iss + 1, 0), 102);
+    auto probe = seen(take(c, 1102));
+    CHECK(probe.payload.size() == 1 && probe.fields.sequence == iss + 1);
+    // The whole earlier flight can still be acknowledged.
+    input(c, ack(iss + 65, 0), 1103);
+    CHECK(!c.snapshot().send_buffered && !c.snapshot().flight);
+}
+
+void persist_deadlines()
+{
+    Big c;
+    establish(c, 0);
+    CHECK(c.write(pattern(2)) && !next(c, 101));
+    take(c, 1101);
+    for (usize i = 0; i < Big::max_retransmissions; ++i)
+    {
+        take(c, c.snapshot().retransmit_deadline);
+    }
+    const u64 due = c.snapshot().retransmit_deadline;
+    input(c, ack(iss + 1, 1), due - 1);
+    Packet failed;
+    auto plan = c.prepare(failed.bytes, due - 1);
+    CHECK(plan && plan.value() && c.complete_transmit(plan.value()->token, false, due - 1));
+    CHECK(!c.snapshot().retransmissions && c.tick(due));
+    CHECK(seen(take(c, due + 1)).payload.size() == 1);
+    CHECK(c.snapshot().retransmit_deadline == due + 1 + c.snapshot().rto_ms && !next(c, due + 2));
+
+    Big f;
+    establish(f, 0);
+    CHECK(f.shutdown_write() && !next(f, 101));
+    input(f, peer({0, 0, irs + 1, iss + 1, tcp_ack, 0}, pattern(1)), 1101);
+    auto reply = seen(take(f, 1101));
+    CHECK(reply.fields.sequence == iss + 1 && reply.fields.acknowledgment == irs + 2);
+    u64 now = 1101;
+    for (usize i = 0; i < 2 * Big::max_retransmissions; ++i)
+    {
+        auto probe = seen(take(f, now));
+        CHECK(probe.fields.sequence == iss && probe.fields.acknowledgment == irs + 2);
+        input(f, peer({0, 0, irs + 2, iss + 1, tcp_ack, 0}), now + 1);
+        CHECK(!f.snapshot().retransmissions && f.snapshot().state == State::established);
+        now = f.snapshot().retransmit_deadline;
+    }
+    for (usize i = 0; i <= Big::max_retransmissions; ++i)
+    {
+        auto probe = seen(take(f, now));
+        CHECK(probe.fields.sequence == iss && probe.fields.acknowledgment == irs + 2);
+        now = f.snapshot().retransmit_deadline;
+    }
+    CHECK(f.tick(now) && f.snapshot().failure == Failure::timed_out);
+}
+
 void fin_persist()
 {
     Big c;
@@ -474,8 +559,9 @@ void responsive_zero_window()
     input(c, ack(iss + 1, 1), now - 1);
     auto retry = seen(take(c, now - 1));
     CHECK(retry.fields.sequence == iss + 1 && retry.payload.size() == 1 && retry.payload[0] == data[0]);
-    input(c, ack(iss + 2), now);
-    CHECK(seen(take(c, now)).payload.size() == 2);
+    CHECK(c.tick(now) && !next(c, now));
+    input(c, ack(iss + 2), now + 1);
+    CHECK(seen(take(c, now + 1)).payload.size() == 2);
 
     Big silent;
     establish(silent, 0);
@@ -507,11 +593,11 @@ void zero_window_probe()
     auto probe = seen(take(c, 1150));
     CHECK(probe.payload.size() == 1 && probe.fields.sequence == iss + 1 + 2144 && probe.payload[0] == data[2144]);
     // An unanswered probe is retransmitted with backoff.
-    auto again = seen(take(c, 2150));
-    CHECK(again.fields.sequence == iss + 1 + 2144 && c.snapshot().rto_ms == 2000);
+    auto again = seen(take(c, 3150));
+    CHECK(again.fields.sequence == iss + 1 + 2144 && c.snapshot().retransmit_deadline == 7150);
     // The window reopens with the probe byte acknowledged.
-    input(c, ack(iss + 1 + 2145, 4096), 2200);
-    auto rest = burst(c, 2200, store);
+    input(c, ack(iss + 1 + 2145, 4096), 3200);
+    auto rest = burst(c, 3200, store);
     usize sent = 0;
     for (const auto& s : rest)
     {
@@ -960,6 +1046,9 @@ int main()
     fast_retransmit_and_recovery();
     timeout_goes_back();
     reassembly();
+    simultaneous_probes();
+    persist_shrink();
+    persist_deadlines();
     fin_persist();
     responsive_zero_window();
     zero_window_probe();

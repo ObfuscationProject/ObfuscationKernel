@@ -150,7 +150,7 @@ public:
             time_wait_deadline_,
             rto_,
             rtx_.retries,
-            rtx_.active,
+            rtx_.active && snd_max_ != snd_una_,
             eof_ || read_shutdown_,
             write_shutdown_,
             plan_.active,
@@ -796,21 +796,17 @@ private:
             wl2_ = f.acknowledgment;
             if (!peer_window_)
             {
-                // An accepted zero-window report answers the probe even at SND.UNA.
-                rtx_.retries = 0;
+                persist(PersistEvent::answer, now);
                 dupacks_ = 0;
             }
-            else if (!previous_window && rtx_.probe)
+            else
             {
-                // The window reopened without accepting the probe byte.
-                retransmit_head_ = true;
-                rtx_.probe = false;
+                persist(PersistEvent::room, now);
             }
         }
-        if (peer_window_)
+        if (!peer_window_ && sending() && snd_max_ != snd_una_)
         {
-            persist_deadline_ = 0;
-            persist_due_ = false;
+            persist(PersistEvent::blocked, now);
         }
         // RFC 5681 section 2: a duplicate ACK carries no data, SYN or FIN,
         // repeats SND.UNA with data outstanding and leaves the window alone.
@@ -865,7 +861,7 @@ public:
             if (limit < peer_mss_)
             {
                 peer_mss_ = limit;
-                retransmit_head_ = sending();
+                retransmit_head_ = sending() && rtx_.persist == Persist::off;
             }
             return true;
         }
@@ -907,7 +903,6 @@ public:
             pending_ack_ = true;
         }
         rtx_.due = rtx_.active && now >= rtx_.deadline;
-        persist_due_ = persist_deadline_ && now >= persist_deadline_;
         if (state_ == State::time_wait && now >= time_wait_deadline_)
         {
             state_ = State::closed;
@@ -970,7 +965,7 @@ public:
             next.fields.sequence = iss_;
             next.fields.flags = syn_flags;
         }
-        else if (rtx_.due)
+        else if (rtx_.due && rtx_.persist == Persist::off)
         {
             next.kind = Kind::retry;
             next.fields.sequence = snd_una_;
@@ -983,7 +978,7 @@ public:
                 return std::optional<PreparedPacket>{};
             }
         }
-        else if (retransmit_head_ && sending())
+        else if (retransmit_head_ && sending() && rtx_.persist == Persist::off)
         {
             next.kind = Kind::fast;
             next.fields.sequence = snd_una_;
@@ -1072,18 +1067,21 @@ public:
             reset_pending_ = false;
             return Status::success();
         }
+        if (sent.kind == Kind::probe)
+        {
+            // SND.MAX accepts an advancing ACK. Keep SND.NXT usable for replies.
+            if (sent.payload && snd_max_ == snd_una_)
+            {
+                snd_max_ = snd_una_ + 1;
+            }
+            persist(PersistEvent::submitted, now);
+            return Status::success();
+        }
         if (sent.fields.flags & tcp_ack)
         {
             advertised_ = sent.fields.window;
             pending_ack_ = false;
             ack_deadline_ = 0;
-        }
-        if (sent.kind == Kind::probe && !sent.payload)
-        {
-            persist_delay_ = min64(2 * persist_delay_, max_rto_ms);
-            persist_deadline_ = deadline(now, persist_delay_);
-            persist_due_ = false;
-            return Status::success();
         }
         if (sent.kind == Kind::ack)
         {
@@ -1154,9 +1152,6 @@ public:
             time(end, now);
         }
         arm(now);
-        rtx_.probe = sent.kind == Kind::probe;
-        persist_deadline_ = 0;
-        persist_due_ = false;
         if (sent.kind == Kind::fin && fresh)
         {
             state_ = state_ == State::close_wait ? State::last_ack : State::fin_wait_1;
@@ -1177,12 +1172,28 @@ private:
         probe
     };
 
+    enum class Persist : u8
+    {
+        off,
+        waiting,
+        unanswered
+    };
+    enum class PersistEvent : u8
+    {
+        blocked,
+        submitted,
+        answer,
+        room
+    };
+
     struct Timer
     {
         bool active{};
         u64 deadline{};
         u8 retries{};
-        bool due{}, probe{};
+        bool due{};
+        Persist persist{};
+        u64 interval{};
     };
 
     struct Plan
@@ -1316,6 +1327,47 @@ private:
         }
     }
 
+    // RFC 9293 3.8.6.1 and RFC 1122 4.2.2.17. Data and FIN share one timer.
+    void persist(PersistEvent event, u64 now)
+    {
+        // Columns: blocked, submitted (byte or FIN probe), answer, room.
+        static constexpr Persist next[][4] = {
+            {Persist::waiting, Persist::off, Persist::off, Persist::off},
+            {Persist::waiting, Persist::unanswered, Persist::waiting, Persist::off},
+            {Persist::unanswered, Persist::unanswered, Persist::waiting, Persist::off}
+        };
+        const auto previous = rtx_.persist;
+        const auto state = next[static_cast<usize>(previous)][static_cast<usize>(event)];
+        if (previous == Persist::off && state == Persist::waiting)
+        {
+            // A shrinking window can cover an earlier flight. Preserve SND.MAX.
+            snd_nxt_ = snd_una_;
+            rtt_timing_ = retransmit_head_ = false;
+            rtx_ = {true, deadline(now, rto_), 0, false, state, rto_};
+        }
+        else if (previous != Persist::off && state == Persist::off)
+        {
+            // Reopening retires the old deadline even if resubmission blocks.
+            rtx_ = {};
+        }
+        else if (event == PersistEvent::submitted)
+        {
+            // Silence uses the same terminal retry check in tick() as ordinary loss.
+            if (previous == Persist::unanswered)
+            {
+                ++rtx_.retries;
+            }
+            rtx_.interval = min64(2 * rtx_.interval, max_rto_ms);
+            rtx_.deadline = deadline(now, rtx_.interval);
+            rtx_.due = false;
+        }
+        else if (event == PersistEvent::answer)
+        {
+            rtx_.retries = 0;
+        }
+        rtx_.persist = state;
+    }
+
     void arm(u64 now)
     {
         if (!rtx_.active)
@@ -1362,14 +1414,13 @@ private:
         const bool fin_pending = !unsent && write_shutdown_ && snd_nxt_ == fin_sequence() && !fin_acknowledged_;
         if ((unsent || fin_pending) && !peer_window_ && !outstanding())
         {
-            // RFC 9293 section 3.8.6.1: probe a zero window at the RTO, backing off.
-            if (!persist_deadline_)
+            persist(PersistEvent::blocked, now);
+            // A probe can be rejected before its ACK field is processed.
+            if (rtx_.due && ack_deadline_)
             {
-                persist_delay_ = rto_;
-                persist_deadline_ = deadline(now, persist_delay_);
-                return false;
+                pending_ack_ = true;
             }
-            if (!persist_due_)
+            if (!rtx_.due || pending_ack_)
             {
                 return false;
             }
@@ -1771,7 +1822,6 @@ private:
         receive_consumed_ = 0;
         timed_.reset();
         ack_deadline_ = 0;
-        persist_due_ = false;
         orphaned_ = read_shutdown_ = false;
         state_ = State::closed;
         failure_ = Failure::none;
@@ -1787,7 +1837,7 @@ private:
         passive_ = pending_syn_ = pending_ack_ = reset_pending_ = eof_ = write_shutdown_ = rtt_known_ = syn_retried_ =
             false;
         challenge_seen_ = listener_armed_ = rtt_timing_ = recovery_ = retransmit_head_ = fin_acknowledged_ = false;
-        challenge_deadline_ = persist_deadline_ = rtt_sent_at_ = 0;
+        challenge_deadline_ = rtt_sent_at_ = 0;
         rtt_sequence_ = 0;
         dupacks_ = 0;
         ooo_count_ = 0;
@@ -1817,8 +1867,7 @@ private:
     std::optional<u64> timed_{};
     usize advertised_{};
     u64 receive_consumed_{};
-    u64 persist_deadline_{}, persist_delay_{}, rtt_sent_at_{}, ack_deadline_{};
-    bool persist_due_{};
+    u64 rtt_sent_at_{}, ack_deadline_{};
     bool read_shutdown_{}, orphaned_{};
     bool passive_{}, pending_syn_{}, pending_ack_{}, reset_pending_{}, eof_{}, write_shutdown_{}, rtt_known_{},
         syn_retried_{}, challenge_seen_{}, listener_armed_{};
