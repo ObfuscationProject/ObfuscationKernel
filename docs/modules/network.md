@@ -44,7 +44,10 @@ Layers:
   accepts on the addressed alias. An unbound client uses `127.0.0.1` and
   a free ephemeral port. UDP copies a datagram into the receive queue.
   TCP runs the ordinary handshake, data, reset and FIN state machines
-  through a bounded delivery loop. Neither path needs NIC credit.
+  through a bounded delivery loop. A read advertises newly available
+  window space. The socket call wakes waiters on changed endpoints before
+  it returns or sleeps, even when the CPU running the link poller is idle.
+  Neither path needs NIC credit.
 - UDP reserves the bound address and port within the socket family. A
   wildcard covers every address in that family even while connected.
   Distinct specific addresses can share a port. Delivery chooses the most
@@ -74,6 +77,15 @@ Layers:
   allocating an endpoint. Explicit bindings survive. Shutdown validates the
   state and directions together. During a handshake it returns `ENOTCONN`
   and leaves both directions open.
+- TCP `SHUT_RD` wakes readers and returns EOF on an empty queue. The owner
+  can still read queued bytes and later arrivals. `SHUT_WR` sends FIN after
+  queued output and leaves reads open. Last close with unread data queues
+  a reset immediately. Otherwise the connection finishes sending, but new
+  peer data triggers a reset. After the peer consumes the pending reset
+  error, further writes fail with EPIPE.
+- An orphan can wait 60 seconds in FIN-WAIT-2 from the later of last close
+  and acknowledgment of its FIN. A full table can reuse an unpinned orphan
+  in this state. Live half-closed connections keep their slots.
 - TCP has 192 stream slots, 160 connection slots, 32 listeners and up to
   64 queued children per listener. An effective UID can hold 128 streams,
   128 connections and 16 listeners. The process descriptor limit remains

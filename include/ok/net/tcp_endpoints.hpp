@@ -617,21 +617,18 @@ public:
     usize take_changed(Visit&& visit)
     {
         usize count = 0;
-        for (usize i = 0; i < Connections; ++i)
+        for (usize word = 0; word < changes_.size(); ++word)
         {
-            if (connections_[i].changed)
+            u32 pending = changes_[word];
+            for (usize bit = 0; pending; ++bit, pending >>= 1)
             {
-                connections_[i].changed = false;
-                visit(connection_handle(i));
-                ++count;
-            }
-        }
-        for (usize i = 0; i < Listeners; ++i)
-        {
-            if (listeners_[i].changed)
-            {
-                listeners_[i].changed = false;
-                visit(listener_handle(i));
+                if (!(pending & 1u))
+                {
+                    continue;
+                }
+                const usize index = word * 32 + bit;
+                changes_[word] &= ~(u32{1} << bit);
+                visit(index < Connections ? connection_handle(index) : listener_handle(index - Connections));
                 ++count;
             }
         }
@@ -643,11 +640,7 @@ public:
     // its channel is still owed (spec 4.10).
     [[nodiscard]] bool changed_index(usize index) const
     {
-        if (index < Connections)
-        {
-            return connections_[index].changed;
-        }
-        return index - Connections < Listeners && listeners_[index - Connections].changed;
+        return index < Connections + Listeners && (changes_[index / 32] & (u32{1} << (index % 32)));
     }
 
     [[nodiscard]] Result<Readiness> readiness(Handle handle) const
@@ -1068,7 +1061,8 @@ public:
         std::array<std::byte, packet_capacity> packet{};
         for (usize n = 0; n < 32; ++n)
         {
-            auto next = prepare(packet, now, true);
+            // Every packet in this pass shares one clock sample.
+            auto next = prepare_packet(packet, now, true, n == 0);
             if (!next)
             {
                 return next.status();
@@ -1090,11 +1084,16 @@ public:
             }
             if (delivered.value().matched)
             {
+                // The final ACK may have just retired the peer of a local TIME_WAIT.
+                if (connections_[sent.ticket.slot].closing)
+                {
+                    settle(sent.ticket.slot, now);
+                }
                 continue;
             }
 
-            // A closed port answers SYN with RST+ACK. A full backlog
-            // matched its listener and follows ordinary retransmission.
+            // The orphan may already have expired or yielded its slot.
+            // A full backlog matched its listener and still retransmits.
             auto ip = wire::ipv4(bytes);
             if (!ip)
             {
@@ -1106,12 +1105,25 @@ public:
                 return segment.status();
             }
             const auto fields = segment.value().fields;
-            if (!(fields.flags & tcp_syn) || (fields.flags & (tcp_rst | tcp_ack)))
+            if (fields.flags & tcp_rst)
             {
                 continue;
             }
-            const TcpFields
-                reset{fields.destination_port, fields.source_port, 0, fields.sequence + 1, tcp_rst | tcp_ack};
+            TcpFields reset{fields.destination_port, fields.source_port};
+            if ((fields.flags & tcp_ack) && !segment.value().payload.empty())
+            {
+                reset.sequence = fields.acknowledgment;
+                reset.flags = tcp_rst;
+            }
+            else if ((fields.flags & (tcp_syn | tcp_ack)) == tcp_syn)
+            {
+                reset.acknowledgment = fields.sequence + 1;
+                reset.flags = tcp_rst | tcp_ack;
+            }
+            else
+            {
+                continue;
+            }
             auto reply = wire::build_tcp(packet, ip.value().destination, ip.value().source, 0, 64, reset, {}, {});
             if (!reply)
             {
@@ -1127,6 +1139,17 @@ public:
     }
 
     Result<std::optional<EndpointPacket>> prepare(std::span<std::byte> output, u64 now, std::optional<bool> local = {})
+    {
+        return prepare_packet(output, now, local, true);
+    }
+
+private:
+    Result<std::optional<EndpointPacket>> prepare_packet(
+        std::span<std::byte> output,
+        u64 now,
+        std::optional<bool> local,
+        bool advance_timers
+    )
     {
         if (auto s = command_time(now); !s)
         {
@@ -1145,10 +1168,12 @@ public:
             static_cast<void>(retire());
             return Status::overflow("TCP endpoint transmit serial exhausted");
         }
-        auto timed = tick(now);
-        if (!timed)
+        if (advance_timers)
         {
-            return timed;
+            if (auto status = tick(now); !status)
+            {
+                return status;
+            }
         }
         for (usize checked = 0; checked < Connections; ++checked)
         {
@@ -1181,6 +1206,7 @@ public:
         return std::optional<EndpointPacket>{};
     }
 
+public:
     Status complete(TransmitTicket ticket, bool accepted, u64 now)
     {
         if (callback_)
@@ -1235,7 +1261,7 @@ public:
         {
             owner.used = false;
             owner.references = 0;
-            owner.changed = true;
+            mark_changed(Connections + static_cast<usize>(&owner - listeners_.data()));
         }
         for (auto& slot : connections_)
         {
@@ -1244,7 +1270,7 @@ public:
                 slot.terminal = true;
                 slot.parent = false;
                 slot.queue_order = 0;
-                slot.changed = true;
+                mark_changed(static_cast<usize>(&slot - connections_.data()));
                 static_cast<void>(slot.core->abort());
                 if (!slot.references)
                 {
@@ -1264,7 +1290,7 @@ private:
         u64 accept_operation{}, accept_queue_order{};
         u32 references{};
         usize parent_slot{};
-        bool used{}, exhausted{}, terminal{}, parent{}, closing{}, abort_pending{}, changed{};
+        bool used{}, exhausted{}, terminal{}, parent{}, closing{}, abort_pending{};
     };
 
     struct ListenerSlot
@@ -1273,7 +1299,7 @@ private:
         u64 generation{}, sequence{};
         usize backlog{}, accept_holds{};
         u32 references{}, uid{};
-        bool used{}, exhausted{}, terminal{}, changed{};
+        bool used{}, exhausted{}, terminal{};
     };
 
     static Status stale()
@@ -1406,6 +1432,13 @@ private:
         }
         auto& slot = connections_[index];
         slot.uid = uid;
+        // Defer eviction until a passive open has its ISS. Reuse the
+        // orphan's storage so pressure cannot force a second allocation.
+        if (slot.used)
+        {
+            reclaim(slot, true);
+            return {};
+        }
         if (index < Inline)
         {
             slot.core = &inline_cores_[index];
@@ -1445,25 +1478,31 @@ private:
         {
             owned += slot.used && slot.uid == uid;
         }
-        if (owned >= user_connections)
-        {
-            return Status::no_memory("TCP connection quota reached");
-        }
+        const bool quota = owned >= user_connections;
+        usize oldest = Connections;
         for (usize i = 0; i < Connections; ++i)
         {
             auto& slot = connections_[i];
-            if (slot.used || slot.exhausted)
+            if (slot.exhausted || slot.generation == limits_.generation_max)
             {
                 continue;
             }
-            if (slot.generation == limits_.generation_max)
+            if (!slot.used && !quota)
             {
-                slot.exhausted = true;
-                continue;
+                return i;
             }
-            return i;
+            if (slot.used && slot.closing && !slot.accept_operation && !selected(i) && (!quota || slot.uid == uid)
+                && slot.core->snapshot().state == State::fin_wait_2
+                && (oldest == Connections || slot.retire_deadline < connections_[oldest].retire_deadline))
+            {
+                oldest = i;
+            }
         }
-        return Status::no_memory("TCP connection pool is exhausted");
+        if (oldest != Connections)
+        {
+            return oldest;
+        }
+        return Status::no_memory(quota ? "TCP connection quota reached" : "TCP connection pool is exhausted");
     }
 
     void allocate(ConnectionSlot& slot)
@@ -1501,9 +1540,14 @@ private:
         return count;
     }
 
+    void mark_changed(usize index)
+    {
+        changes_[index / 32] |= u32{1} << (index % 32);
+    }
+
     void bump(ConnectionSlot& slot)
     {
-        slot.changed = true;
+        mark_changed(static_cast<usize>(&slot - connections_.data()));
         if (slot.terminal)
         {
             return;
@@ -1521,7 +1565,7 @@ private:
 
     void bump(ListenerSlot& slot)
     {
-        slot.changed = true;
+        mark_changed(Connections + static_cast<usize>(&slot - listeners_.data()));
         if (!slot.terminal)
         {
             if (slot.sequence == limits_.readiness_max)
@@ -1542,7 +1586,7 @@ private:
         {
             slot.terminal = true;
             slot.abort_pending = true;
-            slot.changed = true;
+            mark_changed(i);
             settle(i, now_);
             return false;
         }
@@ -1569,9 +1613,9 @@ private:
                || a.receive_next != b.receive_next;
     }
 
-    void reclaim(ConnectionSlot& slot)
+    void reclaim(ConnectionSlot& slot, bool reuse = false)
     {
-        slot.changed = true;
+        mark_changed(static_cast<usize>(&slot - connections_.data()));
         // Protocol retirement can consume the queue edge while a copied accept
         // still owns its exact generation. Only cancellation retires that hold.
         if (slot.accept_operation)
@@ -1590,7 +1634,10 @@ private:
         {
             --local_count_;
         }
-        release_core(slot);
+        if (!reuse)
+        {
+            release_core(slot);
+        }
         slot.used = false;
         slot.references = 0;
         slot.parent = false;
@@ -1675,9 +1722,9 @@ private:
         {
             return;
         }
-        if ((now >= slot.retire_deadline && snapshot.state != State::time_wait) || snapshot.state == State::closed
-            || snapshot.state == State::listen || snapshot.state == State::syn_sent
-            || snapshot.state == State::syn_received)
+        if ((now >= slot.retire_deadline && snapshot.state != State::time_wait)
+            || (snapshot.state == State::closed && !slot.core->reset_pending()) || snapshot.state == State::listen
+            || snapshot.state == State::syn_sent || snapshot.state == State::syn_received)
         {
             reclaim(slot);
             return;
@@ -1694,18 +1741,9 @@ private:
                 return;
             }
         }
-        if (!snapshot.write_shutdown && (snapshot.state == State::established || snapshot.state == State::close_wait))
+        if (snapshot.state != State::time_wait && !slot.core->orphan(now))
         {
-            static_cast<void>(slot.core->shutdown_write());
-        }
-        // Discard application-unowned receive bytes to avoid flow-control
-        // deadlock while the peer completes its orderly close.
-        while (slot.core->snapshot().receive_buffered)
-        {
-            if (!slot.core->read(discarded_))
-            {
-                break;
-            }
+            reclaim(slot);
         }
     }
 
@@ -1718,8 +1756,8 @@ private:
     memory::ChargeAccount charge_{Connections * ((sizeof(Core) + 4095) / 4096) * 4096};
     std::array<ConnectionSlot, Connections> connections_{};
     std::array<ListenerSlot, Listeners> listeners_{};
-    // Executor-owned scratch scales with configured storage, never call stack.
-    std::array<std::byte, (ReceiveBytes < 1024 ? ReceiveBytes : 1024)> discarded_{};
+    // Socket calls and the poller share the same coalesced readiness edges.
+    std::array<u32, (Connections + Listeners + 31) / 32> changes_{};
     u64 now_{}, transmit_serial_{}, accept_serial_{}, accept_operation_serial_{};
     usize round_robin_{}, local_count_{};
     TransmitTicket ticket_{};

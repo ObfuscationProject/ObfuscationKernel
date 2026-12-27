@@ -245,6 +245,15 @@ also honours the receive timeout.
 - Read and write shutdown are independent. TCP validates both directions
   before committing SHUT_RDWR in one readiness change. A pending handshake
   or closed connection gives ENOTCONN and preserves any pending error.
+  SHUT_RD makes an empty read return EOF while leaving queued and newly
+  arriving data readable. SHUT_WR keeps the receive side open.
+- Last release with unread bytes queues RST. Otherwise the orphan sends
+  its queued bytes and FIN, and resets on new payload. The reset uses the
+  ordinary transmit ticket and survives a refused submission. The slot
+  retires on accepted submission. FIN-WAIT-2 expires after 60 seconds
+  without an owner. Under table pressure the oldest eligible orphan in
+  FIN-WAIT-2 can yield its slot. At the UID limit only an orphan charged
+  to that UID can do so.
   Local TIME_WAIT can retire when the peer has closed or also entered
   TIME_WAIT, since no local packets remain in flight. Ethernet connections
   retain ordinary TIME_WAIT.
@@ -278,6 +287,12 @@ also honours the receive timeout.
   and endpoint. Each payload copy uses the current address space. A closed
   or replaced descriptor ends a parked call with EBADF or its partial count.
   Another descriptor for the same open file remains usable.
+- Local delivery can make the peer ready during the caller's own socket
+  operation. In particular a read sends a window update, allowing queued
+  data and its ACK to free space for a blocked writer. The caller drains
+  the changed-slot bits through the same channel wakes as the link poller
+  before sleeping or returning. The scheduler still handles Linux wait
+  deadlines.
 - TCP sends use the send timeout. TCP receives, accept and UDP recvfrom
   use the receive timeout. One deadline covers retries. Expiry gives EAGAIN
   and a caught handler gives EINTR, with SA_RESTART available only without
@@ -555,12 +570,17 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   and reclamation, UID limits, bind rollback, late interface
   activation, UDP poll wakeup without transmit credit and blocking connect
   with a full send buffer, timeout and deadline saturation.
-  `native_udp_connected_tests` covers UDP reservations and delivery order.
   It also checks the eight Linux stream calls across wakes, receive and
-  send deadlines, peeking, reset ordering,
-  accept, descriptor reuse and UDP receive expiry. `native_poll_signal_tests`
-  models competing acceptors, thread retirement, cleanup at exec, caught
-  signals, restart, partial progress, SIGPIPE and its suppression.
+  send deadlines, peeking, reset ordering, accept, descriptor reuse and
+  UDP receive expiry. The two-process model checks TCP listener, data and
+  write-space wakes without a network pass. Last-close checks cover
+  ECONNRESET, EPIPE, pending SIGPIPE and MSG_NOSIGNAL.
+  `tcp_endpoints_tests` checks reset submission and retry, FIN-WAIT-2
+  timeout and slot pressure with packet and clock models.
+  `native_udp_connected_tests` covers UDP reservations and delivery order.
+  `native_poll_signal_tests` models competing acceptors, thread retirement,
+  cleanup at exec, caught signals, restart, partial progress, SIGPIPE and
+  its suppression.
   `tcp_socketcall_tests` imports message layouts for ten profiles.
   `linux_udp_receive_ownership_tests` and
   `linux_udp_restart_runtime_tests` check close and timed interruption.

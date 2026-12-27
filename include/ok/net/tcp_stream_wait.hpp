@@ -278,10 +278,9 @@ public:
         return status_;
     }
 
-    // `source` is credited to waiters whose stream became readable, writable or
-    // connected, which only received segments do; other completions are
-    // thread wakes (timeouts are timer wakes).
-    Status poll(sched::WakeSource source = sched::WakeSource::thread)
+    // Socket calls can deliver local segments while the link poller sleeps.
+    // Publish their readiness edges before the caller can park.
+    Status notify_changed(sched::WakeSource source = sched::WakeSource::thread)
     {
         if (!status_)
         {
@@ -290,7 +289,6 @@ public:
         service_.endpoints().take_changed(
             [&](tcp::Handle handle)
             {
-                // The TCP wake site of poll (spec 4.3).
                 scheduler_.wake_waiters(sched::ThreadWaitReason::tcp_stream, poll_channel_key(handle), source);
                 queue(handle).notify(
                     [&](sched::WaitTicket ticket)
@@ -309,6 +307,15 @@ public:
                 );
             }
         );
+        return status_;
+    }
+
+    Status poll(sched::WakeSource source = sched::WakeSource::thread)
+    {
+        if (auto status = notify_changed(source); !status)
+        {
+            return status;
+        }
         for (auto& record : waits_)
         {
             if (record.used && record.completion == sched::WaitCompletion::none)

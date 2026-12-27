@@ -3607,6 +3607,11 @@ private:
             return io.done;
         };
         auto result = move();
+        // Coalesce all copy chunks and their loopback ACKs into one wake per slot.
+        if (auto status = kernel.native_tcp_waits().notify_changed(); !status)
+        {
+            return status;
+        }
         if (!access.live())
         {
             return Status::denied("TCP transfer lost its captured image");
@@ -4323,6 +4328,10 @@ private:
             }
             return usize{0};
         }();
+        if (auto status = kernel.native_tcp_waits().notify_changed(); !status)
+        {
+            return status;
+        }
         if (!access.live())
         {
             return Status::denied("TCP operation lost captured image/original descriptor before publication");

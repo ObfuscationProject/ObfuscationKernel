@@ -121,7 +121,7 @@ class Connection final
     static_assert(SegmentCapacity > 0 && SegmentCapacity <= 1460);
 
 public:
-    static constexpr u64 msl_ms = 120000, max_rto_ms = 60000;
+    static constexpr u64 msl_ms = 120000, max_rto_ms = 60000, fin_timeout_ms = 60000;
     static constexpr u8 max_retransmissions = 8, fast_retransmit_threshold = 3;
     static constexpr usize max_out_of_order = 4;
     // Constant-initializable: every open path starts from reset_fields().
@@ -197,7 +197,7 @@ public:
     // be exposed to an untrusted network with a predictable sequence source.
     Status active_open(Endpoint local, Endpoint peer, u32 iss, u64 now)
     {
-        if (plan_.active || state_ != State::closed || rx_size_)
+        if (plan_.active || state_ != State::closed || rx_size_ || reset_pending_)
         {
             return Status::busy("TCP control block is in use");
         }
@@ -221,7 +221,7 @@ public:
 
     Status passive_open(Endpoint local, u32 iss, u64 now)
     {
-        if (plan_.active || state_ != State::closed || rx_size_)
+        if (plan_.active || state_ != State::closed || rx_size_ || reset_pending_)
         {
             return Status::busy("TCP control block is in use");
         }
@@ -380,6 +380,44 @@ public:
     Status shutdown_write()
     {
         return shutdown(false, true);
+    }
+
+    // Only last close abandons the receive queue. SHUT_RD still allows
+    // reads of queued data, including bytes received after shutdown.
+    Status orphan(u64 now)
+    {
+        if (plan_.active)
+        {
+            return Status::busy("complete prepared TCP packet before close");
+        }
+        if (now < last_now_)
+        {
+            return Status::invalid_argument("TCP clock moved backward");
+        }
+        if (orphaned_)
+        {
+            return {};
+        }
+        if (auto status = shutdown_write(); !status)
+        {
+            return status;
+        }
+        last_now_ = now;
+        orphaned_ = true;
+        if (rx_size_ || out_of_order())
+        {
+            reset_orphan(snd_nxt_);
+        }
+        else if (state_ == State::fin_wait_2)
+        {
+            fin_wait_deadline_ = deadline(now, fin_timeout_ms);
+        }
+        return {};
+    }
+
+    [[nodiscard]] bool reset_pending() const
+    {
+        return reset_pending_;
     }
 
     Status shutdown(bool read, bool write)
@@ -625,6 +663,13 @@ private:
         {
             return challenge(now);
         }
+        // Retransmitted bytes below RCV.NXT and a FIN alone are harmless.
+        if (orphaned_ && state_ != State::time_wait && !seg.payload.empty()
+            && after(f.sequence + static_cast<u32>(seg.payload.size()), rcv_nxt_))
+        {
+            reset_orphan(f.acknowledgment);
+            return Ingress::reset;
+        }
         const u32 previous_una = snd_una_;
         const u16 previous_window = peer_window_;
         if (state_ == State::syn_received)
@@ -761,7 +806,7 @@ public:
                 terminate(soft_error_ != Failure::none ? soft_error_ : Failure::timed_out);
             }
         }
-        if (state_ == State::fin_wait_2 && now >= fin_wait_deadline_)
+        if (state_ == State::fin_wait_2 && orphaned_ && now >= fin_wait_deadline_)
         {
             terminate(Failure::timed_out);
         }
@@ -1236,6 +1281,13 @@ private:
         reset_seq_ = seq;
     }
 
+    void reset_orphan(u32 sequence)
+    {
+        rx_size_ = 0;
+        terminate(Failure::aborted);
+        queue_reset(peer_, sequence);
+    }
+
     [[nodiscard]] usize local_mss() const
     {
         return local_.address.v6() ? min(SegmentCapacity, 1440) : SegmentCapacity;
@@ -1373,7 +1425,7 @@ private:
             if (state_ == State::fin_wait_1)
             {
                 state_ = State::fin_wait_2;
-                fin_wait_deadline_ = deadline(now, 2 * msl_ms);
+                fin_wait_deadline_ = deadline(now, fin_timeout_ms);
             }
             else if (state_ == State::closing)
             {
@@ -1558,7 +1610,7 @@ private:
 
     void reset_fields()
     {
-        read_shutdown_ = false;
+        orphaned_ = read_shutdown_ = false;
         state_ = State::closed;
         failure_ = Failure::none;
         peer_ = {};
@@ -1601,7 +1653,7 @@ private:
     u64 rto_{1000}, srtt8_{}, variance4_{}, last_now_{}, next_token_{}, time_wait_deadline_{}, fin_wait_deadline_{},
         challenge_deadline_{};
     u64 persist_deadline_{}, rtt_sent_at_{};
-    bool read_shutdown_{};
+    bool read_shutdown_{}, orphaned_{};
     bool passive_{}, pending_syn_{}, pending_ack_{}, reset_pending_{}, eof_{}, write_shutdown_{}, rtt_known_{},
         syn_retried_{}, challenge_seen_{}, listener_armed_{};
     bool rtt_timing_{}, recovery_{}, retransmit_head_{}, fin_acknowledged_{};

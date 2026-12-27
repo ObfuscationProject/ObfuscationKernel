@@ -1,4 +1,5 @@
 // Real configured runtime/origin/OFD dispatch with explicit hosted trap and NIC models.
+#define OK_NATIVE_SIGNAL_RUNTIME 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_NATIVE_MODEL_MEMORY_BYTES 65536
 #include "native_udp_receive_model.hpp"
@@ -183,6 +184,8 @@ Group create(Kernel& kernel, bool linux)
     process->resources().native_space = {0x100000 + made.value() * 4096, static_cast<u32>(made.value() % 16), 1};
     auto& thread = process->leader();
     CHECK(native::prepare_native_thread(thread));
+    // Keep SIGPIPE pending so the model can check both errno and delivery.
+    thread.native_signal_mask.set(13);
     thread.native_active = true;
     CHECK(kernel.scheduler().set_runnable(made.value()));
     CHECK(kernel.scheduler().activate_thread(made.value(), made.value()));
@@ -1570,17 +1573,29 @@ void local_sockets(Kernel& kernel, bool separate)
         invoke(kernel, server, 7, {hw::user_begin + 896, 1, ~uptr{0}}, true);
         expect(poll_wait(server.pid));
     };
-    auto resume_server = [&]
+    auto resume_server = [&](bool udp, uptr result = 1)
     {
         auto* thread = kernel.scheduler().find_thread(server.pid, server.pid);
         kernel.scheduler().find_thread(client.pid, client.pid)->native_active = false;
-        CHECK(kernel.poll_network());
+        if (udp)
+        {
+            CHECK(kernel.poll_network());
+        }
+        else
+        {
+            // A TCP socket call must wake the channel before the next network pass.
+            expect(thread->wait_registration.completion() == sched::WaitCompletion::ready);
+        }
         mock::entry_trap = {hw::TrapKind::timer};
         for (usize i = 0; i < 4 && thread->syscall_pending; ++i)
         {
             static_cast<void>(native::step(kernel));
         }
-        expect(!thread->syscall_pending && !poll_wait(server.pid) && thread->native_frame.registers[14] == 1);
+        expect(!thread->syscall_pending && !poll_wait(server.pid) && thread->native_frame.registers[14] == result);
+        if (result != 1)
+        {
+            return;
+        }
         ok_pollfd watch{};
         std::memcpy(&watch, mock::memory.data() + 896, sizeof(watch));
         expect(watch.revents == OK_POLLIN);
@@ -1619,7 +1634,7 @@ void local_sockets(Kernel& kernel, bool separate)
         expect(invoke(kernel, client, 42, {fd, address_pointer, 16}) == (nonblocking ? -115 : 0));
         if (nonblocking)
         {
-            resume_server();
+            resume_server(false);
             check_epoll(fd, OK_POLLOUT);
         }
         expect(poll_now(kernel, client, fd, OK_POLLOUT) == OK_POLLOUT);
@@ -1643,7 +1658,7 @@ void local_sockets(Kernel& kernel, bool separate)
         expect(invoke(kernel, client, 44, {fd, payload_pointer, 1, 0, 0, 0}) == 1);
         if (separate)
         {
-            resume_server();
+            resume_server(udp);
         }
         expect(poll_now(kernel, server, child, OK_POLLIN) == OK_POLLIN);
         mock::memory[128] = {};
@@ -1652,6 +1667,20 @@ void local_sockets(Kernel& kernel, bool separate)
         );
         if (!udp)
         {
+            if (separate)
+            {
+                constexpr uptr input = hw::user_begin + 4096;
+                constexpr usize window = 16384, chunk = 4096, total = 2 * window + chunk;
+                invoke(kernel, server, 1, {child, input, total}, true);
+                CHECK(poll_wait(server.pid)->transfer.done == 2 * window);
+                expect(tcp_poll_links(kernel, server, child) == 1);
+                expect(invoke(kernel, client, 0, {fd, input, chunk}) == chunk);
+                resume_server(false, total);
+                for (usize i = chunk; i < total; i += chunk)
+                {
+                    expect(invoke(kernel, client, 0, {fd, input, chunk}) == chunk);
+                }
+            }
             close(server, listener);
             const auto first = separate ? server : client, second = separate ? client : server;
             const auto writer = separate ? child : fd, reader = separate ? fd : child;
@@ -1904,6 +1933,34 @@ void blocking_streams(Kernel& kernel)
     resume(0);
     expect(invoke(kernel, group, 3, {dup}) == 0);
     expect(invoke(kernel, group, 3, {client}) == 0);
+    for (bool unread : {false, true})
+    {
+        const auto writer = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));
+        address({127, 0, 0, 1}, 7203);
+        expect(invoke(kernel, group, 42, {writer, address_pointer, 16}) == 0);
+        const auto reader = static_cast<uptr>(invoke(kernel, group, 43, {listener}));
+        expect(invoke(kernel, group, 48, {reader, 0}) == 0);
+        expect(invoke(kernel, group, 0, {reader, payload_pointer, 1}) == 0);
+        expect(invoke(kernel, group, 1, {writer, input, 1}) == 1);
+        if (!unread)
+        {
+            expect(invoke(kernel, group, 0, {reader, payload_pointer, 1}) == 1);
+        }
+        expect(invoke(kernel, group, 3, {reader}) == 0);
+        if (!unread)
+        {
+            expect(invoke(kernel, group, 1, {writer, input, 1}) == 1);
+        }
+        expect(invoke(kernel, group, 1, {writer, input, 1}) == -104);
+        expect(invoke(kernel, group, 44, {writer, input, 1, OK_MSG_NOSIGNAL}) == -32);
+        if (unread)
+        {
+            expect(!native::private_signal_queue(thread)->pending_mask().contains(13));
+            expect(invoke(kernel, group, 1, {writer, input, 1}) == -32);
+            expect(native::private_signal_queue(thread)->pending_mask().contains(13));
+        }
+        expect(invoke(kernel, group, 3, {writer}) == 0);
+    }
     // A valid in-window reset follows data already accepted by the receiver.
     for (u16 port : {7210, 7211})
     {
