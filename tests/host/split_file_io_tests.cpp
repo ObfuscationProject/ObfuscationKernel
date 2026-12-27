@@ -1021,6 +1021,7 @@ struct Disk final
     fs::Ext4DurableReport observed{};
     usize submits{}, barriers{}, fail_at{};
     usize reads{};
+    u64 read_cost{};
     usize delay{1}, remaining{}, fail_submit{};
     bool active{}, refuse_writes{}, fail_journal{}, fail_inode{}, failed_read{}, fail_after_write{};
     u64 inode_sector{~u64{0}};
@@ -1044,6 +1045,7 @@ struct Disk final
     {
         CHECK(!active && first * 512 + out.size() <= image.size());
         ++reads;
+        mock::now += read_cost;
         const auto* data = image.data() + first * 512;
         if (fail_inode && inode_sector == ~u64{0})
         {
@@ -1148,7 +1150,7 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
         parked,
         retry,
         positioned,
-        joined_prefix,
+        joined,
         failed,
         prefix,
         late,
@@ -1163,7 +1165,7 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
           Case::parked,
           Case::retry,
           Case::positioned,
-          Case::joined_prefix,
+          Case::joined,
           Case::failed,
           Case::prefix,
           Case::late,
@@ -1228,7 +1230,7 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
             CHECK(disk.active == (scenario != Case::at_arm));
             CHECK(t.wait_registration.active() == disk.active);
             fs::SyncTicket other{};
-            if (scenario == Case::joined_prefix)
+            if (scenario == Case::joined)
             {
                 // A helper completes page one and starts another checkpoint before page two.
                 CHECK(node->sync());
@@ -1289,7 +1291,7 @@ void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memor
                 CHECK(native::step(kernel));
             }
             const bool one = killed || late || scenario == Case::stopped || scenario == Case::prefix;
-            const auto expected = one || scenario == Case::joined_prefix ? page : 2 * page;
+            const auto expected = one ? page : 2 * page;
             const bool failed = scenario == Case::failed;
             CHECK(!disk.active && !io::owners && !io::polling && !request.caller.tid);
             CHECK(!other.mount || other.poll());
@@ -1448,6 +1450,57 @@ void competing_calls(Kernel& kernel, const std::vector<std::byte>& image, memory
         release(kernel, pid);
     }
     std::puts("PASS competing writers, descriptor replacement, truncate and joining fsync (hosted)");
+}
+
+// A commit that starts between two chunks delays a read. It is not the end of the file.
+void joined_read(Kernel& kernel, const std::vector<std::byte>& image)
+{
+    auto& s = kernel.scheduler();
+    Disk disk(image);
+    auto volume = std::make_unique<fs::Ext4FileSystem>();
+    CHECK(volume->mount(disk, fs::Ext4MountOptions{.submission = &disk}));
+    CHECK(volume->root()->create("read", fs::NodeType::regular));
+    auto* node = volume->root()->lookup("read");
+    std::memset(user(input), 'R', 3 * page);
+    CHECK(node && node->write(0, {user(input), 3 * page}) && node->sync());
+    const auto pid = create(kernel);
+    auto& p = *s.find(pid);
+    auto& t = p.leader();
+    static_cast<void>(peer(kernel, pid));
+    const auto id = s.allocate_description({.readable = true, .node = node});
+    CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+    const std::array<native::PipeVector, 3> vectors{{{output, 9}, {output + 9, page}, {output + page + 9, page - 9}}};
+    for (const bool vectored : {false, true})
+    {
+        std::memset(user(output), 0, 2 * page);
+        std::memcpy(user(info_address), vectors.data(), sizeof(vectors));
+        s.open_description(id.value())->offset = 0;
+        activate(kernel, pid, pid);
+        s.settle_wait_links(0);
+        disk.read_cost = 2'000'000;
+        t.syscall_pending = true;
+        bool complete = true;
+        const auto number = vectored ? N::readv : N::read;
+        const uptr address = vectored ? info_address : output, count = vectored ? 3 : 2 * page;
+        CHECK(native::dispatch(kernel, pid, {static_cast<uptr>(number), {4, address, count}}, complete) == 0);
+        CHECK(!complete && kernel.posix().activate(0));
+        disk.read_cost = 0;
+        auto& request = io::requests[p.thread_index(t)];
+        CHECK(request.progress.done == page && !request.sync.mount);
+        fs::SyncTicket other{};
+        {
+            const fs::SyncScope scope(node, other);
+            CHECK(!node->sync() && other.waiting);
+        }
+        for (usize turn = 0; t.syscall_pending && turn < 64; ++turn)
+        {
+            CHECK(native::step(kernel));
+        }
+        CHECK(!t.syscall_pending && t.native_frame.registers[14] == 2 * page);
+        CHECK(!std::memcmp(user(output), user(input), 2 * page));
+        CHECK(s.open_description(id.value())->offset == 2 * page && other.poll(true) && !io::owners);
+    }
+    release(kernel, pid);
 }
 
 void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, memory::MemoryManager& memory)
@@ -1884,6 +1937,7 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
     }
     automatic_writes(kernel, image, memory);
     competing_calls(kernel, image, memory);
+    joined_read(kernel, image);
     stopped_truncation(kernel, image, memory);
     deferred_cleanup(image, memory);
     checkpoint_helpers(image, memory);

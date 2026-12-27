@@ -219,8 +219,8 @@ pending checkpoint before staging more input. A successful checkpoint
 advances the saved prefix and any sequential offset exactly once, even
 if another checkpoint fails before the caller resumes or exits. Failure
 of the pending chunk returns the earlier prefix or EIO. A call that joined another
-checkpoint returns any completed prefix or retries its first chunk after
-that generation.
+checkpoint keeps its claims and goes on with the refused chunk after that
+generation. Another caller's commit never shortens a read or a write.
 An arriving fsync then runs its own synchronization. Captured sync calls
 participate in stop admission without claiming a file position or excluding
 writers. A stop waits for an active checkpoint to finish even on a mount
