@@ -503,7 +503,10 @@ never queued, stolen or marked, and an entry queued before the stop is
 discarded when popped ([terminal contract](tty.md#93-stop-and-continue--landed-s2-overlay-s3-generation)).
 The entry stack pool keeps one active
 lease per CPU; the scheduler's no-argument current thread and activation act
-for the calling CPU. With more than one CPU started the interrupt report ends
+for the calling CPU. Activation verifies the cached stack top against the
+lease under the pool lock. Activation and deactivation each check both full
+4 KiB canaries in 64-bit chunks, once before and once after user execution.
+With more than one CPU started the interrupt report ends
 with `OK_SMP_CPUS scope=hardware online=N cpuK=<user entries>:<local
 ticks>:<IPIs received>:<IPIs sent>:<shootdowns waited for>`, where N and the
 listed CPUs are the ones bring-up started.

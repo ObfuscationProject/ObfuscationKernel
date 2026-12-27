@@ -3297,13 +3297,14 @@ bool step(Kernel& kernel)
         // User code runs without the lock (enter_unlocked releases a lock the
         // caller holds, the smp_unlocked=n arm).
         lock.release();
-        if (auto status = validate_entry_stack(entry_stacks, *running); !status)
+        if (running->owner != chosen.pid || running->tid != chosen.tid)
         {
-            runtime_failure = status;
+            runtime_failure = Status::denied("entry stack owner disagrees with selected thread");
             started = false;
             return false;
         }
-        auto active = entry_stacks.activate_entry(running->entry_stack, {chosen.pid, chosen.tid}, cpu);
+        auto active =
+            entry_stacks.activate_entry(running->entry_stack, {chosen.pid, chosen.tid}, cpu, running->kernel_stack_top);
         if (!active)
         {
             runtime_failure = active.status();
