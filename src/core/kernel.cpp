@@ -1,5 +1,6 @@
 #include "ok/core/kernel.hpp"
 
+#include "../arch/shutdown_input.hpp"
 #include "../interrupt/shutdown.hpp"
 #include "../user/native_lifecycle.hpp"
 #include "ok/arch/clock.hpp"
@@ -2506,6 +2507,10 @@ Status Kernel::shutdown_preflight_producers(bool revalidating)
         &usb_keyboard_driver_,
         &usb_mouse_driver_
     };
+    if (auto status = ok_platform_shutdown_input(false); !status)
+    {
+        return status;
+    }
     if (auto status = drivers_.shutdown_preflight(expected); !status)
     {
         return status;
@@ -2584,6 +2589,10 @@ Status Kernel::shutdown_stop_producers()
         return Status::denied("kernel producer retirement is not admitted");
     }
     shutdown_stop_started_ = true;
+    if (auto status = ok_platform_shutdown_input(true); !status)
+    {
+        return status;
+    }
     if (auto* active = extension())
     {
         if (auto status = active->shutdown_stop_producers(*this); !status)

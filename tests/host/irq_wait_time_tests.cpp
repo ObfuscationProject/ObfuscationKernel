@@ -3,6 +3,7 @@
 #include "interrupt/event_counter.hpp"
 #include "interrupt/shutdown.hpp"
 #include "ok/abi/linux_timer.hpp"
+#include "ok/driver/qemu_virt/virtio_pci_input.hpp"
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/net/service_gate.hpp"
@@ -1470,8 +1471,32 @@ static void check_final_flush()
     CHECK(after.interrupt == before.interrupt && after.polled == before.polled + 1);
 }
 
+static void check_rescue_reset()
+{
+    using namespace driver::qemu_virt;
+    VirtioInputDevice absent;
+    VirtioPciInputDevice<0, 0> missing;
+    CHECK(absent.shutdown(false) && absent.shutdown(true) && missing.shutdown(true));
+
+    struct Input
+    {
+        usize writes{}, reads{}, acknowledge{};
+
+        Status shutdown(bool stop)
+        {
+            return stop ? reset_input_transport([&] { ++writes; }, [&] { return ++reads != acknowledge; }) : Status{};
+        }
+    };
+
+    Input keys{}, mouse{0, 0, 3};
+    CHECK(shutdown_inputs(keys, mouse, false) && !keys.writes && !mouse.writes);
+    CHECK(!shutdown_inputs(keys, mouse, true));
+    CHECK(keys.writes == 1 && keys.reads == 65536 && mouse.writes == 1 && mouse.reads == 3);
+}
+
 int main()
 {
+    check_rescue_reset();
     check_entry_pic();
     check_irq_router();
     check_irq_routing();

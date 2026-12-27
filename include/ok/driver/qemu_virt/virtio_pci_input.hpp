@@ -74,6 +74,31 @@ public:
         }
     }
 
+    Status shutdown(bool stop)
+    {
+        if (!ready_)
+        {
+            return {};
+        }
+        if (!common_cfg_)
+        {
+            return Status::unsupported("rescue input has no reset register");
+        }
+        if (!stop)
+        {
+            return {};
+        }
+        auto result = reset_input_transport(
+            [&] { mmio8(common_cfg_ + common_device_status) = 0; },
+            [&] { return mmio8(common_cfg_ + common_device_status); }
+        );
+        if (result)
+        {
+            ready_ = false;
+        }
+        return result;
+    }
+
     bool poll(VirtioInputEvent& event)
     {
         if (!ready_)

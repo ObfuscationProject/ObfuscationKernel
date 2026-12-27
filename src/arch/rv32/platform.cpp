@@ -384,3 +384,8 @@ extern "C" int ok_platform_console_poll()
 {
     return uart_ring.take(read_uart, quiet_uart);
 }
+
+extern "C" ok::Status ok_platform_shutdown_input(bool stop)
+{
+    return ok::driver::qemu_virt::shutdown_inputs(virtio_keyboard, virtio_mouse, stop);
+}

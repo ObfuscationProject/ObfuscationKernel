@@ -167,3 +167,10 @@ waiting for a stalled UART after a bounded number of register reads.
 With IRQ drains and device waits closed, the block driver must
 poll completions through the seal's final FLUSH. Hosted checks of the pending
 flag and drain refusal do not exercise controller delivery or secondary park.
+
+The ARM and RISC-V virt boards and LoongArch own rescue Virtio input
+queues outside the module loader. Both probes require reset registers for
+live queues. After IRQ retirement CPU 0 writes zero to each transport
+status and requires zero readback within 65536 samples per device. Both
+resets run even if the first fails. Failure retains the static queues and
+prevents producer certification and a clean storage seal.
