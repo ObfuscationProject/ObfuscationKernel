@@ -1399,7 +1399,7 @@ bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, 
 // desktop.cpp: eventfd, timerfd, signalfd and epoll descriptors
 // (docs/modules/desktop-abi.md). desktop_poll_events answers all but epoll
 // instances, whose readiness wait.cpp evaluates from their registrations.
-bool desktop_poll_events(Kernel& kernel, PollWait& wait, u16 description, u16& events);
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& events);
 bool desktop_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,

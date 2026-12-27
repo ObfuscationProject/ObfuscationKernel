@@ -58,6 +58,8 @@ or epoll wait that watches a timerfd arms that deadline too, beside the
 timer's channel, which `timerfd_settime` wakes. The final readiness check
 collects the earliest expiration after linking all channels, including
 nested epoll targets. A setting whose wake preceded the link is visible then.
+Readability, the expiration stamp and the next deadline come from one
+locked observation, so a one-shot expiry either reports or leaves a retry.
 A CLOCK_REALTIME timer runs on the monotonic clock and takes relative
 times only.
 

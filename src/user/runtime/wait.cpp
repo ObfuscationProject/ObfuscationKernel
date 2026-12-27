@@ -460,10 +460,8 @@ u64 edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
     }
     if (description->desktop.kind == sched::DesktopKind::timerfd)
     {
-        auto now = arch::monotonic_nanoseconds();
-        auto ready = now ? kernel.scheduler().timerfd_readiness(id, now.value())
-                         : Result<sched::SchedulerState::TimerfdReadiness>{now.status()};
-        return ready ? static_cast<u32>(ready.value().stamp) : u64{1} << 32;
+        // The readiness sample supplies both the expiration stamp and the retry.
+        return u64{1} << 32;
     }
     ChannelScan scan{};
     description_channels(kernel, wait, id, static_cast<u16>(wait.fds[index].events), scan, wait.nesting);
@@ -620,8 +618,9 @@ u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id, bool& timer);
 
 // A desktop descriptor's readiness: an epoll instance by its registrations
 // (nested_epoll_events), the others by desktop.cpp.
-bool desktop_readiness(Kernel& kernel, PollWait& wait, u16 id, u16& events, bool& timer)
+bool desktop_readiness(Kernel& kernel, PollWait& wait, usize index, u16& events, bool& timer)
 {
+    const auto id = wait.descriptions[index];
     const auto* description = kernel.scheduler().open_description(id);
     if (!description || !description->references || !description->desktop)
     {
@@ -633,7 +632,7 @@ bool desktop_readiness(Kernel& kernel, PollWait& wait, u16 id, u16& events, bool
         return true;
     }
     timer = description->desktop.kind == sched::DesktopKind::timerfd;
-    return desktop_poll_events(kernel, wait, id, events);
+    return desktop_poll_events(kernel, wait, index, events);
 }
 } // namespace
 
@@ -695,7 +694,7 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
     static_assert(sched::max_process_fds <= 64);
     u64 timer_reports = 0;
     usize timers = 0;
-    // EPOLLET stamps are sampled before any readiness check (edge_stamp).
+    // Sample channel stamps before checking readiness.
     if (wait.epoll)
     {
         for (usize i = 0; i < wait.count; ++i)
@@ -740,7 +739,7 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
                 canonical |= OK_POLLOUT;
             }
             bool timer = false;
-            if (u16 desktop_events{}; desktop_readiness(kernel, wait, wait.descriptions[i], desktop_events, timer))
+            if (u16 desktop_events{}; desktop_readiness(kernel, wait, i, desktop_events, timer))
             {
                 // An eventfd, timerfd or signalfd, or an epoll instance.
                 u16 result = desktop_events & (OK_POLLERR | OK_POLLHUP);

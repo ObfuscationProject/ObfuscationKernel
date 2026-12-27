@@ -31,6 +31,7 @@ namespace mock
 {
 alignas(16) std::array<std::byte, 4096> memory{};
 u64 now = 3000000042;
+u64 advance{};
 } // namespace mock
 
 namespace ok::arch
@@ -42,7 +43,9 @@ Status initialize_clock()
 
 Result<u64> monotonic_nanoseconds()
 {
-    return mock::now;
+    const auto now = mock::now;
+    mock::now += mock::advance;
+    return now;
 }
 
 u64 clock_resolution_ns()
@@ -776,7 +779,29 @@ int main()
         put<i64>(1564, 1000000000); // tv_nsec out of range
         CHECK(linux_call(D::timerfd_settime, tfd, 0, ua(1540), 0) == -22);
         mock::now += 250000000;
+        CHECK(linux_call(D::epoll_wait, ep, ua(1024), 4, 0) == 1);
         CHECK(linux_call(0, tfd, ua(256), 8) == 8 && get<u64>(256) == 1);
+        // Cross the one-shot expiry between successive post-link clock reads.
+        const auto expiry = mock::now + 1;
+        CHECK(kernel.scheduler().timerfd_settime(timer_id, mock::now, expiry, 0));
+        native::before_poll_links = [](Kernel&) { mock::advance = 1; };
+        const auto result = linux_call(D::epoll_wait, ep, ua(1024), 4, 1000);
+        native::before_poll_links = nullptr;
+        mock::advance = 0;
+        if (!done)
+        {
+            CHECK(result == 0 && kernel.scheduler().earliest_deadline() == expiry);
+            std::array<u16, sched::max_processes> due{};
+            CHECK(kernel.scheduler().expire_deadlines(mock::now, due) == 0);
+            process->leader().state = sched::ProcessState::running;
+            bool complete = true;
+            CHECK(native::resume_owned_wait(kernel, *process, process->leader(), complete) == 1 && complete);
+        }
+        else
+        {
+            CHECK(result == 1);
+        }
+        CHECK(get<u64>(1028) == 0x71 && linux_call(0, tfd, ua(256), 8) == 8 && get<u64>(256) == 1);
         const auto realtime = linux_call(D::timerfd_create, 0, D::nonblock);
         put_spec(1540, 0, 5000000000);
         CHECK(linux_call(D::timerfd_settime, realtime, D::tfd_timer_abstime, ua(1540), 0) == -22);
