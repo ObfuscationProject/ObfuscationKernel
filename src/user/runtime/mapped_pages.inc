@@ -288,14 +288,9 @@ void discard_unlinked(File& file)
             return;
         }
     }
-    // Without an alias to inherit, only the mapped_file holder can add one.
-    // An open description still reads these bytes and is owed the error.
-    if (!fs::mapped::provider->sole_reference(*file.node))
-    {
-        return;
-    }
+    // An open can precede the last unlink. Count references after seeing zero links.
     const auto metadata = file.node->query_metadata();
-    if (!metadata || metadata.value().link_count)
+    if (!metadata || metadata.value().link_count || !fs::mapped::provider->sole_reference(*file.node))
     {
         return;
     }
@@ -329,7 +324,8 @@ Status flush_file(File& file, Flush mode, bool targeted = false)
         if (auto status = writeback(page); !status)
         {
             mark(page);
-            if (result)
+            // A full volume must not hide a failure that holds shutdown.
+            if (result || (result.code() == StatusCode::no_space && status.code() != StatusCode::no_space))
             {
                 result = status;
             }
@@ -799,36 +795,52 @@ void drain_mapped_files()
     }
 }
 
-bool shutdown_mapped_files()
+Status shutdown_mapped_files(bool& data_lost)
 {
     const fs::mapped::Hold hold;
-    bool complete = true;
+    // Final orphan releases can supply blocks to earlier files in the table.
+    for (auto& file : disk::files)
+    {
+        if (file.node && !file.aliases)
+        {
+            disk::discard_unlinked(file);
+            if (auto status = disk::reclaim(file, true); !status)
+            {
+                return status;
+            }
+        }
+    }
     for (auto& file : disk::files)
     {
         if (!file.node)
         {
             continue;
         }
-        // Only this last transfer matters now. A failure with nothing left to
-        // write is the provider's own, and the seal meets it again.
+        // Only the last transfer and its barrier matter now.
         file.error = {};
         file.retry_reclaim = true;
         const auto status = disk::sync_node(*file.node);
+        if (!status && status.code() != StatusCode::no_space)
+        {
+            return status;
+        }
         // A mapping that outlived userland keeps its pages for the leak check.
         if (!file.node || file.aliases)
         {
             continue;
         }
-        disk::discard_unlinked(file);
-        if (file.dirty)
+        if (file.dirty && status.code() == StatusCode::no_space)
         {
             disk::report_lost(file, fs::mapped::provider->data_lost(*file.node), status);
             disk::drop_dirty(file);
-            complete = false;
+            data_lost = true;
         }
-        static_cast<void>(disk::reclaim(file, true));
+        if (auto released = disk::reclaim(file, true); !released)
+        {
+            return released;
+        }
     }
-    return complete;
+    return {};
 }
 
 Status native_msync(sched::ProcessResources& resources, uptr address, usize length, uptr flags)

@@ -772,6 +772,7 @@ private:
     u32 batch_operations_{1}, batch_seconds_{0}, batch_pending_{0}, batch_freed_{0};
     u64 batch_started_ns_{0}, clock_ns_{0};
     bool batch_clock_{false}, clock_known_{false};
+    bool blocks_exhausted_{false}, undo_allocated_{false};
     memory::MemoryManager* cache_memory_{nullptr};
     memory::ChargeAccount cache_account_{};
     MountedRootRetentionDomain root_retention_{};

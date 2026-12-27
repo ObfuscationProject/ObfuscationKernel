@@ -1015,7 +1015,10 @@ Status shutdown_verify_drained(Kernel& kernel)
         return hold_shutdown_failure(Status::busy("native shutdown retains a socket path reference"));
     }
     // Unwritable file pages go here, so any frame still owned below is a leak.
-    mapped_data_lost |= !shutdown_mapped_files();
+    if (auto status = shutdown_mapped_files(mapped_data_lost); !status)
+    {
+        return hold_shutdown_failure(status);
+    }
     const auto report = shutdown_report(kernel);
     if (auto status = native_retirement_empty(report); !status)
     {

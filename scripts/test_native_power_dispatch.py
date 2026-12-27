@@ -21,6 +21,8 @@ def main() -> int:
     parser.add_argument('--cxx', default='g++')
     args = parser.parse_args()
     runner = Path(__file__).resolve().with_name('test_native_shutdown_runtime.py')
+    boundary = runner.parents[1] / 'tests/host/run_power_boundary_tests.py'
+    subprocess.check_call([sys.executable, '-B', str(boundary)])
     command = [sys.executable, '-B', str(runner), '--power', '--output', str(args.output), '--cxx', args.cxx]
     if args.sanitize:
         command.append('--sanitize')

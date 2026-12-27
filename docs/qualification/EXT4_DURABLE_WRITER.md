@@ -154,9 +154,9 @@ pressure. Without a housekeeping driver only size, pressure and sync commit. A c
 the uncommitted batch, and recovery always lands on an operation boundary that
 ended a batch. `batch_operations = 1` restores one transaction per operation.
 
-`sync` (and `fsync`) writes pages home, commits, writes `s_start = 0` and
-clears `needs_recovery`: the volume is clean for offline checkers until the
-next transaction. `OK_SYS_SYNC_PERSISTENT` (`Ext4Node::sync_persistent`) is
+`sync` (and `fsync`) writes pages home, commits and writes `s_start = 0`.
+It clears `needs_recovery` unless shutdown has already recorded mapped
+data loss. `OK_SYS_SYNC_PERSISTENT` (`Ext4Node::sync_persistent`) is
 that same barrier on a writable durable volume, on any regular file or
 directory node: it returns only after the checked commit, checkpoint, empty
 log and final device FLUSH, so nothing it covers is written after its last

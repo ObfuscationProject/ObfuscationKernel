@@ -90,7 +90,7 @@ target_end()
             self.assertEqual(built.returncode, 0, built.stdout)
             run = command([str(executable)], project, "hosted-run")
             self.assertEqual(run.returncode, 0, run.stdout)
-            self.assertIn("legacy=24 queued=24 passed; no platform execution claim", run.stdout)
+            self.assertIn("legacy=24 queued=64 passed; no platform execution claim", run.stdout)
 
     def test_reboot_hook_removed_but_diagnostic_exit_retained(self):
         self.assertNotIn("ok_platform_reboot", self.source)

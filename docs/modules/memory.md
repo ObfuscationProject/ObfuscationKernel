@@ -285,7 +285,9 @@ The fixed runtime tables hold 64 files, 1024 distinct pages and 4096
 aliases in total. Each process can hold at most 1024 aliases across
 ordinary shared files, including staged mappings and pages beyond EOF.
 Fork charges the child separately. Retirement and rollback return the
-slots. All pages, including inaccessible ones, are allocated
+alias slots. Unwritten pages retain their file slots even after close.
+With 64 such linked files, mapping a new shared file returns ENOMEM
+until a slot is reclaimed. All pages, including inaccessible ones, are allocated
 during mmap. Limits and failed staging return an error without publishing
 partial mappings. Clean unused frames are released on retirement. There is
 no eviction of live mappings or swap. mremap can shrink, but cannot

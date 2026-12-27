@@ -43,6 +43,16 @@ def main():
                 mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
                 subprocess.run([binary, image, 'enospc'], check=True)
                 fsck_clean(image, 'mapped ENOSPC')
+                image = work / 'reclaim.img'
+                mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
+                subprocess.run([binary, image, 'reclaim'], check=True)
+                fsck_clean(image, 'mapped orphan release')
+                image = work / 'recovery-flag.img'
+                mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
+                subprocess.run([binary, image, 'recovery-flag'], check=True)
+                if not needs_recovery(image):
+                    raise SystemExit('FAIL a barrier after data loss cleared needs_recovery before freeze')
+                print('PASS mapped loss keeps needs_recovery through later barriers', flush=True)
                 # A shutdown that finds no space goes on, unsealed. Both the
                 # kernel and e2fsck then recover a consistent volume.
                 image = work / 'shutdown.img'

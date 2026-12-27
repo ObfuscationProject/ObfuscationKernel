@@ -12,6 +12,7 @@ public:
     std::FILE* image{};
     bool fail{};
     usize flushes{};
+    usize descriptor_reads{};
     sched::ProcessResources* owner{};
     fs::Node* node{};
     uptr address{};
@@ -23,6 +24,7 @@ public:
 
     Status read_blocks(u64 first, std::span<std::byte> data) override
     {
+        descriptor_reads += first == 8; // Group descriptors on the 4 KiB image.
         CHECK(!std::fseek(image, first * 512, SEEK_SET));
         CHECK(std::fread(data.data(), 1, data.size(), image) == data.size());
         return {};
@@ -91,7 +93,7 @@ struct ShutdownModel
     fs::VirtualFileSystem& vfs;
     fs::VfsMountHandle mount;
     sched::ProcessResources& resources;
-    bool complete{true};
+    bool data_lost{};
 
     Status preflight(SystemPowerAction)
     {
@@ -126,7 +128,10 @@ struct ShutdownModel
 
     Status drain_resources()
     {
-        complete &= native::shutdown_mapped_files();
+        if (auto status = native::shutdown_mapped_files(data_lost); !status)
+        {
+            return status;
+        }
         return mock::used_frames() ? Status::busy("native frames leaked") : Status{};
     }
 
@@ -295,8 +300,62 @@ int main(int argc, char** argv)
         CHECK(pressure->read(i * size, 1));
     }
     CHECK(!node->page_cache()->lookup(1));
+    if (argc == 3 && std::string_view(argv[2]) == "recovery-flag")
+    {
+        // Model a later file's barrier after shutdown has reported a loss.
+        fs::mapped::provider->data_lost(*pressure);
+        CHECK(node->sync());
+        native::release_address_space(r);
+        CHECK(pressure->release() && linked->release() && node->release() && vfs.detach(mount.value()));
+        CHECK(!std::fclose(device.image));
+        return 0;
+    }
     CHECK(pressure->release() && root->remove("pressure", false));
     CHECK(linked->read(size + 1, 1).value().data[0] == std::byte{42});
+    bool lost{};
+    if (argc == 3 && std::string_view(argv[2]) == "reclaim")
+    {
+        auto* temp = root->create_child_retained("temp", {}).value();
+        const std::byte byte{9};
+        for (usize i = 0; i < 4; ++i)
+        {
+            CHECK(temp->write(2 * i * size, {&byte, 1}));
+        }
+        CHECK(temp->truncate(9 * size));
+        CHECK(node->write(0, {&byte, 1}));
+        auto* other = root->create_child_retained("other", {}).value();
+        const auto end = fill(*other, 0);
+        CHECK(other->sync() && other->truncate(end - size));
+        // A staged free is still owned on disk. The commit releases it.
+        CHECK(root->create("dir", fs::NodeType::directory).code() == StatusCode::no_space);
+        CHECK(other->sync());
+        // The fifth extent needs a tree block too. Undo returns the data block.
+        CHECK(temp->write(8 * size, {&byte, 1}).code() == StatusCode::no_space);
+        CHECK(root->create("dir", fs::NodeType::directory));
+        // A block allocated and freed in this batch is reusable before commit.
+        CHECK(root->create("next", fs::NodeType::directory).code() == StatusCode::no_space);
+        CHECK(root->remove("dir", true) && root->create("next", fs::NodeType::directory));
+        CHECK(other->sync());
+        // The hole at the head must not starve the overwrite behind it.
+        put(base, 73);
+        put(base + 2 * size + 2, 5);
+        CHECK(volume.commit_due(1));
+        CHECK(!native::disk::lookup(*native::disk::find(*node), 0)->dirty);
+        put(shared(temp, 8 * size, size, 3, true).value(), 9);
+        CHECK(root->remove("temp", false));
+        native::release_address_space(r);
+        CHECK(native::disk::find(*node)->dirty && native::disk::find(*temp)->dirty);
+        CHECK(temp->release() && other->release());
+        CHECK(native::shutdown_mapped_files(lost) && !lost && console.empty());
+        CHECK(!mock::used_frames() && !volume.durable_report().data_lost);
+        CHECK(node->read(0, 1).value().data[0] == std::byte{73});
+        CHECK(node->read(size + 1, 1).value().data[0] == std::byte{42});
+        CHECK(node->read(2 * size + 2, 1).value().data[0] == std::byte{5});
+        CHECK(node->release() && linked->release() && vfs.detach(mount.value()) && volume.freeze_clean());
+        CHECK(!std::fclose(device.image));
+        std::puts("PASS mapped allocation rollback and shutdown orphan release before retry");
+        return 0;
+    }
     if (argc == 3 && std::string_view(argv[2]) == "shutdown")
     {
         auto* other = root->create_child_retained("other", {}).value();
@@ -318,7 +377,7 @@ int main(int argc, char** argv)
         std::fputs(console.c_str(), stdout);
         CHECK(console.starts_with("OK_STORAGE_LOST file=\"") && console.find(" bytes=4103 ") != std::string::npos);
         CHECK(console.find('\n') == console.size() - 1);
-        CHECK(!model.complete && native::runtime_failure);
+        CHECK(model.data_lost && native::runtime_failure);
         CHECK(volume.durable_report().frozen && volume.durable_report().data_lost);
         CHECK(!root->create("late", fs::NodeType::regular));
         for (auto& file : native::disk::files)
@@ -357,7 +416,11 @@ int main(int argc, char** argv)
         full(vfs.detach(mount.value()));
         full(volume.freeze_clean());
         CHECK(!volume.durable_report().frozen);
-        CHECK(volume.commit_due(1));
+        put(good, 74);
+        device.descriptor_reads = 0;
+        CHECK(volume.commit_due(1) && volume.commit_due(2));
+        CHECK(!device.descriptor_reads && !native::disk::find(*other)->dirty);
+        CHECK(other->read(0, 1).value().data[0] == std::byte{74});
         CHECK(other->sync() && root->sync());
 
         // The first unmap must preserve the other alias even on a full disk.
@@ -379,13 +442,42 @@ int main(int argc, char** argv)
         auto* open = root->create_child_retained("open", {}).value();
         CHECK(open->truncate(size));
         const auto window = shared(open, 0, size, 3, true).value();
-        CHECK(root->remove("open", false));
         put(window, 98);
         CHECK(native::native_munmap(r, window, size));
+        CHECK(open->release());
+        // If a sole-reference check runs while linked, open and unlink just after it.
+        static const auto* provider = fs::mapped::provider;
+        static fs::Node* reopened{};
+        static const auto reopen = [root]
+        {
+            const smp::ScopedHostedCpu cpu(1);
+            reopened = root->lookup_child_retained("open").value();
+            CHECK(root->remove("open", false));
+        };
+        const fs::mapped::Provider race{
+            [](const fs::Node& file)
+            {
+                const bool sole = provider->sole_reference(file);
+                if (sole && !reopened)
+                {
+                    reopen();
+                }
+                return sole;
+            },
+            provider->data_lost
+        };
+        fs::mapped::provider = &race;
+        CHECK(volume.commit_due(3));
+        fs::mapped::provider = provider;
+        if (!reopened)
+        {
+            reopen();
+        }
+        CHECK(reopened == open && volume.commit_due(4));
         CHECK(open->read(0, 1).value().data[0] == std::byte{98});
         full(open->sync());
         CHECK(open->read(0, 1).value().data[0] == std::byte{98});
-        CHECK(open->release() && volume.commit_due(2));
+        CHECK(open->release() && volume.commit_due(5));
         CHECK(!native::disk::find(*open) && mock::used_frames() == frames);
 
         // Saved errors of closed files give their table entries back.
@@ -433,7 +525,7 @@ int main(int argc, char** argv)
         CHECK(native::disk::find(*node));
         CHECK(root->remove("db", false));
         CHECK(node->release());
-        CHECK(native::shutdown_mapped_files());
+        CHECK(native::shutdown_mapped_files(lost) && !lost);
         CHECK(!mock::used_frames() && !native::disk::find(*node) && native::runtime_failure);
         CHECK(console.empty() && !volume.durable_report().data_lost);
         CHECK(other->release() && vfs.detach(mount.value()) && volume.freeze_clean());
@@ -457,7 +549,7 @@ int main(int argc, char** argv)
         native::release_address_space(r);
         // A dead device is not a full volume. The bytes reached the ext4 cache,
         // so no mapped page is given up, but the seal refuses.
-        CHECK(native::shutdown_mapped_files());
+        CHECK(native::shutdown_mapped_files(lost) && !lost);
         CHECK(!mock::used_frames());
         CHECK(node->release() && linked->release());
         CHECK(volume.freeze_clean().code() == StatusCode::io_error && !volume.durable_report().frozen);

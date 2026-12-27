@@ -686,7 +686,8 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
         undo_count_ = undo_base_ = 0;
         undo_active_ = undo_overflow_ = false;
         batch_operations_ = 1;
-        batch_seconds_ = batch_pending_ = 0;
+        batch_seconds_ = batch_pending_ = batch_freed_ = 0;
+        blocks_exhausted_ = false;
         batch_clock_ = clock_known_ = false;
         batch_started_ns_ = clock_ns_ = 0;
         cache_memory_ = nullptr;
@@ -2124,6 +2125,10 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
 {
     if (durable())
     {
+        if (!is_inode && blocks_exhausted_)
+        {
+            return Status::no_space("ext4 allocation exhausted");
+        }
         for (u32 group = 0; group < groups_; ++group)
         {
             Block buffer{};
@@ -2196,8 +2201,14 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
                 {
                     return status;
                 }
+                undo_allocated_ |= !is_inode;
                 return base + bit;
             }
+        }
+        if (!is_inode)
+        {
+            blocks_exhausted_ = true;
+            return Status::no_space("ext4 allocation exhausted");
         }
         return Status::no_memory("ext4 allocation exhausted");
     }
@@ -2298,6 +2309,8 @@ Status Ext4FileSystem::free_number(u32 number, bool is_inode, bool directory)
             {
                 return status;
             }
+            // A block allocated in this batch can be reused immediately.
+            blocks_exhausted_ = false;
             ++batch_freed_;
         }
         return update_group(group, is_inode, &buffer, 1, directory, bit);
@@ -3443,7 +3456,7 @@ Status Ext4Node::sync()
     const mapped::Hold hold(cache_.bound());
     const auto transfer = cache_.bound() ? mapped::flush(fs_, mapped::Flush::sync, this) : Status{};
     const auto barrier = fs_->operation(this, [&] { return fs_->sync_active(); });
-    return transfer ? barrier : transfer;
+    return transfer || (!barrier && transfer.code() == StatusCode::no_space) ? barrier : transfer;
 }
 
 Status Ext4Node::sync_persistent()

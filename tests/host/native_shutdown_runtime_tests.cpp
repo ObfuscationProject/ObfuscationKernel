@@ -28,6 +28,8 @@ class FullNode final : public fs::Node
 public:
     usize references{1};
     usize lost{};
+    usize size{100};
+    usize fail_after{};
     fs::FilePageCache cache{};
 
     std::string_view name() const override
@@ -38,19 +40,23 @@ public:
     fs::Metadata metadata() const override
     {
         fs::Metadata data{};
-        data.size = 100;
+        data.size = size;
         return data;
     }
 
-    Result<fs::FileBuffer> read(usize, usize count) const override
+    Result<fs::FileBuffer> read(usize offset, usize count) const override
     {
         fs::FileBuffer buffer{};
-        buffer.size = count < 100 ? count : 100;
+        buffer.size = count < size - offset ? count : size - offset;
         return buffer;
     }
 
     Status write(usize, std::span<const std::byte>) override
     {
+        if (fail_after && !--fail_after)
+        {
+            return Status::io_error("model metadata failure");
+        }
         return Status::no_space("model volume is full");
     }
 
@@ -244,16 +250,21 @@ void retire(Kernel& kernel, std::string_view mode)
         CHECK(kernel.posix().activate(1));
     }
     const bool mapped = mode.starts_with("mapped");
+    const usize pages = mode == "mapped-mixed" ? 2 : 1;
     if (mapped)
     {
         fs::mapped::provider = &full_provider;
         mock::spaces_enabled = true;
         auto& resources = kernel.scheduler().find(1)->resources();
-        const auto address =
-            native::native_mmap(resources, 0, hw::page_size, 3, posix::map_SHARED, 3, 0, &full_node, 0, {}, true);
+        full_node.size += (pages - 1) * hw::page_size;
+        const auto address = native::
+            native_mmap(resources, 0, pages * hw::page_size, 3, posix::map_SHARED, 3, 0, &full_node, 0, {}, true);
         CHECK(address && full_node.references == 2);
         const auto index = native::record_at(resources.native_pages, address.value());
-        native::disk::mark_alias(resources.native_pages[index].shm_slot);
+        for (usize i = 0; i < pages; ++i)
+        {
+            native::disk::mark_alias(resources.native_pages[index + i].shm_slot);
+        }
         // The descriptor goes first, the mapping holds the file.
         CHECK(full_node.release());
     }
@@ -313,7 +324,17 @@ void retire(Kernel& kernel, std::string_view mode)
     CHECK(!native::shutdown_data_lost());
     if (mapped)
     {
-        CHECK(report.user_pages == 1 && full_node.references == 1 && !full_node.lost);
+        CHECK(report.user_pages == pages && full_node.references == 1 && !full_node.lost);
+    }
+    if (mode == "mapped-mixed")
+    {
+        // The first page still sees ENOSPC. The second must hold the action.
+        full_node.fail_after = 2;
+        CHECK(native::shutdown_verify_drained(kernel).code() == StatusCode::io_error);
+        CHECK(native::runtime_status().code() == StatusCode::io_error);
+        CHECK(!native::shutdown_data_lost() && !full_node.lost && full_node.references == 1);
+        CHECK(native::shutdown_report(kernel).user_pages == pages);
+        return;
     }
     if (mode == "mapped-leak")
     {
