@@ -1499,13 +1499,29 @@ public:
             || !lease_.retained(lease_epoch_) || lease_.same_record(parent.lease_) || id.tid == parent_id.tid
             || &child == &parent_frame || !parent.linux() || !parent.unchanged(parent_id, parent_frame, cap)
             || (parent.state_ != State::syscall_pending && parent.state_ != State::syscall_completed)
-            || (!parent.syscall(Operation::fork) && !parent.syscall(Operation::clone)))
+            || (!parent.syscall(Operation::fork) && !parent.syscall(Operation::vfork)
+                && !parent.syscall(Operation::clone)))
         {
             return false;
         }
-        if (parent.syscall(Operation::fork) && (edits.stack || edits.tls))
+        if (!parent.syscall(Operation::clone) && (edits.stack || edits.tls))
         {
             return false;
+        }
+        // Process clones have no thread edits. CLONE_VFORK takes its stack from r4.
+        constexpr u32 clone_vfork = 0x4000;
+        if (parent.syscall(Operation::clone) && parent.state_ == State::syscall_pending
+            && (parent_frame.registers[3] & clone_vfork))
+        {
+            const auto stack = parent_frame.registers[4];
+            if (edits.tls || (edits.stack && *edits.stack != stack))
+            {
+                return false;
+            }
+            if (stack)
+            {
+                edits.stack = static_cast<uptr>(stack);
+            }
         }
         Frame expected = parent_frame;
         if (edits.stack)

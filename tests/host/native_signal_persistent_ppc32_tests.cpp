@@ -424,6 +424,34 @@ int main(int argc, char** argv)
         c.reset(ci, image, cl, cap()) && !c.inherit_syscall(ci, a, ai, fa, fc, {}, cap()),
         "same identity reset cannot rearm child publication"
     );
+    for (u32 flags : {0U, 0x4111U, 0x4011U})
+    {
+        ++ci.image_generation;
+        check(c.reset(ci, image, cl, cap()), "new process image identity");
+        fa = seed();
+        fa.registers[0] = flags ? 120 : 189;
+        fa.registers[3] = flags;
+        fa.registers[4] = 0x7ffe0000;
+        capture(a, ai, fa, ah.value(), 8, n::TrapKind::syscall);
+        fc = fa;
+        check(R::Bridge::encode_return(fc, {0, 0}).ok(), "process child return");
+        if (flags)
+        {
+            check(!c.inherit_syscall(ci, a, ai, fa, fc, {}, cap()), "clone must apply the captured stack");
+            R::Bridge::set_stack_pointer(fc, fa.registers[4]);
+        }
+        corrupt = fc;
+        R::Bridge::set_stack_pointer(corrupt, fc.sp - 16);
+        check(!c.inherit_syscall(ci, a, ai, fa, corrupt, {}, cap()), "unexpected child stack");
+        check(
+            !c.inherit_syscall(ci, a, ai, fa, corrupt, {corrupt.sp, {}}, cap()),
+            "a declared stack cannot override the capture"
+        );
+        check(
+            c.inherit_syscall(ci, a, ai, fa, fc, {}, cap()) && c.ready(ci, fc, cap()),
+            flags ? "vfork clone uses r4" : "vfork preserves the parent stack"
+        );
+    }
     ci.image_generation++;
     check(c.reset(ci, image, cl, cap()), "new child image identity");
     fa = seed();
