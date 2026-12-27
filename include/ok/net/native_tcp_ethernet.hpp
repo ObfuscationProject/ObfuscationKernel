@@ -133,6 +133,50 @@ public:
             }
             credit_ = reaped.value().credit;
         }
+        usize remaining = budget;
+        const auto transmit = [&](std::optional<usize> reply) -> Result<bool>
+        {
+            auto prepared = tcp.endpoints().prepare_packet(std::span{outgoing_}.subspan(14), now, false, false, reply);
+            if (!prepared)
+            {
+                return retire(tcp, waits, prepared.status());
+            }
+            if (!prepared.value())
+            {
+                return false;
+            }
+            --remaining;
+            const auto packet = *prepared.value();
+            // A held or unroutable segment counts as sent: retransmission
+            // recovers it, as it would a segment lost on the wire.
+            auto framed = nic->output(outgoing_, packet.length);
+            if (!framed || !framed.value())
+            {
+                if (auto committed = tcp.endpoints().complete(packet.ticket, true, now); !committed)
+                {
+                    return retire(tcp, waits, committed);
+                }
+                return true;
+            }
+            auto copied = transport.try_transmit({outgoing_.data(), framed.value()});
+            auto committed = tcp.endpoints().complete(packet.ticket, bool(copied), now);
+            if (!committed)
+            {
+                return retire(tcp, waits, committed);
+            }
+            if (!copied)
+            {
+                if (copied.code() == StatusCode::would_block)
+                {
+                    credit_ = 0;
+                    return false;
+                }
+                return retire(tcp, waits, copied);
+            }
+            --credit_;
+            add(submitted_);
+            return true;
+        };
         const usize receive_budget = pass.device ? budget : 0;
         usize frames = 0;
         for (; frames < receive_budget; ++frames)
@@ -191,6 +235,14 @@ public:
                 else
                 {
                     add(tcp_received_);
+                }
+                // Preserve duplicate and every-second ACKs inside an RX batch.
+                if (accepted && accepted.value().reply && remaining && credit_)
+                {
+                    if (auto sent = transmit(accepted.value().reply); !sent)
+                    {
+                        return sent.status();
+                    }
                 }
                 continue;
             }
@@ -279,46 +331,17 @@ public:
         {
             return retire(tcp, waits, failure);
         }
-        for (usize i = 0; i < budget && credit_; ++i)
+        while (remaining && credit_)
         {
-            auto prepared = tcp.endpoints().prepare(std::span{outgoing_}.subspan(14), now, false);
-            if (!prepared)
+            auto sent = transmit({});
+            if (!sent)
             {
-                return retire(tcp, waits, prepared.status());
+                return sent.status();
             }
-            if (!prepared.value())
+            if (!sent.value())
             {
                 break;
             }
-            const auto packet = *prepared.value();
-            // A held or unroutable segment counts as sent: retransmission
-            // recovers it, as it would a segment lost on the wire.
-            auto framed = nic->output(outgoing_, packet.length);
-            if (!framed || !framed.value())
-            {
-                if (auto committed = tcp.endpoints().complete(packet.ticket, true, now); !committed)
-                {
-                    return retire(tcp, waits, committed);
-                }
-                continue;
-            }
-            auto copied = transport.try_transmit({outgoing_.data(), framed.value()});
-            auto committed = tcp.endpoints().complete(packet.ticket, bool(copied), now);
-            if (!committed)
-            {
-                return retire(tcp, waits, committed);
-            }
-            if (!copied)
-            {
-                if (copied.code() == StatusCode::would_block)
-                {
-                    credit_ = 0;
-                    break;
-                }
-                return retire(tcp, waits, copied);
-            }
-            --credit_;
-            add(submitted_);
         }
         controls_ = nic->control_pending();
         dropped_control_ = nic->stats().control_dropped;

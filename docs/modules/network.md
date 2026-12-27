@@ -49,9 +49,9 @@ Layers:
   accepts on the addressed alias. An unbound client uses `127.0.0.1` and
   a free ephemeral port. UDP copies a datagram into the receive queue.
   TCP runs the ordinary handshake, data, reset and FIN state machines
-  through a bounded delivery loop. A read advertises newly available
-  window space. The socket call wakes waiters on changed endpoints before
-  it returns or sleeps, even when the CPU running the link poller is idle.
+  through a bounded delivery loop. Reads can reopen a small window. The
+  socket call wakes waiters on changed endpoints before it returns or
+  sleeps, even when the CPU running the link poller is idle.
   Neither path needs NIC credit.
 - UDP reserves the bound address and port within the socket family. A
   wildcard covers every address in that family even while connected.
@@ -102,6 +102,14 @@ Layers:
   Only untimed calls can restart with `SA_RESTART`. A signal, timeout or
   stream error after progress returns the count. A reset leaves queued
   data readable before the pending error is reported once.
+- TCP delays an ordinary in-order ACK up to 40 ms or the second segment.
+  Out-of-order data, gap fills, FINs and zero-window probes get prompt
+  ACKs subject to transmit credit. A successful piggyback cancels the timer.
+  Reads release window space in increments of the smaller of half the
+  buffer and the effective MSS. A small window can reopen immediately,
+  otherwise the next ACK carries the change (RFC 9293 §§3.8.6.2.2 and
+  3.8.6.3, RFC 5681 §4.2, RFC 1122 §§4.2.3.2–3). Repeated transmit
+  attempts at the same millisecond reuse the connection's timer decisions.
 - TCP releases an implicit binding if listen or connect fails before
   allocating an endpoint. Explicit bindings survive. Shutdown validates the
   state and directions together. During a handshake it returns `ENOTCONN`

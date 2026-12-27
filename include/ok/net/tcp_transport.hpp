@@ -121,6 +121,7 @@ class Connection final
     static_assert(SegmentCapacity > 0 && SegmentCapacity <= 1460);
 
 public:
+    static constexpr u64 ack_delay_ms = 40;
     static constexpr u64 msl_ms = 120000, max_rto_ms = 60000, fin_timeout_ms = 60000;
     static constexpr u8 max_retransmissions = 8, fast_retransmit_threshold = 3;
     static constexpr usize max_out_of_order = 4;
@@ -558,11 +559,21 @@ private:
 
     void consume(usize count)
     {
+        const auto previous = window();
         rx_head_ = (rx_head_ + count) % ReceiveCapacity;
         rx_size_ -= count;
-        if (state_ != State::closed && state_ != State::listen)
+        // RFC 9293 3.8.6.2.2: hold the right edge steady across small reads.
+        withheld_ += count;
+        const usize threshold = min((ReceiveCapacity + 1) / 2, segment());
+        if (withheld_ >= threshold)
         {
-            pending_ack_ = true;
+            // Otherwise advertise the larger window with the next ACK.
+            if (!eof_ && state_ != State::closed && !ack_deadline_
+                && (previous < segment() || withheld_ >= (ReceiveCapacity + 1) / 2))
+            {
+                pending_ack_ = true;
+            }
+            withheld_ = 0;
         }
     }
 
@@ -787,6 +798,7 @@ private:
         if (peer_window_)
         {
             persist_deadline_ = 0;
+            persist_due_ = false;
         }
         // RFC 5681 section 2: a duplicate ACK carries no data, SYN or FIN,
         // repeats SND.UNA with data outstanding and leaves the window alone.
@@ -870,14 +882,26 @@ public:
         {
             return Status::invalid_argument("TCP clock moved backward");
         }
+        if (timed_ && *timed_ == now)
+        {
+            return {};
+        }
+        timed_ = now;
         last_now_ = now;
+        if (ack_deadline_ && now >= ack_deadline_)
+        {
+            pending_ack_ = true;
+        }
+        rtx_.due = rtx_.active && now >= rtx_.deadline;
+        persist_due_ = persist_deadline_ && now >= persist_deadline_;
         if (state_ == State::time_wait && now >= time_wait_deadline_)
         {
             state_ = State::closed;
+            ack_deadline_ = 0;
             pending_ack_ = false;
             reset_pending_ = false;
         }
-        if (rtx_.active && now >= rtx_.deadline && rtx_.retries >= max_retransmissions)
+        if (rtx_.due && rtx_.retries >= max_retransmissions)
         {
             if (state_ == State::syn_received && passive_)
             {
@@ -932,7 +956,7 @@ public:
             next.fields.sequence = iss_;
             next.fields.flags = syn_flags;
         }
-        else if (rtx_.active && now >= rtx_.deadline)
+        else if (rtx_.due)
         {
             next.kind = Kind::retry;
             next.fields.sequence = snd_una_;
@@ -1037,6 +1061,7 @@ public:
         if (sent.fields.flags & tcp_ack)
         {
             pending_ack_ = false;
+            ack_deadline_ = 0;
         }
         if (sent.kind == Kind::ack)
         {
@@ -1058,6 +1083,7 @@ public:
             else
             {
                 rtt_timing_ = false;
+                rtx_.due = false;
                 rtx_.deadline = deadline(now, rto_);
             }
             pending_syn_ = false;
@@ -1068,6 +1094,7 @@ public:
             ++rtx_.retries;
             rtt_timing_ = false;
             rto_ = min64(rto_ * 2, max_rto_ms);
+            rtx_.due = false;
             rtx_.deadline = deadline(now, rto_);
             if (sent.fields.flags & tcp_syn)
             {
@@ -1106,6 +1133,7 @@ public:
         }
         arm(now);
         persist_deadline_ = 0;
+        persist_due_ = false;
         if (sent.kind == Kind::fin && fresh)
         {
             state_ = state_ == State::close_wait ? State::last_ack : State::fin_wait_1;
@@ -1131,6 +1159,7 @@ private:
         bool active{};
         u64 deadline{};
         u8 retries{};
+        bool due{};
     };
 
     struct Plan
@@ -1198,7 +1227,7 @@ private:
 
     u16 window() const
     {
-        return static_cast<u16>(ReceiveCapacity - rx_size_);
+        return static_cast<u16>(ReceiveCapacity - rx_size_ - withheld_);
     }
 
     u32 segment() const
@@ -1315,7 +1344,7 @@ private:
                 persist_deadline_ = deadline(now, rto_);
                 return false;
             }
-            if (now < persist_deadline_)
+            if (!persist_due_)
             {
                 return false;
             }
@@ -1501,6 +1530,7 @@ private:
         }
         else
         {
+            rtx_.due = false;
             rtx_.deadline = deadline(now, rto_);
         }
         if (fin)
@@ -1517,6 +1547,7 @@ private:
             else if (state_ == State::last_ack)
             {
                 state_ = State::closed;
+                ack_deadline_ = 0;
                 pending_ack_ = false;
             }
         }
@@ -1551,7 +1582,16 @@ private:
         {
             return;
         }
-        pending_ack_ = true;
+        // RFC 5681 4.2: ACK above a hole and on every partial or complete fill.
+        if (pending_ack_ || ack_deadline_ || fin || eof_ || ooo_count_ || f.sequence != rcv_nxt_
+            || seg.payload.size() >= window() || seg.payload.size() >= 2 * local_mss())
+        {
+            pending_ack_ = true;
+        }
+        else
+        {
+            ack_deadline_ = deadline(now, ack_delay_ms);
+        }
         if (eof_)
         {
             return;
@@ -1568,7 +1608,7 @@ private:
             data = data.subspan(skip);
             sequence = rcv_nxt_;
         }
-        const usize free = ReceiveCapacity - rx_size_, offset = u32{sequence - rcv_nxt_};
+        const usize free = window(), offset = u32{sequence - rcv_nxt_};
         if (offset >= free)
         {
             return;
@@ -1676,6 +1716,7 @@ private:
         tx_size_ = 0; // Deliver in-order bytes before the pending error.
         ooo_count_ = 0;
         rtx_ = {};
+        ack_deadline_ = 0;
         pending_syn_ = pending_ack_ = reset_pending_ = retransmit_head_ = false;
         write_shutdown_ = true;
     }
@@ -1693,6 +1734,10 @@ private:
 
     void reset_fields()
     {
+        withheld_ = 0;
+        timed_.reset();
+        ack_deadline_ = 0;
+        persist_due_ = false;
         orphaned_ = read_shutdown_ = false;
         state_ = State::closed;
         failure_ = Failure::none;
@@ -1735,7 +1780,10 @@ private:
     Plan plan_{};
     u64 rto_{1000}, srtt8_{}, variance4_{}, last_now_{}, next_token_{}, time_wait_deadline_{}, fin_wait_deadline_{},
         challenge_deadline_{};
-    u64 persist_deadline_{}, rtt_sent_at_{};
+    std::optional<u64> timed_{};
+    usize withheld_{};
+    u64 persist_deadline_{}, rtt_sent_at_{}, ack_deadline_{};
+    bool persist_due_{};
     bool read_shutdown_{}, orphaned_{};
     bool passive_{}, pending_syn_{}, pending_ack_{}, reset_pending_{}, eof_{}, write_shutdown_{}, rtt_known_{},
         syn_retried_{}, challenge_seen_{}, listener_armed_{};

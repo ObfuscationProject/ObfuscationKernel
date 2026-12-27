@@ -188,6 +188,58 @@ void wrapped_copy()
     );
 }
 
+void acknowledgments()
+{
+    Connection<16384, 16384, 1460> c;
+    establish(c);
+    const auto data = pattern(65536);
+    std::array<std::byte, 1460> output{};
+    u64 now = 100;
+    usize replies = 0, frames = 0;
+    for (usize offset = 0; offset < data.size();)
+    {
+        const auto n = std::min(output.size(), data.size() - offset);
+        input(
+            c,
+            peer({0, 0, irs + 1 + static_cast<u32>(offset), iss + 1, tcp_ack, 60000}, Bytes{data}.subspan(offset, n)),
+            ++now
+        );
+        auto sent = next(c, now);
+        CHECK(bool(sent) == (++frames % 2 == 0));
+        offset += n;
+        if (sent)
+        {
+            CHECK(sent->parsed().fields.acknowledgment == irs + 1 + offset);
+            ++replies;
+        }
+        CHECK(c.read(output).value() == n);
+        CHECK(!next(c, now));
+    }
+    CHECK(frames == 45 && replies == 22 && !next(c, now + 39));
+    Packet blocked;
+    now += 40;
+    auto offer = c.prepare(blocked.bytes, now);
+    CHECK(offer && offer.value() && c.complete_transmit(offer.value()->token, false, now));
+    CHECK(seen(take(c, now)).fields.acknowledgment == irs + 1 + data.size());
+    CHECK(!next(c, now));
+    const auto one = Bytes{data}.first(1);
+    input(c, peer({0, 0, irs + 65537, iss + 1, tcp_ack, 60000}, one), now);
+    CHECK(c.write(one));
+    auto piggyback = seen(take(c, now));
+    CHECK(piggyback.payload.size() == 1 && piggyback.fields.acknowledgment == irs + 65538);
+    CHECK(!next(c, now + 40));
+
+    Connection<32, 8, 8> small;
+    establish(small);
+    input(small, peer({0, 0, irs + 1, iss + 1, tcp_ack, 60000}, Bytes{data}.first(8)), 101);
+    CHECK(seen(take(small, 101)).fields.window == 0);
+    CHECK(small.read(std::span{output}.first(1)).value() == 1 && !next(small, 102));
+    input(small, peer({0, 0, irs + 9, iss + 1, tcp_ack, 60000}, one), 103);
+    CHECK(seen(take(small, 103)).fields.window == 0);
+    CHECK(small.read(std::span{output}.first(3)).value() == 3);
+    CHECK(seen(take(small, 103)).fields.window == 4);
+}
+
 void slow_start_and_peer_window()
 {
     Big c;
@@ -824,6 +876,7 @@ void icmp_errors()
 
 int main()
 {
+    acknowledgments();
     wrapped_copy();
     slow_start_and_peer_window();
     fast_retransmit_and_recovery();

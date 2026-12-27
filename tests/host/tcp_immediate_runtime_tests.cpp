@@ -554,6 +554,9 @@ void poll_until_data(Kernel& kernel, Group group, i32 fd, Peer& peer, std::span<
     CHECK(peer.write(data));
     extension.send_peer(peer);
     CHECK(kernel.poll_network());
+    expect(!extension.count);
+    mock::now += Peer::ack_delay_ms * 1000000;
+    CHECK(kernel.poll_network());
     extension.receive_peer(peer);
     expect(native::step(kernel));
     expect(
@@ -587,6 +590,8 @@ void stream_messages(Kernel& kernel, Group group, i32 fd, Peer& peer)
     {
         CHECK(peer.write(data));
         extension.send_peer(peer);
+        CHECK(kernel.poll_network());
+        mock::now += Peer::ack_delay_ms * 1000000;
         CHECK(kernel.poll_network());
         extension.receive_peer(peer);
     };

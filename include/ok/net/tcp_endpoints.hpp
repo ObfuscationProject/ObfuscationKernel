@@ -111,6 +111,7 @@ struct PoolState
 struct IngressResult
 {
     bool matched{}, allocated{}, dropped{};
+    std::optional<usize> reply{};
 };
 
 template <typename Source>
@@ -1009,7 +1010,12 @@ private:
                 bump(*slot);
             }
             settle(i, now);
-            return IngressResult{true, false, received.value() == Ingress::ignored};
+            IngressResult result{true, false, received.value() == Ingress::ignored};
+            if (slot->used && slot->core->pending_ack_)
+            {
+                result.reply = i;
+            }
+            return result;
         }
         usize owner = Listeners;
         for (usize i = 0; i < Listeners; ++i)
@@ -1084,6 +1090,14 @@ public:
             return s;
         }
         now_ = now;
+        if (timed_ && *timed_ == now)
+        {
+            return {};
+        }
+        if (!pending_)
+        {
+            timed_ = now;
+        }
         if (!connection_count_)
         {
             return {};
@@ -1212,7 +1226,8 @@ private:
         std::span<std::byte> output,
         u64 now,
         std::optional<bool> local,
-        bool advance_timers
+        bool advance_timers,
+        std::optional<usize> reply = {}
     )
     {
         if (auto s = command_time(now); !s)
@@ -1243,9 +1258,9 @@ private:
         {
             return std::optional<EndpointPacket>{};
         }
-        for (usize checked = 0; checked < Connections; ++checked)
+        for (usize checked = 0; checked < (reply ? 1 : Connections); ++checked)
         {
-            const usize i = (round_robin_ + checked) % Connections;
+            const usize i = reply ? *reply : (round_robin_ + checked) % Connections;
             auto& slot = connections_[i];
             if (!slot.used || slot.terminal || (local && slot.core->peer().address.loopback() != *local)
                 || !ensure_connection(i))
@@ -1829,6 +1844,7 @@ private:
     std::array<ListenerSlot, Listeners> listeners_{};
     // Socket calls and the poller share the same coalesced readiness edges.
     std::array<u32, (Connections + Listeners + 31) / 32> changes_{};
+    std::optional<u64> timed_{};
     u64 now_{}, transmit_serial_{}, accept_serial_{}, accept_operation_serial_{};
     usize round_robin_{}, local_count_{}, connection_count_{}, accept_holds_{};
     TransmitTicket ticket_{};

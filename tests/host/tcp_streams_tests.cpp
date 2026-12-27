@@ -907,6 +907,50 @@ struct Device
     }
 };
 
+void ethernet_ack_batch()
+{
+    auto owner = fixture();
+    auto& f = *owner;
+    const auto fd = f.connected();
+    Device device;
+    const std::array<std::byte, 1460> data{};
+    const auto push = [&](u32 seq) { device.push(ethernet(packet(peer, local, seq, 101, tcp_ack, data))); };
+    const auto poll = [&]
+    {
+        CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 2));
+        CHECK(!f.service.endpoints().prepared());
+    };
+    const auto ack = [&](usize index)
+    {
+        auto ip = wire::ipv4(device.outgoing[index].view().subspan(14));
+        CHECK(ip);
+        auto segment = wire::tcp(ip.value());
+        CHECK(segment && segment.value().payload.empty());
+        return segment.value().fields.acknowledgment;
+    };
+    for (u32 i = 0; i < 4; ++i)
+    {
+        push(201 + i * data.size());
+    }
+    poll();
+    CHECK(device.sent == 2 && ack(0) == 3121 && ack(1) == 6041);
+    // One hole, then a partial and a complete fill in the same device pass.
+    push(8961);
+    push(6041);
+    push(7501);
+    poll();
+    CHECK(device.sent == 5 && ack(2) == 6041 && ack(3) == 7501 && ack(4) == 10421);
+    device.block_tx = true;
+    push(10421);
+    push(11881);
+    poll();
+    CHECK(device.sent == 5);
+    device.block_tx = false;
+    poll();
+    CHECK(device.sent == 6 && ack(5) == 13341);
+    CHECK(f.scheduler.close_descriptor(f.process().resources(), fd));
+}
+
 void ethernet_integration()
 {
     auto owner = fixture();
@@ -1184,6 +1228,7 @@ int main()
     linux_ipv6_profile<abi::linux_user::Profile::ppc>();
     ipv6_accept();
     socket_state_and_options();
+    ethernet_ack_batch();
     ethernet_integration();
     ethernet_link_passes();
     ethernet_failure_controls();
