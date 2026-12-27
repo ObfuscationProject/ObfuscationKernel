@@ -46,18 +46,23 @@ struct TerminalRef
 
 inline constexpr TerminalRef console_terminal_ref{0, 0};
 
-// One focused field per seat. Only disarming from the window side can
-// race a terminal change. Installation holds both locks.
+// One focused field per seat. Only the group is observed outside tty.
+// Zero disarms the watch, including when the window ends the field.
 struct PtyField
 {
     using Wake = void (*)();
     using Revoke = Wake (*)(u64 generation);
 
     TerminalRef terminal{};
-    ProcessId session{}, foreground{};
+    ProcessId session{};
     u64 generation{};
     Revoke revoke{};
-    std::atomic<bool> active{};
+    std::atomic<u32> foreground{};
+
+    [[nodiscard]] bool watches(ProcessId group) const
+    {
+        return group && foreground.load(std::memory_order_relaxed) == group;
+    }
 };
 
 struct PtyNotification

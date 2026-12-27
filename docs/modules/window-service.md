@@ -915,7 +915,9 @@ outside the terminal and window locks.
   PTYs. Twenty seeds of 128 exchanges vary ECHO, foreground, session,
   endpoint close and reuse from activation copy through dispatch. The
   threaded pass races ECHO-off against initial offers, delayed offers
-  and conditional writes. The PTY owner and scheduler wait models cover
+  and conditional writes. It also races activation against the last member
+  leaving a group and checks that unrelated group changes and key offers
+  take no terminal lock. The PTY owner and scheduler wait models cover
   input capacity, command characters, group membership and endpoint lifetime.
 - Guest checks belong to the paired ObfuscationOS `tests/native/window_steps.h`
   in the module-files gate. Exercise both personalities and the window

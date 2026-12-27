@@ -119,7 +119,7 @@ terminal instead of its 4 KiB slave queue).
 
 The [window service](window-service.md#pty-fields) can guard its one
 focused input field with a PTY master. The scheduler keeps a single
-`PtyField` (56 bytes in the x86_64 model). No terminal object grows.
+`PtyField` (48 bytes in the x86_64 model). No terminal object grows.
 An active generation covers both the reservation and the published
 field. Its end clears the watch. A new activation always gets a fresh
 generation, including after an ECHO or foreground round trip.

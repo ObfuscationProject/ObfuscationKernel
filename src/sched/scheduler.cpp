@@ -374,6 +374,32 @@ Result<ThreadId> SchedulerState::create_thread(ProcessId pid, arch::CpuContext i
     return create_thread_prepared(pid, initial_context, [](ThreadControlBlock&) { return Status::success(); });
 }
 
+// Only a watched departure needs tty. Re-enter in rank order and keep
+// tty through the mutation so a new watch cannot slip in after revocation.
+struct SchedulerState::PtyDeparture
+{
+    PtyNotification notice;
+    std::optional<TtyLock::Guard> tty;
+
+    template <typename Hold, typename Resource>
+    void prepare(
+        SchedulerState& scheduler,
+        const ProcessControlBlock& process,
+        std::optional<Hold>& hold,
+        Resource& resource
+    )
+    {
+        if (!scheduler.pty_field_.watches(process.process_group_id()))
+        {
+            return;
+        }
+        hold.reset();
+        tty.emplace(scheduler.tty_lock_);
+        scheduler.leave_pty_group(process, notice);
+        hold.emplace(resource);
+    }
+};
+
 Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuId cpu)
 {
     smp::check_bkl("SchedulerState::exit_thread");
@@ -388,8 +414,7 @@ Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuI
         return Status::not_found("thread retirement identity not found");
     }
     {
-        PtyNotification notice;
-        const TtyLock::Guard tty(tty_lock_);
+        PtyDeparture departure;
         auto& slot = task_slot(*process);
         std::optional<TaskHold> hold{std::in_place, slot};
         if (process->departed() || thread->state == ProcessState::exited)
@@ -404,13 +429,9 @@ Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuI
         {
             return Status::busy("thread-owned kernel stack must be retired first");
         }
-        if (pty_field_.active.load(std::memory_order_relaxed) && pty_field_.foreground == process->process_group_id()
-            && process->live_threads().size() == 1)
+        if (pty_field_.watches(process->process_group_id()) && process->live_threads().size() == 1)
         {
-            // Drop the task rank before the window callback.
-            hold.reset();
-            leave_pty_group(*process, notice);
-            hold.emplace(slot);
+            departure.prepare(*this, *process, hold, slot);
             if (thread_running_on_other_cpu(*thread, cpu))
             {
                 return Status::busy("thread selected during retirement");
@@ -2985,13 +3006,12 @@ Status SchedulerState::set_process_group(ProcessId caller, i32 pid, i32 pgid)
         }
     }
     {
-        PtyNotification notice;
-        const TtyLock::Guard tty(tty_lock_);
+        PtyDeparture departure;
+        std::optional<TableHold> table{std::in_place, task_table_};
         if (process->process_group_id() != static_cast<ProcessId>(pgid))
         {
-            leave_pty_group(*process, notice);
+            departure.prepare(*this, *process, table, task_table_);
         }
-        const TableHold table{task_table_};
         change_process_group(*process, static_cast<ProcessId>(pgid));
     }
     {
@@ -3028,10 +3048,9 @@ Result<ProcessId> SchedulerState::create_session(ProcessId caller)
         }
     }
     {
-        PtyNotification notice;
-        const TtyLock::Guard tty(tty_lock_);
-        leave_pty_group(*process, notice);
-        const TableHold table{task_table_};
+        PtyDeparture departure;
+        std::optional<TableHold> table{std::in_place, task_table_};
+        departure.prepare(*this, *process, table, task_table_);
         process->session_.id = caller;
         change_process_group(*process, caller);
     }
@@ -3264,10 +3283,9 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
     process->set_termination_signal(signal);
     if (auto* slot = visible_slot(pid))
     {
-        PtyNotification notice;
-        const TtyLock::Guard tty(tty_lock_);
-        leave_pty_group(*process, notice);
-        TaskGuard guard{*slot};
+        PtyDeparture departure;
+        std::optional<TaskHold> hold{std::in_place, *slot};
+        departure.prepare(*this, *process, hold, *slot);
         process->set_state(ProcessState::zombie);
         process->job_ = {};
         slot->set_flag(RunFlag::stopped, false);
@@ -4414,32 +4432,42 @@ bool SchedulerState::pty_recipient(private_pty::Handle master)
            && target->foreground && live_recipient(target->session, target->foreground);
 }
 
-PtyField& SchedulerState::watch_pty(private_pty::Handle master, u64 generation, PtyField::Revoke revoke)
+PtyField* SchedulerState::watch_pty(private_pty::Handle master, u64 generation, PtyField::Revoke revoke)
 {
     smp::check_held(tty_lock_, "SchedulerState::watch_pty");
-    const auto& target = *pty_transport_.terminal(master.slot, master.generation);
+    const auto* target = pty_transport_.terminal(master.slot, master.generation);
+    if (!target)
+    {
+        return nullptr;
+    }
+    // Publish before sampling membership under task_table and task. A
+    // departing member either sees the watch or is gone from this sample.
+    pty_field_.foreground.store(static_cast<u32>(target->foreground), std::memory_order_relaxed);
+    if (!pty_recipient(master))
+    {
+        pty_field_.foreground.store(0, std::memory_order_relaxed);
+        return nullptr;
+    }
     pty_field_.terminal = {static_cast<u16>(master.slot + 1), master.generation};
-    pty_field_.session = target.session;
-    pty_field_.foreground = target.foreground;
+    pty_field_.session = target->session;
     pty_field_.generation = generation;
     pty_field_.revoke = revoke;
-    pty_field_.active.store(true, std::memory_order_relaxed);
-    return pty_field_;
+    return &pty_field_;
 }
 
 void SchedulerState::revoke_pty(TerminalRef ref, PtyNotification& notice)
 {
-    if (pty_field_.terminal == ref && pty_field_.active.load(std::memory_order_relaxed))
+    if (pty_field_.terminal == ref && pty_field_.foreground.load(std::memory_order_relaxed))
     {
         notice.wake = pty_field_.revoke(pty_field_.generation);
-        pty_field_.active.store(false, std::memory_order_relaxed);
+        pty_field_.foreground.store(0, std::memory_order_relaxed);
     }
 }
 
 void SchedulerState::leave_pty_group(const ProcessControlBlock& process, PtyNotification& notice)
 {
-    if (pty_field_.active.load(std::memory_order_relaxed) && pty_field_.foreground == process.process_group_id()
-        && !live_recipient(pty_field_.session, pty_field_.foreground, process.pid()))
+    if (pty_field_.watches(process.process_group_id())
+        && !live_recipient(pty_field_.session, process.process_group_id(), process.pid()))
     {
         revoke_pty(pty_field_.terminal, notice);
     }

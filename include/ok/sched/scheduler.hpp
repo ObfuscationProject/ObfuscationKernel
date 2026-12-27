@@ -1820,7 +1820,7 @@ public:
 
     // Check and watch in one tty hold, with the window lock inside it.
     [[nodiscard]] bool pty_recipient(private_pty::Handle master);
-    PtyField& watch_pty(private_pty::Handle master, u64 generation, PtyField::Revoke revoke);
+    [[nodiscard]] PtyField* watch_pty(private_pty::Handle master, u64 generation, PtyField::Revoke revoke);
     // Enqueue under both locks, then deliver the returned wakes outside them.
     Result<u8> enqueue_pty_text(
         private_pty::Handle master,
@@ -2460,6 +2460,7 @@ private:
     void remember_hangup(ProcessId leader, ProcessId foreground, u16 terminal);
     void clear_association(TerminalRef ref, Terminal& target, PtyNotification& notice);
     bool live_recipient(ProcessId session, ProcessId group, ProcessId leaving = 0);
+    struct PtyDeparture;
     void leave_pty_group(const ProcessControlBlock& process, PtyNotification& notice);
     void revoke_pty(TerminalRef ref, PtyNotification& notice);
     PtyField pty_field_{};

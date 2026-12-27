@@ -311,8 +311,12 @@ mutex.
 (41). Activation and conditional enqueue can then check membership under
 `task_table` (46) and `task` (52). Terminal changes revoke a matching
 field synchronously under `window` before publishing the change under
-`tty`. A group departure checks for remaining live members and drops
-task locks before calling into the window service. File notifications
+`tty`. Activation publishes the watched group before its final live
+member check. A departure looks for that group under its usual table
+or task lock. If it misses the watch, the membership check observes the
+change. On a match it drops the lock, takes `tty`, checks for survivors
+and revokes without holding task locks. It retakes the original lock
+and commits the change before releasing `tty`. File notifications
 and PTY wakes for a conversion follow both spin locks. Neither key offers
 nor engine reads acquire `tty`.
 

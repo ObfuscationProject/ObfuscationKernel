@@ -451,7 +451,7 @@ void Service::end_field(bool recover)
 {
     if (pty_)
     {
-        pty_->active.store(false, std::memory_order_relaxed);
+        pty_->foreground.store(0, std::memory_order_relaxed);
         pty_ = nullptr;
     }
     field_pending_ = false;

@@ -506,7 +506,8 @@ Status SchedulerState::release_description(u16 id)
             {
                 PtyNotification notice;
                 const TtyLock::Guard tty(tty_lock_);
-                if (pty_field_.active.load(std::memory_order_relaxed) && pty_transport_.open_count(pty_endpoint) == 1)
+                if (pty_field_.foreground.load(std::memory_order_relaxed)
+                    && pty_transport_.open_count(pty_endpoint) == 1)
                 {
                     revoke_pty({static_cast<u16>(pty_endpoint.slot + 1), pty_endpoint.generation}, notice);
                 }
@@ -1691,9 +1692,8 @@ Result<u8> SchedulerState::enqueue_pty_text(
     smp::check_held(tty_lock_, "SchedulerState::enqueue_pty_text");
     const TerminalRef ref{static_cast<u16>(master.slot + 1), master.generation};
     const auto* target = terminal(ref);
-    if (!pty_field_.active.load(std::memory_order_relaxed) || generation != pty_field_.generation
-        || ref != pty_field_.terminal || !target || target->session != pty_field_.session
-        || target->foreground != pty_field_.foreground || !pty_recipient(master))
+    if (generation != pty_field_.generation || ref != pty_field_.terminal || !target
+        || target->session != pty_field_.session || !pty_field_.watches(target->foreground) || !pty_recipient(master))
     {
         return Status::no_device("PTY recipient changed");
     }

@@ -142,6 +142,14 @@ void pty_fields(Machine& machine)
 {
     PtyDesk d(machine);
     CHECK(d.begin() == -OK_ENXIO);
+#if defined(OK_LOCK_DEBUG)
+    const auto tty_holds = [] { return smp::lock_stat_total(smp::LockStat::tty, false); };
+    const auto idle = tty_holds();
+    CHECK(d.s.set_process_group(d.pid, d.child, d.pid));
+    CHECK(d.s.set_process_group(d.pid, d.child, d.child));
+    d.type(42);
+    CHECK(d.drain(d.program).size() == 2 && tty_holds() == idle);
+#endif
     d.echo(true);
     auto bad = d.field;
     bad.version++;
@@ -165,8 +173,16 @@ void pty_fields(Machine& machine)
     CHECK(!d.begin() && d.valid());
     const auto offer = d.drain(d.engine);
     CHECK(offer.size() == 1 && offer[0].field == d.field.field && offer[0].values[0] == 12);
+#if defined(OK_LOCK_DEBUG)
+    const auto armed = tty_holds();
+    CHECK(d.s.set_process_group(d.pid, d.child, d.pid));
+#endif
     d.type(30);
     d.type(31);
+#if defined(OK_LOCK_DEBUG)
+    CHECK(tty_holds() == armed);
+    CHECK(d.s.set_process_group(d.pid, d.child, d.child) && d.valid());
+#endif
     const auto before = wakes.load();
     d.echo(false);
     CHECK(wakes.load() > before && !d.valid());
@@ -394,6 +410,41 @@ void race_pty_fields(Machine& machine)
         CHECK(!d.valid());
     }
     change.join();
+
+    // Race admission with the only member leaving, then reuse its group.
+    d.echo(true);
+    d.foreground(d.child);
+    std::thread leave(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu(1);
+            for (unsigned i = 0; i < rounds; ++i)
+            {
+                sync.arrive_and_wait();
+                CHECK(d.s.set_process_group(d.pid, d.child, d.pid));
+                sync.arrive_and_wait();
+            }
+        }
+    );
+    for (unsigned i = 0; i < rounds; ++i)
+    {
+        sync.arrive_and_wait();
+        const auto result = d.begin();
+        sync.arrive_and_wait();
+        CHECK(!result || result == -OK_ENXIO);
+        CHECK(d.s.set_process_group(d.pid, d.child, d.child) && !d.valid());
+        d.type(30);
+        for (const auto& event : d.drain(d.engine))
+        {
+            CHECK(event.type == OK_WINDOW_EVENT_TEXT_FIELD && !event.field);
+        }
+        const auto direct = d.drain(d.program);
+        CHECK(
+            direct.size() >= 2 && direct[direct.size() - 2].type == OK_WINDOW_EVENT_KEY
+            && !direct[direct.size() - 2].field
+        );
+    }
+    leave.join();
     CHECK(!test::lock_violations());
 }
 #endif

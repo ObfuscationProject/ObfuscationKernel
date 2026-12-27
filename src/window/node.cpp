@@ -646,15 +646,22 @@ Status begin_pty_field(Connection& connection, const ModuleCall& call, uptr argu
             {
                 return reserved;
             }
-            service.bind_pty(scheduler.watch_pty(master, field.field, revoke_pty));
+            auto* watch = scheduler.watch_pty(master, field.field, revoke_pty);
+            if (!watch)
+            {
+                service.finish_field(connection, field, false);
+                return Status::no_device("PTY group departed");
+            }
+            service.bind_pty(*watch);
             return u8{};
         }
     );
+    // A failed reservation can still have ended the preceding field.
+    wake();
     if (!status)
     {
         return status;
     }
-    wake();
     record.field = field.field;
     const auto stored = store(call, argument, record);
     const auto finished = run([&](Retired&) { return service.finish_field(connection, field, stored.ok()); });

@@ -1107,21 +1107,21 @@ void test_pty_field()
         {
             return false;
         }
-        s.watch_pty(
-            endpoint,
-            generation,
-            [](u64 old) -> PtyField::Wake
-            {
-                CHECK(current->tty_lock().owned_by_current_cpu());
-                revoked = old;
-                return []
-                {
-                    CHECK(!current->tty_lock().owned_by_current_cpu());
-                    ++woken;
-                };
-            }
-        );
-        return true;
+        return s.watch_pty(
+                   endpoint,
+                   generation,
+                   [](u64 old) -> PtyField::Wake
+                   {
+                       CHECK(current->tty_lock().owned_by_current_cpu());
+                       revoked = old;
+                       return []
+                       {
+                           CHECK(!current->tty_lock().owned_by_current_cpu());
+                           ++woken;
+                       };
+                   }
+               )
+               != nullptr;
     };
     const auto echo = [&](bool on)
     {
