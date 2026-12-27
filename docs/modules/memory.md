@@ -271,15 +271,71 @@ Memfds retain their previous rules. Mapping a whole page past EOF is
 refused, and ftruncate returns EBUSY if it would drop an aliased or pinned
 page. A private memfd snapshot remains independent.
 
-Writable MAP_SHARED on other ordinary files remains unsupported. A private
-snapshot cannot propagate changes to other mappings or descriptor reads.
-The provider needs a cache keyed by inode identity and page offset with
-pinnable frames shared by reads, writes and every mapping. The current
-RAM file buffers and ext4 cache do not offer that mapping contract.
-Mappings need references across fork, close and unlink. Write faults or
-hardware dirty tracking must feed writeback and msync. Truncation needs
-reverse mapping, translation invalidation on every CPU using the address
-space, zeroing the last partial page and SIGBUS beyond EOF. Reclaim must
-wait for invalidation and the last pin. Provider I/O must run outside the
-page and translation spin locks. Existing shared memfd mappings retain
-their own backing.
+### Ordinary shared files
+
+Writable durable ext4 mounts with a bound page cache accept MAP_SHARED
+on regular files, including read-only mappings. Other providers still
+refuse ordinary shared mappings. MAP_PRIVATE keeps its previous eager
+snapshot semantics, including its previous treatment of EOF. A descriptor
+must allow reading. Shared write permission, whether requested at mmap
+or later by mprotect, requires a writable description at mmap. Ext4
+also checks the inode and the range up to EOF before granting write
+authority. Unsupported flags such as noatime on an extent inode and
+ranges containing unwritten extents prevent writable shared mappings.
+A read-only mapping of such a range stays read-only.
+
+The runtime keeps one native frame per retained node and aligned 4 KiB
+offset. Hard links, independent opens and fork share that frame. The
+[provider rules](ext4-storage.md#mapped-file-io) make it authoritative until
+its last alias and pin go away and write-back succeeds. Unwritable pages
+are dropped once the file has no link, mapping or open description, and at
+[shutdown](ext4-storage.md#mapped-file-io). A private
+snapshot reads the current contents through the same provider. The shared
+frame uses the native user quota, with one address-space charge per alias.
+
+The fixed runtime tables hold 64 files, 1024 distinct pages and 4096
+aliases in total. Each process can hold at most 1024 aliases across
+ordinary shared files, including staged mappings and pages beyond EOF.
+Fork charges the child separately. Retirement and rollback return the
+alias slots. Unwritten pages retain their file slots even after close.
+With 64 such linked files, mapping a new shared file returns ENOMEM
+until a slot is reclaimed. All pages, including inaccessible ones, are allocated
+during mmap. Limits and failed staging return an error without publishing
+partial mappings. Clean unused frames are released on retirement. There is
+no eviction of live mappings or swap. mremap can shrink, but cannot
+extend or move these mappings.
+
+Writable access starts withheld in every new alias, including fork and
+mprotect. The existing fault and kernel copy recovery paths mark the
+page dirty before granting write access in place, even with eager fork.
+Write-back takes the current dirty list, clears each page's queued bit
+before rearming its aliases and quiesces the old translations. A writer
+that faults again queues the page for the next pass. Stores before
+revocation are visible to the provider. Stores racing the provider can
+also reach that pass, and the new dirty entry is preserved.
+
+Holes inside the file read as zero. A write fault does not reserve disk
+space. A later write-back may allocate all blocks covered by the page
+up to EOF. The last partial page is zero-filled and never extends the file.
+A whole page beyond EOF takes the same SIGBUS termination path as named
+shared memory. Shrink revokes whole pages under each owner's mm with one
+directory clone and one translation update per affected owner. It checks
+pins before calling the provider. A refusal leaves the old size
+and bytes available for fault recovery. Successful shrink clears the cut
+bytes and drops dirty entries for whole pages beyond EOF so that regrowth
+keeps those holes sparse. A captured shrink publishes these changes
+before its first wait. Completing later ext4 steps needs no VM frames.
+Growth clears the old partial tail again and
+makes the retained frames recoverable on a user or kernel fault.
+Revocation can fail under
+directory allocation pressure or with EBUSY on a pin.
+
+Linux msync accepts MS_SYNC, MS_ASYNC and MS_INVALIDATE. The two timing
+flags conflict. Both modes synchronously transfer dirty pages for each
+file selected by the range and run its mount-wide ext4 barrier. A failed
+file does not prevent the remaining syncs. The cache is coherent, so
+invalidate needs no reload.
+An unmapped page returns ENOMEM. Anonymous pages, private snapshots,
+memfds and named memory have no disk work. Driver mapping areas are
+outside this interface. See [locking](locking.md#ordinary-file-mappings)
+and `scripts/test_mapped_files.py` for the hosted integration checks.

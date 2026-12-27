@@ -2,6 +2,7 @@
 
 #include "clock_counter.hpp"
 #include "ok/smp/lock.hpp"
+#include "second_reference.hpp"
 
 #include <atomic>
 
@@ -298,33 +299,43 @@ struct PlatformClock
         return *reinterpret_cast<volatile u8*>(io + 0x71);
     }
 
-    static bool wait_update(bool active)
+    // The chip's update flag and seconds; never written here.
+    struct Rtc
     {
-        for (u32 attempt = 0; attempt < 100000000; ++attempt)
+        bool binary;
+
+        u32 count() const
         {
-            if (((rtc(0x0a) & 0x80) != 0) == active)
-            {
-                return true;
-            }
+            return static_cast<u32>(read());
         }
-        return false;
-    }
+
+        bool updating() const
+        {
+            return (rtc(0x0a) & 0x80) != 0;
+        }
+
+        u8 second() const
+        {
+            const u8 value = rtc(0x00);
+            return binary ? value : static_cast<u8>((value >> 4) * 10 + (value & 0x0f));
+        }
+    };
 
     static Result<u64> frequency()
     {
-        // Two rising UIP edges delimit one RTC second independently of Count
-        // frequency. Do not alter the RTC or assume Count is CPU clock / 2.
-        if ((rtc(0x0b) & 0x80) != 0 || !wait_update(false) || !wait_update(true))
+        // Do not alter the RTC or assume Count is CPU clock / 2.
+        const u8 control = rtc(0x0b);
+        if ((control & 0x80) != 0)
         {
             return Status::io_error("Malta RTC reference is unavailable");
         }
-        const auto first = static_cast<u32>(read());
-        if (!wait_update(false) || !wait_update(true))
+        Rtc chip{(control & 0x04) != 0};
+        const u32 ticks = detail::SecondReference<Rtc>{chip}.frequency();
+        if (ticks == 0)
         {
-            return Status::io_error("Malta RTC reference did not advance");
+            return Status::io_error("Malta RTC reference gave no verified second");
         }
-        const auto second = static_cast<u32>(read());
-        return u64{static_cast<u32>(second - first)};
+        return u64{ticks};
     }
 };
 #elif defined(OK_ARCH_TARGET_PPC)

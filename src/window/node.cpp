@@ -9,14 +9,20 @@
 
 #include "ok/window/node.hpp"
 
+#include "ok/arch/clock.hpp"
 #include "ok/core/module_files.hpp"
 #include "ok/core/module_loader.hpp"
+#include "ok/display/seat.hpp"
 #include "ok/fs/module_file_table.hpp"
+#include "ok/smp/rcu_state.hpp"
 #include "ok/syscall/linux.hpp"
 #include "ok/uapi/syscall.h"
+#include "ok/user/module_mappings.hpp"
+#include "ok/window/input.hpp"
 #include "ok/window/service.hpp"
 
 #include <new>
+#include <utility>
 
 namespace ok::window
 {
@@ -28,9 +34,22 @@ using Guard = Lock::Guard;
 constinit Lock lock{};
 constinit Service service{};
 
+// A fork shares its view. Only the current compositor's views are linked.
+struct PictureView
+{
+    PictureView* next{};
+    Buffer* buffer{};
+    usize references{};
+    bool revoked{};
+};
+
+// Reserved for the node's lifetime. Revocation must work without allocating.
+memory::PhysicalFrame zero_page{};
+PictureView* views{};
+bool revoking{};
+constinit std::array<InputDecoder, OK_INPUT_MAX_DEVICES> decoders{};
+
 constexpr usize read_chunk = 16;
-// A buffer's storage is a table of table pages, each naming data pages.
-constexpr usize table_entries = buffer_page_size / sizeof(uptr);
 
 i64 result(const Status& status)
 {
@@ -71,7 +90,7 @@ void discard_page(uptr address)
 
 usize storage_bytes(const Buffer& buffer)
 {
-    return (buffer.pages + table_entries - 1) / table_entries * sizeof(uptr);
+    return buffer_tables(buffer.pages) * sizeof(uptr);
 }
 
 uptr& page_entry(const Buffer& buffer, usize page)
@@ -94,6 +113,7 @@ void discard_buffer(Buffer* buffer)
                 break;
             }
             discard_page(address);
+            smp::rcu_checkpoint();
         }
         for (usize table = 0; table < storage_bytes(*buffer) / sizeof(uptr) && tables[table]; ++table)
         {
@@ -116,6 +136,7 @@ bool fill_buffer(Buffer& buffer)
     buffer.storage = storage.value();
     for (usize page = 0; page < buffer.pages; ++page)
     {
+        smp::rcu_checkpoint();
         auto& table = static_cast<uptr*>(buffer.storage)[page / table_entries];
         if (!table && !(table = make_page()))
         {
@@ -131,6 +152,15 @@ bool fill_buffer(Buffer& buffer)
 
 void discard(Retired& retired)
 {
+    if (retired.index)
+    {
+        discard(retired.index);
+    }
+    while (auto* account = retired.accounts)
+    {
+        retired.accounts = account->next;
+        discard(account);
+    }
     while (auto* window = retired.windows)
     {
         retired.windows = window->next;
@@ -141,30 +171,46 @@ void discard(Retired& retired)
         retired.buffers = buffer->next;
         discard_buffer(buffer);
     }
+    if (retired.pages)
+    {
+        const Guard guard(lock);
+        service.refund_pages(retired);
+    }
 }
 
-// Wakes the readers and polls of every connection that has news. The file
-// reference keeps a connection's file from being released before its wake.
+void discard(SceneWindows& snapshot)
+{
+    for (auto* page : snapshot.pages)
+    {
+        if (page)
+        {
+            discard(page);
+        }
+    }
+}
+
+// Pin one batch so new notifications cannot prolong this call.
 void wake()
 {
-    for (;;)
+    std::array<ModuleFile*, fs::ModuleFileTable::kernel_file_capacity> files;
+    usize count = 0;
     {
-        ModuleFile* file{};
-        {
-            const Guard guard(lock);
-            auto* connection = service.take_wake();
-            if (!connection)
+        const Guard guard(lock);
+        service.take_wakes(
+            [&](Connection& connection)
             {
-                return;
+                auto* file = static_cast<ModuleFile*>(connection.file);
+                if (fs::kernel_module_files.reference(file))
+                {
+                    files[count++] = file;
+                }
             }
-            file = static_cast<ModuleFile*>(connection->file);
-            if (!fs::kernel_module_files.reference(file))
-            {
-                continue; // Its last descriptor is closing.
-            }
-        }
-        native_module_file_wake(file);
-        static_cast<void>(fs::kernel_module_files.put(file));
+        );
+    }
+    for (usize i = 0; i < count; ++i)
+    {
+        native_module_file_wake(files[i]);
+        static_cast<void>(fs::kernel_module_files.put(files[i]));
     }
 }
 
@@ -216,8 +262,15 @@ Status create_desktop(Connection& connection, const ModuleCall& call, uptr argum
     {
         return status;
     }
-    if (auto status = run([&](Retired&) { return service.create_desktop(connection, record); }); !status)
+    static_assert(sizeof(WindowIndex) <= buffer_page_size);
+    auto* index = make<WindowIndex>();
+    if (!index)
     {
+        return Status::no_memory("desktop index");
+    }
+    if (auto status = run([&](Retired&) { return service.create_desktop(connection, record, *index); }); !status)
+    {
+        discard(index);
         return status;
     }
     const auto stored = store(call, argument, record);
@@ -274,29 +327,279 @@ Status create_buffer(Connection& connection, const ModuleCall& call, uptr argume
     }
     const bool filled = fill_buffer(*buffer);
     const auto attached = run(
-        [&](Retired&)
+        [&](Retired& retired)
         {
             const auto status =
                 filled ? service.attach_buffer(connection, record, *buffer) : Status::no_memory("buffer pages");
             if (!status)
             {
-                service.cancel_buffer(*buffer);
+                service.cancel_buffer(*buffer, retired);
             }
             return status;
         }
     );
     if (!attached)
     {
-        discard_buffer(buffer);
         return attached;
     }
     const auto stored = store(call, argument, record);
-    if (!stored)
+    const auto finished =
+        run([&](Retired& retired) { return service.finish_buffer(connection, *buffer, stored.ok(), retired); });
+    return stored ? finished : stored;
+}
+
+// Between a clipboard item's pages and the program; copy(kernel bytes, user address, size).
+template <typename Copy>
+Status copy_item(const Buffer& item, uptr address, usize bytes, Copy&& copy)
+{
+    for (usize at = 0; at < bytes; at += buffer_page_size)
     {
-        static_cast<void>(run([&](Retired& retired)
-                              { return service.destroy_buffer(connection, record.buffer, retired); }));
+        const usize size = bytes - at < buffer_page_size ? bytes - at : buffer_page_size;
+        if (auto status = copy(reinterpret_cast<void*>(page_entry(item, at / buffer_page_size)), address + at, size);
+            !status)
+        {
+            return status;
+        }
     }
-    return stored;
+    return Status::success();
+}
+
+// The record's address and size name memory the program may use so.
+bool names_memory(const ModuleCall& call, const ok_window_clipboard& record, usize bytes, bool write)
+{
+    return record.data == static_cast<uptr>(record.data)
+           && (!bytes || native_module_user_range(call, static_cast<uptr>(record.data), bytes, write));
+}
+
+Status set_clipboard(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_clipboard record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    if (!native_module_user_range(call, argument, sizeof(record), true))
+    {
+        return Status::fault("clipboard answer");
+    }
+    Buffer* item{};
+    if (record.length)
+    {
+        item = make<Buffer>();
+        if (!item)
+        {
+            return Status::no_memory("clipboard record");
+        }
+        if (auto status = run([&](Retired&) { return service.reserve_clipboard(connection, record, *item); }); !status)
+        {
+            discard(item);
+            return status;
+        }
+    }
+    auto status = Status::success();
+    if (!names_memory(call, record, record.length, false))
+    {
+        status = Status::fault("clipboard bytes");
+    }
+    else if (item && !fill_buffer(*item))
+    {
+        status = Status::no_memory("clipboard pages");
+    }
+    else if (item)
+    {
+        status = copy_item(
+            *item,
+            static_cast<uptr>(record.data),
+            record.length,
+            [&](void* bytes, uptr address, usize size)
+            { return native_module_copy_from_user(call, bytes, address, size); }
+        );
+    }
+    auto answer = record;
+    if (status)
+    {
+        status = run([&](Retired&) { return service.prepare_clipboard(connection, answer, item); });
+    }
+    if (status)
+    {
+        status = store(call, argument, answer);
+    }
+    return run(
+        [&](Retired& retired)
+        {
+            const auto set = status ? service.set_clipboard(connection, record, item, retired, answer.item) : status;
+            if (!set && item)
+            {
+                service.cancel_buffer(*item, retired);
+            }
+            return set;
+        }
+    );
+}
+
+Status get_clipboard(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_clipboard record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    const usize room = record.length;
+    Buffer* item{};
+    auto status = run(
+        [&](Retired&)
+        {
+            auto read = service.read_clipboard(connection, record);
+            if (read)
+            {
+                item = read.value();
+            }
+            return read.status();
+        }
+    );
+    if (!item)
+    {
+        return status ? store(call, argument, record) : status;
+    }
+    const usize bytes = record.length < room ? record.length : room;
+    status = names_memory(call, record, bytes, true)
+                 ? copy_item(
+                       *item,
+                       static_cast<uptr>(record.data),
+                       bytes,
+                       [&](const void* from, uptr address, usize size)
+                       { return native_module_copy_to_user(call, address, from, size); }
+                   )
+                 : Status::fault("clipboard bytes");
+    static_cast<void>(run(
+        [&](Retired& retired)
+        {
+            service.unmap_buffer(*item, retired);
+            return Status::success();
+        }
+    ));
+    return status ? store(call, argument, record) : status;
+}
+
+Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_scene record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    const usize room =
+        record.capacity < OK_WINDOW_MAX_DESKTOP_WINDOWS ? record.capacity : OK_WINDOW_MAX_DESKTOP_WINDOWS;
+    const usize bytes = room * sizeof(ok_window_scene_window);
+    const auto address = static_cast<uptr>(record.windows);
+    // Checked first: what changed since the scene before is told once.
+    if (!native_module_user_range(call, argument, sizeof(record), true) || record.windows != address
+        || (bytes && !native_module_user_range(call, address, bytes, true)))
+    {
+        return Status::fault("the scene's room");
+    }
+    SceneWindows snapshot{};
+    {
+        const Guard guard(lock);
+        if (auto status = service.check_compositor(connection); !status)
+        {
+            return status;
+        }
+        if (revoking)
+        {
+            return Status::no_device("seat lost");
+        }
+        snapshot = std::exchange(connection.snapshot, {});
+    }
+    // Concurrent calls each own their copy until the last user store.
+    auto status = Status::success();
+    for (usize i = 0; i * SceneWindows::per_page < room; ++i)
+    {
+        auto& page = snapshot.pages[i];
+        if (!page && !(page = make<SceneWindows::Page>()))
+        {
+            status = Status::no_memory("scene page");
+            break;
+        }
+    }
+    u64 generation{};
+    if (status)
+    {
+        const Guard guard(lock);
+        status =
+            revoking ? Status::no_device("seat lost") : service.take_scene(connection, record, snapshot, generation);
+    }
+    const bool taken = status.ok();
+    for (usize at = 0; status && at < record.count; at += SceneWindows::per_page)
+    {
+        const usize left = record.count - at;
+        const usize count = left < SceneWindows::per_page ? left : SceneWindows::per_page;
+        constexpr usize stride = sizeof(ok_window_scene_window);
+        status = native_module_copy_to_user(call, address + at * stride, &snapshot[at], count * stride);
+    }
+    if (status)
+    {
+        status = store(call, argument, record);
+    }
+    {
+        const Guard guard(lock);
+        // During revocation the zap must finish before the scene lets go.
+        if (taken && !revoking)
+        {
+            service.finish_scene(connection, record.serial, generation, status.ok());
+        }
+        for (usize i = 0; i < snapshot.pages.size(); ++i)
+        {
+            if (!connection.snapshot.pages[i])
+            {
+                connection.snapshot.pages[i] = std::exchange(snapshot.pages[i], nullptr);
+            }
+        }
+    }
+    discard(snapshot);
+    wake();
+    return status;
+}
+
+Status get_title(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_title record{};
+    auto status = load(call, argument, record);
+    if (status)
+    {
+        status = run([&](Retired&) { return service.read_title(connection, record); });
+    }
+    return status ? store(call, argument, record) : status;
+}
+
+// A view keeps one buffer reference until the last copy and zap are done.
+void close_view(PictureView& view)
+{
+    Retired retired{};
+    {
+        const Guard guard(lock);
+        if (--view.references)
+        {
+            return;
+        }
+        if (!view.revoked)
+        {
+            auto** link = &views;
+            while (*link != &view)
+            {
+                link = &(*link)->next;
+            }
+            *link = view.next;
+        }
+        service.unmap_buffer(*view.buffer, retired);
+    }
+    discard(retired);
+    discard(&view);
+}
+
+bool compositor_file(const ModuleFile& file)
+{
+    return static_cast<const Connection*>(file.private_data)->role == OK_WINDOW_ROLE_COMPOSITOR;
 }
 
 class WindowNode final : public ModuleFileOperations
@@ -309,7 +612,18 @@ public:
         {
             return Status::no_memory("window connection");
         }
-        const auto status = run([&](Retired&) { return service.open(*connection, call.euid, &file); });
+        auto* candidate = make<Account>();
+        if (!candidate)
+        {
+            discard(connection);
+            return Status::no_memory("window account");
+        }
+        candidate->pid = call.pid;
+        const auto status = run([&](Retired&) { return service.open(*connection, call.euid, &file, candidate); });
+        if (connection->account != candidate)
+        {
+            discard(candidate);
+        }
         if (!status)
         {
             discard(connection);
@@ -325,10 +639,15 @@ public:
         static_cast<void>(run(
             [&](Retired& retired)
             {
+                if (connection->role == OK_WINDOW_ROLE_COMPOSITOR && !connection->ended)
+                {
+                    decoders = {};
+                }
                 service.close(*connection, retired);
                 return Status::success();
             }
         ));
+        discard(connection->snapshot);
         discard(connection);
     }
 
@@ -346,7 +665,11 @@ public:
             case OK_WINDOW_IOC_CONNECT:
                 return with(
                     ok_window_connect{},
-                    [&](const auto& record) { return service.connect(connection, call.euid, record); }
+                    [&](const auto& record)
+                    {
+                        const bool seat = !revoking && call.pid && display::seat().recent_holder() == call.pid;
+                        return service.connect(connection, call.euid, record, seat);
+                    }
                 );
             case OK_WINDOW_IOC_CREATE_DESKTOP:
                 return result(create_desktop(connection, call, argument));
@@ -375,6 +698,37 @@ public:
                     ok_window_present{},
                     [&](const auto& record) { return service.present(connection, record); }
                 );
+            case OK_WINDOW_IOC_ACT:
+                return with(ok_window_action{}, [&](const auto& record) { return service.act(connection, record); });
+            case OK_WINDOW_IOC_SET_SCREEN:
+                return with(
+                    ok_window_screen{},
+                    [&](const auto& record) { return service.set_screen(connection, record); }
+                );
+            case OK_WINDOW_IOC_SET_CLIPBOARD:
+                return result(set_clipboard(connection, call, argument));
+            case OK_WINDOW_IOC_GET_CLIPBOARD:
+                return result(get_clipboard(connection, call, argument));
+            case OK_WINDOW_IOC_GET_SCENE:
+                return result(get_scene(connection, call, argument));
+            case OK_WINDOW_IOC_FRAME_DONE:
+                return with(
+                    ok_window_frame{},
+                    [&](const auto& record)
+                    { return revoking ? Status::no_device("seat lost") : service.frame_done(connection, record); }
+                );
+            case OK_WINDOW_IOC_GET_TITLE:
+                return result(get_title(connection, call, argument));
+            case OK_WINDOW_IOC_LOCK:
+                return result(run(
+                    [&](Retired&)
+                    {
+                        const auto now = arch::monotonic_nanoseconds();
+                        return now ? service.lock_desktop(connection, argument, now.value()) : now.status();
+                    }
+                ));
+            case OK_WINDOW_IOC_UNLOCK:
+                return result(run([&](Retired&) { return service.unlock_desktop(connection, argument); }));
             default:
                 return -OK_ENOTTY;
         }
@@ -412,25 +766,70 @@ public:
     {
         const auto& connection = *static_cast<const Connection*>(file.private_data);
         const Guard guard(lock);
-        return (Service::readable(connection) ? module_poll_in : 0U) | (connection.ended ? module_poll_hup : 0U);
+        return (service.readable(connection) ? module_poll_in : 0U) | (connection.ended ? module_poll_hup : 0U);
     }
 
     i64 mmap(ModuleFile& file, const ModuleCall&, const ModuleMapRequest& request, ModuleMapping& mapping) override
     {
-        const Guard guard(lock);
-        auto buffer = service.map_buffer(*static_cast<Connection*>(file.private_data), request.offset, request.length);
-        if (!buffer)
+        auto& connection = *static_cast<Connection*>(file.private_data);
+        const bool write = request.protection & OK_PROT_WRITE;
         {
-            return result(buffer.status());
+            const Guard guard(lock);
+            if (!compositor_file(file))
+            {
+                auto buffer = service.map_buffer(connection, request.offset, request.length, write);
+                if (!buffer)
+                {
+                    return result(buffer.status());
+                }
+                mapping = {buffer.value(), 0, false, connection.desktop->greeter};
+                return 0;
+            }
         }
-        mapping = {buffer.value(), 0};
-        return 0;
+        if (!user::native::zap_module_mappings)
+        {
+            return -OK_ENXIO;
+        }
+        auto* view = make<PictureView>();
+        if (!view)
+        {
+            return -OK_ENOMEM;
+        }
+        i64 error = -OK_ENXIO;
+        {
+            const Guard guard(lock);
+            if (!revoking)
+            {
+                auto buffer = service.map_buffer(connection, request.offset, request.length, write);
+                if (buffer)
+                {
+                    *view = {views, buffer.value(), 1, false};
+                    views = view;
+                    mapping = {view, 0, true};
+                    return 0;
+                }
+                error = result(buffer.status());
+            }
+        }
+        discard(view);
+        return error;
     }
 
-    i64 fault(ModuleFile&, void* object, u64 page, ModuleFault& fault) override
+    i64 fault(ModuleFile& file, void* object, u64 page, ModuleFault& fault) override
     {
-        // The mapping's reference keeps the buffer, and its pages never move.
-        const auto& buffer = *static_cast<const Buffer*>(object);
+        auto* mapped = static_cast<Buffer*>(object);
+        if (compositor_file(file))
+        {
+            const Guard guard(lock);
+            const auto& view = *static_cast<const PictureView*>(object);
+            mapped = view.buffer;
+            if (page < mapped->pages && (revoking || view.revoked))
+            {
+                fault = {zero_page, memory::MappingAttribute::cached};
+                return 0;
+            }
+        }
+        const auto& buffer = *mapped;
         if (page >= buffer.pages)
         {
             return -OK_EFAULT;
@@ -444,14 +843,24 @@ public:
         return 0;
     }
 
-    void map_open(ModuleFile&, void* object) override
+    void map_open(ModuleFile& file, void* object) override
     {
         const Guard guard(lock);
+        if (compositor_file(file))
+        {
+            ++static_cast<PictureView*>(object)->references;
+            return;
+        }
         Service::duplicate_mapping(*static_cast<Buffer*>(object));
     }
 
-    void map_close(ModuleFile&, void* object) override
+    void map_close(ModuleFile& file, void* object) override
     {
+        if (compositor_file(file))
+        {
+            close_view(*static_cast<PictureView*>(object));
+            return;
+        }
         static_cast<void>(run(
             [&](Retired& retired)
             {
@@ -463,6 +872,138 @@ public:
 };
 
 constinit WindowNode node{};
+
+// The seat's input while a compositor is connected.
+class SeatInput final : public display::InputTaker
+{
+public:
+    bool takes() override
+    {
+        const Guard guard(lock);
+        return service.takes_input() && !revoking;
+    }
+
+    void seat_lost(u32 pending, bool blanked) override
+    {
+        // Redirect faults first. Keep the scene until every translation is gone.
+        for (;;)
+        {
+            PictureView* view{};
+            {
+                const Guard guard(lock);
+                view = views;
+                if (!view)
+                {
+                    revoking = false;
+                    service.seat_lost(pending, blanked);
+                    decoders = {};
+                    break;
+                }
+                revoking = true;
+                ++view->references;
+            }
+            const auto zapped = user::native::zap_module_mappings(view, 0, 0);
+            if (zapped)
+            {
+                const Guard guard(lock);
+                views = view->next;
+                view->revoked = true;
+            }
+            close_view(*view);
+            if (!zapped)
+            {
+                retry_ = true;
+                pending_ = pending;
+                blanked_ = blanked;
+                return;
+            }
+        }
+        retry_ = false;
+        wake();
+    }
+
+    u64 blanks(u64 nanoseconds) override
+    {
+        if (retry_)
+        {
+            seat_lost(pending_, blanked_);
+        }
+        const Guard guard(lock);
+        return revoking ? 0 : service.cover(nanoseconds);
+    }
+
+    void retirement_blanked(u32 displays) override
+    {
+        if (retry_)
+        {
+            pending_ &= ~displays;
+            blanked_ = true;
+        }
+        {
+            const Guard guard(lock);
+            service.retirement_blanked(displays);
+        }
+        wake();
+    }
+
+    void blanked(u64 generation, bool performed) override
+    {
+        {
+            const Guard guard(lock);
+            service.confirm_cover(generation, performed);
+        }
+        wake();
+    }
+
+    bool begin_present(u32 display) override
+    {
+        const Guard guard(lock);
+        return !revoking && service.begin_present(display);
+    }
+
+    void presented(u32 display) override
+    {
+        const Guard guard(lock);
+        service.presented(display);
+    }
+
+    void input_lost(u32 device, u64 now_ns) override
+    {
+        const Guard guard(lock);
+        decoders[device] = {};
+        service.input_lost(device, static_cast<u32>(now_ns / 1'000'000));
+    }
+
+    bool input(
+        u32 device,
+        std::span<const ok_input_event> events,
+        const std::array<display::InputAxis, 2>& axes
+    ) override
+    {
+        const Guard guard(lock);
+        if (!service.takes_input() || revoking)
+        {
+            return false;
+        }
+        for (const auto& event : events)
+        {
+            decoders[device].feed(service, event, axes, device);
+        }
+        return true;
+    }
+
+    void finish_input() override
+    {
+        wake();
+    }
+
+private:
+    bool retry_{};
+    u32 pending_{};
+    bool blanked_{};
+};
+
+constinit SeatInput seat_input{};
 } // namespace
 
 Status start_service()
@@ -476,10 +1017,9 @@ Status start_service()
     {
         return Status::unsupported("window buffers need 4 KiB pages");
     }
-    // Half of the memory may hold pictures, a quarter those of one desktop;
-    // an eighth is kept for the login screen.
+    // The revocation page shares the half-RAM allowance with picture storage.
     const usize total = frames->total_frames();
-    service.limit({total / 2, total / 4, total / 8});
+    service.limit({total / 2 ? total / 2 - 1 : 0, total / 4, total / 8});
     auto& files = fs::kernel_module_files;
     auto region =
         files.register_region(fs::kernel_file_slot, fs::window_major, fs::window_minor, 1, "window", node, nullptr);
@@ -487,7 +1027,22 @@ Status start_service()
     {
         return region.status();
     }
+    auto page = kernel_memory().allocate_pages(memory::kernel_memory_slot, 0, memory::AllocationContext::kernel);
+    if (!page)
+    {
+        static_cast<void>(files.unregister_region(fs::kernel_file_slot, region.value()));
+        return page.status();
+    }
+    zero_page = page.value();
     // Anyone may open it: what a connection may do depends on its role.
-    return files.add_node(fs::kernel_file_slot, region.value(), fs::window_minor, "windows", 0666);
+    auto status = files.add_node(fs::kernel_file_slot, region.value(), fs::window_minor, "windows", 0666);
+    if (!status)
+    {
+        static_cast<void>(kernel_memory().put_pages(zero_page));
+        static_cast<void>(files.unregister_region(fs::kernel_file_slot, region.value()));
+        return status;
+    }
+    display::seat().set_input_taker(seat_input);
+    return status;
 }
 } // namespace ok::window

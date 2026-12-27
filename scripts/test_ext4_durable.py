@@ -21,15 +21,17 @@ power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
 3. Own journal, independent recovery: images cut right after commit FLUSHes
    (before checkpoint) are recovered by this writer and by e2fsck; both trees
    must agree and both images must be clean.
-4. Power-cut matrix: every device operation of a 76/209-step workload is a cut
+4. Power-cut matrix: every device operation of the mutation workload is a cut
    point with four survival policies (flushed only, all issued, a reordered
    subset, a torn newest write); each recovery must match a step boundary no
    older than the last batch committed before the cut, and pass e2fsck -fn.
    A separate batched trace mixes appends with truncation, overwrite,
    reallocation and ENOSPC. Check every survivor of this trace with e2fsck.
+   Large and fragmented shrinks after 52 staged blocks use every barrier
+   and seeded random cuts between barriers. Check every survivor with e2fsck.
    Policies (OK_EXT4_MODE): batched with page-cache write-back (the default),
-   batched write-through, and one transaction per operation.
-5. Refusals: 64bit/orphan_file default ext4 and a bad superblock checksum are
+   batched write-through, and a commit at the end of each mutation.
+5. Refusals: bigalloc and a bad superblock checksum are
    rejected without a single write.
 6. Persistent sync (OK_SYS_SYNC_PERSISTENT): with a batch open, the call on a
    file and its directory commits, checkpoints and flushes; the image taken
@@ -43,6 +45,7 @@ power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
 import argparse
 import hashlib
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -149,18 +152,23 @@ def foreign_replay(app, tmp, checksum):
     image = tmp / f'replay-{label}.img'
     mkfs(image, '1024', BASE + (',metadata_csum' if checksum else ''), '8M')
     data = tmp / 'payload.bin'
-    data.write_bytes(bytes((i * 7 + 3) % 251 for i in range(3 * 1024)))
+    # Replay a superblock whose saved feature word predates needs_recovery.
+    with image.open('rb') as disk:
+        disk.seek(1024)
+        superblock = disk.read(1024)
+    data.write_bytes(bytes((i * 7 + 3) % 251 for i in range(3 * 1024)) + superblock)
     script = tmp / 'journal.cmd'
-    script.write_text(f'jo{" -c" if checksum else ""}\njw -b 6000,6001,6002 {data}\njw -r 6001\njc\n')
+    script.write_text(f'jo{" -c" if checksum else ""}\njw -b 6000,6001,6002,1 {data}\njw -r 6001\njc\n')
     run(['debugfs', '-w', '-f', script, image])
     assert 'needs_recovery' in run(['dumpe2fs', '-h', image]).stdout
     run([app, image, 'reject-ro'])
+    run([app, image, 'recovery-reads'])
     theirs = tmp / f'replay-{label}-e2fsck.img'
     shutil.copy(image, theirs)
     result = run(['e2fsck', '-fy', theirs], check=False)
     assert result.returncode in (0, 1), result.stdout
     report = run([app, image, 'replay']).stdout
-    assert 'replayed=2 blocks=2 revoked=1' in report, report
+    assert 'replayed=2 blocks=3 revoked=1' in report, report
     fsck_clean(image, label + ' replay')
     ours, reference = image.read_bytes(), theirs.read_bytes()
     for block in (6000, 6001, 6002):
@@ -200,11 +208,28 @@ def own_recovery(app, tmp, block_size, features, stride, mode):
 
 def crash(app, tmp, block_size, features, size, mode, tag=''):
     image = tmp / f'crash-{block_size}-{mode}{tag}.img'
-    mkfs(image, block_size, features, size)
+    if tag in ('large', 'fragmented'):
+        run(['mke2fs', '-q', '-t', 'ext4', '-b', block_size, '-g', 256, '-J', 'size=1',
+             '-I', 256, '-O', features, '-E', 'lazy_itable_init=0,lazy_journal_init=0',
+             '-m', 0, '-N', 2048, image, size])
+    else:
+        mkfs(image, block_size, features, size)
     work = tmp / f'crash-{block_size}-{mode}{tag}'
     work.mkdir()
-    workload = 'mixed' if tag == 'mixed' else 'crash'
+    workload = tag if tag in ('mixed', 'large', 'fragmented') else 'crash'
     out = run([app, image, workload, work], mode=mode).stdout.strip().splitlines()
+    if tag in ('large', 'fragmented'):
+        restart = work / 'restart.img'
+        assert 'orphans=1' in run([app, restart, 'replay']).stdout
+        fsck_clean(restart, f'{tag} interrupted recovery')
+        assert run([app, restart, 'tree']).stdout == run([app, work / 'cut.img', 'tree']).stdout
+    if tag == 'large':
+        first = int(debugfs(restart, 'bmap /large 0'))
+        with restart.open('rb') as disk:
+            disk.seek(first * 1024 + 100)
+            assert disk.read(924) == bytes(924), 'discarded tail survived recovery'
+        fsck_clean(work / 'close.img', 'last close behind another orphan')
+        fsck_clean(work / 'reclaim.img', 'mount-time orphan release')
     print(f'{out[-1]} [{block_size}-byte blocks{" " + tag if tag else ""}; {out[0]}; {out[1]}]', flush=True)
 
 
@@ -303,6 +328,166 @@ def crc32c(crc, data):
     return crc
 
 
+def put_orphans(image, block_size, inodes):
+    debugfs(image, 'feature orphan_present', write=True)
+    stat = debugfs(image, 'stat <12>')
+    generation = int(re.search(r'Generation: (\d+)', stat)[1])
+    physical = int(run(['debugfs', '-R', 'bmap <12> 0', image]).stdout.split()[0])
+    size = int(block_size)
+    raw = bytearray(Path(image).read_bytes())
+    super_block = raw[1024:2048]
+    seed = crc32c(0xffffffff, bytes(super_block[0x68:0x78]))
+    seed = crc32c(crc32c(seed, (12).to_bytes(4, 'little')), generation.to_bytes(4, 'little'))
+    block = bytearray(raw[physical * size:(physical + 1) * size])
+    assert int.from_bytes(block[size - 8:size - 4], 'little') == 0x0b10ca04, 'orphan file block magic'
+    for i, ino in enumerate(inodes):
+        block[i * 4:i * 4 + 4] = ino.to_bytes(4, 'little')
+    entries = (size - 8) // 4 * 4
+    checksum = crc32c(crc32c(seed, physical.to_bytes(8, 'little')), bytes(block[:entries]))
+    block[size - 4:size] = checksum.to_bytes(4, 'little')
+    raw[physical * size:(physical + 1) * size] = block
+    Path(image).write_bytes(bytes(raw))
+
+
+def crowded_orphans(app, tmp):
+    # Pick victims in distinct inode table blocks, all in one orphan-file block.
+    image = tmp / 'crowded.img'
+    mkfs(image, '1024', PROFILES['modern'], '16M', 2048)
+    empty = tmp / 'empty'
+    empty.touch()
+    commands = tmp / 'orphans.cmd'
+    commands.write_text(''.join(f'write {empty} item{i}\n' for i in range(400)))
+    created = run(['debugfs', '-w', '-f', commands, image]).stdout
+    victims = [int(ino) for ino in re.findall(r'Allocated inode: (\d+)', created)][::4]
+    assert len(victims) == 100
+    commands.write_text(''.join(f'unlink item{i * 4}\nsif <{ino}> links_count 0\n'
+                                for i, ino in enumerate(victims)))
+    run(['debugfs', '-w', '-f', commands, image])
+    put_orphans(image, '1024', victims)
+    assert 'orphans=100' in run([app, image, 'replay']).stdout
+    fsck_clean(image, 'crowded orphan file')
+    assert 'orphans=0' in run([app, image, 'replay']).stdout
+    # A linked entry must finish shrinking to the stored size and keep its name.
+    data = tmp / 'linked-data'
+    data.write_bytes(b'x' * 4096)
+    debugfs(image, f'write {data} linked', write=True)
+    ino = int(re.search(r'Inode: (\d+)', debugfs(image, 'stat /linked'))[1])
+    debugfs(image, 'sif /linked size 1024', write=True)
+    put_orphans(image, '1024', [ino])
+    assert 'orphans=1' in run([app, image, 'replay']).stdout
+    assert debugfs(image, 'cat /linked') == 'x' * 1024
+    fsck_clean(image, 'linked orphan-file truncate')
+    print('PASS 100 victims in one orphan-file block and linked truncate, e2fsck -fn clean', flush=True)
+
+
+def shorten_log(image, ring=116):
+    # Leave 56 payload blocks plus descriptor and commit per half of the ring (1 KiB blocks).
+    journal = int(debugfs(image, 'bmap <8> 0'))
+    with image.open('r+b') as disk:
+        disk.seek(journal * 1024 + 16)
+        length = int.from_bytes(disk.read(4), 'big')
+        disk.write((length - ring).to_bytes(4, 'big'))
+
+
+def short_mappings(app, tmp):
+    rng = random.Random(0x73686f72)
+    data = tmp / 'mapped'
+    for inline, minimum in ((False, 124), (True, 128)):
+        image = tmp / f'mapping-{minimum}.img'
+        mkfs(image, '1024', BASE + (',ext_attr,inline_data' if inline else ''), '8M')
+        data.write_bytes(b'm' * (40 if inline else 4096))
+        debugfs(image, f'write {data} mapped', write=True)
+        rings = [116, minimum - 1, minimum, minimum + 1, rng.randrange(116, 131)]
+        rng.shuffle(rings)
+        for ring in rings:
+            shorten_log(image, ring)
+            run([app, image, 'short-mapping', int(ring >= minimum)], mode='batched')
+            if ring == 124 and not inline:
+                run([app, image, 'pressure-prefix'], mode='batched')
+    print('PASS short rings, mapping admission and write-through fallback', flush=True)
+
+
+def bounded(app, tmp):
+    image = tmp / 'dense.img'
+    mkfs(image, '4096', PROFILES['csum-htree'], '128M')
+    # One contiguous extent, so journal pressure cannot explain a split.
+    debugfs(image, 'write /dev/null dense', write=True)
+    debugfs(image, 'fallocate dense 0 25599', write=True)
+    debugfs(image, 'sif dense size 104857600', write=True)
+    print(run([app, image, 'bounded'], mode='batched').stdout.strip(), flush=True)
+    fsck_clean(image, 'dense truncate')
+
+
+def scattered(app, tmp):
+    # A normal ring should reach the free budget on most steps.
+    # A short log can run out of journal credits first.
+    image = tmp / 'scattered.img'
+    run(['mke2fs', '-q', '-t', 'ext4', '-b', '1024', '-g', '256', '-I', '256', '-O', BASE + ',flex_bg',
+         '-m', '0', '-N', '512', '-E', 'lazy_itable_init=0,lazy_journal_init=0', image, '16M'])
+    run([app, image, 'scatter'])
+    short = tmp / 'scattered-short.img'
+    shutil.copy(image, short)
+    shorten_log(short)
+    for path, commits in ((image, 4), (short, 1000)):
+        print(run([app, path, 'gather', commits]).stdout.strip(), flush=True)
+        fsck_clean(path, 'scattered truncate')
+
+
+def foreign_orphans(app, tmp):
+    # Recovery may ignore policy flags, but cannot retire unknown mappings.
+    data = tmp / 'foreign-data'
+    data.write_bytes(b'x' * 20000)
+    for via_file in (False, True):
+        image = tmp / f'noatime-unlinked-{via_file}.img'
+        mkfs(image, '1024', PROFILES['modern'], '16M', 512)
+        debugfs(image, f'write {data} victim', write=True)
+        ino = int(re.search(r'Inode: (\d+)', debugfs(image, 'stat /victim'))[1])
+        debugfs(image, 'sif /victim flags 0x80080', write=True)
+        debugfs(image, 'unlink /victim', write=True)
+        debugfs(image, f'sif <{ino}> links_count 0', write=True)
+        if via_file:
+            put_orphans(image, '1024', [ino])
+        else:
+            debugfs(image, f'ssv last_orphan {ino}', write=True)
+        assert 'orphans=1' in run([app, image, 'replay']).stdout
+        assert 'orphans=0' in run([app, image, 'replay']).stdout
+        fsck_clean(image, 'noatime last close')
+    policy = {'nodump': 0x40, 'sync': 0x8, 'noatime': 0x80, 'immutable': 0x10,
+              'append': 0x20, 'notail': 0x8000, 'project': 0x20000000}
+    unsupported = {'block-mapped': 0, 'huge': 0x40000, 'verity': 0x100000,
+                   'encrypted': 0x800, 'ea-inode': 0x200000, 'compressed': 0x4}
+    for via_file in (False, True):
+        for kind, flag in {**policy, **unsupported}.items():
+            image = tmp / f'foreign-{kind}-{via_file}.img'
+            mkfs(image, '1024', PROFILES['modern'], '16M', 512)
+            if kind == 'block-mapped':
+                debugfs(image, 'feature -extent', write=True)
+            debugfs(image, f'write {data} linked', write=True)
+            debugfs(image, 'feature extent', write=True)
+            flags = 0x80000 | flag if flag else 0
+            debugfs(image, f'sif /linked flags {flags:#x}', write=True)
+            stat = debugfs(image, 'stat /linked')
+            ino = int(re.search(r'Inode: (\d+)', stat)[1])
+            assert f'Flags: {flags:#x}' in stat, stat
+            if kind == 'block-mapped':
+                assert '(IND)' in stat and 'Blockcount: 42' in stat, stat
+            debugfs(image, 'sif /linked size 5000', write=True)
+            if via_file:
+                put_orphans(image, '1024', [ino])
+            else:
+                debugfs(image, f'ssv last_orphan {ino}', write=True)
+            if kind in unsupported:
+                assert 'plain extent inode' in run([app, image, 'reject']).stdout
+                continue
+            assert 'orphans=1' in run([app, image, 'replay']).stdout
+            assert 'orphans=0' in run([app, image, 'replay']).stdout
+            stat = debugfs(image, 'stat /linked')
+            assert debugfs(image, 'cat /linked') == 'x' * 5000 and 'Links: 1' in stat, stat
+            assert f'Flags: {flags:#x}' in stat and 'Blockcount: 10' in stat, stat
+            fsck_clean(image, f'flagged truncate ({kind})')
+    print('PASS orphan chain and file: policy flags preserved, unsupported layouts refused without writes', flush=True)
+
+
 def orphan_file(app, tmp, block_size):
     # orphan_file (mke2fs 1.47): Linux's orphans live in the orphan file's
     # blocks. A file is unlinked by debugfs with its inode left at link count
@@ -319,23 +504,7 @@ def orphan_file(app, tmp, block_size):
     ino = int(re.search(r'Inode: (\d+)', debugfs(image, 'stat /big.bin'))[1])
     debugfs(image, 'unlink /big.bin', write=True)
     debugfs(image, f'sif <{ino}> links_count 0', write=True)
-    debugfs(image, 'feature orphan_present', write=True)
-    stat = debugfs(image, 'stat <12>')
-    generation = int(re.search(r'Generation: (\d+)', stat)[1])
-    physical = int(run(['debugfs', '-R', 'bmap <12> 0', image]).stdout.split()[0])
-    size = int(block_size)
-    raw = bytearray(Path(image).read_bytes())
-    super_block = raw[1024:2048]
-    seed = crc32c(0xffffffff, bytes(super_block[0x68:0x78]))
-    seed = crc32c(crc32c(seed, (12).to_bytes(4, 'little')), generation.to_bytes(4, 'little'))
-    block = bytearray(raw[physical * size:(physical + 1) * size])
-    assert int.from_bytes(block[size - 8:size - 4], 'little') == 0x0b10ca04, 'orphan file block magic'
-    block[0:4] = ino.to_bytes(4, 'little')
-    entries = (size - 8) // 4 * 4
-    checksum = crc32c(crc32c(seed, physical.to_bytes(8, 'little')), bytes(block[:entries]))
-    block[size - 4:size] = checksum.to_bytes(4, 'little')
-    raw[physical * size:(physical + 1) * size] = block
-    Path(image).write_bytes(bytes(raw))
+    put_orphans(image, block_size, [ino])
     theirs = tmp / f'orphan-file-{block_size}.e2fsck.img'
     shutil.copy(image, theirs)
     result = run(['e2fsck', '-fy', theirs], check=False)
@@ -384,6 +553,21 @@ def host_tree(top):
             data = path.read_bytes()
             lines.append(f'f {name} size={len(data)} links={os.stat(path).st_nlink} hash={fnv(data):016x}')
     return sorted(lines)
+
+
+def inline_zero(app, tmp):
+    image = tmp / 'inline-zero.img'
+    mkfs(image, '1024', PROFILES['csum-htree'] + ',inline_data,ext_attr,extra_isize', '8M')
+    data = tmp / 'tiny'
+    data.write_bytes(b't' * 40)
+    debugfs(image, f'write {data} tiny', write=True)
+    debugfs(image, 'ea_set /tiny user.keep preserved', write=True)
+    assert 'Flags: 0x10000000' in debugfs(image, 'stat /tiny')
+    run([app, image, 'inline-zero'])
+    assert 'Flags: 0x80000' in debugfs(image, 'stat /tiny')
+    assert 'preserved' in debugfs(image, 'ea_get /tiny user.keep')
+    fsck_clean(image, 'inline truncate on a full volume')
+    print('PASS inline truncate to zero without a free block, user attribute preserved', flush=True)
 
 
 def inline_data(app, tmp, block_size):
@@ -502,7 +686,7 @@ def main():
                '--cxx', args.cxx]).stdout.strip(), flush=True)
     app = tmp / 'ext4-durable-test'
     flags = ['-std=c++23', '-O1' if args.sanitize else '-O2', '-g', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
-             '-DOK_ARCH_TARGET_X86_64', '-I' + str(ROOT / 'include')]
+             '-DOK_ARCH_TARGET_X86_64', '-DOK_HOSTED_LOCK_MODEL', '-I' + str(ROOT / 'include')]
     if args.sanitize:
         flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
     else:
@@ -511,6 +695,24 @@ def main():
     for report in tmp.glob('*ext4_extent_tree*.su'):
         check_inline_frame(report)
     print(f'compiled {app.name} ({"sanitized" if args.sanitize else "optimised"})', flush=True)
+    image = tmp / 'reservations.img'
+    mkfs(image, '1024', PROFILES['csum-htree'], '8M')
+    run([app, image, 'reuse'], mode='batched')
+    run([app, image, 'prefix'], mode='batched')
+    run([app, image, 'late'], mode='batched')
+    run([app, image, 'handoff'], mode='batched')
+    run([app, image, 'reservations'], mode='batched')
+    fsck_clean(image, 'journal reservations')
+    image = tmp / 'short-log.img'
+    mkfs(image, '1024', BASE, '8M')
+    shorten_log(image)
+    run([app, image, 'short-log'], mode='batched')
+    print('PASS journal pressure and pre-mutation short-log refusal', flush=True)
+    short_mappings(app, tmp)
+    bounded(app, tmp)
+    scattered(app, tmp)
+    for tag, mode in (('large', 'batched'), ('fragmented', 'nocache')):
+        crash(app, tmp, '1024', PROFILES['csum-htree'] + ',64bit', '32M', mode, tag)
     image = tmp / 'append.img'
     mkfs(image, '4096', PROFILES['csum-htree'], '8M')
     print(run([app, image, 'append'], mode='batched').stdout.strip(), flush=True)
@@ -522,6 +724,9 @@ def main():
             if args.quick and profile == 'plain-journal' and block_size != '1024':
                 continue
             round_trip(app, tmp, block_size, profile, features)
+    automatic = tmp / 'automatic.img'
+    mkfs(automatic, '4096', PROFILES['csum-htree'], '8M')
+    print(run([app, automatic, 'automatic'], mode='batched').stdout.strip(), flush=True)
     # D11: more than 32 groups (1 KiB blocks, 300 MiB: 39 groups, a
     # multi-block descriptor table), with 32- and 64-byte descriptors.
     for profile in ('linux-like', 'wide', 'uninit'):
@@ -555,6 +760,9 @@ def main():
             persistent(app, tmp, block_size, mode)
     for block_size, profile in (('4096', 'csum-htree'), ('1024', 'wide'), ('4096', 'uninit')):
         attributes(app, tmp, block_size, profile)
+    crowded_orphans(app, tmp)
+    inline_zero(app, tmp)
+    foreign_orphans(app, tmp)
     for block_size in ('4096', '1024'):
         orphan_file(app, tmp, block_size)
     for profile in ('csum-htree', 'plain-journal'):

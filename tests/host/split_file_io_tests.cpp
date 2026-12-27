@@ -9,6 +9,7 @@
 #include "ok/memory/physical_map.hpp"
 
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace ok::arch
@@ -38,8 +39,7 @@ struct File final : fs::Node
     {
         if (fork_source)
         {
-            // cwd retention can run a provider. Fork checks and takes the
-            // descriptor references in one hold after it.
+            // Fork retains cwd before inheriting either descriptor alias.
             CHECK(fork_source->references == 2);
             return Status::no_space();
         }
@@ -825,7 +825,8 @@ void fork_and_count(Kernel& kernel)
     const auto old = p.resources().cwd_node;
     p.resources().cwd_node = &file;
     file.fork_source = original;
-    CHECK(!s.fork_process(pid) && original->references == 2);
+    const auto failed = s.fork_process(pid);
+    CHECK(!failed && failed.status().code() == StatusCode::no_space && original->references == 2);
     file.fork_source = nullptr;
     p.resources().cwd_node = old;
     auto& t = *s.find_thread(pid, peer(kernel, pid));
@@ -1020,7 +1021,10 @@ struct Disk final
     const fs::Ext4FileSystem* observe{};
     fs::Ext4DurableReport observed{};
     usize submits{}, barriers{}, fail_at{};
-    bool active{}, delayed{}, refuse_writes{}, fail_journal{}, fail_inode{}, failed_read{}, fail_after_write{};
+    usize reads{};
+    u64 read_cost{};
+    usize delay{1}, remaining{}, fail_submit{};
+    bool active{}, refuse_writes{}, fail_journal{}, fail_inode{}, failed_read{}, fail_after_write{};
     u64 inode_sector{~u64{0}};
 
     explicit Disk(const std::vector<std::byte>& bytes)
@@ -1041,6 +1045,8 @@ struct Disk final
     Status read_blocks(u64 first, std::span<std::byte> out) override
     {
         CHECK(!active && first * 512 + out.size() <= image.size());
+        ++reads;
+        mock::now += read_cost;
         const auto* data = image.data() + first * 512;
         if (fail_inode && inode_sector == ~u64{0})
         {
@@ -1086,7 +1092,8 @@ struct Disk final
         {
             return Status::io_error("batch refused");
         }
-        active = delayed = true;
+        active = true;
+        remaining = delay;
         borrowed = batch;
         ++submits;
         return {};
@@ -1101,13 +1108,15 @@ struct Disk final
     Result<bool> poll() override
     {
         CHECK(active);
-        if (std::exchange(delayed, false))
+        if (remaining)
         {
+            --remaining;
             return false;
         }
         active = false;
-        if (borrowed.empty() && fail_at == barriers)
+        if (submits == fail_submit || (borrowed.empty() && fail_at == barriers))
         {
+            borrowed = {};
             return Status::io_error("failed barrier");
         }
         if (borrowed.empty())
@@ -1130,6 +1139,820 @@ std::vector<std::byte> read_image(const char* path)
     CHECK(input_file && std::fread(image.data(), 1, image.size(), input_file) == image.size());
     std::fclose(input_file);
     return image;
+}
+
+void automatic_writes(Kernel& kernel, const std::vector<std::byte>& image, memory::MemoryManager& memory)
+{
+    auto& s = kernel.scheduler();
+    enum class Case
+    {
+        immediate,
+        at_arm,
+        parked,
+        retry,
+        positioned,
+        joined,
+        failed,
+        prefix,
+        late,
+        late_exit,
+        killed,
+        stopped,
+        exec
+    };
+    for (auto scenario :
+         {Case::immediate,
+          Case::at_arm,
+          Case::parked,
+          Case::retry,
+          Case::positioned,
+          Case::joined,
+          Case::failed,
+          Case::prefix,
+          Case::late,
+          Case::late_exit,
+          Case::killed,
+          Case::stopped,
+          Case::exec})
+    {
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(
+            disk,
+            fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = 1, .submission = &disk}
+        ));
+        CHECK(volume->root()->create("auto", fs::NodeType::regular));
+        auto* node = volume->root()->lookup("auto");
+        CHECK(node && node->sync());
+        const auto before = volume->durable_report();
+        const auto pid = create(kernel);
+        auto& p = *s.find(pid);
+        auto& t = p.leader();
+        activate(kernel, pid, pid);
+        const auto id =
+            s.allocate_description({.writable = true, .flags = posix::o_APPEND, .offset = 17, .node = node});
+        CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+        auto* open = s.open_description(id.value());
+        CHECK(s.retain_description(id.value()));
+        disk.delay = scenario == Case::immediate ? 0 : scenario == Case::at_arm ? 1 : scenario == Case::retry ? 4 : 2;
+        if (scenario == Case::killed)
+        {
+            disk.delay = 6;
+        }
+        if (scenario == Case::failed)
+        {
+            disk.fail_submit = 2;
+        }
+        if (scenario == Case::prefix)
+        {
+            disk.fail_at = 4;
+        }
+        std::memset(user(input), 'W', 2 * page);
+        const std::array<native::PipeVector, 3> vectors{{{input, 9}, {input + 9, page}, {input + page + 9, page - 9}}};
+        std::memcpy(user(info_address), vectors.data(), sizeof(vectors));
+        t.syscall_pending = true;
+        bool complete = true;
+        const bool positioned = scenario == Case::positioned;
+        const auto result = positioned
+                                ? native::dispatch(kernel, pid, {OK_SYS_PWRITE64, {4, input, 2 * page, 0}}, complete)
+                                : native::dispatch(kernel, pid, {OK_SYS_WRITEV, {4, info_address, 3}}, complete);
+        CHECK(kernel.posix().activate(0));
+        if (scenario == Case::immediate)
+        {
+            CHECK(complete && result == 2 * page && open->offset == 2 * page && disk.submits == 22);
+            t.syscall_pending = false;
+        }
+        else
+        {
+            auto& request = io::requests[p.thread_index(t)];
+            CHECK(!complete && !result && request.owns && request.sync.mount && request.sync.accepted == page);
+            CHECK(!request.progress.done && open->offset == 17 && !s.position_lock(open)->owned_by_current_cpu());
+            CHECK(volume->durable_report().dirty_pages == 1 && volume->durable_report().commits == before.commits);
+            CHECK(disk.active == (scenario != Case::at_arm));
+            CHECK(t.wait_registration.active() == disk.active);
+            fs::SyncTicket other{};
+            if (scenario == Case::joined)
+            {
+                // A helper completes page one and starts another checkpoint before page two.
+                CHECK(node->sync());
+                const fs::SyncScope scope(node, other);
+                CHECK(!node->sync() && other.waiting && !other.retry);
+            }
+            CHECK(s.close_descriptor(p.resources(), 4));
+            std::memset(user(info_address), 0, sizeof(vectors));
+            std::memset(user(input), 'Z', page);
+            const bool late = scenario == Case::late || scenario == Case::late_exit;
+            if (late)
+            {
+                // Another fsync finishes the append, then fails its own log flush.
+                fs::SyncTicket helper{};
+                {
+                    const fs::SyncScope scope(node, helper);
+                    CHECK(!node->sync() && helper.retry && helper.serial == request.sync.serial);
+                }
+                CHECK(helper.poll(true) && volume->durable_report().commits == before.commits + 1);
+                disk.fail_at = disk.barriers + 1;
+                helper = {};
+                {
+                    const fs::SyncScope scope(node, helper);
+                    CHECK(!node->sync() && helper.mount && !helper.retry);
+                }
+                for (usize turn = 0; helper.mount && turn < 64; ++turn)
+                {
+                    static_cast<void>(helper.poll());
+                }
+                CHECK(!helper.mount && !node->sync() && open->offset == 17);
+            }
+            const bool killed = scenario == Case::killed || scenario == Case::late_exit;
+            if (killed)
+            {
+                static_cast<void>(s.request_group_exit(pid, {0, 9}));
+            }
+            if (scenario == Case::stopped)
+            {
+                native::private_jobctl_stop(kernel, p, 19);
+                CHECK(!p.job_control().stopped);
+            }
+            if (scenario == Case::exec)
+            {
+                const auto tid = peer(kernel, pid);
+                activate(kernel, pid, tid);
+                constexpr char path[] = "/split-exec";
+                std::memcpy(user(info_address), path, sizeof(path));
+                complete = true;
+                CHECK(native::dispatch(kernel, pid, {OK_SYS_EXECVE, {info_address}}, complete) == 0 && !complete);
+                CHECK(io::exec_drain[p.process_slot()] && kernel.posix().activate(0));
+            }
+            for (usize turn = 0; request.caller.tid && turn < 128; ++turn)
+            {
+                if (scenario == Case::retry)
+                {
+                    mock::now += 2'000'000;
+                }
+                CHECK(native::step(kernel));
+            }
+            const bool one = killed || late || scenario == Case::stopped || scenario == Case::prefix;
+            const auto expected = one ? page : 2 * page;
+            const bool failed = scenario == Case::failed;
+            CHECK(!disk.active && !io::owners && !io::polling && !request.caller.tid);
+            CHECK(!other.mount || other.poll());
+            CHECK(open->offset == (failed || positioned ? 17 : expected));
+            if (!killed)
+            {
+                CHECK(
+                    !t.syscall_pending
+                    && static_cast<i64>(t.native_frame.registers[14]) == (failed ? -5 : static_cast<i64>(expected))
+                );
+            }
+            if (scenario == Case::stopped)
+            {
+                CHECK(p.job_control().stopped);
+            }
+            if (failed || late || scenario == Case::prefix)
+            {
+                CHECK(!node->sync() && volume->durable_report().commits == before.commits + (failed ? 0 : 1));
+            }
+            else
+            {
+                CHECK(node->metadata().size == expected);
+                const auto data = node->read(0, page);
+                CHECK(data && data.value().size == page && data.value().data[0] == std::byte{'W'});
+            }
+        }
+        CHECK(s.release_description(id.value()));
+        release(kernel, pid);
+    }
+    std::puts("PASS automatic writev and pwrite, wake races, retry, prefix, stop, exec and group exit (hosted)");
+}
+
+void competing_calls(Kernel& kernel, const std::vector<std::byte>& image, memory::MemoryManager& memory)
+{
+    auto& s = kernel.scheduler();
+    for (auto operation : {N::write, N::writev, N::ftruncate, N::fsync, N::fdatasync})
+    {
+        Disk disk(image);
+        disk.delay = 4;
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(
+            disk,
+            fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = 1, .submission = &disk}
+        ));
+        auto* root = volume->root();
+        CHECK(root->create("a", fs::NodeType::regular) && root->create("b", fs::NodeType::regular));
+        auto* a = root->lookup("a");
+        auto* b = operation == N::writev ? root->lookup("b") : a;
+        CHECK(a && b && a->sync());
+        const auto pid = create(kernel);
+        const auto tid = peer(kernel, pid);
+        auto& p = *s.find(pid);
+        auto& first = p.leader();
+        auto& second = *s.find_thread(pid, tid);
+        const auto install = [&](int fd, fs::Node* node)
+        {
+            auto id = s.allocate_description(
+                {.writable = true, .flags = posix::o_APPEND, .offset = node == a ? 0u : 17u, .node = node}
+            );
+            CHECK(id && s.install_descriptor(p.resources(), fd, id.value()));
+            return id.value();
+        };
+        const auto original = install(4, a);
+        const auto other = install(5, b);
+        const auto start = [&](auto& t, N number, uptr fd, uptr address, usize size)
+        {
+            activate(kernel, pid, t.tid);
+            if (&t == &second)
+            {
+                CHECK(s.retain_description(original) && kernel.posix().duplicate_to(5, 4));
+            }
+            t.syscall_pending = true;
+            bool complete = true;
+            CHECK(
+                native::dispatch(kernel, pid, {static_cast<uptr>(number), {fd, address, size}}, complete) == 0
+                && !complete
+            );
+            CHECK(kernel.posix().activate(0));
+        };
+        std::memset(user(input), 'A', page);
+        std::memset(user(output), 'B', page);
+        start(first, N::write, 4, input, page);
+        CHECK(disk.active && disk.submits == 1);
+        const std::array<native::PipeVector, 2> vectors{{{output, 7}, {output + 7, page - 7}}};
+        std::memcpy(user(info_address), vectors.data(), sizeof(vectors));
+        const bool writing = operation == N::write || operation == N::writev;
+        start(
+            second,
+            operation,
+            5,
+            operation == N::writev ? info_address
+            : writing              ? output
+                                   : 0,
+            operation == N::writev ? 2
+            : writing              ? page
+                                   : 0
+        );
+        auto& owner = io::requests[p.thread_index(first)];
+        auto& contender = io::requests[p.thread_index(second)];
+        CHECK(owner.owns && contender.ticket.thread && disk.active && disk.submits == 1);
+        const bool failure = operation == N::fdatasync;
+        const bool join = operation == N::fsync || operation == N::writev || failure;
+        CHECK(contender.sync.retry == join && (join || !contender.owns));
+        if (failure)
+        {
+            disk.fail_at = 2; // Both callers must observe the failed home barrier.
+        }
+        if (operation == N::writev)
+        {
+            // A shared F_SETFL must not change the saved append decision.
+            auto* open = s.open_description(other);
+            const sched::DescriptionPositionGuard position(s.position_lock(open));
+            open->flags = 0;
+        }
+        for (usize turn = 0; (first.syscall_pending || second.syscall_pending) && turn < 256; ++turn)
+        {
+            io::poll_storage(s);
+            for (auto* t : {&first, &second})
+            {
+                if (!t->syscall_pending || t->wait_registration.active())
+                {
+                    continue;
+                }
+                activate(kernel, pid, t->tid);
+                s.settle_wait_links(0);
+                bool complete = true;
+                auto result = io::resume(kernel, p, *t, io::requests[p.thread_index(*t)], complete);
+                CHECK(kernel.posix().activate(0));
+                t->syscall_pending = !complete;
+                if (complete)
+                {
+                    CHECK(result == (failure ? -5 : t == &first || writing ? static_cast<i64>(page) : 0));
+                }
+            }
+        }
+        CHECK(!first.syscall_pending && !second.syscall_pending && !disk.active && !io::polling && !io::owners);
+        CHECK(s.open_description(original)->offset == (failure ? 0 : page) && s.release_description(original));
+        CHECK(s.open_description(other)->offset == (writing ? (a == b ? 2 * page : page) : 0));
+        if (failure)
+        {
+            CHECK(disk.barriers == 2 && !a->sync());
+        }
+        else if (writing)
+        {
+            const auto read = b->read(a == b ? page : 0, page);
+            CHECK(read && read.value().size == page && !std::memcmp(read.value().data.data(), user(output), page));
+        }
+        else if (operation == N::fsync)
+        {
+            CHECK(disk.barriers == 4 && a->metadata().size == page);
+        }
+        else
+        {
+            CHECK(!a->metadata().size);
+        }
+        release(kernel, pid);
+    }
+    std::puts("PASS competing writers, descriptor replacement, truncate and joining fsync (hosted)");
+}
+
+// A commit that starts between two chunks delays a read. It is not the end of the file.
+void joined_read(Kernel& kernel, const std::vector<std::byte>& image)
+{
+    auto& s = kernel.scheduler();
+    Disk disk(image);
+    auto volume = std::make_unique<fs::Ext4FileSystem>();
+    CHECK(volume->mount(disk, fs::Ext4MountOptions{.submission = &disk}));
+    CHECK(volume->root()->create("read", fs::NodeType::regular));
+    auto* node = volume->root()->lookup("read");
+    std::memset(user(input), 'R', 3 * page);
+    CHECK(node && node->write(0, {user(input), 3 * page}) && node->sync());
+    const auto pid = create(kernel);
+    auto& p = *s.find(pid);
+    auto& t = p.leader();
+    static_cast<void>(peer(kernel, pid));
+    const auto id = s.allocate_description({.readable = true, .node = node});
+    CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+    const std::array<native::PipeVector, 3> vectors{{{output, 9}, {output + 9, page}, {output + page + 9, page - 9}}};
+    for (const bool vectored : {false, true})
+    {
+        std::memset(user(output), 0, 2 * page);
+        std::memcpy(user(info_address), vectors.data(), sizeof(vectors));
+        s.open_description(id.value())->offset = 0;
+        activate(kernel, pid, pid);
+        s.settle_wait_links(0);
+        disk.read_cost = 2'000'000;
+        t.syscall_pending = true;
+        bool complete = true;
+        const auto number = vectored ? N::readv : N::read;
+        const uptr address = vectored ? info_address : output, count = vectored ? 3 : 2 * page;
+        CHECK(native::dispatch(kernel, pid, {static_cast<uptr>(number), {4, address, count}}, complete) == 0);
+        CHECK(!complete && kernel.posix().activate(0));
+        disk.read_cost = 0;
+        auto& request = io::requests[p.thread_index(t)];
+        CHECK(request.progress.done == page && !request.sync.mount);
+        fs::SyncTicket other{};
+        {
+            const fs::SyncScope scope(node, other);
+            CHECK(!node->sync() && other.waiting);
+        }
+        for (usize turn = 0; t.syscall_pending && turn < 64; ++turn)
+        {
+            CHECK(native::step(kernel));
+        }
+        CHECK(!t.syscall_pending && t.native_frame.registers[14] == 2 * page);
+        CHECK(!std::memcmp(user(output), user(input), 2 * page));
+        CHECK(s.open_description(id.value())->offset == 2 * page && other.poll(true) && !io::owners);
+    }
+    release(kernel, pid);
+}
+
+// Others may commit without a pause. Each call still runs after a bounded number.
+void passed_by(Kernel& kernel, const std::vector<std::byte>& image)
+{
+    auto& s = kernel.scheduler();
+    for (const auto operation : {N::read, N::write, N::ftruncate, N::fsync})
+    {
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(disk, fs::Ext4MountOptions{.batch_operations = 1, .submission = &disk}));
+        CHECK(volume->root()->create("late", fs::NodeType::regular));
+        auto* node = volume->root()->lookup("late");
+        CHECK(node && node->write(0, {user(input), page}));
+        const auto pid = create(kernel);
+        auto& p = *s.find(pid);
+        auto& t = p.leader();
+        activate(kernel, pid, pid);
+        const auto id = s.allocate_description({.readable = true, .writable = true, .node = node});
+        CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+        fs::SyncTicket other{};
+        const auto commit = [&]
+        {
+            const fs::SyncScope scope(node, other);
+            CHECK(!node->sync() && other.waiting && !other.retry);
+        };
+        commit();
+        t.syscall_pending = true;
+        bool complete = true;
+        const uptr address = operation == N::ftruncate ? 0 : input;
+        const usize size = operation == N::write ? 2 * page : page;
+        CHECK(native::dispatch(kernel, pid, {static_cast<uptr>(operation), {4, address, size}}, complete) == 0);
+        CHECK(!complete && kernel.posix().activate(0));
+        auto& request = io::requests[p.thread_index(t)];
+        usize passed{};
+        while (request.sync.retry && passed < 64)
+        {
+            // The other caller ends its commit and starts the next before this one runs.
+            ++passed;
+            CHECK(other.poll(true));
+            commit();
+            CHECK(native::step(kernel));
+        }
+        CHECK(passed == fs::SyncTicket::join_limit);
+        for (usize turn = 0; t.syscall_pending && turn < 64; ++turn)
+        {
+            // The second page waits for commits again.
+            CHECK(request.progress.done != page || !request.sync.joins);
+            CHECK(native::step(kernel));
+        }
+        const bool transfer = operation == N::read || operation == N::write;
+        CHECK(!t.syscall_pending && t.native_frame.registers[14] == (transfer ? size : 0));
+        CHECK(other.poll(true) && !disk.active && !io::owners && !io::polling);
+        release(kernel, pid);
+    }
+}
+
+void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, memory::MemoryManager& memory)
+{
+    auto& s = kernel.scheduler();
+    enum class Case
+    {
+        descriptor,
+        path,
+        opening,
+        late_open,
+        killed
+    };
+    for (auto scenario : {Case::descriptor, Case::path, Case::opening, Case::late_open, Case::killed})
+    {
+        const bool path = scenario == Case::path;
+        const bool opening = scenario == Case::opening || scenario == Case::late_open || scenario == Case::killed;
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(
+            disk,
+            fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = 1, .submission = &disk}
+        ));
+        auto* root = volume->root();
+        CHECK(root->create("target", fs::NodeType::regular) && root->create("other", fs::NodeType::regular));
+        auto* target = root->lookup("target");
+        auto* other = root->lookup("other");
+        CHECK(target && other && target->write(0, {user(input), page}));
+        const auto pid = create(kernel);
+        auto& p = *s.find(pid);
+        auto& t = p.leader();
+        activate(kernel, pid, pid);
+        CHECK(target->retain());
+        auto id =
+            path ? Result<u16>{sched::invalid_description} : s.allocate_description({.writable = true, .node = target});
+        CHECK(id);
+        fs::SyncTicket writer{};
+        {
+            const fs::SyncScope scope(other, writer);
+            usize offset{};
+            CHECK(!other->write_some(offset, {user(input), page}, false) && writer.waiting);
+        }
+        t.syscall_pending = true;
+        bool complete = true;
+        if (path)
+        {
+            CHECK(
+                io::FileCalls::prepare(
+                    kernel,
+                    p,
+                    0,
+                    complete,
+                    [&](io::Request& request) -> i64
+                    {
+                        request.truncation.node = target;
+                        return -11;
+                    }
+                )
+                == 0
+            );
+        }
+        else if (opening)
+        {
+            // Model the open after path resolution, before descriptor publication.
+            auto slot = s.reserve_descriptor_slot(p.resources(), 4);
+            CHECK(slot && slot.value().fd == 4 && s.retain_description(id.value()));
+            CHECK(
+                io::FileCalls::prepare(
+                    kernel,
+                    p,
+                    0,
+                    complete,
+                    [&](io::Request& request) -> i64
+                    {
+                        request
+                            .truncation = {slot.value(), id.value(), nullptr, posix::o_WRONLY | posix::o_TRUNC, page};
+                        return -11;
+                    }
+                )
+                == 0
+            );
+        }
+        else
+        {
+            CHECK(s.install_descriptor(p.resources(), 4, id.value()));
+            CHECK(native::dispatch(kernel, pid, {OK_SYS_FTRUNCATE, {4, 0}}, complete) == 0);
+            CHECK(s.close_descriptor(p.resources(), 4));
+        }
+        auto& request = io::requests[p.thread_index(t)];
+        CHECK(!complete && request.sync.retry && request.owns && kernel.posix().activate(0));
+        native::private_jobctl_stop(kernel, p, 19);
+        for (usize turn = 0; !p.job_control().stopped && turn < 64; ++turn)
+        {
+            CHECK(native::step(kernel));
+        }
+        CHECK(p.job_control().stopped && t.syscall_pending && !io::owners && !request.owns);
+        CHECK(writer.poll() && target->metadata().size == page && (path || s.open_description(id.value())));
+        CHECK(!opening || request.truncation.slot);
+        // Keep the submission pending through the wait registration poll.
+        disk.delay = 4;
+        static_cast<void>(native::private_generate_signal(kernel, p, {{18, 0, 1, 0}}));
+        CHECK(!p.job_control().stopped && native::step(kernel) && t.syscall_pending);
+        CHECK(request.sync.waiting && !request.sync.retry && disk.active);
+        CHECK(!opening || request.truncation.slot);
+        const auto commits = volume->durable_report().commits;
+        if (scenario == Case::late_open)
+        {
+            // A peer finishes the truncate, then fails its own sync.
+            CHECK(other->query_metadata() && !disk.active && !target->query_metadata().value().size);
+            disk.fail_journal = true;
+            CHECK(!other->sync() && disk.failed_read);
+        }
+        if (scenario == Case::killed)
+        {
+            static_cast<void>(s.request_group_exit(pid, {0, 9}));
+        }
+        for (usize turn = 0; request.caller.tid && turn < 64; ++turn)
+        {
+            CHECK(native::step(kernel));
+        }
+        CHECK(!request.caller.tid && !disk.active && volume->durable_report().commits == commits + 1);
+        if (scenario == Case::killed)
+        {
+            CHECK(!io::owners && !io::polling && !target->metadata().size);
+            CHECK(!p.fd_table().entry(4)->used && !p.fd_table().entry(4)->reservation);
+            CHECK(!s.open_description(id.value()));
+            release(kernel, pid);
+            continue;
+        }
+        CHECK(!t.syscall_pending);
+        CHECK(t.native_frame.registers[14] == (opening ? 4u : 0u));
+        CHECK(scenario == Case::late_open || !target->metadata().size);
+        if (path)
+        {
+            CHECK(kernel.posix().publish_truncate(request.truncation).status().code() == StatusCode::bad_descriptor);
+        }
+        else
+        {
+            CHECK(opening ? p.fd_table().entry(4)->description == id.value() : !s.open_description(id.value()));
+        }
+        release(kernel, pid);
+    }
+}
+
+void deferred_cleanup(const std::vector<std::byte>& image, memory::MemoryManager& memory)
+{
+    Disk disk(image);
+    auto volume = std::make_unique<fs::Ext4FileSystem>();
+    CHECK(
+        volume->mount(disk, fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = 2, .submission = &disk})
+    );
+    auto* root = volume->root();
+    CHECK(root->create("live", fs::NodeType::regular) && root->create("orphan", fs::NodeType::regular));
+    auto* live = root->lookup("live");
+    auto orphan = root->lookup_child_retained("orphan");
+    CHECK(live && orphan && orphan.value()->write(0, {user(input), page}) && volume->sync());
+    CHECK(volume->commit_due(1) && root->remove("orphan", false));
+    const auto before = volume->durable_report();
+    fs::SyncTicket writer{};
+    {
+        const fs::SyncScope scope(live, writer);
+        usize offset{};
+        CHECK(!live->write_some(offset, {user(input), page}, false) && writer.waiting);
+    }
+    CHECK(orphan.value()->release() && disk.active && writer.poll(true));
+    const auto pending = volume->durable_report();
+    CHECK(pending.commits == before.commits + 1 && pending.batched_operations == before.batched_operations + 2);
+    CHECK(pending.staged_blocks && !pending.dirty_pages);
+    CHECK(volume->commit_due(5'000'000'000) && volume->durable_report().staged_blocks);
+    CHECK(volume->commit_due(5'000'000'001));
+    const auto after = volume->durable_report();
+    CHECK(!after.staged_blocks && after.commits == pending.commits + 1);
+    CHECK(after.batched_operations == pending.batched_operations + 1);
+}
+
+void shrink_append_cut(const std::vector<std::byte>& image, memory::MemoryManager& memory)
+{
+    Disk disk(image);
+    auto volume = std::make_unique<fs::Ext4FileSystem>();
+    CHECK(
+        volume->mount(disk, fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = 1, .submission = &disk})
+    );
+    CHECK(volume->root()->create("tail", fs::NodeType::regular));
+    auto* file = volume->root()->lookup("tail");
+    constexpr usize block = 1024, end = 513;
+    std::array<std::byte, block> data{};
+    data.fill(std::byte{'x'});
+    CHECK(file && file->write(0, data) && file->truncate(end) && file->sync());
+
+    // One dirty page now mixes a committed block and a fresh block.
+    data.fill(std::byte{'y'});
+    fs::SyncTicket writer{};
+    {
+        const fs::SyncScope scope(file, writer);
+        usize offset{};
+        CHECK(!file->write_some(offset, data, true) && writer.waiting && writer.offset == end);
+    }
+    CHECK(disk.borrowed.size() == 1 && disk.borrowed.front().bytes.front() == std::byte{'y'});
+    for (usize turn = 0; turn < 16; ++turn)
+    {
+        CHECK(writer.poll().code() == StatusCode::would_block && writer.waiting);
+        if (disk.borrowed.size() == 1 && disk.borrowed.front().bytes.front() == std::byte{'x'})
+        {
+            break;
+        }
+    }
+    // Cut after commit, before the overwrite of the retained block.
+    CHECK(disk.barriers == 1 && disk.borrowed.size() == 1 && disk.borrowed.front().bytes[end] == std::byte{'y'});
+    Disk cold(disk.image);
+    auto recovered = std::make_unique<fs::Ext4FileSystem>();
+    CHECK(recovered->mount(cold));
+    auto* replayed = recovered->root()->lookup("tail");
+    CHECK(replayed);
+    const auto read = replayed->read(0, end + block);
+    CHECK(read && read.value().size == end + block);
+    for (usize i = 0; i < end + block; ++i)
+    {
+        CHECK(read.value().data[i] == (i < end ? std::byte{'x'} : i < block ? std::byte{} : std::byte{'y'}));
+    }
+    CHECK(writer.poll(true));
+    const auto complete = file->read(end, block);
+    CHECK(complete && complete.value().size == block && !std::memcmp(complete.value().data.data(), data.data(), block));
+}
+
+void checkpoint_helpers(const std::vector<std::byte>& image, memory::MemoryManager& memory)
+{
+    Disk disk(image);
+    auto volume = std::make_unique<fs::Ext4FileSystem>();
+    CHECK(
+        volume->mount(disk, fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = 1, .submission = &disk})
+    );
+    auto* root = volume->root();
+    CHECK(root->create("helper", fs::NodeType::regular));
+    auto* node = root->lookup("helper");
+    CHECK(node && node->sync());
+    const auto start = [&](fs::SyncTicket& ticket, usize offset)
+    {
+        const fs::SyncScope scope(node, ticket);
+        CHECK(!node->write_some(offset, {user(input), page}, false) && disk.active && ticket.waiting);
+    };
+    fs::SyncTicket writer{};
+    start(writer, 0);
+    const auto stale = writer;
+    std::atomic<bool> go{};
+    auto assist = [&](smp::CpuId cpu)
+    {
+        const smp::ScopedHostedCpu other(cpu);
+        while (!go.load())
+        {
+            std::this_thread::yield();
+        }
+        static_cast<void>(stale.ready(stale.mount, stale.serial, stale.request));
+    };
+    std::thread one(assist, 1), two(assist, 2);
+    go.store(true);
+    one.join();
+    two.join();
+    CHECK(!disk.active && disk.submits == 1);
+    {
+        const smp::ScopedHostedCpu other(1);
+        CHECK(writer.poll().code() == StatusCode::would_block && disk.submits == 2);
+    }
+    CHECK(stale.ready(stale.mount, stale.serial, stale.request) && disk.active);
+    // A namespace operation drains the owner and cannot reuse its bytes early.
+    CHECK(root->remove("helper", false) && !disk.active);
+    CHECK(writer.poll() && !writer.mount);
+    CHECK(root->create("next", fs::NodeType::regular));
+    node = root->lookup("next");
+    CHECK(node);
+    start(writer, 0);
+    auto late = stale;
+    CHECK(late.poll() && disk.active);
+    CHECK(volume->freeze_clean() && !disk.active && volume->durable_report().frozen);
+    CHECK(writer.poll() && !writer.mount);
+    Disk cold(disk.image);
+    auto reopened = std::make_unique<fs::Ext4FileSystem>();
+    CHECK(reopened->mount(cold, fs::Ext4MountOptions{.page_memory = &memory}));
+    auto* file = reopened->root()->lookup("next");
+    CHECK(file);
+    cold.reads = 0;
+    auto read = [&](smp::CpuId cpu)
+    {
+        const smp::ScopedHostedCpu other(cpu);
+        const auto data = file->read(0, page);
+        CHECK(data && data.value().size == page && !std::memcmp(data.value().data.data(), user(input), page));
+    };
+    std::thread reader(read, 1);
+    read(0);
+    reader.join();
+    CHECK(cold.reads == 6); // Two inode reads, one fill of four blocks.
+    std::puts("PASS concurrent pollers, migration, late tickets, unlink, freeze and one cold fill (hosted)");
+}
+
+void mixed_mappings(Kernel& kernel, fs::Node& node)
+{
+    struct Picture final : ModuleFileOperations
+    {
+        usize opens{}, closes{}, releases{};
+        const sched::ProcessResources* child{};
+
+        void map_open(ModuleFile&, void*) override
+        {
+            ++opens;
+        }
+
+        void map_close(ModuleFile&, void*) override
+        {
+            ++closes;
+            if (closes == 1)
+            {
+                CHECK(child && child->mm.dead && !child->native_space.root && child->native_pages.empty());
+            }
+        }
+
+        void release(ModuleFile&) override
+        {
+            ++releases;
+        }
+    } picture;
+
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& parent = kernel.scheduler().find(pid)->resources();
+    const auto data = input;
+    const auto view = data + hw::page_size;
+    auto map_data = [&](uptr address)
+    {
+        return native::native_mmap(
+            parent,
+            address,
+            hw::page_size,
+            3,
+            posix::map_SHARED | posix::map_FIXED,
+            3,
+            0,
+            &node,
+            0,
+            {},
+            true
+        );
+    };
+    CHECK(map_data(data));
+    auto& table = fs::kernel_module_files;
+    constexpr auto slot = fs::kernel_file_slot;
+    auto region = table.register_region(slot, fs::window_major, fs::window_minor, 1, "window", picture, nullptr);
+    CHECK(region && table.add_node(slot, region.value(), fs::window_minor, "windows", 0666));
+    auto entry = table.find_node(-1, "windows");
+    CHECK(entry);
+    auto handle = table.open_node(*entry, 0, {});
+    CHECK(handle);
+    auto file = table.acquire(handle.value());
+    CHECK(file && table.put(handle.value()));
+    auto map_picture = [&](uptr address)
+    {
+        return native::native_mmap_module(
+            parent,
+            address,
+            hw::page_size,
+            true,
+            file.value(),
+            &picture,
+            0,
+            hw::page_read,
+            true
+        );
+    };
+    CHECK(map_picture(view));
+    auto* mapped = native::disk::find(node);
+    CHECK(mapped && mapped->aliases == 1);
+    CHECK(native::native_mprotect(parent, data, 2 * hw::page_size, 3).code() == StatusCode::denied);
+    const auto child_pid = fork(kernel, pid);
+    const auto* child = &kernel.scheduler().find(child_pid)->resources();
+    picture.child = child;
+    CHECK(picture.opens == 1 && native::module_mappings.areas_of(child) == 1 && mapped->aliases == 2);
+    const auto& inherited = child->native_pages[native::record_at(child->native_pages, data)];
+    const auto& original = parent.native_pages[native::record_at(parent.native_pages, data)];
+    CHECK(inherited.physical_address == original.physical_address && inherited.shm_slot != original.shm_slot);
+    CHECK(inherited.copy_on_write && !(inherited.flags & hw::page_write));
+    raw_exit(kernel, child_pid, child_pid, 0);
+    CHECK(picture.closes == 1 && !picture.releases && mapped->aliases == 1);
+    activate(kernel, pid, pid);
+    CHECK(kernel.posix().wait(pid, child_pid));
+
+    // A refused replacement must leave the picture and the file alias intact.
+    parent.limits.address_space.current = 0;
+    CHECK(map_data(view).status().code() == StatusCode::no_memory);
+    parent.limits.address_space.current = ~u64{0};
+    CHECK(picture.closes == 1 && mapped->aliases == 1);
+    CHECK(table.reference(file.value()) && map_picture(data));
+    CHECK(!native::disk::find(node) && native::module_mappings.areas_of(&parent) == 2);
+    CHECK(map_data(view) && picture.closes == 2);
+    CHECK(native::native_munmap(parent, data, 2 * hw::page_size));
+    CHECK(picture.closes == 3 && picture.releases == 1 && !native::disk::find(node));
+    CHECK(table.unregister_region(slot, region.value()));
+    CHECK(kernel.posix().activate(0));
+    release(kernel, pid);
 }
 
 void checkpoints(Kernel& kernel, const char* path, const char* legacy)
@@ -1243,7 +2066,7 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
     }
     for (const auto operation : {N::fsync, N::fdatasync, N::sync_persistent})
     {
-        for (const bool failure : {false, true})
+        for (usize failure = 0; failure <= 4; ++failure)
         {
             Disk disk(image);
             auto volume = std::make_unique<fs::Ext4FileSystem>();
@@ -1260,7 +2083,8 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
             }
             const auto id = s.allocate_description({.readable = true, .writable = true, .node = node});
             CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
-            disk.fail_at = failure ? 4 : 0;
+            disk.delay = 2;
+            disk.fail_at = failure;
             t.syscall_pending = true;
             bool complete = true;
             io::exec_drain[p.process_slot()] = !failure;
@@ -1282,6 +2106,14 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
                 );
                 CHECK(!t.probe && t.wait_registration.active() && pending(pid).info.signal == sigchld);
             }
+            if (!failure)
+            {
+                // No housekeeping or second caller can advance this mount.
+                native::private_jobctl_stop(kernel, p, 19);
+                CHECK(!p.job_control().stopped && disk.active);
+                const auto& request = io::requests[p.thread_index(t)];
+                CHECK(!request.position && !request.writer);
+            }
             for (usize turns = 0; t.syscall_pending && turns < 128; ++turns)
             {
                 CHECK(disk.active && t.wait_registration.active() && s.open_description(id.value()));
@@ -1295,9 +2127,11 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
                 CHECK(native::step(kernel));
             }
             CHECK(!t.syscall_pending && !disk.active && !s.open_description(id.value()));
+            CHECK(p.job_control().stopped == !failure && !io::owners);
             const auto result = t.native_frame.registers[operation == N::sync_persistent ? 0 : 14];
             CHECK(static_cast<i64>(result) == (failure ? -5 : 0));
-            CHECK(disk.barriers == 4 && disk.submits > 4);
+            CHECK(disk.barriers == (failure ? failure : 4));
+            CHECK(volume->durable_report().commits == (!failure || failure > 2 ? 1 : 0));
             if (failure)
             {
                 CHECK(!node->sync() && !node->write(0, {user(input), 1}));
@@ -1327,6 +2161,7 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
     {
         // Exit has to drain DMA before the last pin can go away.
         Disk disk(image);
+        disk.delay = 2;
         auto volume = std::make_unique<fs::Ext4FileSystem>();
         CHECK(volume->mount(disk, fs::Ext4MountOptions{.submission = &disk}));
         auto* node = populate(*volume);
@@ -1349,8 +2184,6 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
         CHECK(disk.trace == baseline.trace && disk.image == baseline.image);
         release(kernel, pid);
     }
-    // A periodic commit holds one image while the next writer exhausts
-    // a two-frame cache. The arrival must finish the old request first.
     alignas(4096) static std::array<std::byte, 512 * page> ram{};
     static memory::MemoryManager memory;
     memory::PhysicalMemoryMap map;
@@ -1358,6 +2191,94 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
         map.add({reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable}, memory::MapSource::fdt)
     );
     CHECK(map.normalize(page) && memory.initialize(map, page) && memory.initialize_objects());
+    {
+        Disk disk(image);
+        auto mount = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(mount->mount(disk, fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = 1}));
+        auto* target = populate(*mount);
+        fs::SyncTicket ticket{.yield = [](u64) { return true; }};
+        usize offset = page;
+        {
+            const fs::SyncScope scope(target, ticket);
+            CHECK(!target->write_some(offset, {user(input), page}, false) && ticket.mount);
+        }
+        usize blocks{};
+        while (ticket.mount)
+        {
+            const auto before = disk.trace.size();
+            const auto status = ticket.poll();
+            CHECK(!ticket.waiting && (status || status.code() == StatusCode::would_block));
+            blocks += disk.trace.size() == before + 1;
+        }
+        CHECK(blocks >= 9 && !disk.submits && !mount->durable_report().dirty_pages);
+        mixed_mappings(kernel, *target);
+    }
+    // Reclaim checkpoints byte one. The next page's parked commit fails.
+    {
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(
+            disk,
+            fs::Ext4MountOptions{.page_memory = &memory, .cache_pages = 1, .batch_operations = 1, .submission = &disk}
+        ));
+        auto* file = populate(*volume);
+        CHECK(file->write(page, {user(input), page}) && file->sync());
+        const auto before = volume->durable_report().commits;
+        const auto pid = create(kernel);
+        auto& s = kernel.scheduler();
+        auto& p = *s.find(pid);
+        auto& t = p.leader();
+        activate(kernel, pid, pid);
+        const auto id = s.allocate_description({.writable = true, .offset = page - 1, .node = file});
+        CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+        disk.fail_at = 1;
+        disk.delay = 3;
+        t.syscall_pending = true;
+        bool done = true;
+        CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, input, 2}}, done) == 0 && !done);
+        CHECK(kernel.posix().activate(0));
+        for (usize turn = 0; t.syscall_pending && turn < 64; ++turn)
+        {
+            CHECK(native::step(kernel));
+        }
+        CHECK(!t.syscall_pending && t.native_frame.registers[14] == 1);
+        CHECK(s.open_description(id.value())->offset == page);
+        CHECK(volume->durable_report().commits == before + 1 && !file->sync());
+        release(kernel, pid);
+    }
+    automatic_writes(kernel, image, memory);
+    competing_calls(kernel, image, memory);
+    joined_read(kernel, image);
+    passed_by(kernel, image);
+    stopped_truncation(kernel, image, memory);
+    deferred_cleanup(image, memory);
+    shrink_append_cut(image, memory);
+    checkpoint_helpers(image, memory);
+    for (const bool failure : {false, true})
+    {
+        Disk joined(image);
+        auto mount = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(mount->mount(
+            joined,
+            fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = 1, .submission = &joined}
+        ));
+        auto* target = populate(*mount);
+        fs::SyncTicket writer{};
+        {
+            const fs::SyncScope scope(target, writer);
+            usize offset = page;
+            CHECK(!target->write_some(offset, {user(input), page}, false) && writer.waiting);
+        }
+        joined.fail_submit = failure ? 1 : 0;
+        fs::set_storage_housekeeping(
+            [](void* fs, u64 now) { return static_cast<fs::Ext4FileSystem*>(fs)->commit_due(now); },
+            mount.get()
+        );
+        CHECK(fs::run_storage_housekeeping(1) && joined.active && joined.submits == 1);
+        CHECK(fs::stop_storage_housekeeping().ok() == !failure && !joined.active && joined.borrowed.empty());
+        CHECK(writer.poll().ok() == !failure && !writer.mount);
+        CHECK(mount->freeze_clean().ok() == !failure);
+    }
     enum class Policy
     {
         cached,
@@ -1420,7 +2341,15 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
             CHECK(target->sync());
             full.fail_journal = true;
             CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, output, 2}}, done) == -5 && done);
-            CHECK(full.failed_read && open->offset == 0 && target->metadata().size == 2 * page - 1);
+            CHECK(
+                full.failed_read && open->offset == 0
+                && target->query_metadata().status().code() == StatusCode::io_error
+            );
+            Disk cold(full.image);
+            auto reopened = std::make_unique<fs::Ext4FileSystem>();
+            CHECK(reopened->mount(cold));
+            auto* saved = reopened->root()->lookup("target");
+            CHECK(saved && saved->metadata().size == 2 * page - 1);
             CHECK(kernel.posix().activate(0));
             release(kernel, pid);
             continue;
@@ -1482,7 +2411,11 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
     disk.fail_at = disk.barriers + 1;
     fs::set_storage_housekeeping(age, volume.get());
     CHECK(fs::run_storage_housekeeping(15'000'000'000) && disk.active);
-    CHECK(!fs::run_storage_housekeeping(15'000'000'001) && !disk.active);
+    for (u64 turn = 1; disk.barriers < disk.fail_at && turn < 16; ++turn)
+    {
+        CHECK(fs::run_storage_housekeeping(15'000'000'000 + turn));
+    }
+    CHECK(!fs::run_storage_housekeeping(15'000'000'016) && !disk.active);
     CHECK(!node->sync() && fs::run_storage_housekeeping(25'000'000'000));
     fs::set_storage_housekeeping(nullptr, nullptr);
     std::puts(

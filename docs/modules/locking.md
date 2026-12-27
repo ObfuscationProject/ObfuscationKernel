@@ -10,7 +10,7 @@ each package of `feat/smp-scaling` moved its state under these locks.
 acquisition, user copy, wait or switch may occur inside a reader. The
 rank-49 coordinator lock is absent from reader entry, exit and checkpoints.
 Blocking gates and faultable user accesses refuse a reader before touching
-protected state. The mm, signal and network scopes borrow an existing hold
+protected state. The mm, signal, mapped file and network scopes borrow an existing hold
 only on its owning CPU. Otherwise they must acquire or trap. Infallible
 blocking lock, quiescence and switch paths trap on reader misuse. Try
 operations remain available. Lock-debug builds also refuse class A holders
@@ -66,24 +66,26 @@ has them all.
 | 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | per VFS | Mount table and mount crossing, exclusive for mount changes and archive import |
 | 15 | `ram_names` | B (shared gate) | 1 | Shared for RAM, ext4 and FAT name commits, exclusive for the final attempt after four conflicts |
+| 15 | `file_io::poll_gate` | B (gate) | 1 | Registered device waits and exact ticket completion |
 | 16 | `ofd_position` | B | per description | Offset and append mode during one file slice or seek |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | Chunks within a file write slice across open descriptions |
-| 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
-| 19 | `console_writer` | B (gate) | console | A whole write or writev through its last flush, and the echo around it. Input only tries it, and no user page is resolved inside it (`tty.md`) |
+| 18 | `mapped_file` | B (gate) | 1 | Ordinary shared mapping index, provider data I/O, size changes and write-back |
+| 19 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
 | 21 | `shm_gate` | B (gate) | 1 | Named mapping owners, mapping publication, fork, teardown and truncate invalidation |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
+| 23 | `console_writer` | B (gate) | console | A whole write or writev through its last flush, and the echo around it. Input only tries it. Page resolution runs outside the gate (`tty.md`) |
 | 30 | `files` | A | per process | Descriptor table, reservations, cwd, umask |
 | 32 | `ofd_table` | A | 1 | Description allocation and references, per-UID pipe capacity, POSIX record locks and their wait graph, AF_UNIX endpoints, rights records and their garbage collection marks; the desktop objects (epoll registrations, eventfd counters, timerfd timers, signalfd masks, flock locks, `desktop-abi.md`), whose parking calls register their wait (task, wait_hash) inside the hold; a timerfd reader arms its wait deadline (deadline) after the hold |
 | 34 | `pipe` | A | per pipe | Ring, sender ranges, shutdown, reader and writer counts, revision and on-demand pages (inner lock `page_pool`) |
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
 | 39 | `ram_topology` | A | per owning VFS | Parent links, entry lists and the hard link entry pool of its RAM trees, index construction and locked lookup fallback |
-| 40 | `page_cache` | A | per cache | Reserved: the ext4 durable writer's per-node `FilePageCache` is touched only under its filesystem's `fs_provider` gate, so the cache takes no lock of its own |
-| 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it only a file reference (`module_files`) |
+| 40 | `page_cache` | A | 1 | Mapped file reverse links, dirty lists and deferred retirement. The ext4 storage cache itself stays under `fs_provider` |
+| 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it a file reference (`module_files`) or the lock deadline sample (`monotonic_clock` on UP) |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |
 | 43 | `futex_bucket_second` | A (via `lock_as`) | | The higher-index bucket of WAKE_OP or CMP_REQUEUE |
-| 44 | `module_maps` | A | 1 | Driver-backed user mappings: the areas of module file mappings, their generations and zap counts (`module-files.md` row 15); inside it a file reference (`module_files`) and the backend's translation writers (`arch_spaces`, `page_pool`) |
+| 44 | `module_maps` | A | 1 | Driver-backed user mappings: the areas of module file mappings, their generations, pins and zap counts (`module-files.md` row 15); inside it a file reference (`module_files`) and the backend's translation writers (`arch_spaces`, `page_pool`) |
 | 45 | `module_files` | A, leaf | 1 | Native modules' character regions, device nodes and module files: slots, generations, reference counts (`module-files.md`) |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
 | 47 | `file_io::lock` | A | 1 | Sleeping position and writer owners, wait registration and removal |
@@ -321,7 +323,7 @@ opens of one node share it. A collision makes unrelated writes wait.
 The gate spans the chunks of one slice, including intermediate copies.
 Each provider releases its own locks before the next user copy. Fault
 recovery can therefore take `mm` (22) and must release it before the
-next provider operation (18). A copy fault ends the request and releases
+next provider operation (19). A copy fault ends the request and releases
 the gate with only the completed prefix written.
 
 Interface configuration (net-config's `EthernetInterface::set_ipv4`,
@@ -379,27 +381,68 @@ mutex.
 
 **Driver-backed user mappings (GPU plan K2 row 15).** `ModuleMappingTable`
 (`ok/user/module_mappings.hpp`) takes `module_maps` (44). A fault holds the
-process's `mm` (22) and `module_maps` only to find its area and to commit;
-the module's `fault` runs between, with no lock held. The commit's
-`insert_device_page` takes `arch_spaces` (64) and may allocate a leaf table
-(`page_pool`, 70). A zap (`native_module_unmap_mapping_range`) holds
-`module_maps` alone, clears translations with `clear_device_pages`
+process's `mm` (22) and `module_maps` to find and pin its area and again
+to commit. The module's `fault` runs between, with no lock held. The
+table acquires or releases a metadata page under `module_maps` through
+`page_pool` (70) when all allocated pages are full or a page loses its last pin.
+At commit, `insert_device_page` takes `arch_spaces` (64) and may
+allocate a leaf table (`page_pool`, 70). A zap (`native_module_unmap_mapping_range`) holds
+`module_maps` across the entire scan, clears translations with `clear_device_pages`
 (`arch_spaces` inside) and runs `quiesce_root` after dropping it: it never
 takes an `mm`, so a module that zaps while holding its own mutex cannot
 deadlock against a fault that holds `mm`. `clear_device_pages` is the one
 translation writer that runs without the owner's `mm`; it touches only pages
 no record describes, and every other writer of those pages
-(`insert_device_page`) holds `module_maps` too. `munmap`, exit, exec, fork and
-`mprotect` hold `mm` and take `module_maps` inside; the module calls they owe
-(`map_open`, `map_close`, the last file put) run after `module_maps` is
-dropped, still under `mm`.
+(`insert_device_page`) holds `module_maps` too. `munmap`, exec, fork and
+`mprotect` hold `mm` and take `module_maps` inside. Removal hides the area
+under `module_maps` and drops its pin after quiescence, still under `mm`.
+Each fault drops its own pin under `module_maps` after leaving `mm`.
+The last pin holder runs `map_close` and the file put after dropping
+`module_maps`, so removal never waits for a fault callback. A deferred
+close runs without `mm`. Fork and range splits run `map_open` under
+`mm` after dropping `module_maps`. Exit marks the address space dead under `mm`,
+then drops the gate before draining mapped files and detaching module
+areas. Window callbacks take `window` after `module_maps` has been released.
 
 `RankedSpinLock::lock_as<R>()` records a different rank for one acquisition,
 like Linux `spin_lock_nested`. Only the futex bucket pair uses it.
 
+## Ordinary file mappings
+
+The global `mapped_file` serving gate serializes cached ext4 reads,
+writes, truncate, mapping admission and write-back across mounts. This
+also serializes unrelated cached file data operations. VM calls into a
+provider reuse the hold. A provider still owns its own gate for each
+operation. A counted write publishes its accepted bytes to the mapped
+frame before giving up either gate. Truncate holds `mapped_file` from
+revocation through publication of the new mapped size, including when
+the mount must finish freeing blocks later. Both gates drop before a
+scheduler wait. Poll and resume need only `fs_provider` because the checkpoint
+borrows no VM frames. Never call a provider under `shm_gate`, `mm` or `page_cache`.
+
+A write fault holds mm and takes `page_cache` only to queue its page.
+Admission and retirement update the alias links and per-process counts
+under the same spin lock. The outer VM call drains queued file work after
+releasing mm, including when a fixed module mapping replaces a file page.
+The periodic runtime pass retries cleanup if a pin or quarantine held
+up release.
+
+A write-back or shrink walk holds `mapped_file` and `shm_gate`, excluding
+alias creation by mmap and fork and keeping process owners alive. It
+cannot reuse a retired alias during the walk. Write-back snapshots one
+reverse link under `page_cache` and rechecks the slot and address under
+the owner's mm. Shrink collects affected owners under `page_cache`, then
+scans each live directory under its mm. It stages all revocations for that
+owner in a single copy. Only one mm is held at a time. Translation updates
+and quiescence finish before the provider write or truncate starts.
+Recovery of a revoked page drops mm before taking the file and
+shared-memory gates, then verifies the current record.
+
+## Storage and other locks
+
 **ext4 durable writer (storage-durable).** The batch, undo record, journal,
 write-back page caches and their charge account are filesystem state under
-`fs_provider` (18). Write-back allocates frames and slab entries under
+`fs_provider` (19). Write-back allocates frames and slab entries under
 `frame` (74) and `slab` (72) while holding the gate. The storage
 housekeeping hook (`fs::run_storage_housekeeping`) runs in CPU 0's main loop
 in the window where the loop has released the BKL, and enters the gate
@@ -409,11 +452,18 @@ BKL after every other CPU stopped. The fixed address-space slot tables
 (x86_64, aarch64, rv64) are released at shutdown retirement under
 `arch_spaces` (64) by `release_idle_tables()`, once no space is live and no
 CPU executes user code. A pending [checkpoint](ext4-storage.md#split-checkpoints-on-a-durable-mount)
-releases the gate with the transaction frozen. An arriving operation can
-finish that generation synchronously before touching the buffers.
+releases the gate with the transaction frozen. Captured arrivals can help
+that generation across turns. Non-parkable arrivals drain synchronously.
+
+A serving gate at rank 15 protects the native list of parked storage
+waiters. Registration and removal run outside the position, writer and
+provider gates. The step poller tries the list gate and the mount gate,
+polls the named device request and releases the mount and device gates
+before completing the scheduler wait. Removing a waiter precedes reuse
+of its ticket and release of its description.
 
 The clean metadata tags and images share the per-mount `fs_provider`
-gate (18) with transaction lookup, staging, forget and checkpoint. No
+gate (19) with transaction lookup, staging, forget and checkpoint. No
 tag or page pointer escapes a gate hold. The root directory owns these
 pages for the mount lifetime. Reclaim follows `fs_provider` → `slab` (72)
 → `frame` (74), or takes `frame` directly under the gate. Allocator locks

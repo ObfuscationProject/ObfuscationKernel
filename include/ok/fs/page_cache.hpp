@@ -95,8 +95,8 @@ void set_storage_page_memory(memory::MemoryManager* memory);
 
 // Periodic work of the storage provider (the durable ext4 root commits an
 // idle batch by age and writes dirty pages home). One hook; the kernel main
-// loop calls run_storage_housekeeping() with the monotonic time and the hook
-// starts at most once per interval. Pending checkpoints poll on each pass.
+// loop starts one age check per interval. Pending checkpoints poll on each
+// pass. Joining someone else's checkpoint retries the hook on completion.
 // A failing hook is reported once (returned)
 // and dropped: the provider has quarantined itself and its next caller sees
 // the error too. Registration and calls are serialized by the main loop.

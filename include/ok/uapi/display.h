@@ -11,11 +11,14 @@
  * the returned offset on the same descriptor, draws, and presents them. The
  * kernel copies a presented buffer into the scanout of the display driver (an
  * ObfuscationOS driver module) and reports the vblank sequence on which the
- * flip is latched.
+ * flip is latched. While this display is retiring from a previous lease,
+ * PRESENT and SET_MODE return EAGAIN without changing the display.
  *
  * Ownership: a buffer belongs to the process that created it; only that
  * process can map or destroy it. Presenting and reading events require the
- * seat lease. A process's buffers are destroyed and its lease is released
+ * seat lease except for a pending LEASE_REVOKED on that display. It stays
+ * readable across acquisition until consumed or the former holder exits.
+ * A process's buffers are destroyed and its lease is released
  * when it exits; mappings already made keep their pages until unmapped.
  *
  * Pixels: OK_DISPLAY_FORMAT_XRGB8888 is one native-endian 32-bit word per

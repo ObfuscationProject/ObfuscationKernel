@@ -848,10 +848,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 );
                 return mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
             }
-            if (a[3] & posix::map_SHARED)
-            {
-                return error(Status::unsupported("shared VFS mappings require a coherent page cache"));
-            }
+
             auto metadata = description->node->query_metadata();
             if (!metadata)
             {
@@ -864,7 +861,19 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             source = description->node;
             file_size = metadata.value().size;
         }
-        auto mapped = native_mmap(process->resources(), a[0], a[1], a[2], a[3], a[4], a[5], source, file_size);
+        auto mapped = native_mmap(
+            process->resources(),
+            a[0],
+            a[1],
+            a[2],
+            a[3],
+            a[4],
+            a[5],
+            source,
+            file_size,
+            {},
+            pinned && pinned->get()->writable
+        );
         return mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
     }
     if (number == N::mprotect)
@@ -1103,6 +1112,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         if (description->module_file)
         {
             i64 result{};
+            const posix::PosixService::FileBinding binding(kernel.posix(), fd, &pinned);
             static_cast<void>(module_file_vector_io(
                 kernel,
                 *process,
@@ -1265,6 +1275,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     if (transfer && description && description->module_file)
     {
         i64 result{};
+        const posix::PosixService::FileBinding binding(kernel.posix(), fd, &pinned);
         static_cast<void>(module_file_io(
             kernel,
             *process,
@@ -1298,6 +1309,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         && description->node->display_node().kind != fs::DisplayNodeKind::none)
     {
         i64 result{};
+        const posix::PosixService::FileBinding binding(kernel.posix(), fd, &pinned);
         static_cast<void>(display_read(kernel, *process, a, complete, result));
         return result;
     }
@@ -1832,6 +1844,10 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     {
         return status;
     }
+    if (auto status = check_mapped_dirty_queue(); !status)
+    {
+        return status;
+    }
     if (auto status = check_module_user_mappings(kernel); !status)
     {
         return status;
@@ -2127,6 +2143,7 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     {
         runtime_failure = retired;
     }
+    drain_mapped_files();
     if (auto retired = shared_files.retry_retirement(); !retired)
     {
         runtime_failure = retired;
@@ -2192,8 +2209,14 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     prune_pty_waits(kernel);
     prune_child_waits(kernel);
     prune_poll_waits(kernel);
-    // Seat0: input, the rescue chord, vblank and the device_read wakes.
-    static_cast<void>(display_service(kernel, now));
+    // A raw read may have collected input while this step waited for the lock.
+    const auto collected = arch::monotonic_nanoseconds();
+    if (!collected)
+    {
+        fail_runtime(collected.status());
+        return false;
+    }
+    static_cast<void>(display_service(kernel, collected.value()));
     if (!runtime_failure)
     {
         started = false;
@@ -3265,6 +3288,8 @@ std::atomic<bool> interrupt_reported{}, timer_reported{};
 
 // The last step found nothing, and nothing was queued here since: CPU 0's
 // loop may complete waits between its step and its idle wait.
+// Display work does not count: it is due on the clock, and the idle tick ends
+// the wait in time for it. A held lease must not keep the CPU awake.
 bool idle()
 {
     const auto cpu = smp::current_cpu();
@@ -3348,6 +3373,8 @@ bool step(Kernel& kernel)
         emit("OK_TEST_FAIL native-clock=unavailable\n");
         return false;
     }
+    // Poll after IRQ service, before expiring retries or choosing idle.
+    file_io::poll_storage(kernel.scheduler());
     if (!housekeeping(kernel, lock, cpu, now.value()))
     {
         return false;
@@ -3922,7 +3949,8 @@ bool step(Kernel& kernel)
         }
         std::optional<posix::PosixService::FileBinding> file_binding;
         if (route.pinned && *route.pinned && (!route.free || route.family != smp::KernelFamily::file_io)
-            && (route.pinned->get()->native_shared_file || route.pinned->get()->node))
+            && (route.pinned->get()->native_shared_file || route.pinned->get()->node
+                || route.pinned->get()->module_file))
         {
             file_binding.emplace(kernel.posix(), route.fd, &*route.pinned);
         }

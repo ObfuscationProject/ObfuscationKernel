@@ -310,7 +310,7 @@ needed:
 
 - the kernel export table is a constant section, read without a lock;
 - the module table, dependency counts and device table are BKL state;
-- `load_file` takes the VFS gates (`vfs_namespace` 14, `fs_provider` 18) and
+- `load_file` takes the VFS gates (`vfs_namespace` 14, `fs_provider` 19) and
   the frame allocator (`frame` 74) inside the BKL (10), in rank order;
 - the code generation counters are atomics outside the lock order: the
   publisher increments under the BKL, each CPU writes only its own word.

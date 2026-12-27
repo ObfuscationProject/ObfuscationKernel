@@ -105,7 +105,7 @@ A blocking child wait saves its request and rechecks eligibility on wake.
 
 ## Native child events
 
-On all ten profiles, native `OK_SYS_CHILD_EVENTS` (1036, UAPI 0.21.0,
+On all ten profiles, native `OK_SYS_CHILD_EVENTS` (1036, UAPI 0.23.0,
 `ok/uapi/syscall.h`) takes six zero words and returns a nonnegative fd.
 Nonzero arguments give EINVAL. Linux callers have no such operation (ENOSYS).
 Creation uses one ordinary descriptor slot and one open description, with
@@ -124,7 +124,9 @@ competing collector. Native parents receive no SIGCHLD. See
 Threads share the process's descriptor table. Separate opens and duplicates
 observe the same level. Each ready poll entry counts once. Closing one leaves
 the others intact. An armed poll pins its original descriptions across close
-and fd reuse. Fork omits all copies. A UNIX `sendmsg` that includes one in
+and fd reuse. Polling an epoll descriptor also takes the kernel lock before
+probing its registrations, which can include a child event source.
+Fork omits all copies. A UNIX `sendmsg` that includes one in
 `SCM_RIGHTS` fails with EINVAL before queuing any data or rights. Successful
 exec closes all copies even if dup or F_SETFD cleared CLOEXEC.
 Owner teardown cancels pending polls and drops their pins and descriptors.

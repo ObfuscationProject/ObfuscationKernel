@@ -114,7 +114,7 @@ inline constexpr u32 access_read = 4u;
 
 [[nodiscard]] constexpr u64 blocks_for_size(usize size)
 {
-    return static_cast<u64>((size + metadata_block_size - 1) / metadata_block_size);
+    return size / metadata_block_size + (size % metadata_block_size != 0);
 }
 
 struct Metadata
@@ -461,8 +461,8 @@ public:
         return {};
     }
 
-    // A provider that caches file contents exposes the node-owned page cache;
-    // null means uncached I/O through read/write.
+    // Only providers implementing the mapped-file I/O hooks expose a cache.
+    // The provider retains exclusive control of its cache operations.
     [[nodiscard]] virtual FilePageCache* page_cache()
     {
         return nullptr;
@@ -1306,6 +1306,7 @@ private:
         std::optional<PathReference> retained{};
     };
 
+    [[nodiscard]] bool mount_point_busy(std::string_view path, PathHandle target) const;
     Result<VfsMountHandle> mount_ram_unlocked(std::string_view path, u32 mode, u32 uid, u32 gid);
     Result<PathReference> create_unlocked(
         const ResolveContext& context,

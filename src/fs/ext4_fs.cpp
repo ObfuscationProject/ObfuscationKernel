@@ -1,7 +1,9 @@
 #include "ext4/checksum.hpp"
+#include "ext4/credits.hpp"
 #include "ext4/dirent.hpp"
 #include "ext4/latch.hpp"
 #include "ext4/metadata_cache.hpp"
+#include "mapped_file.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/fs/mode_policy.hpp"
@@ -14,6 +16,7 @@ namespace ok::fs
 namespace
 {
 using ext4_detail::MetadataCache;
+namespace credits = ext4_detail::credits;
 
 u16 r16(const std::byte* p)
 {
@@ -88,6 +91,17 @@ bool power_of(u32 value, u32 base)
 }
 } // namespace
 
+// Join before revoking access or taking dirty pages off the VM queue.
+// mapped_file excludes new split writers until the caller leaves.
+Status Ext4FileSystem::prepare_mapped(const Ext4Node* node)
+{
+    if (auto status = begin_operation(node); !status)
+    {
+        return status;
+    }
+    return finish_operation();
+}
+
 Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
 {
     OK_PATH_COUNT(operations);
@@ -95,18 +109,22 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
     // busy; a waiter spins SPINNING and serves its interrupts, since the
     // holder may wait for a device line routed to it. The identity checks
     // run once this CPU holds the gate.
-    for (;;)
+    if (!gate_.enter())
     {
-        if (!gate_.enter())
+        return Status::busy("ext4 backend operation is active");
+    }
+    if (checkpoint_.phase != Phase::idle)
+    {
+        // Captured calls have not touched the mount yet. Retry admission
+        // after helping the owner, even when the arriving call is fsync.
+        if (auto* ticket = SyncScope::current(node); ticket && ticket->joins < SyncTicket::join_limit)
         {
-            return Status::busy("ext4 backend operation is active");
+            bind_checkpoint(*ticket);
+            ticket->retry = true;
+            gate_.leave();
+            return Status::would_block("ext4 checkpoint owns the batch");
         }
-        if (checkpoint_.phase == Phase::idle)
-        {
-            break;
-        }
-        // An operation already in progress cannot restart its path walk.
-        // Help the older batch to completion before touching its buffers.
+        // Keep the gate through admission so a fresh checkpoint cannot pass us.
         if (auto status = finish_checkpoint(nullptr); !status)
         {
             return status;
@@ -154,7 +172,7 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
 
 Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
 {
-    if (ticket)
+    if (!ticket->draining)
     {
         if (!gate_.try_enter())
         {
@@ -169,8 +187,13 @@ Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
     {
         // A helper finished this generation. Even this short gate hold
         // can owe a last release its detached-inode drain.
+        const bool committed = ticket->mutation && serial < checkpoint_.serial;
         const bool failed = failed_;
         const auto finished = finish_operation();
+        if (committed)
+        {
+            return {};
+        }
         return failed ? Status::io_error("ext4 checkpoint failed") : finished;
     }
     return finish_checkpoint(ticket);
@@ -178,8 +201,13 @@ Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
 
 Status Ext4FileSystem::finish_checkpoint(SyncTicket* ticket)
 {
-    auto status = advance_checkpoint(ticket);
-    const auto finished = finish_operation(status.ok());
+    auto status = advance_checkpoint(ticket && ticket->draining ? nullptr : ticket);
+    const auto finished = finish_operation(status.ok(), nullptr, status && !ticket);
+    // Last-close cleanup may fail after the caller's mutation is durable.
+    if (status && ticket && ticket->mutation)
+    {
+        return {};
+    }
     return status ? finished : status;
 }
 
@@ -223,7 +251,7 @@ Status Ext4FileSystem::drain_detached()
         Status status{};
         if (durable())
         {
-            status = journal_reserve(operation_reserve);
+            status = journal_reserve(credits::truncate);
         }
         if (status)
         {
@@ -242,7 +270,7 @@ Status Ext4FileSystem::drain_detached()
     }
 }
 
-Status Ext4FileSystem::finish_operation(bool succeeded)
+Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket, bool keep_gate)
 {
     // Publish under both locks so diagnostics never wait for the provider.
     const auto open_gate = [this]
@@ -281,23 +309,32 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
         if (!ready_detached_)
         {
             undo_active_ = false;
-            open_gate();
+            if (!keep_gate)
+            {
+                open_gate();
+            }
             return {};
         }
     }
     for (;;)
     {
+        // A suspended batch already counted its writer. Last-close cleanup starts fresh.
+        if (durable() && !undo_active_)
+        {
+            undo_begin();
+        }
         auto status = drain_detached();
         if (status && durable())
         {
-            status = batch_finish();
+            status = batch_finish(ticket);
         }
-        if (!status && durable())
+        // A suspended batch already counted this operation and owns its undo log.
+        if (!status && durable() && checkpoint_.phase == Phase::idle)
         {
             journal_abort();
         }
         undo_active_ = false;
-        if (failed_ || !status)
+        if (failed_ || (!status && checkpoint_.phase == Phase::idle))
         {
             static_cast<void>(nodes_[0].cache_.clear());
         }
@@ -312,7 +349,10 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
             continue;
         }
         // Release cannot add a ready orphan between this check and flag clear.
-        open_gate();
+        if (!keep_gate)
+        {
+            open_gate();
+        }
         return {};
     }
 }
@@ -359,7 +399,14 @@ Status Ext4FileSystem::mount(driver::BlockDevice& device, Ext4MountOptions optio
 
 Status Ext4FileSystem::sync()
 {
-    return operation(nullptr, [&] { return sync_active(); });
+    if (gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(write_back());
+    const auto transfer = write_back() ? mapped::flush(this, mapped::Flush::sync) : Status{};
+    const auto barrier = operation(nullptr, [&] { return sync_active(); });
+    return transfer ? barrier : transfer;
 }
 
 Result<Metadata> Ext4Node::query_metadata() const
@@ -377,7 +424,18 @@ Result<FileBuffer> Ext4Node::read(usize offset, usize count) const
     {
         return Status::not_found("ext4 node has no owner");
     }
-    return fs_->operation(this, [&] { return read_active(offset, count); });
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
+    auto result = fs_->operation(this, [&] { return read_active(offset, count); });
+    if (cache_.bound() && result && mapped::operations)
+    {
+        auto& out = result.value();
+        mapped::operations->read(*this, offset, {out.data.data(), out.size});
+    }
+    return result;
 }
 
 Status Ext4Node::write(usize offset, std::span<const std::byte> input)
@@ -386,6 +444,11 @@ Status Ext4Node::write(usize offset, std::span<const std::byte> input)
     {
         return Status::not_found("ext4 node has no owner");
     }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
     return fs_->operation(this, [&] { return write_active(offset, input); });
 }
 
@@ -396,6 +459,11 @@ Result<usize> Ext4Node::append(std::span<const std::byte> input)
     {
         return Status::not_found("ext4 node has no owner");
     }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
     return fs_->operation(
         this,
         [&]() -> Result<usize>
@@ -421,11 +489,16 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
     {
         return Status::not_found("ext4 node has no owner");
     }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
     if (auto status = fs_->begin_operation(this); !status)
     {
         return status;
     }
-    usize accepted{};
+    WritePrefix prefix{.commits = fs_->report_.commits};
     const auto action = [&]() -> Status
     {
         if (at_end)
@@ -437,11 +510,26 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
             }
             offset = current.value().size;
         }
-        return write_active(offset, input, &accepted);
+        return write_active(offset, input, &prefix);
     }();
-    // A failed final commit takes precedence over a short write.
-    if (auto finished = fs_->finish_operation(action.ok()); !finished)
+    // Reclaim may have committed earlier pages even when this fill failed.
+    prefix.observe(fs_->report_.commits);
+    const auto accepted = fs_->durable() && (fs_->failed_ || fs_->undo_overflow_) ? prefix.visible : prefix.accepted;
+    auto* ticket = action || accepted ? SyncScope::current(this) : nullptr;
+    if (auto finished = fs_->finish_operation(action.ok(), ticket); !finished)
     {
+        if (ticket && ticket->mount)
+        {
+            ticket->mutation = true;
+            ticket->offset = offset;
+            ticket->accepted = action ? input.size() : accepted;
+            ticket->length = input.size();
+            ticket->committed = prefix.committed;
+        }
+        else if (prefix.committed)
+        {
+            return prefix.committed;
+        }
         return finished;
     }
     if (!action && !accepted)
@@ -457,7 +545,42 @@ Status Ext4Node::truncate(usize size)
     {
         return Status::not_found("ext4 node has no owner");
     }
-    return fs_->operation(this, [&] { return truncate_active(size); });
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
+    if (cache_.bound() && mapped::operations)
+    {
+        if (auto status = fs_->prepare_mapped(this); !status)
+        {
+            return status;
+        }
+        if (auto status = mapped::operations->shrink(*this, size); !status)
+        {
+            return status;
+        }
+    }
+    if (auto status = fs_->begin_operation(this); !status)
+    {
+        return status;
+    }
+    auto* ticket = SyncScope::current(this);
+    auto result = truncate_active(size);
+    if (auto status = fs_->finish_operation(result.ok(), result ? ticket : nullptr); !status && result)
+    {
+        result = status;
+    }
+    // A parked owner has already changed the size. Peers may finish its checkpoint.
+    if (ticket && ticket->mount)
+    {
+        ticket->mutation = true;
+    }
+    if ((result || (ticket && ticket->mutation)) && cache_.bound() && mapped::operations)
+    {
+        mapped::operations->resized(*this, size);
+    }
+    return result;
 }
 
 Result<Node*> Ext4Node::lookup_child(std::string_view name)
@@ -714,6 +837,10 @@ Status Ext4Node::set_times_active(TimestampChange access, TimestampChange modifi
             return status;
         }
     }
+    if (auto status = fs_->journal_reserve(1); !status)
+    {
+        return status;
+    }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, true);
     if (auto status = fs_->save_inode(ino_, data.value()); !status)
     {
@@ -807,7 +934,8 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
         undo_count_ = undo_base_ = 0;
         undo_active_ = undo_overflow_ = false;
         batch_operations_ = 1;
-        batch_seconds_ = batch_pending_ = 0;
+        batch_seconds_ = batch_pending_ = batch_freed_ = 0;
+        blocks_counted_ = false;
         batch_clock_ = clock_known_ = false;
         batch_started_ns_ = clock_ns_ = 0;
         cache_memory_ = nullptr;
@@ -1045,8 +1173,8 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
     {
         batch_operations_ = options.batch_operations ? options.batch_operations : 1;
         batch_seconds_ = options.batch_seconds;
-        // Without a usable allocator binding file data stays write-through.
-        if (options.page_memory)
+        // Exposing a cache also admits shared mappings. Every dirty page must fit.
+        if (options.page_memory && journal_reserve(credits::write(4096 / block_size_, inline_data_)))
         {
             static_cast<void>(cache_bind(options.page_memory, options.cache_pages));
         }
@@ -1097,9 +1225,66 @@ Result<MountedRootReference> Ext4FileSystem::retain_root()
     return root_retention_.issue();
 }
 
+Status Ext4FileSystem::seal_admission()
+{
+    const Ext4Node* held{};
+    u32 references{};
+    {
+        smp::ScopedSpinLock guard(identity_lock_);
+        for (const auto& node : nodes_)
+        {
+            if (node.phase_ == Ext4Node::Phase::detached && node.references_)
+            {
+                held = &node;
+                references = node.references_;
+                break;
+            }
+        }
+        if (detached_ && !held)
+        {
+            return Status::busy("ext4 detached inode pending cleanup");
+        }
+    }
+    if (!held)
+    {
+        return root_retention_.begin_drain();
+    }
+    // The gate protects the name until return. Status needs a longer-lived copy.
+    auto& text = seal_refusal_;
+    const auto number = [&](u32 value)
+    {
+        char digits[10];
+        usize start = sizeof(digits);
+        do
+        {
+            digits[--start] = static_cast<char>('0' + value % 10);
+            value /= 10;
+        } while (value);
+        static_cast<void>(text.append({digits + start, sizeof(digits) - start}));
+    };
+    static_cast<void>(text.assign("ext4 detached inode="));
+    number(held->ino_);
+    static_cast<void>(text.append(" refs="));
+    number(references);
+    static_cast<void>(text.append(" file=\""));
+    for (const char c : held->name())
+    {
+        const char shown = c == '"' ? '\'' : (c > 0 && c < ' ') || c == 0x7f ? ' ' : c;
+        static_cast<void>(text.append(shown));
+    }
+    static_cast<void>(text.append('"'));
+    return Status::busy(text.view());
+}
+
 Status Ext4FileSystem::freeze_clean()
 {
-    return operation(
+    if (gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(write_back());
+    const auto transfer = write_back() ? mapped::flush(this, mapped::Flush::seal) : Status{};
+    const auto sealed = operation(
         nullptr,
         [&]() -> Status
         {
@@ -1107,22 +1292,32 @@ Status Ext4FileSystem::freeze_clean()
             {
                 return Status::unsupported("ext4 clean seal needs a writable durable mount");
             }
-            if (failed_)
+            if (!transfer || failed_)
             {
-                return Status::io_error("ext4 I/O failed; offline fsck required");
-            }
-            if (auto status = root_retention_.begin_drain(); !status)
-            {
-                return status;
+                return sync_active();
             }
             if (auto status = drain_detached(); !status)
             {
                 return status;
             }
-            if (auto status = journal_quiesce(); !status)
+            // Last close still needs writable admission.
+            const auto admission = seal_admission();
+            auto barrier = sync_active();
+            if (barrier && admission && report_.data_lost)
+            {
+                // The volume is consistent but not what userland wrote: the
+                // next mount goes through recovery, as after a power cut.
+                barrier = set_recovery_flag(true);
+            }
+            // A failed disk is final: a file that is still open must not hide it.
+            if (!barrier && (admission || failed_))
             {
                 root_retention_.stop_admission();
-                return status;
+                return barrier;
+            }
+            if (!admission)
+            {
+                return admission;
             }
             writable_ = false;
             static_cast<void>(nodes_[0].cache_.clear());
@@ -1130,6 +1325,7 @@ Status Ext4FileSystem::freeze_clean()
             return Status::success();
         }
     );
+    return transfer || sealed.code() == StatusCode::io_error ? sealed : transfer;
 }
 
 Ext4DurableReport Ext4FileSystem::durable_report() const
@@ -1140,6 +1336,22 @@ Ext4DurableReport Ext4FileSystem::durable_report() const
 
 Status Ext4FileSystem::commit_due(u64 now_ns)
 {
+    if (gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(write_back());
+    if (write_back() && mapped::operations)
+    {
+        if (auto status = prepare_mapped(nullptr); !status)
+        {
+            return status;
+        }
+        if (auto status = mapped::flush(this, mapped::Flush::background); !status)
+        {
+            return status;
+        }
+    }
     return operation(
         nullptr,
         [&]() -> Status
@@ -1166,7 +1378,7 @@ Status Ext4FileSystem::commit_due(u64 now_ns)
             {
                 return Status::success();
             }
-            return transaction_count_ ? journal_commit(SyncScope::take(nullptr)) : data_flush();
+            return data_flush(SyncScope::take(nullptr));
         }
     );
 }
@@ -1272,6 +1484,10 @@ Status Ext4FileSystem::access_event(u32 ino, Inode& record)
     TimestampEvent event;
     const TimestampTarget target{&record, Ext4TimestampFields::access};
     if (auto status = prepare_event(event, {&target, 1}); !status)
+    {
+        return status;
+    }
+    if (auto status = journal_reserve(1); !status)
     {
         return status;
     }
@@ -1583,13 +1799,9 @@ Status Ext4FileSystem::read_block(u32 block, Block& out) const
     return io_status(device_->read_blocks(static_cast<u64>(block) * (block_size_ / 512), {out.data(), block_size_}));
 }
 
-Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
+Status Ext4FileSystem::check_data_write(u32 block)
 {
     MetadataCache::forget(nodes_[0].cache_, block);
-    if (!durable())
-    {
-        return write_block(block, data);
-    }
     if (failed_)
     {
         return Status::io_error("ext4 I/O failed; further writes disabled");
@@ -1601,6 +1813,19 @@ Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
     if (!device_ || !data_block(block) || transaction_slot(block) < transaction_count_)
     {
         return io_status(corrupt());
+    }
+    return {};
+}
+
+Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
+{
+    if (!durable())
+    {
+        return write_block(block, data);
+    }
+    if (auto status = check_data_write(block); !status)
+    {
+        return status;
     }
     const auto status =
         io_status(device_->write_blocks(static_cast<u64>(block) * (block_size_ / 512), {data.data(), block_size_}));
@@ -1719,9 +1944,9 @@ Status Ext4FileSystem::write_block(u32 block, const Block& data)
 
 Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino, FileAttributes* times) const
 {
-    if (maintained() && failed_)
+    if (failed_ && (durable() || maintained()))
     {
-        return Status::io_error("maintained ext4 is quarantined");
+        return Status::io_error("ext4 is quarantined");
     }
     if (!ino || ino > inodes_)
     {
@@ -1797,7 +2022,7 @@ Status Ext4FileSystem::save_inode(u32 ino, const Inode& data)
     return write_block(block, buffer);
 }
 
-Result<u32> Ext4FileSystem::map(const Inode& node, u32 logical, u32 owner) const
+Result<u32> Ext4FileSystem::map(const Inode& node, u32 logical, u32 owner, bool writing) const
 {
     if (!(r32(node.data() + 32) & extents_flag))
     {
@@ -1839,6 +2064,10 @@ Result<u32> Ext4FileSystem::map(const Inode& node, u32 logical, u32 owner) const
                 {
                     if (count > 32768)
                     {
+                        if (writing)
+                        {
+                            return Status::unsupported("write into an unwritten ext4 extent");
+                        }
                         return u32{0}; // Unwritten extent reads as zeros.
                     }
                     return physical + logical - start;
@@ -2033,7 +2262,7 @@ bool Ext4FileSystem::socket_inode(const Inode& node)
     return true;
 }
 
-Status Ext4FileSystem::writable(const Inode& node) const
+Status Ext4FileSystem::writable(const Inode& node, bool recovering) const
 {
     if (failed_)
     {
@@ -2053,18 +2282,22 @@ Status Ext4FileSystem::writable(const Inode& node) const
     }
     if (durable())
     {
+        // Recovery completes an earlier mutation. Ignore policy, never unknown layouts.
+        constexpr u32 sync = 0x8, immutable = 0x10, append = 0x20, nodump = 0x40, noatime = 0x80;
+        constexpr u32 journal_data = 0x4000, notail = 0x8000, project_inherit = 0x20000000;
+        constexpr u32 policy = sync | immutable | append | nodump | noatime | journal_data | notail | project_inherit;
+        const auto flags = r32(node.data() + 32) & ~(recovering ? policy : 0u);
         // An inline inode: metadata may change; its data converts first
         // (inline_expand) and never reaches the extent code.
         if (is_inline(node))
         {
-            if (r32(node.data() + 32) & ~inline_flag & ~0x80u)
+            if (flags & ~inline_flag & ~noatime)
             {
                 return Status::unsupported("ext4 durable write requires a plain inline inode");
             }
             return Status::success();
         }
         // Any extent tree depth; the traversal validates each block it visits.
-        const auto flags = r32(node.data() + 32);
         const bool directory = (r16(node.data()) & mode_type_mask) == mode_directory;
         if (!(flags & extents_flag) || (flags & ~(extents_flag | (directory ? index_flag : 0u)))
             || r16(node.data() + 40) != extent_magic || r16(node.data() + 44) != 4 || r16(node.data() + 42) > 4
@@ -2249,9 +2482,17 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
 {
     if (durable())
     {
+        if (!is_inode && blocks_counted_ && !blocks_left_)
+        {
+            return Status::no_space("ext4 allocation exhausted");
+        }
         // The hint may be stale after undo. Visit the skipped prefix last.
-        const u32 hint =
-            !is_inode && next_block_ >= first_data_ && next_block_ < blocks_ ? next_block_ - first_data_ : 0;
+        u32 hint = !is_inode && next_block_ >= first_data_ && next_block_ < blocks_ ? next_block_ - first_data_ : 0;
+        if (!is_inode && blocks_counted_)
+        {
+            // Undo returned these groups in reverse allocation order.
+            hint = block_groups_[(blocks_left_ - 1) % block_groups_.size()] * blocks_per_group_;
+        }
         const u32 first_group = hint / blocks_per_group_, first_bit = hint % blocks_per_group_;
         for (u32 scan = 0; scan < groups_ + (first_bit != 0); ++scan)
         {
@@ -2360,9 +2601,17 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
                 if (!is_inode)
                 {
                     next_block_ = base + bit + 1;
+                    const u32 slot = blocks_counted_ ? --blocks_left_ : undo_allocated_;
+                    block_groups_[slot % block_groups_.size()] = static_cast<u16>(group);
+                    ++undo_allocated_;
                 }
                 return base + bit;
             }
+        }
+        if (!is_inode)
+        {
+            blocks_counted_ = true;
+            blocks_left_ = 0;
         }
         return Status::no_space("ext4 allocation exhausted");
     }
@@ -2487,6 +2736,8 @@ Status Ext4FileSystem::free_number(u32 number, bool is_inode, bool directory)
             {
                 return status;
             }
+            // A block allocated in this batch can be reused immediately.
+            blocks_counted_ = false;
             ++batch_freed_;
         }
         return update_group(group, is_inode, &buffer, 1, directory, bit);
@@ -2899,8 +3150,9 @@ Status Ext4FileSystem::zero_tail(const Inode& node)
 
 // Storage-only helper: public truncate stages its event; orphan reclamation
 // must not acquire another clock or invent a truncation event.
-Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
+Status Ext4FileSystem::resize(Ext4Node& owner, Inode& node, usize size, SyncTicket* ticket)
 {
+    const u32 ino = owner.ino_;
     if (auto status = writable(node); !status.ok())
     {
         return status;
@@ -2910,24 +3162,21 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
         return Status::overflow("ext4 file too large");
     }
     const auto old = file_size(node.data());
-    Ext4Node* cached = nullptr;
-    if (write_back())
+    const auto growth = is_inline(node) ? 4 + credits::hint : 1;
+    if (auto status = journal_reserve(size < old ? credits::truncate : growth, size && is_inline(node) ? 1 : 0);
+        !status)
     {
-        smp::ScopedSpinLock guard(identity_lock_);
-        for (auto& candidate : nodes_)
-        {
-            if (candidate.ino_ == ino && candidate.phase_ != Ext4Node::Phase::vacant)
-            {
-                cached = &candidate;
-                break;
-            }
-        }
+        return status;
+    }
+    if (auto status = inline_expand(ino, node, !size); !status)
+    {
+        return status;
     }
     if (size > old)
     {
-        if (cached)
+        if (write_back())
         {
-            if (auto status = cache_zero_tail(*cached, ino, node); !status.ok())
+            if (auto status = cache_zero_tail(owner, ino, node); !status.ok())
             {
                 return status;
             }
@@ -2937,22 +3186,14 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
             return status;
         }
     }
-    if (size < old && cached)
+    if (size < old && write_back())
     {
-        if (auto status = cache_truncate(*cached, ino, node, size); !status.ok())
+        if (auto status = cache_truncate(owner, ino, node, size); !status.ok())
         {
             return status;
         }
     }
-    if (size < old && durable())
-    {
-        const auto keep = static_cast<u32>((static_cast<u64>(size) + block_size_ - 1) / block_size_);
-        if (auto status = extent_truncate(ino, node, keep); !status)
-        {
-            return status;
-        }
-    }
-    else if (size < old)
+    if (size < old && !durable())
     {
         const auto keep = static_cast<u32>((static_cast<u64>(size) + block_size_ - 1) / block_size_);
         auto* header = node.data() + 40;
@@ -3018,12 +3259,20 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
         }
     }
     w32(node.data() + 4, static_cast<u32>(size));
+    if (size < old && durable())
+    {
+        const auto keep = static_cast<u32>((static_cast<u64>(size) + block_size_ - 1) / block_size_);
+        if (auto status = extent_truncate(ino, node, keep, ticket != nullptr); !status)
+        {
+            return status;
+        }
+    }
     if (auto status = save_inode(ino, node); !status)
     {
         return status;
     }
     // Retire the staged block before a later append can overwrite it.
-    return staged_tail ? journal_commit() : Status::success();
+    return staged_tail || checkpoint_.truncate_ino ? journal_commit(ticket) : Status::success();
 }
 
 Status Ext4FileSystem::destroy(u32 ino)
@@ -3068,7 +3317,7 @@ Status Ext4FileSystem::destroy(u32 ino)
     {
         // Unwritten pages of a released inode are discarded, not written.
         cache_drop(*victim);
-        // Leaves the orphan list, frees the tree and inode in one transaction.
+        // The orphan stays reachable until its last mappings are gone.
         if (auto status = release_inode(ino, data.value()); !status.ok())
         {
             return status;
@@ -3109,7 +3358,7 @@ Status Ext4FileSystem::destroy(u32 ino)
     }
     else if ((r16(data.value().data()) & mode_type_mask) != mode_socket)
     {
-        if (auto status = resize(ino, data.value(), 0); !status.ok())
+        if (auto status = resize(*victim, data.value(), 0); !status.ok())
         {
             return status;
         }
@@ -3341,6 +3590,11 @@ Status Ext4Node::read_image(usize offset, ImageBuffers buffers) const
     {
         return Status::not_found("ext4 node has no owner");
     }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
     return fs_->operation(
         this,
         [&]() -> Status
@@ -3370,6 +3624,10 @@ Status Ext4Node::read_image(usize offset, ImageBuffers buffers) const
                     !status)
                 {
                     return status;
+                }
+                if (cache_.bound() && mapped::operations)
+                {
+                    mapped::operations->read(*this, offset, buffer);
                 }
                 offset += buffer.size();
             }
@@ -3434,7 +3692,7 @@ Status Ext4FileSystem::read_regular(Ext4Node& node, const Inode& record, usize o
     return {};
 }
 
-Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, usize* accepted)
+Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, WritePrefix* prefix)
 {
     if (!fs_ || !ino_)
     {
@@ -3454,13 +3712,6 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
     {
         return status;
     }
-    if (!input.empty())
-    {
-        if (auto status = fs_->inline_expand(ino_, node); !status)
-        {
-            return status;
-        }
-    }
     if (offset > 0xffffffffu || input.size() > 0xffffffffu - offset)
     {
         return Status::overflow("ext4 file too large");
@@ -3468,6 +3719,17 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
     if (input.empty())
     {
         return Status::success();
+    }
+    const auto first_blocks = fs_->write_back() ? 4096 / fs_->block_size_ : 1;
+    if (auto status =
+            fs_->journal_reserve(credits::write(first_blocks, fs_->is_inline(node)), fs_->is_inline(node) ? 1 : 0);
+        !status)
+    {
+        return status;
+    }
+    if (auto status = fs_->inline_expand(ino_, node); !status)
+    {
+        return status;
     }
     if (fs_->maintained() && !fs_->durable())
     {
@@ -3487,26 +3749,9 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
     }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, fs_->maintained());
 
-    // A lost batch cannot undo data already visible through the old inode.
-    struct Prefix
-    {
-        Ext4FileSystem& fs;
-        usize* accepted;
-        usize committed{};
-
-        ~Prefix()
-        {
-            if (accepted && fs.durable() && (fs.failed_ || fs.undo_overflow_))
-            {
-                *accepted = committed;
-            }
-        }
-    } prefix{*fs_, accepted};
-
     if (fs_->write_back())
     {
-        // Write-back: blocks are allocated in the batch, bytes land in dirty
-        // pages, and every commit writes them home before its log.
+        // Only fresh blocks go home before the log. Overwrites wait for commit.
         if (offset > file_size(node.data()))
         {
             if (auto status = fs_->cache_zero_tail(*this, ino_, node); !status.ok())
@@ -3514,7 +3759,7 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
                 return status;
             }
         }
-        if (auto status = fs_->cache_write(*this, ino_, node, offset, input, accepted); !status.ok())
+        if (auto status = fs_->cache_write(*this, ino_, node, offset, input, prefix); !status.ok())
         {
             return status;
         }
@@ -3564,22 +3809,16 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
         }
         auto physical = mapped.value();
         Ext4FileSystem::Block buffer{};
+        // Only a complete block and its inode may cross a checkpoint.
+        if (auto status = fs_->journal_reserve(physical ? 1 : credits::write(1)); !status)
+        {
+            return status;
+        }
         if (!physical && fs_->durable())
         {
-            // Each block boundary is a consistent state: a long write may
-            // commit its prefix rather than overflow one transaction.
-            if (auto status = fs_->journal_reserve(16); !status)
-            {
-                return status;
-            }
             if (auto status = fs_->reserve_blocks(8); !status)
             {
                 return status;
-            }
-            // Either reservation can commit the preceding blocks.
-            if (!fs_->transaction_count_)
-            {
-                prefix.committed = done;
             }
             auto allocation = fs_->allocate(false);
             if (!allocation)
@@ -3642,30 +3881,34 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
         {
             return status;
         }
-        if (accepted && fs_->durable() && prefix.committed == done && mapped.value() && position < old_size)
+        if (prefix)
         {
-            prefix.committed += end > old_size ? old_size - position : length;
+            prefix->observe(fs_->report_.commits);
+        }
+        if (prefix && fs_->durable() && prefix->visible == done && mapped.value() && position < old_size)
+        {
+            prefix->visible += end > old_size ? old_size - position : length;
         }
         if (!fs_->durable())
         {
             if (auto status = fs_->save_inode(ino_, node); !status)
             {
                 // Only an existing mapping inside the old EOF survived.
-                if (accepted && mapped.value() && position < old_size)
+                if (prefix && mapped.value() && position < old_size)
                 {
-                    *accepted = done + (end > old_size ? old_size - position : length);
+                    prefix->accepted = done + (end > old_size ? old_size - position : length);
                 }
                 return status;
             }
         }
         done += length;
-        if (accepted)
+        if (prefix)
         {
             if (fs_->durable())
             {
                 fs_->undo_checkpoint();
             }
-            *accepted = done;
+            prefix->accepted = done;
         }
     }
     mutation.committed = true;
@@ -3691,10 +3934,6 @@ Status Ext4Node::truncate_active(usize size)
     {
         return status;
     }
-    if (auto status = fs_->inline_expand(ino_, data.value()); !status)
-    {
-        return status;
-    }
     if (size > 0xffffffffu)
     {
         return Status::overflow("ext4 file too large");
@@ -3709,12 +3948,22 @@ Status Ext4Node::truncate_active(usize size)
         return status;
     }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, fs_->maintained());
-    if (auto status = fs_->resize(ino_, data.value(), size); !status)
+    if (auto status = fs_->resize(*this, data.value(), size, SyncScope::current(this)); !status)
     {
         return status;
     }
     mutation.committed = true;
     return Status::success();
+}
+
+FilePageCache* Ext4Node::page_cache()
+{
+    if (!fs_ || fs_->gate_.owned_by_current_cpu())
+    {
+        return nullptr;
+    }
+    const mapped::Hold hold(cache_.bound());
+    return cache_.bound() && !fs_->report_.frozen ? &cache_ : nullptr;
 }
 
 Status Ext4Node::sync()
@@ -3723,7 +3972,23 @@ Status Ext4Node::sync()
     {
         return Status::not_found("ext4 node has no owner");
     }
-    return fs_->operation(this, [&] { return fs_->sync_active(SyncScope::take(this)); });
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("ext4 backend operation is active");
+    }
+    const mapped::Hold hold(cache_.bound());
+    if (cache_.bound() && mapped::operations)
+    {
+        if (auto status = fs_->prepare_mapped(this); !status)
+        {
+            return status;
+        }
+    }
+    const auto transfer = cache_.bound() ? mapped::flush(fs_, mapped::Flush::sync, this) : Status{};
+    // A parked barrier returns only its own result. Preserve a transfer error here.
+    const auto barrier =
+        fs_->operation(this, [&] { return fs_->sync_active(transfer ? SyncScope::take(this) : nullptr); });
+    return transfer || (!barrier && mapped::can_drop(transfer)) ? barrier : transfer;
 }
 
 Status Ext4Node::sync_persistent()
@@ -3741,7 +4006,7 @@ Status Ext4Node::sync_persistent()
     // The durable sync_active is journal_quiesce: ordered data written back,
     // the open batch committed, the log checkpointed and emptied,
     // needs_recovery cleared and a final device FLUSH, all of it checked.
-    return fs_->operation(this, [&] { return fs_->sync_active(SyncScope::take(this)); });
+    return sync();
 }
 
 Status Ext4Node::retain_locked()
@@ -3786,6 +4051,65 @@ Status Ext4Node::expose_borrowed_identity()
     }
     smp::ScopedSpinLock guard(fs_->identity_lock_);
     return expose_locked();
+}
+
+bool Ext4Node::sole_reference(const Node& node)
+{
+    const auto& self = static_cast<const Ext4Node&>(node);
+    smp::ScopedSpinLock guard(self.fs_->identity_lock_);
+    return self.references_ == 1;
+}
+
+Status Ext4Node::check_mapping_write(Node& node, usize offset, usize size)
+{
+    auto& self = static_cast<Ext4Node&>(node);
+    auto& fs = *self.fs_;
+    return fs.operation(
+        &self,
+        [&]() -> Status
+        {
+            const auto data = fs.inode(self.ino_);
+            if (!data)
+            {
+                return data.status();
+            }
+            const auto& inode = data.value();
+            if (auto status = fs.writable(inode); !status || fs.is_inline(inode))
+            {
+                return status;
+            }
+            // Write-back includes the whole last page up to EOF.
+            for (usize at = 0; at < size && offset + at < file_size(inode.data()); at += fs.block_size_)
+            {
+                if (auto block = fs.map(inode, static_cast<u32>((offset + at) / fs.block_size_), self.ino_, true);
+                    !block)
+                {
+                    return block.status();
+                }
+            }
+            return {};
+        }
+    );
+}
+
+Result<u32> Ext4Node::mapped_data_lost(Node& node)
+{
+    auto& self = static_cast<Ext4Node&>(node);
+    auto& fs = *self.fs_;
+    return fs.operation(
+        &self,
+        [&]() -> Result<u32>
+        {
+            // The file barrier may have just cleared the on-disk flag.
+            if (auto status = fs.set_recovery_flag(true); !status)
+            {
+                return status;
+            }
+            smp::ScopedSpinLock guard(fs.identity_lock_);
+            fs.report_.data_lost = true;
+            return self.ino_;
+        }
+    );
 }
 
 Status Ext4Node::release()
@@ -4095,6 +4419,10 @@ Result<Node*> Ext4Node::create_active(
         return status;
     }
 
+    if (auto status = fs_->journal_reserve(credits::create, credits::insert_allocations + 1); !status)
+    {
+        return status;
+    }
     Ext4FileSystem::NamespaceMutation mutation(*fs_);
     const auto storage_status = [](Status status)
     { return status.code() == StatusCode::no_memory ? Status::no_space(status.message()) : status; };
@@ -4409,6 +4737,10 @@ Status Ext4Node::create_symlink_active(
         {&data, Ext4TimestampFields::all, true}
     };
     if (auto status = fs_->prepare_event(event, times); !status)
+    {
+        return status;
+    }
+    if (auto status = fs_->journal_reserve(credits::create, credits::insert_allocations + 1); !status)
     {
         return status;
     }
@@ -4852,6 +5184,10 @@ Status Ext4Node::link_active(std::string_view name, Node& target, const ResolveC
     {
         return status;
     }
+    if (auto status = fs_->journal_reserve(credits::link, credits::insert_allocations); !status)
+    {
+        return status;
+    }
     Ext4FileSystem::NamespaceMutation mutation(*fs_);
     if (auto status = fs_->insert(ino_, parent.value(), name, source.ino_, fs_->metadata(data.value()).type);
         !status.ok())
@@ -5115,6 +5451,10 @@ Result<bool> Ext4Node::rename_active(
     {
         to.value() = from.value();
     }
+    if (auto status = fs_->journal_reserve(credits::rename, credits::insert_allocations + 2); !status)
+    {
+        return status;
+    }
     Ext4FileSystem::NamespaceMutation mutation(*fs_);
     if (target_number)
     {
@@ -5319,6 +5659,10 @@ Status Ext4Node::remove_active(
     {
         return status;
     }
+    if (auto status = fs_->journal_reserve(credits::remove, 1); !status)
+    {
+        return status;
+    }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, fs_->maintained());
     if (fs_->durable())
     {
@@ -5371,6 +5715,10 @@ Status Ext4FileSystem::apply_mode(u32 ino, Inode& record, u32 mode)
     TimestampEvent event;
     const TimestampTarget target{&record, Ext4TimestampFields::change};
     if (auto status = prepare_event(event, {&target, 1}); !status)
+    {
+        return status;
+    }
+    if (auto status = journal_reserve(1); !status)
     {
         return status;
     }
@@ -5469,6 +5817,10 @@ Status Ext4Node::chown_active(u32 uid, u32 gid, bool clear_set_id)
     Ext4FileSystem::TimestampEvent event;
     const Ext4FileSystem::TimestampTarget target{&data.value(), Ext4TimestampFields::change};
     if (auto status = fs_->prepare_event(event, {&target, 1}); !status)
+    {
+        return status;
+    }
+    if (auto status = fs_->journal_reserve(1); !status)
     {
         return status;
     }

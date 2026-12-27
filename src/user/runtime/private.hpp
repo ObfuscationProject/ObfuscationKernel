@@ -1114,6 +1114,7 @@ void report_exit();
 Status activate_pool(Kernel* kernel);
 #ifdef OK_ENABLE_TEST_POINTS
 Status check_runtime_objects();
+Status check_mapped_dirty_queue();
 // Driver-backed user mappings through the files fixture module (module_files.cpp).
 Status check_module_user_mappings(Kernel& kernel);
 // Debug kernels: signals ending a module call's waits (module-files.md).
@@ -1137,6 +1138,8 @@ inline constexpr usize stack_gap = 256 * hw::page_size;
 // move); clear and insert reach its live space.
 struct RuntimeMappingBackend
 {
+    void* allocate_page();
+    void release_page(void* page);
     uptr clear(const void* owner, uptr address, usize pages);
     Status insert(const void* owner, const hw::PageMapping& page);
     void quiesce(uptr root);
@@ -1202,11 +1205,33 @@ Result<uptr> native_mmap_module(
     ModuleFile* file,
     void* object,
     u64 first_page,
-    u8 flags
+    u8 flags,
+    bool read_only = false,
+    u32 uid = 0,
+    bool greeter = false
 );
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.
 void release_address_space(sched::ProcessResources& resources);
+void drain_mapped_files();
+// After userland retired: writes what is left once more, then reports and
+// drops pages refused for lack of space or unsupported writes.
+Status shutdown_mapped_files(bool& data_lost);
+
+// Retirement only queues file work under mm. The outer call drains it.
+struct MappedRetirement
+{
+    sched::ProcessResources& owner;
+
+    ~MappedRetirement()
+    {
+        if (!owner.mm.owned_by_current_cpu())
+        {
+            drain_mapped_files();
+        }
+    }
+};
+
 const memory::PhysicalFrame* owned_frame(const Pages& pages, const hw::PageMapping& page);
 // The memory areas of a whole directory, ascending, neighbours of equal access
 // joined. Every change of a live space keeps its areas in this form.
@@ -1409,8 +1434,8 @@ bool display_read(
 );
 // The service pass (housekeeping, under the kernel lock): drains seat0's
 // input devices, acts on the rescue chord and wakes the readers and polls of
-// readable nodes on their device_read channel. True while a lease is held:
-// display_service_due() then keeps the step's pass going.
+// readable nodes on their device_read channel. True while a lease is held or retiring:
+// display_service_due() then counts as work with a deadline (the idle tick).
 bool display_service(Kernel& kernel, u64 now);
 [[nodiscard]] bool display_service_due();
 // The device_read channel a poll of a display or input node watches; 0 for

@@ -3,8 +3,9 @@
 #include <array>
 #include <cstdint>
 #include <iostream>
-#include <string_view>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace ok
 {
@@ -20,6 +21,11 @@ enum class SystemPowerAction : std::uint8_t
 struct Status
 {
     bool success;
+
+    explicit operator bool() const
+    {
+        return success;
+    }
     bool ok() const { return success; }
     std::string_view message() const { return "injected-runtime-failure"; }
 };
@@ -37,7 +43,18 @@ struct PowerResult
 namespace
 {
 enum class Stop { idle, halt, terminal };
-enum class Queued { none, entry_halt, entry_reboot, entry_failure, post_halt, post_reboot, post_failure };
+enum class Queued
+{
+    none,
+    entry_halt,
+    entry_reboot,
+    entry_poweroff,
+    entry_failure,
+    post_halt,
+    post_reboot,
+    post_poweroff,
+    post_failure
+};
 struct Observation
 {
     unsigned power_queries{};
@@ -62,6 +79,7 @@ struct Observation
 Observation observation;
 ok::SystemPowerAction forced_action{};
 bool runtime_ok{true};
+bool data_lost{};
 bool native_userland_started{};
 Queued queued{};
 } // namespace
@@ -73,11 +91,35 @@ SystemPowerAction ok_system_power_action()
     ++observation.power_queries;
     return forced_action;
 }
-int ok_debug_shell_show_gui() { ++observation.gui; return 0; }
-int ok_poll_network() { ++observation.network; return 0; }
-int ok_step_userland() { ++observation.userland; return 0; }
-Status ok_userland_status() { ++observation.status_queries; return {runtime_ok}; }
-void ok_userland_input(char) {}
+int ok_debug_shell_show_gui() { ++observation.gui; return 0;
+}
+
+int ok_poll_network()
+{
+    ++observation.network;
+    return 0;
+}
+
+int ok_step_userland()
+{
+    ++observation.userland;
+    return 0;
+}
+
+Status ok_userland_status()
+{
+    ++observation.status_queries;
+    return {runtime_ok};
+}
+
+void ok_userland_input(char, int)
+{
+}
+
+bool ok_userland_idle()
+{
+    return true;
+}
 int ok_gui_key_event(int) { ++observation.key_events; return 0; }
 int ok_debug_shell_tick() { ++observation.ticks; return 0; }
 PowerResult ok_advance_native_shutdown(const NativeShutdownBoundary &)
@@ -87,12 +129,130 @@ PowerResult ok_advance_native_shutdown(const NativeShutdownBoundary &)
         (point == 2 && queued == Queued::post_halt)) return {true, SystemPowerAction::halt};
     if ((point == 1 && queued == Queued::entry_reboot) ||
         (point == 2 && queued == Queued::post_reboot)) return {true, SystemPowerAction::reboot};
-    if ((point == 1 && queued == Queued::entry_failure) ||
-        (point == 2 && queued == Queued::post_failure)) return {false, SystemPowerAction::none};
+    if ((point == 1 && queued == Queued::entry_poweroff) || (point == 2 && queued == Queued::post_poweroff))
+    {
+        return {true, SystemPowerAction::poweroff};
+    }
+    if ((point == 1 && queued == Queued::entry_failure) || (point == 2 && queued == Queued::post_failure))
+    {
+        return {false, SystemPowerAction::none};
+    }
     return {true, SystemPowerAction::none};
 }
+
+namespace user::native
+{
+bool shutdown_data_lost()
+{
+    return data_lost;
+}
+} // namespace user::native
+
+namespace smp
+{
+enum class RcuMode
+{
+    idle
+};
+
+bool rcu_enter(RcuMode)
+{
+    return true;
+}
+
+void rcu_resume()
+{
+}
+
+void bkl_unlock()
+{
+}
+
+void bkl_mark_work()
+{
+}
+
+void hotplug_service_pass()
+{
+}
+
+namespace hotplug
+{
+int pending()
+{
+    return 0;
+}
+} // namespace hotplug
+} // namespace smp
+
+namespace interrupt
+{
+enum class EventSource
+{
+    console,
+    input
+};
+
+void drain_platform_irqs()
+{
+}
+
+void lock_kernel_serving_interrupts()
+{
+}
+
+bool take_event(EventSource)
+{
+    return false;
+}
+
+int event_wake_source(EventSource)
+{
+    return 0;
+}
+
+bool events_posted()
+{
+    return false;
+}
+
+bool idle_until_interrupt()
+{
+    return false;
+}
+} // namespace interrupt
+
+namespace sched
+{
+bool run_kernel_tasks()
+{
+    return false;
+}
+
+bool kernel_tasks_pending()
+{
+    return false;
+}
+
+void kernel_tasks_idle(bool)
+{
+}
+} // namespace sched
+
+namespace fs
+{
+Status run_storage_housekeeping(u64)
+{
+    return {true};
+}
+} // namespace fs
+
 namespace arch
 {
+std::optional<u64> monotonic_nanoseconds()
+{
+    return 1;
+}
 [[noreturn]] void terminal_power_action(SystemPowerAction action)
 {
     ++observation.terminal;
@@ -125,6 +285,10 @@ int ok_platform_input_poll() { ++observation.input_polls; return -1; }
 
 namespace ok::detail
 {
+void report_interrupts()
+{
+}
+
 @DESKTOP_LOOP@
 } // namespace ok::detail
 
@@ -154,10 +318,11 @@ bool run_case(ok::SystemPowerAction action, bool healthy, bool show_shell)
            observation.halts == 1 && observation.idle == 0;
 }
 
-bool run_queued(Queued request, bool healthy, bool show_shell)
+bool run_queued(Queued request, bool healthy, bool show_shell, bool lost)
 {
     observation = {};
     queued = request;
+    data_lost = lost;
     runtime_ok = healthy;
     try
     {
@@ -167,20 +332,28 @@ bool run_queued(Queued request, bool healthy, bool show_shell)
     {
         if (stop != Stop::terminal) return false;
     }
-    const bool entry = request == Queued::entry_halt || request == Queued::entry_reboot || request == Queued::entry_failure;
+    const bool entry = request == Queued::entry_halt || request == Queued::entry_reboot
+                       || request == Queued::entry_poweroff || request == Queued::entry_failure;
     const bool failure = request == Queued::entry_failure || request == Queued::post_failure;
     const bool reboot = request == Queued::entry_reboot || request == Queued::post_reboot;
-    return observation.boundary == (entry ? 1u : 2u) &&
-           observation.network == (entry ? 0u : 1u) && observation.userland == (entry ? 0u : 1u) &&
-           observation.gui == static_cast<unsigned>(show_shell) &&
-           observation.terminal == 1 && observation.terminal_action ==
-               (failure ? ok::SystemPowerAction::none : reboot ? ok::SystemPowerAction::reboot : ok::SystemPowerAction::halt) &&
-           observation.output == (failure ? "OK_SHUTDOWN failed=injected-runtime-failure\n" :
-                                 reboot ? "OK_SHUTDOWN clean=1 action=reboot\n" : "OK_SHUTDOWN clean=1 action=halt\n") &&
-           observation.power_queries == 0 && observation.reboot == 0 && observation.debug_exits == 0 &&
-           observation.halts == 0 && observation.idle == 0 && observation.status_queries == 0 &&
-           observation.console_polls == 0 && observation.input_polls == 0 &&
-           observation.key_events == 0 && observation.ticks == 0;
+    const bool poweroff = request == Queued::entry_poweroff || request == Queued::post_poweroff;
+    const auto action = failure    ? ok::SystemPowerAction::none
+                        : reboot   ? ok::SystemPowerAction::reboot
+                        : poweroff ? ok::SystemPowerAction::poweroff
+                                   : ok::SystemPowerAction::halt;
+    const std::string expected = failure
+                                     ? "OK_SHUTDOWN failed=injected-runtime-failure\n"
+                                     : std::string(lost ? "OK_SHUTDOWN clean=0 action=" : "OK_SHUTDOWN clean=1 action=")
+                                           + (reboot     ? "reboot\n"
+                                              : poweroff ? "poweroff\n"
+                                                         : "halt\n");
+    return observation.boundary == (entry ? 1u : 2u) && observation.network == (entry ? 0u : 1u)
+           && observation.userland == (entry ? 0u : 1u) && observation.gui == static_cast<unsigned>(show_shell)
+           && observation.terminal == 1 && observation.terminal_action == action && observation.output == expected
+           && observation.power_queries == 0 && observation.reboot == 0 && observation.debug_exits == 0
+           && observation.halts == 0 && observation.idle == 0 && observation.status_queries == 0
+           && observation.console_polls == 0 && observation.input_polls == 0 && observation.key_events == 0
+           && observation.ticks == 0;
 }
 } // namespace
 
@@ -202,14 +375,30 @@ int main()
                     std::cerr << "hosted desktop power boundary failed\n";
                     return 1;
                 }
-    for (const auto request : {Queued::entry_halt, Queued::entry_reboot, Queued::entry_failure,
-                               Queued::post_halt, Queued::post_reboot, Queued::post_failure})
+    for (const auto request :
+         {Queued::entry_halt,
+          Queued::entry_reboot,
+          Queued::entry_poweroff,
+          Queued::entry_failure,
+          Queued::post_halt,
+          Queued::post_reboot,
+          Queued::post_poweroff,
+          Queued::post_failure})
+    {
         for (const auto healthy : {false, true})
+        {
             for (const auto show_shell : {false, true})
-                if (!run_queued(request, healthy, show_shell))
+            {
+                for (const auto lost : {false, true})
                 {
-                    std::cerr << "hosted queued shutdown boundary failed\n";
-                    return 1;
+                    if (!run_queued(request, healthy, show_shell, lost))
+                    {
+                        std::cerr << "hosted queued shutdown boundary failed\n";
+                        return 1;
+                    }
                 }
-    std::cout << "hosted desktop power boundary: legacy=24 queued=24 passed; no platform execution claim\n";
+            }
+        }
+    }
+    std::cout << "hosted desktop power boundary: legacy=24 queued=64 passed; no platform execution claim\n";
 }

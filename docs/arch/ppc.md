@@ -11,6 +11,8 @@ Implementation:
   ppce500 does not expose fw_cfg/standalone `ramfb`, so the QEMU window path
   uses serial VC output.
 - `src/arch/ppc/linker.ld`: ELF layout for the ppce500 kernel load address.
+- `src/arch/ppc/rtc.hpp` reads the [boot clock](../qualification/QUALIFIED_REALTIME.md#the-ls7a-and-ds1338)
+  through the FDT-described MPC I2C controller in the CCSR window.
 
 Traits:
 

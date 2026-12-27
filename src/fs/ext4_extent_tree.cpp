@@ -8,6 +8,7 @@
 // Callers save the inode; i_blocks counts data and tree blocks.
 
 #include "ext4/checksum.hpp"
+#include "ext4/credits.hpp"
 #include "ok/fs/ext4/layout.hpp"
 
 namespace ok::fs
@@ -346,7 +347,7 @@ Status Ext4FileSystem::extent_insert_tree(u32 ino, Inode& node, u32 logical, u32
 
 // Frees every mapping at or after logical block `keep` and every tree block
 // that becomes empty; an emptied tree returns to an empty inline root.
-Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep)
+Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep, bool can_yield)
 {
     std::byte* root = node.data() + 40;
     const u16 block_max = static_cast<u16>((block_size_ - 12) / 12);
@@ -355,6 +356,8 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep)
     {
         return Status::unsupported("ext4 extent root layout");
     }
+    // A synchronous drain would hold the gate across every extra commit.
+    u32 remaining = can_yield ? 4096u : ~u32{0};
     const auto release = [&](u32 block, u32 count) -> Status
     {
         for (u32 i = 0; i < count; ++i)
@@ -364,14 +367,22 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep)
                 return status;
             }
         }
+        remaining = remaining > count ? remaining - count : 0;
         put_le32(node.data() + 28, le32(node.data() + 28) - count * sectors);
         return Status::success();
     };
+    usize limit{};
+    bool more{};
     // Returns through `emptied` whether the node lost all of its entries.
     const auto truncate_node = [&](auto&& self, std::byte* h, usize depth, bool& emptied) -> Status
     {
         for (usize i = le16(h + 2); i-- > 0;)
         {
+            if (!remaining || transaction_count_ >= limit)
+            {
+                more = true;
+                break;
+            }
             auto* e = h + 12 + i * 12;
             const u32 key = le32(e);
             if (!depth)
@@ -381,24 +392,34 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep)
                 {
                     return io_status(corrupt_tree());
                 }
-                if (key >= keep)
+                const u32 retain = key < keep ? keep - key : 0;
+                u32 left = length;
+                // One extent can span more groups than the transaction can hold.
+                while (left > retain && remaining && transaction_count_ < limit)
                 {
-                    if (auto status = release(start, length); !status)
+                    const u32 group = (start + left - 1 - first_data_) / blocks_per_group_;
+                    const u32 begin = group_layout_[group].begin;
+                    u32 first = begin > start + retain ? begin - start : retain;
+                    if (left - first > remaining)
+                    {
+                        first = left - remaining;
+                    }
+                    if (auto status = release(start + first, left - first); !status)
                     {
                         return status;
                     }
+                    left = first;
+                }
+                if (!left)
+                {
                     remove_at(h, i);
                     continue;
                 }
-                if (key + length > keep)
+                if (left < length)
                 {
-                    const u32 retain = keep - key;
-                    if (auto status = release(start + retain, length - retain); !status)
-                    {
-                        return status;
-                    }
-                    put_le16(e + 4, static_cast<u16>(retain + (le16(e + 4) > 32768 ? 32768u : 0u)));
+                    put_le16(e + 4, static_cast<u16>(left + (le16(e + 4) > 32768 ? 32768u : 0u)));
                 }
+                more = left > retain;
                 break;
             }
             const u32 child = le32(e + 4);
@@ -413,7 +434,9 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep)
             }
             auto* c = buffer.data();
             if (le16(c) != extent_magic || le16(c + 4) != block_max || le16(c + 2) > block_max
-                || le16(c + 6) != depth - 1)
+                || le16(c + 6) != depth - 1
+                || (metadata_csum_
+                    && extent_block_checksum(inode_seed_of(ino, node), c) != le32(c + extent_tail_offset(c))))
             {
                 return io_status(corrupt_tree());
             }
@@ -439,7 +462,7 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep)
                 }
                 // The first key of a surviving child never changes here.
             }
-            if (key < keep)
+            if (more || key < keep)
             {
                 break;
             }
@@ -448,9 +471,65 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep)
         return Status::success();
     };
     bool emptied = false;
-    if (auto status = truncate_node(truncate_node, root, le16(root + 6), emptied); !status)
+    bool continuing = checkpoint_.truncate_ino != 0;
+    const bool linked = mounted_ && le16(node.data() + 26);
+    for (;;)
     {
-        return status;
+        usize budget = credits::prune;
+        if (continuing)
+        {
+            // Later steps own the empty transaction. Short rings keep the small bound.
+            if (journal_reserve(transaction_capacity))
+            {
+                budget = transaction_capacity - (credits::truncate - credits::prune);
+            }
+            else if (auto status = journal_reserve(credits::truncate); !status)
+            {
+                return status;
+            }
+        }
+        limit = transaction_count_ + budget;
+        more = false;
+        if (auto status = truncate_node(truncate_node, root, le16(root + 6), emptied); !status)
+        {
+            return status;
+        }
+        if (!more)
+        {
+            break;
+        }
+        // Recovery and detached files already have a durable owner for the work.
+        if (linked && !continuing)
+        {
+            if (auto status = orphan_add(ino, node); !status)
+            {
+                return status;
+            }
+        }
+        if (can_yield || checkpoint_.truncate_ino)
+        {
+            // Even a draining checkpoint owns the next commit.
+            checkpoint_.truncate_ino = ino;
+            return {};
+        }
+        if (auto status = save_inode(ino, node); !status)
+        {
+            return status;
+        }
+        if (auto status = journal_commit(); !status)
+        {
+            return status;
+        }
+        continuing = true;
+    }
+    checkpoint_.truncate_ino = 0;
+    if (linked && continuing)
+    {
+        if (auto status = orphan_remove(ino); !status)
+        {
+            return status;
+        }
+        put_le32(node.data() + 20, 0);
     }
     if (emptied)
     {
@@ -493,6 +572,23 @@ Status Ext4FileSystem::extent_truncate(u32 ino, Inode& node, u32 keep)
         }
     }
     return Status::success();
+}
+
+Status Ext4FileSystem::continue_truncate(bool can_yield)
+{
+    const u32 ino = checkpoint_.truncate_ino;
+    auto record = inode(ino);
+    if (!record)
+    {
+        return record.status();
+    }
+    const u64 size = le32(record.value().data() + 4);
+    const auto keep = static_cast<u32>((size + block_size_ - 1) / block_size_);
+    if (auto status = extent_truncate(ino, record.value(), keep, can_yield); !status)
+    {
+        return status;
+    }
+    return save_inode(ino, record.value());
 }
 
 } // namespace ok::fs

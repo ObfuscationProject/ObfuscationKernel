@@ -1,4 +1,5 @@
 // Hosted model. CPU identities and transitions are simulated.
+#include "../../src/fs/mapped_file.hpp"
 #include "../../src/smp/rcu_pool.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
@@ -99,6 +100,7 @@ void discipline()
         assert(bkl_try_lock());
         bkl_unlock();
         expect_trap([&] { position.lock(); });
+        expect_trap([] { fs::mapped::Hold hold; });
         expect_trap([] { bkl_lock(); });
         expect_trap([] { quiesce_root(0); });
         expect_trap([] { interrupt::lock_kernel_serving_interrupts(); });

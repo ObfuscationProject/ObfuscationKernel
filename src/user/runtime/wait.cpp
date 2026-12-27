@@ -1785,7 +1785,8 @@ static i64 begin_readiness_wait(
         }
     }
     // Child and console readiness read other processes, and seat0 needs
-    // the kernel lock too. Retry before taking any pins (WP7a).
+    // the kernel lock too. An epoll can watch any of them indirectly.
+    // Retry before taking any pins (WP7a).
     if (smp::in_kernel_free())
     {
         for (usize i = 0; i < request.size(); ++i)
@@ -1796,6 +1797,7 @@ static i64 begin_readiness_wait(
                 if (const auto* open = slot->open;
                     open
                     && (open->child_events || open->console || open->input_console
+                        || open->desktop.kind == sched::DesktopKind::epoll
                         || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
                     && smp::request_locked_retry())
                 {

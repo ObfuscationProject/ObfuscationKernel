@@ -288,6 +288,9 @@ def power_platform_line(arch: str) -> str:
 
 
 def rtc_platform_line(arch: str) -> str:
+    if arch in ("loongarch64", "ppc"):
+        device = "ls7a" if arch == "loongarch64" else "ds1338"
+        return f"OK_RTC_PLATFORM device={device} description=fdt available=1 epoch_seconds=1709210096"
     if arch not in qemu_test.RTC_PLATFORM:
         return ""
     return f"OK_RTC_PLATFORM device=mc146818 century={qemu_test.RTC_PLATFORM[arch]}"
@@ -382,6 +385,27 @@ class QemuRunnerValidationTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 code = qemu_test.validate_output(arch, make_output(arch, rtc_platform=line), 0, False)
             self.assertEqual(code, 15, line)
+
+    def test_fdt_clock_must_be_discovered_and_read(self) -> None:
+        for arch, other in (("loongarch64", "ppc"), ("ppc", "loongarch64")):
+            success = rtc_platform_line(arch)
+            for line in ("", rtc_platform_line(other), success.replace("fdt", "fixed"), success.split(" epoch_")[0],
+                         success.replace("available=1", "available=0 reason=stopped")):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = qemu_test.validate_output(arch, make_output(arch, rtc_platform=line), 0, False)
+                self.assertEqual(code, 15, line)
+
+    def test_clock_must_precede_the_first_pass(self) -> None:
+        for arch in ("loongarch64", "ppc", "x86_64"):
+            success = rtc_platform_line(arch) + "\n"
+            failure = "OK_RTC_PLATFORM device=none available=0\n"
+            missing = make_output(arch, rtc_platform="")
+            late = missing + success
+            with self.subTest(arch=arch):
+                self.assertEqual(self.validate(arch, late)[0], 15)
+                self.assertEqual(self.validate(arch, late + missing)[0], 15)
+                self.assertEqual(self.validate(arch, make_output(arch, rtc_platform=failure) + success)[0], 15)
+                self.assertEqual(self.validate(arch, make_output(arch) + failure)[0], 0)
 
     def test_module_loader_marker_must_pass_every_check_on_this_profile(self) -> None:
         for line in (module_loader_line("rv64", live_refusal="fail"), module_loader_line("rv64", frames="leaked"),

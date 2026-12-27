@@ -14,7 +14,8 @@
  * read() returns whole events; without O_NONBLOCK it blocks until one is
  * queued, with it EAGAIN. poll/select report POLLIN when an event is queued
  * and POLLERR to a process without the lease, whose read gets EACCES. Events
- * that arrive while nobody holds the lease are discarded when it is acquired.
+ * queued before acquisition are discarded. Delivery resumes for each device
+ * once its driver reports an empty queue.
  * An absolute device (OK_INPUT_TYPE_ABS) reports positions in its own units;
  * OK_INPUT_IOC_GET_AXIS gives the range a reader scales them by.
  * Ctrl+Alt+Backspace on any seat input device makes the kernel revoke the
@@ -94,8 +95,8 @@ struct ok_input_axis_info
 
 /* Seat leases (/dev/seat0): one process owns display scanout and input
  * delivery at a time. ACQUIRE fails with EBUSY while another live process
- * holds the lease; RELEASE and the holder's exit give it back, and the kernel
- * rescue console takes the displays back. */
+ * holds the lease. RELEASE and exit give it back even if the kernel must
+ * retry blanking or deactivating a display. */
 #define OK_SEAT_UAPI_VERSION 1
 
 struct ok_seat_lease

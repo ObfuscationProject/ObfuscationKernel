@@ -1,6 +1,6 @@
 # Userland Development
 
-This document describes the native C UAPI 0.21.0 for freestanding programs
+This document describes the native C UAPI 0.23.0 for freestanding programs
 and ABI tests. Linux personalities have separate syscall tables.
 
 ## Public UAPI
@@ -20,6 +20,10 @@ This header is C-compatible and exposes:
   constants;
 - native 0.1.x structs: `ok_timespec`, `ok_timeval`, `ok_iovec`, `ok_stat`,
   `ok_rlimit`, and `ok_sysinfo`.
+
+The [window service](modules/window-service.md) uses `ok/uapi/window.h`.
+Its version 1 requests on `/dev/windows` include `GET_SCENE`, `FRAME_DONE`
+and `GET_TITLE`. The child event syscall is separate from these ioctls.
 
 The roadmap tests compile this header into the kernel test path and assert that
 the constants and native struct layouts match the C++ kernel implementation.
@@ -128,4 +132,4 @@ journal and requires offline recovery after an interrupted mutation.
 
 Remaining work includes general VM and allocation, signals, threads, calibrated
 clocks and blocking sleeps, sockets and broader device interfaces, dynamic
-linking, a user GUI protocol, and full POSIX/Linux ABI behavior.
+linking and full POSIX/Linux ABI behavior.
