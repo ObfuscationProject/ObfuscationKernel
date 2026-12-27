@@ -957,8 +957,20 @@ Status SchedulerState::set_thread_affinity(ProcessControlBlock& process, ThreadC
         store_thread_affinity(process, thread, mask);
         return {};
     }
-    TaskHold hold{task_slot(process)};
-    store_thread_affinity(process, thread, mask);
+    smp::CpuId kick = no_cpu;
+    {
+        TaskHold hold{task_slot(process)};
+        store_thread_affinity(process, thread, mask);
+        const auto on = thread.on_cpu;
+        if (on < smp::max_cpus && on != smp::current_cpu() && !(effective_affinity(process, thread) & (1u << on)))
+        {
+            kick = on;
+        }
+    }
+    if (kick != no_cpu)
+    {
+        smp::send_ipi(kick, smp::ipi_kick);
+    }
     return {};
 }
 

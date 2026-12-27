@@ -1,5 +1,6 @@
 #include "ok/sched/run_queue.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/smp/bringup.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -735,6 +736,23 @@ void test_thread_affinity()
     CHECK(f.scheduler.thread_admits(process, main, 1) && !f.scheduler.thread_admits(process, main, 2));
     CHECK(f.dequeue(1) == pid && f.dequeue(2) == pid);
     CHECK(f.scheduler.mark_on_cpu(pid, pid, 1) && f.scheduler.mark_on_cpu(pid, second.value(), 2));
+    // Changing the running peer's mask kicks only an excluded CPU, after unlock.
+    auto pin = f.scheduler.pin(pid);
+    CHECK(pin);
+    static ProcessSlot* watched;
+    watched = pin.slot();
+    static usize kicks;
+    const auto online = smp::detail::online.exchange(0xf);
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+    {
+        CHECK(cpu == 2 && !watched->task.owned_by_current_cpu());
+        CHECK(smp::cpu_record(cpu).ipi_pending.exchange(0) == smp::ipi_kick);
+        ++kicks;
+    };
+    CHECK(f.scheduler.set_thread_affinity(process, other, 0x6) && !kicks);
+    CHECK(f.scheduler.set_thread_affinity(process, other, 0x2) && kicks == 1);
+    smp::detail::ipi_sender = nullptr;
+    smp::detail::online.store(online);
     CHECK(f.scheduler.clear_on_cpu(pid, pid, 1) && f.scheduler.clear_on_cpu(pid, second.value(), 2));
     f.check_consistent();
 

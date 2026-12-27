@@ -138,7 +138,9 @@ A losing waiter links a new ticket under the same gates.
 or getsid tests live TIDs under each candidate's `task` (52), one at a
 time. The table protects lineage while the task lock protects retirement.
 Affinity lookup by TID also holds one task lock at a time. The kernel
-lock keeps the returned thread record in place.
+lock keeps the returned thread record in place. The scheduler checks
+placement and the effective mask while holding `task` for the mask change.
+It kicks an excluded remote CPU after releasing `task`.
 
 **Wait observation.** `wait_snapshot` takes the task lock once for thread
 state, placement, class, ticket, channel and result. A completed ticket
