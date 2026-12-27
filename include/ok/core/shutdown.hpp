@@ -54,8 +54,9 @@ struct ShutdownTicket
     bool operator==(const ShutdownTicket&) const = default;
 };
 
-// Every operation is bounded and serialized on the boot CPU. Preflight and
-// check_commit are read-only. Cleanup operations consume their owners once;
+// Bounded operations serialize under the BKL. Prepare and commit can run
+// on any CPU. Only the boot CPU advances and consumes. Admission probes
+// are read-only. Cleanup operations consume their owners once;
 // failure never permits retry or ordinary work. The adapter must outlive us.
 // check_outer_boundary must establish outer-loop provenance, not merely an
 // inactive native entry slot (syscall dispatch also runs on the service stack).

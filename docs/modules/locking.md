@@ -326,7 +326,9 @@ So does every syscall whose `bkl_required` row is `unlocked`
 3. **Mount topology.** Mount, detach, archive import and read-only file
    creation, which also take `vfs_namespace` exclusive.
 4. **Power and shutdown.** Shutdown admission, the native shutdown coordinator
-   and reboot or poweroff. PREPARE reads only the caller's native state.
+   and reboot or poweroff. PID 1 validates PREPARE and COMMIT under the
+   BKL on its current CPU. PREPARE checks the caller and producer capabilities
+   while other CPUs can still issue requests under their own gates.
    COMMIT checks child quiescence before the native ownership report, since
    a running service updates its backend frame outside the BKL.
    COMMIT publishes a one-way pending flag with release ordering under

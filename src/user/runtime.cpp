@@ -477,15 +477,7 @@ Status shutdown_runtime_owner(Kernel& kernel)
     {
         return Status::not_initialized("native shutdown has no original runtime owner");
     }
-    if (!shutdown_failure)
-    {
-        return shutdown_failure;
-    }
-    if (!runtime_failure)
-    {
-        return runtime_failure;
-    }
-    return {};
+    return shutdown_failure ? static_cast<const Status&>(runtime_failure) : shutdown_failure;
 }
 
 Status original_init_state(Kernel& kernel)
@@ -581,6 +573,10 @@ Result<ShutdownOwner> shutdown_owner(Kernel& kernel)
 
 Result<ShutdownCaller> shutdown_caller(Kernel& kernel)
 {
+    if (!smp::require_bkl("shutdown_caller"))
+    {
+        return Status::denied("power validation requires the kernel lock");
+    }
     if (auto status = shutdown_runtime_owner(kernel); !status)
     {
         return status;
@@ -683,6 +679,10 @@ Status shutdown_check_commit(Kernel& kernel, ShutdownOwner owner)
 
 Status shutdown_outer_boundary(Kernel& kernel)
 {
+    if (smp::current_cpu() != 0)
+    {
+        return Status::denied("only the boot CPU advances shutdown");
+    }
     if (auto status = shutdown_runtime_owner(kernel); !status)
     {
         return status;

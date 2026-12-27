@@ -16,6 +16,11 @@ through UAPI. Incarnations must not repeat while any ticket can exist, including
 reconstruction at the same address. Tickets bind this identity, coordinator,
 generation and immutable action. No reset or cancellation reopens a lifetime.
 
+PID 1 may run on any CPU. PREPARE and COMMIT validation execute there
+under the BKL. Capability callbacks must avoid boot-local state. The
+network gate covers extension and native module probes. Storage and
+entropy snapshots need their own gates. Only CPU 0 advances shutdown.
+
 PREPARE performs read-only capability and exact-owner admission before services
 retire. Unsupported preflight returns to idle without publishing an action. A
 repeat PREPARE for the prepared action returns the same ticket; conflicts fail.

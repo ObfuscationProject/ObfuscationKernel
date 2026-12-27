@@ -74,6 +74,7 @@ struct Request
 };
 
 Request block, rng;
+smp::CpuId storage_cpu{}, extension_cpu{};
 Status storage_status{};
 usize storage_preflights{}, storage_seals{};
 SystemPowerAction sealed_action{};
@@ -148,6 +149,7 @@ public:
     Status shutdown_capability(Kernel&) override
     {
         CHECK(net::service_gate.owned_by_current_cpu());
+        extension_cpu = smp::current_cpu();
         ++preflights;
         return {};
     }
@@ -1108,6 +1110,7 @@ extern "C" ok::Status ok_boot_entropy(ok::posix::PosixService& service)
 extern "C" ok::Status ok_shutdown_storage_capability(ok::fs::VirtualFileSystem&, ok::SystemPowerAction action)
 {
     CHECK(action == SystemPowerAction::halt || action == SystemPowerAction::reboot);
+    storage_cpu = smp::current_cpu();
     ++storage_preflights;
     return storage_status;
 }
@@ -1230,6 +1233,20 @@ int main(int argc, char** argv)
         advance(kernel);
         CHECK(boundary_status.code() == StatusCode::busy && network.tx_samples && !network.revalidations);
         CHECK(!network.stops && !storage_seals);
+    }
+    else if (mode == "udp-secondary")
+    {
+        auto& scheduler = kernel.scheduler();
+        CHECK(scheduler.configure_cpus(2) && scheduler.set_online_cpus(3));
+        const smp::ScopedHostedCpu remote{1};
+        CHECK(scheduler.activate_thread(1, scheduler.find(1)->leader().tid, 1));
+        smp::arm_bkl_checks();
+        CHECK(prepare(kernel) == -1 && !storage_preflights && !network.preflights);
+        smp::bkl_lock();
+        CHECK(prepare(kernel) == 1 && extension_cpu == 1 && storage_cpu == 1);
+        CHECK(commit(kernel) == 0 && native_shutdown_pending());
+        CHECK(native::shutdown_outer_boundary(kernel).code() == StatusCode::denied);
+        smp::bkl_unlock();
     }
     else if (mode == "udp-open")
     {

@@ -19,7 +19,10 @@ enum class ExtensionSurfaceAction : u8
 
 // In-process SDK interface for a statically linked distribution component.
 // This is not a stable binary module ABI. Build against the matching exported SDK.
-// Callbacks run synchronously on the boot CPU; the owner outlives Kernel.
+// Calls are synchronous on the caller's CPU. The owner outlives Kernel.
+// PREPARE and COMMIT validation run under the BKL on any CPU. The network
+// gate also covers shutdown_capability. Protect other mutable snapshots
+// with their own gates. Final shutdown callbacks run on CPU 0.
 class KernelExtension
 {
 public:
