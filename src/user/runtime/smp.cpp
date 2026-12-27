@@ -19,10 +19,7 @@ namespace
 {
 // A backend with fixed slot storage holds every process's space, every
 // quarantined one and an exec candidate per CPU.
-static_assert(
-    arch::execution::fixed_space_slots
-    == sched::max_processes + std::tuple_size_v<decltype(quarantined_spaces)> + smp::max_cpus
-);
+static_assert(arch::execution::fixed_space_slots == sched::max_processes + space_quarantine_slots + smp::max_cpus);
 
 // The runtime's side of quiesce_group: the kernel lock (released while the
 // claimer waits, taken again serving this CPU's device lines), this CPU's

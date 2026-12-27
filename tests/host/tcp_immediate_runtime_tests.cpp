@@ -366,6 +366,16 @@ void ipv6_exercise(Kernel& kernel, bool linux, u16 port)
     expect(fd >= 3);
     const auto handle = stream(kernel, group, static_cast<i32>(fd));
     expect(kernel.native_tcp().snapshot(handle).value().family == net::Family::ipv6);
+    const auto datagram = invoke(kernel, group, 41, {10, OK_SOCK_DGRAM | OK_SOCK_NONBLOCK, 0});
+    expect(datagram >= 3);
+    for (auto socket : {fd, datagram})
+    {
+        const auto domain = option_call(kernel, group, static_cast<i32>(socket), OK_SOL_SOCKET, OK_SO_DOMAIN);
+        const auto protocol = option_call(kernel, group, static_cast<i32>(socket), OK_SOL_SOCKET, OK_SO_PROTOCOL);
+        expect(domain.result == 0 && domain.length == 4 && domain.value == 10);
+        expect(protocol.result == 0 && protocol.length == 4 && protocol.value == (socket == fd ? 6u : 17u));
+    }
+    expect(invoke(kernel, group, 3, {static_cast<uptr>(datagram)}) == 0);
     // Duplicate address detection settles the link-local address first.
     for (usize step = 0; step < 4 && !kernel.network_interface().local(self); ++step)
     {

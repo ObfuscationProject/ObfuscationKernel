@@ -66,7 +66,7 @@ struct DirectedSignalTarget
     sched::ProcessControlBlock* process{};
     sched::ThreadControlBlock* thread{};
     bool retired_leader{};
-    bool needs_admission{};
+    sched::SchedulerState::WaitSnapshot wait{};
 
     [[nodiscard]] explicit operator bool() const
     {
@@ -109,12 +109,7 @@ struct DirectedSignalTarget
             {
                 return {};
             }
-            return {
-                &process,
-                &thread,
-                retired,
-                wait.state == sched::ProcessState::blocked && wait.wait_class != sched::WaitClass::deferred
-            };
+            return {&process, &thread, retired, wait};
         }
     }
     return {};
@@ -179,7 +174,17 @@ template <abi::linux_user::Profile Profile, typename Deliver, typename AdmitBloc
     {
         return -95;
     }
-    if (target.needs_admission && !std::forward<AdmitBlocked>(admit_blocked)(*target.process, *target.thread, signal))
+    if (target.wait.state == sched::ProcessState::blocked && target.wait.wait_class != sched::WaitClass::deferred
+        && ![&] {
+            if constexpr (requires { admit_blocked(*target.process, *target.thread, signal, target.wait); })
+            {
+                return admit_blocked(*target.process, *target.thread, signal, target.wait);
+            }
+            else
+            {
+                return std::forward<AdmitBlocked>(admit_blocked)(*target.process, *target.thread, signal);
+            }
+        }())
     {
         return -95;
     }

@@ -59,6 +59,7 @@ has them all.
 | 17 | `posix::file_write_rank` | B (gate) | 127 | Chunks within a file write slice across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
+| 21 | `shm_gate` | B (gate) | 1 | Named mapping owners, mapping publication, fork, teardown and truncate invalidation |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
 | 30 | `files` | A | per process | Descriptor table, reservations, cwd, umask |
 | 32 | `ofd_table` | A | 1 | Description allocation and references, per-UID pipe capacity, POSIX record locks and their wait graph, AF_UNIX endpoints, rights records and their garbage collection marks; the desktop objects (epoll registrations, eventfd counters, timerfd timers, signalfd masks, flock locks, `desktop-abi.md`), whose parking calls register their wait (task, wait_hash) inside the hold; a timerfd reader arms its wait deadline (deadline) after the hold |
@@ -89,7 +90,7 @@ has them all.
 | 62 | `mm_retire` | A | 1 | Address-space quarantine; entries are popped here and destroyed after unlocking |
 | 63 | `tlb` | A | | Reserved |
 | 64 | `arch_spaces` | A | per backend | Address-space slots, space ids, TLB generations (x86_64, aarch64, rv64) |
-| 66 | `shared_files` | A | 1 | memfd tables and ledgers |
+| 66 | `shared_files` | A | 1 | memfd and named file tables, mount charges and retirement ledgers |
 | 68 | `object_pool` | A | per pool | Pages and bitmap |
 | 69 | `kernel_mappings` | A | 1 | Native modules' kernel mapping window bitmap and records |
 | 70 | `page_pool` | A | 1 | Native page pool quotas, counters, descriptors, pins |
@@ -112,7 +113,9 @@ updates (`SMP_SCALING_WP7B.md`). The network services are under one class B
 gate (`net_service`, 13) instead of `net_stack` alone (`SMP_SCALING_WP7A.md`).
 A signal gate holder may tear down socket state, and no network gate holder
 takes the signal gate: a free call's SIGPIPE is owed to a per-CPU word and
-raised after the call released its gates.
+raised after the call released its gates. A terminating default on a Linux
+UDP receive keeps the selected signal under the signal gate and leaves
+`net_service` before group exit can drop and retake the BKL and signal gate.
 
 Loopback delivery stays inside `net_service`. UDP copies into the destination
 queue directly. TCP completes the transmit ticket before processing the
@@ -131,6 +134,19 @@ both gates before sleeping. The owner
 checks the descriptor installation, endpoint generation and exact wait
 ticket before continuing. Accept holds no child reservation across a sleep.
 A losing waiter links a new ticket under the same gates.
+
+**Wait observation.** `wait_snapshot` takes the task lock once for thread
+state, placement, class, ticket, channel and result. A completed ticket
+retains its channel for descriptor binding. Pruning uses the stored process
+lifecycle and the owner's slot and state. UDP scans keep `net_service` for
+socket ownership and take this snapshot for scheduler state.
+
+Signal admission treats an armed wait of unknown class as provisionally
+interruptible, even under the BKL. Only the owner inspects the continuation
+under construction and records its class at park. `probe_wait` checks the
+ticket and chooses the current placement under the same task lock. It queues
+a parked waiter or leaves the probe for the armed owner's `put_prev` and
+kicks a remote owner after unlocking.
 
 **Signal interruption.** Generation uses signal state and a wait snapshot
 to probe a ticket. Parent notification can hold `task_table` here, so
@@ -151,6 +167,24 @@ can complete the ticket while the owner prepares to park.
 Whole-file locks use the pinned description directly.
 Status flags use one atomic word, so a pipe caller takes no position
 lock into wait registration.
+
+**Named shared memory.** A retained RAM node keeps its backing handle
+stable. RAM nodes release their leaf locks before entering the store,
+including on last close and unlink. Directory listing on this mount holds
+`ram_topology` while looking up the sizes of linked files. Truncation holds
+`shm_gate` across the mapping walk, resize and any rollback. It takes one
+process's `mm` at a time and drops it before moving to another. Rollback
+checks the space and translation sequences under `mm` before reusing a
+saved directory.
+File faults release `mm` after the first lookup, take `shm_gate`, then
+recheck the record under `mm`. Shared futex lookup drops its own `mm`
+hold for this recovery and rechecks access before taking a key. An
+operation that holds `mm` across one or two words looks for revoked records
+under that hold; it drops `mm`, restores them and retries, a bounded number
+of times.
+No shared file spin lock spans a translation update or wait.
+The file table reserves mount capacity under `shared_files`
+before the allocator stages new frames outside that lock.
 
 **File writes.** A runtime transfer first claims the description position
 for sequential access and the inode or memfd for writing. A seek or

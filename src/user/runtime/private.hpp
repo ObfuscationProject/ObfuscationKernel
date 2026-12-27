@@ -204,14 +204,19 @@ struct QuarantinedSpace
 
 // A process holds at most one live space and transactions build one
 // replacement at a time: one slot per process plus one candidate.
-//
+inline constexpr usize space_quarantine_slots = sched::max_processes + 1;
+// The shrink of a shared memory file, one at a time, keeps the old directory
+// of every process that maps it until it commits. Such a slot never holds a
+// space, so a backend with fixed slots does not count it.
+inline constexpr usize shm_quarantine_slots = sched::max_processes;
+
 // mm_retire_lock (rank mm_retire) covers each slot's state words (used,
 // reserved, busy, space, table_retired, pin_complete) and quarantine_live.
 // A slot's pages, ownership bits and pin count belong to the CPU that
 // reserved it or claimed it busy; that CPU destroys tables and releases
 // frames after unlocking (entries are popped under the lock, destroyed
 // outside it).
-extern std::array<QuarantinedSpace, sched::max_processes + 1> quarantined_spaces;
+extern std::array<QuarantinedSpace, space_quarantine_slots + shm_quarantine_slots> quarantined_spaces;
 extern smp::FineLock<smp::LockRank::mm_retire> mm_retire_lock;
 // Slots in use, read without the lock to skip an empty retry pass.
 extern std::atomic<u32> quarantine_live;
@@ -488,6 +493,7 @@ struct PrivatePpcState
     hw::UserFrame initial_frame{};
     u64 image_generation{};
     bool initial{}, initial_relocation{};
+    bool refused{}; // The last entry ran nothing and left no capture.
 };
 
 extern std::array<PrivatePpcState, memory::KernelEntryStackPool::capacity> private_ppc_states;
@@ -502,6 +508,9 @@ PrivatePpcReadiness* private_ppc_state(
 );
 void private_ppc_revoke_slot(u32 slot);
 void private_ppc_revoke(const sched::ThreadControlBlock& thread);
+// After an entry that the backend refused: the image and the lease stay, and
+// handlers wait for the next capture.
+void private_ppc_refuse(const sched::ThreadControlBlock& thread);
 bool private_ppc_initial(
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread,
@@ -691,6 +700,41 @@ PollWaitIndex* lease_wait_slot(std::array<PollWaitIndex, N>& table, const sched:
     return nullptr;
 }
 
+// Only the owner or its quiescer may read the published object.
+template <usize N, typename Wait>
+const sched::ThreadControlBlock* unlink_wait_index(
+    Kernel& kernel,
+    std::array<PollWaitIndex, N>& table,
+    const Wait& wait,
+    memory::ObjectHandle object
+)
+{
+    if (!wait.pid)
+    {
+        return nullptr;
+    }
+    const auto* owner = kernel.scheduler().find_thread(wait.pid, wait.tid);
+    const auto clear = [&](PollWaitIndex& entry)
+    {
+        if (entry.pid.load(std::memory_order_acquire) == wait.pid && entry.tid == wait.tid && entry.object == object)
+        {
+            entry = {};
+        }
+    };
+    if (owner && owner->entry_stack.pool && owner->entry_stack.slot < N)
+    {
+        clear(table[owner->entry_stack.slot]);
+    }
+    else
+    {
+        for (auto& entry : table)
+        {
+            clear(entry);
+        }
+    }
+    return owner;
+}
+
 // This bounded index contains identities only; the records live in owned pages.
 extern std::array<PollWaitIndex, memory::KernelEntryStackPool::capacity> poll_waits;
 Status activate_pool(Kernel* kernel = nullptr);
@@ -830,7 +874,23 @@ extern PipeReadObjects pipe_read_objects;
 extern std::array<PollWaitIndex, pipe_read_capacity> pipe_read_waits;
 
 // Writes retain the copied request and original open description across waits.
-struct PipeWriteWait
+// A revoked restart permit cannot turn a partial write into a fresh call.
+struct IoOwner
+{
+    hw::AddressSpace space{};
+    memory::KernelEntryStackHandle lease{};
+    hw::UserFrame frame{};
+    Personality personality{};
+    u64 image{}, epoch{};
+
+    void capture(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
+    [[nodiscard]] bool current(
+        const sched::ProcessControlBlock& process,
+        const sched::ThreadControlBlock& thread
+    ) const;
+};
+
+struct PipeWriteWait : IoOwner
 {
     sched::ProcessId pid{};
     sched::ThreadId tid{};
@@ -855,15 +915,33 @@ using PipeWriteObjects = memory::ObjectPool<PipeWriteWait, NativePagePool, pipe_
 extern PipeWriteObjects pipe_write_objects;
 extern std::array<PollWaitIndex, pipe_write_capacity> pipe_write_waits;
 
-struct PtyWait
+// The mark belongs to the job check, which can precede the link.
+inline Result<sched::WaitTicket> register_terminal_wait(
+    sched::SchedulerState& scheduler,
+    sched::ThreadWaitReason reason,
+    u64 key
+)
+{
+    auto ticket = scheduler.register_current_wait(reason, key);
+    if (ticket)
+    {
+        const auto* thread = scheduler.current_thread();
+        const auto* process = scheduler.find(ticket.value().owner);
+        if (thread && process
+            && thread->terminal_gate_mark != scheduler.wait_snapshot(*process, *thread).continue_generation)
+        {
+            static_cast<void>(scheduler.complete_wait(ticket.value(), sched::WaitCompletion::ready));
+        }
+    }
+    return ticket;
+}
+
+struct PtyWait : IoOwner
 {
     sched::ProcessId pid{};
     sched::ThreadId tid{};
     sched::WaitTicket ticket{};
     u64 request{};
-    hw::AddressSpace space{};
-    memory::KernelEntryStackHandle lease{};
-    hw::UserFrame frame{};
     uptr address{};
     usize count{}, committed{};
     i32 fd{}; // Diagnostic only after admission.
@@ -871,13 +949,11 @@ struct PtyWait
     sched::private_pty::Handle endpoint{};
     PipeVectors vectors{};
     bool writing{};
-    Personality personality{Personality::native}; // Captured at admission; the owner must keep it.
-    u64 origin{};                                 // Linux syscall origin capture that bound this wait (0: none).
-    u64 deadline{};                               // VTIME expiry (monotonic ns), 0 when no timer runs.
-    u64 received_mark{};                          // Slave bytes received when the interbyte timer was last armed.
-    u8 timer{};                                   // Armed VTIME length in deciseconds.
-    bool interbyte{};                             // The timer restarts on new input (VMIN > 0).
-    sched::private_pty::ReadTimer vtime{};        // VTIME captured when the read first waited.
+    u64 origin{};                          // Linux syscall origin capture that bound this wait (0: none).
+    u64 deadline{};                        // VTIME expiry (monotonic ns), 0 when no timer runs.
+    u64 received_mark{};                   // Slave bytes received when the interbyte timer was last armed.
+    u8 timer{};                            // Armed VTIME length in deciseconds.
+    sched::private_pty::ReadTimer vtime{}; // VTIME captured when the read first waited.
 };
 
 // A blocked PTY write would move a byte now or fail at once (signal readiness).
@@ -1057,6 +1133,35 @@ enum class ModuleFaultResult : u8
 // no lock held and installs it under mm, asking again after a zap or unmap
 // that raced it. `translations` is the mm translation sequence the entry saw.
 ModuleFaultResult resolve_module_fault(sched::ProcessResources& resources, uptr address, u32 translations);
+ModuleFaultResult resolve_shm_fault(sched::ProcessResources& resources, uptr address);
+// Whether the process may execute the page of `address`. A page that a shrink
+// revoked keeps the access its mapping asked for.
+bool executable_address(sched::ProcessResources& resources, uptr address);
+
+struct UserRange
+{
+    uptr address;
+    usize size;
+};
+
+// Takes the process's mm in `hold` with every revoked page that an access to
+// the ranges meets restored, so that the access fails only for good. A shrink
+// may revoke a page between the restore and the hold: that is found under mm,
+// which is dropped and the restore repeated, a bounded number of times. Under
+// an mm this CPU holds already nothing is restored. Returns how many pages
+// came back.
+usize hold_restored(
+    std::optional<sched::AddressSpaceGate::Hold>& hold,
+    sched::ProcessResources& resources,
+    std::initializer_list<UserRange> ranges
+);
+
+inline ModuleFaultResult resolve_file_fault(sched::ProcessResources& resources, uptr address, u32 translations)
+{
+    const auto module = resolve_module_fault(resources, address, translations);
+    return module == ModuleFaultResult::none ? resolve_shm_fault(resources, address) : module;
+}
+
 // A kernel copy's recovery: maps every untranslated page of module file
 // mappings in [address, address + size). Returns how many it mapped.
 usize populate_module_pages(sched::ProcessResources& resources, uptr address, usize size);
@@ -1106,8 +1211,11 @@ Result<uptr> native_mmap(
     uptr offset,
     fs::Node* source = nullptr,
     usize file_size = 0,
-    SharedFileHandle shared_file = {}
+    SharedFileHandle shared_file = {},
+    bool writable = true
 );
+
+Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size);
 
 Status native_mprotect(sched::ProcessResources& resources, uptr address, usize length, uptr protection);
 
@@ -1816,7 +1924,7 @@ std::optional<bool> private_free_wait_admitted(
     const sched::ThreadControlBlock& thread,
     const sched::SchedulerState::WaitSnapshot& wait
 );
-// Only interruptible waits get a probe.
+// Generators use the same observation for placement and admission.
 bool private_wait_interruptible(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
@@ -1920,21 +2028,20 @@ JobSignalOutcome private_generate_signal(
     }
 }
 
-// tkill/tgkill admission of a blocked target: job-control signals and stopped
-// targets reach the generation core without interrupting the wait.
-// Before fork publication or another transfer slice: a pending fatal default `thread` can take becomes
-// the group's pending exit (spec 4.12; Linux copy_process with a signal
-// pending).
+// Decide pending fatal defaults before fork publication or the next file slice.
 void private_condemn_pending(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread
 );
+// tkill/tgkill admission of a blocked target: job-control signals and stopped
+// targets reach the generation core without interrupting the wait.
 bool private_jobctl_admit_blocked(
     Kernel& kernel,
     const sched::ProcessControlBlock& recipient,
     const sched::ThreadControlBlock& target,
-    i32 signal
+    i32 signal,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 // Kernel-originated signals (Linux SEND_SIG_PRIV): SI_KERNEL, no permission
 // check, `signal` in native numbering and translated per recipient. A caught

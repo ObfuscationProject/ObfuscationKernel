@@ -127,6 +127,59 @@ void enqueue(Kernel& kernel, Group group, u32 signal = 10)
     native::private_signal_probe(kernel, *kernel.scheduler().find(group.pid));
 }
 
+// Signal ownership uses the original request throughout bucket transfers.
+void admission_during_requeue(Kernel& kernel)
+{
+    const auto group = create(kernel);
+    auto& process = *kernel.scheduler().find(group.pid);
+    const auto frame = *process.resources().native_pages.frame(0);
+    CHECK(native::page_pool.mark_shared(frame));
+    arm(kernel, group, false, 0);
+    CHECK(native::page_pool.pin_count(frame).value() == 1);
+    auto& thread = *kernel.scheduler().find_thread(group.pid, group.waiter);
+    const auto object = native::futex_object(group.pid, group.waiter);
+    const auto binding = native::futex_origin_binding(object, *native::futex_objects.resolve(object).value());
+    static_assert(std::same_as<decltype(native::PrivateFutexSignal::binding), native::SyscallOrigins::FutexBinding>);
+    std::atomic<bool> start{};
+    CHECK(kernel.scheduler().activate_thread(group.pid, group.pid));
+    std::thread observer(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            while (!start.load())
+            {
+                std::this_thread::yield();
+            }
+            for (unsigned i = 0; i < 1000; ++i)
+            {
+                native::PrivateFutexSignal selection{};
+                CHECK(native::private_futex_signal_owned(kernel, process, thread, selection));
+                CHECK(selection.binding == binding);
+            }
+        }
+    );
+    start.store(true);
+    for (unsigned i = 0; i < 1000; ++i)
+    {
+        const uptr source = i % 2 ? word + 4 : word;
+        const uptr destination = i % 2 ? word : word + 4;
+        CHECK(
+            native::futex_requeue(
+                kernel,
+                group.pid,
+                {source, destination, 0, 1, 0, false, false, native::FutexKeyDomain::anonymous_shared_operation}
+            )
+            == 1
+        );
+    }
+    observer.join();
+    CHECK(native::page_pool.pin_count(frame).value() == 1);
+    CHECK(kernel.scheduler().complete_wait(binding.ticket, sched::WaitCompletion::ready));
+    expect(!native::syscall_origins
+                .prepare_restart(native::syscall_origins.identity(process, thread), thread.native_frame, binding));
+    retire(kernel, group);
+}
+
 void publication(Kernel& kernel, bool timed, bool sa_restart, u32 operation)
 {
     auto group = create(kernel);
@@ -335,6 +388,7 @@ int main()
     static Kernel kernel;
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
+    admission_during_requeue(kernel);
     for (bool timed : {false, true})
     {
         for (bool restart : {false, true})

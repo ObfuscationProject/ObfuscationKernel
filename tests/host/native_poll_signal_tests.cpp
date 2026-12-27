@@ -425,7 +425,7 @@ void retire_accept(Kernel& kernel, bool replace)
     if (replace)
     {
         // Exercise the old-image cleanup used at exec commit.
-        native::syscall_origins.revoke_process(group.pid);
+        native::syscall_origins.revoke_lease(waiter->entry_stack, {group.pid, group.waiter});
         native::cancel_poll(kernel, group.pid);
     }
     else

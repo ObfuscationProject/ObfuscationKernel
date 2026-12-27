@@ -25,7 +25,8 @@ i64 unix_pathname(
     FillArguments&& fill_arguments,
     CopyIn&& copy_in,
     CopyOut&& copy_out,
-    Writable&& writable
+    Writable&& writable,
+    u64* wait_key = nullptr
 )
 {
     using Call = abi::linux_user::UnixPathCall;
@@ -183,7 +184,7 @@ i64 unix_pathname(
             const auto result = posix.bind_unix_description(id, path.value().view());
             return result ? 0 : failure(result);
         }
-        const auto result = posix.connect_unix_description(id, path.value().view());
+        const auto result = posix.connect_unix_description(id, path.value().view(), wait_key);
         return result ? (result.value() ? 0 : -111) : failure(result.status());
     }
     if (operation == Call::listen)
@@ -391,7 +392,8 @@ i64 unix_pathname(
                                        : scheduler.unix_options(id, {}, doubled < 2304 ? 2304 : doubled);
             return result ? 0 : failure(result.status());
         }
-        if (!credentials && !send && !receive && !pass && option != C::so_type && option != C::so_error)
+        if (!credentials && !send && !receive && !pass && option != C::so_type && option != C::so_error
+            && option != C::so_domain && option != C::so_protocol)
         {
             return -92;
         }
@@ -454,11 +456,12 @@ i64 unix_pathname(
             const auto& values = options.value();
             C::store(
                 std::span<u8>{output}.first(4),
-                send                   ? values.send_buffer
-                : receive              ? values.receive_buffer
-                : pass                 ? values.pass_credentials
-                : option == C::so_type ? C::stream
-                                       : 0
+                send                     ? values.send_buffer
+                : receive                ? values.receive_buffer
+                : pass                   ? values.pass_credentials
+                : option == C::so_type   ? C::stream
+                : option == C::so_domain ? OK_AF_UNIX
+                                         : 0
             );
         }
         if (copied)

@@ -330,13 +330,19 @@ password.
   blocking read, which returns 0 when it runs out; below VMIN the timer starts
   with the first byte and restarts whenever a byte is received, and the read
   returns the bytes it has when the timer runs out. The read keeps the VTIME
-  in force when it first waited, as Linux `n_tty_read` does, so a TCSETS during
-  the wait neither restarts nor shortens its timer; VMIN is re-read on every
-  wakeup (a consequence of item 8 in §14). The timer belongs to the read: a
+  in force when it first waited, as Linux `n_tty_read` does. Each retry reads
+  VMIN under the terminal lock (§14, item 8). A saved expiry applies only if
+  the timer mode still matches. When TCSETS changes VMIN from zero to a
+  positive value, a short read starts an interbyte timer if input is buffered
+  and otherwise waits for the first byte. The timer belongs to the read: a
   caught signal interrupts the wait (§9.9). The running timer is the waiting
   thread's key in the scheduler's deadline heap (smp-scaling WP4b), whose
   expiry completes the wait as timed out; the read then retries with the
-  timer expired. The console treats VTIME as 0 (§14).
+  timer expired. For VMIN 0 the first blocking decision fixes the deadline.
+  A ready indication at the first link or a later retry reserves no input.
+  If a competing reader takes the byte, the original deadline still applies
+  even after the scheduler removed the ticket from the heap. The console
+  treats VTIME as 0 (§14).
 - Echo goes through OPOST; its ring holds 512 bytes and drops (and counts) the
   oldest bytes on overflow. A terminal write first flushes pending echo. As
   in Linux, the output column moves only for echo that is written (taken by
@@ -438,10 +444,10 @@ handler runs under it after the continue.
   gate (`enqueue_thread`, stealing and `mark_on_cpu` refuse a stopped process;
   `dequeue_thread` discards an entry queued before the stop), and the stop
   kicks a thread of it running on another CPU out of user mode; that thread
-  finishes a syscall it already trapped. The stop is reported to the parent
-  when it is generated, before that thread has left user mode or finished
-  its syscall (deviation 25 in section 14). The scan after SIGCONT queues it
-  again.
+  finishes a syscall it already trapped. The parent receives a report when
+  the overlay takes effect. A thread on another CPU may still be in user
+  mode or finishing its syscall (deviation 25 in section 14). The scan
+  after SIGCONT queues it again.
 - Generating SIGCONT continues the process even if SIGCONT is ignored or
   blocked, and discards pending STOP/TSTP/TTIN/TTOU. Generating any stop signal
   discards a pending SIGCONT.
@@ -463,7 +469,13 @@ handler runs under it after the continue.
   unblocking threads can take a signal now terminates it (Linux
   `complete_signal` fatal shortcut) before any of its threads runs again,
   also when a timer or an owed kernel signal decided it. Deferred file
-  waiters cannot take the default immediately, even when unmasked.
+  waiters can queue a caught signal but cannot take a default immediately.
+  When an armed wait proves uninterruptible, its owner checks queued
+  defaults again under the signal gate. A shared signal can still go to an
+  eligible unmasked peer. The settle pass repeats the check for blocked
+  survivors in case that peer exited or masked the signal. A directed
+  signal can go only to its target. A stopped group defers the decision
+  until continue.
 - TSTP/TTIN/TTOU in an orphaned group are discarded when they would apply: at
   generation when deliverable, otherwise when dequeued (a blocked one stays
   pending for `rt_sigpending` and `sigtimedwait`). SIGSTOP never is: the
@@ -484,8 +496,9 @@ handler runs under it after the continue.
 - The parent receives SIGCHLD with CLD_STOPPED (5) or CLD_CONTINUED (6),
   status = the signal in the parent's numbering, unless the parent is native,
   its SIGCHLD action is SIG_IGN, SA_NOCLDSTOP (1) is set, or SIGCHLD is neither
-  caught nor blocked. CLD_CONTINUED is queued when SIGCONT is generated. Like
-  exit notifications, a native child sends no SIGCHLD; its waits still report.
+  caught nor blocked. CLD_CONTINUED is queued when SIGCONT lifts the overlay.
+  Cancelling a pending stop before the overlay sends neither notification.
+  A native child sends no SIGCHLD. Its waits still report.
 - wait4 options are WNOHANG 1, WUNTRACED 2 and WCONTINUED 8; anything else is
   EINVAL. Selectors: pid, −1, 0 (the caller's group at call time) and −pgid;
   INT_MIN gives ESRCH. See [CPU accounting](process-resources.md#cpu-accounting) for `rusage`.
@@ -557,14 +570,16 @@ write (TOSTOP) and step 4 of the ioctl dispatch, for both personalities.
 `private_terminal_background` (`jobctl.cpp`) decides. A restart parks the
 call in `ThreadWaitReason::job_control` keyed by terminal (0 the console,
 1 + slot a PTY); no data wait is armed and the syscall re-dispatches from its
-frame when the park completes, so the check runs again. A continue
-(`continue_process` bumps `continue_generation`) completes the process's
-console read, PTY read and write and job-control waits with `ready`; a data
-wait records the generation in `terminal_gate_mark` when armed, and a call
-whose wait outlived a continue is checked again (a PTY write that already
-moved bytes returns them unchecked, as Linux `n_tty_write` returned its
-partial count when the stop interrupted it). A foreground change, a hangup or a new
-association wakes the terminal's parks. A Linux park binds its syscall origin
+frame when the park completes, so the check runs again. A continue advances
+`continue_generation` and completes console, PTY and job-control waits with
+`ready`. A data call saves the generation under the task lock before its
+job-control check. After each link it checks the generation again and wakes
+the exact ticket if a continue crossed the link. A background call uses
+the same check between sending the stop and linking its job-control park.
+On resume a changed generation requires another job-control check. A PTY
+write that already moved bytes returns its partial count without transferring
+the suffix. A foreground change, a hangup or a new association wakes the
+terminal's parks. A Linux park binds its syscall origin
 (`TerminalControlBinding`), so a caught signal interrupts it with EINTR or
 restarts the call under SA_RESTART (`RestartAdapter` family `terminal_control`
 for the checked requests, the read/write families otherwise). Native SIG_DFL
@@ -623,6 +638,11 @@ TIOCNOTTY from another member only detaches that member.
   kernel signal is sent, not owed.
 
 ### 9.9 Interrupted terminal calls — landed (S7)
+
+Each PTY arm and rearm links the ticket before checking readiness again
+under the tty lock. A read checks its requested count and VMIN/VTIME state.
+A write checks the next uncommitted byte, including expansion and signal
+outbox space. A ready operation completes the new ticket immediately.
 
 A Linux console read and a Linux PTY read or write that waits binds its
 captured syscall origin when the wait is armed (a PTY call keeps its captured

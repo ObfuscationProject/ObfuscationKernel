@@ -228,14 +228,8 @@ void cancel_pipe_read(Kernel& kernel, memory::ObjectHandle object, std::string_v
         return;
     }
     const auto wait = *resolved.value();
-    syscall_origins.retire_pipe(wait.pid, wait.tid, pipe_origin_binding(object, wait));
-    for (auto& entry : pipe_read_waits)
-    {
-        if (entry.object == object)
-        {
-            entry = {};
-        }
-    }
+    const auto* owner = unlink_wait_index(kernel, pipe_read_waits, wait, object);
+    syscall_origins.retire_binding(owner, pipe_origin_binding(object, wait));
     // An old object's teardown cannot complete or cancel a replacement wait.
     if (wait.ticket.generation)
     {
@@ -295,11 +289,8 @@ void prune_pipe_reads(Kernel& kernel)
         const auto* process = kernel.scheduler().find(wait.pid);
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
         if (!process || !thread || !thread->native_active || !thread->syscall_pending
-            || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited || thread->wait_registration.ticket() != wait.ticket
-            || (thread->wait_registration.active()
-                && (thread->state != sched::ProcessState::blocked
-                    || thread->wait_reason != sched::ThreadWaitReason::pipe_read || thread->wait_key != wait.pipe)))
+            || !kernel.scheduler()
+                    .observe_wait(*process, *thread, wait.ticket, sched::ThreadWaitReason::pipe_read, wait.pipe))
         {
             cancel_pipe_read(kernel, object);
         }
@@ -621,14 +612,8 @@ void cancel_pipe_write(Kernel& kernel, memory::ObjectHandle object, std::string_
         return;
     }
     const auto wait = *resolved.value();
-    syscall_origins.retire_pipe_write(wait.pid, wait.tid, pipe_write_origin_binding(object, wait));
-    for (auto& entry : pipe_write_waits)
-    {
-        if (entry.object == object)
-        {
-            entry = {};
-        }
-    }
+    const auto* owner = unlink_wait_index(kernel, pipe_write_waits, wait, object);
+    syscall_origins.retire_binding(owner, pipe_write_origin_binding(object, wait));
     // An old object's teardown cannot complete or cancel a replacement wait.
     if (wait.ticket.generation)
     {
@@ -669,6 +654,37 @@ void cancel_pipe_write(Kernel& kernel, sched::ProcessId pid)
     }
 }
 
+void IoOwner::capture(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+{
+    space = process.resources().native_space;
+    lease = thread.entry_stack;
+    frame = thread.native_frame;
+    personality = process.resources().personality;
+    image = syscall_origins.image(thread);
+    if (lease.pool)
+    {
+        const auto retained = entry_stacks.inactive_epoch(lease, {thread.owner, thread.tid});
+        epoch = retained ? retained.value() : 0;
+    }
+}
+
+bool IoOwner::current(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread) const
+{
+    if (process.pid() != thread.owner || !thread.native_active || !thread.syscall_pending
+        || process.resources().personality != personality || thread.entry_stack != lease
+        || syscall_origins.image(thread) != image || !SyscallOrigins::same_frame(thread.native_frame, frame)
+        || !SyscallOrigins::same_space(process.resources().native_space, space))
+    {
+        return false;
+    }
+    if (!lease.pool)
+    {
+        return true;
+    }
+    const auto retained = entry_stacks.inactive_epoch(lease, {thread.owner, thread.tid});
+    return retained && retained.value() == epoch;
+}
+
 void prune_pipe_writes(Kernel& kernel)
 {
     for (const auto& entry : pipe_write_waits)
@@ -687,13 +703,17 @@ void prune_pipe_writes(Kernel& kernel)
         const auto& wait = *resolved.value();
         const auto* process = kernel.scheduler().find(wait.pid);
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-        if (!process || !thread || !thread->native_active || !thread->syscall_pending
-            || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited || thread->wait_registration.ticket() != wait.ticket
-            || (thread->wait_registration.active()
-                && (thread->state != sched::ProcessState::blocked
-                    || thread->wait_reason != sched::ThreadWaitReason::pipe_write || thread->wait_key != wait.pipe)))
+        const auto snapshot = process && thread ? kernel.scheduler().wait_snapshot(*process, *thread)
+                                                : sched::SchedulerState::WaitSnapshot{};
+        if (!snapshot.observe(wait.ticket, sched::ThreadWaitReason::pipe_write, wait.pipe) || !thread->native_active
+            || !thread->syscall_pending)
         {
+            if (snapshot.live() && wait.committed && wait.current(*process, *thread))
+            {
+                // Only the owner publishes the count. Leave a replacement ticket alone.
+                static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::cancelled));
+                continue;
+            }
             cancel_pipe_write(kernel, object);
         }
     }
@@ -907,42 +927,31 @@ i64 resume_pipe_write(Kernel& kernel, sched::ProcessControlBlock& process, memor
     }
     auto& wait = *resolved.value();
     auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-    if (process.pid() != wait.pid || !thread || !thread->native_active || !thread->syscall_pending
-        || thread->wait_registration.ticket() != wait.ticket || thread->wait_registration.active())
+    const bool owner = process.pid() == wait.pid && thread && wait.current(process, *thread);
+    const auto cause =
+        owner ? kernel.scheduler()
+                    .observe_wait(process, *thread, wait.ticket, sched::ThreadWaitReason::pipe_write, wait.pipe)
+              : std::nullopt;
+    const auto admitted = owner ? syscall_origins.identity(process, *thread) : SyscallOrigins::Identity{};
+    const bool captured = owner && wait.origin_capture && admitted.capture == wait.origin_capture;
+    if (cause != sched::WaitCompletion::ready
+        || (wait.origin_capture
+            && (!captured
+                || !syscall_origins
+                        .validate_bound(admitted, thread->native_frame, pipe_write_origin_binding(object, wait)))))
     {
-        cancel_pipe_write(kernel, object);
-        complete = false;
-        return -125;
-    }
-    const auto admitted = syscall_origins.identity(process, *thread);
-    const bool captured_owner = admitted.capture == wait.origin_capture;
-    if (thread->wait_registration.completion() != sched::WaitCompletion::ready)
-    {
-        const bool owned = captured_owner
-                           && syscall_origins.validate_cancelled_pipe_write(
-                               admitted,
-                               thread->native_frame,
-                               pipe_write_origin_binding(object, wait)
-                           );
-        const i64 result = owned ? pipe_write_terminal_result(wait, -125) : -125;
-        const bool unpublished = !owned && (wait.committed || wait.origin_capture);
+        const bool cancelled = cause == sched::WaitCompletion::cancelled
+                               && (!wait.origin_capture
+                                   || (captured
+                                       && syscall_origins.validate_cancelled_pipe_write(
+                                           admitted,
+                                           thread->native_frame,
+                                           pipe_write_origin_binding(object, wait)
+                                       )));
+        complete = owner && (wait.committed || cancelled);
+        const auto result = complete ? pipe_write_terminal_result(wait, -125) : -125;
         cancel_pipe_write(kernel, object, "cancelled", result);
-        if (unpublished)
-        {
-            complete = false;
-        }
         return result;
-    }
-    // A readiness wake carries no authority to complete a replaced syscall/image.
-    // Keep originless bootstrap/model calls distinct from a revoked admission.
-    if (wait.origin_capture
-        && (!captured_owner
-            || !syscall_origins
-                    .validate_bound(admitted, thread->native_frame, pipe_write_origin_binding(object, wait))))
-    {
-        cancel_pipe_write(kernel, object);
-        complete = false;
-        return -125;
     }
     const auto* description = kernel.scheduler().open_description(wait.description);
     if (!description || !description->writable
@@ -1110,6 +1119,7 @@ i64 begin_pipe_write(
     }
     auto& wait = *resolved.value();
     wait = initial;
+    wait.capture(process, *own);
     auto registration = kernel.scheduler().arm_pipe_wait(
         sched::ThreadWaitReason::pipe_write,
         wait.pipe,

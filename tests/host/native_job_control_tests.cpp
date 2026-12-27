@@ -532,6 +532,11 @@ void init_protection(Kernel& kernel, u64 init)
     i64 result = -999;
     thread.syscall_pending = true;
     expect(native::private_signal_call(kernel, process, thread, complete, result) && !complete && result == 0);
+    const auto suspend_wait = kernel.scheduler().wait_snapshot(process, thread);
+    expect(native::private_signal_admit_blocked(kernel, process, thread, suspend_wait));
+    auto wrong = suspend_wait;
+    ++wrong.ticket.generation;
+    expect(!native::private_signal_admit_blocked(kernel, process, thread, wrong));
     expect(!native::private_signal_wait_ready(kernel, process, thread, 0));
     handle(kernel, init, 10);
     expect(linux_kill(kernel, parent, init, 10) == 0 && native::private_signal_wait_ready(kernel, process, thread, 0));
@@ -700,6 +705,257 @@ void own_group_orphan(Kernel& kernel, bool child_member)
     drain(q);
     release(kernel, s);
     release(kernel, q);
+}
+
+// A reader that bypasses task returns without ever contending.
+template <class Read>
+void under_task(Kernel& kernel, u64 pid, Read&& read)
+{
+    auto pin = kernel.scheduler().pin(pid);
+    CHECK(pin);
+    const auto count = [] { return smp::lock_stat_total(smp::LockStat::task, true); };
+    const auto before = count();
+    std::atomic<bool> held{}, done{};
+    std::thread writer(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            const sched::TaskGuard guard{*pin.slot()};
+            held.store(true);
+            while (!done.load() && count() == before)
+            {
+                std::this_thread::yield();
+            }
+        }
+    );
+    while (!held.load())
+    {
+        std::this_thread::yield();
+    }
+    read();
+    done.store(true);
+    writer.join();
+    expect(count() > before);
+}
+
+void unpublished_indexes(Kernel& kernel)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    const auto& thread = *kernel.scheduler().current_thread();
+    const auto check = [&](auto& objects, auto& table, auto cancel)
+    {
+        const auto object = objects.create();
+        CHECK(object);
+        auto& wait = *objects.resolve(object.value()).value();
+        wait.pid = pid;
+        wait.tid = pid;
+        auto& other = table[(thread.entry_stack.slot + 1) % table.size()];
+        CHECK(!other.pid);
+        // A slot in publication still has no PID. Its payload is opaque.
+        other.object = object.value();
+        cancel(object.value());
+        expect(other.object == object.value());
+        other = {};
+    };
+    check(
+        native::pipe_read_objects,
+        native::pipe_read_waits,
+        [&](auto object) { native::cancel_pipe_read(kernel, object); }
+    );
+    check(
+        native::pipe_write_objects,
+        native::pipe_write_waits,
+        [&](auto object) { native::cancel_pipe_write(kernel, object); }
+    );
+    check(native::pty_wait_objects, native::pty_waits, [&](auto object) { native::cancel_pty_wait(kernel, object); });
+    check(
+        native::child_wait_objects,
+        native::child_waits,
+        [&](auto object) { native::cancel_child_wait(kernel, object); }
+    );
+    release(kernel, pid);
+}
+
+void task_locked_readers(Kernel& kernel)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& s = kernel.scheduler();
+    auto& process = *s.find(pid);
+    auto& thread = process.leader();
+    thread.syscall_pending = true;
+    const auto udp = s.register_current_wait(sched::ThreadWaitReason::udp_receive, 1);
+    CHECK(udp);
+    native::UdpReceiveQueue queue{};
+    CHECK(queue.enlist(s, udp.value()));
+    s.cancel_current_wait(udp.value());
+    const auto poll = s.register_current_wait(sched::ThreadWaitReason::poll, 0);
+    CHECK(poll);
+    under_task(
+        kernel,
+        pid,
+        [&]
+        {
+            queue.notify(
+                s,
+                [](auto)
+                {
+                    CHECK(false);
+                    return true;
+                }
+            );
+        }
+    );
+    CHECK(!queue.waiting() && s.wait_pending(poll.value()));
+    CHECK(queue.enlist(s, poll.value()));
+    under_task(
+        kernel,
+        pid,
+        [&]
+        {
+            native::PosixTimer timer{};
+            timer.thread = pid;
+            expect(!native::target_gone(kernel, pid, timer));
+        }
+    );
+    under_task(
+        kernel,
+        pid,
+        [&] { expect(!native::private_sleep_signal_ready(kernel, process, thread, s.wait_snapshot(process, thread))); }
+    );
+    auto object = native::poll_objects.create();
+    CHECK(object);
+    auto& wait = *native::poll_objects.resolve(object.value()).value();
+    wait.pid = pid;
+    wait.tid = pid;
+    wait.ticket = poll.value();
+    wait.unwatched = true;
+    auto* slot = native::lease_wait_slot(native::poll_waits, thread);
+    CHECK(slot);
+    *slot = {pid, pid, object.value()};
+    under_task(kernel, pid, [&] { native::audit_probed_poll(kernel, {pid, pid}); });
+    CHECK(s.wait_pending(poll.value()));
+    native::cancel_poll(kernel, object.value());
+    CHECK(s.resume_current(0));
+    const auto replacement = s.register_current_wait(sched::ThreadWaitReason::udp_receive, 2);
+    CHECK(replacement);
+    under_task(kernel, pid, [&] { CHECK(queue.enlist(s, replacement.value())); });
+    CHECK(queue.tickets.front() == replacement.value());
+    s.cancel_current_wait(replacement.value());
+    release(kernel, pid);
+}
+
+void udp_membership_gate()
+{
+    const auto holds = [] { return smp::lock_stat_total(smp::LockStat::net_stack, false); };
+    const auto before = holds();
+    expect(!native::linux_udp_receive_object(1, 1).pool);
+    const auto lookup = holds();
+    expect(lookup > before);
+    CHECK(native::prepare_linux_udp_receives_for_exec(1));
+    expect(holds() > lookup);
+}
+
+void provisional_default(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    for (unsigned mode = 0; mode < 6; ++mode)
+    {
+        const auto pid = create(kernel);
+        auto& process = *scheduler.find(pid);
+        const auto sibling = mode == 1 || mode == 2 || mode == 5 ? peer(kernel, pid) : 0;
+        activate(kernel, pid, pid);
+        auto& thread = process.leader();
+        thread.syscall_pending = true;
+        if (mode == 3)
+        {
+            thread.native_signal_mask.set(15);
+        }
+        const auto fd = native::desktop_eventfd(kernel, pid, 0, false, false, false);
+        CHECK(fd >= 0);
+        const auto id = process.fd_table().entry(fd)->description;
+        CHECK(scheduler.eventfd_read(id, true).status().code() == StatusCode::would_block);
+        const auto ticket = thread.wait_registration.ticket();
+        std::thread sender(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                if (mode == 4)
+                {
+                    CHECK(scheduler.stop_process(pid, 19));
+                }
+                CHECK(
+                    native::private_generate_signal(kernel, process, {{15}, pid, mode == 2})
+                    == native::JobSignalOutcome::accepted
+                );
+            }
+        );
+        sender.join();
+        expect(!scheduler.exit_pending(pid));
+        {
+            native::StepLock lock;
+            native::settle_park(kernel, lock, 0);
+        }
+        expect(thread.wait_class == sched::WaitClass::none);
+        expect(scheduler.exit_pending(pid) == (mode == 0 || mode == 2));
+        native::private_jobctl_settle(kernel);
+        expect(scheduler.exit_pending(pid) == (mode == 0 || mode == 2));
+        if (mode == 1 || mode == 5)
+        {
+            if (mode == 1)
+            {
+                raw_exit(kernel, pid, sibling, 0);
+            }
+            else
+            {
+                scheduler.find_thread(pid, sibling)->native_signal_mask.set(15);
+            }
+            native::private_jobctl_settle(kernel);
+            const auto exit = scheduler.pending_exit(pid);
+            expect(exit && exit->signal == 15);
+        }
+        if (mode == 4)
+        {
+            static_cast<void>(native::private_generate_signal(kernel, process, {{18}}));
+            expect(scheduler.exit_pending(pid));
+        }
+        native::forget_pending_exit(kernel, pid);
+        unpark(kernel, pid, ticket);
+        release(kernel, pid);
+    }
+}
+
+void signal_during_arm(Kernel& kernel)
+{
+    const auto pid = create(kernel);
+    handle(kernel, pid, 1);
+    activate(kernel, pid, pid);
+    auto& scheduler = kernel.scheduler();
+    const auto ticket = scheduler.register_current_wait(sched::ThreadWaitReason::pipe_read, 0);
+    CHECK(ticket);
+    auto* thread = scheduler.current_thread();
+    thread->syscall_pending = true;
+    // The caller has not published a continuation yet.
+    expect(native::send_kernel_process_signal(kernel, pid, OK_SIGHUP) == native::KernelSignalSend::sent);
+    expect(thread->probe && shared(pid).pending_mask().contains(1));
+    scheduler.settle_park(0, sched::WaitClass::interruptible, false);
+    // READY between directed lookup and admission must still admit the signal.
+    const auto admit = [&](const auto& process, const auto& target, i32 signal, const auto& wait)
+    {
+        CHECK(wait.ticket == ticket.value());
+        unpark(kernel, pid, ticket.value());
+        return native::private_jobctl_admit_blocked(kernel, process, target, signal, wait);
+    };
+    const auto deliver = [](auto&, auto&, auto) -> i64 { return 0; };
+    expect(
+        user::send_directed_signal<
+            lu::Profile::x86_64>(scheduler, *scheduler.find(pid), false, {pid, pid, 1}, deliver, admit)
+        == 0
+    );
+    expect(!thread->wait_registration.active());
+    drain(pid);
+    release(kernel, pid);
 }
 
 // Kernel senders: a caught signal no thread can take is owed and drained once
@@ -984,6 +1240,11 @@ int main()
     orphan_pass(kernel, false);
     own_group_orphan(kernel, true);
     own_group_orphan(kernel, false);
+    unpublished_indexes(kernel);
+    task_locked_readers(kernel);
+    provisional_default(kernel);
+    udp_membership_gate();
+    signal_during_arm(kernel);
     owed(kernel);
     acted_not_refused(kernel);
     timer_retry(kernel);

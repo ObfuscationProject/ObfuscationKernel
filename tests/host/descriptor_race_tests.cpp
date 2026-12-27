@@ -13,6 +13,7 @@
 // attempt keeping its input on a bad destination.
 #include "ok/fs/vfs.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/user/unix_pathname_wait.hpp"
 #include "race_coverage.hpp"
 
 #include <array>
@@ -612,6 +613,180 @@ void pipe_no_lost_wake()
     );
 }
 
+// Housekeeping without the waiter's task lock (prune_pipe_writes and the
+// syscall-origin checks) looks at a wait while a free call on another CPU
+// completes it. A waker changes the registration, state, reason and key
+// together under that lock, so every look finds the wait pending or completed,
+// never replaced: a wait taken for a stale one restarts its call, and a
+// blocked write would send its first bytes twice.
+void wake_versus_observation()
+{
+    Fixture f;
+    const auto pid = f.process();
+    auto& resources = f.resources(pid);
+    auto created = f.scheduler.create_pipe(resources);
+    CHECK(created);
+    const auto pipe = f.scheduler.open_description(f.description(pid, created.value()[0]))->pipe;
+    const auto* process = f.scheduler.find(pid);
+    const auto& owner = f.thread(pid);
+    CHECK(process);
+    const FreePaths free_paths;
+    constexpr usize rounds = 20000;
+    Barrier barrier{3};
+    WaitTicket ticket{};
+    std::atomic<usize> pending{0}, stale{0};
+    std::thread writer(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                delay(round, 1);
+                const std::byte byte{0x21};
+                CHECK(f.scheduler.write_pipe_fragment(pipe, {&byte, 1}, true));
+                barrier.arrive_and_wait();
+            }
+        }
+    );
+    std::thread housekeeping(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{2};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                for (;;)
+                {
+                    const auto snapshot = f.scheduler.wait_snapshot(*process, owner);
+                    CHECK(snapshot.ticket == ticket && snapshot.wait_class == WaitClass::interruptible);
+                    CHECK(snapshot.reason == ThreadWaitReason::pipe_read && snapshot.key == pipe);
+                    CHECK(
+                        snapshot.active ? snapshot.view == SchedulerState::WaitView::parked
+                                        : snapshot.runnable() && snapshot.completion == WaitCompletion::ready
+                    );
+                    const auto seen =
+                        f.scheduler.observe_wait(*process, owner, ticket, ThreadWaitReason::pipe_read, pipe);
+                    if (!seen)
+                    {
+                        stale.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                    if (*seen != WaitCompletion::none)
+                    {
+                        CHECK(*seen == WaitCompletion::ready);
+                        break;
+                    }
+                    pending.fetch_add(1, std::memory_order_relaxed);
+                }
+                barrier.arrive_and_wait();
+            }
+        }
+    );
+    {
+        const smp::ScopedHostedCpu cpu{0};
+        for (usize round = 0; round < rounds; ++round)
+        {
+            f.run(pid);
+            auto armed = f.scheduler.arm_pipe_wait(ThreadWaitReason::pipe_read, pipe);
+            CHECK(armed);
+            ticket = armed.value();
+            f.scheduler.settle_park(0, WaitClass::interruptible, false);
+            f.scheduler.put_prev(0);
+            // Another channel, or an older ticket, is not this wait.
+            CHECK(!f.scheduler.observe_wait(*process, owner, ticket, ThreadWaitReason::pipe_write, pipe));
+            auto older = ticket;
+            --older.generation;
+            CHECK(!f.scheduler.observe_wait(*process, owner, older, ThreadWaitReason::pipe_read, pipe));
+            barrier.arrive_and_wait();
+            barrier.arrive_and_wait();
+            f.run(pid);
+            f.scheduler.settle_wait_links(0);
+            std::array<std::byte, 1> out{};
+            CHECK(f.scheduler.read_pipe(pipe, out, true));
+            f.scheduler.put_prev(0);
+        }
+    }
+    writer.join();
+    housekeeping.join();
+    CHECK(stale.load() == 0 && pending.load() > 0);
+    for (const auto fd : created.value())
+    {
+        CHECK(f.scheduler.close_descriptor(resources, fd));
+    }
+    expect_clean_checks();
+    std::printf("wake_versus_observation rounds=%zu pending=%zu stale=0\n", rounds, pending.load());
+}
+
+// The generator observed an armed wait. Race its probe against put_prev,
+// then inspect a ready receive while its owner is picked.
+void probe_versus_park()
+{
+    Fixture f;
+    const auto pid = f.process();
+    auto& owner = f.thread(pid);
+    auto& process = *f.scheduler.find(pid);
+    constexpr usize rounds = 4000;
+    Barrier barrier{2};
+    Order order;
+    std::thread generator(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                const auto wait = f.scheduler.wait_snapshot(process, owner);
+                CHECK(wait.view == SchedulerState::WaitView::armed && wait.wait_class == WaitClass::interruptible);
+                barrier.arrive_and_wait();
+                order.before(round, 1);
+                CHECK(f.scheduler.probe_wait(wait.ticket, true));
+                order.after(round, 1);
+                barrier.arrive_and_wait();
+                barrier.arrive_and_wait();
+                for (unsigned i = 0; i < 8; ++i)
+                {
+                    const auto ready = f.scheduler.wait_snapshot(process, owner);
+                    CHECK(ready.runnable() && ready.ticket == wait.ticket && ready.completion == WaitCompletion::ready);
+                }
+                barrier.arrive_and_wait();
+            }
+        }
+    );
+    const smp::ScopedHostedCpu cpu{0};
+    WaitTicket ticket{};
+    for (usize round = 0; round < rounds; ++round)
+    {
+        f.run(pid);
+        auto armed = f.scheduler.register_current_wait(ThreadWaitReason::udp_receive, 1);
+        CHECK(armed);
+        CHECK(!f.scheduler.probe_wait(ticket, true));
+        ticket = armed.value();
+        f.scheduler.settle_park(0, WaitClass::interruptible, false);
+        barrier.arrive_and_wait();
+        barrier.arrive_and_wait();
+        order.before(round, 0);
+        f.scheduler.put_prev(0);
+        order.after(round, 0);
+        barrier.arrive_and_wait();
+        CHECK(owner.probe && owner.queued_cpu != no_cpu);
+        CHECK(f.scheduler.complete_wait(ticket, WaitCompletion::ready));
+        barrier.arrive_and_wait();
+        f.run(pid);
+        barrier.arrive_and_wait();
+        f.scheduler.settle_wait_links(0);
+        f.scheduler.put_prev(0);
+    }
+    generator.join();
+    process.set_state(ProcessState::zombie);
+    CHECK(!f.scheduler.observe_wait(process, owner, ticket, ThreadWaitReason::udp_receive, 1));
+    process.set_state(ProcessState::runnable);
+    owner.state = ProcessState::exited;
+    CHECK(!f.scheduler.observe_wait(process, owner, ticket, ThreadWaitReason::udp_receive, 1));
+    expect_clean_checks();
+    std::printf("probe_versus_park rounds=%zu lost=0\n", rounds);
+}
+
 // The AF_UNIX rights collection against a send (spec 4.13): one CPU passes
 // the read end of a pipe over a socket pair, another closes the receiving
 // socket and the passed descriptor, a third runs the collection. A right
@@ -1183,12 +1358,217 @@ void poll_watch_versus_wake()
     );
 }
 
+void udp_ticket_lifetime()
+{
+    Fixture f;
+    const auto pid = f.process();
+    f.run(pid);
+    auto& scheduler = f.scheduler;
+    const auto ticket = scheduler.register_current_wait(ThreadWaitReason::udp_receive, 1);
+    CHECK(ticket);
+    scheduler.put_prev(0);
+    auto pin = scheduler.pin(pid);
+    CHECK(pin);
+    auto& slot = *pin.slot();
+    {
+        // Leave the old PCB intact while modelling a slot being reused.
+        const TaskGuard guard{slot};
+        slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::embryo));
+        CHECK(!scheduler.wait_pending(ticket.value()));
+        slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::live));
+        slot.pid.store(pid + 1);
+        CHECK(!scheduler.wait_pending(ticket.value()));
+        slot.pid.store(pid);
+    }
+    // Exec must wait for a ticket reader before cancelling the leader.
+    std::thread exec;
+    {
+        const TaskGuard guard{slot};
+        const auto before = smp::lock_stat_total(smp::LockStat::task, true);
+        exec = std::thread(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                CHECK(scheduler.replace_image(pid, f.context, {}));
+            }
+        );
+        while (smp::lock_stat_total(smp::LockStat::task, true) == before)
+        {
+            std::this_thread::yield();
+        }
+        CHECK(scheduler.wait_pending(ticket.value()));
+    }
+    exec.join();
+    CHECK(!scheduler.wait_pending(ticket.value()));
+    expect_clean_checks();
+}
+
+void detached_ticket_lifetime()
+{
+    Fixture f;
+    auto& scheduler = f.scheduler;
+    const auto pid = f.process();
+    f.run(pid);
+    auto pin = scheduler.pin(pid);
+    CHECK(pin);
+    auto& slot = *pin.slot();
+    for (bool embryo : {true, false})
+    {
+        const auto wait = scheduler.register_current_wait(ThreadWaitReason::pipe_write, 7);
+        CHECK(wait && scheduler.arm_wait_deadline(wait.value(), 42, DeadlineAction::probe));
+        // Leave a matching registration behind the changed slot header.
+        {
+            const TaskGuard guard{slot};
+            if (embryo)
+            {
+                slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::embryo));
+            }
+            else
+            {
+                slot.pid.store(pid + 1);
+            }
+        }
+        // Neither detached batch may reach a second hold for a claim or probe.
+        const auto holds = [] { return smp::lock_stat_total(smp::LockStat::task, false); };
+        const auto before = holds();
+        scheduler.wake_waiters(ThreadWaitReason::pipe_write, 7);
+        CHECK(holds() == before + 1);
+        std::array<u16, max_processes> due{};
+        CHECK(scheduler.expire_deadlines(42, due) == 0 && holds() == before + 2);
+        CHECK(!scheduler.complete_wait(wait.value(), WaitCompletion::ready));
+        CHECK(!scheduler.probe_wait(wait.value()));
+        CHECK(!scheduler.move_pending_wait(wait.value(), [] { CHECK(false); }));
+        CHECK(!scheduler.arm_wait_deadline(wait.value(), 43, DeadlineAction::probe));
+        CHECK(!scheduler.wait_snapshot(slot.pcb, slot.pcb.leader()).live());
+        {
+            const TaskGuard guard{slot};
+            slot.pid.store(pid);
+            slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::live));
+        }
+        CHECK(scheduler.wait_pending(wait.value()));
+        auto& thread = slot.pcb.leader();
+        {
+            const TaskGuard guard{slot};
+            thread.slot_state = ThreadSlotState::exited;
+        }
+        CHECK(!scheduler.wait_pending(wait.value()));
+        CHECK(!scheduler.probe_wait(wait.value()));
+        CHECK(!scheduler.move_pending_wait(wait.value(), [] { CHECK(false); }));
+        CHECK(!scheduler.arm_wait_deadline(wait.value(), 43, DeadlineAction::probe));
+        {
+            const TaskGuard guard{slot};
+            thread.slot_state = ThreadSlotState::live;
+        }
+        scheduler.cancel_current_wait(wait.value());
+    }
+    scheduler.put_prev(0);
+    expect_clean_checks();
+}
+
+// A shared client can see two full listeners between a call and its link.
+void connect_channels()
+{
+    Fixture f;
+    const auto pid = f.process();
+    f.run(pid);
+    auto& scheduler = f.scheduler;
+    auto& resources = f.resources(pid);
+    const auto socket = [&]
+    {
+        const auto fd = scheduler.create_unix_socket(resources);
+        CHECK(fd);
+        return fd.value();
+    };
+    const UnixPeerCredentials peer{pid, 0, 0};
+    const auto listener = [&](std::string_view name)
+    {
+        const auto id = f.description(pid, socket());
+        CHECK(scheduler.bind_unix_abstract(id, name));
+        CHECK(scheduler.listen_unix_socket(id, 1, peer));
+        CHECK(scheduler.connect_unix_socket(f.description(pid, socket()), nullptr, peer, name));
+        return id;
+    };
+    const std::string_view first{"\0a", 2}, second{"\0b", 2};
+    const auto a = listener(first), b = listener(second);
+    const auto fd = socket();
+    const auto client = f.description(pid, fd);
+    for (const bool change : {false, true})
+    {
+        bool complete = true;
+        usize calls{};
+        const auto run = [&](u64& key) -> i64
+        {
+            const auto target = change && calls ? second : first;
+            ++calls;
+            if (change && calls == 2)
+            {
+                scheduler.wake_waiters(ThreadWaitReason::pipe_write, SchedulerState::unix_connect_wait_key(a));
+            }
+            CHECK(scheduler.connect_unix_socket(client, nullptr, peer, target, &key).code() == StatusCode::would_block);
+            std::thread other(
+                [&]
+                {
+                    const smp::ScopedHostedCpu cpu{1};
+                    u64 unrelated{};
+                    CHECK(
+                        scheduler.connect_unix_socket(client, nullptr, peer, second, &unrelated).code()
+                        == StatusCode::would_block
+                    );
+                    CHECK(unrelated == SchedulerState::unix_connect_wait_key(b));
+                }
+            );
+            other.join();
+            return -11;
+        };
+        CHECK(
+            user::native::run_unix_path_call(
+                scheduler,
+                *scheduler.find(pid),
+                abi::linux_user::UnixPathCall::connect,
+                fd,
+                false,
+                complete,
+                run
+            )
+            == -11
+        );
+        const auto wait = scheduler.wait_snapshot(*scheduler.find(pid), f.thread(pid));
+        CHECK(calls == (change ? 3u : 2u));
+        CHECK(!complete && wait.active && wait.key == SchedulerState::unix_connect_wait_key(change ? b : a));
+        CHECK(scheduler.listen_unix_socket(a, 1, peer));
+        CHECK(scheduler.wait_pending(wait.ticket));
+        CHECK(scheduler.listen_unix_socket(a, change ? 3 : 2, peer));
+        if (change)
+        {
+            // B is still full, but a peer connected the shared client to A.
+            CHECK(scheduler.wait_pending(wait.ticket));
+            CHECK(scheduler.connect_unix_socket(client, nullptr, peer, first));
+            CHECK(!scheduler.wait_pending(wait.ticket));
+            CHECK(scheduler.connect_unix_socket(client, nullptr, peer, second).code() == StatusCode::busy);
+        }
+        else
+        {
+            CHECK(!scheduler.wait_pending(wait.ticket));
+            CHECK(scheduler.connect_unix_socket(f.description(pid, socket()), nullptr, peer, first));
+        }
+        CHECK(scheduler.resume_current(0));
+    }
+    scheduler.put_prev(0);
+    CHECK(scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
 int main()
 {
+    detached_ticket_lifetime();
+    connect_channels();
+    udp_ticket_lifetime();
     close_versus_pinned_read();
     close_versus_pin_drop();
     two_thread_openat();
     pipe_no_lost_wake();
+    wake_versus_observation();
+    probe_versus_park();
     unix_gc_versus_send();
     tty_commit_retry();
     ram_rename_versus_lookup();

@@ -152,6 +152,15 @@ struct ThreadControlBlock
     bool syscall_delay_slot{false};
     DeadlineWait native_deadline{};
     WaitRegistration wait_registration{};
+
+    // A parked connect can outlive the descriptor installation.
+    struct UnixConnect
+    {
+        i32 fd{-1};
+        u16 description{invalid_description};
+        u64 installation{};
+    } unix_connect{};
+
     u32 console_wait_epoch{}; // Original input generation survives readiness wakes.
     // The process's continue generation when a console or PTY data wait was
     // armed; a continue since then re-runs the job-control check.
@@ -195,6 +204,7 @@ struct ThreadControlBlock
     // the owner when it parks, so that generation decides from it without
     // reading the wait's objects; unknown from the arm until then.
     WaitClass wait_class{WaitClass::unknown};
+    // A descriptor call can bind its channel after a readiness wake.
     ThreadWaitReason completed_reason{};
     u64 completed_key{};
 };
@@ -1225,7 +1235,8 @@ public:
         bool timer_expired,
         private_pty::ReadTimer timer,
         std::span<std::byte> staged,
-        std::optional<PreparedPtyRead>* preview
+        std::optional<PreparedPtyRead>* preview,
+        PtyReadState* blocked = nullptr
     );
     // A PTY read as prepare and preview (tty lock), copy-out (`copy`, no lock)
     // and commit (tty lock, revision check; spec 4.13). A commit another
@@ -1245,7 +1256,8 @@ public:
         bool timer_expired,
         private_pty::ReadTimer timer,
         Copy&& copy,
-        Writable&& writable
+        Writable&& writable,
+        PtyReadState* blocked = nullptr
     )
     {
         for (usize attempt = 0;; ++attempt)
@@ -1257,8 +1269,16 @@ public:
             }
             std::array<std::byte, private_pty::RawPtyTable<>::queue_capacity> staged{};
             std::optional<PreparedPtyRead> preview;
-            auto size =
-                stage_pty_read(description, endpoint, count, timer_expired, timer, staged, last ? nullptr : &preview);
+            auto size = stage_pty_read(
+                description,
+                endpoint,
+                count,
+                timer_expired,
+                timer,
+                staged,
+                last ? nullptr : &preview,
+                blocked
+            );
             if (!size)
             {
                 return size;
@@ -1470,7 +1490,8 @@ public:
         u16 description,
         const fs::SocketPathReference* target,
         UnixPeerCredentials credentials,
-        std::string_view abstract
+        std::string_view abstract,
+        u64* wait_key = nullptr
     );
     Status listen_unix_socket(u16 description, usize backlog, UnixPeerCredentials credentials);
     Status connect_unix_socket(u16 description, const fs::SocketPathReference& target, UnixPeerCredentials credentials);
@@ -1529,6 +1550,13 @@ public:
     // drops whatever its previous wait left linked. Tokens never identify a
     // TCB address.
     Result<WaitTicket> register_current_wait(ThreadWaitReason reason, u64 key, WaitClass initial = WaitClass::unknown);
+
+    // The owner continues in the same syscall, even if a wake beat cancellation.
+    void cancel_current_wait(WaitTicket ticket)
+    {
+        static_cast<void>(complete_wait(ticket, WaitCompletion::cancelled));
+        static_cast<void>(resume_current(smp::current_cpu()));
+    }
 
     // The reasons whose waits wake_waiters completes, so their waits are
     // linked on their own channel when armed: child, pipe, console, PTY,
@@ -1611,7 +1639,32 @@ public:
     void notify_cpus(u32 kicks);
     // Whether `ticket` is its thread's pending wait, read under its task lock.
     [[nodiscard]] bool wait_pending(WaitTicket ticket);
-    // Pending, completed, or absent if replaced. Inspect the ticket under its task lock.
+
+    // A futex move and timeout must agree on which happened first.
+    template <typename Move>
+    requires requires(Move move) { move(); }
+    bool move_pending_wait(WaitTicket ticket, Move&& move)
+    {
+        if (ticket.index >= max_thread_slots)
+        {
+            return false;
+        }
+        auto& slot = slots_[ticket.index / max_threads_per_process];
+        TaskGuard guard{slot};
+        if (!pending_wait_locked(slot, ticket))
+        {
+            return false;
+        }
+        move();
+        return true;
+    }
+
+    // How `ticket` stands while it is still `thread`'s latest wait: none while
+    // the thread is blocked on it for `reason` (and `key`), else how it was
+    // completed. No value: the wait was replaced, or the thread is parked for
+    // something else. A waker without the kernel lock changes these fields
+    // together under the task lock; read one by one they can show a wait
+    // completed in between as a stale one.
     [[nodiscard]] std::optional<WaitCompletion> observe_wait(
         const ProcessControlBlock& process,
         const ThreadControlBlock& thread,
@@ -1900,11 +1953,6 @@ public:
     // After a probed pick: whether the thread on `cpu` is runnable now (its
     // resume completed the wait); it then becomes running.
     bool resume_current(smp::CpuId cpu);
-    // Marks a parked thread whose wait a pending signal may interrupt and
-    // queues it (signal generation, spec 4.7). False when it was not parked
-    // or already probed. A stopped or frozen group keeps the probe without an
-    // entry: continue and unfreeze queue it.
-    bool probe_parked(ProcessControlBlock& process, ThreadControlBlock& thread);
     // The owner's record of its wait when it parks (spec 4.7): the
     // interruptible class, and a probe when a pending signal already
     // interrupts it (the owner check at park). The thread runs on `cpu`.
@@ -1964,15 +2012,6 @@ public:
         const ProcessControlBlock& process,
         const ThreadControlBlock& thread
     ) const;
-
-    [[nodiscard]] WaitView wait_view(const ProcessControlBlock& process, const ThreadControlBlock& thread)
-    {
-        return wait_snapshot(process, thread).view;
-    }
-
-    // Probes an armed thread (its put_prev queues it) and kicks its CPU out
-    // of user mode; false when it is not armed.
-    bool probe_armed(ProcessControlBlock& process, ThreadControlBlock& thread);
 
     // Group transitions (spec 4.8). A claim is taken under the task lock: it
     // freezes the group (pick and enqueue refuse its threads), drops every
@@ -2123,15 +2162,11 @@ public:
         return (u64{1} << 16) | description;
     }
 
-    // The pipe_write channel of the connects that found this listener's queue full.
-    [[nodiscard]] static constexpr u64 unix_connect_wait_key(u16 listener)
+    // A connect watches both the full listener and the shared client.
+    [[nodiscard]] static constexpr u64 unix_connect_wait_key(u16 description)
     {
-        return (u64{2} << 16) | listener;
+        return (u64{2} << 16) | description;
     }
-
-    // The channel of the listener whose full queue refused this socket's last
-    // connect; none after any other outcome.
-    [[nodiscard]] std::optional<u64> unix_connect_wait(u16 description) const;
 
     // No-argument native services act for the thread of the calling CPU.
     [[nodiscard]] ProcessId current_pid() const
@@ -2314,8 +2349,9 @@ private:
     bool link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 key);
     void release_wait_links(u16 index);
     void publish_earliest_locked();
+    [[nodiscard]] static ThreadControlBlock* pending_wait_locked(ProcessSlot& slot, WaitTicket ticket);
     // The full ticket of the pending wait a compact one names, if still pending.
-    [[nodiscard]] std::optional<WaitTicket> pending_ticket(u16 index, u32 thread, u32 generation);
+    [[nodiscard]] std::optional<WaitTicket> pending_ticket(u16 index, u32 owner, u32 thread, u32 generation);
     void count_wake(WakeSource source);
     [[nodiscard]] bool steal_eligible(ThreadHandle handle, smp::CpuId victim, smp::CpuId cpu) const;
     // The CPU 0 fallback of select_cpu admits a thread whose affinity names no configured CPU.
@@ -2409,7 +2445,6 @@ private:
         bool used{};
         u64 generation{};
         u16 description{invalid_description};
-        u16 full_listener{invalid_description}; // Of a client: unix_connect_wait.
         UnixEndpointState state{UnixEndpointState::unbound};
         std::optional<fs::SocketPathReference> binding{};
         UnixPeerCredentials listen_credentials{}, peer_credentials{};
@@ -2559,10 +2594,11 @@ private:
     DeadlineLock deadline_lock_{};
     DeadlineHeap<deadline_keys> deadlines_{};
 
-    // The wait a thread key belongs to (its tid and the low 32 bits of its
+    // The wait a thread key belongs to (its pid, tid and the low 32 bits of its
     // generation; the slot is the key) and what its expiry does.
     struct DeadlineEntry
     {
+        u32 owner{};
         u32 thread{};
         u32 generation{};
         DeadlineAction action{};

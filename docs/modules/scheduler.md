@@ -124,6 +124,10 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   slot holds that tid (`thread_at`). `WaitTicket` carries the same index, so
   `complete_wait` finds its waiter without a search; a ticket armed outside
   `register_current_wait` (no index) is still found by its identities.
+  Detached channel and deadline batches carry the PID as well as the slot,
+  TID and low 32 bits of the wait generation. Under the task lock, lookup
+  checks that the slot is live and still names that PID before reading the
+  PCB. Completion and probing repeat the check after reacquiring the lock.
   Signal interruption distinguishes a matching completion from a stale
   ticket under the task lock. See [locking](locking.md).
 - Each CPU has a `CpuSlot`: pid, tid, PCB and TCB pointers and its dispatch
@@ -194,8 +198,9 @@ can queue. Caught signals wait for syscall completion without a restart.
 Deferred waiters cannot take a terminating default immediately. If they
 are the only unmasked recipients in a running group, generation requests
 group exit, subject to init protection. The owner rechecks pending defaults
-when parking and before another slice. A stop closes admission
-and removes queued claims. Active transfers settle the completed prefix
+when parking and before another slice. The settle pass revisits a
+shared default if the last eligible peer exits or masks the signal.
+A stop closes admission and removes queued claims. Active transfers settle the completed prefix
 before the stop report. A continued contender rejoins at the tail.
 Group retirement drops claims and references. While exec drains existing
 requests, fresh sibling calls park before acquiring a claim, even across
@@ -274,8 +279,14 @@ itself idle.
   `audit_repairs` (OK_SMP_AUDIT), which the gates require to stay 0.
 - The poll audit (spec 4.10): every fourth queue audit, `probe_poll_waiters()`
   probes and queues every parked poll. At its pick, `audit_probed_poll`
-  (src/user/runtime/wait.cpp) evaluates the poll's readiness. If the poll is
-  ready while its wait is still pending, the verdict is exact:
+  (src/user/runtime/wait.cpp) first resolves the owner's poll object, then
+  checks its exact ticket, reason and key together under the task lock.
+  Sleep and relative-lock admission use the same task-locked snapshot
+  through classification. A completed channel can identify a continuation
+  but cannot authorize another park. Probes, channel links, deadline arms
+  and futex moves require a live process and thread with the exact pending
+  ticket under the task lock. When a poll is ready while its ticket is still
+  pending, the audit distinguishes these cases.
   - **A wake is still owed:** the audit defers. A producer commits a
     channel's condition under the condition's lock and wakes the channel
     after it (spec 4.3 A2). In between, readiness is visible but its wake

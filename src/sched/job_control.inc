@@ -65,8 +65,9 @@ bool SchedulerState::continue_process(ProcessId pid)
     for (auto& thread : process->thread_records())
     {
         const auto wait = wait_snapshot(*process, thread);
-        if (wait.reason == ThreadWaitReason::console_read || wait.reason == ThreadWaitReason::pty_read
-            || wait.reason == ThreadWaitReason::pty_write || wait.reason == ThreadWaitReason::job_control)
+        if (wait.active
+            && (wait.reason == ThreadWaitReason::console_read || wait.reason == ThreadWaitReason::pty_read
+                || wait.reason == ThreadWaitReason::pty_write || wait.reason == ThreadWaitReason::job_control))
         {
             static_cast<void>(complete_wait(wait.ticket, WaitCompletion::ready));
         }

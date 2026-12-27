@@ -237,6 +237,15 @@ void pty_read_signal(Kernel& kernel, u64 sender, bool restart)
         native::syscall_origins
             .validate_bound(origin, thread.native_frame, native::pty_read_origin_binding(object, wait))
     );
+    // The same TID on another lease cannot retire this binding.
+    const auto lease = thread.entry_stack;
+    thread.entry_stack = process.leader().entry_stack;
+    native::syscall_origins.retire_binding(&thread, native::pty_read_origin_binding(object, wait));
+    thread.entry_stack = lease;
+    expect(
+        native::syscall_origins
+            .validate_bound(origin, thread.native_frame, native::pty_read_origin_binding(object, wait))
+    );
     // A caught signal is admitted for a bound terminal wait (no EOPNOTSUPP).
     expect(native::private_signal_admit_blocked(kernel, process, thread));
     expect(!native::private_terminal_signal_ready(kernel, process, thread));
@@ -326,6 +335,59 @@ void pty_ready_and_default(Kernel& kernel)
 
 // A write that made progress returns its committed count, even under SA_RESTART;
 // one without progress gets EINTR or restarts.
+void continue_during_arm(Kernel& kernel, bool rearm)
+{
+    u64 writer{};
+    const auto pid = linux_process(kernel, writer);
+    const auto fds = make_pair(kernel, pid);
+    auto& scheduler = kernel.scheduler();
+    auto& thread = thread_of(kernel, pid, writer);
+    auto& process = *scheduler.find(pid);
+    auto interrupt = [](uptr address, usize size)
+    {
+        if (address != input_at + sched::pipe_capacity || size != 1)
+        {
+            return;
+        }
+        auto& s = native::runtime_kernel->scheduler();
+        if (!s.current_thread()->wait_registration.active())
+        {
+            return;
+        }
+        mock::input_hook = nullptr;
+        const auto target = s.current_pid();
+        std::thread controller(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                CHECK(s.stop_process(target, 19));
+                CHECK(s.continue_process(target));
+            }
+        );
+        controller.join();
+    };
+    if (!rearm)
+    {
+        mock::input_hook = interrupt;
+    }
+    enter(kernel, pid, writer, linux_write, fds[1], input_at, sched::pipe_capacity + 4);
+    if (rearm)
+    {
+        CHECK(scheduler.complete_wait(thread.wait_registration.ticket(), sched::WaitCompletion::ready));
+        mock::input_hook = interrupt;
+        resume(kernel, pid, writer);
+    }
+    expect(!mock::input_hook && thread.syscall_pending);
+    expect(thread.terminal_gate_mark != scheduler.wait_snapshot(process, thread).continue_generation);
+    resume(kernel, pid, writer);
+    expect(!thread.syscall_pending && result_of(kernel, pid, writer) == sched::pipe_capacity);
+    // The same continue before linking must also wake a console or slave reader.
+    activate(kernel, pid, writer);
+    const auto ticket = native::register_terminal_wait(scheduler, sched::ThreadWaitReason::console_read, 1);
+    CHECK(ticket && !scheduler.wait_pending(ticket.value()));
+    release(kernel, pid);
+}
+
 void pty_write_signal(Kernel& kernel)
 {
     u64 writer{};
@@ -357,6 +419,19 @@ void pty_write_signal(Kernel& kernel)
         && thread.native_frame.registers[14] == sched::pipe_capacity
     );
     expect(take(kernel, pid, fds[1], sched::pipe_capacity) == sched::pipe_capacity);
+    release(kernel, pid);
+
+    // A revoked binding cannot resume from byte zero or copy the suffix.
+    pid = linux_process(kernel, writer);
+    fds = make_pair(kernel, pid);
+    enter(kernel, pid, writer, linux_write, fds[0], input_at, 6000);
+    auto& revoked = thread_of(kernel, pid, writer);
+    expect(pending(kernel, pid, writer));
+    native::syscall_origins.revoke(revoked);
+    expect(take(kernel, pid, fds[1], sched::pipe_capacity) == sched::pipe_capacity);
+    resume(kernel, pid, writer);
+    expect(!revoked.syscall_pending && revoked.native_frame.registers[14] == sched::pipe_capacity);
+    expect(!native::pty_wait_object(pid, writer).pool);
     release(kernel, pid);
 
     // The slave's buffer is full before the call: no progress, so SA_RESTART restarts.
@@ -724,6 +799,26 @@ void vtime(Kernel& kernel)
     terminal.termios[tty::Cc::min] = 0;
     terminal.termios[tty::Cc::time] = 2;
     mock::now = 5000000000ULL;
+    // The byte present at each link is stolen before the next attempt.
+    auto& process = *kernel.scheduler().find(pid);
+    native::PtyWait retry{};
+    retry.description = process.fd_table().entry(fds[1])->description;
+    retry.endpoint = kernel.scheduler().open_description(retry.description)->pty_endpoint;
+    retry.count = 10;
+    retry.address = read_at;
+    const auto expiry = mock::now + 200000000ULL;
+    for (usize pass = 0; pass < 2; ++pass)
+    {
+        activate(kernel, pid, reader);
+        CHECK(native::attempt_pty_io(kernel, process, retry).status().code() == StatusCode::would_block);
+        mock::now += 50000000;
+        put_master(kernel, pid, fds[0], "x");
+        activate(kernel, pid, reader);
+        CHECK(native::arm_pty_wait(kernel, retry));
+        expect(!kernel.scheduler().wait_pending(retry.ticket) && retry.deadline == expiry);
+        expect(take(kernel, pid, fds[1], 1) == 1);
+    }
+
     enter(kernel, pid, reader, linux_read, fds[1], read_at, 10);
     auto object = native::pty_wait_object(pid, reader);
     expect(
@@ -740,9 +835,32 @@ void vtime(Kernel& kernel)
         !pending(kernel, pid, reader) && result_of(kernel, pid, reader) == 0
         && !native::pty_wait_object(pid, reader).pool
     );
+    // READY removed the heap entry, but the absolute expiry still applies.
+    enter(kernel, pid, reader, linux_read, fds[1], read_at, 10);
+    put_master(kernel, pid, fds[0], "x");
+    expect(take(kernel, pid, fds[1], 1) == 1);
+    mock::now += 200000000ULL;
+    resume(kernel, pid, reader);
+    expect(!pending(kernel, pid, reader) && result_of(kernel, pid, reader) == 0);
+
     // Input before the timer completes the read at once.
     enter(kernel, pid, reader, linux_read, fds[1], read_at, 10);
     put_master(kernel, pid, fds[0], "q");
+    resume(kernel, pid, reader);
+    expect(!pending(kernel, pid, reader) && result_of(kernel, pid, reader) == 1);
+
+    // TCSETS wakes an absolute read, but the new VMIN needs an interbyte timer.
+    enter(kernel, pid, reader, linux_read, fds[1], read_at, 10);
+    mock::now += 180000000ULL;
+    auto changed = terminal.termios;
+    changed[tty::Cc::min] = 4;
+    expect(set_termios(kernel, pid, fds[1], changed) == 0);
+    mock::now += 15000000ULL;
+    put_master(kernel, pid, fds[0], "x");
+    mock::now += 10000000ULL;
+    resume(kernel, pid, reader);
+    expect(pending(kernel, pid, reader) && heap_deadline(kernel, pid, reader) == mock::now + 200000000ULL);
+    mock::now += 200000000ULL;
     resume(kernel, pid, reader);
     expect(!pending(kernel, pid, reader) && result_of(kernel, pid, reader) == 1);
 
@@ -841,7 +959,7 @@ void vtime(Kernel& kernel)
 // its parked read with EINTR; a caught SIGTTOU under SA_RESTART restarts its
 // parked TCSETS from the captured frame, which then completes in the foreground;
 // a park whose signal another sender discarded re-runs its check.
-void job_control_park(Kernel& kernel)
+void job_control_park(Kernel& kernel, bool early_continue)
 {
     auto& scheduler = kernel.scheduler();
     const auto leader = create(kernel);
@@ -855,6 +973,23 @@ void job_control_park(Kernel& kernel)
     thread.native_active = true;
     auto& process = *scheduler.find(member);
     expect(!scheduler.process_group_orphaned(member) && scheduler.terminal(ref)->foreground == leader);
+    if (early_continue)
+    {
+        // A background stop can end before the caller links the park.
+        activate(kernel, member, member);
+        CHECK(
+            native::private_terminal_background(kernel, process, thread, OK_SIGTTIN)
+            == native::BackgroundAccess::restart
+        );
+        CHECK(scheduler.continue_process(member));
+        bool complete = true;
+        CHECK(native::private_job_control_park(kernel, process, thread, ref.index, fds[1], complete) == -11);
+        expect(!complete && scheduler.wait_snapshot(process, thread).completion == sched::WaitCompletion::ready);
+        CHECK(scheduler.resume_current(0));
+        release(kernel, member);
+        release(kernel, leader);
+        return;
+    }
     // A sibling still owns a file when the background read decides SIGTTIN.
     const auto writer = peer(kernel, member);
     auto& claim = native::file_io::requests[process.thread_index(thread_of(kernel, member, writer))];
@@ -1122,6 +1257,8 @@ int main()
     pty_read_signal(kernel, sender, true);
     pty_read_step(kernel);
     pty_ready_and_default(kernel);
+    continue_during_arm(kernel, false);
+    continue_during_arm(kernel, true);
     pty_write_signal(kernel);
     pty_write_expansion(kernel, sender);
     pty_master_signal_character(kernel);
@@ -1133,7 +1270,8 @@ int main()
     console_read_ready(kernel, init);
     vtime(kernel);
     vectors(kernel);
-    job_control_park(kernel);
+    job_control_park(kernel, false);
+    job_control_park(kernel, true);
     release(kernel, sender);
     const auto stats = native::pty_wait_objects.accounting();
     expect(stats.allocations == stats.destructions && !stats.live_objects);

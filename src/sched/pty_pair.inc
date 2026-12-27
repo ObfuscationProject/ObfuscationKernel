@@ -167,9 +167,17 @@ usize SchedulerState::preview_pty_read(const PreparedPtyRead &preview, std::span
     const TtyLock::Guard tty(tty_lock_);
     return preview.copy(output, offset);
 }
-Result<usize> SchedulerState::stage_pty_read(u16 id, private_pty::Handle endpoint, usize count, bool timer_expired,
-                                             private_pty::ReadTimer timer, std::span<std::byte> staged,
-                                             std::optional<PreparedPtyRead> *preview)
+
+Result<usize> SchedulerState::stage_pty_read(
+    u16 id,
+    private_pty::Handle endpoint,
+    usize count,
+    bool timer_expired,
+    private_pty::ReadTimer timer,
+    std::span<std::byte> staged,
+    std::optional<PreparedPtyRead>* preview,
+    PtyReadState* blocked
+)
 {
     auto *open = open_description(id);
     if (!open || !open->references || open->reservation || !open->readable || !open->pty_endpoint)
@@ -182,7 +190,20 @@ Result<usize> SchedulerState::stage_pty_read(u16 id, private_pty::Handle endpoin
     {
         const TtyLock::Guard tty(tty_lock_);
         auto prepared = pty_transport_.prepare_read(endpoint, count, nonblocking, timer_expired, timer);
-        if (!prepared) return prepared.status();
+        if (!prepared)
+        {
+            // Capture the blocking decision before a producer can change it.
+            if (blocked && !nonblocking && prepared.status().code() == StatusCode::would_block)
+            {
+                const auto state = pty_transport_.read_state(endpoint, count, timer);
+                if (!state)
+                {
+                    return state.status();
+                }
+                *blocked = state.value();
+            }
+            return prepared.status();
+        }
         auto &planned = prepared.value();
         size = planned.size();
         if (size > staged.size() || planned.copy(staged.first(size)) != size)

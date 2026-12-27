@@ -148,6 +148,21 @@ private:
     ModuleCallRecord saved_{};
 };
 
+// A notification can beat installation of the retry timer.
+bool arm_module_retry(
+    sched::SchedulerState& scheduler,
+    const sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    sched::WaitTicket ticket,
+    u64 key,
+    u64 now
+)
+{
+    return scheduler.arm_wait_deadline(ticket, now + module_restart_retry_ns, sched::DeadlineAction::retry)
+           || scheduler.observe_wait(process, thread, ticket, sched::ThreadWaitReason::device_read, key)
+                  == sched::WaitCompletion::ready;
+}
+
 // A module call returned -ERESTARTSYS: EINTR, or a park whose resume restarts
 // the call under SA_RESTART or makes it EINTR (the module call signal family,
 // jobctl.cpp). A Linux call with a captured origin binds its park; a pending
@@ -176,8 +191,7 @@ i64 restart_module_call(Kernel& kernel, sched::ProcessControlBlock& process, i32
         return eintr;
     }
     if (!syscall_origins.bind_module_call(origin, thread->native_frame, {ticket.value(), fd, key})
-        || !scheduler
-                .arm_wait_deadline(ticket.value(), now.value() + module_restart_retry_ns, sched::DeadlineAction::retry))
+        || !arm_module_retry(scheduler, process, *thread, ticket.value(), key, now.value()))
     {
         static_cast<void>(scheduler.complete_wait(ticket.value(), sched::WaitCompletion::cancelled));
         return eintr;
@@ -528,7 +542,7 @@ bool module_file_vector_io(
             }
             else
             {
-                static_cast<void>(kernel.scheduler().complete_wait(ticket.value(), sched::WaitCompletion::cancelled));
+                kernel.scheduler().cancel_current_wait(ticket.value());
             }
         }
         if (moved < 0)

@@ -549,8 +549,8 @@ void test_queue_path_transitions()
     ticket = f.scheduler.register_current_wait(ThreadWaitReason::pipe_read, 5);
     CHECK(ticket);
     f.scheduler.put_prev(0);
-    CHECK(f.scheduler.probe_parked(*f.scheduler.find(pid), f.thread(pid)));
-    CHECK(!f.scheduler.probe_parked(*f.scheduler.find(pid), f.thread(pid)));
+    CHECK(f.scheduler.probe_wait(ticket.value()));
+    CHECK(!f.scheduler.probe_wait(ticket.value()));
     f.run(pid, sibling.value());
     f.scheduler.put_prev(0);
     const auto probed = f.scheduler.pick(0);

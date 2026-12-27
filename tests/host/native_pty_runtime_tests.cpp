@@ -300,6 +300,82 @@ void drain(Kernel& kernel, Group g, usize count, usize offset, bool verify = tru
     }
 }
 
+void ready_before_link(Kernel& kernel, bool writing)
+{
+    auto g = create(kernel);
+    auto& scheduler = kernel.scheduler();
+    activate(kernel, g, g.peer);
+    auto& process = *scheduler.find(g.pid);
+    native::PtyWait wait{};
+    wait.description = description(kernel, g, g.fds[writing ? 0 : 1]);
+    wait.endpoint = scheduler.open_description(wait.description)->pty_endpoint;
+    wait.space = process.resources().native_space;
+    wait.writing = writing;
+    wait.address = writing ? input : output;
+    wait.count = writing ? sched::pipe_capacity + 1 : 1;
+    for (unsigned pass = 0; pass < 2; ++pass)
+    {
+        activate(kernel, g, g.peer);
+        const auto attempt =
+            writing ? native::attempt_pty_write(kernel, process, wait) : native::attempt_pty_io(kernel, process, wait);
+        CHECK(!attempt && attempt.status().code() == StatusCode::would_block);
+        if (writing)
+        {
+            CHECK(wait.committed == sched::pipe_capacity);
+            drain(kernel, g, sched::pipe_capacity, 0);
+        }
+        else
+        {
+            write(kernel, g, g.fds[0], "a");
+        }
+        activate(kernel, g, g.peer);
+        CHECK(native::arm_pty_wait(kernel, wait));
+        expect(scheduler.current_thread()->wait_registration.completion() == sched::WaitCompletion::ready);
+        // A competing operation consumes the readiness before resume.
+        activate(kernel, g);
+        if (writing)
+        {
+            CHECK(kernel.posix().write(g.fds[0], {mock::memory.data() + input - hw::user_begin, sched::pipe_capacity}));
+        }
+        else
+        {
+            std::array<std::byte, 1> byte{};
+            CHECK(kernel.posix().read(g.fds[1], byte));
+        }
+    }
+    retire(kernel, g);
+}
+
+void fault_before_park(Kernel& kernel)
+{
+    auto g = create(kernel);
+    bool complete = true;
+    mock::forbidden = input + sched::pipe_capacity;
+    const auto result =
+        invoke(kernel, g, call(OK_SYS_WRITE, g.fds[0], input, sched::pipe_capacity + 1), complete, g.peer);
+    expect(complete && result == sched::pipe_capacity);
+    expect(!native::pty_wait_object(g.pid, g.peer).pool);
+    drain(kernel, g, sched::pipe_capacity, 0);
+    retire(kernel, g);
+}
+
+void replaced_write_wait(Kernel& kernel, bool vector)
+{
+    auto g = create(kernel);
+    constexpr usize total = sched::pipe_capacity + 1;
+    set_vectors(total, true);
+    arm(kernel, g, true, total, vector);
+    drain(kernel, g, sched::pipe_capacity, 0);
+    activate(kernel, g, g.peer);
+    const auto other = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::deadline, 1);
+    CHECK(other);
+    native::prune_pty_waits(kernel);
+    CHECK(kernel.scheduler().complete_wait(other.value(), sched::WaitCompletion::ready));
+    expect(resume(kernel, g) == sched::pipe_capacity);
+    expect(!kernel.scheduler().current_thread()->syscall_pending);
+    retire(kernel, g);
+}
+
 void write_progress(Kernel& kernel, bool vector, unsigned terminal)
 {
     constexpr usize total = 2 * sched::pipe_capacity + 17;
@@ -856,7 +932,13 @@ int main()
     endpoint_generation(kernel);
     registration_conflict(kernel);
     lease_mismatch(kernel);
+    fault_before_park(kernel);
     failed_exec(kernel);
+    for (bool flag : {false, true})
+    {
+        ready_before_link(kernel, flag);
+        replaced_write_wait(kernel, flag);
+    }
     nonblocking_write(kernel);
     const auto stats = native::pty_wait_objects.accounting();
     expect(stats.allocations == stats.destructions && !stats.live_objects && !stats.backing_pages);

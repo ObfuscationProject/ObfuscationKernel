@@ -145,21 +145,17 @@ Result<u64> base_now(const PosixTimer& timer, u64 monotonic)
     return timer.realtime ? realtime_now() : Result<u64>(monotonic);
 }
 
-// A file wake changes dispatch state without taking the signal gate.
-sched::ThreadControlBlock* timer_target(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid)
-{
-    auto* thread = kernel.scheduler().find_thread(pid, tid);
-    return thread && thread->slot_state == sched::ThreadSlotState::live ? thread : nullptr;
-}
-
 // The queue that holds a POSIX timer's record: its target thread or the process.
 template <typename Visit>
 bool with_queue(Kernel& kernel, sched::ProcessId pid, const PosixTimer& timer, Visit&& visit)
 {
     if (timer.thread)
     {
-        auto* thread = timer_target(kernel, pid, timer.thread);
-        auto* queue = thread ? private_signal_queue(*thread) : nullptr;
+        auto* thread = kernel.scheduler().find_thread(pid, timer.thread);
+        const auto* process = kernel.scheduler().find(pid);
+        auto* queue = thread && process && kernel.scheduler().wait_snapshot(*process, *thread).live()
+                          ? private_signal_queue(*thread)
+                          : nullptr;
         return queue && visit(*queue);
     }
     auto* state = private_signal_find(pid);
@@ -188,7 +184,13 @@ void discard_record(Kernel& kernel, sched::ProcessId pid, const PosixTimer& time
 // A SIGEV_THREAD_ID target that exited took its queued record with it.
 bool target_gone(Kernel& kernel, sched::ProcessId pid, const PosixTimer& timer)
 {
-    return timer.thread && !timer_target(kernel, pid, timer.thread);
+    if (!timer.thread)
+    {
+        return false;
+    }
+    const auto* thread = kernel.scheduler().find_thread(pid, timer.thread);
+    const auto* process = kernel.scheduler().find(pid);
+    return !process || !thread || !kernel.scheduler().wait_snapshot(*process, *thread).live();
 }
 
 // A signalled interval timer whose record left its queue was dequeued at the
@@ -497,8 +499,8 @@ i64 create_timer(Kernel& kernel, sched::ProcessControlBlock& process, const std:
     if (event.notify == lu::sigev_thread_id)
     {
         const auto* thread =
-            event.thread > 0 ? timer_target(kernel, process.pid(), static_cast<u32>(event.thread)) : nullptr;
-        if (!thread)
+            event.thread > 0 ? kernel.scheduler().find_thread(process.pid(), static_cast<u32>(event.thread)) : nullptr;
+        if (!thread || !kernel.scheduler().wait_snapshot(process, *thread).live())
         {
             return -22;
         }

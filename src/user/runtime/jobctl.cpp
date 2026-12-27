@@ -99,7 +99,7 @@ bool jobctl_blocks(const sched::ThreadControlBlock& thread, u32 signal)
 
 bool jobctl_live(const sched::ThreadControlBlock& thread)
 {
-    return thread.native_active && thread.slot_state != sched::ThreadSlotState::exited;
+    return thread.native_active && thread.slot_state == sched::ThreadSlotState::live;
 }
 
 // Kernel signals a Linux handler could not take yet (timers.cpp pattern).
@@ -486,6 +486,8 @@ void private_jobctl_settle(Kernel& kernel)
             const auto signal = jobctl_take_stop(*state, thread);
             if (!signal || private_jobctl_discard_stop(kernel, process, signal))
             {
+                // The last eligible peer may have exited or blocked the signal.
+                private_park_condemn(kernel, process, thread);
                 continue;
             }
             private_jobctl_stop(kernel, process, signal);
@@ -565,6 +567,16 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
                 if (state->deferred_fatal)
                 {
                     jobctl_condemn(kernel, *state, recipient);
+                }
+                else if (linux)
+                {
+                    for (const auto& thread : recipient.live_threads())
+                    {
+                        if (thread.native_active)
+                        {
+                            private_park_condemn(kernel, recipient, thread);
+                        }
+                    }
                 }
             }
         }
@@ -824,14 +836,15 @@ bool private_jobctl_admit_blocked(
     Kernel& kernel,
     const sched::ProcessControlBlock& recipient,
     const sched::ThreadControlBlock& target,
-    i32 signal
+    i32 signal,
+    const sched::SchedulerState::WaitSnapshot& wait
 )
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     const auto& numbering = jobctl_numbering(recipient);
     const auto value = static_cast<u32>(signal);
     return recipient.job_control().stopped || value == numbering.kill || value == numbering.cont
-           || job::stop_family(numbering, value) || jobctl_qualified(kernel, recipient, target, true);
+           || job::stop_family(numbering, value) || private_wait_interruptible(kernel, recipient, target, wait);
 }
 
 KernelSignalSend send_kernel_process_signal(Kernel& kernel, sched::ProcessId pid, u32 signal)
@@ -1028,6 +1041,8 @@ BackgroundAccess private_terminal_background(
     {
         return BackgroundAccess::io_error;
     }
+    // A continue can run between this stop and the job-control park.
+    thread.terminal_gate_mark = kernel.scheduler().wait_snapshot(caller, thread).continue_generation;
     static_cast<void>(send_kernel_group_signal(kernel, group, signal));
     const auto* process = kernel.scheduler().find(caller.pid());
     if (!process || jobctl_completed(*process))
@@ -1057,7 +1072,7 @@ i64 private_job_control_park(
 )
 {
     const SignalHold signal_hold; // Signal state (WP7b).
-    auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::job_control, key);
+    auto ticket = register_terminal_wait(kernel.scheduler(), sched::ThreadWaitReason::job_control, key);
     if (!ticket)
     {
         return error(ticket.status());
@@ -1410,7 +1425,7 @@ struct ConsoleReadAccess
 
     static void retire(Kernel&, sched::ThreadControlBlock& thread, const Selection& selection, i64)
     {
-        syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding);
+        syscall_origins.retire_binding(&thread, selection.binding);
         thread.console_wait_epoch = 0;
     }
 };
@@ -1435,7 +1450,7 @@ struct JobControlAccess
     )
     {
         const auto bound = syscall_origins.bound_terminal_control(origin, thread.native_frame);
-        if (!bound || bound->ticket != thread.wait_registration.ticket())
+        if (!bound)
         {
             return false;
         }
@@ -1466,7 +1481,7 @@ struct JobControlAccess
 
     static void retire(Kernel&, sched::ThreadControlBlock& thread, const Selection& selection, i64)
     {
-        syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding);
+        syscall_origins.retire_binding(&thread, selection.binding);
     }
 };
 
@@ -1493,7 +1508,7 @@ struct ModuleCallAccess
     )
     {
         const auto bound = syscall_origins.bound_module_call(origin, thread.native_frame);
-        if (!bound || bound->ticket != thread.wait_registration.ticket())
+        if (!bound)
         {
             return false;
         }
@@ -1524,7 +1539,7 @@ struct ModuleCallAccess
 
     static void retire(Kernel& kernel, sched::ThreadControlBlock& thread, const Selection& selection, i64)
     {
-        syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding);
+        syscall_origins.retire_binding(&thread, selection.binding);
         cancel_lock_waits(kernel, thread.owner, thread.tid);
     }
 };
@@ -1721,7 +1736,8 @@ void private_terminal_park_settle(Kernel& kernel)
         for (auto& thread : process.thread_records())
         {
             const auto wait = kernel.scheduler().wait_snapshot(process, thread);
-            if (!wait.active || wait.reason != sched::ThreadWaitReason::job_control)
+            if (wait.view == sched::SchedulerState::WaitView::not_waiting
+                || wait.reason != sched::ThreadWaitReason::job_control)
             {
                 continue;
             }

@@ -16,13 +16,65 @@ namespace
 // notify_udp_receives when the socket's readiness moved. A full queue switches
 // to re-evaluating every waiter on every pass, the behaviour before queues.
 constexpr usize udp_queue_capacity = 16;
-std::array<sched::WaitQueue<udp_queue_capacity>, net::NativeUdpService::socket_capacity> udp_receive_queues{};
+
+// Entries can outlive a registration. Only the scheduler tests liveness.
+struct UdpReceiveQueue
+{
+    std::array<sched::WaitTicket, udp_queue_capacity> tickets{};
+
+    template <class Visit>
+    void notify(sched::SchedulerState& scheduler, Visit&& visit)
+    {
+        for (auto& ticket : tickets)
+        {
+            if (ticket.generation && (!scheduler.wait_pending(ticket) || visit(ticket)))
+            {
+                ticket = {};
+            }
+        }
+    }
+
+    Status enlist(sched::SchedulerState& scheduler, sched::WaitTicket ticket)
+    {
+        for (const auto& queued : tickets)
+        {
+            if (queued == ticket)
+            {
+                return Status::already_exists("UDP wait already queued");
+            }
+        }
+        notify(scheduler, [](sched::WaitTicket) { return false; });
+        for (auto& slot : tickets)
+        {
+            if (!slot.generation)
+            {
+                slot = ticket;
+                return {};
+            }
+        }
+        return Status::overflow("UDP receive queue full");
+    }
+
+    bool waiting() const
+    {
+        for (const auto& ticket : tickets)
+        {
+            if (ticket.generation)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+std::array<UdpReceiveQueue, net::NativeUdpService::socket_capacity> udp_receive_queues{};
 bool udp_receive_rescan{};
 u64 udp_executor_seen{};
 bool udp_executor_failed_seen{};
 UdpWaitCounters udp_wait_counters{};
 
-sched::WaitQueue<udp_queue_capacity>& udp_receive_queue(u32 endpoint)
+UdpReceiveQueue& udp_receive_queue(u32 endpoint)
 {
     const u32 index = endpoint & 0xffu;
     return udp_receive_queues[index && index <= udp_receive_queues.size() ? index - 1 : 0];
@@ -31,14 +83,13 @@ sched::WaitQueue<udp_queue_capacity>& udp_receive_queue(u32 endpoint)
 
 namespace
 {
-void enlist_udp_receive(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid, u32 endpoint)
+void enlist_udp_receive(Kernel& kernel, sched::WaitTicket ticket, u32 endpoint)
 {
-    auto* thread = kernel.scheduler().find_thread(pid, tid);
-    if (!thread || !thread->wait_registration.active())
+    if (!kernel.scheduler().wait_pending(ticket))
     {
         return;
     }
-    const auto status = udp_receive_queue(endpoint).enlist(thread->wait_registration);
+    const auto status = udp_receive_queue(endpoint).enlist(kernel.scheduler(), ticket);
     if (status)
     {
         ++udp_wait_counters.queued;
@@ -98,7 +149,7 @@ PollWaitIndex* native_udp_receive_member(memory::ObjectHandle object)
 {
     for (auto& entry : native_udp_receive_waits)
     {
-        if (entry.object == object && entry.pid)
+        if (entry.pid && entry.object == object)
         {
             return &entry;
         }
@@ -350,7 +401,7 @@ Status native_udp_receive_post_arm(Kernel& kernel, const NativeUdpReceiveWait& w
         }
         return {};
     }
-    enlist_udp_receive(kernel, wait.pid, wait.tid, wait.endpoint);
+    enlist_udp_receive(kernel, wait.ticket, wait.endpoint);
     return {};
 }
 
@@ -607,9 +658,9 @@ Status scan_native_udp_receives(Kernel& kernel)
         }
         const auto* process = kernel.scheduler().find(wait.pid);
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-        if (!process || !thread || !thread->native_active || !thread->syscall_pending
-            || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited || thread->wait_registration.ticket() != wait.ticket)
+        const auto snapshot = process && thread ? kernel.scheduler().wait_snapshot(*process, *thread)
+                                                : sched::SchedulerState::WaitSnapshot{};
+        if (!snapshot.live() || !thread->native_active || !thread->syscall_pending || snapshot.ticket != wait.ticket)
         {
             retire_native_udp_receive(kernel, object);
             if (!runtime_failure)
@@ -619,9 +670,9 @@ Status scan_native_udp_receives(Kernel& kernel)
             continue;
         }
         using State = SyscallOrigins::NativeUdpWaitState;
-        if (!thread->wait_registration.active())
+        if (!snapshot.active)
         {
-            const auto cause = thread->wait_registration.completion();
+            const auto cause = snapshot.completion;
             const auto state = cause == sched::WaitCompletion::ready         ? std::optional<State>{State::ready}
                                : cause == sched::WaitCompletion::cancelled   ? std::optional<State>{State::cancelled}
                                : cause == sched::WaitCompletion::interrupted ? std::optional<State>{State::interrupted}
@@ -808,6 +859,7 @@ bool tcp_immediate_frame(
 
 [[maybe_unused]] memory::ObjectHandle linux_udp_receive_object(sched::ProcessId pid, sched::ThreadId tid)
 {
+    const net::ServiceScope net_service;
     for (const auto& entry : linux_udp_receive_waits)
     {
         if (entry.pid == pid && entry.tid == tid)
@@ -1037,13 +1089,18 @@ private:
     }
     if (detached.ticket.generation)
     {
+        const auto* process = kernel.scheduler().find(detached.pid);
         const auto* thread = kernel.scheduler().find_thread(detached.pid, detached.tid);
-        if (thread && thread->wait_registration.active())
+        if (process && thread)
         {
-            if (thread->wait_registration.ticket() != detached.ticket
-                || !kernel.scheduler().complete_wait(detached.ticket, sched::WaitCompletion::cancelled))
+            const auto snapshot = kernel.scheduler().wait_snapshot(*process, *thread);
+            if (snapshot.active && snapshot.ticket != detached.ticket)
             {
                 record(Status::fault("Linux UDP receive retirement lost the exact owned ticket"));
+            }
+            else if (snapshot.active)
+            {
+                static_cast<void>(kernel.scheduler().complete_wait(detached.ticket, sched::WaitCompletion::cancelled));
             }
         }
     }
@@ -1098,6 +1155,7 @@ UdpWaitCounters udp_wait_statistics()
 
 [[maybe_unused]] Status prepare_linux_udp_receives_for_exec(sched::ProcessId pid)
 {
+    const net::ServiceScope net_service;
     // The checks retire_linux_udp_receive makes before it detaches anything.
     for (const auto& entry : linux_udp_receive_waits)
     {
@@ -1164,8 +1222,7 @@ Status prune_departed_linux_udp_receives(Kernel& kernel)
                 Status::fault("Linux UDP receive owner disappeared before checked retirement")
             );
         }
-        if (process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited)
+        if (!kernel.scheduler().wait_snapshot(*process, *thread).live())
         {
             if (!entry.object.pool)
             {
@@ -1283,29 +1340,43 @@ bool linux_udp_installed(Kernel& kernel, const LinuxUdpReceiveWait& wait)
 
 Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wait)
 {
+    auto& scheduler = kernel.scheduler();
+    const auto already_ready = [&]
+    {
+        const auto* process = scheduler.find(wait.pid);
+        const auto* thread = scheduler.find_thread(wait.pid, wait.tid);
+        return process && thread
+               && scheduler.observe_wait(
+                      *process,
+                      *thread,
+                      wait.ticket,
+                      sched::ThreadWaitReason::udp_receive,
+                      wait.endpoint
+                  ) == sched::WaitCompletion::ready;
+    };
     const auto ready = kernel.native_udp_executor().readiness(kernel.native_udp(), wait.endpoint);
     const auto* description = kernel.scheduler().open_description(wait.retained_description);
     if (!ready || !description || !linux_udp_installed(kernel, wait) || (description->flags & posix::o_NONBLOCK)
         || !ready.value().may_wait(wait.observed_receive, wait.observed_executor))
     {
-        if (!kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready, udp_wake_source(ready)))
+        // An expiry can claim the same retry before the packet wake.
+        if (!scheduler.complete_wait(wait.ticket, sched::WaitCompletion::ready, udp_wake_source(ready))
+            && !already_ready())
         {
             return linux_udp_receive_invariant(Status::fault("Linux UDP receive post-arm lost exact ticket"));
         }
         return {};
     }
     // A retry uses the ordinary ready borrow, so queued data wins at expiry.
-    if (wait.deadline
-        && !kernel.scheduler().arm_wait_deadline(wait.ticket, wait.deadline, sched::DeadlineAction::retry))
+    if (wait.deadline && !scheduler.arm_wait_deadline(wait.ticket, wait.deadline, sched::DeadlineAction::retry))
     {
-        const auto* owner = kernel.scheduler().find_thread(wait.pid, wait.tid);
-        if (!owner || owner->wait_registration.pending(wait.ticket))
+        if (!already_ready())
         {
             return Status::fault("Linux UDP receive deadline lost its ticket");
         }
         return {};
     }
-    enlist_udp_receive(kernel, wait.pid, wait.tid, wait.endpoint);
+    enlist_udp_receive(kernel, wait.ticket, wait.endpoint);
     return {};
 }
 
@@ -1493,7 +1564,7 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
         || *wait.binding != linux_udp_receive_binding(object, wait)
         || kernel.scheduler().find(process.pid()) != &process
         || kernel.scheduler().find_thread(wait.pid, wait.tid) != &thread
-        || kernel.scheduler().current_thread() != &thread || thread.wait_registration.active()
+        || kernel.scheduler().current_thread() != &thread
         || !syscall_origins.validate_linux_udp_receive(
             *wait.capture,
             thread.native_frame,
@@ -1606,8 +1677,9 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
         }
         const auto* process = kernel.scheduler().find(wait.pid);
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-        if (!process || !thread || process->state() == sched::ProcessState::exited
-            || process->state() == sched::ProcessState::zombie || thread->state == sched::ProcessState::exited)
+        const auto snapshot = process && thread ? kernel.scheduler().wait_snapshot(*process, *thread)
+                                                : sched::SchedulerState::WaitSnapshot{};
+        if (!snapshot.live())
         {
             if (auto status = retire_linux_udp_receive(kernel, object, LinuxUdpReceiveRetirement::process_exit);
                 !status)
@@ -1616,19 +1688,13 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
             }
             continue;
         }
-        const auto cause =
-            thread->wait_registration.active() ? sched::WaitCompletion::none : thread->wait_registration.completion();
+        // A retry deadline may have made the same ticket ready since the scan.
         if (!wait.capture || !wait.binding || *wait.binding != linux_udp_receive_binding(object, wait)
-            || !syscall_origins.validate_linux_udp_receive(
-                *wait.capture,
-                thread->native_frame,
-                *wait.binding,
-                wait.phase == LinuxUdpReceivePhase::captured_staged ? sched::WaitCompletion::none : cause
-            ))
+            || !syscall_origins.validate_linux_udp_receive(*wait.capture, thread->native_frame, *wait.binding))
         {
             return fail(Status::denied("Linux UDP receive scan lost current captured owner"));
         }
-        if (wait.phase == LinuxUdpReceivePhase::published && thread->wait_registration.active())
+        if (wait.phase == LinuxUdpReceivePhase::published && snapshot.active)
         {
             // Readiness is the queue's business (notify_udp_receives); a pass
             // still notices a description that became nonblocking or closed.
@@ -1717,8 +1783,7 @@ Status notify_udp_receives(Kernel& kernel)
                 failure = status;
                 return false;
             }
-            const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
-            return !thread || !thread->wait_registration.pending(ticket);
+            return !kernel.scheduler().wait_pending(ticket);
         }
         // Not a receive wait (none other enlists here): drop it.
         return true;
@@ -1733,7 +1798,7 @@ Status notify_udp_receives(Kernel& kernel)
         {
             if (!all)
             {
-                udp_receive_queue(handle).notify(evaluate);
+                udp_receive_queue(handle).notify(scheduler, evaluate);
             }
             scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_poll_channel(handle), source);
         }
@@ -1742,7 +1807,7 @@ Status notify_udp_receives(Kernel& kernel)
     {
         for (auto& queue : udp_receive_queues)
         {
-            queue.notify(evaluate);
+            queue.notify(scheduler, evaluate);
         }
         for (u32 slot = 1; slot <= udp_receive_queues.size(); ++slot)
         {

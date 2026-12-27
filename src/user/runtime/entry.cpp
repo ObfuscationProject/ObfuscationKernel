@@ -280,7 +280,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 runtime_failure = saved.status();
                 return error(saved.status());
             }
-            if (caller->wait_registration.ticket() == saved.value()->ticket)
+            if (kernel.scheduler().wait_snapshot(*process, *caller).ticket == saved.value()->ticket)
             {
                 return resume_pipe_read(kernel, *process, object, complete);
             }
@@ -288,17 +288,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         }
         if (const auto object = pipe_write_object(pid, calling_tid); object.pool)
         {
-            auto saved = pipe_write_objects.resolve(object);
-            if (!saved)
-            {
-                runtime_failure = saved.status();
-                return error(saved.status());
-            }
-            if (caller->wait_registration.ticket() == saved.value()->ticket)
-            {
-                return resume_pipe_write(kernel, *process, object, complete);
-            }
-            cancel_pipe_write(kernel, object);
+            return resume_pipe_write(kernel, *process, object, complete);
         }
     }
     // Blocking may clear the current CPU slot; retain identity rather than
@@ -306,7 +296,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     auto blocked_caller = [&]
     {
         const auto* thread = kernel.scheduler().find_thread(pid, calling_tid);
-        return thread && thread->state == sched::ProcessState::blocked;
+        return thread && kernel.scheduler().wait_snapshot(*process, *thread).active;
     };
     auto& space = process->resources().native_space;
     const auto number = static_cast<N>(call.number);
@@ -564,7 +554,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             a[0],
             false,
             complete,
-            [&]() -> i64
+            [&](u64& connect_key) -> i64
             {
                 return unix_pathname<lu::configured_native_profile(), true>(
                     kernel.posix(),
@@ -577,7 +567,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                     { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); },
                     [&](u64 address, std::span<const u8> bytes)
                     { return uaccess::copy_to_user(space, address, bytes.data(), bytes.size()); },
-                    [&](u64 address, usize length) { return uaccess::user_range(space, address, length, true); }
+                    [&](u64 address, usize length) { return uaccess::user_range(space, address, length, true); },
+                    &connect_key
                 );
             }
         );
@@ -777,6 +768,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         }
         fs::Node* source = nullptr;
         usize file_size = 0;
+        std::optional<sched::PinnedDescription> pinned;
         if ((a[3] & posix::map_ANONYMOUS) == 0)
         {
             const auto fd = static_cast<__INTPTR_TYPE__>(a[4]);
@@ -784,9 +776,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -9;
             }
-            const auto* slot = process->resources().files.entry(static_cast<i32>(fd));
-            const auto* description =
-                slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+            pinned.emplace(kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(fd), true));
+            const auto* description = pinned->get();
             if (!description || !description->used || (!description->node && !description->native_shared_file))
             {
                 return -9;
@@ -795,22 +786,18 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -13;
             }
-            if (description->native_shared_file)
+            const auto handle = description->native_shared_file ? description->native_shared_file
+                                                                : kernel.vfs().shm_file(description->node);
+            if (handle)
             {
-                if ((a[2] & posix::prot_WRITE) && !description->writable)
+                if ((a[3] & posix::map_SHARED) && (a[2] & posix::prot_WRITE) && !description->writable)
                 {
                     return -13;
                 }
-                const auto handle = description->native_shared_file;
                 auto metadata = shared_files.info(handle);
                 if (!metadata)
                 {
                     return error(metadata.status());
-                }
-                const auto id = slot->description;
-                if (auto status = kernel.scheduler().retain_description(id); !status)
-                {
-                    return error(status);
                 }
                 auto mapped = native_mmap(
                     process->resources(),
@@ -822,13 +809,9 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                     a[5],
                     nullptr,
                     metadata.value().size,
-                    handle
+                    handle,
+                    description->writable
                 );
-                if (auto status = kernel.scheduler().release_description(id); !status)
-                {
-                    runtime_failure = status;
-                    return error(status);
-                }
                 return mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
             }
             if (a[3] & posix::map_SHARED)
@@ -1686,6 +1669,45 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
 #if defined(OK_ENABLE_TEST_POINTS) && defined(OK_PRIVATE_FUTEX_PEER_FIXTURE)
 #include "../../../tests/native/private_futex_peer_fixture.hpp"
 #endif
+namespace
+{
+Status start_boot_services(Kernel& kernel)
+{
+    // Allocation becomes possible only after supervisor mappings are established.
+    if (auto status = activate_pool(&kernel); !status)
+    {
+        return status;
+    }
+    kernel.scheduler().bind_pipe_pages(page_pool);
+    if (auto status = shared_files.bind(page_pool); !status)
+    {
+        return status;
+    }
+    if (auto status = kernel.scheduler().set_shared_memory_files(shared_files); !status)
+    {
+        return status;
+    }
+    auto shm = shared_files.storage();
+    shm.resize = resize_shm;
+    if (auto status = kernel.vfs().mount_shm(shm); !status)
+    {
+        return status;
+    }
+    if (!kernel.vfs().shm_mounted())
+    {
+        emit("OK_SHM skipped: selected filesystem has no /dev/shm mount point\n");
+    }
+    if (ok_boot_entropy != nullptr)
+    {
+        if (auto status = ok_boot_entropy(kernel.posix()); !status.ok())
+        {
+            return status;
+        }
+    }
+    return {};
+}
+} // namespace
+
 Status start(Kernel& kernel, fs::BootArchive archive)
 {
 #ifdef OK_KERNEL_FREESTANDING
@@ -1749,20 +1771,9 @@ Status start(Kernel& kernel, fs::BootArchive archive)
             return status;
         }
     }
-    if (auto status = kernel.vfs().mount_shm(); !status)
+    if (auto status = start_boot_services(kernel); !status)
     {
         return status;
-    }
-    if (!kernel.vfs().shm_mounted())
-    {
-        emit("OK_SHM skipped: selected filesystem has no /dev/shm mount point\n");
-    }
-    if (ok_boot_entropy != nullptr)
-    {
-        if (auto status = ok_boot_entropy(kernel.posix()); !status.ok())
-        {
-            return status;
-        }
     }
     // Root selection can cover the directory retained by early diagnostics.
     // Kernel GUI/services must start in the selected root as well as /init.
@@ -1771,20 +1782,6 @@ Status start(Kernel& kernel, fs::BootArchive archive)
         return status;
     }
     if (auto status = kernel.posix().chdir("/"); !status.ok())
-    {
-        return status;
-    }
-    // Allocation becomes possible only after supervisor mappings are established.
-    if (auto status = activate_pool(&kernel); !status)
-    {
-        return status;
-    }
-    kernel.scheduler().bind_pipe_pages(page_pool);
-    if (auto status = shared_files.bind(page_pool); !status)
-    {
-        return status;
-    }
-    if (auto status = kernel.scheduler().set_shared_memory_files(shared_files); !status)
     {
         return status;
     }
@@ -1981,7 +1978,8 @@ InterruptedWait resume_interrupted_wait(
         }
     }
     else if (
-        selected->state == sched::ProcessState::blocked && !private_sleep_signal_complete(kernel, *owner, *selected)
+        kernel.scheduler().wait_snapshot(*owner, *selected).state == sched::ProcessState::blocked
+        && !private_sleep_signal_complete(kernel, *owner, *selected)
     )
     {
         return InterruptedWait::stay;
@@ -2275,7 +2273,8 @@ void bind_descriptor_wait(
     const bool lock_wait =
         wait.reason == sched::ThreadWaitReason::device_read && ((wait.key >> 56) == 0x46 || (wait.key >> 56) == 0x49);
     if (process.resources().personality != Personality::linux
-        || wait.view == sched::SchedulerState::WaitView::not_waiting || wait.wait_class == sched::WaitClass::deferred
+        || (!wait.active && wait.completion != sched::WaitCompletion::ready)
+        || wait.wait_class == sched::WaitClass::deferred
         || (device_only && wait.reason != sched::ThreadWaitReason::device_read)
         || (!lock_wait
             && linux_unix_path_call<lu::configured_native_profile()>(thread.native_frame, kernel.scheduler(), process)
@@ -3177,18 +3176,17 @@ bool idle()
            && runtime_kernel->scheduler().run_queue(cpu).empty();
 }
 
-// Whether the process maps the page of `address` with execute permission.
-static bool executable_address(const sched::ProcessResources& resources, uptr address)
+// Ends a process whose file mapping refused an access.
+static void finish_file_fault(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& process,
+    sched::ProcessId pid,
+    ModuleFaultResult fault
+)
 {
-    const sched::AddressSpaceGate::Hold hold(const_cast<sched::ProcessResources&>(resources).mm);
-    for (const auto& page : resources.native_pages)
-    {
-        if (page.virtual_address == (address & ~uptr(hw::page_size - 1)))
-        {
-            return (page.flags & hw::page_execute) != 0;
-        }
-    }
-    return false;
+    emit("OK_NATIVE scope=hardware fault=contained\n");
+    const auto& numbering = private_job_numbering(process.resources().personality);
+    finish(kernel, pid, 0, fault == ModuleFaultResult::bus_error ? job::translate(job::generic, numbering, 7) : 11);
 }
 
 // One pass of the native runtime on this CPU (spec 1): housekeeping when due,
@@ -3455,6 +3453,7 @@ bool step(Kernel& kernel)
     }
     if (!running->syscall_pending)
     {
+        running->unix_connect = {};
 #if defined(OK_STEP_SIGNALS)
         if (lock.held() && ![&] {
                 const SignalHold signals;
@@ -3551,12 +3550,16 @@ bool step(Kernel& kernel)
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
         const bool ppc_linux = process->resources().personality == Personality::linux;
-        // A refused entry (a sibling unmapped the code this thread was preempted
-        // in) ran nothing, so it has no capture: that ends the process below,
-        // not the runtime. Every trap needs one.
+        // A refused entry (the code this thread was preempted in is unmapped or
+        // revoked) ran nothing, so it has no capture: the process ends below or
+        // enters the same frame again. Every trap needs a capture.
         const bool ppc_capture_valid =
             !ppc_linux || !trap || (!bad_capture && private_ppc_capture(*process, *running, view));
-        if (ppc_linux && (!trap || !ppc_capture_valid))
+        if (ppc_linux && !trap)
+        {
+            private_ppc_refuse(*running);
+        }
+        else if (!ppc_capture_valid)
         {
             private_ppc_revoke(*running);
         }
@@ -3663,16 +3666,27 @@ bool step(Kernel& kernel)
         }
         else if (!trap)
         {
-            lock.take();
-            if (!executable_address(process->resources(), running->native_frame.pc))
+            // The code went away while the thread was preempted: the refusal
+            // stands for the fault its fetch would take, as in Linux. A page
+            // that came back, here or on another CPU since the entry began, is
+            // entered at the next dispatch.
+            auto& resources = process->resources();
+            const uptr pc = running->native_frame.pc;
+            const auto fault =
+                executable_address(resources, pc) ? resolve_shm_fault(resources, pc) : ModuleFaultResult::segmentation;
+            if (fault == ModuleFaultResult::resolved
+                || (fault == ModuleFaultResult::none && trap.status().code() == StatusCode::not_found
+                    && resources.mm.translation_sequence.load(std::memory_order_acquire) != translations))
             {
-                // The code went away while the thread was preempted: the fetch
-                // would fault, as in Linux.
-                emit("OK_NATIVE scope=hardware fault=contained\n");
-                finish(kernel, chosen.pid, 0, 11);
+            }
+            else if (fault != ModuleFaultResult::none)
+            {
+                lock.take();
+                finish_file_fault(kernel, *process, chosen.pid, fault);
             }
             else
             {
+                lock.take();
                 finish(kernel, chosen.pid, 127);
                 emit("OK_NATIVE scope=hardware enter=failed reason=");
                 emit(trap.status().message());
@@ -3712,18 +3726,16 @@ bool step(Kernel& kernel)
         else if (
             const auto module_fault =
                 trap.value().kind == hw::TrapKind::page_fault
-                    ? resolve_module_fault(process->resources(), trap.value().fault_address, translations)
+                    ? resolve_file_fault(process->resources(), trap.value().fault_address, translations)
                     : ModuleFaultResult::none;
             module_fault != ModuleFaultResult::none
         )
         {
-            // A module file mapping (module-files.md row 15): the module
-            // supplied the page, or the access ends with a signal.
+            // A file mapping supplied the page or refused the access.
             if (module_fault != ModuleFaultResult::resolved)
             {
                 lock.take();
-                emit("OK_NATIVE scope=hardware fault=contained\n");
-                finish(kernel, chosen.pid, 0, module_fault == ModuleFaultResult::bus_error ? 7 : 11);
+                finish_file_fault(kernel, *process, chosen.pid, module_fault);
             }
         }
         else if (
@@ -3932,6 +3944,11 @@ bool step(Kernel& kernel)
                 )
                 {
                     result = *stored;
+                }
+                // A replacement may even route the saved connect to another socket family.
+                else if (unix_connect_replaced(*process, *running))
+                {
+                    result = -9;
                 }
                 else if (
                     (process->resources().personality == Personality::native

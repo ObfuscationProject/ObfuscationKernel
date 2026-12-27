@@ -57,6 +57,8 @@ struct Device final : ModuleFileOperations
     int passes{}, signal_on_pass{}, ready_on_pass{};
     u64 signal_pid{};
     u32 signal{};
+    unsigned restart_read{};
+    bool wake_read{};
     bool signal_first{}; // The signal arrives after the call entered, before the wait.
 
     Status open(ModuleFile& opened, const ModuleCall&) override
@@ -126,6 +128,15 @@ struct Device final : ModuleFileOperations
 
     i64 read(ModuleFile&, const ModuleCall& call, uptr buffer, usize size, u64&) override
     {
+        if (restart_read && !--restart_read)
+        {
+            if (wake_read)
+            {
+                native_module_file_wake(file);
+            }
+            enqueue(*kernel_ptr, signal_pid, signal_pid, 10);
+            return module_restart_syscall;
+        }
         if (!queued)
         {
             return -11;
@@ -181,7 +192,7 @@ bool step_into(Kernel& kernel, u64 pid, u64 tid)
 }
 
 // The Linux x86_64 syscall instruction at `site`, entered through step().
-void enter(Kernel& kernel, u64 pid, u64 tid, u64 number, u64 a0, u64 a1, u64 a2)
+void enter(Kernel& kernel, u64 pid, u64 tid, u64 number, u64 a0, u64 a1, u64 a2, u64 a3 = 0)
 {
     auto& thread = thread_of(kernel, pid, tid);
     frame(thread);
@@ -190,6 +201,7 @@ void enter(Kernel& kernel, u64 pid, u64 tid, u64 number, u64 a0, u64 a1, u64 a2)
     thread.native_frame.registers[9] = a0;
     thread.native_frame.registers[10] = a1;
     thread.native_frame.registers[11] = a2;
+    thread.native_frame.registers[5] = a3;
     *user(site) = std::byte{0x0f};
     *user(site + 1) = std::byte{0x05};
     mock::entry_trap = {hw::TrapKind::syscall, 256};
@@ -244,6 +256,92 @@ bool bound(Kernel& kernel, u64 pid)
     const auto binding = native::syscall_origins.bound_module_call(origin, thread.native_frame);
     return binding && binding->ticket == thread.wait_registration.ticket() && binding->key
            && thread.wait_reason == sched::ThreadWaitReason::device_read;
+}
+
+void unix_ready_before_binding(Kernel& kernel, bool peek)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& scheduler = kernel.scheduler();
+    auto& process = *scheduler.find(pid);
+    auto pair = scheduler.create_unix_socketpair(process.resources());
+    CHECK(pair);
+    const auto fd = pair.value()[0];
+    caught(kernel, pid, 10, true);
+    enter(kernel, pid, pid, 45, fd, read_at, 16, peek ? 2 : 0); // recvfrom
+    auto& thread = thread_of(kernel, pid, pid);
+    const auto origin = native::syscall_origins.identity(process, thread);
+    const auto ticket = thread.wait_registration.ticket();
+    const auto key = thread.wait_key;
+    CHECK(thread.wait_registration.pending(ticket) && thread.wait_reason == sched::ThreadWaitReason::pipe_read);
+    CHECK(origin.capture);
+    if (peek)
+    {
+        native::syscall_origins.release_terminal(origin, thread.native_frame, false);
+    }
+    CHECK(scheduler.complete_wait(ticket, sched::WaitCompletion::ready));
+    enqueue(kernel, pid, pid, 10);
+    if (peek)
+    {
+        native::bind_descriptor_wait(kernel, process, thread);
+        const auto binding = native::syscall_origins.bound_module_call(origin, thread.native_frame);
+        expect(
+            binding && binding->ticket == ticket && binding->key == key
+            && binding->reason == sched::ThreadWaitReason::pipe_read
+        );
+        expect(native::private_terminal_signal_complete(kernel, process, thread));
+    }
+    else
+    {
+        expect(native::private_pipe_signal_complete(kernel, process, thread));
+    }
+    expect(!thread.syscall_pending && thread.native_frame.pc == site);
+    release(kernel, pid);
+}
+
+void resume_parked_connect(Kernel& kernel, bool reinstall)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& scheduler = kernel.scheduler();
+    auto& process = *scheduler.find(pid);
+    const auto socket = [&]
+    {
+        const auto fd = scheduler.create_unix_socket(process.resources());
+        CHECK(fd);
+        return fd.value();
+    };
+    const auto id = [&](i32 fd) { return process.fd_table().entry(fd)->description; };
+    const sched::UnixPeerCredentials peer{pid, 0, 0};
+    const std::string_view first{"\0a", 2}, second{"\0b", 2};
+    const auto listener = id(socket()), other = id(socket());
+    CHECK(scheduler.bind_unix_abstract(listener, first));
+    CHECK(scheduler.bind_unix_abstract(other, second));
+    CHECK(scheduler.listen_unix_socket(listener, 1, peer));
+    CHECK(scheduler.listen_unix_socket(other, 1, peer));
+    CHECK(scheduler.connect_unix_socket(id(socket()), nullptr, peer, first));
+    const auto fd = socket();
+    const auto alias = kernel.posix().duplicate(fd);
+    CHECK(alias);
+    const auto replacement = reinstall ? id(alias.value()) : id(socket());
+    std::memcpy(user(read_at), "\1\0\0a", 4);
+    enter(kernel, pid, pid, 42, fd, read_at, 4); // connect
+    auto& thread = process.leader();
+    CHECK(thread.syscall_pending && thread.wait_registration.active());
+    CHECK(scheduler.install_descriptor(process.resources(), fd, replacement));
+    if (!reinstall)
+    {
+        CHECK(scheduler.connect_unix_socket(id(alias.value()), nullptr, peer, second));
+        CHECK(!thread.wait_registration.active());
+    }
+    CHECK(scheduler.listen_unix_socket(listener, 2, peer));
+    resume(kernel, pid, pid);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == -9);
+    expect(!scheduler.unix_name(replacement, true));
+    // A new call can use the replacement and the room left in the queue.
+    enter(kernel, pid, pid, 42, fd, read_at, 4);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == 0);
+    release(kernel, pid);
 }
 
 // File locks share the descriptor wait binding and its signal decision.
@@ -419,6 +517,23 @@ void retire_parked_lock(Kernel& kernel, bool exec)
     CHECK(!s.open_description(id));
 }
 
+// A post-link interruption needs a fresh ticket even if the first was woken.
+void restart_after_link(Kernel& kernel, bool wake)
+{
+    const auto pid = create(kernel);
+    const auto fd = open_node(kernel, pid);
+    caught(kernel, pid, 10, true);
+    device.signal_pid = pid;
+    device.restart_read = 2;
+    device.wake_read = wake;
+    enter(kernel, pid, pid, linux_read, fd, read_at, 16);
+    auto& thread = thread_of(kernel, pid, pid);
+    expect(thread.syscall_pending && bound(kernel, pid) && !device.restart_read);
+    expect(native::private_terminal_signal_complete(kernel, *kernel.scheduler().find(pid), thread));
+    expect(!thread.syscall_pending && thread.native_frame.pc == site && result_of(kernel, pid, pid) == linux_read);
+    release(kernel, pid);
+}
+
 // A blocking read parks; a caught signal interrupts it. Without SA_RESTART
 // EINTR (completed through the family); with it, end to end through step():
 // the restart publication, then the handler frame, then the restarted read
@@ -503,6 +618,16 @@ void completion_wait(Kernel& kernel, bool restart)
     enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), wait_completion, 0);
     expect(device.waits == waits + 1 && device.interrupted == interrupted + 1 && device.done.done == 0);
     expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
+    if (restart)
+    {
+        const auto ticket = thread.wait_registration.ticket();
+        const auto key = thread.wait_key;
+        CHECK(kernel.scheduler().complete_wait(ticket, sched::WaitCompletion::ready));
+        expect(native::arm_module_retry(kernel.scheduler(), process, thread, ticket, key, mock::now));
+        auto stale = ticket;
+        ++stale.generation;
+        expect(!native::arm_module_retry(kernel.scheduler(), process, thread, stale, key, mock::now));
+    }
     expect(native::private_terminal_signal_ready(kernel, process, thread));
     expect(native::private_terminal_signal_complete(kernel, process, thread));
     expect(!thread.syscall_pending);
@@ -677,6 +802,12 @@ int main()
     }
     retire_parked_lock(kernel, true);
     retire_parked_lock(kernel, false);
+    unix_ready_before_binding(kernel, true);
+    unix_ready_before_binding(kernel, false);
+    resume_parked_connect(kernel, false);
+    resume_parked_connect(kernel, true);
+    restart_after_link(kernel, false);
+    restart_after_link(kernel, true);
     parked_read(kernel, false);
     parked_read(kernel, true);
     wake_and_signal(kernel);

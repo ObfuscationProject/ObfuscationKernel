@@ -140,10 +140,10 @@ void emit_futex_arm(const FutexWait& wait, uptr pc)
 #endif
 }
 
-void emit_shared_futex_arm(const FutexWait& wait)
+void emit_shared_futex_arm(const FutexWait& wait, [[maybe_unused]] const FutexWait::Key& key)
 {
 #ifdef OK_ENABLE_TEST_POINTS
-    if (!wait.key.shared)
+    if (!key.shared)
     {
         return;
     }
@@ -152,13 +152,13 @@ void emit_shared_futex_arm(const FutexWait& wait)
     emit(" tid=");
     emit_number(wait.tid);
     emit(" owner=");
-    emit_number(reinterpret_cast<uptr>(wait.key.frame.owner));
+    emit_number(reinterpret_cast<uptr>(key.frame.owner));
     emit(" index=");
-    emit_number(wait.key.frame.index);
+    emit_number(key.frame.index);
     emit(" generation=");
-    emit_number(wait.key.frame.generation);
+    emit_number(key.frame.generation);
     emit(" offset=");
-    emit_number(wait.key.word_offset);
+    emit_number(key.word_offset);
     emit(" ticket=");
     emit_number(wait.ticket.generation);
     emit(" pinned=");
@@ -262,7 +262,10 @@ Status cancel_futex(Kernel& kernel, memory::ObjectHandle object, std::string_vie
     static_cast<void>(owner_unlink(*resolved.value(), [](bool listed) { return listed; }));
     const auto wait = *resolved.value();
     const auto ticket = wait.ticket;
-    syscall_origins.retire_futex(wait.pid, wait.tid, futex_origin_binding(object, wait));
+    syscall_origins.retire_binding(
+        kernel.scheduler().find_thread(wait.pid, wait.tid),
+        futex_origin_binding(object, wait)
+    );
     if (ticket.generation)
     {
         static_cast<void>(kernel.scheduler().complete_wait(ticket, sched::WaitCompletion::cancelled));
@@ -388,7 +391,7 @@ enum class FutexKeyAccess : u8
 namespace
 {
 Result<FutexWait::Key> resolve_futex_key(
-    const sched::ProcessControlBlock& process,
+    sched::ProcessControlBlock& process,
     uptr address,
     FutexKeyDomain domain,
     FutexKeyAccess access = FutexKeyAccess::retained_write
@@ -413,36 +416,32 @@ Result<FutexWait::Key> resolve_futex_key(
     // The page records under the process's mm: FUTEX_WAIT and WAKE run
     // without the kernel lock (WP6), and a sibling's mmap or munmap rewrites
     // them under mm (a held mm, WAKE_OP's or REQUEUE's, is reused).
-    const sched::AddressSpaceGate::Hold records(const_cast<sched::ProcessResources&>(process.resources()).mm);
-    if (!uaccess::user_range(
-            process.resources().native_space,
-            address,
-            sizeof(u32),
-            access == FutexKeyAccess::retained_write
-        ))
+    auto& resources = process.resources();
+    std::optional<sched::AddressSpaceGate::Hold> records;
+    hold_restored(records, resources, {{address, sizeof(u32)}});
+    if (!uaccess::user_range(resources.native_space, address, sizeof(u32), access == FutexKeyAccess::retained_write))
     {
         return Status::fault("ordinary futex word has invalid access");
     }
-    for (const auto& page : process.resources().native_pages)
+    for (const auto& page : resources.native_pages)
     {
         if (address < page.virtual_address || address - page.virtual_address > hw::page_size - sizeof(u32))
         {
             continue;
         }
-        const auto* frame = owned_frame(process.resources().native_pages, page);
+        const auto* frame = owned_frame(resources.native_pages, page);
         if (!frame || !frame->owner || !frame->generation || frame->address != page.physical_address)
         {
             return Status::fault("ordinary futex backing lost canonical owner");
         }
-        if (shared_pool_page(process.resources().native_pages, page))
+        if (shared_pool_page(resources.native_pages, page))
         {
             key.shared = true;
             key.frame = *frame;
             key.word_offset = address - page.virtual_address;
         }
         else if (
-            access == FutexKeyAccess::read
-            && !uaccess::user_range(process.resources().native_space, address, sizeof(u32), true)
+            access == FutexKeyAccess::read && !uaccess::user_range(resources.native_space, address, sizeof(u32), true)
         )
         {
             return Status::fault("ordinary private anonymous futex backing is read-only");
@@ -479,17 +478,28 @@ struct FutexHeldWord
 
 // WAKE_OP and REQUEUE hold the caller's mm around their resolutions and
 // both buckets (spec 4.5): no translation writer changes the words then, so
-// a failed resolution is a genuine fault and no retry is needed.
+// a failed resolution is a genuine fault and no retry is needed. The words
+// are named here because a page that a shrink revoked is restored before mm.
 class FutexMmHold final
 {
 public:
     explicit FutexMmHold(sched::ProcessControlBlock& process)
-        : hold_(process.resources().mm)
     {
+        hold_.emplace(process.resources().mm);
+    }
+
+    FutexMmHold(sched::ProcessControlBlock& process, uptr word)
+    {
+        hold_restored(hold_, process.resources(), {{word, sizeof(u32)}});
+    }
+
+    FutexMmHold(sched::ProcessControlBlock& process, uptr first, uptr second)
+    {
+        hold_restored(hold_, process.resources(), {{first, sizeof(u32)}, {second, sizeof(u32)}});
     }
 
 private:
-    sched::AddressSpaceGate::Hold hold_;
+    std::optional<sched::AddressSpaceGate::Hold> hold_;
 };
 } // namespace
 
@@ -521,7 +531,7 @@ struct RobustUserAccess
         }
         // The resolved pointer is used under the owner's mm (spec 4.11): a
         // sibling's copy-on-write fault or munmap runs without the kernel lock.
-        const FutexMmHold hold{process};
+        const FutexMmHold hold{process, pointer};
         return futex_word_load(FutexUserWords{process.resources().native_space}, pointer, big_endian);
     }
 
@@ -532,7 +542,7 @@ struct RobustUserAccess
         {
             return Status::fault("robust owner word is not writable and aligned");
         }
-        const FutexMmHold hold{process};
+        const FutexMmHold hold{process, pointer};
         return futex_word_compare_exchange(
             FutexUserWords{process.resources().native_space},
             pointer,
@@ -594,7 +604,7 @@ void clear_child_tid(Kernel& kernel, sched::ProcessControlBlock& process, sched:
         // wake below resolves the key itself, outside it.
         if (address % sizeof(u32) == 0)
         {
-            const FutexMmHold hold{process};
+            const FutexMmHold hold{process, address};
             static_cast<void>(futex_word_store(FutexUserWords{space}, address, 0, RobustUserAccess::big_endian));
         }
         else
@@ -790,7 +800,7 @@ i64 futex_wake_operation(Kernel& kernel, sched::ProcessId pid, const FutexWakeOp
         return -14;
     }
     const auto operation = lu::FutexWakeOperation::decode(request.encoded_operation);
-    const FutexMmHold mm{*process};
+    const FutexMmHold mm{*process, request.first_address, request.second_address};
     const auto first = resolve_futex_key(*process, request.first_address, request.domain);
     if (!first)
     {
@@ -849,6 +859,9 @@ i64 futex_wake_operation(Kernel& kernel, sched::ProcessId pid, const FutexWakeOp
     return result;
 }
 
+#ifdef OK_FUTEX_REQUEUE_MODEL
+sched::WaitTicket requeue_expiry{};
+#endif
 i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueRequest& request)
 {
     if (!runtime_failure)
@@ -892,7 +905,7 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
     {
         return -22;
     }
-    const FutexMmHold mm{*process};
+    const FutexMmHold mm{*process, request.source_address, request.destination_address};
     const auto source = resolve_futex_key(*process, request.source_address, request.domain, FutexKeyAccess::read);
     if (!source)
     {
@@ -916,10 +929,9 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
     }
     const auto from = futex_bucket_of(source.value()), to = futex_bucket_of(destination.value());
     const bool same_key = same_futex_key(source.value(), destination.value());
-    // The pending waits chosen in queue order: the first `wakes` are woken,
-    // the next `transfers` move to the destination.
+    // Keep replacements in queue order. A deadline can win after preflight.
     std::array<FutexWait*, futex_waits.size()> chosen{};
-    usize wakes = 0, transfers = 0, woken = 0;
+    usize candidates = 0, woken = 0, moved = 0;
     u32 kicks = 0;
     {
         const FutexBucketTable::PairGuard pair{futex_buckets, from, to};
@@ -940,8 +952,7 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
         for (auto* wait = futex_buckets[from].head; wait != nullptr;)
         {
             auto* next = wait->bucket_next;
-            if ((wakes == request.wake_limit && transfers == request.requeue_limit)
-                || wakes + transfers == chosen.size())
+            if (candidates == chosen.size())
             {
                 break;
             }
@@ -953,23 +964,32 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
                 {
                     futex_buckets.unlink(from, *wait);
                 }
-                else if (wakes < request.wake_limit)
-                {
-                    chosen[wakes++] = wait;
-                }
                 else
                 {
-                    chosen[wakes + transfers++] = wait;
+                    chosen[candidates++] = wait;
                 }
             }
             wait = next;
         }
+        const usize wakes = candidates < request.wake_limit ? candidates : request.wake_limit;
+        const usize transfers = candidates - wakes < request.requeue_limit ? candidates - wakes : request.requeue_limit;
         if (!same_key && !futex_buckets.sequences_left(to, transfers))
         {
             return error(Status::overflow("futex queue sequence exhausted"));
         }
         // Every fallible new pin precedes the wakes and the moves; each one
         // has a discoverable waiter owner before the next fallible operation.
+        const auto release_pin = [](FutexWait& wait)
+        {
+            if (auto status = page_pool.unpin(wait.pending_transfer_frame); !status)
+            {
+                stop_futex_runtime(status);
+                return false;
+            }
+            wait.pending_transfer_pin_owned = false;
+            wait.pending_transfer_frame = {};
+            return true;
+        };
         for (usize index = wakes; index < wakes + transfers; ++index)
         {
             auto& wait = *chosen[index];
@@ -983,57 +1003,89 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
                 for (usize undo = wakes; undo < index; ++undo)
                 {
                     auto& pinned = *chosen[undo];
-                    if (!pinned.pending_transfer_pin_owned)
+                    if (pinned.pending_transfer_pin_owned && !release_pin(pinned))
                     {
-                        continue;
-                    }
-                    if (auto failure = page_pool.unpin(pinned.pending_transfer_frame); !failure)
-                    {
-                        stop_futex_runtime(failure);
                         return -5;
                     }
-                    pinned.pending_transfer_pin_owned = false;
-                    pinned.pending_transfer_frame = {};
                 }
                 return error(status);
             }
             wait.pending_transfer_frame = destination.value().frame;
             wait.pending_transfer_pin_owned = true;
         }
-        for (usize index = 0; index < wakes; ++index)
+#ifdef OK_FUTEX_REQUEUE_MODEL
+        if (requeue_expiry.generation)
         {
-            if (wake_listed(kernel, from, *chosen[index], kicks))
-            {
-                ++woken;
-            }
+            static_cast<void>(
+                kernel.scheduler().complete_wait(std::exchange(requeue_expiry, {}), sched::WaitCompletion::timeout)
+            );
         }
-        for (usize index = wakes; index < wakes + transfers; ++index)
+#endif
+        // Keep completed records listed until their spare pins have been
+        // reassigned or released. Owner unlink takes the same bucket.
+        usize index = 0, spare = wakes;
+        for (; index < candidates && woken < wakes; ++index)
+        {
+            woken += kernel.scheduler().complete_wait(
+                chosen[index]->ticket,
+                sched::WaitCompletion::ready,
+                sched::WakeSource::thread,
+                kicks
+            );
+        }
+        for (; index < candidates && moved < transfers; ++index)
         {
             auto& wait = *chosen[index];
             const bool reuse = wait.pin_owned && destination.value().shared
                                && same_futex_frame(wait.key.frame, destination.value().frame);
-            if (wait.pin_owned && !reuse)
+            // A replacement beyond the prepared range takes the pin of a
+            // skipped waiter on the same key.
+            auto* pin = &wait;
+            if (destination.value().shared && !reuse && !wait.pending_transfer_pin_owned)
             {
-                if (auto status = page_pool.unpin(wait.key.frame); !status)
+                while (spare < wakes + transfers && (!chosen[spare] || !chosen[spare]->pending_transfer_pin_owned))
                 {
-                    stop_futex_runtime(status);
-                    transfers = 0;
+                    ++spare;
+                }
+                if (spare == wakes + transfers)
+                {
+                    stop_futex_runtime(Status::fault("futex requeue lost prepared pin"));
                     break;
                 }
-                wait.pin_owned = false;
+                pin = chosen[spare];
             }
-            wait.key = destination.value();
-            if (!reuse)
+            Status result{};
+            if (!kernel.scheduler().move_pending_wait(
+                    wait.ticket,
+                    [&]
+                    {
+                        if (wait.pin_owned && !reuse)
+                        {
+                            result = page_pool.unpin(wait.key.frame);
+                            if (!result)
+                            {
+                                return;
+                            }
+                        }
+                        pin->pending_transfer_pin_owned = false;
+                        pin->pending_transfer_frame = {};
+                        wait.key = destination.value();
+                        wait.pin_owned = wait.key.shared;
+                        if (!same_key)
+                        {
+                            futex_buckets.move(from, to, wait);
+                        }
+                    }
+                ))
             {
-                wait.pin_owned = wait.pending_transfer_pin_owned;
-                wait.pending_transfer_pin_owned = false;
-                wait.pending_transfer_frame = {};
+                continue;
             }
-            // A requeue onto its own key keeps the wait's place and number.
-            if (!same_key)
+            if (!result)
             {
-                futex_buckets.move(from, to, wait);
+                stop_futex_runtime(result);
+                break;
             }
+            ++moved;
 #if defined(OK_ENABLE_TEST_POINTS) && defined(OK_PRIVATE_SIGNAL_DELIVERY_FIXTURE)
             emit("OK_NATIVE_FUTEX_REQUEUE_TRANSFER pid=");
             emit_number(wait.pid);
@@ -1053,6 +1105,23 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
             emit_number(wait.key.shared);
             emit("\n");
 #endif
+            chosen[index] = nullptr;
+        }
+        for (usize done = 0; done < candidates; ++done)
+        {
+            auto* wait = chosen[done];
+            if (!wait)
+            {
+                continue;
+            }
+            if (wait->pending_transfer_pin_owned && runtime_failure)
+            {
+                static_cast<void>(release_pin(*wait));
+            }
+            if (done < index)
+            {
+                futex_buckets.unlink(from, *wait);
+            }
         }
     }
     kernel.scheduler().notify_cpus(kicks);
@@ -1060,7 +1129,7 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
     {
         return -5;
     }
-    return static_cast<i64>(woken + transfers);
+    return static_cast<i64>(woken + moved);
 }
 
 namespace
@@ -1316,7 +1385,7 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
     if (outcome == FutexQueueAttempt::needs_resolve)
     {
         uaccess::detail::count(&smp::EvidenceCpu::uaccess_held);
-        const FutexMmHold mm{*process};
+        const FutexMmHold mm{*process, request.address};
         outcome = attempt();
         if (outcome == FutexQueueAttempt::needs_resolve)
         {
@@ -1356,7 +1425,7 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
         }
     }
     emit_futex_arm(wait, current->native_frame.pc);
-    emit_shared_futex_arm(wait);
+    emit_shared_futex_arm(wait, key.value());
     complete = false;
     return 0;
 }

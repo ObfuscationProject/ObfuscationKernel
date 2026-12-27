@@ -480,6 +480,7 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
         return result;
     }
     linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, open};
+    auto* const caller = scheduler.current_thread();
     Slice slice{scheduler, request};
     bool blocked{};
     const auto transfer = [&]() -> i64
@@ -539,7 +540,7 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
         return 0;
     }
     release(scheduler, request);
-    if (blocked && scheduler.wait_snapshot(process, *scheduler.current_thread()).state == sched::ProcessState::blocked)
+    if (blocked && caller && scheduler.wait_snapshot(process, *caller).active)
     {
         complete = false;
     }

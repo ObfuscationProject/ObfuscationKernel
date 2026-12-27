@@ -475,7 +475,13 @@ void image_transaction(Kernel& kernel, Provider& provider, unsigned mode)
     const auto leader_ticket = native::vfs_continuations.ticket(leader_handle);
     const auto peer_ticket = native::vfs_continuations.ticket(peer_handle);
     native::VfsImageRetirement plan;
+    const auto holds = smp::lock_stat_total(smp::LockStat::task, false);
     require(plan.prepare(kernel.scheduler(), f.process()).ok());
+    if constexpr (smp::lock_debug_enabled)
+    {
+        // Both VFS waits need a task-locked snapshot, even after readiness.
+        require(smp::lock_stat_total(smp::LockStat::task, false) >= holds + 2);
+    }
     require(!plan.prepare(kernel.scheduler(), f.process()));
     require(plan.consume(kernel.scheduler(), f.process()).code() == StatusCode::fault);
     const auto before = native::entry_stacks.accounting();
@@ -571,7 +577,9 @@ void image_transaction(Kernel& kernel, Provider& provider, unsigned mode)
         require(plan.consume(kernel.scheduler(), f.process()).code() == StatusCode::fault);
         native::ExecRetirement retirement{f.process(), f.pid};
         retirement.consume(kernel, f.process());
-        native::Image image{};
+        auto reservation = native::ImageRetirementReservation::reserve();
+        require(reservation.ok());
+        native::Image image{std::move(reservation.value())};
         image.personality = sched::UserPersonality::linux;
         image.space = f.process().resources().native_space;
         ++image.space.generation;

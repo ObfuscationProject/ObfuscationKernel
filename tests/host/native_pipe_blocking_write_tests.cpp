@@ -323,6 +323,59 @@ void allocation_failure(Kernel& kernel, bool vector, bool progress)
     retire(kernel, g);
 }
 
+void unix_send(Kernel& kernel)
+{
+    auto g = create(kernel);
+    auto& process = *kernel.scheduler().find(g.pid);
+    const auto pair = kernel.scheduler().create_unix_socketpair(process.resources());
+    CHECK(pair);
+    g.fds = pair.value();
+    frame(kernel, g, false, sched::pipe_capacity + 7);
+    auto& thread = *kernel.scheduler().find_thread(g.pid, g.writer);
+    thread.native_frame.registers[14] = 44; // sendto
+    step(kernel);
+    const auto wait = snapshot(g);
+    const auto origin = native::syscall_origins.identity(process, thread);
+    expect(
+        native::syscall_origins
+            .validate_bound(origin, thread.native_frame, native::pipe_write_origin_binding(object(g), wait))
+    );
+    drain(kernel, g, sched::pipe_capacity, 0);
+    step(kernel);
+    complete(kernel, g, sched::pipe_capacity + 7);
+    drain(kernel, g, 7, sched::pipe_capacity);
+    retire(kernel, g);
+}
+
+void lost_authority(Kernel& kernel, bool vector, bool replace_ticket)
+{
+    auto g = create(kernel);
+    frame(kernel, g, vector, sched::pipe_capacity + 5);
+    step(kernel);
+    auto* thread = kernel.scheduler().find_thread(g.pid, g.writer);
+    drain(kernel, g, sched::pipe_capacity, 0);
+    if (replace_ticket)
+    {
+        CHECK(kernel.scheduler().activate_thread(g.pid, g.writer));
+        const auto replacement = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::deadline, 1);
+        CHECK(replacement);
+        native::prune_pipe_writes(kernel);
+        CHECK(thread->wait_registration.pending(replacement.value()));
+        CHECK(kernel.scheduler().complete_wait(replacement.value(), sched::WaitCompletion::ready));
+        leader(kernel, g);
+    }
+    else
+    {
+        native::syscall_origins.revoke(*thread);
+    }
+    step(kernel);
+    complete(kernel, g, sched::pipe_capacity);
+    const auto* process = kernel.scheduler().find(g.pid);
+    const auto id = process->fd_table().entry(g.fds[1])->description;
+    expect(!kernel.scheduler().pipe_readiness(kernel.scheduler().open_description(id)->pipe).value().buffered);
+    retire(kernel, g);
+}
+
 void cancellation_replacement(Kernel& kernel, bool vector, bool progress)
 {
     auto g = create(kernel);
@@ -388,7 +441,9 @@ void stale_admission(Kernel& kernel, bool vector, bool progress, bool cancelled,
     const auto frame_before = t->native_frame;
     CHECK(kernel.scheduler().activate_thread(g.pid, g.writer));
     bool done = true;
-    expect(native::resume_pipe_write(kernel, *p, old, done) == -125 && !done);
+    const bool partial = progress && mutation == 2;
+    const auto resumed = native::resume_pipe_write(kernel, *p, old, done);
+    expect(done == partial && resumed == (partial ? static_cast<i64>(wait.committed) : -125));
     expect(native::SyscallOrigins::same_frame(frame_before, t->native_frame) && t->syscall_pending);
     expect(!object(g).pool && !native::pipe_write_objects.resolve(old));
     auto ready = kernel.scheduler().pipe_readiness(wait.pipe);
@@ -678,9 +733,12 @@ int main()
     static Kernel kernel;
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
+    unix_send(kernel);
     for (bool vector : {false, true})
     {
         full_request(kernel, vector);
+        lost_authority(kernel, vector, false);
+        lost_authority(kernel, vector, true);
         final_suffix(kernel, vector);
         for (unsigned mode = 0; mode < 5; ++mode)
         {

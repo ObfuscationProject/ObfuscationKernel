@@ -74,7 +74,8 @@ An unnamed client with SO_PASSCRED gets such a name on connect.
 Listen, connect and socketpair snapshot the kernel PID and effective UID
 and GID. SO_PEERCRED returns three target-endian 32-bit fields, or
 `(0, -1, -1)` without a peer. SO_TYPE and SO_ERROR report stream type and
-zero pending error. SO_SNDBUF and SO_RCVBUF store doubled, clamped buffer
+zero pending error. SO_DOMAIN returns AF_UNIX and SO_PROTOCOL returns zero.
+SO_SNDBUF and SO_RCVBUF store doubled, clamped buffer
 requests per open description. The transport still has a 4096-byte ring per
 direction. SO_PASSCRED causes recvmsg to put SCM_CREDENTIALS before SCM_RIGHTS.
 The kernel tracks up to 16 consecutive runs of sender PID and real UID/GID
@@ -102,28 +103,40 @@ operation to the replacement description.
 
 On a socket with `O_NONBLOCK`, an accept without a queued connection and a
 connect to a full queue return would-block. Otherwise they wait. The accepting
-thread parks on the listener's read channel. The connecting one parks on the
-listener's own channel (`unix_connect_wait_key`), which an accept that commits
-and the closing listener wake; a connect whose listener closed is refused. A
-wake runs the call again from its start, so of several waiters one succeeds and
-the others wait on. Two threads that accept at once no longer give one of them
-`EBUSY`: it waits for the other's outcome.
+thread parks on the listener's read channel. A connector watches both the
+listener and the client by description (`unix_connect_wait_key`). A committed
+accept, listener close or backlog increase that makes room wakes the listener
+channel. A parked connect keeps the client's descriptor number, open
+description and installation token. Before redispatch, a closed or replaced
+descriptor returns `EBADF`, even if a sibling reinstalled the same description.
+Connecting a shared client wakes its channel. A caller waiting on another
+full listener with the original descriptor retries and gets `EISCONN`.
+Each full-backlog attempt returns its own key, even when callers share a
+client description. If the retry selects another listener, the caller cancels
+the old ticket and resumes on its CPU before linking on the new channel.
+A closed listener refuses the connect. A wake retries the call, so one
+waiter succeeds and the others wait on. If two threads accept at once,
+the second waits for the first to finish.
 
 A signal ends the wait with `EINTR`, or restarts the call when its handler has
 `SA_RESTART`, as for a pipe read. The same holds for a waiting `sendto` and
-`recvfrom`. The wait has no timeout: `SO_SNDTIMEO` and `SO_RCVTIMEO` are
-unsupported on these sockets.
+`recvfrom`. Plain connected stream transfers use the pipe continuations.
+Pathname calls that park for redispatch bind the original channel and ticket
+together, even when readiness wins before binding. The wait has no timeout.
+`SO_SNDTIMEO` and `SO_RCVTIMEO` are unsupported on these sockets.
 
-Datagrams, seqpacket, persistent socket creation, explicit user-supplied
-SCM_CREDENTIALS and legacy pathname socketcall are unsupported.
+Datagrams, seqpacket, persistent socket creation and explicit user-supplied
+SCM_CREDENTIALS are unsupported. Legacy socketcall selector 15 accepts
+getsockopt on Unix sockets. Legacy pathname operations remain unsupported.
 
 The hosted VFS, scheduler and syscall suites exercise real implementation state,
 including all ten target-endian codec profiles. The Debug kernel test point is an
 ownership model. These tests do not prove native traps, address-space isolation,
 hardware, SMP, shutdown or power-loss behavior.
-`scripts/test_unix_pathname_models.py` builds and runs them. The waits, their
-signals and the race of several clients and acceptors on several CPUs are guest
-tests: ObfuscationOS `scripts/test_unix_waits.py`.
+`scripts/test_unix_pathname_models.py` builds and runs them. The hosted module-file signal
+and blocking pipe write tests also exercise UNIX stream binding and restart.
+ObfuscationOS `scripts/test_unix_waits.py` tests waits, signals and competing
+clients and acceptors on several guest CPUs.
 
 The separate native and static-musl probes fork before creating sockets; the
 client execs a new image before creating its endpoint. They check actual peer

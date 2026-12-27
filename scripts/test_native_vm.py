@@ -50,7 +50,7 @@ def main():
             ], check=True)
             runs = [subprocess.run([str(output), *extra], env=environment, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True)
-                    for extra in ([], ["--modeled-qualified-pool"])]
+                    for extra in ([], ["--modeled-qualified-pool"], ["--large-revocation"])]
             return runs
 
         variants = (("native-vm", ["-DOK_NATIVE_COW_FORK"]), ("native-vm-eager", []))

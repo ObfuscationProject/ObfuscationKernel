@@ -111,13 +111,13 @@ Target target_of(Kernel& kernel, sched::ProcessControlBlock& process, uptr fd)
 template <typename T>
 bool load(const hw::AddressSpace& space, uptr address, T& value)
 {
-    return static_cast<bool>(hw::copy_from_user(space, &value, address, sizeof(value)));
+    return static_cast<bool>(uaccess::copy_from_user(space, &value, address, sizeof(value)));
 }
 
 template <typename T>
-bool store(const hw::AddressSpace& space, uptr address, const T& value)
+bool store_display(const hw::AddressSpace& space, uptr address, const T& value)
 {
-    return static_cast<bool>(hw::copy_to_user(space, address, &value, sizeof(value)));
+    return static_cast<bool>(uaccess::copy_to_user(space, address, &value, sizeof(value)));
 }
 
 i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr request, uptr argument)
@@ -150,7 +150,7 @@ i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr reque
         return error(generation.status());
     }
     lease.generation = generation.value();
-    if (!store(space, argument, lease))
+    if (!store_display(space, argument, lease))
     {
         static_cast<void>(seat.release(process.pid()));
         return -OK_EFAULT;
@@ -188,7 +188,7 @@ i64 display_control(
             {
                 return -OK_EINVAL;
             }
-            return store(space, argument, info.value()) ? 0 : -OK_EFAULT;
+            return store_display(space, argument, info.value()) ? 0 : -OK_EFAULT;
         }
         case OK_DISPLAY_IOC_CREATE_BUFFER:
         {
@@ -218,7 +218,7 @@ i64 display_control(
             buffer.pitch = record.pitch;
             buffer.length = record.length;
             buffer.offset = display::Seat::offset_of(record.handle);
-            if (!store(space, argument, buffer))
+            if (!store_display(space, argument, buffer))
             {
                 static_cast<void>(seat.destroy_buffer(pid, display, record.handle, release_storage));
                 return -OK_EFAULT;
@@ -262,7 +262,7 @@ i64 display_control(
                 return error(result.status());
             }
             present.sequence = result.value().sequence;
-            if (!store(space, argument, present))
+            if (!store_display(space, argument, present))
             {
                 return -OK_EFAULT;
             }
@@ -310,7 +310,7 @@ i64 display_control(
                 wait.sequence = current + 1;
             }
             wait.timestamp_ns = seat.deadline_of(display, wait.sequence);
-            if (!store(space, argument, wait))
+            if (!store_display(space, argument, wait))
             {
                 return -OK_EFAULT;
             }
@@ -530,7 +530,7 @@ bool display_ioctl(
                 }
                 else
                 {
-                    result = store(space, a[2], axis.value()) ? 0 : -OK_EFAULT;
+                    result = store_display(space, a[2], axis.value()) ? 0 : -OK_EFAULT;
                 }
                 return true;
             }
@@ -555,7 +555,7 @@ bool display_ioctl(
             }
             else
             {
-                result = store(space, a[2], info.value()) ? 0 : -OK_EFAULT;
+                result = store_display(space, a[2], info.value()) ? 0 : -OK_EFAULT;
             }
             return true;
         }
@@ -627,7 +627,12 @@ bool display_read(
             {
                 return error(count.status());
             }
-            if (!hw::copy_to_user(space, a[1] + copied * sizeof(Event), chunk.data(), count.value() * sizeof(Event)))
+            if (!uaccess::copy_to_user(
+                    space,
+                    a[1] + copied * sizeof(Event),
+                    chunk.data(),
+                    count.value() * sizeof(Event)
+                ))
             {
                 return i64{-OK_EFAULT};
             }

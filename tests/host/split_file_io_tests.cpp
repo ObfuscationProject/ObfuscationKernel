@@ -380,6 +380,7 @@ void exercise(Kernel& kernel)
     CHECK(
         scheduler.observe_wait(process, second, range.ticket, range.reason, range.key) == sched::WaitCompletion::ready
     );
+    CHECK(!native::private_signal_admit_blocked(kernel, process, second));
     auto wrong = range;
     ++wrong.key;
     CHECK(!native::private_signal_admit_blocked(kernel, process, second, wrong));
@@ -469,13 +470,12 @@ void scheduled_writers(Kernel& kernel)
     release(kernel, pid);
 }
 
-void path_truncation(Kernel& kernel)
+void path_truncation(Kernel& kernel, const char* path, i64 expected)
 {
     auto& s = kernel.scheduler();
     const auto pid = create(kernel);
     auto& p = *s.find(pid);
     auto& t = *s.find_thread(pid, peer(kernel, pid));
-    const auto path = "/truncate-sliced";
     std::strcpy(reinterpret_cast<char*>(user(info_address)), path);
     for (auto operation : {N::truncate, N::open, N::creat, N::openat})
     {
@@ -515,7 +515,8 @@ void path_truncation(Kernel& kernel)
         CHECK(fresh && kernel.posix().write(fresh.value(), {user(input), 7}));
         complete = true;
         CHECK(
-            io::resume(kernel, p, p.leader(), io::requests[p.thread_index(p.leader())], complete) == page && complete
+            io::resume(kernel, p, p.leader(), io::requests[p.thread_index(p.leader())], complete) == expected
+            && complete
         );
         activate(kernel, pid, t.tid);
         s.settle_wait_links(0);
@@ -639,9 +640,10 @@ void masked_writer(Kernel& kernel)
     {
         parked,
         before_park,
+        peer_masks,
         timer
     };
-    for (const auto delivery : {Delivery::parked, Delivery::before_park, Delivery::timer})
+    for (const auto delivery : {Delivery::parked, Delivery::before_park, Delivery::peer_masks, Delivery::timer})
     {
         File file;
         auto& s = kernel.scheduler();
@@ -649,7 +651,7 @@ void masked_writer(Kernel& kernel)
         auto& p = *s.find(pid);
         auto& a = p.leader();
         auto& b = *s.find_thread(pid, peer(kernel, pid));
-        a.native_signal_mask.set(15);
+        a.native_signal_mask.set(15, delivery != Delivery::peer_masks);
         const auto id = s.allocate_description({.writable = true, .node = &file});
         CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
         const auto write = [&](auto& thread)
@@ -682,6 +684,12 @@ void masked_writer(Kernel& kernel)
         else
         {
             CHECK(native::private_generate_signal(kernel, p, {{15, 0, 1, 0}}) == native::JobSignalOutcome::accepted);
+        }
+        if (delivery == Delivery::peer_masks)
+        {
+            CHECK(!s.exit_pending(pid));
+            a.native_signal_mask.set(15);
+            native::private_jobctl_settle(kernel);
         }
         if (delivery == Delivery::before_park)
         {
@@ -1300,7 +1308,9 @@ int main(int argc, char** argv)
     scheduled_writers(kernel);
     exercise(kernel);
     partial_exit(kernel);
-    path_truncation(kernel);
+    path_truncation(kernel, "/truncate-sliced", page);
+    CHECK(native::start_boot_services(kernel) && kernel.vfs().shm_mounted());
+    path_truncation(kernel, "/dev/shm/truncate-sliced", 2 * page);
     signals_and_stop(kernel);
     masked_writer(kernel);
     fork_and_count(kernel);
