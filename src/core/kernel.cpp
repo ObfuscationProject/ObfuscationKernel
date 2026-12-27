@@ -2445,6 +2445,10 @@ Status Kernel::shutdown_preflight_producers(bool revalidating)
     }
     // The extension inspects link state that the unlocked poller can change.
     const net::ServiceScope net_service;
+    if (auto status = native_module_loader().shutdown_preflight(revalidating); !status)
+    {
+        return status;
+    }
     auto* active = extension();
     if (!active)
     {
@@ -2538,6 +2542,10 @@ Status Kernel::shutdown_stop_producers()
         {
             return status;
         }
+    }
+    if (auto status = native_module_loader().shutdown_stop(); !status)
+    {
+        return status;
     }
     if (auto status = close_debug_gui(); !status)
     {

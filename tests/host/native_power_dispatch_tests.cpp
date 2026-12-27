@@ -6,10 +6,35 @@
 #define OK_ENABLE_TEST_POINTS 1
 #include "native_clock_model.hpp"
 #include "native_power_backend_model.hpp"
+#include "ok/core/module_loader.hpp"
 #include "ok/core/shutdown_storage.hpp"
 
 #include <csetjmp>
 #include <string_view>
+
+namespace ok
+{
+// Populate the real loader without executing an ELF image.
+struct HostedModuleInventory
+{
+    static void seed(NativeModuleLoader& loader, ModuleShutdown callback)
+    {
+        auto& entry = loader.modules_[0];
+        entry.state = NativeModuleState::initializing;
+        entry.generation = 1;
+        NativeModuleContext context{0, 1};
+        if (callback)
+        {
+            CHECK(loader.register_shutdown(context, callback));
+            CHECK(!loader.register_shutdown(context, callback));
+        }
+        entry.state = NativeModuleState::live;
+        static int device;
+        CHECK(loader.publish_device(context, ModuleDeviceClass::input, "keyboard", "model", &device));
+        CHECK(loader.acquire_device(ModuleDeviceClass::input, "keyboard", "model"));
+    }
+};
+} // namespace ok
 
 namespace
 {
@@ -1119,6 +1144,45 @@ int main(int argc, char** argv)
     else if (mode == "preflight")
     {
         preflight(kernel);
+    }
+    else if (mode.starts_with("module-"))
+    {
+        auto& loader = native_module_loader();
+        static usize probes{}, checks{}, stops{};
+        static bool fail{};
+        fail = mode == "module-failure";
+        const auto hook = +[](ModuleShutdownPhase phase) -> Status
+        {
+            if (phase == ModuleShutdownPhase::capability)
+            {
+                ++probes;
+                return {};
+            }
+            if (phase == ModuleShutdownPhase::preflight)
+            {
+                ++checks;
+                return {};
+            }
+            ++stops;
+            CHECK(!storage_seals && !interrupt::platform_irqs_started());
+            return fail ? Status::fault("reset failed") : Status{};
+        };
+        HostedModuleInventory::seed(loader, mode == "module-unknown" ? nullptr : hook);
+        CHECK(!loader.shutdown_stop());
+        if (mode == "module-unknown")
+        {
+            CHECK(prepare(kernel) < 0);
+            unchanged(kernel, 0);
+        }
+        else
+        {
+            CHECK(prepare(kernel) == 1 && commit(kernel) == 0);
+            CHECK(probes == 1 && !checks && !stops);
+            advance(kernel);
+            CHECK(checks == 1 && stops == 1 && !loader.shutdown_stop());
+            CHECK(!loader.acquire_device(ModuleDeviceClass::input, "keyboard", "model"));
+            CHECK(boundary_status.ok() != fail && storage_seals == (!fail ? 1u : 0u));
+        }
     }
     else if (mode == "pending")
     {

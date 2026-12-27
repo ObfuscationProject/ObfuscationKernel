@@ -127,6 +127,10 @@ public:
     // Kernel exports first, then live modules' exports.
     [[nodiscard]] Result<uptr> resolve(std::string_view symbol) const;
 
+    Status register_shutdown(const NativeModuleContext& context, ModuleShutdown callback);
+    Status shutdown_preflight(bool final);
+    Status shutdown_stop();
+
     Status publish_device(
         const NativeModuleContext& context,
         ModuleDeviceClass device_class,
@@ -170,6 +174,9 @@ public:
     [[nodiscard]] Result<usize> memory_slot(const NativeModuleContext& context) const;
 
 private:
+#ifndef OK_KERNEL_FREESTANDING
+    friend struct HostedModuleInventory;
+#endif
     struct Record
     {
         NativeModuleState state{NativeModuleState::empty};
@@ -182,6 +189,7 @@ private:
         usize bytes{0};
         NativeModuleEntry init{nullptr};
         NativeModuleEntry exit{nullptr};
+        ModuleShutdown shutdown{};
         uptr exports{0};
         usize export_count{0};
         std::array<u32, 4> fini_offsets{};
@@ -228,6 +236,7 @@ private:
     std::array<Record, max_native_modules> modules_{};
     std::array<Device, max_native_module_devices> devices_{};
     u32 next_generation_{1};
+    bool checking_{}, sealed_{}, stopping_{};
 };
 
 // The kernel's loader instance.

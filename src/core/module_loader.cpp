@@ -747,6 +747,10 @@ Status NativeModuleLoader::discard(Record& entry, usize slot, bool run_fini)
 Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> image)
 {
     smp::check_bkl("module.load");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     if (frames_ == nullptr)
     {
         return Status::not_initialized("native module loader has no frame allocator");
@@ -816,6 +820,10 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
 Status NativeModuleLoader::unload(std::string_view name)
 {
     smp::check_bkl("module.unload");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     auto* entry = find(name);
     if (entry == nullptr)
     {
@@ -864,6 +872,69 @@ Status NativeModuleLoader::unload(std::string_view name)
     return discard(*entry, slot, true);
 }
 
+Status NativeModuleLoader::register_shutdown(const NativeModuleContext& context, ModuleShutdown callback)
+{
+    auto* entry = record(context);
+    if (!entry || entry->state != NativeModuleState::initializing || !callback || entry->shutdown)
+    {
+        return Status::denied("shutdown registration requires a fresh module init");
+    }
+    entry->shutdown = callback;
+    return {};
+}
+
+Status NativeModuleLoader::shutdown_preflight(bool final)
+{
+    if (checking_ || sealed_)
+    {
+        return Status::busy("native module inventory is closed");
+    }
+    checking_ = true;
+    arch::synchronize_published_code();
+    Status result{};
+    for (const auto& entry : modules_)
+    {
+        if (entry.state == NativeModuleState::empty)
+        {
+            continue;
+        }
+        if (entry.state != NativeModuleState::live || !entry.shutdown)
+        {
+            result = Status::unsupported("unqualified native module owner");
+            break;
+        }
+        result = entry.shutdown(final ? ModuleShutdownPhase::preflight : ModuleShutdownPhase::capability);
+        if (!result)
+        {
+            break;
+        }
+    }
+    checking_ = false;
+    sealed_ = final && result.ok();
+    return result;
+}
+
+Status NativeModuleLoader::shutdown_stop()
+{
+    if (!sealed_ || stopping_)
+    {
+        return Status::denied("native module stop is not admitted");
+    }
+    stopping_ = true;
+    for (usize index = modules_.size(); index; --index)
+    {
+        const auto& entry = modules_[index - 1];
+        if (entry.state == NativeModuleState::live)
+        {
+            if (auto status = entry.shutdown(ModuleShutdownPhase::stop); !status)
+            {
+                return status;
+            }
+        }
+    }
+    return {};
+}
+
 Status NativeModuleLoader::publish_device(
     const NativeModuleContext& context,
     ModuleDeviceClass device_class,
@@ -873,6 +944,10 @@ Status NativeModuleLoader::publish_device(
 )
 {
     smp::check_bkl("module.publish_device");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     auto* owner = record(context);
     if (owner == nullptr
         || (owner->state != NativeModuleState::initializing && owner->state != NativeModuleState::live))
@@ -911,6 +986,10 @@ Status NativeModuleLoader::publish_device(
 Status NativeModuleLoader::withdraw_device(const NativeModuleContext& context, std::string_view name)
 {
     smp::check_bkl("module.withdraw_device");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     auto* owner = record(context);
     if (owner == nullptr)
     {
@@ -940,6 +1019,10 @@ Result<ModuleDeviceRef> NativeModuleLoader::acquire_device(
 )
 {
     smp::check_bkl("module.acquire_device");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     for (usize i = 0; i < devices_.size(); ++i)
     {
         auto& device = devices_[i];
@@ -968,6 +1051,10 @@ Result<ModuleDeviceRef> NativeModuleLoader::acquire_device(
 Status NativeModuleLoader::release_device(ModuleDeviceRef& reference)
 {
     smp::check_bkl("module.release_device");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     if (!reference.valid() || reference.slot >= devices_.size())
     {
         return Status::invalid_argument("device reference is invalid");
@@ -1062,6 +1149,11 @@ std::string_view native_module_state_name(NativeModuleState state)
 }
 
 // Calls modules make (exported by src/core/module_exports.cpp).
+Status native_module_register_shutdown(const NativeModuleContext& context, ModuleShutdown callback)
+{
+    return native_module_loader().register_shutdown(context, callback);
+}
+
 Status native_module_publish_device(
     const NativeModuleContext& context,
     ModuleDeviceClass device_class,

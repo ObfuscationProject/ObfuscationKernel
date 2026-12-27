@@ -83,6 +83,7 @@ namespace
                                                                     ".popsection");
 
     // Module lifecycle and device publication.
+    OK_MODULE_EXPORT(native_module_register_shutdown);
     OK_MODULE_EXPORT(native_module_publish_device);
     OK_MODULE_EXPORT(native_module_withdraw_device);
     OK_MODULE_EXPORT(native_module_log);

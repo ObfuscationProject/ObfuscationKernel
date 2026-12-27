@@ -91,6 +91,11 @@ requiring an idle RNG. The network gate protects the NIC only. Use the RNG
 request gate for any mutable entropy state. Repeat the checks and require
 idle queues in `shutdown_preflight` after the native step drain.
 
+The native loader checks every live owner separately from built-in modules.
+Its final check freezes device publication and references. After IRQ retirement
+a failed one-shot module stop blocks storage seal, including for a seat device
+whose lease has already ended. See `docs/modules/native-module-loader.md`.
+
 Kernel network work in
 flight (the link poller's pass, datagrams still queued for the NIC, TCP owners,
 a retired link) and undeclared GUI/module/driver owners refuse before
