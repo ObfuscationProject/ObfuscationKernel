@@ -2652,6 +2652,14 @@ void Service::show(Desktop* desktop)
         {
             connection->last_serial = 0;
         }
+        // Keep the release recipient, but end this pointer sequence.
+        for (auto& down : pressed_)
+        {
+            if (is_button(down.code))
+            {
+                down.desktop = 0;
+            }
+        }
         shown_ = number;
         grab_ = {};
         title_window_ = nullptr;

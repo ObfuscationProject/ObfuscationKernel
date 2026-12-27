@@ -101,6 +101,7 @@ the device that began it is lost, whatever other devices hold.
   the last one's release the pointer belongs to the window it was pressed in.
   A release always goes where its press went, even after the focus moved or the
   desktop was hidden, unless the recipient was destroyed or lost sync.
+  Switching ends the grab even on an immediate return with buttons held.
   Press serials and modifiers belong to that desktop. Focus events have no
   serial. Each code tracks the devices holding it. Only the first press and
   final release reach the window, including for pointer buttons. Pointer and
