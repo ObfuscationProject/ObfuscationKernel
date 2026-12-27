@@ -251,6 +251,9 @@ Unlink and rmdir pass the retained victim to `Node::remove_checked` outside
 the local RAM pool. Both ext4 providers and FAT compare it with the live
 entry under provider serialization before any write. A replacement restarts
 the walk as for rename. FAT creation and removal also take the name gate.
+At commit, ext4 and FAT return ENOTEMPTY if a directory has children,
+even if it grew after inspection or spans multiple listing pages.
+Mount protection still returns EBUSY.
 Providers with only name-based removal return ENOSYS through the VFS.
 For checked callers, ext4 also verifies parent write and search permission
 at commit for creation, hard links and removal where supported. Removal

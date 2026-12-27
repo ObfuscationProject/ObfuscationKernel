@@ -5627,14 +5627,14 @@ Status Ext4Node::remove_active(
     }
     if (directory)
     {
-        auto listing = victim->list_active(DirectoryReadIntent::inspection);
+        auto listing = victim->list_active(DirectoryReadIntent::inspection, 0, true);
         if (!listing)
         {
             return listing.status();
         }
         if (listing.value().count)
         {
-            return Status::busy("directory not empty");
+            return Status::not_empty("directory not empty");
         }
     }
     const auto links = r16(data.value().data() + 26);

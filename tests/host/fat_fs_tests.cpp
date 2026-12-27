@@ -284,6 +284,12 @@ int main(int argc, char** argv)
         CHECK(vfs.create("/media", fs::NodeType::directory));
         CHECK(vfs.create("/other", fs::NodeType::directory));
         CHECK(vfs.mount_borrowed("/media", *root));
+        auto* folder = root->lookup("Folder");
+        CHECK(folder && folder->create("child", fs::NodeType::regular));
+        const auto writes = disk.writes;
+        fs::RemovalCheck check{*folder};
+        CHECK(root->remove_checked("F0000001.DAT", true, {}, &check).code() == StatusCode::not_empty);
+        CHECK(!check.changed && disk.writes == writes && folder->lookup("child"));
         auto first = vfs.mount_ram_owned("/media/Folder");
         CHECK(first && first.value().id() == 2);
         for (auto path : {"/media/folder", "/media/F0000001.DAT"})

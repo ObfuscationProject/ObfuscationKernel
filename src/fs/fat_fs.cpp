@@ -2002,7 +2002,7 @@ Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_dir
         {
             if (nodes_[i].live_ && nodes_[i].parent_ == found.value())
             {
-                return Status::busy("FAT directory not empty");
+                return Status::not_empty("FAT directory not empty");
             }
         }
     }

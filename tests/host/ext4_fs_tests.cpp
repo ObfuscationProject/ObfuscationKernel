@@ -405,7 +405,7 @@ int main(int argc, char** argv)
     auto* sub = dir->lookup("sub");
     CHECK(sub);
     CHECK(sub->create("child", fs::NodeType::regular));
-    CHECK(!dir->remove("sub", true));
+    CHECK(dir->remove("sub", true).code() == StatusCode::not_empty);
     CHECK(sub->remove("child", false));
     CHECK(dir->remove("sub", true));
     for (int i = 0; i < 150; ++i)
@@ -450,6 +450,7 @@ int main(int argc, char** argv)
                 inodes[d * per_directory + f] = created.value()->query_metadata().value().attributes.inode;
                 CHECK(created.value()->release());
             }
+            CHECK(held->remove(name, true).code() == StatusCode::not_empty);
             CHECK(sub.value()->release());
         }
         for (int d = 0; d < directories; ++d)
