@@ -154,6 +154,10 @@ enum class Number : u64
     mount_info = 1034,
     pty_pair = 1035,
     child_events = 1036,
+    job_create = 1037,
+    job_fork = 1038,
+    job_signal = 1039,
+    job_query = 1040,
 };
 
 enum class DispatchMode : u8

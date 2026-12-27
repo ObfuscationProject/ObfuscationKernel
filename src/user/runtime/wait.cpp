@@ -351,7 +351,14 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
         return;
     }
     const bool output = (requested & (OK_POLLOUT | wait.write_normal)) != 0;
-    if (description->child_events)
+    if (description->process_job)
+    {
+        if (requested & (OK_POLLIN | wait.read_normal))
+        {
+            add_channel(channels, count, unwatched, Reason::job_empty, description->process_job);
+        }
+    }
+    else if (description->child_events)
     {
         if (requested & (OK_POLLIN | wait.read_normal))
         {
@@ -679,6 +686,13 @@ Result<posix::DescriptorReadiness> retained_description_readiness(
     if (!description)
     {
         return posix::DescriptorReadiness{.events = posix::ReadyEvents::invalid};
+    }
+    if (description->process_job)
+    {
+        using Events = posix::ReadyEvents;
+        const bool ready =
+            (requested & Events::readable) != Events::none && !kernel.scheduler().job_status(*description).live;
+        return posix::DescriptorReadiness{.events = ready ? Events::readable : Events::none};
     }
     if (description->child_events)
     {
@@ -1858,7 +1872,7 @@ static i64 begin_readiness_wait(
             return finish(-22);
         }
     }
-    // Child, console and display checks need the kernel lock. An epoll
+    // Process-local, console and display checks need the kernel lock. An epoll
     // set can acquire any of them after this scan. Retry before pinning.
     if (smp::in_kernel_free())
     {
@@ -1868,7 +1882,7 @@ static i64 begin_readiness_wait(
             {
                 if (const auto* open = kernel.scheduler().open_description(slot->description);
                     open
-                    && (open->child_events || open->console || open->input_console
+                    && (open->process_local() || open->console || open->input_console
                         || open->desktop.kind == sched::DesktopKind::epoll
                         || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
                     && smp::request_locked_retry())

@@ -35,6 +35,11 @@ static_assert(OK_SYS_CONSOLE_FLUSH == static_cast<u64>(syscall::Number::console_
 static_assert(OK_SYS_SYNC_PERSISTENT == static_cast<u64>(syscall::Number::sync_persistent));
 static_assert(OK_NATIVE_CHILD_EVENTS_VERSION == 1 && OK_SYS_CHILD_EVENTS == 1036ULL);
 static_assert(OK_SYS_CHILD_EVENTS == static_cast<u64>(syscall::Number::child_events));
+static_assert(OK_NATIVE_PROCESS_JOBS_VERSION == 1 && sizeof(ok_job_info) == 8 && offsetof(ok_job_info, flags) == 4);
+static_assert(OK_SYS_JOB_CREATE == static_cast<u64>(syscall::Number::job_create));
+static_assert(OK_SYS_JOB_FORK == static_cast<u64>(syscall::Number::job_fork));
+static_assert(OK_SYS_JOB_SIGNAL == static_cast<u64>(syscall::Number::job_signal));
+static_assert(OK_SYS_JOB_QUERY == static_cast<u64>(syscall::Number::job_query));
 static_assert(OK_SYS_OK_DEBUG == static_cast<u64>(syscall::Number::ok_debug));
 static_assert(OK_EINVAL == syscall::linux_EINVAL);
 static_assert(OK_ENOSYS == syscall::linux_ENOSYS);

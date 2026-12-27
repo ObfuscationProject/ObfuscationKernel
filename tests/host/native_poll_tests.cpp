@@ -542,6 +542,57 @@ void child_events(Kernel& kernel)
         }
     };
 
+    {
+        const auto job = static_cast<i32>(call({OK_SYS_JOB_CREATE, {OK_JOB_KILL_ON_CLOSE}}));
+        CHECK(job >= 0);
+        const auto duplicate = posix.duplicate(job);
+        CHECK(duplicate);
+        auto controller = scheduler.pin_descriptor(owner.resources(), job, true);
+        CHECK(controller && controller->process_job);
+        const auto pair = posix.unix_socketpair(posix::o_NONBLOCK);
+        CHECK(pair);
+        const std::array<i32, 1> rights{duplicate.value()};
+        CHECK(
+            scheduler.send_unix_rights(owner.resources(), pair.value()[0], {&byte, 1}, rights).status().code()
+            == StatusCode::invalid_argument
+        );
+        CHECK(!controller->unix_queue_references && posix.close(pair.value()[0]) && posix.close(pair.value()[1]));
+        const auto saved_fds = fds;
+        fds = {{{job, OK_POLLIN, 0}, {duplicate.value(), OK_POLLIN, 0}, {job, OK_POLLOUT, 0}}};
+        poll(0, 2);
+        CHECK(fds[0].revents == OK_POLLIN && fds[1].revents == OK_POLLIN && !fds[2].revents);
+        const auto spawn = [&]
+        {
+            const auto child = scheduler.fork_process(pid, false);
+            CHECK(child && scheduler.publish_fork(pid, child.value(), &controller));
+            return child.value();
+        };
+        const auto leader = spawn();
+        const auto grandchild = fork_child(leader);
+        CHECK(scheduler.exit_process(leader, 0));
+        poll(-1, 0, true);
+        CHECK(scheduler.earliest_deadline() == ~u64{});
+        CHECK(scheduler.exit_process(grandchild, 0));
+        resume(2);
+        CHECK(fds[0].revents == OK_POLLIN && fds[1].revents == OK_POLLIN && !fds[2].revents);
+        CHECK(collect() > 0 && collect() > 0);
+        mock::exit_scheduler = &scheduler;
+        mock::exit_child = spawn();
+        poll(100, 2);
+        CHECK(!mock::exit_child && collect() > 0);
+        const auto doomed = spawn();
+        poll(-1, 0, true);
+        CHECK(scheduler.close_descriptor(owner.resources(), job) && !scheduler.job_work_pending());
+        CHECK(scheduler.close_descriptor(owner.resources(), duplicate.value()));
+        CHECK(controller.reset());
+        auto delivery = scheduler.take_job_signal();
+        CHECK(delivery && delivery->pid == doomed && delivery->signal == 9);
+        CHECK(scheduler.terminate_process(doomed, 9));
+        resume(2);
+        CHECK(collect() == static_cast<i64>(doomed));
+        fds = saved_fds;
+        std::puts("PASS job poll: empty level, adoption, pre-link exit, pinned last close");
+    }
     CHECK(collect() == -10);
     poll(0, 0);
     CHECK(!fds[0].revents && !fds[1].revents && !fds[2].revents);

@@ -4893,7 +4893,8 @@ i64 fork_process(
     sched::ProcessId pid,
     sched::ProcessControlBlock* process,
     sched::ThreadId calling_tid,
-    bool& complete
+    bool& complete,
+    const sched::PinnedDescription* control = nullptr
 );
 i64 exec_image(
     Kernel& kernel,
