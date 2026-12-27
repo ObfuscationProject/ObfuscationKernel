@@ -616,11 +616,11 @@ Result<posix::DescriptorReadiness> retained_description_readiness(Kernel& kernel
 
 namespace
 {
-u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id);
+u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id, bool& timer);
 
 // A desktop descriptor's readiness: an epoll instance by its registrations
 // (nested_epoll_events), the others by desktop.cpp.
-bool desktop_readiness(Kernel& kernel, PollWait& wait, u16 id, u16& events)
+bool desktop_readiness(Kernel& kernel, PollWait& wait, u16 id, u16& events, bool& timer)
 {
     const auto* description = kernel.scheduler().open_description(id);
     if (!description || !description->references || !description->desktop)
@@ -629,9 +629,10 @@ bool desktop_readiness(Kernel& kernel, PollWait& wait, u16 id, u16& events)
     }
     if (description->desktop.kind == sched::DesktopKind::epoll)
     {
-        events = nested_epoll_events(kernel, wait, id);
+        events = nested_epoll_events(kernel, wait, id, timer);
         return true;
     }
+    timer = description->desktop.kind == sched::DesktopKind::timerfd;
     return desktop_poll_events(kernel, wait, id, events);
 }
 } // namespace
@@ -691,6 +692,9 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
     }
     usize count = 0;
     wait.ready_sets = {};
+    static_assert(sched::max_process_fds <= 64);
+    u64 timer_reports = 0;
+    usize timers = 0;
     // EPOLLET stamps are sampled before any readiness check (edge_stamp).
     if (wait.epoll)
     {
@@ -735,7 +739,8 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
             {
                 canonical |= OK_POLLOUT;
             }
-            if (u16 desktop_events{}; desktop_readiness(kernel, wait, wait.descriptions[i], desktop_events))
+            bool timer = false;
+            if (u16 desktop_events{}; desktop_readiness(kernel, wait, wait.descriptions[i], desktop_events, timer))
             {
                 // An eventfd, timerfd or signalfd, or an epoll instance.
                 u16 result = desktop_events & (OK_POLLERR | OK_POLLHUP);
@@ -748,6 +753,11 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
                     result |= requested & (OK_POLLOUT | wait.write_normal);
                 }
                 entry.revents = static_cast<i16>(result);
+                if (timer && (result & (OK_POLLIN | wait.read_normal)))
+                {
+                    timer_reports |= u64{1} << i;
+                    ++timers;
+                }
                 if (wait.select_sets)
                 {
                     const auto bit = u64{1} << entry.fd;
@@ -925,8 +935,14 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
             {
                 wait.fds[i].revents = 0;
                 --count;
+                timers -= (timer_reports >> i) & 1;
             }
         }
+    }
+    // A simultaneous channel report still needs the ordinary wake audit.
+    if (count && count == timers)
+    {
+        wait.ready_source = sched::WakeSource::timer;
     }
     return count;
 }
@@ -937,7 +953,7 @@ namespace
 // is readable while one of its registrations would report: its
 // registrations are evaluated as an epoll_wait of their own, one level
 // deeper (Linux ep_eventpoll_poll). Past max_epoll_nesting it is not ready.
-u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id)
+u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id, bool& timer)
 {
     if (outer.nesting >= sched::max_epoll_nesting)
     {
@@ -970,6 +986,7 @@ u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id)
     }
     auto ready = poll_ready(kernel, inner);
     outer.watch_timer(inner.timer_deadline);
+    timer = inner.ready_source == sched::WakeSource::timer;
     return ready && ready.value() ? static_cast<u16>(OK_POLLIN) : u16{0};
 }
 
@@ -2343,6 +2360,18 @@ void audit_probed_poll(Kernel& kernel, sched::ThreadRef chosen)
     if (ready && ready.value() == 0)
     {
         return;
+    }
+    // Readiness can cross a timerfd retry after housekeeping sampled the heap.
+    if (ready && wait.ready_source == sched::WakeSource::timer)
+    {
+        const auto end = kernel.scheduler().deadline_of(wait.ticket.index);
+        if (const auto now = arch::monotonic_nanoseconds(); now && end <= now.value())
+        {
+            static_cast<void>(
+                kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready, sched::WakeSource::timer)
+            );
+            return;
+        }
     }
     // Exact (spec 4.10). A producer marks the channel (or its change flag
     // stands) from before its commit is visible until its wake_waiters

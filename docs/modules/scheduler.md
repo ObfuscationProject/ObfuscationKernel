@@ -247,6 +247,9 @@ itself idle.
   Sleep admission likewise tests a single task-locked snapshot against the
   deadline generation. When a poll is ready while its ticket is still
   pending, the audit distinguishes these cases.
+  - When only timerfds report readiness and the poll deadline is due, the
+    owner completes a timer wake. This includes nested epoll reports. A
+    simultaneous channel report still goes through the wake audit.
   - **A wake is still owed:** the audit defers. A producer commits a
     channel's condition under the condition's lock and wakes the channel
     after it (spec 4.3 A2). In between, readiness is visible but its wake

@@ -727,6 +727,24 @@ int main()
             CHECK(resumed && *resumed == 1 && complete && get<i16>(1206) == 1);
             CHECK(linux_call(0, tfd, ua(256), 8) == 8);
         }
+        // A probe reaches readiness just before the heap pass.
+        for (auto fd : {tfd, nested_timer})
+        {
+            CHECK(kernel.scheduler().timerfd_settime(timer_id, mock::now, mock::now + 1000000, 1000000));
+            put<i32>(1200, static_cast<i32>(fd));
+            CHECK(linux_call(7, ua(1200), 1, 1000) == 0 && !done);
+            const auto lost = smp::check_total(smp::KernelCheck::poll_audit_ready);
+            mock::now += 1000000;
+            native::audit_probed_poll(kernel, {pid, pid});
+            CHECK(smp::check_total(smp::KernelCheck::poll_audit_ready) == lost);
+            CHECK(process->leader().wait_registration.source() == sched::WakeSource::timer);
+            CHECK(kernel.scheduler().earliest_deadline() == ~u64{0});
+            process->leader().state = sched::ProcessState::running;
+            bool complete = true;
+            const auto resumed = native::resume_owned_wait(kernel, *process, process->leader(), complete);
+            CHECK(resumed && *resumed == 1 && complete);
+        }
+        CHECK(kernel.scheduler().timerfd_settime(timer_id, mock::now, 0, 0));
         CHECK(kernel.posix().close(static_cast<i32>(nested_timer)));
         put_spec(1540, 500000000, 1000000000);
         CHECK(linux_call(D::timerfd_settime, tfd, 0, ua(1540), ua(1580)) == 0 && spec_value(1580) == 0);
