@@ -262,12 +262,18 @@ void zero_length_and_completion_causes(Kernel& kernel)
         }
         else
         {
+            // Model an overflow pass followed by the last owner's departure.
+            native::udp_receive_rescan = true;
+            CHECK(native::notify_udp_receives(kernel));
+            expect(native::udp_receive_rescan);
             CHECK(kernel.scheduler().complete_wait(
                 saved.value()->ticket,
                 mode == 1 ? sched::WaitCompletion::cancelled : sched::WaitCompletion::interrupted
             ));
         }
         resume(kernel, g, mode == 0 ? 0 : mode == 1 ? -125 : -4);
+        CHECK(native::notify_udp_receives(kernel));
+        expect(!native::udp_receive_rescan);
         if (mode == 0)
         {
             expect(kernel.native_udp().peek(g.endpoint).status().code() == StatusCode::would_block);

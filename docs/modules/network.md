@@ -84,7 +84,8 @@ Layers:
   receive membership lookups and exec preflight take the network service
   gate, which also protects publication and retirement. If a Linux receive
   deadline and packet arrival race, the same ready ticket permits one retry
-  for queued data.
+  for queued data. Overflow rescans stop once both personalities have
+  retired their last receive owner, even if stale tickets remain.
 - The link pass skips empty connection, deferred-close, wait, neighbour,
   held-packet, route and address tables. Socket change bits outlive close
   until notification, even if another socket has reused the slot.

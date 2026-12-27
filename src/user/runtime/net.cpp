@@ -54,18 +54,6 @@ struct UdpReceiveQueue
         }
         return Status::overflow("UDP receive queue full");
     }
-
-    bool waiting() const
-    {
-        for (const auto& ticket : tickets)
-        {
-            if (ticket.generation)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
 };
 
 std::array<UdpReceiveQueue, net::NativeUdpService::socket_capacity> udp_receive_queues{};
@@ -1850,18 +1838,10 @@ Status notify_udp_receives(Kernel& kernel)
     {
         scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_credit_channel, source);
     }
-    if (udp_receive_rescan)
+    // Tickets can outlive the last receiver. Enlistment prunes them.
+    if (!native_receivers && !linux_receivers)
     {
-        bool waiting = false;
-        for (const auto& queue : udp_receive_queues)
-        {
-            waiting = waiting || queue.waiting();
-        }
-        waiting = waiting || native_receivers || linux_receivers;
-        if (!waiting)
-        {
-            udp_receive_rescan = false;
-        }
+        udp_receive_rescan = false;
     }
     return failure;
 }
