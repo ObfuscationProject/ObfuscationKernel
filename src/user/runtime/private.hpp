@@ -406,7 +406,7 @@ bool quiesce_for_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest& 
 // The shutdown drain (spec 1.4): once shutdown is pending, waits, with the
 // kernel lock released and serving interrupts, until no other CPU runs a
 // step and every other CPU's slot is empty.
-void wait_other_steps(Kernel& kernel);
+Status wait_other_steps(Kernel& kernel);
 // The status a recorded kill or fatal decision owes: the signal state names
 // its signal (SIGKILL wins) and is consumed.
 sched::ExitRequest owed_exit(sched::ProcessId pid, sched::ExitRequest request);

@@ -693,11 +693,13 @@ Status shutdown_outer_boundary(Kernel& kernel)
         return status;
     }
 #endif
-    // Steps run without the kernel lock: other CPUs leave theirs, and their
-    // CPU slots, before anything is retired (spec 1.4).
+    // The BKL alone cannot exclude unlocked steps (spec 1.4).
     if (native_shutdown_pending() || shutdown_admission_closed)
     {
-        wait_other_steps(kernel);
+        if (auto status = wait_other_steps(kernel); !status)
+        {
+            return status;
+        }
     }
     if (any_step_active() || entry_stacks.accounting().active_slots)
     {

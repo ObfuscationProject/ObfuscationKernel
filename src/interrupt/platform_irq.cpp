@@ -4,6 +4,7 @@
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/cpu.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "shutdown.hpp"
 
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
 #include "../arch/x86_64/ioapic.hpp"
@@ -111,6 +112,8 @@ using PlatformIrqChip = ModelIrqChip;
 constinit PlatformIrqChip chip{};
 constinit IrqRouter<PlatformIrqChip> router{chip};
 constinit std::atomic<bool> started{false};
+// Only CPU 0 remains when this becomes true.
+constinit std::atomic<bool> retired{};
 
 // One CPU's interrupt state. Only that CPU writes it, with interrupts masked;
 // other CPUs read the counters for the report and `waiting` to wake it.
@@ -456,6 +459,10 @@ void halt_until_interrupt()
 // every CPU then online.
 Status start_platform_irqs()
 {
+    if (retired.load(std::memory_order_acquire))
+    {
+        return Status::denied("shutdown retired platform interrupts");
+    }
     if (started.load(std::memory_order_relaxed))
     {
         return Status::success();
@@ -472,9 +479,19 @@ Status start_platform_irqs()
     return Status::success();
 }
 
+Status retire_platform_irqs()
+{
+    if (smp::current_cpu() != 0 || smp::online_mask() != 1 || router.running())
+    {
+        return Status::busy("shutdown still has remote CPUs or running IRQ handlers");
+    }
+    retired.store(true, std::memory_order_release);
+    return {};
+}
+
 bool platform_irqs_started()
 {
-    return started.load(std::memory_order_acquire);
+    return !retired.load(std::memory_order_acquire) && started.load(std::memory_order_acquire);
 }
 
 bool platform_irqs_supported()
@@ -504,6 +521,10 @@ Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context)
 
 usize drain_platform_irqs()
 {
+    if (retired.load(std::memory_order_acquire))
+    {
+        return 0;
+    }
     // Bottom halves run on any CPU, with or without the kernel lock (spec 2,
     // WP7a): a line's handlers run on one CPU at a time (the router's running
     // flag) and take only ranks from `device` up.

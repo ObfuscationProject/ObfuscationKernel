@@ -1,7 +1,9 @@
 #include "ok/core/kernel.hpp"
 
+#include "../interrupt/shutdown.hpp"
 #include "../user/native_lifecycle.hpp"
 #include "ok/arch/clock.hpp"
+#include "ok/arch/smp.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/module_loader.hpp"
@@ -2451,9 +2453,30 @@ Status Kernel::shutdown_close_admission()
     {
         return Status::denied("kernel shutdown admission was already closed");
     }
-    // Qualified execution is serialized on the boot CPU. Stop asynchronous
-    // interrupt delivery before any owner is consumed; polled storage remains.
+    // A secondary can still be in a bottom half outside its runtime step.
+    // Hotplug waits for that pass to finish and acknowledges the park.
+#if defined(OK_ARCH_SMP_START)
+    for (smp::CpuId cpu = 1; cpu < smp::max_cpus; ++cpu)
+    {
+        const auto bit = u32{1} << cpu;
+        if (smp::online_mask() & bit)
+        {
+            if (auto status = smp::stop_secondary_cpu(*this, cpu); !status)
+            {
+                return status;
+            }
+        }
+        else if ((smp::started_mask() & bit) && !arch::smp::parked(cpu, smp::cpu_record(cpu).hardware_id))
+        {
+            return Status::busy("shutdown found an unparked secondary CPU");
+        }
+    }
+#endif
     if (auto status = arch::close_shutdown_interrupt_admission(); !status)
+    {
+        return status;
+    }
+    if (auto status = interrupt::retire_platform_irqs(); !status)
     {
         return status;
     }

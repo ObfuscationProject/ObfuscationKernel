@@ -316,8 +316,12 @@ So does every syscall whose `bkl_required` row is `unlocked`
    and reboot or poweroff. PREPARE reads only the caller's native state.
    COMMIT checks child quiescence before the native ownership report, since
    a running service updates its backend frame outside the BKL.
-   The shutdown boundary closes the steps and waits,
-   with the BKL released, until every other CPU's slot is empty.
+   COMMIT publishes a one-way pending flag with release ordering. Unlocked
+   steps read it with acquire ordering before dispatch or secondary IRQ
+   draining. CPU 0 closes steps and waits for empty slots, then stops the
+   secondaries through hotplug. Both waits drop the BKL. Park acknowledges
+   completion of any bottom half that passed the flag check. Only then
+   does CPU 0 close local IRQ drains and device waits before producer reset.
 5. **CPU 0 rescue and the kernel GUI.** `Kernel::tick` (once native userland
    started it dispatches only `kernel_thread` records), the debug shell, the
    task manager, and GUI key events before native userland starts.

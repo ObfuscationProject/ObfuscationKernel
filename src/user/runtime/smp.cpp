@@ -229,7 +229,7 @@ bool quiesce_for_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest& 
     return result != sched::QuiesceResult::lost;
 }
 
-void wait_other_steps(Kernel& kernel)
+Status wait_other_steps(Kernel& kernel)
 {
     // Since WP6 a step runs without the kernel lock, so the lock no longer
     // keeps other CPUs out of their steps. Once shutdown is pending no step
@@ -256,7 +256,7 @@ void wait_other_steps(Kernel& kernel)
     };
     if (!busy())
     {
-        return;
+        return {};
     }
     static_cast<void>(smp::check_class_wait("shutdown CPU-slot wait under a spin lock"));
     RuntimeQuiesceHost host;
@@ -265,7 +265,8 @@ void wait_other_steps(Kernel& kernel)
     {
         host.release_kernel_lock();
     }
-    auto mark = host.now_ns();
+    const auto start = arch::monotonic_nanoseconds();
+    Status result{};
     u32 kicked = 0;
     while (busy())
     {
@@ -284,16 +285,19 @@ void wait_other_steps(Kernel& kernel)
             host.serve();
             arch::ArchOperations{}.spin_pause();
         }
-        if (const auto now = host.now_ns(); now - mark >= sched::quiesce_report_ns)
+        const auto now = arch::monotonic_nanoseconds();
+        if (busy() && (!start || !now || now.value() - start.value() >= sched::quiesce_report_ns))
         {
-            smp::count_check(smp::KernelCheck::quiesce_timeouts, "shutdown waited 2 s for a CPU's step");
-            mark = now;
+            smp::count_check(smp::KernelCheck::quiesce_timeouts, "shutdown step wait expired");
+            result = Status::busy("shutdown could not quiesce runtime steps");
+            break;
         }
     }
     if (held)
     {
         host.retake_kernel_lock();
     }
+    return result;
 }
 
 Status validate_quiesced_leases(std::span<const sched::ThreadControlBlock> threads)
@@ -402,14 +406,17 @@ extern "C" bool ok_smp_cpu_leaving(ok::smp::CpuId cpu)
     return clean;
 }
 
-// A secondary CPU's share of the native runtime: the device bottom halves
-// pending on any CPU (under the kernel lock, which their handlers still need),
+// A secondary CPU's share of the native runtime: pending device bottom halves,
 // then one step, which runs without the lock since WP6 (the smp_unlocked=n
 // arm runs it under the lock). False when it found nothing to run, so the CPU
 // idles until its local timer, an IPI or a device line routed to it.
 extern "C" bool ok_smp_secondary_step(ok::smp::CpuId cpu)
 {
     using namespace ok::user::native;
+    if (ok::native_shutdown_pending())
+    {
+        return false;
+    }
     if (!secondary_admission.load(std::memory_order_acquire))
     {
         // Not serving threads yet: drain a line this CPU took only while the

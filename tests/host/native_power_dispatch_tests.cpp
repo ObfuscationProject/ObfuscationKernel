@@ -297,6 +297,23 @@ void preflight(Kernel& kernel)
     CHECK(!native_shutdown_pending());
 }
 
+usize irq_calls{};
+
+void queue_irq()
+{
+    CHECK(interrupt::start_platform_irqs());
+    CHECK(
+        interrupt::bind_platform_irq(
+            3,
+            interrupt::IrqTrigger::level,
+            [](void*, interrupt::IrqLine) { ++irq_calls; },
+            nullptr
+        )
+    );
+    ok_interrupt_top_half(3);
+    CHECK(interrupt::platform_irq_pending());
+}
+
 void pending(Kernel& kernel)
 {
     CHECK(prepare(kernel) == 1);
@@ -307,6 +324,13 @@ void pending(Kernel& kernel)
     CHECK(!native::step(kernel));
     CHECK(!thread.syscall_pending && thread.native_frame.registers[0] == 0);
     CHECK(native_shutdown_pending() && !native::any_step_active());
+    queue_irq();
+    native::secondary_admission.store(true);
+    {
+        const smp::ScopedHostedCpu remote{1};
+        CHECK(!ok_smp_secondary_step(1));
+        CHECK(!irq_calls);
+    }
     CHECK(native::shutdown_outer_boundary(kernel));
     // The boundary's wait for other CPUs' steps closed them (spec 1.4): a step
     // publishes itself active and then sees the close, so none can start
@@ -316,6 +340,11 @@ void pending(Kernel& kernel)
     CHECK(!before.retirement_started && before.address_spaces == 1 && before.leased_entries == 1);
     CHECK(!native::shutdown_admission_closed && !storage_seals && !mock::entries);
     CHECK(!native::step(kernel) && !mock::entries && !native::any_step_active());
+    // The hosted backend cannot park an online secondary.
+    smp::detail::online.store(3);
+    advance(kernel);
+    CHECK(!boundary_status && boundary_action == SystemPowerAction::none);
+    CHECK(!native::shutdown_report(kernel).retirement_started && !storage_seals);
 }
 
 void console(Kernel& kernel)
@@ -421,8 +450,11 @@ void clean_action(Kernel& kernel, u32 action)
     CHECK(prepare(kernel, action) == 1 && prepare(kernel, other) == -16);
     CHECK(storage_preflights == 1 && arch::hosted_power::preflights == 1);
     CHECK(commit(kernel) == 0 && native_shutdown_pending() && !storage_seals);
+    queue_irq();
     advance(kernel);
     CHECK(boundary_status && boundary_action == selected);
+    CHECK(!interrupt::platform_irqs_started() && !interrupt::start_platform_irqs());
+    CHECK(!interrupt::drain_platform_irqs() && !irq_calls);
     CHECK(storage_preflights == 2 && storage_seals == 1 && sealed_action == selected);
     CHECK(arch::hosted_power::preflights == 2 && arch::hosted_power::interrupt_closures == 1);
     CHECK(native::shutdown_report(kernel).retirement_completed && !mock::entries);

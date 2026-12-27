@@ -23,7 +23,8 @@ namespace
 {
 void report_interrupt_lines()
 {
-    if (!interrupt::platform_irqs_started())
+    // Final reporting reads counters after device admission closed.
+    if (!interrupt::platform_irqs_started() && !shutdown_admission_closed)
     {
         return;
     }

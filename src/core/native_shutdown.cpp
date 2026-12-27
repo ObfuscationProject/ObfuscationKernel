@@ -8,6 +8,8 @@
 #include "ok/user/native_power_profile.hpp"
 #include "ok/user/runtime.hpp"
 
+#include <atomic>
+
 extern "C" ok::Status ok_shutdown_storage_preflight(ok::fs::VirtualFileSystem&, ok::SystemPowerAction)
     __attribute__((weak));
 extern "C" ok::Status ok_shutdown_storage_seal(ok::fs::VirtualFileSystem&, const ok::ShutdownStorageBarrier&)
@@ -146,6 +148,8 @@ namespace
 {
 // Freestanding entry does not run hosted dynamic initialization. Require the
 // service reference and all admission state to exist in the linked image.
+// Unlocked steps never inspect the coordinator's BKL-owned phase.
+constinit std::atomic<bool> pending{};
 constinit user::NativeShutdownServices services{};
 constinit ShutdownCoordinator<user::NativeShutdownServices> coordinator{services};
 } // namespace
@@ -185,7 +189,16 @@ Status commit_native_shutdown(Kernel& kernel, ShutdownTicket ticket)
         return Status::denied("shutdown kernel instance differs");
     }
     auto caller = user::native::shutdown_caller(kernel);
-    return caller ? coordinator.commit(caller.value(), ticket) : caller.status();
+    if (!caller)
+    {
+        return caller.status();
+    }
+    auto status = coordinator.commit(caller.value(), ticket);
+    if (status)
+    {
+        pending.store(true, std::memory_order_release);
+    }
+    return status;
 }
 
 Result<u32> prepare_native_power(Kernel& kernel, u32 action)
@@ -240,7 +253,7 @@ Status commit_native_power(Kernel& kernel, u32 token)
 
 bool native_shutdown_pending()
 {
-    return coordinator.must_hold();
+    return pending.load(std::memory_order_acquire);
 }
 
 Result<SystemPowerAction> advance_native_shutdown(Kernel& kernel, const NativeShutdownBoundary& boundary)

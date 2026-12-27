@@ -117,6 +117,11 @@ Shared/page ownership is verified again after scheduler resource drainage.
 
 Kernel service entries and module/driver/scheduler admission are closed once.
 Cleanup can release owners but cannot restart supervision or issue new scheduling,
-process/thread creation or descriptor acquisition. This contract assumes current
-serialized boot-CPU execution; topology records are not AP execution evidence.
-Any later hardware SMP producer needs an independently qualified stop protocol.
+process/thread creation or descriptor acquisition. After COMMIT, secondary
+passes skip IRQ drains and runtime entry. CPU 0 closes step admission and
+allows two seconds for active steps to leave. It waits for a park acknowledgement
+from each started secondary through the hotplug backend before closing local
+interrupt delivery. A timeout or missing acknowledgement fails shutdown before
+producer reset. With IRQ drains and device waits closed, the block driver must
+poll completions through the seal's final FLUSH. Hosted checks of the pending
+flag and drain refusal do not exercise controller delivery or secondary park.
