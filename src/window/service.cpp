@@ -834,10 +834,6 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     {
         return Status::no_space("the desktop's connections");
     }
-    if (request.role != OK_WINDOW_ROLE_PROGRAM && last_instance_ == ~u64{0})
-    {
-        return Status::no_space("service instances");
-    }
     if (request.role == OK_WINDOW_ROLE_SHELL)
     {
         if (desktop->shell)
@@ -873,10 +869,6 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         desktops_changed();
     }
     connection.role = request.role;
-    if (connection.service_role())
-    {
-        connection.service_instance = ++last_instance_;
-    }
     connection.desktop = desktop;
     ++desktop->connections;
     return Status::success();
@@ -930,7 +922,7 @@ Status Service::reserve_desktop(const Connection& manager, ok_window_desktop& re
     slot->reserved = request.desktop = ++last_desktop_;
     slot->uid = request.uid;
     slot->greeter = greeter;
-    if (!space(screen_).fits)
+    if (!space().fits)
     {
         *slot = {};
         return Status::no_space("desktop service pictures");
@@ -1452,45 +1444,67 @@ usize smaller(usize a, usize b)
     return a < b ? a : b;
 }
 
-Buffer** service_slot(const Connection& connection)
+// The two pictures of a desktop's shell, or of its engine.
+Buffer* const* pair_of(const Desktop& desktop, bool shell)
 {
-    if (!connection.service_instance)
-    {
-        return nullptr;
-    }
-    auto* pair = connection.desktop->protected_pictures.data() + (connection.role == OK_WINDOW_ROLE_SHELL ? 0 : 2);
-    for (usize i = 0; i < 2; ++i)
-    {
-        if (pair[i] && pair[i]->service_instance == connection.service_instance)
-        {
-            return nullptr;
-        }
-    }
-    return !pair[0] ? pair : !pair[1] ? pair + 1 : nullptr;
+    return desktop.protected_pictures.data() + (shell ? 0 : 2);
 }
 } // namespace
 
-Service::Space Service::space(const ok_window_screen& screen) const
+// What ordinary programs leave to a shell: one output, which is a panel that can
+// still be redrawn or one picture of the whole screen. Candidates need less. With
+// at most an eighth of all, one desktop's shares cost its own programs nothing.
+// The greeter's lock screen has the memory that ordinary desktops never get.
+usize Service::service_share(const Desktop& desktop, bool shell) const
 {
-    const usize cost = storage_pages((usize{screen.width} * screen.height + 1023) / 1024);
+    if (!shell && desktop.greeter)
+    {
+        return 0;
+    }
+    const usize output = storage_pages((usize{screen_.width} * screen_.height + 1023) / 1024);
+    const usize share = smaller(output, desktop.greeter ? limits_.reserve : limits_.total / 8);
+    return shell ? share : share / 4;
+}
+
+// A retired service's pictures count until their last mapping goes.
+usize Service::service_rest(const Desktop& desktop, bool shell) const
+{
+    usize rest = service_share(desktop, shell);
+    for (usize i = 0; i < 2; ++i)
+    {
+        if (const auto* picture = pair_of(desktop, shell)[i])
+        {
+            rest -= smaller(rest, storage_pages(picture->pages));
+        }
+    }
+    return rest;
+}
+
+// For one more picture out of the connection's share.
+usize Service::service_room(const Connection& connection) const
+{
+    const auto& desktop = *connection.desktop;
+    const bool shell = connection.role == OK_WINDOW_ROLE_SHELL;
+    const auto* const pair = pair_of(desktop, shell);
+    if (!connection.service_role() || (pair[0] && pair[1]))
+    {
+        return 0;
+    }
+    // The screen may have grown while programs held the memory.
+    const usize room = smaller(service_rest(desktop, shell), limits_.total - pages_);
+    return desktop.greeter ? room : smaller(room, limits_.total - limits_.reserve - ordinary_pages_);
+}
+
+Service::Space Service::space() const
+{
     usize total = 0, ordinary = 0;
     for (const auto& desktop : desktops_)
     {
-        if (!desktop.number && !desktop.reserved)
+        if (desktop.number || desktop.reserved)
         {
-            continue;
-        }
-        for (usize i = 0; i < (desktop.greeter ? 2U : 4U); ++i)
-        {
-            const auto* picture = desktop.protected_pictures[i];
-            // A held picture already pays for its part of this slot.
-            const auto used = picture ? storage_pages(picture->pages) : 0;
-            const auto keep = cost - smaller(cost, used);
-            total += keep;
-            if (!desktop.greeter)
-            {
-                ordinary += keep;
-            }
+            const usize rest = service_rest(desktop, true) + service_rest(desktop, false);
+            total += rest;
+            ordinary += desktop.greeter ? 0 : rest;
         }
     }
     if (total > limits_.total - pages_ || ordinary > limits_.total - limits_.reserve - ordinary_pages_)
@@ -1510,7 +1524,7 @@ Status Service::get_budget(const Connection& connection, ok_window_budget& reque
     const auto process = limits_.desktop / 2;
     const auto ordinary = limits_.total - limits_.reserve;
     const auto limit = smaller(process, desktop.greeter ? limits_.total : ordinary);
-    const auto available = space(screen_);
+    const auto available = space();
     auto free = smaller(limits_.desktop - desktop.pages, available.total);
     if (!desktop.greeter)
     {
@@ -1522,7 +1536,7 @@ Status Service::get_budget(const Connection& connection, ok_window_budget& reque
         picture_pixels(limit / 2),
         picture_pixels(smaller(free, limit / 2)),
         picture_pixels(free / 2),
-        service_slot(connection) ? screen_.width * screen_.height : 0
+        picture_pixels(service_room(connection))
     };
     return Status::success();
 }
@@ -1556,14 +1570,15 @@ Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request
     {
         return status;
     }
-    if (request.flags
-        && (!connection.service_instance
-            || (window->kind != OK_WINDOW_KIND_LAYER && window->kind != OK_WINDOW_KIND_CANDIDATE)))
+    record.service = request.flags;
+    // Only shells have layers and only engines have candidates.
+    if (record.service && window->kind != OK_WINDOW_KIND_LAYER && window->kind != OK_WINDOW_KIND_CANDIDATE)
     {
         return Status::permission("no protected picture");
     }
-    if (request.flags ? (request.width > screen_.width || request.height > screen_.height)
-                      : bytes / 4 > budget.max_pixels)
+    const bool shell = connection.role == OK_WINDOW_ROLE_SHELL;
+    const usize share = picture_pixels(service_share(desktop, shell));
+    if (bytes / 4 > (record.service ? share : budget.max_pixels))
     {
         return Status::overflow("picture exceeds budget");
     }
@@ -1571,41 +1586,23 @@ Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request
     {
         return Status::no_space("the window's buffers");
     }
-    if (request.flags)
+    if (bytes / 4 > (record.service ? budget.service_pixels : budget.available_pixels))
     {
-        auto** slot = service_slot(connection);
-        const usize storage = storage_pages(pages);
-        if (!slot || storage > limits_.total - pages_
-            || (!desktop.greeter && storage > limits_.total - limits_.reserve - ordinary_pages_))
-        {
-            return Status::no_space("service picture in use");
-        }
-        *slot = &record;
-        record.service_instance = connection.service_instance;
-        record.pages = pages;
-        record.desktop = desktop.number;
-        record.greeter = desktop.greeter;
-        pages_ += storage;
-        if (!record.greeter)
-        {
-            ordinary_pages_ += storage;
-        }
+        return Status::no_space("the buffer memory");
     }
-    else
+    if (auto status = charge(desktop, pages, record); !status)
     {
-        if (bytes / 4 > budget.available_pixels)
-        {
-            return Status::no_space("the process's buffer memory");
-        }
-        if (auto status = charge(desktop, pages, record); !status)
-        {
-            return status;
-        }
+        return status;
+    }
+    if (record.service)
+    {
+        const usize first = shell ? 0 : 2;
+        desktop.protected_pictures[first + (desktop.protected_pictures[first] != nullptr)] = &record;
+    }
+    else if (connection.account)
+    {
         record.account = connection.account;
-        if (record.account)
-        {
-            record.account->pages += storage_pages(pages);
-        }
+        record.account->pages += storage_pages(pages);
     }
     record.width = request.width;
     record.height = request.height;
@@ -1617,11 +1614,15 @@ Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request
 Status Service::charge(Desktop& desktop, usize pages, Buffer& record)
 {
     const usize storage = storage_pages(pages);
-    const auto available = space(screen_);
-    if (desktop.pages + storage > limits_.desktop || storage > available.total
-        || (!desktop.greeter && storage > available.ordinary))
+    if (!record.service)
     {
-        return Status::no_space("the desktop's memory");
+        const auto available = space();
+        if (desktop.pages + storage > limits_.desktop || storage > available.total
+            || (!desktop.greeter && storage > available.ordinary))
+        {
+            return Status::no_space("the desktop's memory");
+        }
+        desktop.pages += storage;
     }
     record.pages = pages;
     record.desktop = desktop.number;
@@ -1630,7 +1631,6 @@ Status Service::charge(Desktop& desktop, usize pages, Buffer& record)
     {
         ordinary_pages_ += storage;
     }
-    desktop.pages += storage;
     pages_ += storage;
     return Status::success();
 }
@@ -1658,7 +1658,7 @@ Status Service::attach_buffer(Connection& connection, ok_window_buffer& request,
             connection.last_buffer = connection.last_buffer % last_buffer_number + 1;
         } while (own_buffer(connection, connection.last_buffer).window);
         record.number = connection.last_buffer;
-        if (!record.service_instance && ordinary_pictures_ == last_buffer_number - service_pictures)
+        if (!record.service && ordinary_pictures_ == last_buffer_number - service_pictures)
         {
             return Status::no_space("service picture numbers");
         }
@@ -1667,7 +1667,7 @@ Status Service::attach_buffer(Connection& connection, ok_window_buffer& request,
         {
             return Status::no_space("picture numbers");
         }
-        ordinary_pictures_ += !record.service_instance;
+        ordinary_pictures_ += !record.service;
         record.state = BufferState::pending;
         record.references = 2; // The window may disappear during copyout.
         slot = &record;
@@ -2413,13 +2413,15 @@ Status Service::set_screen(const Connection& compositor, const ok_window_screen&
     {
         return Status::invalid_argument("screen record");
     }
-    if (!space(request).fits)
-    {
-        return Status::no_space("screen service pictures");
-    }
     const bool resized = screen_.width != request.width || screen_.height != request.height;
     const bool first = !screen_.width;
+    const auto before = screen_;
     screen_ = request;
+    if (!space().fits)
+    {
+        screen_ = before;
+        return Status::no_space("screen service pictures");
+    }
     scene_changed();
     if (first)
     {
@@ -4170,7 +4172,7 @@ void Service::drop_buffer(Buffer& buffer, Retired& retired)
     }
     if (buffer.picture)
     {
-        ordinary_pictures_ -= !buffer.service_instance;
+        ordinary_pictures_ -= !buffer.service;
         pictures_[buffer.picture / 64] &= ~(u64{1} << (buffer.picture % 64));
     }
     cancel_buffer(buffer, retired);
@@ -4186,7 +4188,7 @@ void Service::cancel_buffer(Buffer& buffer, Retired& retired)
     }
     if (auto* desktop = find_desktop(buffer.desktop))
     {
-        if (buffer.service_instance)
+        if (buffer.service)
         {
             for (auto& slot : desktop->protected_pictures)
             {

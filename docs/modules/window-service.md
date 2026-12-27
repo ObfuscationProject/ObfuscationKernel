@@ -747,36 +747,51 @@ background, leave room for the panel, overlay and other desktop clients.
 
 ### Protected service pictures
 
-CREATE_DESKTOP (including an unpublished reservation) and SET_SCREEN
-must leave space for two shell pictures per desktop and two engine
-pictures per ordinary desktop. One covers the running service and one
-its replacement. Managers own no windows. Each picture can cover the
-whole current output, so a panel of any depth and the greeter lock
-fit. An unaffordable creation or mode change returns ENOSPC without
-publishing it. Before SET_SCREEN the picture allowance is zero.
+Programs cannot use up the memory that a user needs to get a working
+desktop back. Every desktop keeps a share for its shell and every ordinary
+desktop one for its engine:
 
-Set ok_window_buffer.flags to OK_WINDOW_BUFFER_SERVICE on a shell layer
-or a candidate to claim one picture per connection. Use service_pixels
-and the current output dimensions. A second protected picture for that
-connection fails with ENOSPC. Use flags zero for ordinary double
-buffering. Protected charges are separate from ordinary PID and desktop
-allowances. Both consume global storage. Each protected slot accounts
-for the larger of its held storage and the current output requirement.
-Mappings survive retirement and stay charged. Reclaim the first generation
-before depending on a second replacement. Temporary allocations and
-copy failures return their slots on rollback.
+| Share | Size | Also at most |
+| --- | --- | --- |
+| Shell of an ordinary desktop | one output | an eighth of all buffer storage |
+| Engine of an ordinary desktop | a quarter of its shell's share | |
+| Greeter's shell | one output | the greeter's reserve, a quarter of all |
 
-At 1024 × 768, a protected slot needs 768 data pages plus two tables
-on a 64-bit profile, one on a 32-bit profile. For a greeter and one
-ordinary desktop the six slots require 4,620 or 4,614 pages. Of 8,191
-global storage pages that leaves 3,571 or 3,577. Four ordinary-desktop
-slots count against 6,143, leaving 3,063 or 3,067 ordinary pages.
-At 800 × 600 a slot costs 469 + 1 = 470 pages on either word size.
-Three ordinary desktops and a greeter require 14 × 470 = 6,580,
-including 5,640 ordinary pages. With no other charges a fourth ordinary
-desktop would exceed both limits. For other modes multiply
-ceil(width × height / 1024) plus its table count by two per shell
-and two per eligible engine. Count retained old slots after teardown too.
+Set ok_window_buffer.flags to OK_WINDOW_BUFFER_SERVICE on a shell layer or
+a candidate to take the picture from the share. A share holds at most two
+pictures of any size that fit it together. That is a panel with two buffers,
+or one picture of the whole screen. A single picture is never enough for
+something that changes: a presented buffer cannot be drawn again until
+another one replaces it. service_pixels is what one more such picture may
+have now, zero without a share or with two pictures. A picture larger
+than the whole share fails with EOVERFLOW, one that does not fit now with
+ENOSPC. Use flags zero for backgrounds and everything else that a desktop
+can do without. Shares are not charged to the PID or the desktop's quarter.
+
+A successor uses the same share. Its predecessor's pictures count until
+their last mapping goes, so recover in this order: RETIRE_SHELL, end the old
+process, start the new one. The compositor drops its view with its next
+scene. If CREATE_BUFFER still gives ENOSPC, wait a few milliseconds and try
+again, or start with what service_pixels allows.
+
+CREATE_DESKTOP and SET_SCREEN fail with ENOSPC if the new shares do not fit.
+Before the first SET_SCREEN the shares are empty.
+
+At 1024 × 768 an output is 768 data pages plus two tables on 64-bit
+profiles, one on 32-bit profiles. With 64 MiB of managed RAM and 64-bit
+tables the shares and what they leave are, in pages:
+
+| Screen | Shell | Engine | Greeter | Left for ordinary desktops |
+| --- | --- | --- | --- | --- |
+| 800 × 600 | 470 | 117 | 470 | 5,556 |
+| 1024 × 768 | 770 | 192 | 770 | 5,181 |
+| 1280 × 1024 | 1,023 | 255 | 1,283 | 4,865 |
+| 1920 × 1080 | 1,023 | 255 | 2,029 | 4,865 |
+
+One desktop may use 4,096, so its shares never cost its own programs anything.
+Four programs beside a full background at 1024 × 768 have 3,326 pages, or two
+pictures of 800 × 529 each. A second user at 1024 × 768 can still log in while the
+first desktop is full.
 
 At 16,384 managed pages a single PID has 2,048 pages. A 1280 × 1024
 pair is too large. Each of two pictures may use 1,022 data pages on
@@ -794,7 +809,7 @@ Physical allocation, record allocation and the other admission limits
 can still prevent creation. The first direct mapping
 of a protected picture has a service slot even if ordinary mappings are
 full. Other mappings, including fork copies, use ordinary capacity.
-Two slots per shell and engine give 2 × (9 + 8) = 34 direct mappings
+Two pictures per shell and engine give 2 × (9 + 8) = 34 direct mappings
 and 34 picture numbers. Adding two manager files leaves 256 − 36 = 220
 ordinary opens. Per desktop 256 − 8 − 1 = 247 windows are available to
 ordinary users. Withdrawal frees the role's windows before its successor
@@ -915,7 +930,8 @@ report RCU checkpoints for each data page outside the service lock.
   of modeled RAM it fills the ordinary allowance and allocates the full
   greeter reserve. The model checks that retired and cancelled buffers
   still count before disposal and only the first direct mapping of a
-  service picture gets the mapping grant. It also checks seat input handoff, two fake screens with
+  service picture gets the mapping grant. A panel is redrawn and replaced while
+  programs hold all they can get. It also checks seat input handoff, two fake screens with
   failed flushes, late copy faults and a mapping table with a recording
   backend for fork and revocation. Scene tests fragment free memory,
   take another scene, present black and attempt completion during copy.

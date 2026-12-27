@@ -241,11 +241,13 @@ struct ok_window_budget
     uint32_t max_pixels;       /* permanent ceiling for two equal pictures */
     uint32_t available_pixels; /* one more picture now */
     uint32_t pair_pixels;      /* each of two more equal pictures now */
-    uint32_t service_pixels;   /* separate one-picture allowance, zero if unavailable */
+    uint32_t service_pixels;   /* one more OK_WINDOW_BUFFER_SERVICE picture now */
 };
 
-/* Shell layer or input-method candidate only. One protected picture per
- * service instance, up to the current output extent. */
+/* For layers and candidates: memory that ordinary programs cannot use up. At
+ * most two pictures, together one output for a shell and a quarter for an
+ * engine, less where memory is short. GET_BUDGET has what is left. Pictures of
+ * an earlier service count until nothing maps them. */
 #define OK_WINDOW_BUFFER_SERVICE 1U
 
 struct ok_window_buffer

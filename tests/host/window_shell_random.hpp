@@ -651,7 +651,7 @@ void shell_node(Machine& machine)
     }
 }
 
-// Keep the old files and direct mappings alive until their replacements have drawn.
+// Old files stay open until the end. Old mappings hold back only the share they use.
 void random_recovery(Machine& machine, u32 seed)
 {
     std::mt19937 random(seed);
@@ -685,6 +685,10 @@ void random_recovery(Machine& machine, u32 seed)
     lock.flags = OK_WINDOW_DESKTOP_GREETER;
     CHECK(!(*manager)(OK_WINDOW_IOC_CREATE_DESKTOP, desk) && !(*manager)(OK_WINDOW_IOC_CREATE_DESKTOP, lock));
     CHECK(!manager->number(OK_WINDOW_IOC_SHOW_DESKTOP, desk.desktop));
+    auto beside = sized<ok_window_desktop>();
+    beside.uid = 1300;
+    CHECK(!(*manager)(OK_WINDOW_IOC_CREATE_DESKTOP, beside));
+    auto& neighbour = open(beside.uid, 202, OK_WINDOW_ROLE_PROGRAM, beside.desktop);
 
     std::vector<Program*> clients;
     for (u32 i = 0; i < OK_WINDOW_MAX_CONNECTIONS; ++i)
@@ -707,50 +711,54 @@ void random_recovery(Machine& machine, u32 seed)
     auto window = toplevel();
     CHECK((*clients.back())(OK_WINDOW_IOC_CREATE_WINDOW, window) == -OK_ENOSPC);
     CHECK(!greeter(OK_WINDOW_IOC_CREATE_WINDOW, window));
-    auto add = [&](Program& client, u32 id, u32 rows)
+    const auto budget = [](Program& client)
     {
-        auto pixels = picture(id, 1024, rows);
-        CHECK(!client(OK_WINDOW_IOC_CREATE_BUFFER, pixels));
-        return pixels.buffer;
+        auto record = sized<ok_window_budget>();
+        CHECK(!client(OK_WINDOW_IOC_GET_BUDGET, record));
+        return record;
     };
-    // Six slots of 511 pages leave 4,096 for the desktop and 1,029 for the greeter.
+    // Two programs reach the desktop's limit, a neighbour takes what is left for
+    // ordinary desktops and the greeter the rest.
     auto& owner = *clients.front();
-    auto fill = [&]
+    const auto fill = [&](Program& client, u32 first, u32 step)
     {
-        const auto root = add(owner, ids[0], 1022);
-        add(owner, ids[0], 510);
-        add(owner, ids[0], 510);
-        auto extra = picture(ids[0], 1, 1);
-        CHECK(owner(OK_WINDOW_IOC_CREATE_BUFFER, extra) == -OK_ENOSPC);
-        add(*clients[1], ids[1], 1);
-        extra.window = ids[2];
-        CHECK(owner(OK_WINDOW_IOC_CREATE_BUFFER, extra) == -OK_ENOSPC);
-        auto present = show(ids[0], root);
-        CHECK(!owner(OK_WINDOW_IOC_PRESENT, present));
-        for (u32 i = 0; i < 2; ++i)
+        for (u32 count = 0; const auto pixels = budget(client).available_pixels; ++count)
         {
-            add(*clients[64 + i], ids[128 + i], 1022);
+            auto request = picture(first + count / OK_WINDOW_MAX_BUFFERS * step, 1024, pixels / 1024);
+            CHECK(!client(OK_WINDOW_IOC_CREATE_BUFFER, request));
+            if (!count)
+            {
+                auto present = show(first, request.buffer);
+                CHECK(!client(OK_WINDOW_IOC_PRESENT, present));
+            }
         }
+        auto extra = picture(first, 1, 1);
+        CHECK(client(OK_WINDOW_IOC_CREATE_BUFFER, extra) == -OK_ENOSPC);
     };
-    auto fill_lock = [&]
+    std::array<unsigned, 3> filling{0, 1, 2};
+    std::shuffle(filling.begin(), filling.end(), random);
+    for (const auto who : filling)
     {
-        add(greeter, window.window, 1022);
-        add(greeter, window.window, 4);
-    };
-    if (random() & 1U)
-    {
-        fill();
-        fill_lock();
+        if (who == 0)
+        {
+            fill(*clients[64], ids[128], 2);
+            fill(owner, ids[0], 2);
+        }
+        else
+        {
+            auto& client = who == 1 ? neighbour : greeter;
+            auto own = toplevel();
+            for (u32 i = 0; i < 3; ++i)
+            {
+                CHECK(!client(OK_WINDOW_IOC_CREATE_WINDOW, own));
+            }
+            fill(client, own.window - 2, 1);
+        }
     }
-    else
+    for (auto* client : {clients[1], &neighbour, &greeter})
     {
-        fill_lock();
-        fill();
+        CHECK(!budget(*client).available_pixels);
     }
-    auto extra = picture(window.window, 1, 1);
-    CHECK(greeter(OK_WINDOW_IOC_CREATE_BUFFER, extra) == -OK_ENOSPC);
-    auto larger = Desk::screen(1024, 511);
-    CHECK(compositor(OK_WINDOW_IOC_SET_SCREEN, larger) == -OK_ENOSPC);
     auto next = sized<ok_window_desktop>();
     next.uid = 1500;
     CHECK((*manager)(OK_WINDOW_IOC_CREATE_DESKTOP, next) == -OK_ENOSPC);
@@ -762,8 +770,11 @@ void random_recovery(Machine& machine, u32 seed)
         tickets.push_back(slot.value());
     }
     CHECK(!areas.reserve(&greeter, 4096, 8192, lock.uid));
-    std::vector<std::pair<Program*, void*>> mappings;
+    std::array<std::vector<std::pair<Program*, void*>>, 3> mappings;
+    const auto unmap = [](std::pair<Program*, void*> mapped)
+    { mapped.first->file->operations->map_close(*mapped.first->file, mapped.second); };
     Program* previous[3]{};
+    std::array<u32, 3> shares{};
     for (u32 generation = 0; generation < 2; ++generation)
     {
         if (generation)
@@ -783,9 +794,13 @@ void random_recovery(Machine& machine, u32 seed)
             if (generation && !engine)
             {
                 auto list = sized<ok_window_desktops>();
-                CHECK(!(*manager)(OK_WINDOW_IOC_GET_DESKTOPS, list) && list.count == 2);
-                const auto& entry = list.entries[list.entries[0].desktop == target.desktop ? 0 : 1];
-                ok_window_retire_shell retire{sizeof(retire), target.desktop, entry.shell};
+                CHECK(!(*manager)(OK_WINDOW_IOC_GET_DESKTOPS, list) && list.count == 3);
+                const auto* const entry = std::find_if(
+                    list.entries,
+                    list.entries + 3,
+                    [&](const auto& item) { return item.desktop == target.desktop; }
+                );
+                ok_window_retire_shell retire{sizeof(retire), target.desktop, entry->shell};
                 CHECK(!(*manager)(OK_WINDOW_IOC_RETIRE_SHELL, retire));
             }
             const u32 pid = generation ? 300 + index : (index == 1 ? 200 : engine ? 101 : 100);
@@ -825,43 +840,58 @@ void random_recovery(Machine& machine, u32 seed)
             auto output = sized<ok_window_output>();
             CHECK(!passed(OK_WINDOW_IOC_GET_OUTPUT, output) && output.height == screen.height);
             passed.call.pid = pid_before;
-            auto budget = sized<ok_window_budget>();
-            CHECK(
-                !service(OK_WINDOW_IOC_GET_BUDGET, budget) && !budget.available_pixels
-                && budget.service_pixels == screen.width * screen.height
-            );
-            auto pixels = picture(surface.window, screen.width, screen.height);
-            CHECK(service(OK_WINDOW_IOC_CREATE_BUFFER, pixels) == -OK_ENOSPC);
-            pixels.flags = OK_WINDOW_BUFFER_SERVICE;
-            if (random() & 1U)
+            CHECK(!budget(service).available_pixels);
+            auto ordinary = picture(surface.window, 1, 1);
+            CHECK(service(OK_WINDOW_IOC_CREATE_BUFFER, ordinary) == -OK_ENOSPC);
+            while (!mappings[index].empty())
             {
-                stores_until_fault = 0;
-                CHECK(service(OK_WINDOW_IOC_CREATE_BUFFER, pixels) == -OK_EFAULT);
+                CHECK(budget(service).service_pixels < shares[index]);
+                unmap(mappings[index].back());
+                mappings[index].pop_back();
             }
-            CHECK(!service(OK_WINDOW_IOC_CREATE_BUFFER, pixels));
-            CHECK(service(OK_WINDOW_IOC_CREATE_BUFFER, pixels) == -OK_ENOSPC);
-            ModuleMapping mapping{};
-            CHECK(!service.file->operations
-                       ->mmap(*service.file, service.call, {pixels.offset, pixels.length, 3, 1}, mapping));
-            auto slot = areas.reserve(&service, 4096, 4096 + pixels.length, target.uid, false, mapping.service_picture);
-            CHECK(slot && mapping.service_picture);
-            tickets.push_back(slot.value());
-            mappings.emplace_back(&service, mapping.object);
-            auto present = show(surface.window, pixels.buffer);
-            CHECK(!service(OK_WINDOW_IOC_PRESENT, present));
+            auto& share = shares[index];
+            CHECK(!generation || budget(service).service_pixels == share);
+            share = budget(service).service_pixels;
+            CHECK(engine ? share == 126 * 1024 : share == screen.width * screen.height);
+            const u32 count = 1 + random() % 2;
+            for (u32 i = 0; i < count; ++i)
+            {
+                auto pixels = picture(surface.window, 1024, count == 1 ? share / 1024 : share / 2048 - 1);
+                pixels.flags = OK_WINDOW_BUFFER_SERVICE;
+                if (random() & 1U)
+                {
+                    stores_until_fault = 0;
+                    CHECK(service(OK_WINDOW_IOC_CREATE_BUFFER, pixels) == -OK_EFAULT);
+                }
+                CHECK(!service(OK_WINDOW_IOC_CREATE_BUFFER, pixels));
+                ModuleMapping mapping{};
+                CHECK(!service.file->operations
+                           ->mmap(*service.file, service.call, {pixels.offset, pixels.length, 3, 1}, mapping));
+                const auto begin = 4096 + i * (1U << 24);
+                auto slot =
+                    areas.reserve(&service, begin, begin + pixels.length, target.uid, false, mapping.service_picture);
+                CHECK(slot && mapping.service_picture);
+                tickets.push_back(slot.value());
+                mappings[index].emplace_back(&service, mapping.object);
+                auto present = show(surface.window, pixels.buffer);
+                CHECK(!service(OK_WINDOW_IOC_PRESENT, present));
+            }
+            auto more = picture(surface.window, 1024, 2);
+            more.flags = OK_WINDOW_BUFFER_SERVICE;
+            CHECK(service(OK_WINDOW_IOC_CREATE_BUFFER, more) == -OK_ENOSPC);
         }
     }
     CHECK(!manager->number(OK_WINDOW_IOC_END_DESKTOP, desk.desktop));
     CHECK(!manager->number(OK_WINDOW_IOC_END_DESKTOP, lock.desktop));
+    CHECK(!manager->number(OK_WINDOW_IOC_END_DESKTOP, beside.desktop));
     std::shuffle(tickets.begin(), tickets.end(), random);
     for (auto slot : tickets)
     {
         areas.cancel(slot);
     }
-    std::shuffle(mappings.begin(), mappings.end(), random);
-    for (auto [file, object] : mappings)
+    for (auto& last : mappings)
     {
-        file->file->operations->map_close(*file->file, object);
+        std::for_each(last.begin(), last.end(), unmap);
     }
     CHECK(seat.release(7));
     std::shuffle(files.begin(), files.end(), random);

@@ -1487,30 +1487,92 @@ void one_popup_fit()
     desk.finish();
 }
 
+// Programs that hold all they can get cannot stop a panel, its successor or a
+// lock screen from being drawn, and drawn again.
 void protected_pictures()
 {
     Typing desk;
     auto& s = desk.service;
+    auto& shell = desk.shell;
     CHECK(s.set_screen(desk.compositor, Desk::screen(1024, 768)));
-    auto budget = sized<ok_window_budget>();
-    CHECK(s.get_budget(desk.shell, budget) && budget.service_pixels == 1024 * 768);
-    CHECK(s.get_budget(desk.program, budget) && !budget.service_pixels);
-    auto panel = desk.layer(OK_WINDOW_LAYER_PANEL);
-    CHECK(s.set_layer(desk.shell, panel));
-    auto picture1 = picture(panel.window, 1024, 768);
-    picture1.flags = OK_WINDOW_BUFFER_SERVICE;
-    auto bad = picture1;
-    bad.window = desk.field.window;
-    CHECK(code(desk.buffer(desk.program, bad).status()) == StatusCode::permission);
-    const auto before = s.pages();
-    const auto first = desk.buffer(desk.shell, picture1).value();
-    CHECK(s.pages() == before + 768 + buffer_tables(768));
-    CHECK(!desk.buffer(desk.shell, picture1) && s.get_budget(desk.shell, budget) && !budget.service_pixels);
-    CHECK(code(s.set_screen(desk.compositor, Desk::screen(8192, 8192))) == StatusCode::no_space);
-    CHECK(desk.output().width == 1024);
-    CHECK(desk.destroy_buffer(desk.shell, first.buffer));
-    CHECK(s.get_budget(desk.shell, budget) && budget.service_pixels && s.pages() == before);
+    const auto room = [&](Connection& connection)
+    {
+        auto budget = sized<ok_window_budget>();
+        CHECK(s.get_budget(connection, budget));
+        return budget;
+    };
+    const auto cost = [](u32 pages) { return pages + buffer_tables(pages); };
+    CHECK(room(shell).service_pixels == 1024 * 768 && !room(desk.program).service_pixels);
+    CHECK(room(desk.engine).service_pixels / 1024 == cost(768) / 4 - 1);
+    const auto claim = [&](Connection& connection, u32 window, u32 rows)
+    {
+        auto request = picture(window, 1024, rows);
+        request.flags = OK_WINDOW_BUFFER_SERVICE;
+        return desk.buffer(connection, request);
+    };
+    CHECK(code(claim(desk.program, desk.field.window, 1).status()) == StatusCode::permission);
+    desk.fill(desk.other);
+    CHECK(!room(shell).available_pixels && s.pages() >= 4095);
+
+    auto options = desk.layer(OK_WINDOW_LAYER_PANEL);
+    CHECK(s.set_layer(shell, options));
+    CHECK(code(claim(shell, options.window, 769).status()) == StatusCode::overflow);
+    const auto full = s.pages();
+    const auto whole = claim(shell, options.window, 768).value();
+    CHECK(s.pages() == full + cost(768) && !room(shell).service_pixels);
+    CHECK(code(claim(shell, options.window, 1).status()) == StatusCode::no_space);
+    CHECK(desk.destroy_buffer(shell, whole.buffer) && s.pages() == full);
+    const std::array pictures{claim(shell, options.window, 383).value(), claim(shell, options.window, 383).value()};
+    CHECK(code(claim(shell, options.window, 1).status()) == StatusCode::no_space); // Two, whatever their size.
+    for (u32 i = 0; i < 6; ++i)
+    {
+        const auto& next = pictures[i % 2];
+        CHECK(s.present(shell, show(options.window, next.buffer)));
+        CHECK(desk.look().back().window == options.window && desk.done(desk.scene.serial));
+        const auto released = desk.only(shell, OK_WINDOW_EVENT_BUFFER_RELEASED);
+        CHECK(released.size() == (i ? 1 : 0));
+    }
+
+    // A successor gets the same as soon as nothing maps the old pictures.
+    auto* const old = s.map_buffer(shell, pictures[0].offset, pictures[0].length, true).value();
+    desk.close(shell);
+    shell = {};
+    CHECK(s.open(shell, 1000, nullptr, &desk.panel_owner) && desk.select_shell(desk.desktop_number, 12));
+    CHECK(s.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, desk.desktop_number)));
+    options = desk.layer(OK_WINDOW_LAYER_PANEL);
+    CHECK(code(claim(shell, options.window, 768).status()) == StatusCode::no_space);
+    CHECK(claim(shell, options.window, room(shell).service_pixels / 1024));
+    desk.unmap(*old);
+    CHECK(claim(shell, options.window, 383));
+    CHECK(s.pages() == full + cost(768));
     desk.finish_typing();
+}
+
+// On any screen the shares of one desktop fit beside all that its programs may use.
+void one_desktop_pays_nothing()
+{
+    for (const auto& [width, height] : {std::pair{800U, 600U}, {1024U, 768U}, {1920U, 1080U}, {8192U, 8192U}})
+    {
+        ShellDesk desk;
+        CHECK(desk.service.set_screen(desk.compositor, Desk::screen(width, height)));
+        desk.fill(desk.other);
+        CHECK(desk.service.desktop(desk.desktop_number)->pages >= 4095);
+        Connection login{};
+        CHECK(
+            desk.service.open(login, 0, nullptr, &desk.login_owner) && desk.select_shell(desk.greeter, 13)
+            && desk.service.connect(login, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter))
+        );
+        auto budget = sized<ok_window_budget>();
+        CHECK(desk.service.get_budget(login, budget));
+        CHECK(width > 1920 || budget.service_pixels >= width * height); // The lock screen covers it.
+        desk.close(login);
+        if (width <= 1024)
+        {
+            CHECK(desk.desktop(desk.manager, 3000)); // Another user still logs in.
+        }
+        desk.close(desk.shell);
+        desk.finish();
+    }
 }
 
 void repaint_budget()
@@ -1560,6 +1622,7 @@ void shell_tests()
 {
     close_during_offer();
     protected_pictures();
+    one_desktop_pays_nothing();
     repaint_budget();
     passive_chain();
     one_popup_fit();

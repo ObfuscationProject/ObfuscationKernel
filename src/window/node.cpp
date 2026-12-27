@@ -1015,7 +1015,7 @@ public:
                     return result(buffer.status());
                 }
                 auto& picture = *buffer.value();
-                const bool reserved = picture.service_instance && !picture.mappings;
+                const bool reserved = picture.service && !picture.mappings;
                 ++picture.mappings;
                 mapping = {&picture, 0, false, reserved};
                 return 0;

@@ -917,6 +917,17 @@ struct Desk : Session
         return number;
     }
 
+    // Ordinary pictures until nothing more fits.
+    void fill(Connection& connection)
+    {
+        auto budget = sized<ok_window_budget>();
+        for (u32 number = 0, count = 0; service.get_budget(connection, budget) && budget.available_pixels; ++count)
+        {
+            number = count % OK_WINDOW_MAX_BUFFERS ? number : window(connection, toplevel()).value();
+            CHECK(buffer(connection, picture(number, 1024, budget.available_pixels / 1024)));
+        }
+    }
+
     void drain()
     {
         static_cast<void>(events(program));
@@ -2521,8 +2532,8 @@ void known_orders(u32 seed)
     {
         Desk desk;
         auto& state = desk.service;
-        const usize spare = 6 * (469 + buffer_tables(469));
-        state.limit({12 + spare, 16, 4 + spare / 3});
+        // The shares of a shell and of a greeter are two pages each.
+        state.limit({16, 16, 2});
         Connection login{};
         CHECK(state.open(login, 0, nullptr) && state.connect(login, 0, role(OK_WINDOW_ROLE_PROGRAM, desk.greeter)));
         const auto form = desk.window(login, toplevel()).value();

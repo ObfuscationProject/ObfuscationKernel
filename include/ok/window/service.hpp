@@ -43,7 +43,8 @@ constexpr usize buffer_tables(usize pages)
 // Opaque page offsets fit even a 32-bit byte offset.
 inline constexpr u32 buffer_offset_shift = 12;
 inline constexpr u32 last_buffer_number = 0xffff;
-// Two generations per shell and per ordinary desktop's engine.
+// Two pictures per shell and per ordinary desktop's engine. As many opens, for
+// a service and its replacement.
 inline constexpr u32 service_pictures = 2 * (2 * OK_WINDOW_MAX_DESKTOPS - 1);
 inline constexpr u32 user_connection_capacity = OK_WINDOW_MAX_CONNECTIONS;
 inline constexpr u32 ordinary_connections = 256 - service_pictures - 2;
@@ -93,7 +94,6 @@ struct Account
 struct Buffer
 {
     Account* account{};
-    u64 service_instance{};
     Buffer* next{}; // Held picture bucket or Retired list.
     u32 number{};
     u32 width{};
@@ -105,6 +105,7 @@ struct Buffer
     BufferState state{BufferState::program};
     bool greeter{}; // Charge class survives desktop teardown.
     bool held{};    // Part of the compositor's scene.
+    bool service{}; // Charged to a shell's or an engine's share.
     bool release_unread{};
     u32 picture{};    // Its number for the compositor; 0 for a clipboard item.
     u32 references{}; // Window, pending reply and mappings.
@@ -279,7 +280,7 @@ struct Desktop
     Connection* shell{};
     u64 shell_generation{};
     Designation shell_grant{}, method_grant{};
-    std::array<Buffer*, 4> protected_pictures{}; // Two shells, then two engines.
+    std::array<Buffer*, 4> protected_pictures{}; // The shell's two, then the engine's.
     Connection* method{};
     Connection* observers{};
     std::array<Layer, OK_WINDOW_MAX_LAYERS> layers{};
@@ -342,7 +343,6 @@ struct Connection
     u32 last_buffer{};
     u32 reserved_role{};
     u32 reserved_desktop{};
-    u64 service_instance{};
 
     [[nodiscard]] bool opened_by(u32 pid, u32 uid) const
     {
@@ -774,7 +774,10 @@ private:
         bool fits{};
     };
 
-    Space space(const ok_window_screen& screen) const;
+    Space space() const;
+    [[nodiscard]] usize service_share(const Desktop& desktop, bool shell) const;
+    [[nodiscard]] usize service_rest(const Desktop& desktop, bool shell) const;
+    [[nodiscard]] usize service_room(const Connection& connection) const;
     Status charge(Desktop& desktop, usize pages, Buffer& record);
     [[nodiscard]] bool newest_press(const Connection& connection, u32 serial) const;
     // Tells the program with the focus about an item it does not know.
@@ -813,7 +816,6 @@ private:
     Connection* wakes_{}; // Each once, newest first.
     usize pages_{};
     usize ordinary_pages_{};
-    u64 last_instance_{};
     PageLimits limits_{};
 
     enum class ScenePhase : u8
