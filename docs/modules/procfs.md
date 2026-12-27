@@ -56,8 +56,11 @@ directory listings run without the kernel lock: the process records are read
 under the task table, and which PID a node names under the provider's gate
 (rank `fs_provider`).
 
-A directory read continues by position. A process that ends between two
-`getdents64` calls of one listing can hide another from that listing.
+Native and Linux `getdents64` list the fixed names first, then PIDs in
+ascending order. Each provider page holds up to 32 entries. After a PID,
+the next page or call resumes strictly above the last PID returned, even
+if it has since been reaped. Removing an earlier entry cannot hide a live
+process. Treat the directory offset as an opaque continuation cookie.
 
 ## Native shutdown enumeration
 
@@ -74,11 +77,11 @@ scanning up to the highest PID ever issued.
    and whitespace. R, S and T are live targets, including stopped processes.
    Skip I (kernel) and Z (already exited). `PPid:` identifies direct and
    adopted children if needed. Close each file and the directory after use.
-3. Allow for disappearance between listing, reading and signalling. Check
-   the absolute shutdown deadline during each sweep. Drain wait4 separately
-   and repeat from a fresh directory open while needed and within budget.
-   A sweep can miss a concurrent fork or removal. An enumeration error does
-   not establish an empty system.
+3. A sweep is not a snapshot. A listed PID can disappear before the status
+   read or signal, and a fork after the last scan can escape the sweep.
+   Drain wait4 separately and repeat from a fresh directory open as needed.
+   Check the absolute shutdown deadline during each sweep. An enumeration
+   error does not establish an empty system.
 
 ## CPU time
 

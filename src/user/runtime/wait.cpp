@@ -566,11 +566,6 @@ Result<usize> arm_poll(
     {
         if (!scheduler.watch_channel(wait.ticket, channels[i].reason, channels[i].key))
         {
-            if (channels[i].reason == sched::ThreadWaitReason::child)
-            {
-                // A timer retry could hide an exit until the next tick.
-                return Status::no_memory("child event wait channel full");
-            }
             linked = false;
         }
     }

@@ -336,17 +336,39 @@ void child_events(Kernel& kernel)
     const auto id = owner.fd_table().entry(fd)->description;
     const auto copy = posix.duplicate(fd);
     CHECK(copy && scheduler.open_description(id)->references == 2);
-    const auto sockets = posix.unix_socketpair(0);
+    const auto sockets = posix.unix_socketpair(posix::o_NONBLOCK);
     CHECK(sockets);
-    const std::array<i32, 2> rights{sockets.value()[1], copy.value()};
     const std::byte byte{42};
-    CHECK(posix.send_unix_rights(sockets.value()[0], {&byte, 1}, rights).status().code() == StatusCode::unsupported);
+
+    struct Message
+    {
+        ok_msghdr header;
+        ok_iovec vector;
+        ok_cmsghdr control;
+        std::array<i32, 2> rights;
+        std::byte payload;
+    };
+
+    Message message{};
+    message.header.vectors = hw::user_begin + offsetof(Message, vector);
+    message.header.vector_count = 1;
+    message.header.control = hw::user_begin + offsetof(Message, control);
+    message.header.control_length = OK_CMSG_SPACE(sizeof(message.rights));
+    message.vector = {hw::user_begin + offsetof(Message, payload), 1};
+    message.control = {OK_CMSG_LEN(sizeof(message.rights)), OK_SOL_SOCKET, OK_SCM_RIGHTS};
+    message.rights = {sockets.value()[1], copy.value()};
+    message.payload = byte;
+    std::memcpy(mock::memory.data(), &message, sizeof(message));
+    CHECK(call({OK_SYS_SENDMSG, {static_cast<uptr>(sockets.value()[0]), hw::user_begin}}) == -OK_EINVAL);
+    CHECK(!scheduler.open_description(owner.fd_table().entry(sockets.value()[1])->description)->unix_queue_references);
     CHECK(!scheduler.open_description(id)->unix_queue_references);
+    std::byte received{};
+    CHECK(posix.read(sockets.value()[1], {&received, 1}).status().code() == StatusCode::would_block);
     CHECK(posix.close(sockets.value()[0]) && posix.close(sockets.value()[1]));
 
     std::array<ok_pollfd, 3> fds{{{fd, OK_POLLIN, 99}, {other, OK_POLLIN, 99}, {copy.value(), OK_POLLOUT, 99}}};
     auto output = [&] { std::memcpy(fds.data(), mock::memory.data(), sizeof(fds)); };
-    auto poll = [&](i32 ms, i64 expected, bool block = false)
+    auto poll = [&](i32 ms, i64 expected, bool block = false, bool unwatched = false)
     {
         std::memcpy(mock::memory.data(), fds.data(), sizeof(fds));
         bool complete = true;
@@ -357,7 +379,7 @@ void child_events(Kernel& kernel)
         {
             CHECK(thread.wait_registration.active());
             auto wait = native::poll_objects.resolve(native::poll_object(pid, thread.tid));
-            CHECK(wait && !wait.value()->unwatched);
+            CHECK(wait && wait.value()->unwatched == unwatched);
             scheduler.put_prev(0);
         }
         else
@@ -517,6 +539,7 @@ void child_events(Kernel& kernel)
     resume(2);
     CHECK(collect() == static_cast<i64>(winner));
 
+    const auto delayed = fork_child(pid);
     auto& channels = scheduler.wait_channels();
     std::array<u16, sched::WaitChannels::capacity()> held{};
     for (auto& entry : held)
@@ -524,7 +547,22 @@ void child_events(Kernel& kernel)
         entry = channels.insert(0, 0, {});
         CHECK(entry != sched::WaitChannels::none);
     }
-    poll(-1, -OK_ENOMEM);
+    // A short timeout wins over the retry timer.
+    poll(1, 0, true, true);
+    mock::now += 1'000'000;
+    scheduler.expire_deadlines(mock::now, expired);
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::timeout);
+    resume(0);
+
+    poll(-1, 0, true, true);
+    CHECK(scheduler.earliest_deadline() == mock::now + 10'000'000);
+    CHECK(scheduler.exit_process(delayed, 0) && thread.wait_registration.active());
+    mock::now += 10'000'000;
+    scheduler.expire_deadlines(mock::now, expired);
+    CHECK(thread.wait_registration.source() == sched::WakeSource::timer);
+    resume(2);
+    CHECK(fds[0].revents == OK_POLLIN && fds[1].revents == OK_POLLIN);
+    CHECK(collect() == static_cast<i64>(delayed));
     for (auto entry : held)
     {
         CHECK(channels.release(entry));

@@ -80,8 +80,9 @@ competing collector. Native parents receive no SIGCHLD. See
 Threads share the process's descriptor table. Separate opens and duplicates
 observe the same level. Each ready poll entry counts once. Closing one leaves
 the others intact. An armed poll pins its original descriptions across close
-and fd reuse. Fork omits all copies, UNIX rights transfer is refused, and
-successful exec closes all copies even if dup or F_SETFD cleared CLOEXEC.
+and fd reuse. Fork omits all copies. A UNIX `sendmsg` that includes one in
+`SCM_RIGHTS` fails with EINVAL before queuing any data or rights. Successful
+exec closes all copies even if dup or F_SETFD cleared CLOEXEC.
 Owner teardown cancels pending polls and drops their pins and descriptors.
 
 The native poll path retries under the kernel lock before reading the child
@@ -95,9 +96,10 @@ rearms against the original monotonic deadline. Zero milliseconds probes
 once, a negative timeout waits indefinitely, and expiry returns zero if
 nothing is ready.
 
-Poll can return ENOMEM, including when its object pool is full or the child
-channel cannot be linked. No status is consumed on failure. A supervisor can
-drain again and retry after a short delay capped by its remaining budget.
+If the wait-channel pool is full, poll keeps any links it made and retries
+all entries on a 10 ms timer, subject to the original deadline. This also
+covers the any-child channel. Exhausting the separate poll object pool can
+still return ENOMEM. No status is consumed on failure.
 Use [procfs](procfs.md#native-shutdown-enumeration) for live shutdown targets.
 
 ## Hosted coverage

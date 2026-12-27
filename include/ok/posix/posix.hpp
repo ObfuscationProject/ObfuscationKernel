@@ -642,8 +642,7 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
     };
     // The stream position is read and committed under the position lock.
     const sched::DescriptionPositionGuard position(scheduler_->position_lock(description));
-    usize page_start = description->offset > dots ? description->offset - dots : 0;
-    auto listing = page_at(page_start);
+    auto listing = page_at(description->offset > dots ? description->offset - dots : 0);
     if (!listing)
     {
         return listing.status();
@@ -686,19 +685,19 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
             }
         }
     }
-    usize written = 0;
+    usize written = 0, index = 0;
     for (;;)
     {
         const auto position = description->offset;
-        if (position >= dots && position - dots >= page_start + listing.value().count)
+        if (position >= dots && index == listing.value().count)
         {
             // A short page ends the directory; a full one may be followed by more.
             if (listing.value().count < listing.value().entries.size())
             {
                 break;
             }
-            page_start += listing.value().count;
-            listing = page_at(page_start);
+            listing = page_at(position - dots);
+            index = 0;
             if (!listing)
             {
                 return written ? Result<usize>{written} : Result<usize>{listing.status()};
@@ -708,8 +707,7 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
                 break;
             }
         }
-        const auto& source =
-            position < dots ? dot_entries[position] : listing.value().entries[position - dots - page_start];
+        const auto& source = position < dots ? dot_entries[position] : listing.value().entries[index];
         const auto name = source.name.view();
         if constexpr (Policy == DirectoryPolicy::linux)
         {
@@ -725,7 +723,14 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
                                : Result<usize>{Status::unsupported("entry has no qualified inode identity")};
             }
         }
-        auto emitted = consumer(source, static_cast<u64>(position + 1));
+        const usize next =
+            position < dots ? position + 1 : dots + description->node->next_directory_cookie(position - dots, source);
+        if (next <= position)
+        {
+            return written ? Result<usize>{written}
+                           : Result<usize>{Status::overflow("directory cookie did not advance")};
+        }
+        auto emitted = consumer(source, static_cast<u64>(next));
         if (!emitted)
         {
             return written ? Result<usize>{written} : Result<usize>{emitted.status()};
@@ -735,7 +740,11 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
             return written;
         }
         written += emitted.value();
-        description->offset = position + 1;
+        description->offset = next;
+        if (position >= dots)
+        {
+            ++index;
+        }
     }
     return written;
 }

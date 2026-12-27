@@ -8,7 +8,7 @@ earlier component candidates are not interchangeable with this union.
 
 The constrained `enumerate_directory<DirectoryPolicy>` callback publishes each
 complete record before advancing the shared description cursor. Native output
-retains its prior index-based inode and no-dot format. Linux output uses qualified
+uses the next cookie as its inode and omits dots. Linux output uses qualified
 provider inode identities, exactly one `.` and `..`, target byte order and eight
 byte alignment, including 32-bit profiles. Padding is zero. RAM hard links retain
 their shared inode; ext4 listings preserve the actual directory-entry inode.
@@ -29,8 +29,10 @@ complete bytes and preserves the next record position. Bytes partially written
 within a failed record are not rolled back; exact Linux within-record side effects
 and concurrent map revocation are outside this qualification.
 
-Cookies are logical positions in the bounded listing, stable only while the
-namespace is unchanged. dup/fork share them; independent opens do not. SEEK_SET
+Cookies normally count entries and are stable only while the namespace is
+unchanged. The [procfs root](../modules/procfs.md#nodes-and-ended-processes)
+resumes by PID after the fixed names. Linux accounts for its two dots separately.
+dup/fork share the cursor. Independent opens have separate cursors. SEEK_SET
 and SEEK_CUR retain existing signed native-word bounds. Linux directory SEEK_END
 returns EINVAL without changing position because directory byte size is not a
 cookie endpoint. Native seek behavior remains unchanged. No equality with Linux

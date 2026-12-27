@@ -268,7 +268,7 @@ Result<usize> SchedulerState::send_unix_rights(
             }
             if (open->child_events)
             {
-                return Status::unsupported("child events belong to the calling process");
+                return Status::invalid_argument("child events belong to the calling process");
             }
             // A description passed n times takes n references in this hold.
             usize taken{};

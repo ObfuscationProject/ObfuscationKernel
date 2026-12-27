@@ -483,6 +483,17 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
     return entry ? &entry->directory : nullptr;
 }
 
+usize ProcFileSystem::ProcNode::next_directory_cookie(usize current, const DirectoryEntry& entry) const
+{
+    if (kind_ != Kind::root || entry.metadata.type != NodeType::directory)
+    {
+        return current + 1;
+    }
+    // The inode keeps the PID even if the process has already been reaped.
+    const auto pid = entry.metadata.attributes.inode / pid_inode_stride;
+    return system_file_count + (owner_->source_.self ? 1 : 0) + static_cast<usize>(pid);
+}
+
 Result<DirectoryListing> ProcFileSystem::ProcNode::list(DirectoryReadIntent intent) const
 {
     auto listing = list_from(0, intent);
@@ -490,7 +501,8 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list(DirectoryReadIntent inte
     {
         return listing;
     }
-    auto more = list_from(directory_listing_capacity, intent);
+    const auto next = next_directory_cookie(directory_listing_capacity - 1, listing.value().entries.back());
+    auto more = list_from(next, intent);
     if (!more)
     {
         return more.status();
@@ -508,11 +520,12 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
     Result<DirectoryListing> result{std::in_place};
     auto& listing = result.value();
     const auto& source = owner_->source_;
-    usize position = 0;
+    usize skip = start;
     const auto add = [&](std::string_view name, const Metadata& metadata)
     {
-        if (position++ < start || listing.count == listing.entries.size())
+        if (skip)
         {
+            --skip;
             return;
         }
         auto& entry = listing.entries[listing.count++];
@@ -536,7 +549,8 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         add(file.name(), file.metadata());
     }
     std::array<u64, 16> pids;
-    u64 after = 0;
+    // After the fixed names, the remainder is the last PID returned.
+    u64 after = std::exchange(skip, 0);
     while (source.pids && listing.count < listing.entries.size())
     {
         const usize count = source.pids(source.context, after, pids);
@@ -544,7 +558,7 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         {
             break;
         }
-        for (usize i = 0; i < count; ++i)
+        for (usize i = 0; i < count && listing.count < listing.entries.size(); ++i)
         {
             after = pids[i];
             ProcProcess process;
