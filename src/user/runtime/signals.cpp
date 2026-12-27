@@ -3381,8 +3381,9 @@ bool private_signal_wait_call(
 bool private_signal_wait_pending(Kernel& kernel)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
-    for (const auto& record : signal_waits.records())
+    for (auto i = signal_waits.next_active(0); i < signal_waits.records().size(); i = signal_waits.next_active(i + 1))
     {
+        const auto& record = signal_waits.records()[i];
         if (record.phase == PrivateSignalWaitState::Phase::none)
         {
             continue;
@@ -3666,6 +3667,7 @@ void private_signal_probe(Kernel& kernel, sched::ProcessControlBlock& process)
     {
         return;
     }
+    settle_slots.set(process.process_slot(), true);
     for (auto& thread : process.live_threads())
     {
         if (!thread.native_active)

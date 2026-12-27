@@ -977,6 +977,13 @@ void provisional_default(Kernel& kernel)
         expect(scheduler.exit_pending(pid) == (mode == 0 || mode == 2));
         native::private_jobctl_settle(kernel);
         expect(scheduler.exit_pending(pid) == (mode == 0 || mode == 2));
+        if (mode == 3)
+        {
+            for (const auto slot : native::settle_slots.indices())
+            {
+                expect(slot != process.process_slot());
+            }
+        }
         if (mode == 1 || mode == 5)
         {
             if (mode == 1)

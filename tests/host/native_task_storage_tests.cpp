@@ -49,6 +49,23 @@ int main()
     CHECK(scheduler.process_count() == admitted);
     auto indexed = [] { return native::scan_table(native::poll_waits, false).size(); };
     CHECK(indexed() == admitted);
+    auto* last = scheduler.find(owners[admitted - 1]);
+    last->resources().personality = sched::UserPersonality::linux;
+    last->leader().native_active = true;
+    CHECK(scheduler.set_runnable(last->pid()) && scheduler.block_process(last->pid()));
+    CHECK(!native::private_signal_wait_pending(kernel));
+    CHECK(native::settle_slots.indices() == native::settle_slots.indices().end());
+    native::private_signal_probe(kernel, *last);
+    usize selected = 0;
+    for (auto& pending : scheduler.processes_in(native::settle_slots.indices()))
+    {
+        CHECK(&pending == last);
+        ++selected;
+    }
+    CHECK(selected == 1);
+    native::private_jobctl_settle(kernel);
+    CHECK(native::settle_slots.indices() == native::settle_slots.indices().end());
+    last->leader().native_active = false;
     auto release = [&](sched::ProcessId pid)
     {
         auto* pcb = scheduler.find(pid);

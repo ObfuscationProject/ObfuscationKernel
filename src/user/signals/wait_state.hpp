@@ -96,6 +96,7 @@ public:
             }
         }
         records_[thread.entry_stack.slot] = next;
+        active_.set_active(thread.entry_stack.slot, true);
         if (request.kind == SignalWaitKind::suspend)
         {
             thread.native_signal_mask = request.wanted;
@@ -163,6 +164,7 @@ public:
     {
         if (auto* r = find(thread); r && r->phase == Phase::delivery)
         {
+            active_.set_active(r->lease.slot, false);
             *r = {};
         }
     }
@@ -176,6 +178,7 @@ public:
             {
                 thread.wait_registration.cancel();
             }
+            active_.set_active(r->lease.slot, false);
             *r = {};
         }
     }
@@ -192,9 +195,15 @@ public:
         {
             if (r.pid == pid)
             {
+                active_.set_active(r.lease.slot, false);
                 r = {};
             }
         }
+    }
+
+    [[nodiscard]] usize next_active(usize first) const
+    {
+        return active_.next(first);
     }
 
     [[nodiscard]] const auto& records() const
@@ -209,6 +218,7 @@ public:
     }
 
 private:
+    memory::RowBits<memory::KernelEntryStackPool::capacity> active_{};
     memory::LeaseTable<Record> records_{};
     memory::LeaseTable<u64> epochs_{};
 };

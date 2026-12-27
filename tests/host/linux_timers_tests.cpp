@@ -786,7 +786,10 @@ void job_timer_dequeue(Kernel& kernel, bool flush)
     {
         process.leader().native_signal_mask = {};
         const native::SignalHold hold;
-        expect(native::jobctl_take_stop(*native::private_signal_find(g.pid), process.leader()) == 20);
+        expect(
+            native::jobctl_take_stop(*native::private_signal_find(g.pid), process.leader(), process.process_slot())
+            == 20
+        );
     }
     expect(!pending(kernel, g, 20));
     expect(kernel.scheduler().earliest_deadline() == 18004 * ms);

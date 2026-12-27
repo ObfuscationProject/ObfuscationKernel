@@ -10,6 +10,50 @@
 
 namespace ok::memory
 {
+// Writers serialize membership changes. Readers recheck each owner.
+template <usize Capacity>
+class RowBits
+{
+public:
+    void set_active(usize i, bool active)
+    {
+        const auto index = i / 32;
+        const auto bit = u32{1} << (i % 32);
+        const auto old = occupied_[index].load(std::memory_order_relaxed);
+        const auto word = active ? old | bit : old & ~bit;
+        occupied_[index].store(word, std::memory_order_release);
+        if ((word == 0) != (old == 0))
+        {
+            populated_.set(index, word != 0);
+        }
+    }
+
+    usize next(usize first) const
+    {
+        if (first < Capacity)
+        {
+            for (auto index : populated_.indices().from(first / 32))
+            {
+                auto slots = sched::SlotIndices{occupied_[index].load(std::memory_order_acquire)};
+                if (index == first / 32)
+                {
+                    slots = slots.from(first % 32);
+                }
+                if (slots != slots.end())
+                {
+                    return index * 32 + *slots;
+                }
+            }
+        }
+        return Capacity;
+    }
+
+private:
+    static constexpr usize words = (Capacity + 31) / 32;
+    std::array<std::atomic<u32>, words> occupied_{};
+    sched::TaskBits<(words + 31) / 32 * 32> populated_{};
+};
+
 // Storage is supplied before the owner is published. The caller serializes
 // attachment and retirement; only the owner or its quiescer changes a field.
 template <usize Capacity>
@@ -48,50 +92,25 @@ public:
         rows_[i].store(address, std::memory_order_release);
     }
 
-    void set_active(usize i, bool active)
-    {
-        const auto index = i / 32;
-        const auto bit = u32{1} << (i % 32);
-        const auto old = occupied_[index].load(std::memory_order_relaxed);
-        const auto word = active ? old | bit : old & ~bit;
-        occupied_[index].store(word, std::memory_order_release);
-        if ((word == 0) != (old == 0))
-        {
-            populated_.set(index, word != 0);
-        }
-    }
-
     uptr get(usize i) const
     {
         return rows_[i].load(std::memory_order_acquire);
     }
 
+    void set_active(usize i, bool active)
+    {
+        active_.set_active(i, active);
+    }
+
     usize next(usize first) const
     {
-        if (first < Capacity)
-        {
-            for (auto index : populated_.indices().from(first / 32))
-            {
-                auto slots = sched::SlotIndices{occupied_[index].load(std::memory_order_acquire)};
-                if (index == first / 32)
-                {
-                    slots = slots.from(first % 32);
-                }
-                if (slots != slots.end())
-                {
-                    return index * 32 + *slots;
-                }
-            }
-        }
-        return Capacity;
+        return active_.next(first);
     }
 
 private:
-    static constexpr usize words = (Capacity + 31) / 32;
     usize bytes_{};
     std::array<std::atomic<uptr>, Capacity> rows_{};
-    std::array<std::atomic<u32>, words> occupied_{};
-    sched::TaskBits<(words + 31) / 32 * 32> populated_{};
+    RowBits<Capacity> active_{};
 };
 
 template <typename T, usize Capacity>

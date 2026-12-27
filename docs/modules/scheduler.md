@@ -521,6 +521,12 @@ Orphan reaping visits only departed parentless slots other than init.
 Exit, reparenting and autoreap detach update the bitmap. A failed reap
 remains pending until the slot is successfully retired.
 
+Signal generation and parking mark process slots for stop and fatal
+decisions. A blocked recipient can need another review when an eligible
+peer changes its mask or exits. Terminal parks have a separate bitmap.
+The idle check visits registered signal waits only. The periodic queue
+and signal audits still examine all live owners.
+
 ## Admission
 
 The logical limit is 1,024 processes with eight TCBs each, or 8,192 thread

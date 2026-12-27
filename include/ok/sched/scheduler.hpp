@@ -2348,6 +2348,12 @@ public:
         return {slots_.data(), slots_.size(), occupied_slots()};
     }
 
+    [[nodiscard]] ProcessRange processes_in(ProcessIndices pending)
+    {
+        check_lookup("SchedulerState::processes_in");
+        return {slots_.data(), slots_.size(), pending};
+    }
+
     [[nodiscard]] ConstProcessRange processes() const
     {
         check_lookup("SchedulerState::processes");

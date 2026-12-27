@@ -2191,7 +2191,7 @@ struct ServingAcquire
 
 using StepLock = BasicStepLock<ServingAcquire>;
 
-// Housekeeping (spec 4.10): the sweeps over every process and over the global
+// Housekeeping (spec 4.10): pending process work and the global
 // wait tables, run by one CPU at a time (the try-only housekeeping token)
 // under the kernel lock, which their tables still need. CPU 0 runs them on
 // every pass and waits for the lock (serving its lines); another CPU only
@@ -2388,6 +2388,11 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
     if (!thread.native_active || wait.view == sched::SchedulerState::WaitView::not_waiting)
     {
         return;
+    }
+    if (private_signal_maybe_pending(kernel, process, thread))
+    {
+        const SignalHold signals;
+        settle_slots.set(process.process_slot(), true);
     }
     if (wait.wait_class == sched::WaitClass::deferred)
     {
