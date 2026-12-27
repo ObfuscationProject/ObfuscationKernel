@@ -1040,8 +1040,13 @@ void test_sparse_slots()
     CHECK(slot && slot.value().fd == 63);
     CHECK(!r.files.set_close_on_exec(63, true));
     CHECK(visits(r.files.occupied()) == 4 && r.files.open_count() == 3);
-    const auto failed = s.fork_process(pid);
-    CHECK(!failed && failed.status().code() == StatusCode::busy);
+    // The reservation stays with the parent. The child gets neither it nor its mask bit.
+    const auto early = s.fork_process(pid);
+    CHECK(early);
+    auto& fresh = s.find(early.value())->resources();
+    CHECK(visits(fresh.files.occupied()) == 3 && fresh.files.open_count() == 3 && !fresh.files.entry(63)->reservation);
+    CHECK(visits(r.files.occupied()) == 4 && r.files.entry(63)->reservation);
+    CHECK(s.exit_process(early.value(), 0) && s.wait_process(pid, early.value()));
     s.cancel_descriptor_slot(r, slot.value());
     CHECK(visits(r.files.occupied()) == 3);
     CHECK(s.install_descriptor(r, 63, 1, false));
