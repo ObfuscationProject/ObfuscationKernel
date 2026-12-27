@@ -42,8 +42,9 @@ create and removal require write/execute access on the parent directory. `/tmp`
 is initialized as `01777`. RAM file buffers are separate from node metadata:
 the RAM filesystems of a VFS share 512 nodes (`max_ram_nodes`) and 48 writable
 payload buffers of 4096 bytes, with at most 64 children per directory. A
-directory entry is a list record embedded in its node (320 bytes per
-node on LP64); only a further hard link takes one of 64 pooled records.
+directory entry is a list record embedded in its node. Only a further hard
+link takes one of 64 pooled records. The boot mount at /dev/shm uses separate
+storage for regular files.
 Exhaustion of any of these is ENOSPC, as on tmpfs, and `statfs` (`df -i /tmp`)
 reports the free nodes and buffers. The boot archive may take at most
 `max_ram_nodes - ram_runtime_reserve` (256) nodes and is refused at boot
@@ -168,11 +169,23 @@ a missing directory. The exclusive namespace gate protects the free mount
 slot through creation and attachment. A failed attachment removes the new
 directory. Shutdown detaches the mount after draining process resources.
 
-The mount can use 16 of the 48 RAM payload buffers, each 4096 bytes.
-Metadata reports a fixed epoch, as devfs does.
-Creation reserves one buffer per regular file even at zero length. Other
-RAM users can exhaust the common pool first. Statfs limits free blocks
-accordingly. Unlink keeps an open file charged until the last reference
-goes away. This provides the namespace for shm_open and shm_unlink.
-[Writable shared mappings](memory.md#linux-file-mappings) of those files
-still need a page-backed provider.
+When the native runtime mounts /dev/shm, each new regular file in its tree
+gets a shared-memory file from the native memfd store. The RAM inode supplies the
+name, owner, mode, fixed timestamps and link count. Directory listing,
+exclusive creation, sticky-directory checks, hard links and rename use the
+usual RAM paths. All opens share the same contents and size. Truncation,
+positioned I/O and append operate on the backing file. F_GET_SEALS returns
+F_SEAL_SEAL (1), as on Linux tmpfs. Further seals are refused.
+
+An empty file uses no payload frames. Growth allocates a zeroed frame per
+additional page. The allocated count in stat uses 512-byte units. Statfs
+reports a mount budget of half the managed native frames in 4096-byte
+blocks, with the existing RAM node limits. Unlink or rename over the last
+name preserves the data and its charge through the last open reference and
+[mapping](memory.md#linux-file-mappings). Recreating the name creates a
+different file. Shutdown detaches the mount before checking the shared
+file ledger.
+
+Standalone VFS users that mount without the native store keep the buffer
+implementation, including its limit of 16 of the 48 RAM buffers. Other RAM
+mounts and non-regular nodes keep their existing storage.

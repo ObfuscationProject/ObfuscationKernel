@@ -43,6 +43,10 @@ struct PageMapping
     // write-combining, 2 uncached). Records are always cached; a driver-backed
     // page (insert_device_page) carries what device_page_attribute granted.
     u8 attribute{0};
+    // Named tmpfs mappings retain their file slot across EOF invalidation.
+    u8 shm{};
+    u16 shm_slot{};
+    u32 shm_page{};
 };
 
 // The attribute a driver-backed user page gets on this profile for a request

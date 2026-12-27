@@ -444,6 +444,34 @@ i64 call(Kernel& kernel, syscall::Number number, std::array<uptr, 6> arguments)
     return result;
 }
 
+// Leave the file linked and mapped through halt. The mount owns the last reference.
+void named_memory(Kernel& kernel)
+{
+    mock::spaces_enabled = true;
+    auto storage = native::shared_files.storage();
+    storage.resize = native::resize_shm;
+    CHECK(kernel.vfs().mount_shm(storage) && kernel.vfs().shm_mounted());
+    const auto file = kernel.posix().open("/dev/shm/halt", posix::o_CREAT | posix::o_RDWR, 0600);
+    CHECK(file && kernel.posix().ftruncate(file.value(), 8192));
+    const auto address =
+        call(kernel, syscall::Number::mmap, {0, 8192, 3, posix::map_SHARED, static_cast<uptr>(file.value()), 0});
+    CHECK(address > 0 && native::shared_files.ledger().aliases == 2);
+    const auto child = call(kernel, syscall::Number::fork, {});
+    CHECK(child > 1 && native::shared_files.ledger().aliases == 4);
+    ++mock::shutdown_backend_owners;
+    CHECK(kernel.posix().ftruncate(file.value(), 4096));
+    CHECK(native::shared_files.ledger().aliases == 2);
+    for (auto pid : {i64{1}, child})
+    {
+        auto& resources = kernel.scheduler().find(pid)->resources();
+        CHECK(native::resolve_shm_fault(resources, address + 4096) == native::ModuleFaultResult::bus_error);
+    }
+    native::finish(kernel, child, 0);
+    CHECK(kernel.posix().wait(1, child));
+    CHECK(native::shared_files.ledger().aliases == 1);
+    CHECK(kernel.posix().close(file.value()));
+}
+
 i32 udp_socket(Kernel& kernel)
 {
     const auto fd = call(kernel, syscall::Number::socket, {OK_AF_INET, OK_SOCK_DGRAM, 0, 0, 0, 0});
@@ -600,7 +628,9 @@ int main(int argc, char** argv)
     }
     else if (mode == "halt")
     {
+        named_memory(kernel);
         clean_action(kernel, OK_POWER_HALT);
+        CHECK(!kernel.vfs().shm_mounted() && !native::shared_files.ledger().files);
     }
     else if (mode == "reboot-preflight")
     {

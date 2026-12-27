@@ -100,10 +100,6 @@ public:
         {
             return status;
         }
-        if (auto status = native::shutdown_verify_drained(*kernel); !status)
-        {
-            return status;
-        }
         if (auto status = kernel->shutdown_verify_producers_stopped(); !status)
         {
             return status;
@@ -112,7 +108,12 @@ public:
         {
             return status;
         }
-        return kernel->vfs().detach_shm();
+        // Linked files still own native frames until the mount goes away.
+        if (auto status = kernel->vfs().detach_shm(); !status)
+        {
+            return status;
+        }
+        return native::shutdown_verify_drained(*kernel);
     }
 
     Status seal_storage()

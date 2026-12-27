@@ -108,6 +108,33 @@ int main()
     test(
         [](Fixture& f)
         {
+            const auto storage = f.store.storage();
+            const auto file = storage.create(f.store, "named", 42, 42).value();
+            CHECK(f.store.mount_usage().limit == 8 && !f.store.mount_usage().used);
+            SharedMemoryFilesFaultProbe::allocation(f.store, 2);
+            SharedMemoryFilesFaultProbe::staged_release(f.store, true);
+            CHECK(f.store.resize(file, 4 * 4096).code() == StatusCode::no_memory);
+            CHECK(f.store.mount_usage().used == 2 && !f.store.info(file).value().size);
+            SharedMemoryFilesFaultProbe::staged_release(f.store, false);
+            CHECK(f.store.retry_retirement() && !f.store.mount_usage().used);
+            SharedMemoryFilesFaultProbe::allocation(f.store, ~usize{0});
+            const auto memfd = f.file();
+            CHECK(f.store.resize(memfd, 6 * 4096));
+            CHECK(!f.store.resize(file, 6 * 4096));
+            CHECK(!f.store.mount_usage().used && f.pool.user_count() == 6);
+            CHECK(f.store.release_description(memfd));
+            CHECK(f.store.resize(file, 8 * 4096));
+            CHECK(f.store.mount_usage().used == 8);
+            SharedMemoryFilesFaultProbe::final_release(f.store, true);
+            CHECK(!f.store.release_description(file));
+            CHECK(f.store.mount_usage().used == 8);
+            SharedMemoryFilesFaultProbe::final_release(f.store, false);
+            CHECK(f.store.retry_retirement() && !f.store.mount_usage().used);
+        }
+    );
+    test(
+        [](Fixture& f)
+        {
             const auto handle = f.file();
             CHECK(f.store.initialize_size(handle, 4096));
             CHECK(f.store.write(handle, 0, bytes("English Notes snapshot")).value() == 22);

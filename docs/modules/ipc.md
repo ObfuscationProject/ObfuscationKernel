@@ -27,7 +27,7 @@ words and signals. Each path has its own locks ([locking](locking.md)):
 | UDP and TCP | the network service gate (`net_service`, 13), then `net_stack` (38) | WP7a |
 | Futex | 64 bucket locks (42, and 43 for the second bucket of a pair); WAKE_OP and CMP_REQUEUE also hold the caller's `mm` | WP6 |
 | Signals | the signal gate (`signal`, 12); kill's lookups and group enumeration under the task table | WP7b |
-| Shared memory (memfd) | `shared_files` (66) for the tables and ledgers | Not yet: mapping a memfd is a file mapping, which still goes to the kernel lock |
+| Shared memory (memfd and /dev/shm) | `shm_gate` (21) for named mapping changes, `shared_files` (66) for the tables and ledgers | File mmap still takes the kernel lock |
 
 A free call that would block parks its thread on a wait channel and returns
 to the step; the waker completes the wait by ticket under the waiter's `task`
@@ -38,3 +38,10 @@ locks (scope=model).
 The [pipe adapter](../abi/linux-pipes.md) describes resizing and atomic
 writes. The [UNIX stream adapter](../abi/linux-unix-pathname.md) describes
 names, half-close, credentials and the fixed transport limits.
+
+Linux getsockopt at SOL_SOCKET returns the socket family for SO_DOMAIN
+(AF_UNIX, AF_INET or AF_INET6) and 0, 6 or 17 for SO_PROTOCOL on Unix
+streams, TCP or UDP respectively. The options use target-endian integers
+through direct calls and socketcall selector 15. SO_PROTOCOL and SO_DOMAIN
+are 38 and 39 on the generic ABI, 0x1028 and 0x1029 at level 0xffff on
+MIPS and MIPS64.

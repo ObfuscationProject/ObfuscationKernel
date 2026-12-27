@@ -1301,14 +1301,15 @@ Result<usize> PosixService::pread(Fd fd, std::span<std::byte> out, usize offset)
 
 Result<usize> PosixService::pread(const FileDescriptor& entry, std::span<std::byte> out, usize offset)
 {
-    if (entry.native_shared_file)
+    const auto handle = entry.native_shared_file ? entry.native_shared_file : vfs_->shm_file(entry.node);
+    if (handle)
     {
         if (!entry.readable)
         {
             return Status::bad_descriptor("shared file descriptor is not readable");
         }
         auto* service = scheduler_->shared_memory_files();
-        return service ? service->read(entry.native_shared_file, offset, out)
+        return service ? service->read(handle, offset, out)
                        : Result<usize>{Status::not_initialized("shared file owner is unavailable")};
     }
     if (entry.pty_endpoint || !entry.node || entry.pipe != sched::invalid_description || entry.input_console
@@ -1804,7 +1805,8 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
         case f_ADD_SEALS:
         case f_GET_SEALS:
         {
-            if (!entry->native_shared_file)
+            const auto handle = entry->native_shared_file ? entry->native_shared_file : vfs_->shm_file(entry->node);
+            if (!handle)
             {
                 return Status::unsupported("seals require a shared file provider");
             }
@@ -1815,7 +1817,7 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
             }
             if (command == f_GET_SEALS)
             {
-                auto metadata = service->info(entry->native_shared_file);
+                auto metadata = service->info(handle);
                 return metadata ? Result<i64>{static_cast<i64>(metadata.value().seals)}
                                 : Result<i64>{metadata.status()};
             }
@@ -1827,7 +1829,7 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
             {
                 return Status::invalid_argument("shared file seal argument exceeds its word width");
             }
-            auto status = service->add_seals(entry->native_shared_file, static_cast<u32>(argument));
+            auto status = service->add_seals(handle, static_cast<u32>(argument));
             return status ? Result<i64>{i64{0}} : Result<i64>{status};
         }
         case f_DUPFD:

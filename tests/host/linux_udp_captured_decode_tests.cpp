@@ -519,9 +519,9 @@ void exercise()
                 CHECK(!access && f.origins.has_tcp_immediate(f.thread()) && reads == before);
                 continue;
             }
-            if (selector == 8 || selector == 16 || selector == 17)
+            if (selector == 8 || selector == 15 || selector == 16 || selector == 17)
             {
-                // sendmsg and recvmsg first look whether a TCP stream owns the descriptor.
+                // Socket options and messages first probe the descriptor for Internet sockets.
                 CHECK(!access && !f.origins.has_tcp_immediate(f.thread()) && reads == before + (selector == 8 ? 0 : 1));
                 continue;
             }

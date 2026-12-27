@@ -28,10 +28,8 @@ namespace ok::user::native
 //
 // Sizes are bytes (Linux memfd): a file holds ceil(size / page) pages. It may
 // be resized any number of times unless sealed, by ftruncate or by a write past
-// its end, and mapped without seals: a
-// page is never released while mapped, because a shrink that would drop a
-// page with aliases or pins is refused (busy), so no mapping ever covers a
-// page beyond the end of the file (there is no file-fault path for SIGBUS).
+// its end. Shrink refuses aliases and pins. The named mount revokes affected
+// mappings before requesting a shrink. A memfd simply returns busy.
 class SharedMemoryFiles final : private NonCopyable
 {
     using Lock = smp::FineLock<smp::LockRank::shared_files>;
@@ -94,7 +92,7 @@ public:
             return handle_;
         }
 
-        [[nodiscard]] Result<SharedFileHandle> publish()
+        [[nodiscard]] Result<SharedFileHandle> publish(bool named = false)
         {
             if (!owner_)
             {
@@ -108,6 +106,8 @@ public:
             }
             file->state = State::live;
             file->description = true;
+            file->named = named;
+            file->seals = named ? seal_seal : 0;
             owner_ = nullptr;
             return handle_;
         }
@@ -147,6 +147,7 @@ public:
         bool description{};
         u32 uid{}, gid{};
         u64 inode{};
+        bool named{};
     };
 
     struct LedgerInfo
@@ -255,8 +256,97 @@ public:
             file->description,
             file->uid,
             file->gid,
-            file->inode
+            file->inode,
+            file->named
         };
+    }
+
+    [[nodiscard]] ShmStorage storage()
+    {
+        return {
+            this,
+            [](SharedMemoryFiles& files, std::string_view name, u32 uid, u32 gid) -> Result<SharedFileHandle>
+            {
+                auto reserved = files.reserve(name, uid, gid);
+                if (!reserved)
+                {
+                    return reserved.status();
+                }
+                return reserved.value().publish(true);
+            },
+            [](SharedMemoryFiles& files, SharedFileHandle handle) { return files.release_description(handle); },
+            [](SharedMemoryFiles& files, SharedFileHandle handle)
+            {
+                auto info = files.info(handle);
+                return info ? ShmStorage::Extent{info.value().size, info.value().pages} : ShmStorage::Extent{};
+            },
+            [](SharedMemoryFiles& files) { return files.mount_usage(); },
+            [](SharedMemoryFiles& files, SharedFileHandle handle, usize offset, std::span<std::byte> out)
+            { return files.read(handle, offset, out); },
+            [](SharedMemoryFiles& files, SharedFileHandle handle, usize offset, std::span<const std::byte> data)
+            {
+                auto written = files.write(handle, offset, data);
+                return written ? Status{} : written.status();
+            },
+            [](SharedMemoryFiles& files, SharedFileHandle handle, std::span<const std::byte> data)
+            {
+                auto appended = files.append(handle, data);
+                return appended ? Result<usize>{appended.value().offset} : Result<usize>{appended.status()};
+            },
+            [](SharedMemoryFiles& files, SharedFileHandle handle, usize size) { return files.resize(handle, size); }
+        };
+    }
+
+    [[nodiscard]] ShmStorage::Usage mount_usage() const
+    {
+        const Guard guard(lock_);
+        return {pool_ ? pool_->total_count() / 2 : 0, mount_pages_};
+    }
+
+    // A mapping record keeps its slot live even for a private snapshot or
+    // a revoked translation. Its frame reference retires separately.
+    Status retain_mapping(SharedFileHandle handle, usize pages)
+    {
+        const Guard guard(lock_);
+        auto* file = live(handle);
+        if (!file || !file->named)
+        {
+            return Status::bad_descriptor("named mapping lost its file");
+        }
+        if (pages > ~usize{0} - file->mappings)
+        {
+            return Status::overflow("named mapping count exhausted");
+        }
+        file->mappings += pages;
+        return {};
+    }
+
+    [[nodiscard]] SharedFileHandle mapped_file(u16 slot) const
+    {
+        const Guard guard(lock_);
+        if (slot >= file_capacity_ || !files_[slot].mappings)
+        {
+            return {};
+        }
+        return {static_cast<u64>(reinterpret_cast<uptr>(this)), files_[slot].generation, slot};
+    }
+
+    Status release_mapping(u16 slot, usize pages = 1)
+    {
+        const Guard guard(lock_);
+        if (slot >= file_capacity_ || !pages || pages > files_[slot].mappings)
+        {
+            return Status::bad_descriptor("named mapping has no file reference");
+        }
+        auto& file = files_[slot];
+        file.mappings -= pages;
+        if (file.mappings || file.aliases || file.description)
+        {
+            return {};
+        }
+        const auto retired = retire(file);
+        trim_files();
+        return retired;
     }
 
     Status add_seals(SharedFileHandle handle, u32 seals)
@@ -451,7 +541,7 @@ public:
         --file.aliases;
         --file.page_aliases[location.page];
         consumed = true;
-        if (file.aliases || file.description)
+        if (file.mappings || file.aliases || file.description)
         {
             return {};
         }
@@ -469,7 +559,7 @@ public:
             return Status::bad_descriptor("shared file provider hold is stale");
         }
         file->description = false;
-        if (file->aliases)
+        if (file->aliases || file->mappings)
         {
             return {};
         }
@@ -542,6 +632,7 @@ public:
                 const auto status = pool_->release_reference(cell.frame);
                 if (status)
                 {
+                    mount_pages_ -= cell.named;
                     cell = {};
                 }
                 else if (result)
@@ -552,6 +643,13 @@ public:
         }
         for (usize index = 0; index < file_capacity_; ++index)
         {
+            if (files_[index].state == State::live && files_[index].pending_end)
+            {
+                if (auto status = release_tail(files_[index]); !status && result)
+                {
+                    result = status;
+                }
+            }
             if (files_[index].state == State::retiring)
             {
                 if (auto status = retire(files_[index]); !status && result)
@@ -615,6 +713,13 @@ private:
                 {
                     return Status::bad_descriptor("shared file handle is foreign or stale");
                 }
+                if (file->pending_end)
+                {
+                    if (auto status = release_tail(*file); !status)
+                    {
+                        return status;
+                    }
+                }
                 auto planned = plan(*file);
                 if (!planned)
                 {
@@ -638,6 +743,10 @@ private:
                     commit(*file);
                     return Status::already_exists();
                 }
+                if (file->named && pages - file->pages > pool_->total_count() / 2 - mount_pages_)
+                {
+                    return Status::no_space("shared memory mount is full");
+                }
                 // A file can never hold more pages than the pool lets users own.
                 if (pages > pool_->user_capacity_count())
                 {
@@ -648,6 +757,12 @@ private:
                 auto reservation = reserve_size(count, base);
                 if (reservation)
                 {
+                    // Include concurrent growth before dropping shared_files.
+                    if (file->named)
+                    {
+                        mount_pages_ += count - base;
+                        reservation.value().charge_mount();
+                    }
                     file->sizing = true;
                 }
                 return reservation;
@@ -821,8 +936,9 @@ private:
     {
         State state{};
         bool description{};
+        bool named{};
         bool sizing{}; // initialize_size stages its frames outside the lock.
-        usize size{}, pages{}, aliases{};
+        usize size{}, pages{}, aliases{}, mappings{}, pending_end{};
         u32 seals{};
         u32 uid{}, gid{};
         u64 inode{}, generation{};
@@ -839,6 +955,7 @@ private:
         u64 reservation{};
         memory::PhysicalFrame frame{};
         Status failure{};
+        bool named{};
     };
 
     // Frames staged for one size initialization live in the future page index;
@@ -858,6 +975,7 @@ private:
             , base_(other.base_)
             , staged_(other.staged_)
             , identity_(other.identity_)
+            , named_(other.named_)
         {
         }
 
@@ -872,11 +990,20 @@ private:
         }
 
         // The caller holds the owner's lock.
+        void charge_mount()
+        {
+            named_ = true;
+        }
+
         void discard()
         {
             if (!owner_)
             {
                 return;
+            }
+            if (named_)
+            {
+                owner_->mount_pages_ -= count_ - base_;
             }
             for (usize index = base_; index < staged_; ++index)
             {
@@ -884,7 +1011,7 @@ private:
                 {
                     if (auto released = owner_->release_staged(frames_[index]); !released)
                     {
-                        owner_->retain_staged(identity_, frames_[index], released);
+                        owner_->retain_staged(identity_, frames_[index], released, named_);
                     }
                 }
             }
@@ -949,6 +1076,7 @@ private:
         memory::PhysicalFrame* frames_{};
         usize pages_{}, count_{}, base_{}, staged_{};
         u64 identity_{};
+        bool named_{};
     };
 
     [[nodiscard]] Result<SizeReservation> reserve_size(usize count, usize base = 0)
@@ -1003,7 +1131,7 @@ private:
         return SizeReservation{*this, frames, pages, count, base, identity};
     }
 
-    void retain_staged(u64 identity, const memory::PhysicalFrame& frame, Status failure)
+    void retain_staged(u64 identity, const memory::PhysicalFrame& frame, Status failure, bool named)
     {
         for (usize index = 0; index < cell_capacity_; ++index)
         {
@@ -1012,6 +1140,8 @@ private:
                 cell.state = LedgerState::retained;
                 cell.frame = frame;
                 cell.failure = failure;
+                cell.named = named;
+                mount_pages_ += named;
                 break;
             }
         }
@@ -1173,6 +1303,36 @@ private:
         return {};
     }
 
+    // Retain refused releases in the old index until retry or final retirement.
+    Status release_tail(File& file)
+    {
+        Status result{};
+        for (usize index = file.pages; index < file.pending_end; ++index)
+        {
+            auto& frame = file.frames[index];
+            if (!frame.owner)
+            {
+                continue;
+            }
+            if (auto released = pool_->release_reference(frame); !released)
+            {
+                if (first_cleanup_failure_)
+                {
+                    first_cleanup_failure_ = released;
+                }
+                result = released;
+                continue;
+            }
+            mount_pages_ -= file.named;
+            frame = {};
+        }
+        if (result)
+        {
+            file.pending_end = 0;
+        }
+        return result;
+    }
+
     // The caller holds the lock. Pages from `pages` on go back to the pool
     // only if nobody maps or pins them; the cut part of the last kept page is
     // zeroed (Linux truncate_pagecache_range).
@@ -1194,25 +1354,19 @@ private:
                 return Status::busy("shared file shrink would drop a pinned page");
             }
         }
-        for (usize index = pages; index < file.pages; ++index)
-        {
-            if (auto released = pool_->release_reference(file.frames[index]); !released && first_cleanup_failure_)
-            {
-                first_cleanup_failure_ = released;
-            }
-            file.frames[index] = {};
-            file.page_aliases[index] = 0;
-        }
+        file.pending_end = file.pages;
+        file.pages = pages;
+        static_cast<void>(release_tail(file));
         if (pages && size % page_size && size < file.size)
         {
             auto* bytes = reinterpret_cast<std::byte*>(file.frames[pages - 1].address);
-            const usize end = file.size < pages * page_size ? file.size - (pages - 1) * page_size : page_size;
+            const usize end =
+                !file.named && file.size < pages * page_size ? file.size - (pages - 1) * page_size : page_size;
             for (usize offset = size % page_size; offset < end; ++offset)
             {
                 bytes[offset] = std::byte{};
             }
         }
-        file.pages = pages;
         file.size = size;
         return {};
     }
@@ -1221,12 +1375,12 @@ private:
     // releases an empty table.
     Status retire(File& file)
     {
-        if (file.description || file.aliases)
+        if (file.description || file.aliases || file.mappings)
         {
             return Status::busy("shared file still has an owner");
         }
         file.state = State::retiring;
-        Status result{};
+        Status result = release_tail(file);
         for (usize index = 0; index < file.pages; ++index)
         {
             if (file.frames[index].owner)
@@ -1240,6 +1394,7 @@ private:
 #endif
                 if (released)
                 {
+                    mount_pages_ -= file.named;
                     file.frames[index] = {};
                 }
                 else
@@ -1284,6 +1439,7 @@ private:
     mutable Lock lock_{};
     NativePagePool* pool_{};
     File* files_{};
+    usize mount_pages_{};
     usize file_capacity_{}, file_pages_{};
     Cell* cells_{};
     usize cell_capacity_{}, cell_pages_{};

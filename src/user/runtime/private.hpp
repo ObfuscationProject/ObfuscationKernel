@@ -1054,6 +1054,14 @@ enum class ModuleFaultResult : u8
 // no lock held and installs it under mm, asking again after a zap or unmap
 // that raced it. `translations` is the mm translation sequence the entry saw.
 ModuleFaultResult resolve_module_fault(sched::ProcessResources& resources, uptr address, u32 translations);
+ModuleFaultResult resolve_shm_fault(sched::ProcessResources& resources, uptr address);
+
+inline ModuleFaultResult resolve_file_fault(sched::ProcessResources& resources, uptr address, u32 translations)
+{
+    const auto module = resolve_module_fault(resources, address, translations);
+    return module == ModuleFaultResult::none ? resolve_shm_fault(resources, address) : module;
+}
+
 // A kernel copy's recovery: maps every untranslated page of module file
 // mappings in [address, address + size). Returns how many it mapped.
 usize populate_module_pages(sched::ProcessResources& resources, uptr address, usize size);
@@ -1103,8 +1111,11 @@ Result<uptr> native_mmap(
     uptr offset,
     fs::Node* source = nullptr,
     usize file_size = 0,
-    SharedFileHandle shared_file = {}
+    SharedFileHandle shared_file = {},
+    bool writable = true
 );
+
+Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size);
 
 Status native_mprotect(sched::ProcessResources& resources, uptr address, usize length, uptr protection);
 

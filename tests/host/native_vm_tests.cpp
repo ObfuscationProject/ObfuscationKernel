@@ -2746,6 +2746,93 @@ void check_resizable_unsealed_shared_file()
     CHECK(!native::shared_files.valid(file) && native::shared_files.ledger().files == 0);
 }
 
+void check_named_shared_file()
+{
+    Fixture fixture;
+    auto& resources = fixture.resources;
+    auto& files = native::shared_files;
+    CHECK(files.bind(native::page_pool));
+    auto storage = files.storage();
+    auto named = storage.create(files, "data", 12, 34);
+    CHECK(named);
+    const auto file = named.value();
+    constexpr usize size = 2 * hw::page_size;
+    auto empty = native::native_mmap(resources, 0, size, 3, posix::map_SHARED, 3, 0, nullptr, 0, file, true);
+    CHECK(empty && native::resolve_shm_fault(resources, empty.value()) == native::ModuleFaultResult::bus_error);
+    CHECK(native::resize_shm(files, file, size));
+    CHECK(native::resolve_shm_fault(resources, empty.value()) == native::ModuleFaultResult::resolved);
+    CHECK(native::native_munmap(resources, empty.value(), size));
+    auto map = [&](uptr flags, uptr protection, bool writable)
+    { return native::native_mmap(resources, 0, size, protection, flags, 3, 0, nullptr, size, file, writable); };
+    CHECK(map(posix::map_SHARED, 3, false).status().code() == StatusCode::denied);
+    auto shared = map(posix::map_SHARED, 3, true);
+    auto readonly = map(posix::map_SHARED, 1, false);
+    CHECK(shared && readonly);
+    CHECK(native::native_mprotect(resources, readonly.value(), size, 3).code() == StatusCode::denied);
+    auto address = shared.value() + hw::page_size;
+    auto* page = mock::page(resources.native_space, address);
+    CHECK(
+        page
+        && page->physical_address
+               == mock::page(resources.native_space, readonly.value() + hw::page_size)->physical_address
+    );
+    const auto original_frame = page->physical_address;
+    reinterpret_cast<std::byte*>(original_frame)[0] = std::byte{88};
+    auto snapshot = map(posix::map_PRIVATE, 3, false);
+    CHECK(snapshot);
+    auto* copy = mock::page(resources.native_space, snapshot.value() + hw::page_size);
+    CHECK(
+        copy && copy->physical_address != original_frame
+        && *reinterpret_cast<std::byte*>(copy->physical_address) == std::byte{88}
+    );
+    mock::fail_update = true;
+    CHECK(!native::resize_shm(files, file, 1));
+    mock::fail_update = false;
+    CHECK(files.info(file).value().size == size && mock::page(resources.native_space, address));
+    *reinterpret_cast<std::byte*>(copy->physical_address) = std::byte{77};
+    const auto pinned = files.page(file, 1).value();
+    CHECK(native::page_pool.pin(pinned));
+    CHECK(native::resize_shm(files, file, 123).code() == StatusCode::busy);
+    CHECK(native::page_pool.unpin(pinned));
+    const auto private_address = snapshot.value() + hw::page_size;
+    CHECK(native::resolve_shm_fault(resources, private_address) == native::ModuleFaultResult::resolved);
+    CHECK(
+        *reinterpret_cast<std::byte*>(mock::page(resources.native_space, private_address)->physical_address)
+        == std::byte{77}
+    );
+    CHECK(native::resolve_shm_fault(resources, address) == native::ModuleFaultResult::resolved);
+    native::NativePagePoolFaultProbe::exact_release(native::page_pool, pinned, 1);
+    CHECK(!native::resize_shm(files, file, 123));
+    CHECK(native::retry_quarantined_retirement());
+    native::NativePagePoolFaultProbe::exact_release(native::page_pool, pinned, 1);
+    CHECK(native::resize_shm(files, file, 123));
+    CHECK(files.mount_usage().used == 2);
+    CHECK(files.retry_retirement());
+    CHECK(!mock::page(resources.native_space, address) && mock::page(resources.native_space, shared.value()));
+    CHECK(files.mount_usage().used == 1);
+    CHECK(native::native_mprotect(resources, address, hw::page_size, 3));
+    for (auto base : {shared.value(), readonly.value(), snapshot.value()})
+    {
+        CHECK(native::resolve_shm_fault(resources, base + hw::page_size + 12) == native::ModuleFaultResult::bus_error);
+    }
+    CHECK(native::resize_shm(files, file, size));
+    CHECK(native::resolve_shm_fault(resources, address) == native::ModuleFaultResult::resolved);
+    CHECK(mock::page(resources.native_space, address)->physical_address == files.page(file, 1).value().address);
+    CHECK(native::resolve_shm_fault(resources, private_address) == native::ModuleFaultResult::resolved);
+    CHECK(
+        *reinterpret_cast<std::byte*>(mock::page(resources.native_space, private_address)->physical_address)
+        == std::byte{}
+    );
+    CHECK(*reinterpret_cast<std::byte*>(files.page(file, 1).value().address) == std::byte{});
+    CHECK(files.release_description(file));
+    CHECK(native::native_munmap(resources, shared.value(), size));
+    CHECK(native::native_munmap(resources, readonly.value(), size));
+    CHECK(files.valid(file));
+    CHECK(native::native_munmap(resources, snapshot.value(), size));
+    CHECK(!files.valid(file) && !files.mount_usage().used);
+    native::release_address_space(resources);
+}
+
 int main(int argc, char**)
 {
     if (argc > 1)
@@ -2812,6 +2899,7 @@ int main(int argc, char**)
     check_areas_follow_the_records();
     check_mremap_anonymous();
     check_resizable_unsealed_shared_file();
+    check_named_shared_file();
 #ifdef OK_NATIVE_COW_FORK
     check_exec_closes_module_mappings();
     check_copy_on_write_fork();

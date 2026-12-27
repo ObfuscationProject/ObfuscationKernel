@@ -705,6 +705,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         }
         fs::Node* source = nullptr;
         usize file_size = 0;
+        std::optional<sched::PinnedDescription> pinned;
         if ((a[3] & posix::map_ANONYMOUS) == 0)
         {
             const auto fd = static_cast<__INTPTR_TYPE__>(a[4]);
@@ -712,9 +713,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -9;
             }
-            const auto* slot = process->resources().files.entry(static_cast<i32>(fd));
-            const auto* description =
-                slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+            pinned.emplace(kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(fd), true));
+            const auto* description = pinned->get();
             if (!description || !description->used || (!description->node && !description->native_shared_file))
             {
                 return -9;
@@ -723,22 +723,18 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             {
                 return -13;
             }
-            if (description->native_shared_file)
+            const auto handle = description->native_shared_file ? description->native_shared_file
+                                                                : kernel.vfs().shm_file(description->node);
+            if (handle)
             {
-                if ((a[2] & posix::prot_WRITE) && !description->writable)
+                if ((a[3] & posix::map_SHARED) && (a[2] & posix::prot_WRITE) && !description->writable)
                 {
                     return -13;
                 }
-                const auto handle = description->native_shared_file;
                 auto metadata = shared_files.info(handle);
                 if (!metadata)
                 {
                     return error(metadata.status());
-                }
-                const auto id = slot->description;
-                if (auto status = kernel.scheduler().retain_description(id); !status)
-                {
-                    return error(status);
                 }
                 auto mapped = native_mmap(
                     process->resources(),
@@ -750,13 +746,9 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                     a[5],
                     nullptr,
                     metadata.value().size,
-                    handle
+                    handle,
+                    description->writable
                 );
-                if (auto status = kernel.scheduler().release_description(id); !status)
-                {
-                    runtime_failure = status;
-                    return error(status);
-                }
                 return mapped ? static_cast<i64>(mapped.value()) : error(mapped.status());
             }
             if (a[3] & posix::map_SHARED)
@@ -1649,7 +1641,9 @@ Status start(Kernel& kernel, fs::BootArchive archive)
             return status;
         }
     }
-    if (auto status = kernel.vfs().mount_shm(); !status)
+    auto shm = shared_files.storage();
+    shm.resize = resize_shm;
+    if (auto status = kernel.vfs().mount_shm(shm); !status)
     {
         return status;
     }
@@ -3519,18 +3513,23 @@ bool step(Kernel& kernel)
         else if (
             const auto module_fault =
                 trap.value().kind == hw::TrapKind::page_fault
-                    ? resolve_module_fault(process->resources(), trap.value().fault_address, translations)
+                    ? resolve_file_fault(process->resources(), trap.value().fault_address, translations)
                     : ModuleFaultResult::none;
             module_fault != ModuleFaultResult::none
         )
         {
-            // A module file mapping (module-files.md row 15): the module
-            // supplied the page, or the access ends with a signal.
+            // A file mapping supplied the page or refused the access.
             if (module_fault != ModuleFaultResult::resolved)
             {
                 lock.take();
                 emit("OK_NATIVE scope=hardware fault=contained\n");
-                finish(kernel, chosen.pid, 0, module_fault == ModuleFaultResult::bus_error ? 7 : 11);
+                const auto& numbering = private_job_numbering(process->resources().personality);
+                finish(
+                    kernel,
+                    chosen.pid,
+                    0,
+                    module_fault == ModuleFaultResult::bus_error ? job::translate(job::generic, numbering, 7) : 11
+                );
             }
         }
         else if (
