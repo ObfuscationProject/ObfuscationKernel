@@ -365,7 +365,10 @@ allocated, cleared or freed, nothing is copied from or to a program and nobody
 is woken. It takes `module_files` for file references and samples the clock
 for `LOCK`. One pass collects references for all pending wakes, at most one
 per connection. The node wakes that batch outside the lock. Later changes
-belong to the calls that made them. Creating a buffer charges it
+belong to the calls that made them. Creating a window reserves its number
+and quota privately. Only after a successful reply and a fresh check of the
+desktop and popup parent does the node publish the window and its initial
+`CONFIGURE`. A failed reply releases the reservation. Creating a buffer charges it
 under the lock and finds and clears its pages without it. The node reserves
 a number and slot under the lock and holds a reference during copyout.
 Mapping, presentation and destruction reject the pending buffer. The node

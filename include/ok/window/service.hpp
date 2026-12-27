@@ -336,6 +336,8 @@ public:
 
     // `record`: value-initialized; the service's from success until it is retired.
     Status create_window(Connection& connection, ok_window_create& request, Window& record);
+    Status reserve_window(Connection& connection, ok_window_create& request, Window& record);
+    Status finish_window(Connection& connection, const ok_window_create& request, Window& record, bool publish);
     Status destroy_window(Connection& connection, uptr number, Retired& retired);
     Status set_window(Connection& connection, const ok_window_set& request);
 

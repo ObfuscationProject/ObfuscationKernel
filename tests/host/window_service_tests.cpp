@@ -3102,8 +3102,21 @@ void through_the_node(Machine& machine)
     ok_window_event events[4]{};
     CHECK(program.read(events, sizeof(events)) == -OK_EAGAIN && program.read(events, 47) == -OK_EINVAL);
     auto window = toplevel();
-    stores_until_fault = 0;
-    CHECK(program(OK_WINDOW_IOC_CREATE_WINDOW, window) == -OK_EFAULT);
+    std::mt19937 orders(13);
+    for (unsigned i = 0; i < 12; ++i)
+    {
+        during_copy = [&]
+        {
+            CHECK(!program.poll() && program.read(events, sizeof(events)) == -OK_EAGAIN);
+            const auto& client = *static_cast<Connection*>(program.file->private_data);
+            CHECK(!client.windows && client.window_count == 1);
+            CHECK(program.number(OK_WINDOW_IOC_DESTROY_WINDOW, i + 1) == -OK_ENXIO);
+            stores_until_fault = 0;
+        };
+        window.width = 50 + orders() % 100;
+        CHECK(program(OK_WINDOW_IOC_CREATE_WINDOW, window) == -OK_EFAULT);
+        CHECK(!during_copy && !program.poll());
+    }
     CHECK(program(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0 && program.poll() == module_poll_in);
     CHECK(program.read(nullptr, sizeof(events)) == -OK_EFAULT);
     CHECK(program.read(events, sizeof(events)) == sizeof(events[0]) && events[0].window == window.window);
@@ -3125,6 +3138,11 @@ void through_the_node(Machine& machine)
     CHECK(!during_copy && !connection.account->pages && !connection.desktop->pages && !connection.windows->buffers[0]);
 
     // Losing the window during copy drops only its reference.
+    auto parent = toplevel();
+    CHECK(program(OK_WINDOW_IOC_CREATE_WINDOW, parent) == 0);
+    auto menu = popup(parent.window);
+    during_copy = [&] { CHECK(program.number(OK_WINDOW_IOC_DESTROY_WINDOW, parent.window) == 0); };
+    CHECK(program(OK_WINDOW_IOC_CREATE_WINDOW, menu) == -OK_ENXIO && !program.poll());
     auto closing = toplevel();
     CHECK(program(OK_WINDOW_IOC_CREATE_WINDOW, closing) == 0);
     auto lost = picture(closing.window);

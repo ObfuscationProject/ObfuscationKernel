@@ -793,6 +793,12 @@ Status Service::unlock_desktop(const Connection& manager, uptr number)
 
 Status Service::create_window(Connection& connection, ok_window_create& request, Window& record)
 {
+    const auto status = reserve_window(connection, request, record);
+    return status ? finish_window(connection, request, record, true) : status;
+}
+
+Status Service::reserve_window(Connection& connection, ok_window_create& request, Window& record)
+{
     if (auto status = usable(connection); !status)
     {
         return status;
@@ -808,8 +814,8 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     auto& desktop = *connection.desktop;
     if (popup)
     {
-        record.parent = own_window(connection, request.parent);
-        if (!record.parent || record.parent->dismissed)
+        const auto* parent = own_window(connection, request.parent);
+        if (!parent || parent->dismissed)
         {
             return Status::no_device("no such parent");
         }
@@ -832,7 +838,6 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     } while (!last_window_ || desktop.index->slots[slot_of(last_window_)] || find_window(last_window_));
     record.number = last_window_;
     record.kind = request.kind;
-    record.connection = &connection;
     record.born = desktop.input_serial;
     record.x = request.x;
     record.y = request.y;
@@ -841,12 +846,41 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
         // Each new one a little further from the corner.
         record.x = record.y = static_cast<i32>(32 * (1 + desktop.windows % 8));
     }
+    // A slot without a connection reserves the number but cannot be used.
+    desktop.index->slots[slot_of(record.number)] = &record;
+    ++connection.window_count;
+    ++desktop.windows;
+    request.window = record.number;
+    return Status::success();
+}
+
+Status Service::finish_window(Connection& connection, const ok_window_create& request, Window& record, bool publish)
+{
+    auto* desktop = connection.desktop;
+    if (desktop)
+    {
+        --desktop->windows;
+        desktop->index->slots[slot_of(record.number)] = nullptr;
+        if (request.parent)
+        {
+            record.parent = own_window(connection, request.parent);
+            publish &= record.parent && !record.parent->dismissed;
+        }
+    }
+    if (!desktop || !publish)
+    {
+        --connection.window_count;
+        if (connection.account)
+        {
+            --connection.account->windows;
+        }
+        return Status::no_device("window creation cancelled");
+    }
+    record.connection = &connection;
     record.next = connection.windows;
     connection.windows = &record;
-    ++connection.window_count;
-    stack(desktop, record);
+    stack(*desktop, record);
     configure(record, request.width, request.height);
-    request.window = record.number;
     return Status::success();
 }
 
@@ -3026,7 +3060,7 @@ Window* Service::find_window(u32 number)
     for (auto& desktop : desktops_)
     {
         auto* window = desktop.index ? desktop.index->slots[slot_of(number)] : nullptr;
-        if (window && window->number == number)
+        if (window && window->connection && window->number == number)
         {
             return window;
         }

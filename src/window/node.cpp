@@ -294,18 +294,19 @@ Status create_window(Connection& connection, const ModuleCall& call, uptr argume
     {
         return Status::no_memory("window record");
     }
-    if (auto status = run([&](Retired&) { return service.create_window(connection, record, *window); }); !status)
+    if (auto status = run([&](Retired&) { return service.reserve_window(connection, record, *window); }); !status)
     {
         discard(window);
         return status;
     }
     const auto stored = store(call, argument, record);
-    if (!stored)
+    const auto finished =
+        run([&](Retired&) { return service.finish_window(connection, record, *window, stored.ok()); });
+    if (!finished)
     {
-        static_cast<void>(run([&](Retired& retired)
-                              { return service.destroy_window(connection, record.window, retired); }));
+        discard(window);
     }
-    return stored;
+    return stored ? finished : stored;
 }
 
 Status create_buffer(Connection& connection, const ModuleCall& call, uptr argument)
