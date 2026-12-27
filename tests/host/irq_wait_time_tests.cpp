@@ -319,6 +319,7 @@ static void check_irq_follow_against_leave()
         std::thread top_half(
             [&]
             {
+                const smp::ScopedHostedCpu hosted{1};
                 while (!go.load(std::memory_order_acquire))
                     ;
                 for (int attempt = 0; attempt < 8; ++attempt)
@@ -363,6 +364,47 @@ static void concurrent_service(void* context, interrupt::IrqLine line)
     std::this_thread::yield();
     state.calls.fetch_add(1);
     state.running.fetch_sub(1);
+}
+
+static void check_live_binding_report()
+{
+    interrupt::ModelIrqChip chip;
+    interrupt::IrqRouter<interrupt::ModelIrqChip> router(chip);
+    CHECK(chip.initialize());
+    std::atomic<bool> observed{};
+    std::thread reader(
+        [&]
+        {
+            const smp::ScopedHostedCpu remote{1};
+            for (usize n = 0; n < 100; ++n)
+            {
+                while (!router.bound(7))
+                {
+                    std::this_thread::yield();
+                }
+                observed.store(true, std::memory_order_relaxed);
+                while (router.bound(7))
+                {
+                    std::this_thread::yield();
+                }
+                observed.store(false, std::memory_order_relaxed);
+            }
+        }
+    );
+    for (usize n = 0; n < 100; ++n)
+    {
+        CHECK(router.bind(7, interrupt::IrqTrigger::level, service, nullptr));
+        while (!observed.load(std::memory_order_relaxed))
+        {
+            std::this_thread::yield();
+        }
+        CHECK(router.unbind(7, service, nullptr));
+        while (observed.load(std::memory_order_relaxed))
+        {
+            std::this_thread::yield();
+        }
+    }
+    reader.join();
 }
 
 static void check_irq_router_concurrency()
@@ -1235,6 +1277,7 @@ int main()
     check_irq_routing();
     check_irq_retarget_away();
     check_irq_follow_against_leave();
+    check_live_binding_report();
     check_irq_router_concurrency();
     check_irq_unbind_waits_for_running();
     check_irq_self_unbind();

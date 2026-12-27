@@ -38,7 +38,8 @@ lists, statistics and every controller read-modify-write sequence (GICD_ICFGR,
 the PLIC enable words and thresholds, the 8259 mask shadow, the I/O APIC's
 index/data register pair) under one
 `irq_router` lock, taken with interrupts masked and never held while a
-handler runs. A drain claims a line's pending flag by atomic exchange, so one
+handler runs. Live bound-line and handler-range reports take the same
+lock as binding and removal. A drain claims a line's pending flag by atomic exchange, so one
 CPU at a time runs that line's handlers, and the line stays masked from its
 top half until they return. Driver attachment normally holds the kernel
 lock and uses `bind_platform_irq`. For delayed attachment ObfuscationOS

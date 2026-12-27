@@ -405,6 +405,7 @@ public:
 
     [[nodiscard]] bool bound(IrqLine line) const
     {
+        Guard guard(lock_);
         return line < max_irq_lines && lines_[line].count != 0;
     }
 
@@ -666,7 +667,7 @@ private:
     }
 
     Chip& chip_;
-    smp::RankedSpinLock<smp::LockRank::irq_router> lock_{};
+    mutable smp::RankedSpinLock<smp::LockRank::irq_router> lock_{};
     std::array<Line, max_irq_lines> lines_{};
     std::array<std::atomic<usize>, max_irq_lines> delivered_{};
     std::array<std::atomic<usize>, max_irq_lines> serviced_{};
