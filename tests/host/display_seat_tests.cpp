@@ -261,7 +261,7 @@ void present_and_vblank(display::Seat& seat, FakeScanout& scanout)
     CHECK(seat.present(10, 0, 1, 4, now, page_of).status().code() == StatusCode::invalid_argument);
     CHECK(seat.present(10, 0, 2, 0, now, page_of).status().code() == StatusCode::invalid_argument);
     auto presented = seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of);
-    CHECK(presented && scanout.activations == 1 && scanout.flushes == 1 && seat.active(0));
+    CHECK(presented && scanout.activations == 1 && scanout.flushes == 2 && seat.active(0));
     CHECK(scanout.pixel(0, 0) == 0x00112233u && scanout.pixel(23, 10) == 0x00445566u);
     CHECK(scanout.pixel(24, 10) == 0x00778899u && scanout.pixel(99, 39) == 0x00abcdefu);
     CHECK((scanout.last_flush == std::array<u32, 4>{0, 0, 100, 40}));

@@ -33,10 +33,8 @@
 namespace ok::window
 {
 inline constexpr usize buffer_page_size = 4096;
-// A buffer's number names its mmap offset: 2^28 bytes apart, the largest
-// buffer (8192 * 8192 * 4). 16-bit numbers keep the offset inside the 44 bits
-// a 32-bit program's mmap2 can express.
-inline constexpr u32 buffer_offset_shift = 28;
+// Opaque page offsets fit even a 32-bit byte offset.
+inline constexpr u32 buffer_offset_shift = 12;
 inline constexpr u32 last_buffer_number = 0xffff;
 // Connections one user other than root may hold open, in all roles.
 inline constexpr u32 user_connection_capacity = 128;
@@ -46,7 +44,7 @@ inline constexpr usize pressed_capacity = 32;
 inline constexpr u32 double_click_milliseconds = 400;
 // How long a locked desktop's last picture may stay before the screen goes black.
 inline constexpr u64 cover_nanoseconds = 1'000'000'000;
-static_assert(u64{OK_WINDOW_MAX_EDGE} * OK_WINDOW_MAX_EDGE * 4 <= u64{1} << buffer_offset_shift);
+static_assert((u64{last_buffer_number} << buffer_offset_shift) <= ~u32{0});
 
 struct Connection;
 struct Desktop;
@@ -136,6 +134,8 @@ struct Window
     i32 pointer_x{};
     i32 pointer_y{};
     u32 pointer_time{};
+    u8 pointer_modifiers{};
+    u8 wheel_modifiers{};
     bool frame_unread{};
     u32 frame_time{};
     i32 wheel_up{}; // Steps, both 0: read.
@@ -149,6 +149,9 @@ struct Desktop
 {
     u32 number{}; // 0: a free slot.
     u32 uid{};
+    u32 input_serial{};
+    bool caps_lock{};
+    bool num_lock{};
     bool greeter{};
     bool locked{};
     bool cover_wanted{};  // Its last picture may still be on the screen.
@@ -203,6 +206,7 @@ struct Connection
     u32 queue_head{};
     u32 queue_count{};
     bool queue_lost{}; // An event found no room: SYNC_LOST comes after the queue.
+    u8 recovery_modifiers{};
 };
 
 // Records a request took out of the service, for the node to free.
@@ -267,7 +271,14 @@ public:
     // then fills; set makes it the item, or fails and leaves the caller to cancel.
     // An empty item has no record.
     Status reserve_clipboard(const Connection& connection, const ok_window_clipboard& request, Buffer& record);
-    Status set_clipboard(Connection& connection, ok_window_clipboard& request, Buffer* record, Retired& retired);
+    Status prepare_clipboard(const Connection& connection, ok_window_clipboard& request, const Buffer* record) const;
+    Status set_clipboard(
+        Connection& connection,
+        ok_window_clipboard& request,
+        Buffer* record,
+        Retired& retired,
+        u32 expected = 0
+    );
     // Describes the item in `request` and refers to its pages until unmap_buffer;
     // null when it is empty.
     Result<Buffer*> read_clipboard(const Connection& connection, ok_window_clipboard& request);
@@ -275,7 +286,9 @@ public:
     // The compositor's screen, and the input of the seat while it is connected.
     Status set_screen(const Connection& compositor, const ok_window_screen& request);
     // The compositor lost the seat: its connection ends.
-    void seat_lost();
+    void seat_lost(bool cleared = true);
+    bool begin_present(u32 display);
+    void presented(u32 display);
 
     // The shown desktop into `request` and `windows`, which has room for
     // request.capacity; no_space when that is too little.
@@ -286,12 +299,10 @@ public:
     );
     Status frame_done(const Connection& compositor, const ok_window_frame& request);
     Status read_title(const Connection& compositor, ok_window_title& request);
-    // Called regularly while a compositor has the screen: whether it must go black
-    // now, because a locked desktop's picture stayed on it for too long.
-    bool cover(u64 nanoseconds);
+    // The seat confirms the same decision only after every flush succeeds.
+    u64 cover(u64 nanoseconds);
+    void confirm_cover(u64 generation);
 
-    // It went black and the compositor has not looked at the scene since: what it
-    // presents was composed before the lock.
     [[nodiscard]] bool covered() const
     {
         return covered_;
@@ -386,6 +397,7 @@ private:
     {
         u32 code{}; // 0: free; no device sends it.
         u32 window{};
+        u32 desktop{};
         u32 serial{};
     };
 
@@ -409,9 +421,9 @@ private:
     void begin_drag(Window& window, Part part, u32 edges);
     void tell_pointer(Window& window, bool inside, u32 milliseconds);
     void drop_input();
-    [[nodiscard]] u8 modifiers() const;
+    [[nodiscard]] u8 modifiers(const Desktop& desktop) const;
     [[nodiscard]] bool button_down() const;
-    static void queue(Connection& connection, const QueuedEvent& event);
+    void queue(Connection& connection, const QueuedEvent& event);
     void send(Window& window, const QueuedEvent& event);
     void show(Desktop* desktop);
     void activate(Window& toplevel);
@@ -445,7 +457,7 @@ private:
     // once, or when the compositor lets go of it.
     void give_back(Window& window, Buffer& buffer);
     // The compositor's scene ends.
-    void let_go();
+    void let_go(bool superseded);
     void compositor_gone();
     [[nodiscard]] bool lock_waits() const;
     void complete_lock(bool blanked);
@@ -466,16 +478,18 @@ private:
     bool lock_scene_{};       // It took one since the last LOCK.
     u64 cover_nanoseconds_{}; // When a waiting LOCK blanks the screen; 0: not known yet.
     bool covered_{};
+    bool blanking_{};
+    u64 cover_generation_{1};
+    u32 exposed_{};   // Displays that may still show a desktop.
+    u32 uncovered_{}; // Those still awaiting a full post-lock present.
+    u32 presenting_scene_{};
     u32 last_picture_{};
     std::array<u64, (last_buffer_number + 1) / 64> pictures_{}; // The numbers in use.
 
     ok_window_screen screen_{};
     i32 pointer_x_{};
     i32 pointer_y_{};
-    u32 input_serial_{};
     u32 now_{}; // Milliseconds of the newest input.
-    bool caps_lock_{};
-    bool num_lock_{};
     std::array<Pressed, pressed_capacity> pressed_{};
     Grab grab_{};
     Window* hover_{};              // Whose content the pointer is in, as it was told.

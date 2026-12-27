@@ -15,6 +15,7 @@
 #include "ok/fs/module_file_table.hpp"
 #include "ok/syscall/linux.hpp"
 #include "ok/uapi/syscall.h"
+#include "ok/user/module_mappings.hpp"
 #include "ok/window/input.hpp"
 #include "ok/window/service.hpp"
 
@@ -29,7 +30,18 @@ using Guard = Lock::Guard;
 
 constinit Lock lock{};
 constinit Service service{};
-u32 compositor_pid{}; // Who held the seat when it connected.
+
+// A fork shares its view. Only the current compositor's views are linked.
+struct PictureView
+{
+    PictureView* next{};
+    Buffer* buffer{};
+    usize references{};
+    bool revoked{};
+};
+
+PictureView* views{};
+bool revoking{};
 constinit std::array<InputDecoder, OK_INPUT_MAX_DEVICES> decoders{};
 
 constexpr usize read_chunk = 16;
@@ -333,6 +345,10 @@ Status set_clipboard(Connection& connection, const ModuleCall& call, uptr argume
     {
         return status;
     }
+    if (!native_module_user_range(call, argument, sizeof(record), true))
+    {
+        return Status::fault("clipboard answer");
+    }
     Buffer* item{};
     if (record.length)
     {
@@ -366,10 +382,19 @@ Status set_clipboard(Connection& connection, const ModuleCall& call, uptr argume
             { return native_module_copy_from_user(call, bytes, address, size); }
         );
     }
+    auto answer = record;
+    if (status)
+    {
+        status = run([&](Retired&) { return service.prepare_clipboard(connection, answer, item); });
+    }
+    if (status)
+    {
+        status = store(call, argument, answer);
+    }
     status = run(
         [&](Retired& retired)
         {
-            const auto set = status ? service.set_clipboard(connection, record, item, retired) : status;
+            const auto set = status ? service.set_clipboard(connection, record, item, retired, answer.item) : status;
             if (!set && item)
             {
                 service.cancel_buffer(*item);
@@ -377,15 +402,11 @@ Status set_clipboard(Connection& connection, const ModuleCall& call, uptr argume
             return set;
         }
     );
-    if (!status)
+    if (!status && item)
     {
-        if (item)
-        {
-            discard_buffer(item);
-        }
-        return status;
+        discard_buffer(item);
     }
-    return store(call, argument, record);
+    return status;
 }
 
 Status get_clipboard(Connection& connection, const ModuleCall& call, uptr argument)
@@ -444,7 +465,8 @@ Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
     const usize bytes = room * sizeof(ok_window_scene_window);
     const auto address = static_cast<uptr>(record.windows);
     // Checked first: what changed since the scene before is told once.
-    if (record.windows != address || (bytes && !native_module_user_range(call, address, bytes, true)))
+    if (!native_module_user_range(call, argument, sizeof(record), true) || record.windows != address
+        || (bytes && !native_module_user_range(call, address, bytes, true)))
     {
         return Status::fault("the scene's room");
     }
@@ -458,16 +480,23 @@ Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
         }
         windows = static_cast<ok_window_scene_window*>(memory.value());
     }
-    auto status = run([&](Retired&) { return service.take_scene(connection, record, {windows, room}); });
+    auto status = run(
+        [&](Retired&)
+        { return revoking ? Status::no_device("seat lost") : service.take_scene(connection, record, {windows, room}); }
+    );
     if (status && record.count)
     {
         status = native_module_copy_to_user(call, address, windows, record.count * sizeof(*windows));
+    }
+    if (status)
+    {
+        status = store(call, argument, record);
     }
     if (windows)
     {
         static_cast<void>(kernel_memory().free(memory::kernel_memory_slot, windows, bytes));
     }
-    return status ? store(call, argument, record) : status;
+    return status;
 }
 
 Status get_title(Connection& connection, const ModuleCall& call, uptr argument)
@@ -479,6 +508,36 @@ Status get_title(Connection& connection, const ModuleCall& call, uptr argument)
         status = run([&](Retired&) { return service.read_title(connection, record); });
     }
     return status ? store(call, argument, record) : status;
+}
+
+// A view keeps one buffer reference until the last copy and zap are done.
+void close_view(PictureView& view)
+{
+    Retired retired{};
+    {
+        const Guard guard(lock);
+        if (--view.references)
+        {
+            return;
+        }
+        if (!view.revoked)
+        {
+            auto** link = &views;
+            while (*link != &view)
+            {
+                link = &(*link)->next;
+            }
+            *link = view.next;
+        }
+        service.unmap_buffer(*view.buffer, retired);
+    }
+    discard(retired);
+    discard(&view);
+}
+
+bool compositor_file(const ModuleFile& file)
+{
+    return static_cast<const Connection*>(file.private_data)->role == OK_WINDOW_ROLE_COMPOSITOR;
 }
 
 class WindowNode final : public ModuleFileOperations
@@ -507,6 +566,10 @@ public:
         static_cast<void>(run(
             [&](Retired& retired)
             {
+                if (connection->role == OK_WINDOW_ROLE_COMPOSITOR && !connection->ended)
+                {
+                    decoders = {};
+                }
                 service.close(*connection, retired);
                 return Status::success();
             }
@@ -530,13 +593,8 @@ public:
                     ok_window_connect{},
                     [&](const auto& record)
                     {
-                        const bool seat = call.pid && display::seat().recent_holder() == call.pid;
-                        const auto status = service.connect(connection, call.euid, record, seat);
-                        if (status && record.role == OK_WINDOW_ROLE_COMPOSITOR)
-                        {
-                            compositor_pid = call.pid;
-                        }
-                        return status;
+                        const bool seat = !revoking && call.pid && display::seat().recent_holder() == call.pid;
+                        return service.connect(connection, call.euid, record, seat);
                     }
                 );
             case OK_WINDOW_IOC_CREATE_DESKTOP:
@@ -582,7 +640,8 @@ public:
             case OK_WINDOW_IOC_FRAME_DONE:
                 return with(
                     ok_window_frame{},
-                    [&](const auto& record) { return service.frame_done(connection, record); }
+                    [&](const auto& record)
+                    { return revoking ? Status::no_device("seat lost") : service.frame_done(connection, record); }
                 );
             case OK_WINDOW_IOC_GET_TITLE:
                 return result(get_title(connection, call, argument));
@@ -634,20 +693,62 @@ public:
     {
         auto& connection = *static_cast<Connection*>(file.private_data);
         const bool write = request.protection & OK_PROT_WRITE;
-        const Guard guard(lock);
-        auto buffer = service.map_buffer(connection, request.offset, request.length, write);
-        if (!buffer)
         {
-            return result(buffer.status());
+            const Guard guard(lock);
+            if (!compositor_file(file))
+            {
+                auto buffer = service.map_buffer(connection, request.offset, request.length, write);
+                if (!buffer)
+                {
+                    return result(buffer.status());
+                }
+                mapping = {buffer.value(), 0, false};
+                return 0;
+            }
         }
-        mapping = {buffer.value(), 0, connection.role == OK_WINDOW_ROLE_COMPOSITOR};
-        return 0;
+        if (!user::native::zap_module_mappings)
+        {
+            return -OK_ENXIO;
+        }
+        auto* view = make<PictureView>();
+        if (!view)
+        {
+            return -OK_ENOMEM;
+        }
+        i64 error = -OK_ENXIO;
+        {
+            const Guard guard(lock);
+            if (!revoking)
+            {
+                auto buffer = service.map_buffer(connection, request.offset, request.length, write);
+                if (buffer)
+                {
+                    *view = {views, buffer.value(), 1, false};
+                    views = view;
+                    mapping = {view, 0, true};
+                    return 0;
+                }
+                error = result(buffer.status());
+            }
+        }
+        discard(view);
+        return error;
     }
 
-    i64 fault(ModuleFile&, void* object, u64 page, ModuleFault& fault) override
+    i64 fault(ModuleFile& file, void* object, u64 page, ModuleFault& fault) override
     {
-        // The mapping's reference keeps the buffer, and its pages never move.
-        const auto& buffer = *static_cast<const Buffer*>(object);
+        auto* mapped = static_cast<Buffer*>(object);
+        if (compositor_file(file))
+        {
+            const Guard guard(lock);
+            const auto& view = *static_cast<const PictureView*>(object);
+            if (revoking || view.revoked)
+            {
+                return -OK_EFAULT;
+            }
+            mapped = view.buffer;
+        }
+        const auto& buffer = *mapped;
         if (page >= buffer.pages)
         {
             return -OK_EFAULT;
@@ -661,14 +762,24 @@ public:
         return 0;
     }
 
-    void map_open(ModuleFile&, void* object) override
+    void map_open(ModuleFile& file, void* object) override
     {
         const Guard guard(lock);
+        if (compositor_file(file))
+        {
+            ++static_cast<PictureView*>(object)->references;
+            return;
+        }
         Service::duplicate_mapping(*static_cast<Buffer*>(object));
     }
 
-    void map_close(ModuleFile&, void* object) override
+    void map_close(ModuleFile& file, void* object) override
     {
+        if (compositor_file(file))
+        {
+            close_view(*static_cast<PictureView*>(object));
+            return;
+        }
         static_cast<void>(run(
             [&](Retired& retired)
             {
@@ -685,36 +796,79 @@ constinit WindowNode node{};
 class SeatInput final : public display::InputTaker
 {
 public:
-    bool takes(display::SeatPid holder) override
-    {
-        bool taken{};
-        {
-            const Guard guard(lock);
-            if (service.takes_input() && holder != compositor_pid)
-            {
-                service.seat_lost();
-            }
-            taken = service.takes_input();
-        }
-        wake();
-        return taken;
-    }
-
-    bool blanks(u64 nanoseconds) override
-    {
-        const bool blank = [&]
-        {
-            const Guard guard(lock);
-            return service.cover(nanoseconds);
-        }();
-        wake();
-        return blank;
-    }
-
-    bool outdated() override
+    bool takes() override
     {
         const Guard guard(lock);
-        return service.covered();
+        return service.takes_input() && !revoking;
+    }
+
+    void seat_lost(bool cleared) override
+    {
+        // Stop faults first. Keep the scene until every translation is gone.
+        for (;;)
+        {
+            PictureView* view{};
+            {
+                const Guard guard(lock);
+                view = views;
+                if (!view)
+                {
+                    revoking = false;
+                    service.seat_lost(cleared);
+                    decoders = {};
+                    break;
+                }
+                revoking = true;
+                ++view->references;
+            }
+            const auto zapped = user::native::zap_module_mappings(view, 0, 0);
+            if (zapped)
+            {
+                const Guard guard(lock);
+                views = view->next;
+                view->revoked = true;
+            }
+            close_view(*view);
+            if (!zapped)
+            {
+                retry_ = true;
+                cleared_ = cleared;
+                return;
+            }
+        }
+        retry_ = false;
+        wake();
+    }
+
+    u64 blanks(u64 nanoseconds) override
+    {
+        if (retry_)
+        {
+            seat_lost(cleared_);
+        }
+        const Guard guard(lock);
+        return service.cover(nanoseconds);
+    }
+
+    void blanked(u64 generation) override
+    {
+        {
+            const Guard guard(lock);
+            service.confirm_cover(generation);
+        }
+        wake();
+    }
+
+    bool begin_present(u32 display) override
+    {
+        const Guard guard(lock);
+        return !revoking && service.begin_present(display);
+    }
+
+    void presented(u32 display) override
+    {
+        const Guard guard(lock);
+        service.presented(display);
     }
 
     void input(
@@ -725,6 +879,10 @@ public:
     {
         {
             const Guard guard(lock);
+            if (!service.takes_input())
+            {
+                return;
+            }
             for (const auto& event : events)
             {
                 decoders[device].feed(service, event, axes);
@@ -732,6 +890,10 @@ public:
         }
         wake();
     }
+
+private:
+    bool retry_{};
+    bool cleared_{};
 };
 
 constinit SeatInput seat_input{};

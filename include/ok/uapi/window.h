@@ -18,9 +18,11 @@
  *            another come: the windows stay.
  *   program  the uid of the desktop it names: owns windows on that desktop.
  *
- * A window appears with its first OK_WINDOW_IOC_PRESENT. The kernel allocates
+ * An unminimized window appears on its first PRESENT. The kernel allocates
  * its buffers; the program maps one with mmap(MAP_SHARED) at the returned
- * offset, draws, and presents it. From then on the buffer belongs to the
+ * offset, draws, and presents it. Buffer and picture offsets are opaque,
+ * page-aligned byte offsets that fit in 32 bits. Start each mapping exactly
+ * at the returned offset. From presentation the buffer belongs to the
  * service until OK_WINDOW_EVENT_BUFFER_RELEASED names it. A mapping keeps the
  * descriptor's connection, and so its windows, alive until it is unmapped.
  *
@@ -29,9 +31,9 @@
  * from a queue of OK_WINDOW_MAX_QUEUED. The others describe the window's present
  * state: an unread one is updated in place and none is ever lost.
  *
- * Every press of a key or button has a new serial. A request that takes the
+ * Press serials are local to the desktop. A request that takes the
  * user's attention needs the serial of the newest one, which only the program
- * that received it knows.
+ * that received it may use. Switching desktops ends that permission.
  *
  * Errors: EPERM a role or uid the caller does not have; ENXIO no such desktop,
  * window or buffer, or the desktop has ended; EBUSY a role that is taken or a
@@ -180,10 +182,9 @@ struct ok_window_present
 #define OK_WINDOW_EVENT_BUTTON 8U          /* values: evdev code, 1 or 0, x, y in the window */
 #define OK_WINDOW_EVENT_POINTER 9U         /* values: x, y, 1 inside or 0 left */
 #define OK_WINDOW_EVENT_WHEEL 10U          /* values: steps up, steps right, x, y */
-#define OK_WINDOW_EVENT_SYNC_LOST                                                                                      \
-    11U /* the queue was full: no key or button is down,                                                               \
-         * window has the focus, or 0 */
-
+/* Queue overflow cancels grabs and press serials. No key or button is
+ * down again until a fresh press. Window names the focus, or 0. */
+#define OK_WINDOW_EVENT_SYNC_LOST 11U
 #define OK_WINDOW_EVENT_CLIPBOARD 12U /* window 0; there is another item, for the program with the focus */
 
 /* The picture last presented is on the screen: the time to draw the next one.
@@ -207,7 +208,7 @@ struct ok_window_event
     uint32_t window;
     uint32_t serial; /* CONFIGURE: its own; KEY, BUTTON, DISMISSED: of the press */
     int32_t values[4];
-    uint32_t modifiers;    /* OK_WINDOW_MODIFIER_*, after a KEY */
+    uint32_t modifiers;    /* OK_WINDOW_MODIFIER_* at the event, after a KEY */
     uint32_t milliseconds; /* KEY, BUTTON, POINTER, WHEEL: when, modulo 2^32 */
     uint32_t reserved[2];
 };
@@ -219,7 +220,7 @@ struct ok_window_screen
     uint32_t width;
     uint32_t height;
     uint32_t title;  /* height of the title bar */
-    uint32_t button; /* width of each button at its right end: minimize, maximize, close */
+    uint32_t button; /* cell width, whole cells from right: close, maximize, minimize */
     uint32_t border; /* around the title bar and the window */
     uint32_t grip;   /* how far outside the window the pointer still resizes, >= border */
     uint32_t reserved;
@@ -246,7 +247,8 @@ struct ok_window_action
 
 /* The desktop's one clipboard item. SET copies it and needs the newest press, as
  * an action does; it outlives the program. GET is for the program whose window has
- * the focus (EPERM otherwise) and copies as much as there is room for. */
+ * the focus (EPERM otherwise) and copies as much as there is room for.
+ * SET leaves the old item on copy failure. A competing update can cause EBUSY. */
 struct ok_window_clipboard
 {
     uint32_t size;   /* sizeof(struct ok_window_clipboard) */
@@ -284,7 +286,8 @@ struct ok_window_scene_window
 
 /* The compositor's view of the shown desktop, bottom to top. The pictures of a
  * scene stay as they are until its FRAME_DONE or the next GET_SCENE: their
- * programs get them back only then. */
+ * programs get them back only then. A failed GET_SCENE takes nothing.
+ * Losing the lease revokes picture mappings, including forked copies. */
 struct ok_window_scene
 {
     uint32_t size;     /* sizeof(struct ok_window_scene) */
@@ -335,8 +338,9 @@ struct ok_window_title
 #define OK_WINDOW_IOC_SET_SCREEN 0x6f57000cU
 /* Manager. LOCK hides the desktop at once and shows the greeter's (ENXIO without
  * one); it cannot be shown again before UNLOCK, which does not show it. The LOCKED
- * event follows when its last picture has left the screen: a frame without it is
- * there, or nobody holds the screen, or the kernel blanked it after a second. */
+ * event follows once its last picture has left every display. After a second
+ * or on compositor loss the kernel blanks any remaining image and retries
+ * failed flushes. A blank requests a fresh scene. */
 #define OK_WINDOW_IOC_LOCK 0x6f57000dU
 #define OK_WINDOW_IOC_UNLOCK 0x6f57000eU
 #define OK_WINDOW_IOC_SET_CLIPBOARD 0x6f57000fU

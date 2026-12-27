@@ -51,7 +51,7 @@ devfs open; ioctl, read and mmap on these descriptors go to
 | displayN | `SET_MODE` | Lease holder only: switches to a listed mode (`ScanoutDevice::set_mode`), keeps buffers (present clips), queues `MODE_CHANGED` with the index. |
 | displayN | `CREATE_BUFFER` / `DESTROY_BUFFER` | XRGB8888 dumb buffers up to the mode size and 1920x1080; 16 in the system. Storage is a sealed shared-memory file of the native page pool (which draws from the kernel frame allocator); pitch is width * 4, length whole pages, mmap offset handle * 16 MiB. |
 | displayN | `mmap(MAP_SHARED, offset)` | Only the creating process, only within the buffer; the memfd mapping path (aliases keep pages alive after destroy or exit). |
-| displayN | `PRESENT` | Requires the lease. The first present after acquisition activates the scanout; the buffer is copied into the driver's framebuffer and flushed; the flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event (16 unread at most). |
+| displayN | `PRESENT` | Requires the lease. The first present clears and flushes the whole scanout before activation. Then the buffer is copied into the driver's framebuffer and flushed; the flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event (16 unread at most). |
 | displayN | `WAIT_VBLANK` | Blocks until the given (or next) sequence starts. |
 | displayN | `read` | Whole `ok_display_event` records whose vblank has started; blocks until one is due (`EAGAIN` with `O_NONBLOCK`). A process whose lease was revoked reads one `LEASE_REVOKED`, then `EACCES`. |
 | displayN, eventN | `poll`/`select` | `POLLIN` when a read would return an event, `POLLERR` without the lease or device. |
@@ -86,14 +86,26 @@ kernel's idle wait; the PC's PS/2 lines (bound by the kernel) do the same;
 while a lease is held CPU 0's step keeps its pass going, for polled
 controllers (xHCI) and display events, which are due on the clock.
 
-The window service takes the input instead of the holder's reads while its
-compositor is connected (`Seat::set_input_taker`): the pass hands it the queues
-under the kernel lock, after the check for the rescue chord, and tells it who
-holds the lease, so it ends with the lease. The service then takes its own lock;
-nothing takes the kernel lock under that one. The same pass asks it whether the
-screens must go black now, because a locked desktop's picture stayed on them for
-too long (`InputTaker::blanks`), and a present asks whether what the holder shows
-was composed before that lock (`outdated`); it then shows black instead.
+The window service takes input from compositor `CONNECT` until the connection
+ends. Both readiness and the read path consult the current owner. A raw read
+that drains records during that interval hands them to the service after
+checking the rescue chord. The seat takes the window lock under the kernel
+lock. No path takes the kernel lock under the window lock.
+
+Before activation the seat clears the entire framebuffer and flushes it while
+the scanout is still detached. A failed flush prevents activation. This clears
+ramfb's retained storage and lets virtio-gpu transfer black to the host resource
+before attaching it. Drivers must support a full flush before activation.
+Lease release clears and flushes before deactivation too, since a device may
+keep scanning its memory. A failed clear is retried on later passes even after
+the lease ends.
+
+The seat reports the start of a present and a successful full update to the
+window service. The service can substitute black for an outdated picture.
+On timeout or compositor disconnect the seat asks for a blanking decision,
+clears and flushes all active displays without the window lock and confirms
+the decision only after all flushes succeed. A failure leaves `LOCKED` pending.
+The next pass retries even when the holder has closed `/dev/windows`.
 
 Locking (`docs/modules/locking.md`): seat0's state (the lease, dumb buffers,
 present and vblank, the input queues, the revocation record) is big kernel

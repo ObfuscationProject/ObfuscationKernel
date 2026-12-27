@@ -61,14 +61,17 @@ using SeatPid = u64;
 class InputTaker
 {
 public:
-    // Once per pass with the holder of the lease, and with 0 when it ends.
-    virtual bool takes(SeatPid holder) = 0;
+    // Queried at delivery, since CONNECT need not wait for a seat pass.
+    virtual bool takes() = 0;
+    virtual void seat_lost(bool cleared) = 0;
     // The absolute x and y ranges are empty for a device without them.
     virtual void input(u32 device, std::span<const ok_input_event> events, const std::array<InputAxis, 2>& axes) = 0;
-    // While it takes the input, once per pass: whether the screens go black now.
-    virtual bool blanks(u64 now_ns) = 0;
-    // Whether what the holder presents is too old to be shown.
-    virtual bool outdated() = 0;
+    // Confirm a decision only once all the screens are black.
+    virtual u64 blanks(u64 now_ns) = 0;
+    virtual void blanked(u64 generation) = 0;
+    // False substitutes black. Report only a successful full-screen update.
+    virtual bool begin_present(u32 display) = 0;
+    virtual void presented(u32 display) = 0;
 
 protected:
     ~InputTaker() = default;
@@ -253,7 +256,7 @@ public:
     }
 
     // Ends the holder's lease and deactivates every scanout it activated.
-    // Returns the first deactivate failure; the lease is released either way.
+    // A blank or deactivate failure is reported after releasing the lease.
     Status release(SeatPid pid)
     {
         if (!pid || holder_ != pid)
@@ -328,21 +331,23 @@ public:
     // the chord revoked the lease from, or 0.
     SeatPid service(u64 now_ns)
     {
+        const u64 generation = taker_ ? taker_->blanks(now_ns) : 0;
+        bool cleared = true;
+        for (auto& slot : scanouts_)
+        {
+            if (slot.retry_blank || (generation && slot.active))
+            {
+                slot.retry_blank = !blank(slot);
+                cleared &= !slot.retry_blank;
+            }
+        }
+        if (generation && cleared)
+        {
+            taker_->blanked(generation);
+        }
         if (!holder_)
         {
             return 0;
-        }
-        taken_ = taker_ && taker_->takes(holder_);
-        if (taken_ && taker_->blanks(now_ns))
-        {
-            for (auto& slot : scanouts_)
-            {
-                if (slot.device && slot.active)
-                {
-                    blank(slot);
-                    static_cast<void>(slot.device->flush(0, 0, slot.mode.width, slot.mode.height));
-                }
-            }
         }
         for (u32 index = 0; index < max_inputs; ++index)
         {
@@ -351,7 +356,7 @@ public:
             {
                 return revoke(now_ns);
             }
-            if (slot.device && taken_)
+            if (slot.count && taker_ && taker_->takes())
             {
                 hand_over(index);
             }
@@ -403,7 +408,7 @@ public:
         {
             return true;
         }
-        return !taken_ && inputs_[index].count != 0;
+        return inputs_[index].count && !(taker_ && taker_->takes());
     }
 
     // The earliest instant a blocked display read becomes ready, or 0.
@@ -643,6 +648,12 @@ public:
         auto& slot = scanouts_[display];
         if (!slot.active)
         {
+            // Push black into retained host resources before attaching them.
+            if (auto status = blank(slot); !status)
+            {
+                return status;
+            }
+            slot.retry_blank = false;
             if (auto status = slot.device->activate(); !status)
             {
                 return status;
@@ -656,11 +667,8 @@ public:
         }
         const u32 rows = buffer.height < slot.mode.height ? buffer.height : slot.mode.height;
         const u32 row_bytes = (buffer.width < slot.mode.width ? buffer.width : slot.mode.width) * 4u;
-        const bool outdated = taken_ && taker_->outdated();
-        if (outdated)
-        {
-            blank(slot); // As if presented: the holder goes on and looks again.
-        }
+        static_assert(max_scanouts <= 32);
+        const bool outdated = taker_ && !taker_->begin_present(display);
         for (u32 row = 0; row < rows && !outdated; ++row)
         {
             usize source = usize{row} * buffer.pitch;
@@ -687,9 +695,14 @@ public:
                 source += chunk;
             }
         }
-        if (auto status = slot.device->flush(0, 0, row_bytes / 4u, rows); !status)
+        const auto flushed = outdated ? blank(slot) : slot.device->flush(0, 0, row_bytes / 4u, rows);
+        if (!flushed)
         {
-            return status;
+            return flushed;
+        }
+        if (taker_ && !outdated && rows == slot.mode.height && row_bytes == slot.mode.width * 4u)
+        {
+            taker_->presented(display);
         }
         ++slot.presents;
         PresentResult result{.sequence = sequence_at(display, now_ns) + 1, .deadline_ns = 0};
@@ -785,7 +798,11 @@ public:
             static_cast<void>(revoke(now_ns));
             return Status::denied("the rescue chord revoked the seat lease");
         }
-        if (!slot.count || taken_)
+        if (slot.count && taker_ && taker_->takes())
+        {
+            hand_over(index);
+        }
+        if (!slot.count)
         {
             return Status::would_block("no input event is queued");
         }
@@ -948,6 +965,7 @@ private:
         FixedString<OK_DISPLAY_NAME_CAPACITY> name{};
         ScanoutMode mode{};
         bool active{false};
+        bool retry_blank{};
         u64 presents{0};
         std::array<Flip, display_event_capacity> pending{};
         usize pending_count{0};
@@ -984,13 +1002,18 @@ private:
         ++slot.event_count;
     }
 
-    static void blank(ScanoutSlot& slot)
+    static Status blank(ScanoutSlot& slot)
     {
         auto* pixels = slot.device->framebuffer();
-        for (usize at = 0; pixels && at < usize{slot.mode.pitch} / 4 * slot.mode.height; ++at)
+        if (!pixels)
+        {
+            return Status::fault("scanout device lost its framebuffer");
+        }
+        for (usize at = 0; at < usize{slot.mode.pitch} / 4 * slot.mode.height; ++at)
         {
             pixels[at] = 0;
         }
+        return slot.device->flush(0, 0, slot.mode.width, slot.mode.height);
     }
 
     // Returns true when the rescue chord was pressed (its keys are queued like
@@ -1067,10 +1090,18 @@ private:
     Status end_lease()
     {
         Status result{};
+        bool cleared = true;
         for (auto& slot : scanouts_)
         {
             if (slot.device && slot.active)
             {
+                // Some devices keep scanning their memory after deactivate.
+                const auto black = blank(slot);
+                slot.retry_blank = !black;
+                if (!black && result)
+                {
+                    result = black;
+                }
                 if (auto status = slot.device->deactivate(); !status && result)
                 {
                     result = status;
@@ -1078,6 +1109,7 @@ private:
                 slot.active = false;
                 reclaim_ = true;
             }
+            cleared &= !slot.retry_blank;
         }
         for (auto& slot : inputs_)
         {
@@ -1096,10 +1128,9 @@ private:
         }
         holder_ = 0;
         recent_holder_.store(0, std::memory_order_relaxed);
-        taken_ = false;
         if (taker_)
         {
-            static_cast<void>(taker_->takes(0));
+            taker_->seat_lost(cleared);
         }
         return result;
     }
@@ -1110,7 +1141,6 @@ private:
     SeatPid holder_{0};
     std::atomic<uptr> recent_holder_{0}; // A word: 32-bit profiles have no wider atomic.
     InputTaker* taker_{nullptr};
-    bool taken_{false};
     u64 generation_{0};
     bool reclaim_{false};
     SeatPid revoked_pid_{0};

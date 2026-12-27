@@ -123,7 +123,9 @@ ABI102 (`feat/window-compositor`) gives the compositor its scene
   shape and three reserved words before the title.
 - `ok/core/module_files.hpp`: `ModuleMapping::read_only`, false when a module
   leaves it out.
-- `ok/display/seat.hpp`: `InputTaker::blanks` and `outdated`.
+- `ok/display/seat.hpp` updates `InputTaker` and the seat layout. Input ownership
+  is queried at delivery. The seat reports lease loss, present progress and
+  successful blanking to the window service.
 
 The markers, validators and contract tests move to 102 and refuse 84 to 101 and
 103. The OS requires 102 and 0.22.0.

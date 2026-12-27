@@ -309,6 +309,10 @@ void Service::close(Connection& connection, Retired& retired)
     if (compositor_ == &connection)
     {
         compositor_gone();
+        if (!blanking_)
+        {
+            complete_lock(false);
+        }
     }
     settle();
     if (connection.desktop)
@@ -507,6 +511,8 @@ Status Service::lock_desktop(const Connection& manager, uptr number)
     {
         return Status::invalid_argument("the login screen locks the others");
     }
+    ++cover_generation_;
+    uncovered_ = exposed_;
     desktop->locked = true;
     if (shown_ == desktop->number)
     {
@@ -523,6 +529,11 @@ Status Service::lock_desktop(const Connection& manager, uptr number)
     if (compositor_)
     {
         scene_changed();
+    }
+    else if (exposed_ || blanking_)
+    {
+        covered_ |= exposed_ != 0;
+        blanking_ = true;
     }
     else
     {
@@ -542,6 +553,7 @@ Status Service::unlock_desktop(const Connection& manager, uptr number)
     {
         return Status::no_device("no such desktop");
     }
+    ++cover_generation_;
     desktop->locked = false;
     desktop->cover_wanted = false;
     desktop->locked_unread = false;
@@ -584,7 +596,7 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     record.number = last_window_;
     record.kind = request.kind;
     record.connection = &connection;
-    record.born = input_serial_;
+    record.born = desktop.input_serial;
     record.x = request.x;
     record.y = request.y;
     if (!popup)
@@ -681,6 +693,12 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
     }
     if (state && window->state != request.state)
     {
+        auto& desktop = *connection.desktop;
+        if ((window->state & OK_WINDOW_STATE_MINIMIZED) && !(request.state & OK_WINDOW_STATE_MINIMIZED) && desktop.focus
+            && desktop.focus != window)
+        {
+            restack(desktop, *window, desktop.focus->below);
+        }
         set_state(*window, request.state);
         settle();
     }
@@ -986,7 +1004,7 @@ void Service::dismiss_popup(Window& popup)
             continue;
         }
         window->dismissed = true;
-        window->dismissed_serial = input_serial_;
+        window->dismissed_serial = connection.desktop->input_serial;
         window->dismissed_unread = true;
         if (window->content)
         {
@@ -1024,7 +1042,7 @@ Status Service::take_scene(
     {
         return Status::no_space("the scene's room");
     }
-    let_go();
+    let_go(true);
     count = 0;
     for (auto* window = bottom; window; window = window->above)
     {
@@ -1056,14 +1074,11 @@ Status Service::take_scene(
             entry.damage[i] = window->damage[i];
         }
         window->damage_count = 0;
-        window->frame_composed |= window->frame_wanted;
+        window->frame_composed = window->frame_wanted;
         window->frame_wanted = false;
         picture.held = true;
     }
-    if (!++scene_)
-    {
-        ++scene_;
-    }
+    scene_ = scene_ == ~u32{0} ? 1 : scene_ + 1;
     compositor_->scene_unread = false;
     lock_scene_ = true;
     covered_ = false;
@@ -1086,7 +1101,7 @@ Status Service::frame_done(const Connection& compositor, const ok_window_frame& 
     {
         return Status::invalid_argument("not the newest scene");
     }
-    let_go();
+    let_go(false);
     for (auto& desktop : desktops_)
     {
         for (auto* window = desktop.bottom; window; window = window->above)
@@ -1100,7 +1115,7 @@ Status Service::frame_done(const Connection& compositor, const ok_window_frame& 
             }
         }
     }
-    if (lock_scene_)
+    if (lock_scene_ && !uncovered_ && !blanking_)
     {
         complete_lock(false);
     }
@@ -1130,23 +1145,60 @@ Status Service::read_title(const Connection& compositor, ok_window_title& reques
     return Status::success();
 }
 
-bool Service::cover(u64 nanoseconds)
+// A present can race LOCK between its first pixel and the driver's flush.
+bool Service::begin_present(u32 display)
 {
-    if (!compositor_ || !lock_waits())
+    if (covered_ || blanking_)
     {
         return false;
     }
-    if (!cover_nanoseconds_)
-    {
-        cover_nanoseconds_ = nanoseconds + cover_nanoseconds;
-    }
-    if (nanoseconds < cover_nanoseconds_)
-    {
-        return false;
-    }
-    covered_ = !lock_scene_;
-    complete_lock(true);
+    exposed_ |= 1U << display;
+    uncovered_ |= 1U << display;
+    presenting_scene_ = lock_scene_ ? scene_ : 0;
     return true;
+}
+
+void Service::presented(u32 display)
+{
+    if (lock_scene_ && presenting_scene_ == scene_)
+    {
+        uncovered_ &= ~(1U << display);
+    }
+}
+
+u64 Service::cover(u64 nanoseconds)
+{
+    if (!blanking_)
+    {
+        if (!lock_waits())
+        {
+            return 0;
+        }
+        if (!cover_nanoseconds_)
+        {
+            cover_nanoseconds_ = nanoseconds + cover_nanoseconds;
+        }
+        if (compositor_ && nanoseconds < cover_nanoseconds_)
+        {
+            return 0;
+        }
+        blanking_ = true;
+    }
+    return cover_generation_;
+}
+
+void Service::confirm_cover(u64 generation)
+{
+    if (!blanking_ || generation != cover_generation_)
+    {
+        return;
+    }
+    blanking_ = false;
+    exposed_ = uncovered_ = 0;
+    covered_ |= compositor_ != nullptr;
+    // Even a greeter already awaiting vblank was erased.
+    scene_changed();
+    complete_lock(true);
 }
 
 bool Service::lock_waits() const
@@ -1238,12 +1290,17 @@ void Service::give_back(Window& window, Buffer& buffer)
     notify(*window.connection);
 }
 
-void Service::let_go()
+void Service::let_go(bool superseded)
 {
     for (auto& desktop : desktops_)
     {
         for (auto* window = desktop.bottom; window; window = window->above)
         {
+            if (superseded)
+            {
+                window->frame_wanted |= window->frame_composed;
+                window->frame_composed = false;
+            }
             for (auto* buffer : window->buffers)
             {
                 if (buffer && buffer->held)
@@ -1264,18 +1321,10 @@ void Service::compositor_gone()
     drop_input();
     compositor_->scene_unread = false;
     compositor_ = nullptr;
-    let_go();
-    for (auto& desktop : desktops_)
-    {
-        for (auto* window = desktop.bottom; window; window = window->above)
-        {
-            // The next compositor's first frame shows it.
-            window->frame_wanted |= window->frame_composed;
-            window->frame_composed = false;
-        }
-    }
-    covered_ = false;
-    complete_lock(false);
+    let_go(true);
+    lock_scene_ = false;
+    covered_ = true;
+    blanking_ |= exposed_ != 0;
 }
 
 // A number no other buffer has, a retired one that is still mapped included:
@@ -1332,16 +1381,22 @@ Status Service::set_screen(const Connection& compositor, const ok_window_screen&
     return Status::success();
 }
 
-void Service::seat_lost()
+void Service::seat_lost(bool cleared)
 {
-    if (!compositor_)
+    if (compositor_)
     {
-        return;
+        compositor_->ended = true;
+        notify(*compositor_);
+        compositor_gone();
+        settle();
     }
-    compositor_->ended = true;
-    notify(*compositor_);
-    compositor_gone();
-    settle();
+    blanking_ = !cleared;
+    covered_ = false;
+    if (cleared)
+    {
+        exposed_ = uncovered_ = 0;
+        complete_lock(false);
+    }
 }
 
 // Every key and button is up again and the pointer over no window.
@@ -1409,13 +1464,18 @@ void Service::press(u32 code, u32 milliseconds)
         return;
     }
     const bool first = !button_down();
-    if (!++input_serial_)
+    auto* desktop = find_desktop(shown_);
+    if (!desktop)
     {
-        ++input_serial_;
+        return;
     }
-    *slot = {code, 0, input_serial_};
-    caps_lock_ ^= code == key_caps_lock;
-    num_lock_ ^= code == key_num_lock;
+    if (!++desktop->input_serial)
+    {
+        ++desktop->input_serial;
+    }
+    *slot = {code, 0, shown_, desktop->input_serial};
+    desktop->caps_lock ^= code == key_caps_lock;
+    desktop->num_lock ^= code == key_num_lock;
     if (is_button(code))
     {
         press_button(*slot, first, milliseconds);
@@ -1603,6 +1663,7 @@ void Service::wheel(i32 up, i32 right, u32 milliseconds)
     constexpr i32 far = 1 << 20;
     window->wheel_up = bounded(i64{window->wheel_up} + up, -far, far);
     window->wheel_right = bounded(i64{window->wheel_right} + right, -far, far);
+    window->wheel_modifiers = modifiers(*window->connection->desktop);
     window->pointer_time = milliseconds;
     notify(*window->connection);
 }
@@ -1614,16 +1675,21 @@ void Service::tell_pointer(Window& window, bool inside, u32 milliseconds)
     window.pointer_y = pointer_y_ - area.y;
     window.pointer_inside = inside;
     window.pointer_time = milliseconds;
+    window.pointer_modifiers = modifiers(*window.connection->desktop);
     window.pointer_unread = true;
     notify(*window.connection);
 }
 
-u8 Service::modifiers() const
+u8 Service::modifiers(const Desktop& desktop) const
 {
-    u32 mask = (caps_lock_ ? OK_WINDOW_MODIFIER_CAPS_LOCK : 0U) | (num_lock_ ? OK_WINDOW_MODIFIER_NUM_LOCK : 0U);
+    u32 mask =
+        (desktop.caps_lock ? OK_WINDOW_MODIFIER_CAPS_LOCK : 0U) | (desktop.num_lock ? OK_WINDOW_MODIFIER_NUM_LOCK : 0U);
     for (const auto& pressed : pressed_)
     {
-        mask |= modifier_of(pressed.code);
+        if (pressed.desktop == desktop.number)
+        {
+            mask |= modifier_of(pressed.code);
+        }
     }
     return static_cast<u8>(mask);
 }
@@ -1632,7 +1698,7 @@ bool Service::button_down() const
 {
     for (const auto& pressed : pressed_)
     {
-        if (is_button(pressed.code))
+        if (pressed.desktop == shown_ && is_button(pressed.code))
         {
             return true;
         }
@@ -1645,6 +1711,26 @@ void Service::queue(Connection& connection, const QueuedEvent& event)
     if (connection.queue_lost || connection.queue_count == OK_WINDOW_MAX_QUEUED)
     {
         connection.queue_lost = true;
+        connection.last_serial = 0;
+        // Keep the physical codes so repeats cannot start new presses.
+        for (auto& down : pressed_)
+        {
+            if (down.window && own_window(connection, down.window))
+            {
+                down.window = down.desktop = 0;
+            }
+        }
+        if (grab_.window && grab_.window->connection == &connection)
+        {
+            grab_ = {};
+            scene_changed();
+        }
+        connection.recovery_modifiers =
+            modifiers(*connection.desktop) & (OK_WINDOW_MODIFIER_CAPS_LOCK | OK_WINDOW_MODIFIER_NUM_LOCK);
+        for (auto* window = connection.windows; window; window = window->next)
+        {
+            window->pointer_modifiers = window->wheel_modifiers = connection.recovery_modifiers;
+        }
         return;
     }
     connection.queue[(connection.queue_head + connection.queue_count++) % OK_WINDOW_MAX_QUEUED] = event;
@@ -1654,7 +1740,7 @@ void Service::send(Window& window, const QueuedEvent& event)
 {
     auto sent = event;
     sent.window = window.number;
-    sent.modifiers = modifiers();
+    sent.modifiers = modifiers(*window.connection->desktop);
     queue(*window.connection, sent);
     notify(*window.connection);
 }
@@ -1724,10 +1810,11 @@ Service::Hit Service::hit() const
         {
             const i64 from_right = right - 1 - x;
             const i64 button = screen_.button;
-            const auto part = from_right < button       ? Part::close
-                              : from_right < 2 * button ? Part::maximize
-                              : from_right < 3 * button ? Part::minimize
-                                                        : Part::title;
+            const auto fits = [&](i64 width) { return area.width >= width && from_right < width; };
+            const auto part = fits(button)       ? Part::close
+                              : fits(2 * button) ? Part::maximize
+                              : fits(3 * button) ? Part::minimize
+                                                 : Part::title;
             return {window, part};
         }
         const i64 grip = window->state & OK_WINDOW_STATE_MAXIMIZED ? screen_.border : screen_.grip;
@@ -1873,12 +1960,14 @@ Status Service::act(Connection& connection, const ok_window_action& request)
         return Status::busy("the pointer does not hold the window");
     }
     begin_drag(*window, resizing ? Part::edge : Part::title, request.edges);
+    scene_changed();
     return Status::success();
 }
 
 bool Service::newest_press(const Connection& connection, u32 serial) const
 {
-    return serial && serial == input_serial_ && serial == connection.last_serial;
+    return serial && connection.desktop->number == shown_ && serial == connection.desktop->input_serial
+           && serial == connection.last_serial;
 }
 
 Status Service::reserve_clipboard(const Connection& connection, const ok_window_clipboard& request, Buffer& record)
@@ -1898,7 +1987,11 @@ Status Service::reserve_clipboard(const Connection& connection, const ok_window_
     return charge(*connection.desktop, (request.length + buffer_page_size - 1) / buffer_page_size, record);
 }
 
-Status Service::set_clipboard(Connection& connection, ok_window_clipboard& request, Buffer* record, Retired& retired)
+Status Service::prepare_clipboard(
+    const Connection& connection,
+    ok_window_clipboard& request,
+    const Buffer* record
+) const
 {
     // Checked again: the user may have pressed something while it was copied.
     if (auto status = usable(connection); !status)
@@ -1913,6 +2006,27 @@ Status Service::set_clipboard(Connection& connection, ok_window_clipboard& reque
     {
         return Status::permission("not the user's newest press");
     }
+    const u32 current = connection.desktop->clipboard_item;
+    request.item = current == ~u32{0} ? 1 : current + 1;
+    return Status::success();
+}
+
+Status Service::set_clipboard(
+    Connection& connection,
+    ok_window_clipboard& request,
+    Buffer* record,
+    Retired& retired,
+    u32 expected
+)
+{
+    if (auto status = prepare_clipboard(connection, request, record); !status)
+    {
+        return status;
+    }
+    if (expected && expected != request.item)
+    {
+        return Status::busy("the clipboard changed");
+    }
     auto& desktop = *connection.desktop;
     if (desktop.clipboard)
     {
@@ -1920,7 +2034,7 @@ Status Service::set_clipboard(Connection& connection, ok_window_clipboard& reque
     }
     desktop.clipboard = record;
     desktop.clipboard_length = request.length;
-    desktop.clipboard_item += desktop.clipboard_item == ~u32{0} ? 2 : 1;
+    desktop.clipboard_item = request.item;
     desktop.clipboard_type = {};
     for (usize at = 0; request.type[at]; ++at)
     {
@@ -1932,7 +2046,6 @@ Status Service::set_clipboard(Connection& connection, ok_window_clipboard& reque
     }
     connection.clipboard_item = desktop.clipboard_item;
     connection.clipboard_unread = false;
-    request.item = desktop.clipboard_item;
     offer_clipboard();
     return Status::success();
 }
@@ -2000,7 +2113,11 @@ void Service::appear(Window& toplevel)
 {
     auto& desktop = *toplevel.connection->desktop;
     keep_reachable(toplevel);
-    if (!desktop.focus || desktop.number != shown_ || toplevel.born == input_serial_)
+    if (toplevel.state & OK_WINDOW_STATE_MINIMIZED)
+    {
+        return;
+    }
+    if (!desktop.focus || desktop.number != shown_ || toplevel.born == desktop.input_serial)
     {
         activate(toplevel);
     }
@@ -2066,6 +2183,10 @@ void Service::show(Desktop* desktop)
             tell_pointer(*inside, false, now_);
         }
         hover_ = nullptr;
+        for (auto* connection = connections_; connection; connection = connection->next)
+        {
+            connection->last_serial = 0;
+        }
         shown_ = number;
         grab_ = {};
         title_window_ = nullptr;
@@ -2093,7 +2214,6 @@ void Service::settle()
     {
         QueuedEvent event{};
         event.type = OK_WINDOW_EVENT_FOCUS;
-        event.serial = input_serial_;
         if (auto* const old = focused_)
         {
             focused_ = nullptr;
@@ -2142,6 +2262,17 @@ void Service::rehover()
 // The window's record goes away.
 void Service::forget(const Window& window)
 {
+    auto& connection = *window.connection;
+    u32 kept = 0;
+    for (u32 i = 0; i < connection.queue_count; ++i)
+    {
+        const auto& event = connection.queue[(connection.queue_head + i) % OK_WINDOW_MAX_QUEUED];
+        if (event.window != window.number)
+        {
+            connection.queue[(connection.queue_head + kept++) % OK_WINDOW_MAX_QUEUED] = event;
+        }
+    }
+    connection.queue_count = kept;
     if (grab_.window == &window)
     {
         grab_ = {};
@@ -2221,10 +2352,6 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         const auto& queued = connection.queue[connection.queue_head];
         connection.queue_head = (connection.queue_head + 1) % OK_WINDOW_MAX_QUEUED;
         --connection.queue_count;
-        if (!own_window(connection, queued.window))
-        {
-            continue; // The program destroyed it.
-        }
         auto event = event_of(queued.type, queued.window);
         event.serial = queued.serial;
         event.modifiers = queued.modifiers;
@@ -2246,7 +2373,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
     {
         const bool focus = focused_ && focused_->connection == &connection;
         auto event = event_of(OK_WINDOW_EVENT_SYNC_LOST, focus ? focused_->number : 0);
-        event.modifiers = modifiers();
+        event.modifiers = connection.recovery_modifiers;
         put(connection.queue_lost, event);
     }
     if (!connection.queue_count)
@@ -2257,7 +2384,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
     for (auto* window = connection.windows; window && !connection.queue_count; window = window->next)
     {
         auto event = event_of(OK_WINDOW_EVENT_POINTER, window->number);
-        event.modifiers = modifiers();
+        event.modifiers = window->pointer_modifiers;
         event.milliseconds = window->pointer_time;
         event.values[0] = window->pointer_x;
         event.values[1] = window->pointer_y;
@@ -2266,6 +2393,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         if (bool turned = window->wheel_up || window->wheel_right; turned && !window->pointer_unread)
         {
             event.type = OK_WINDOW_EVENT_WHEEL;
+            event.modifiers = window->wheel_modifiers;
             event.values[0] = window->wheel_up;
             event.values[1] = window->wheel_right;
             event.values[2] = window->pointer_x;
