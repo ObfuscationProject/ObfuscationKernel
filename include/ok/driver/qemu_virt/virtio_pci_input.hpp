@@ -32,13 +32,16 @@ public:
             {
                 continue;
             }
-            const auto original = configure_bars(slot);
-            const bool matched = load_caps(slot) && matches_kind(kind);
+            slot_ = slot;
+            if (!save_bars())
+            {
+                continue;
+            }
+            claimed_slots_ |= u32{1} << slot;
+            const bool matched = configure_bars() && load_caps(slot) && matches_kind(kind);
             if (matched && setup_queue())
             {
-                slot_ = slot;
                 ready_ = true;
-                claimed_slots_ |= u32{1} << slot;
                 return true;
             }
             // All setup failures precede queue publication.
@@ -46,7 +49,10 @@ public:
             {
                 mmio8(common_cfg_ + common_device_status) = 0;
             }
-            write_bars(slot, original);
+            if (!restore_bars())
+            {
+                return false;
+            }
             common_cfg_ = notify_cfg_ = isr_cfg_ = device_cfg_ = 0;
             notify_multiplier_ = 0;
             if (matched)
@@ -88,6 +94,10 @@ public:
     {
         if (!ready_)
         {
+            if (stop && rollback_pending_ && !restore_bars())
+            {
+                return Status::io_error("rescue input PCI rollback");
+            }
             return {};
         }
         if (!common_cfg_)
@@ -256,36 +266,70 @@ private:
         u32 command, bar0, bar1, bar4, bar5;
     };
 
-    static void write_bars(u8 slot, const BarConfiguration& bars)
+    bool command(u32 value) const
     {
-        const arch::PciFunction function{slot, 0};
+        const arch::PciFunction function{slot_, 0};
+        arch::pci_config_write(function, pci_command, value);
+        return (arch::pci_config_read(function, pci_command) & 0xffffu) == value;
+    }
+
+    bool write_bars(const BarConfiguration& bars)
+    {
         constexpr u32 decode = pci_command_io | pci_command_memory | pci_command_bus_master;
-        arch::pci_config_write(function, pci_command, bars.command & ~decode);
+        if (!command(bars.command & ~decode))
+        {
+            return false;
+        }
+        bars_written_ = true;
+        const arch::PciFunction function{slot_, 0};
         arch::pci_config_write(function, pci_bar0, bars.bar0);
         arch::pci_config_write(function, pci_bar1, bars.bar1);
         arch::pci_config_write(function, pci_bar4, bars.bar4);
         arch::pci_config_write(function, pci_bar5, bars.bar5);
-        arch::pci_config_write(function, pci_command, bars.command);
+        // The saved attributes are read-only. Verify the entire 64-bit BAR before decode.
+        return arch::pci_config_read(function, pci_bar0) == bars.bar0
+               && arch::pci_config_read(function, pci_bar1) == bars.bar1
+               && arch::pci_config_read(function, pci_bar4) == bars.bar4
+               && arch::pci_config_read(function, pci_bar5) == bars.bar5 && command(bars.command);
     }
 
-    static BarConfiguration configure_bars(u8 slot)
+    bool restore_bars()
     {
-        const arch::PciFunction function{slot, 0};
+        rollback_pending_ = bars_written_ ? !write_bars(original_) : !command(original_.command);
+        if (!rollback_pending_)
+        {
+            claimed_slots_ &= ~(u32{1} << slot_);
+            bars_written_ = false;
+        }
+        return !rollback_pending_;
+    }
+
+    bool save_bars()
+    {
+        const arch::PciFunction function{slot_, 0};
         // Never echo write-one-to-clear status bits.
-        const BarConfiguration original{
+        original_ = {
             arch::pci_config_read(function, pci_command) & 0xffffu,
             arch::pci_config_read(function, pci_bar0),
             arch::pci_config_read(function, pci_bar1),
             arch::pci_config_read(function, pci_bar4),
             arch::pci_config_read(function, pci_bar5)
         };
-        const u32 command = (original.command & ~(pci_command_io | pci_command_intx_disable)) | pci_command_memory
-                            | pci_command_bus_master;
-        write_bars(
-            slot,
-            {command, 0, static_cast<u32>(assigned_bar_base(slot, 1)), static_cast<u32>(assigned_bar_base(slot, 4)), 0}
+        return original_.command != 0xffffu && (original_.bar1 & 7) == 0 && (original_.bar4 & 7) == 4;
+    }
+
+    bool configure_bars()
+    {
+        const u32 enable = (original_.command & ~(pci_command_io | pci_command_intx_disable)) | pci_command_memory
+                           | pci_command_bus_master;
+        constexpr u32 attributes = 0xf;
+        return write_bars(
+            {enable,
+             original_.bar0 & 3,
+             static_cast<u32>(assigned_bar_base(slot_, 1)) | (original_.bar1 & attributes),
+             static_cast<u32>(assigned_bar_base(slot_, 4)) | (original_.bar4 & attributes),
+             0}
         );
-        return original;
     }
 
     static u32 cap_read32(u8 slot, u8 cap, u8 offset)
@@ -458,6 +502,9 @@ private:
 
     // Slots of the devices that instances of this board's driver set up.
     static inline u32 claimed_slots_{0};
+    BarConfiguration original_{};
+    bool rollback_pending_{};
+    bool bars_written_{};
     bool initialized_{false};
     bool ready_{false};
     bool interrupt_bound_{false};

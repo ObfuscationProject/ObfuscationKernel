@@ -16,6 +16,7 @@ alignas(8) std::byte input[16]{};
 std::array<u32, 64> config{};
 usize writes{}, pin_reads{};
 bool unsafe_write{};
+usize reject_write{}, reject_restore{}, bar_writes{};
 
 void capability(u8 at, u8 next, u8 type, std::byte* registers)
 {
@@ -48,7 +49,21 @@ void pci_config_write(PciFunction function, u16 offset, u32 value)
     }
     else
     {
+        ++bar_writes;
         unsafe_write |= (config[1] & 7) != 0;
+        // BAR type bits are read-only.
+        if (offset == 0x10 || offset == 0x14 || offset == 0x20)
+        {
+            value |= config[offset / 4] & 0xf;
+        }
+    }
+    if (reject_restore == 4 && offset == 4)
+    {
+        config[1] &= ~1u;
+    }
+    if (writes == reject_write || (reject_restore && offset == reject_restore))
+    {
+        return;
     }
     config[offset / 4] = value;
 }
@@ -81,6 +96,41 @@ int main()
         assert(config == before);
         assert(!unsafe_write);
     };
+    const auto boot = config;
+    config[1] = ~u32{};
+    refused(VirtioInputKind::keyboard);
+    config = boot;
+    config[8] = 0x30000001;
+    refused(VirtioInputKind::keyboard);
+    assert(!writes);
+    config = boot;
+    for (usize rejected : {1, 2, 3, 4, 5, 6})
+    {
+        const auto before = bar_writes;
+        reject_write = writes + rejected;
+        refused(VirtioInputKind::keyboard);
+        assert(input[0] == std::byte{} && common[0x14] == std::byte{});
+        assert(rejected != 1 || before == bar_writes);
+    }
+    reject_write = 0;
+    // Fail rollback after successful placement and a kind mismatch.
+    const auto saved = config;
+    VirtioPciInputDevice<0> pending, conflict;
+    reject_write = writes + 9;
+    assert(!pending.initialize(VirtioInputKind::mouse) && config != saved && !(config[1] & 7));
+    const auto held = writes;
+    assert(!conflict.initialize(VirtioInputKind::keyboard) && writes == held);
+    reject_restore = 0x14;
+    assert(!pending.shutdown(true) && !(config[1] & 7));
+    reject_restore = 0;
+    assert(pending.shutdown(true) && config == saved);
+    // Partial disable and rejected command restore must never reach the BARs.
+    VirtioPciInputDevice<0> partial;
+    const auto before = bar_writes;
+    reject_restore = 4;
+    assert(!partial.initialize(VirtioInputKind::keyboard) && !partial.shutdown(true));
+    reject_restore = 0;
+    assert(partial.shutdown(true) && config == saved && before == bar_writes);
     config[0x34 / 4] = 0;
     refused(VirtioInputKind::keyboard);
     config[0x34 / 4] = 0x40;
@@ -92,8 +142,9 @@ int main()
     VirtioPciInputDevice<0> keyboard, mouse;
     assert(keyboard.initialize(VirtioInputKind::keyboard));
     assert(keyboard.slot() == 1 && keyboard.interrupt_pin() == 3 && pin_reads == 1);
-    assert(config[0x14 / 4] == 0x10000 && config[0x20 / 4] == 0x18000 && config[1] == 0xf9100146);
+    assert(config[0x14 / 4] == 0x10000 && config[0x20 / 4] == 0x18004 && config[1] == 0xf9100146);
     const auto claimed = writes;
     assert(!mouse.initialize(VirtioInputKind::mouse) && writes == claimed && !unsafe_write);
+    assert(keyboard.shutdown(false) && keyboard.shutdown(true) && !keyboard.slot());
     std::puts("VIRTIO_PCI_INPUT_PASS scope=model");
 }
