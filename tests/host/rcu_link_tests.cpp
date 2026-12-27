@@ -49,6 +49,15 @@ namespace
 void stress_checks()
 {
     namespace stress = ok::test::rcu_stress;
+    stress::PublicationWindow single{0, false};
+    assert(!single.restart_due(800'000'000) && !single.finished(1'599'999'999, 64));
+    assert(single.finished(1'600'000'000, 64));
+    stress::PublicationWindow multi{0, true};
+    assert(!multi.restart_due(799'999'999) && multi.restart_due(800'000'000));
+    multi.restarted(1'650'000'000, 64);
+    assert(!multi.restart_due(2'450'000'000));
+    assert(!multi.finished(1'650'000'001, 64) && !multi.finished(2'449'999'999, 127));
+    assert(!multi.finished(2'450'000'000, 64) && multi.finished(2'450'000'000, 127));
     auto& version = stress::pool.front();
     version.sequence.store(1);
     rcu_publish(stress::root, &version);

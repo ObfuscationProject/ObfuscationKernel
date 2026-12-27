@@ -14,6 +14,9 @@ def main():
     parser.add_argument("--sanitize", action="store_true")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    option = (root / "xmake.lua").read_text().partition('option("ram_directory_index")')[2].partition("option_end()")[0]
+    if "set_default(false)" not in option:
+        raise RuntimeError("RAM directory indexes must be opt-in")
     sources = ("tests/host/ram_directory_tests.cpp", "src/fs/vfs.cpp",
                "src/smp/smp.cpp", "src/arch/arch.cpp", "src/arch/terminal_power.cpp", "src/arch/x86_64/ops.cpp")
     flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
@@ -30,7 +33,13 @@ def main():
                             "-DOK_ARCH_TARGET_X86_64", *options, "-DOK_HOSTED_LOCK_MODEL",
                             "-DOK_LOCK_DEBUG", "-fno-access-control", *flags, "-I" + str(root / "include"),
                             *(root / source for source in sources), "-o", exe], check=True)
-            subprocess.run([exe], timeout=60, check=True, env=env)
+            output = subprocess.check_output([exe], timeout=60, text=True, env=env)
+            print(output, end="", flush=True)
+            if options:
+                report = next(line for line in output.splitlines() if line.startswith("RAM directory model:"))
+                sizes = dict(field.split("=") for field in report.split() if "=" in field)
+                if not 32 * int(sizes["index"]) == int(sizes["max_charge"]) < int(sizes["pool"]) <= 128 * 1024:
+                    raise RuntimeError(f"invalid RAM directory pool accounting: {report}")
 
 
 if __name__ == "__main__":

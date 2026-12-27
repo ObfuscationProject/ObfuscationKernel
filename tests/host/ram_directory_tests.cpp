@@ -31,7 +31,7 @@ RamNode* lookup(RamNode& directory, std::string_view name)
 #if defined(OK_RAM_DIRECTORY_INDEX)
 RamNode* warm(RamNode& directory, std::string_view name)
 {
-    for (int i = 0; i < 8; ++i)
+    for (int i = 0; i < RamDirectoryIndex::max_threshold && !directory.index_.load(); ++i)
     {
         lookup(directory, name);
     }
@@ -53,6 +53,14 @@ void missing(RamNode& parent, std::string_view name)
 
 void counters()
 {
+    RamLookupCounter<u32> narrow;
+    narrow.low.store(~u32{0});
+    assert(narrow.read() == 0xffff'ffff);
+    narrow.increment();
+    assert(narrow.read() == 0x1'0000'0000);
+    narrow.increment();
+    assert(narrow.read() == 0x1'0000'0001);
+
     auto fs = std::make_unique<VirtualFileSystem>();
     auto& root = *fs->root_;
     arm_bkl_checks();
@@ -77,9 +85,131 @@ void counters()
     assert(positive == 100 && acquired == 101);
 #endif
     std::printf("RAM lookup model: eligible=100 topology=%llu\n", static_cast<unsigned long long>(positive));
+    auto* tmp = root.lookup("tmp");
+    assert(tmp && ram_lookup_totals().components == totals.components);
+    assert(fs->lookup("/tmp") == tmp);
+    const auto walked = ram_lookup_totals();
+    assert(walked.components == totals.components + 1 && walked.eligible == totals.eligible + 1);
+#if defined(OK_RAM_DIRECTORY_INDEX)
+    assert(walked.topology == totals.topology);
+#else
+    assert(walked.topology == totals.topology + 1);
+#endif
 }
 
 #if defined(OK_RAM_DIRECTORY_INDEX)
+void mutation_cost()
+{
+    arm_bkl_checks();
+    auto fs = std::make_unique<VirtualFileSystem>();
+    assert(fs->mount_shm() && fs->create("/dev/shm/work", NodeType::directory));
+    constexpr auto path = "/dev/shm/work/d";
+    constexpr auto file = "/dev/shm/work/d/file";
+    constexpr auto moved = "/dev/shm/work/d/moved";
+    assert(fs->create(path, NodeType::directory));
+    for (int n = 0; n < 12; ++n)
+    {
+        char name[48];
+        std::snprintf(name, sizeof(name), "%s/entry%d", path, n);
+        assert(fs->create(name, NodeType::directory));
+    }
+    assert(!directory_indexes.charged_bytes());
+    for (int i = 0; i < 16; ++i)
+    {
+        assert(fs->stat(path));
+    }
+    auto& directory = *static_cast<RamNode*>(fs->lookup(path));
+    assert(rcu_barrier());
+    const auto stable = directory_indexes.charged_bytes();
+    assert(stable == 4 * sizeof(RamDirectoryIndex));
+    for (int reads : {0, 7, 8})
+    {
+        constexpr unsigned mutations = 96;
+        unsigned builds = 0, invalidations = 0, retirements = 0, siblings = 0;
+        u64 rcu_hits = 0, topology = 0;
+        for (unsigned i = 0; i < mutations; ++i)
+        {
+            for (int j = 0; j < reads; ++j)
+            {
+                lookup(directory, "entry0");
+            }
+            const auto hits_before = ram_lookups[0].rcu_hits.read();
+            const auto before = ram_lookup_totals().topology;
+            switch (i % 3)
+            {
+                case 0:
+                    assert(fs->create(file, NodeType::regular));
+                    break;
+                case 1:
+                    assert(fs->rename(file, moved));
+                    break;
+                default:
+                    assert(fs->unlink(moved));
+                    break;
+            }
+            topology += ram_lookup_totals().topology - before;
+            rcu_hits += ram_lookups[0].rcu_hits.read() - hits_before;
+            assert(!directory.index_.load());
+            // A mutation can build and discard a table in the same call.
+            const auto charged = directory_indexes.charged_bytes();
+            builds += (charged - stable) / sizeof(RamDirectoryIndex);
+            for (const auto& index : directory_indexes.objects_)
+            {
+                if (index.target)
+                {
+                    assert(index.directory == directory.metadata().attributes.inode);
+                    ++invalidations;
+                    // All children are distinct. The builder already holds one.
+                    unsigned entries = 0;
+                    for (auto slot : index.table)
+                    {
+                        entries += slot != 0;
+                    }
+                    siblings += entries - 1;
+                }
+            }
+            assert(rcu_barrier());
+            retirements += (charged - directory_indexes.charged_bytes()) / sizeof(RamDirectoryIndex);
+            assert(directory_indexes.charged_bytes() == stable);
+        }
+        constexpr double per_mutation = 1.0 / mutations;
+        std::printf(
+            "RAM churn model: reads=%d mutations=%u per mutation: builds=%.4f invalidations=%.4f "
+            "retirements=%.4f sibling_locks=%.4f rcu_hits=%.4f lookup_topology=%.4f\n",
+            reads,
+            mutations,
+            builds * per_mutation,
+            invalidations * per_mutation,
+            retirements * per_mutation,
+            siblings * per_mutation,
+            rcu_hits * per_mutation,
+            topology * per_mutation
+        );
+        const unsigned expected = reads == 8 ? 1 : 0;
+        assert(builds == expected && invalidations == expected && retirements == expected);
+        assert(siblings == 11 * expected && !rcu_hits && topology == 4 * (mutations / 3));
+    }
+    warm(directory, "entry0");
+}
+
+void backoff()
+{
+    auto fs = std::make_unique<VirtualFileSystem>();
+    auto& root = *fs->root_;
+    for (int threshold : {8, 16, 32, 64, 128, 128})
+    {
+        for (int n = 1; n < threshold; ++n)
+        {
+            lookup(root, "tmp");
+            assert(!root.index_.load());
+        }
+        lookup(root, "tmp");
+        assert(root.index_.load());
+        assert(fs->create("/extra", NodeType::regular) && !root.index_.load());
+        assert(fs->unlink("/extra"));
+    }
+}
+
 void mutations()
 {
     auto fs = std::make_unique<VirtualFileSystem>();
@@ -150,12 +280,15 @@ void validation()
         auto* index = guard.load(root.index_);
         root.lock_.lock();
         assert(!index->try_retain(root, "tmp"));
+        assert(!RamDirectoryIndex::try_retain_for_change(root, "tmp"));
         root.lock_.unlock();
         node->lock_.lock();
         assert(!index->try_retain(root, "tmp"));
+        assert(!RamDirectoryIndex::try_retain_for_change(root, "tmp"));
         node->lock_.unlock();
         ++node->metadata_.attributes.inode;
         assert(!index->try_retain(root, "tmp"));
+        assert(!RamDirectoryIndex::try_retain_for_change(root, "tmp"));
         --node->metadata_.attributes.inode;
         ++root.metadata_.attributes.inode;
         assert(!index->try_retain(root, "tmp"));
@@ -194,7 +327,11 @@ void reconfiguration()
             assert(fs->create("/new", NodeType::directory));
             assert(lookup(root, "new") == directory);
             assert(fs->create("/new/file", NodeType::regular));
-            warm(*directory, "file");
+            for (int i = 0; i < 8; ++i)
+            {
+                lookup(*directory, "file");
+            }
+            assert(directory->index_.load());
             assert(fs->create_readonly_file("/new/file", {}, 0400, true));
         }
         assert(!old->try_retain(*directory, "old"));
@@ -205,7 +342,7 @@ void reconfiguration()
     assert(lookup(*directory, "file")->metadata().mode == mode_for(NodeType::regular, 0400));
 }
 
-void exhaustion()
+void pressure()
 {
     auto fs = std::make_unique<VirtualFileSystem>();
     auto& root = *fs->root_;
@@ -215,21 +352,23 @@ void exhaustion()
         {
             RcuReadGuard guard;
             ScopedHostedCpu writer(0);
-            for (usize n = 0; n < 32; ++n)
+            for (usize n = 0; n < 24; ++n)
             {
+                assert(!directory_indexes.under_pressure());
                 warm(root, "tmp");
                 assert(fs->create("/extra", NodeType::directory));
                 assert(fs->rmdir("/extra"));
                 sched::run_kernel_tasks();
             }
-            assert(directory_indexes.charged_bytes() == 32 * sizeof(RamDirectoryIndex));
-            assert(directory_indexes.charged_bytes() <= 128 * 1024);
+            assert(directory_indexes.under_pressure());
+            assert(directory_indexes.charged_bytes() == 24 * sizeof(RamDirectoryIndex));
             const auto before = locks();
-            for (int i = 0; i < 16; ++i)
+            for (int i = 0; i < 256; ++i)
             {
                 assert(lookup(root, "tmp")->type() == NodeType::directory);
             }
-            assert(!root.index_.load() && locks() == before + 16);
+            assert(!root.index_.load() && locks() == before + 256);
+            assert(directory_indexes.charged_bytes() == 24 * sizeof(RamDirectoryIndex));
             assert(fs->rename("/tmp", "/other"));
             missing(root, "tmp");
             lookup(root, "other");
@@ -295,16 +434,19 @@ void race()
 int main()
 {
 #if defined(OK_RAM_DIRECTORY_INDEX)
-    for (auto test : {mutations, validation, reconfiguration, exhaustion, race, counters})
+    for (auto test : {mutations, validation, reconfiguration, pressure, backoff, race, counters, mutation_cost})
     {
         test();
         assert(rcu_barrier() && !directory_indexes.charged_bytes());
     }
+    static_assert(directory_indexes.max_charge == 32 * sizeof(RamDirectoryIndex));
+    static_assert(directory_indexes.max_charge < sizeof(directory_indexes) && sizeof(directory_indexes) <= 128 * 1024);
     std::printf(
-        "RAM directory model: node=%zu index=%zu pool=%zu pass\n",
+        "RAM directory model: node=%zu index=%zu max_charge=%zu pool=%zu pass\n",
         sizeof(RamNode),
         sizeof(RamDirectoryIndex),
-        32 * sizeof(RamDirectoryIndex)
+        directory_indexes.max_charge,
+        sizeof(directory_indexes)
     );
 #else
     counters();

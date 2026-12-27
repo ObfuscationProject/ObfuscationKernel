@@ -709,6 +709,8 @@ private:
     Status write_locked(usize offset, std::span<const std::byte> data);
     template <typename Operation>
     Result<Node*> with_child_identity(std::string_view child, Operation&& operation);
+    template <bool Changing>
+    Result<Node*> lookup_retained(std::string_view child);
 
     // One name in a directory, on the directory's list in creation order.
     // `node` is null exactly while the entry is free. Entries change under
@@ -744,7 +746,9 @@ private:
     Child* last_child_{nullptr};
     usize child_count_{0};
     mutable smp::SpinLock lock_{};
+    static constexpr u8 initial_index_threshold = 8;
     u8 index_hits_{};
+    u8 index_threshold_{initial_index_threshold};
     std::atomic<RamDirectoryIndex*> index_{};
 };
 
@@ -1084,6 +1088,7 @@ private:
     [[nodiscard]] Status validate_mount_id(usize mount_id) const;
     [[nodiscard]] PathHandle root_handle() const;
     [[nodiscard]] Result<PathReference> parent_reference(PathHandle directory, PathHandle root);
+    [[nodiscard]] Result<Node*> lookup_for_change(Node* parent, std::string_view name);
     [[nodiscard]] Result<Resolution> resolve_unlocked(
         const ResolveContext& context,
         std::string_view path,

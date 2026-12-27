@@ -143,7 +143,11 @@ Status RamNode::configure(std::string_view name, NodeType type, FileBuffer* data
     {
         return Status::busy("RAM node identity remains linked, exposed or held");
     }
-    retired.invalidate(*this);
+    if (metadata_.type == NodeType::directory)
+    {
+        retired.invalidate(*this);
+        index_threshold_ = initial_index_threshold;
+    }
     return configure_locked(name, type, data);
 }
 
@@ -886,6 +890,12 @@ Node* RamNode::lookup(std::string_view child)
 
 Result<Node*> RamNode::lookup_child_retained(std::string_view child)
 {
+    return lookup_retained<false>(child);
+}
+
+template <bool Changing>
+Result<Node*> RamNode::lookup_retained(std::string_view child)
+{
     // The RAM tree holds names of at most 31 bytes: a longer one is
     // ENAMETOOLONG here, as on any filesystem with a shorter NAME_MAX.
     if (child.size() >= max_path_segment && child != "." && child != "..")
@@ -896,16 +906,25 @@ Result<Node*> RamNode::lookup_child_retained(std::string_view child)
 #if defined(OK_RAM_DIRECTORY_INDEX)
     if (ordinary && index_.load(std::memory_order_relaxed) && smp::rcu_reader_available())
     {
-        smp::RcuReadGuard guard;
-        if (auto* index = guard.load(index_))
+        Node* found = nullptr;
+        if constexpr (Changing)
         {
-            if (auto* found = index->try_retain(*this, child))
+            found = RamDirectoryIndex::try_retain_for_change(*this, child);
+        }
+        else
+        {
+            smp::RcuReadGuard guard;
+            if (auto* index = guard.load(index_))
             {
-#if defined(OK_LOCK_DEBUG)
-                record_ram_lookup(&RamLookupCpu::hits);
-#endif
-                return found;
+                found = index->try_retain(*this, child);
             }
+        }
+        if (found)
+        {
+#if defined(OK_LOCK_DEBUG)
+            record_ram_lookup(Changing ? &RamLookupCpu::change_hits : &RamLookupCpu::rcu_hits);
+#endif
+            return found;
         }
     }
 #endif
@@ -920,7 +939,7 @@ Result<Node*> RamNode::lookup_child_retained(std::string_view child)
             }
             positive = ordinary && node.metadata_.type != NodeType::symlink;
 #if defined(OK_RAM_DIRECTORY_INDEX)
-            if (positive)
+            if (!Changing && positive)
             {
                 RamDirectoryIndex::remember(*this, node);
             }
@@ -2456,7 +2475,7 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
             {
                 return Status::not_found("creation parent was removed");
             }
-            auto existing = parent->lookup_child_retained(resolved.leaf.view());
+            auto existing = lookup_for_change(parent, resolved.leaf.view());
             if (existing)
             {
                 PathReference held({existing.value(), resolved.object.mount_id});
@@ -2832,7 +2851,7 @@ Status VirtualFileSystem::link(
                     {
                         return status;
                     }
-                    auto existing = destination.node->lookup_child_retained(target.value().leaf.view());
+                    auto existing = lookup_for_change(destination.node, target.value().leaf.view());
                     if (existing)
                     {
                         PathReference held({existing.value(), destination.mount_id});
@@ -2885,7 +2904,7 @@ Status VirtualFileSystem::rename(
                 [&]() -> Status
                 {
                     const auto old_parent = from.value().object, new_parent = to.value().object;
-                    auto source_found = old_parent.node->lookup_child_retained(from.value().leaf.view());
+                    auto source_found = lookup_for_change(old_parent.node, from.value().leaf.view());
                     if (!source_found)
                     {
                         return source_found.status();
@@ -2895,7 +2914,7 @@ Status VirtualFileSystem::rename(
                         source_hold,
                         [&]() -> Status
                         {
-                            auto target_found = new_parent.node->lookup_child_retained(to.value().leaf.view());
+                            auto target_found = lookup_for_change(new_parent.node, to.value().leaf.view());
                             if (!target_found && target_found.status().code() != StatusCode::not_found)
                             {
                                 return target_found.status();
@@ -2998,7 +3017,7 @@ Status VirtualFileSystem::remove(const ResolveContext& context, std::string_view
         {
             auto& resolved = result.value();
             auto* parent = resolved.object.node;
-            auto found = parent->lookup_child_retained(resolved.leaf.view());
+            auto found = lookup_for_change(parent, resolved.leaf.view());
             if (!found)
             {
                 return found.status();
@@ -3426,6 +3445,18 @@ Result<PathReference> VirtualFileSystem::parent_reference(PathHandle directory, 
     return PathReference({parent.value(), directory.mount_id});
 }
 
+Result<Node*> VirtualFileSystem::lookup_for_change(Node* parent, std::string_view name)
+{
+#if defined(OK_RAM_DIRECTORY_INDEX)
+    // Avoid an RCU guard per ancestor and a build just before editing the leaf.
+    if (auto* ram = ram_node(parent))
+    {
+        return ram->lookup_retained<true>(name);
+    }
+#endif
+    return parent->lookup_child_retained(name);
+}
+
 Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     const ResolveContext& context,
     std::string_view path,
@@ -3541,7 +3572,9 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         {
             return Status::name_too_long("pathname component exceeds capacity");
         }
-        auto found = current.node->lookup_child_retained(segment);
+        const bool changing = policy == FinalComponent::parent || policy == FinalComponent::create_directory
+                              || policy == FinalComponent::create_target;
+        auto found = changing ? lookup_for_change(current.node, segment) : current.node->lookup_child_retained(segment);
         if (!found)
         {
             if (found.status().code() != StatusCode::not_found)

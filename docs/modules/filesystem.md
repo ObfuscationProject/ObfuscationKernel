@@ -56,20 +56,31 @@ ENAMETOOLONG there, for lookups as for creations.
 
 ## Retained RAM lookup
 
-The built-in RAM tree and owned RAM mounts, including `/dev/shm`, use a
-positive directory index. DeviceFileSystem has its own implementation.
+The built-in RAM tree and owned RAM mounts, including `/dev/shm`, support
+an optional positive directory index. DeviceFileSystem has its own implementation.
 Namespace admission, parent retention, mount crossing, permissions and
-child references are unchanged. Borrowed lookup, dot components, symlinks,
-misses and failed validation use the locked path.
+child references are unchanged. Direct borrowed `RamNode::lookup()`, dot
+components, symlinks, misses and failed validation use the locked path.
+The borrowed `VirtualFileSystem::lookup()` walks retained components that
+can use the index before exposing the final identity.
 
-After eight eligible positive lookups without an entry change, a locked
-walk tries to build an immutable hash table in a reserved slot. It copies
-names and inode numbers under the directory and node locks. A failed
-try-lock, foreign child or full pool leaves the directory uncached. A
+The first build takes eight successful non-symlink component reads without
+an entry change. An entry change resets partial progress. Invalidating a
+published index doubles the next threshold up to 128 reads. Reusing the
+node for a new directory restores the initial threshold. At the threshold
+the locked walk tries to build an immutable hash table in a reserved slot.
+It copies names and inode numbers under the directory and node locks. A failed
+try-lock, foreign child or pool pressure leaves the directory uncached. A
 reader searches under [RCU](rcu.md), tries the parent lock, rechecks the
 publication and parent inode, then tries the child lock and validates the
 inode before retaining it. No stale reader can touch a reused slot through
 an invalidated index. The guard ends before fallback or further traversal.
+
+Parent and creation walks and the destination or victim checks for entry
+changes do not advance the build threshold. On a published index they try
+the parent lock before loading and searching the table. This keeps the
+table alive without entering RCU for each ancestor. They use the same
+inode and reference checks and fall back to topology on contention.
 
 Every entry change clears the publication before editing the list. Rename
 holds both directories across both invalidations and the move. New walks
@@ -79,27 +90,39 @@ file's identity. The old index is queued after releasing the writer locks.
 Callbacks return only global storage, so mount retirement and VFS teardown
 need no callback into dead nodes. One pool of 32 slots covers all VFS
 instances, including construction and pending callbacks. Slots include
-the retirement head and are bounded by 4096 bytes each.
+the retirement head and are bounded by 4096 bytes each. At 24 charged
+slots optional builds stop until a slot is released. The maximum slot
+charge excludes the pool lock, counter, occupancy map and pool padding.
 
 `scripts/test_ram_directory.py` exercises retained lookup with simulated
 CPU identities, forced interleavings, concurrent writers and readers,
-mount retirement and exhaustion with a held reader.
+mount retirement and pressure with a held reader. It reports both the
+full pool size and maximum slot charge. Its churn model warms four RAM
+ancestors, then repeats create, rename and unlink 32 times with zero,
+seven or eight reads of a stable sibling before each mutation. A barrier
+after each mutation isolates the work from pool pressure. The model
+counts builds, invalidations, callbacks and sibling locks per mutation.
+RCU hits and lookup topology counts cover just the mutation walks.
 
 ### Measuring RAM lookup
 
-The xmake option `--ram_directory_index=n` selects the locked comparison
-build. The default is `y`. Both use the same node layout and admission.
+The default is locked lookup (`--ram_directory_index=n`). Opt in with
+`--ram_directory_index=y`. Both use the same node layout and admission.
 After runtime checks are armed, debug builds count ordinary retained RAM
 components per CPU. The runtime interrupt report prints cumulative
-`OK_SMP_RAM_LOOKUP` totals and the `indexed` setting.
+`OK_SMP_RAM_LOOKUP` totals and the `indexed` setting. On 32-bit profiles
+the owner increments a high word on carry. A sequence counter lets a
+report retry if it overlaps the carry.
 
 | Fields | Population |
 | --- | --- |
 | `components`, `ram_topology` | Ordinary RAM lookups and their topology acquisitions, including misses |
 | `eligible`, `eligible_topology` | Successful non-symlink components and their topology acquisitions, including cold and refused indexes |
 
-A fallback takes one topology hold across node retries. Neither pair counts
-dot components, borrowed lookup or mutation locks. Compare deltas of
+A fallback takes one topology hold across node retries. Both pairs include
+retained components of borrowed VFS walks and mutation walks according
+to the populations above. They exclude direct borrowed node lookups, dot
+components and the locks that commit mutations. Compare deltas of
 `eligible_topology / eligible` for matching warm runs. The separate
 `OK_SMP_LOCKS` total includes non-lookup acquisitions. Compare throughput
 and mutation cost in release builds without lookup counters.

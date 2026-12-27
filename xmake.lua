@@ -41,7 +41,7 @@ option("kernel_gui")
 option_end()
 
 option("ram_directory_index")
-    set_default(true)
+    set_default(false)
     set_showmenu(true)
     set_description("Use immutable RAM directory indexes for retained lookup")
 option_end()

@@ -78,9 +78,37 @@ inline bool covered(u32 mask, u32 minimum)
     return true;
 }
 
+struct PublicationWindow
+{
+    static constexpr u64 half_ns = 800'000'000;
+    u64 begin;
+    bool hotplug;
+    u32 restarted_at{};
+
+    bool restart_due(u64 now) const
+    {
+        return hotplug && !restarted_at && now - begin >= half_ns;
+    }
+
+    bool finished(u64 now, u32 published) const
+    {
+        if (!hotplug)
+        {
+            return now - begin >= 2 * half_ns;
+        }
+        return restarted_at && published > restarted_at && now - begin >= half_ns;
+    }
+
+    void restarted(u64 now, u32 published)
+    {
+        // Only the publication clock excludes hotplug time.
+        begin = now;
+        restarted_at = published;
+    }
+};
+
 inline bool run(Kernel& kernel, void (*emit)(std::string_view), void (*number)(u64))
 {
-    constexpr u64 duration = 1'600'000'000;
     constexpr u64 drain = 200'000'000;
     const auto mask = smp::online_mask();
     const auto before = sched::kernel_grace_periods();
@@ -91,16 +119,16 @@ inline bool run(Kernel& kernel, void (*emit)(std::string_view), void (*number)(u
     pool[0].sequence.store(published);
     smp::rcu_publish(root, &pool[0]);
     start(mask);
-    u32 restarted_at = 0;
     smp::CpuId target = 1;
     while (target < smp::max_cpus && !(mask & (1u << target)))
     {
         ++target;
     }
+    PublicationWindow window{good ? begin.value() : 0, target < smp::max_cpus};
     while (good && !failed.load())
     {
         const auto now = arch::monotonic_nanoseconds();
-        if (!now || now.value() - begin.value() >= duration)
+        if (!now || window.finished(now.value(), published))
         {
             good = now.ok();
             break;
@@ -118,7 +146,7 @@ inline bool run(Kernel& kernel, void (*emit)(std::string_view), void (*number)(u
             smp::call_rcu(old->head, poison);
             read(0);
         }
-        if (!restarted_at && target < smp::max_cpus && now.value() - begin.value() >= duration / 2)
+        if (window.restart_due(now.value()))
         {
             // Sample before departure. Let the restarted CPU take its ping in idle.
             sched::run_kernel_tasks();
@@ -128,8 +156,16 @@ inline bool run(Kernel& kernel, void (*emit)(std::string_view), void (*number)(u
             const bool absent = !smp::rcu_participating(target);
             good = stopped && smp::restart_secondary_cpu(kernel, target).ok() && absent && active
                    && smp::rcu_participating(target) && smp::online_mask() == mask;
-            restarted_at = published;
             start(smp::online_mask());
+            const auto resumed = arch::monotonic_nanoseconds();
+            if (!resumed)
+            {
+                good = false;
+            }
+            else
+            {
+                window.restarted(resumed.value(), published);
+            }
         }
         if (!stress_barrier(drain) || callbacks != published - 1)
         {
@@ -144,7 +180,7 @@ inline bool run(Kernel& kernel, void (*emit)(std::string_view), void (*number)(u
     const auto periods = sched::kernel_grace_periods() - before;
     const auto longest = take_longest_period_ns();
     good = good && drained && !failed.load() && callbacks == published && periods > 3 && longest
-           && covered(mask, restarted_at + 1) && (target == smp::max_cpus || restarted_at);
+           && covered(mask, window.restarted_at + 1) && (!window.hotplug || window.restarted_at);
     emit("OK_SMP_RCU_STRESS scope=hardware cpus=");
     number(smp::cpu_count(mask));
     emit(" grace_periods=");

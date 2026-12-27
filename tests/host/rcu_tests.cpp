@@ -153,6 +153,23 @@ struct Index : RcuHead
 };
 
 template <usize Slots, usize Limit>
+void optional_reservations()
+{
+    RcuPool<Index, Slots, Limit> pool;
+    static_assert(pool.max_charge == 4 * sizeof(Index));
+    auto first = pool.reserve_optional();
+    auto second = pool.reserve_optional();
+    assert(first.get() && second.get() && !pool.under_pressure());
+    {
+        auto third = pool.reserve_optional();
+        assert(third.get() && pool.under_pressure());
+        assert(!pool.reserve_optional().get() && pool.reserve().get());
+        assert(pool.charged_bytes() == 3 * sizeof(Index));
+    }
+    assert(!pool.under_pressure() && pool.reserve_optional().get());
+}
+
+template <usize Slots, usize Limit>
 void pressure()
 {
     static RcuPool<Index, Slots, Limit> pool;
@@ -463,6 +480,8 @@ int main()
     assert(!root.load());
     rcu_state.local().passes.store(~u32{0} - 7);
     deferred();
+    optional_reservations<4, 6 * sizeof(Index)>();
+    optional_reservations<6, 4 * sizeof(Index)>();
     pressure<2, 3 * sizeof(Index)>();
     pressure<3, 3 * sizeof(Index) - 1>();
 #if defined(OK_HOSTED_LOCK_MODEL)

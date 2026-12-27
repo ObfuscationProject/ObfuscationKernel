@@ -14,12 +14,14 @@ class RcuPool final
     static_assert(Count && Limit <= 256 * 1024);
 
 public:
+    static constexpr usize max_charge = (Count < Limit / sizeof(T) ? Count : Limit / sizeof(T)) * sizeof(T);
+
     class Reservation final
     {
     public:
-        explicit Reservation(RcuPool& pool)
+        Reservation(RcuPool& pool, bool optional)
             : pool_(pool)
-            , value_(pool.claim())
+            , value_(pool.claim(optional))
         {
         }
 
@@ -57,13 +59,22 @@ public:
 
     [[nodiscard]] Reservation reserve()
     {
-        return Reservation(*this);
+        return Reservation(*this, false);
+    }
+
+    [[nodiscard]] Reservation reserve_optional()
+    {
+        return Reservation(*this, true);
     }
 
     [[nodiscard]] usize charged_bytes() const
     {
-        ScopedSpinLock guard(lock_);
-        return charged_;
+        return charged_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool under_pressure() const
+    {
+        return charged_bytes() >= max_charge - max_charge / 4;
     }
 
     // Only from the callback of a removed publication.
@@ -73,10 +84,16 @@ public:
     }
 
 private:
-    T* claim()
+    T* claim(bool optional)
     {
+        // Avoid contending with reclamation. Recheck after racing other builders.
+        if (optional && under_pressure())
+        {
+            return nullptr;
+        }
         ScopedSpinLock guard(lock_);
-        if (sizeof(T) > Limit - charged_)
+        const auto charged = charged_bytes();
+        if (charged == max_charge || (optional && under_pressure()))
         {
             return nullptr;
         }
@@ -85,7 +102,7 @@ private:
             if (!used_[i])
             {
                 used_[i] = true;
-                charged_ += sizeof(T);
+                charged_.store(charged + sizeof(T), std::memory_order_relaxed);
                 return &objects_[i];
             }
         }
@@ -101,11 +118,11 @@ private:
             __builtin_trap();
         }
         used_[index] = false;
-        charged_ -= sizeof(T);
+        charged_.store(charged_bytes() - sizeof(T), std::memory_order_relaxed);
     }
 
-    mutable SpinLock lock_{};
-    usize charged_{};
+    SpinLock lock_{};
+    std::atomic<usize> charged_{};
     std::array<bool, Count> used_{};
     std::array<T, Count> objects_{};
 };

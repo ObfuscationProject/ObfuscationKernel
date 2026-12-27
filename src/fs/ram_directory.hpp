@@ -44,6 +44,12 @@ struct RamDirectoryIndex final : smp::RcuHead
     // The caller holds topology, the parent and the successful lookup's child.
     static void remember(RamNode& parent, RamNode& held);
     [[nodiscard]] Node* try_retain(RamNode& parent, std::string_view name) const;
+    [[nodiscard]] static Node* try_retain_for_change(RamNode& parent, std::string_view name);
+    [[nodiscard]] Node* retain_locked(RamNode& parent, u8 position) const;
+
+    // Only writers under the parent lock consult this warm-up state.
+    static constexpr u8 indexed = 255;
+    static constexpr u8 max_threshold = 128;
 
     struct Retirement
     {
@@ -51,12 +57,20 @@ struct RamDirectoryIndex final : smp::RcuHead
 
         void invalidate(RamNode& parent)
         {
-            parent.index_hits_ = 0;
-            old = parent.index_.load(std::memory_order_relaxed);
-            if (old)
+            if (!parent.index_hits_)
             {
-                smp::rcu_publish(parent.index_, nullptr);
+                return;
             }
+            if (parent.index_hits_ == indexed)
+            {
+                old = parent.index_.load(std::memory_order_relaxed);
+                smp::rcu_publish(parent.index_, nullptr);
+                if (parent.index_threshold_ < max_threshold)
+                {
+                    parent.index_threshold_ *= 2;
+                }
+            }
+            parent.index_hits_ = 0;
         }
 
         ~Retirement();
@@ -78,12 +92,12 @@ inline RamDirectoryIndex::Retirement::~Retirement()
 inline void RamDirectoryIndex::remember(RamNode& parent, RamNode& held)
 {
     // Avoid building for one-off walks and repeatedly modified directories.
-    if (parent.index_.load(std::memory_order_relaxed) || ++parent.index_hits_ < 8)
+    if (parent.index_hits_ == indexed || ++parent.index_hits_ < parent.index_threshold_)
     {
         return;
     }
     parent.index_hits_ = 0;
-    auto reservation = directory_indexes.reserve();
+    auto reservation = directory_indexes.reserve_optional();
     auto* index = reservation.get();
     if (!index)
     {
@@ -113,6 +127,7 @@ inline void RamDirectoryIndex::remember(RamNode& parent, RamNode& held)
         index->table[index->bucket(child->name.view())] = ++count;
     }
     reservation.publish(parent.index_);
+    parent.index_hits_ = indexed;
 }
 
 inline Node* RamDirectoryIndex::try_retain(RamNode& parent, std::string_view name) const
@@ -122,6 +137,27 @@ inline Node* RamDirectoryIndex::try_retain(RamNode& parent, std::string_view nam
     {
         return nullptr;
     }
+    auto* result = retain_locked(parent, position);
+    parent.lock_.unlock();
+    return result;
+}
+
+inline Node* RamDirectoryIndex::try_retain_for_change(RamNode& parent, std::string_view name)
+{
+    // Keep an existing index alive under the parent lock for this short walk.
+    if (!parent.lock_.try_lock())
+    {
+        return nullptr;
+    }
+    auto* index = parent.index_.load(std::memory_order_acquire);
+    const auto position = index ? index->table[index->bucket(name)] : 0;
+    auto* result = position ? index->retain_locked(parent, position) : nullptr;
+    parent.lock_.unlock();
+    return result;
+}
+
+inline Node* RamDirectoryIndex::retain_locked(RamNode& parent, u8 position) const
+{
     const auto& entry = entries[position - 1];
     auto* child = entry.node;
     Node* result = nullptr;
@@ -137,7 +173,6 @@ inline Node* RamDirectoryIndex::try_retain(RamNode& parent, std::string_view nam
         }
         child->lock_.unlock();
     }
-    parent.lock_.unlock();
     return result;
 }
 } // namespace ok::fs
