@@ -110,6 +110,10 @@ public:
     constexpr Output process_output(const Termios& termios, std::span<const std::byte> in, std::span<std::byte> out)
     {
         Output result{};
+        // Echo still pending is written after this output, so the output starts
+        // where the written bytes left the cursor.
+        column_ = written_column_;
+        canon_column_ = written_canon_column_;
         while (result.consumed < in.size())
         {
             const int produced = output_char(
@@ -124,12 +128,8 @@ public:
             }
             ++result.consumed;
         }
-        // The owner flushes echo before program output (as n_tty_write does),
-        // so with no echo pending the output moved the written cursor too.
-        if (!echo_size_)
-        {
-            sync_written_columns();
-        }
+        sync_written_columns();
+        rebase_columns();
         return result;
     }
 
@@ -747,7 +747,7 @@ private:
         written_canon_column_ = canon_column_;
     }
 
-    // After dropped echo: the cursor once the remaining echo is written.
+    // The cursor once the pending echo is written after the written bytes.
     constexpr void rebase_columns()
     {
         column_ = written_column_;

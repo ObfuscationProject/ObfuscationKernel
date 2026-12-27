@@ -28,7 +28,7 @@ enum class LockRank : u8
     vfs_namespace = 14,  // Mount table and mount crossing (shared gate).
     ofd_position = 16,   // One open description's offset and flags across one I/O.
     fs_provider = 18,    // A filesystem's operation gate (a hold recorded by the gate).
-    console_writer = 19, // One console write, including user copies and echo.
+    console_writer = 19, // One console write with its echo; no user page is resolved inside.
     block_request = 20,  // One in-flight block device request (OS drivers).
     mm = 22,             // One process's address space records; held across quiesce_root.
     files = 30,          // One process's descriptor table.

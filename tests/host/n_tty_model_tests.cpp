@@ -603,6 +603,16 @@ bool echo_columns()
     output.process_output(termios, bytes("abc"), out);
     output.receive(termios, bytes("x\x03"), 1, false);
     CHECK(echo_of(output) == "^C" && output.column() == 5);
+    // Output written before pending echo starts at the written column, and
+    // the echo still counts after it.
+    Termios spaces = termios;
+    spaces.oflag |= oflag::xtabs;
+    Tty behind{};
+    behind.receive(spaces, bytes("x"), 1, false);
+    const auto tab = behind.process_output(spaces, bytes("\t"), out);
+    CHECK(tab.produced == 8 && behind.column() == 9);
+    behind.process_output(spaces, bytes("ab\r"), out);
+    CHECK(behind.column() == 1 && echo_of(behind) == "x" && behind.column() == 1);
     // Echo dropped from the full ring: the column counts the 512 bytes kept.
     Tty flood{};
     flood.receive(termios, bytes(std::string(600, 'e')), 1, false);

@@ -27,6 +27,12 @@ namespace detail
     return static_cast<u32>(cpu) + 1;
 }
 
+#if defined(OK_HOSTED_LOCK_MODEL)
+// Hosted race tests: called by a ServingGate holder just before it gives the
+// gate back, so that a test can place another CPU's step there.
+inline void (*hosted_gate_leaving)(LockRank){};
+#endif
+
 // Spins while `busy` holds, serving this CPU's interrupts.
 template <typename Busy>
 inline void gate_wait(Busy busy) noexcept
@@ -98,6 +104,12 @@ public:
             }
             return;
         }
+#if defined(OK_HOSTED_LOCK_MODEL)
+        if (detail::hosted_gate_leaving)
+        {
+            detail::hosted_gate_leaving(Rank);
+        }
+#endif
         lock_debug_release(this, Rank);
         owner_.store(0, std::memory_order_relaxed);
         taken_.clear(std::memory_order_release);

@@ -690,6 +690,219 @@ void console_writes(Kernel& kernel, bool vectored)
     retire(kernel, a);
 }
 
+// Whether the peer on CPU 0 finished; false when it waits for a lock instead.
+bool peer_returns()
+{
+    while (!peer_finished.load())
+    {
+        if (smp::cpu_mode(0) & smp::cpu_mode_spinning)
+        {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
+}
+
+// A key on CPU 0 while CPU 1 is inside a write: the key is delivered at once
+// and its echo follows the whole write.
+void console_echo_during_write(Kernel& kernel, Group group)
+{
+    auto& process = *kernel.scheduler().find(group.pid);
+    auto& ldisc = kernel.scheduler().console_terminal().ldisc;
+    sched::OpenFileDescription console{.writable = true};
+    console.terminal_origin = fs::TerminalNodeKind::console;
+    const std::string request(300, 'x');
+    std::memcpy(mock::memory.data() + output - hw::user_begin, request.data(), request.size());
+    boundary = output + 256;
+    between_copies = false;
+    peer_finished = false;
+    console_bytes.clear();
+    recording = true;
+    mock::before_input = [](uptr address)
+    {
+        if (address == boundary)
+        {
+            between_copies.store(true);
+            CHECK(peer_returns());
+        }
+    };
+    const auto buffered = ldisc.buffered();
+    const native::PipeVector part{output, request.size()};
+    race(
+        [&]
+        {
+            bool complete = true;
+            CHECK(
+                native::tty_console_write(kernel, process, process.leader(), console, {&part, 1}, 1, complete)
+                == static_cast<i64>(request.size())
+            );
+        },
+        [&]
+        {
+            while (!between_copies.load())
+            {
+                std::this_thread::yield();
+            }
+            native::tty_console_input(kernel, 'e', sched::WakeSource::interrupt);
+            native::tty_console_input(kernel, 'f', sched::WakeSource::interrupt);
+            CHECK(ldisc.buffered() == buffered + 2 && ldisc.echo_pending() == 2);
+            peer_finished.store(true);
+        }
+    );
+    recording = false;
+    mock::before_input = nullptr;
+    CHECK(console_bytes == request + "ef" && !ldisc.echo_pending());
+}
+
+// A page of the writer's buffer goes away after the range check and comes back
+// only after CPU 0 wrote to the console: the wait for it leaves the console free.
+void console_write_page_wait(Kernel& kernel, Group group, Group other)
+{
+    auto& first = *kernel.scheduler().find(group.pid);
+    auto& second = *kernel.scheduler().find(other.pid);
+    sched::OpenFileDescription console{.writable = true};
+    console.terminal_origin = fs::TerminalNodeKind::console;
+    const std::string request = std::string(256, 'x') + std::string(44, 'y');
+    std::memcpy(mock::memory.data() + output - hw::user_begin, request.data(), request.size());
+    mock::memory[output - hw::user_begin + 600] = std::byte{'!'};
+    boundary = output + 256;
+    between_copies = false;
+    peer_finished = false;
+    console_bytes.clear();
+    recording = true;
+    mock::before_input = [](uptr address)
+    {
+        if (address == boundary && !between_copies.load())
+        {
+            mock::forbidden = boundary;
+            between_copies.store(true);
+        }
+    };
+    const native::PipeVector part{output, request.size()}, mark{output + 600, 1};
+    std::atomic<bool> page_held{};
+    bool returned{};
+    // The page's provider: its lock is what the writer waits for.
+    std::thread provider(
+        [&]
+        {
+            smp::ScopedHostedCpu cpu(2);
+            const sched::AddressSpaceGate::Hold hold(first.resources().mm);
+            page_held.store(true);
+            while (!between_copies.load())
+            {
+                std::this_thread::yield();
+            }
+            while (!(smp::cpu_mode(1) & smp::cpu_mode_spinning))
+            {
+                std::this_thread::yield();
+            }
+            returned = peer_returns();
+            mock::forbidden = 0;
+        }
+    );
+    while (!page_held.load())
+    {
+        std::this_thread::yield();
+    }
+    race(
+        [&]
+        {
+            bool complete = true;
+            CHECK(
+                native::tty_console_write(kernel, first, first.leader(), console, {&part, 1}, 1, complete)
+                == static_cast<i64>(request.size())
+            );
+        },
+        [&]
+        {
+            while (!between_copies.load())
+            {
+                std::this_thread::yield();
+            }
+            bool complete = true;
+            CHECK(native::tty_console_write(kernel, second, second.leader(), console, {&mark, 1}, 1, complete) == 1);
+            peer_finished.store(true);
+        }
+    );
+    provider.join();
+    recording = false;
+    mock::before_input = nullptr;
+    CHECK(returned);
+    CHECK(console_bytes == std::string(256, 'x') + "!" + std::string(44, 'y'));
+}
+
+// A key that arrives between the writer's last echo and its leaving the gate
+// finds the gate taken. The writer's look after leaving writes the echo.
+void console_echo_at_leave(Kernel& kernel, Group group)
+{
+    auto& process = *kernel.scheduler().find(group.pid);
+    auto& ldisc = kernel.scheduler().console_terminal().ldisc;
+    sched::OpenFileDescription console{.writable = true};
+    console.terminal_origin = fs::TerminalNodeKind::console;
+    mock::memory[output - hw::user_begin] = std::byte{'x'};
+    const native::PipeVector part{output, 1};
+    console_bytes.clear();
+    recording = true;
+    smp::detail::hosted_gate_leaving = [](smp::LockRank rank)
+    {
+        if (rank != smp::LockRank::console_writer)
+        {
+            return;
+        }
+        smp::detail::hosted_gate_leaving = nullptr;
+        smp::ScopedHostedCpu cpu(0);
+        auto& target = *native::runtime_kernel;
+        native::tty_console_input(target, 'z', sched::WakeSource::interrupt);
+        CHECK(target.scheduler().console_terminal().ldisc.echo_pending() == 1);
+    };
+    bool complete = true;
+    CHECK(native::tty_console_write(kernel, process, process.leader(), console, {&part, 1}, 1, complete) == 1);
+    recording = false;
+    CHECK(!smp::detail::hosted_gate_leaving);
+    CHECK(!ldisc.echo_pending() && console_bytes == "xz");
+}
+
+void console_echo()
+{
+    // Its own kernel: only pid 1 may lease the console.
+    static Kernel kernel;
+    CHECK(kernel.boot({}));
+    auto& s = kernel.scheduler();
+    CHECK(s.configure_cpus(3));
+    CHECK(s.set_online_cpus(7));
+    smp::ScopedHostedCpu cpu(1);
+    const auto init = s.create_init_process(kernel.arch().make_user_context({hw::user_begin, hw::user_begin + 8192}));
+    CHECK(init);
+    auto writer = create(kernel, true);
+    auto other = create(kernel, true);
+    s.find(init.value())->leader().native_active = true;
+    CHECK(s.set_runnable(init.value()));
+    CHECK(s.activate_thread(init.value(), init.value()));
+    s.find(writer.pid)->set_parent(init.value());
+    CHECK(s.find(init.value())->add_child(writer.pid));
+    CHECK(s.claim_console(writer.pid));
+    s.console_terminal().termios.lflag |= tty::lflag::echo;
+    native::flush_emit();
+    console_echo_during_write(kernel, writer);
+    console_write_page_wait(kernel, writer, other);
+    console_echo_at_leave(kernel, writer);
+    for (smp::CpuId id : {0, 1, 2})
+    {
+        CHECK(!smp::lock_violation_count(id));
+    }
+    leader(kernel, other);
+    retire(kernel, other);
+    // The lease holder is init's child: init reaps it.
+    leader(kernel, writer);
+    native::release_process(kernel, writer.pid);
+    CHECK(s.exit_process(writer.pid, 0));
+    CHECK(s.activate_thread(init.value(), init.value()));
+    CHECK(kernel.posix().activate(init.value()));
+    CHECK(kernel.posix().wait(init.value(), writer.pid));
+    expect(native::runtime_status().ok());
+}
+
 void task_observation(Kernel& kernel)
 {
     auto group = create(kernel, true);
@@ -898,6 +1111,7 @@ int main()
     }
 #ifdef OK_HOSTED_LOCK_MODEL
     free_pipe_races(kernel);
+    console_echo();
 #endif
     expect(native::entry_stacks.accounting().leased_slots == 0);
     std::printf("PIPE_SIGNAL_MODEL_PASS hosted=1 native=0 checks=%zu\n", checks);

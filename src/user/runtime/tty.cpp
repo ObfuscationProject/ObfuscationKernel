@@ -119,6 +119,77 @@ void tty_emit_echo(sched::SchedulerState& scheduler, sched::Terminal& terminal)
     static_cast<void>(terminal.ldisc.drain_echo(sink));
 }
 
+// Writes the pending echo unless a writer has the console. It never waits:
+// input runs on CPU 0, whose kernel tasks a writer may depend on. Echo that
+// finds the gate taken stays pending. Its holder looks here after it left:
+// either that look sees the echo, or the look came first and the echo's own
+// attempt, later under the same tty lock, sees the gate free.
+void tty_flush_echo(sched::SchedulerState& scheduler)
+{
+    auto& terminal = scheduler.console_terminal();
+    for (;;)
+    {
+        {
+            const sched::TtyLock::Guard tty(scheduler.tty_lock());
+            if (!terminal.ldisc.echo_pending())
+            {
+                return;
+            }
+        }
+        if (!console_writer.try_enter())
+        {
+            return;
+        }
+        tty_emit_echo(scheduler, terminal);
+        console_writer.leave();
+    }
+}
+
+// The console held by one writer. Echo pending at the start goes out before
+// the program's output (n_tty_write), echo that arrives meanwhile after it.
+class ConsoleHold final
+{
+public:
+    explicit ConsoleHold(sched::SchedulerState& scheduler)
+        : scheduler_(scheduler)
+    {
+    }
+
+    ~ConsoleHold()
+    {
+        leave();
+    }
+
+    ConsoleHold(const ConsoleHold&) = delete;
+    ConsoleHold& operator=(const ConsoleHold&) = delete;
+
+    [[nodiscard]] Status enter()
+    {
+        auto status = console_writer.enter();
+        if (status)
+        {
+            held_ = true;
+            tty_emit_echo(scheduler_, scheduler_.console_terminal());
+        }
+        return status;
+    }
+
+    void leave()
+    {
+        if (held_)
+        {
+            held_ = false;
+            tty_emit_echo(scheduler_, scheduler_.console_terminal());
+            console_writer.leave();
+            tty_flush_echo(scheduler_);
+        }
+    }
+
+private:
+    sched::SchedulerState& scheduler_;
+    bool held_{};
+};
+
 [[maybe_unused]] u32 tty_native_signal(tty::TerminalSignal signal)
 {
     switch (signal)
@@ -356,14 +427,8 @@ bool tty_drain_outbox(Kernel& kernel)
 
 void tty_console_input(Kernel& kernel, char value, sched::WakeSource source)
 {
-    {
-        const decltype(console_writer)::Guard writer(console_writer);
-        static_cast<void>(kernel.scheduler().console_input(value, source));
-        if (writer.status())
-        {
-            tty_emit_echo(kernel.scheduler(), kernel.scheduler().console_terminal());
-        }
-    }
+    static_cast<void>(kernel.scheduler().console_input(value, source));
+    tty_flush_echo(kernel.scheduler());
     tty_drain_outbox(kernel);
 }
 
@@ -400,13 +465,11 @@ i64 tty_console_write(
     auto& scheduler = kernel.scheduler();
     auto& terminal = scheduler.console_terminal();
     // Keep vector and copy boundaries invisible to other writers.
-    const decltype(console_writer)::Guard writer(console_writer);
-    if (!writer.status())
+    ConsoleHold console(scheduler);
+    if (auto status = console.enter(); !status)
     {
-        return error(writer.status());
+        return error(status);
     }
-    // n_tty_write: pending echo goes out before program output.
-    tty_emit_echo(scheduler, terminal);
     std::array<std::byte, tty_chunk> input{};
     std::array<std::byte, 2 * tty_chunk> output{};
     usize written = 0;
@@ -417,9 +480,21 @@ i64 tty_console_write(
             const usize remaining =
                 total.value() - written < vector.length - position ? total.value() - written : vector.length - position;
             const usize count = remaining < input.size() ? remaining : input.size();
-            if (!uaccess::copy_from_user(space, input.data(), vector.base + position, count))
+            // The range check made the pages present, so this copy only fails
+            // when one changed since. Resolving it may wait for a module or
+            // for mm: that happens without the gate, and other output may
+            // then come between the parts of this write.
+            if (!hw::copy_from_user(space, input.data(), vector.base + position, count))
             {
-                return written ? static_cast<i64>(written) : i64{-14};
+                console.leave();
+                if (!uaccess::copy_from_user(space, input.data(), vector.base + position, count))
+                {
+                    return written ? static_cast<i64>(written) : i64{-14};
+                }
+                if (auto status = console.enter(); !status)
+                {
+                    return written ? static_cast<i64>(written) : error(status);
+                }
             }
             std::span<const std::byte> pending{input.data(), count};
             // Output processing (column state) under tty, after the copy-in.
