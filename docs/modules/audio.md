@@ -19,8 +19,8 @@ device must still time out. Bound all device waits even with a stopped clock.
 
 The v1 driver changes are an appended `u32 Position::flags{}` and
 `Outcome::missed_refill` for a publication race inferred by the driver.
-Keep `stop(bool discard)` returning Status. On success read these independent
-bits in the final position, stable until configure. Configure clears both.
+Keep `stop(bool discard)` returning Status. On success read the final
+position, stable until configure. Configure clears the flags.
 
 - `ok::audio::position_uncertain` (1) on a discarding stop means
   `completed` is a lower bound. Credit only published consumption. Leave
@@ -28,12 +28,11 @@ bits in the final position, stable until configure. Configure clears both.
   running Virtio stream take the TX snapshot at STOP. If heads remain,
   set this flag. Returns during RELEASE alone prove neither outcome.
   Unstarted prefill can be discarded exactly.
-- `ok::audio::position_underrun` (2) reports an explicit XRUN of the
-  stopping stream, including one discovered during STOP or RELEASE.
-  Check terminal events after the TX snapshot in reap and again through
-  the stop fence. Preserve the old epoch through this check. Resolve an
-  explicit XRUN before drain success or inferred exhaustion, counting it
-  once even if also reaped. Fence old events before the next configure.
+- `ok::audio::position_underrun` (2) and `Outcome::underrun` are reserved
+  and ignored. Do not negotiate device XRUN notifications. Recycle event
+  buffers without attributing underrun events to a stream. They lack an
+  epoch and can arrive after RELEASE. Only published TX exhaustion can
+  trigger recovery. A late event cannot fail a drain or its successor.
 
 Use the SMP desktop module interfaces for integration. Register
 `native_module_register_shutdown` during initialization, including before
@@ -61,11 +60,11 @@ The service serializes calls. Submit, position and reap are nonblocking.
 Reap polls for progress even without an IRQ and returns at most six records.
 A consumed record names the exact token and one full period. Tag terminal
 events with the current epoch and zero frames. Check all queues before
-returning. Include pending loss and XRUN in this batch even when full,
-giving loss priority. Current-epoch loss retires even an idle output. Fail
+returning. Include pending loss and missed refill in this batch even
+when full, giving loss priority. Current-epoch loss retires even an idle output. Fail
 reap directly for transport failure if the current epoch is unknown.
 The service accounts unique consumption across the entire batch before
-resolving loss or malformed records, then XRUN, then queue exhaustion.
+resolving loss or malformed records, then published exhaustion.
 IRQ handlers synchronize with the driver independently, harvest bounded
 work, recheck after enabling notifications and return without waiting on
 control commands or waking files under a driver lock. Control waits must
@@ -78,7 +77,7 @@ out current progress. The poll is the drain cutoff. Prior exhaustion
 returns EPIPE and requires recovery.
 
 A refill must preserve exhaustion racing the poll and publication. Check
-through publication even without hardware XRUN support. Return
+through publication. Return
 `Status::broken_pipe()` without accepting data on a missed refill, or
 latch a current-epoch `Outcome::missed_refill` for the next reap and repost
 if driven. Never clear that indication on submit. Base the decision on
@@ -117,9 +116,8 @@ gives up the lease, and shutdown resets the device.
 Stream epochs fence late completions and stale writes. A unique serial names
 each submission. A duplicate cannot return a second credit. Frame counters
 wrap modulo 2^64 under serialization and never determine occupancy. An
-exhausted running queue increments missed refills. An explicit device XRUN
-increments confirmed underruns. Both stop the stream and require
-prepare and fresh PCM. No finite prefill guarantees continuity during a
+exhausted running queue increments missed refills, stops the stream
+in XRUN and requires prepare and fresh PCM. No finite prefill guarantees continuity during a
 synchronous storage stall.
 
 `scripts/test_audio.py` runs the hosted fake, accounting and random model.
@@ -159,8 +157,8 @@ after a discarding stop. With zero queued periods the difference between
 submitted and the sum of completed and discarded is unresolved. The flag
 persists through repeated DROP and configuration. The next successful
 PREPARE after uncertainty starts exact with fresh frame totals. Otherwise
-frame totals accumulate over the lease. Underrun and missed refill counts
-always span the lease.
+frame totals accumulate over the lease. Missed refills span the lease. The
+`underruns` field stays zero.
 
 Each session change hangs up all older writable opens. Open afresh after
 admission. Automatic revocation advances the generation even when inactive.

@@ -35,7 +35,7 @@ struct Token
 enum class Outcome : u32
 {
     consumed,
-    underrun,
+    underrun, // Reserved. Device events have no submission epoch.
     lost,
     missed_refill, // Published exhaustion racing submission, without explicit XRUN.
 };
@@ -49,7 +49,7 @@ struct Completion
 
 // Stop results, stable until configure. RELEASE alone does not prove consumption.
 constexpr u32 position_uncertain = 1; // Discarding stop, remaining periods unresolved.
-constexpr u32 position_underrun = 2;  // Explicit XRUN through the stop fence.
+constexpr u32 position_underrun = 2;  // Reserved and ignored.
 
 struct Position
 {
@@ -74,11 +74,11 @@ public:
     virtual Status start() = 0;
     // Poll the transport without blocking. Tag terminal events with the epoch and zero frames.
     // Report all current consumption as of the poll unless returning a terminal event.
-    // Check events after TX. Report loss even while idle, then XRUN, before batch overflow.
+    // Report loss even while idle. Infer exhaustion only from published consumption.
     virtual Result<u32> reap(std::span<Completion> completions) = 0;
     [[nodiscard]] virtual Position position() const = 0;
     // Success fences the old stream and leaves position().completed final until configure.
-    // Flag unresolved periods and late XRUN. Fence old events before the next configure.
+    // Flag unresolved periods. Ignore device underrun events across stream reuse.
     virtual Status stop(bool discard) = 0;
     // Keep DMA charged and listed for shutdown until reset is acknowledged.
     // Return busy for deferred IRQ retirement so shutdown can retry once.

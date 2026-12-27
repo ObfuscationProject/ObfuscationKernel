@@ -341,11 +341,11 @@ void contracts()
     a.start(lease);
     during_load = [&]
     {
-        assert(d.post({d.tokens[d.head], 0, Outcome::underrun}));
+        assert(d.post({d.tokens[d.head], 0, Outcome::missed_refill}));
         assert(poll_device() && !a.control(OK_AUDIO_IOC_PREPARE, lease));
     };
     assert(a.write() == -OK_EINVAL);
-    assert(a.status(lease).underruns == 1 && !d.depth);
+    assert(a.status(lease).missed_refills == 2 && !d.depth);
     assert(!a.control(OK_AUDIO_IOC_RELEASE, lease));
     auto fresh = a.acquire(1);
     assert(fresh.generation != lease.generation && a.control(OK_AUDIO_IOC_RELEASE, lease) == -OK_EACCES);
@@ -443,12 +443,12 @@ void stop_lower_bound()
     assert(!status.flags && !status.submitted_frames && !status.completed_frames && !status.discarded_frames);
     d.consume_on_stop = false;
     a.start(lease);
-    assert(d.post({d.tokens[d.head], 0, Outcome::underrun}) && poll_device());
+    assert(d.post({d.tokens[d.head], 0, Outcome::missed_refill}) && poll_device());
     status = a.status(lease);
-    assert(status.flags && status.underruns == 1 && !status.discarded_frames);
+    assert(status.flags && status.missed_refills == 1 && !status.underruns && !status.discarded_frames);
     assert(!a.control(OK_AUDIO_IOC_PREPARE, lease));
     status = a.status(lease);
-    assert(!status.flags && status.underruns == 1 && !status.submitted_frames);
+    assert(!status.flags && status.missed_refills == 1 && !status.underruns && !status.submitted_frames);
 }
 
 void race()

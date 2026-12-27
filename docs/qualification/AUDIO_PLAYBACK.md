@@ -89,8 +89,9 @@ and a genuine hardware discovery miss with the module present. Attach
 before the module code synchronization check.
 Check node permissions, service ownership and silence before admission.
 Exercise PCI, MMIO and forced polling. Delay publication across refill,
-DRAIN, STOP and RELEASE, including devices without XRUN events. Inject
-XRUN between queue snapshots and through stop. Verify the lower bound,
+DRAIN, STOP and RELEASE. Leave XRUN negotiation disabled. Inject a late
+underrun through STOP and after the next START. Check that only published
+TX exhaustion causes recovery. Verify the lower bound,
 fresh exact PREPARE, lost interrupts, duplicate responses and shared-line
 retirement. Test committed guest shutdown with active playback, an
 unattached device, failed probe and unacknowledged reset. Verify the

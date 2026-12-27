@@ -210,9 +210,9 @@ inline Status check_playback()
         return Status::fault("playback model completion and revoke");
     }
     const auto progress = service.progress();
-    if (!progress.uncertain || progress.completed != 2 * period_frames || progress.discarded || progress.underruns != 1)
+    if (!progress.uncertain || progress.completed != 2 * period_frames || progress.discarded || progress.underruns)
     {
-        return Status::fault("playback model stop position and XRUN");
+        return Status::fault("playback model stop position");
     }
     return service.shutdown();
 }

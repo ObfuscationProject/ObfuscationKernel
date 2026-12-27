@@ -240,8 +240,31 @@ void stop_position()
     }
 }
 
-void terminal_xrun()
+void published_exhaustion()
 {
+    // The device cannot tag a delayed event from the preceding stream.
+    Fixture successor;
+    successor.run();
+    auto& device = successor.device;
+    assert(successor.s.drain(successor.owner));
+    while (device.depth)
+    {
+        assert(device.consume());
+    }
+    assert(successor.s.service() && successor.s.state() == State::configured);
+    assert(successor.s.prepare(successor.owner));
+    for (unsigned i = 0; i < target; ++i)
+    {
+        assert(successor.write());
+    }
+    assert(successor.s.start(successor.owner));
+    assert(device.post({device.tokens[device.head], 0, Outcome::underrun}));
+    assert(successor.s.service() && successor.s.state() == State::running && device.depth == target);
+    assert(successor.s.drain(successor.owner));
+    assert(device.post({device.tokens[device.head], 0, Outcome::underrun}));
+    assert(successor.s.service() && successor.s.state() == State::draining && device.depth == target);
+    assert(successor.s.drop(successor.owner));
+
     for (unsigned path = 0; path < 5; ++path)
     {
         Fixture f;
@@ -267,13 +290,15 @@ void terminal_xrun()
         }
         else
         {
-            assert(f.s.service() && f.s.state() == State::xrun);
-            assert(f.s.progress().completed == target * period_frames && f.write().code() == StatusCode::broken_pipe);
+            const bool dry = path == 1 || path == 3;
+            assert(f.s.service() && f.s.state() == (dry ? State::xrun : State::configured));
+            assert(f.s.progress().completed == target * period_frames);
+            assert(!dry || f.write().code() == StatusCode::broken_pipe);
         }
-        assert(f.s.progress().underruns == 1 && !f.s.progress().missed_refills && d.stops == 1);
+        assert(!f.s.progress().underruns && f.s.progress().missed_refills == (path == 1 || path == 3) && d.stops == 1);
         d.xrun_on_stop = false;
         assert(f.s.prepare(f.owner) && !d.flags && f.s.service() && f.s.state() == State::prepared);
-        assert(f.s.drop(f.owner) && f.s.progress().underruns == 1);
+        assert(f.s.drop(f.owner) && !f.s.progress().underruns);
     }
 }
 
@@ -301,7 +326,7 @@ void terminal_batches()
         assert(d.consume() && d.post({token, period_frames, Outcome::consumed}) && d.consume());
         assert(f.s.service().ok() == !fault);
         const auto progress = f.s.progress();
-        assert(progress.completed == 2 * period_frames && progress.discarded == (fault ? 0 : 3 * period_frames));
+        assert(progress.completed == 2 * period_frames && !progress.discarded);
         assert(progress.uncertain == bool(fault));
         if (fault)
         {
@@ -309,7 +334,7 @@ void terminal_batches()
         }
         else
         {
-            assert(f.s.state() == State::xrun && d.stops == 1 && !d.resets && progress.underruns == 1);
+            assert(f.s.state() == State::running && !d.stops && !d.resets && !progress.underruns && d.depth == 3);
         }
     }
 }
@@ -330,7 +355,7 @@ void idle_loss()
         if (phase == 3)
         {
             f.run();
-            assert(f.device.post({f.device.tokens[0], 0, Outcome::underrun}) && f.s.service());
+            assert(f.device.post({f.device.tokens[0], 0, Outcome::missed_refill}) && f.s.service());
         }
         const auto epoch = f.s.epoch();
         assert(f.device.post({{epoch - 1, 0}, 0, Outcome::lost}) && f.s.service() && f.s.present());
@@ -405,8 +430,8 @@ void failures()
     }
     Fixture f;
     f.run();
-    assert(f.device.post({f.device.tokens[0], 0, Outcome::underrun}));
-    assert(f.s.service() && f.s.state() == State::xrun && f.s.progress().underruns == 1);
+    assert(f.device.post({f.device.tokens[0], 0, Outcome::missed_refill}));
+    assert(f.s.service() && f.s.state() == State::xrun && f.s.progress().missed_refills == 1);
     assert(f.write().code() == StatusCode::broken_pipe && f.s.prepare(f.owner));
     assert(f.s.release(f.owner));
     f.device.fail_reset = true;
@@ -593,6 +618,7 @@ void random_model()
 
 int main()
 {
+    published_exhaustion();
     assert(model::check_playback());
     assert(!attach_module_playback("missing") && !lifecycle);
     published.format.rate = 44100;
@@ -612,7 +638,6 @@ int main()
     transitions();
     running_progress();
     stop_position();
-    terminal_xrun();
     terminal_batches();
     idle_loss();
     failures();

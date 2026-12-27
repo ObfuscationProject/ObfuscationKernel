@@ -90,7 +90,7 @@ struct ok_audio_status
     uint64_t submitted_frames;
     uint64_t completed_frames;
     uint64_t discarded_frames;
-    uint64_t underruns;
+    uint64_t underruns; /* Reserved, zero. */
     uint64_t missed_refills;
     uint64_t timestamp_ns;
     uint32_t state;

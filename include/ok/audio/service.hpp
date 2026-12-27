@@ -417,7 +417,7 @@ public:
             blocked_ = false;
         }
         // Reap transfers the whole batch. Resolve terminal events only after accounting it.
-        bool lost{}, underrun{}, missed{};
+        bool lost{}, missed{};
         for (u32 i = 0; i < count.value(); ++i)
         {
             const auto& record = batch[i];
@@ -434,10 +434,14 @@ public:
             {
                 continue;
             }
-            if (record.outcome == Outcome::underrun || record.outcome == Outcome::missed_refill)
+            // A stream ID cannot date a device event across RELEASE.
+            if (record.outcome == Outcome::underrun)
             {
-                underrun |= record.outcome == Outcome::underrun;
-                missed |= record.outcome == Outcome::missed_refill;
+                continue;
+            }
+            if (record.outcome == Outcome::missed_refill)
+            {
+                missed = true;
                 lost |= record.frames != 0;
                 continue;
             }
@@ -463,9 +467,9 @@ public:
         {
             return lose();
         }
-        if (underrun || missed || (!queued_ && state_ == State::running))
+        if (missed || (!queued_ && state_ == State::running))
         {
-            return stop(State::xrun, true, underrun);
+            return stop(State::xrun, true);
         }
         if (!queued_ && state_ == State::draining)
         {
@@ -508,7 +512,7 @@ private:
         slots_ = {};
     }
 
-    Status stop(State next, bool discard, bool underrun = false)
+    Status stop(State next, bool discard)
     {
         if (streaming())
         {
@@ -526,16 +530,7 @@ private:
             {
                 return lose();
             }
-            // The event queue can catch up after the last TX snapshot.
-            if (underrun || (position.flags & position_underrun))
-            {
-                ++progress_.underruns;
-                if (!discard)
-                {
-                    next = State::xrun;
-                }
-            }
-            else if (next == State::xrun)
+            if (next == State::xrun)
             {
                 ++progress_.missed_refills;
             }
