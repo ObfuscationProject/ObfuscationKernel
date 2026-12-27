@@ -131,7 +131,13 @@ Layers:
   sample accounts for all submissions. Only `would_block` is transient.
   A hard error from either call prevents a clean seal.
   The kernel drops residual FIFO entries and counts them and unconfirmed
-  hardware owners as abandoned. Neither loss alone prevents a clean seal.
+  hardware owners as abandoned. Once COMMIT closes network admission under
+  the service gate, it also counts every IP packet still held by ARP or
+  IPv6 neighbour discovery. Resolution stops with the poller. A packet
+  handed to Ethernet has left its cache and cannot count twice. The
+  `abandoned_frames` total excludes earlier drops, refusals and unsent
+  interface control messages. Repeating COMMIT does not recount losses.
+  Packet loss alone permits a clean seal.
   Final preflight must validate late completions without releasing DMA
   storage. During `shutdown_stop_producers` the driver must detach the IRQ,
   obtain reset acknowledgement, then order and validate the retained used

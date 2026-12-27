@@ -52,9 +52,12 @@ ABI moves to 91, restacked over linux-desktop-abi's 90 (`modules.md`).
 Discovery runs before `ok_kernel_entry`, single-threaded, and only reads:
 FDT and ACPI parsing, the PSCI_VERSION call, Malta configuration reads. The
 requests run in `terminal_dispatch` after interrupts were disabled, at the
-coordinator's outer boundary. On success storage is sealed. On failure
-CPU 0 reports clean=0 and counts abandoned frames and stages before
-dispatching the same committed action once. A refusal before commitment
+coordinator's outer boundary. If either loss count is nonzero, CPU 0 prints
+`abandoned_frames` and `abandoned_stages` before the terminal result.
+The [network count](network.md) includes packets held for neighbour resolution,
+discarded queued frames and unconfirmed TX owners at COMMIT. On success
+storage is sealed. On failure CPU 0 reports clean=0 before dispatching the
+same committed action once. A refusal before commitment
 never reaches this backend. The requests take no lock (the
 lock-rank table is unchanged) and write only the discovered registers. A
 request that returns (the firmware or board ignored it) leaves the CPU in the

@@ -2410,6 +2410,8 @@ Status Kernel::register_builtin_interrupts(driver::TimerDriver& timer)
 Status Kernel::shutdown_drain_transmit(usize& abandoned)
 {
     net::check_service_gate("shutdown transmit drain");
+    // The poller has stopped. Packets handed to Ethernet already left these caches.
+    const usize held = network_interface_.arp().pending() + network_interface_.neighbours().pending();
     auto* active = extension();
     u64 dropped{};
     bool empty{};
@@ -2473,7 +2475,7 @@ Status Kernel::shutdown_drain_transmit(usize& abandoned)
     }
     const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
     transmit_backlog_.flush([](auto) { return Status::busy("shutdown abandoned queued frame"); });
-    abandoned = pending + static_cast<usize>(transmit_backlog_.dropped() - dropped);
+    abandoned = held + pending + static_cast<usize>(transmit_backlog_.dropped() - dropped);
     return status;
 }
 

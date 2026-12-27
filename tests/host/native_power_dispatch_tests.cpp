@@ -1210,6 +1210,54 @@ void udp_inflight(Kernel& kernel)
     network_halt(kernel);
 }
 
+void udp_neighbours(Kernel& kernel)
+{
+    namespace wire = net::wire;
+    const auto fd = udp_socket(kernel);
+    const auto fd6 = call(kernel, syscall::Number::socket, {OK_AF_INET6, OK_SOCK_DGRAM, 0, 0, 0, 0});
+    CHECK(fd6 >= 3);
+    CHECK(kernel.poll_network());
+    mock::now += 1'000'000'000; // Finish duplicate address detection.
+    CHECK(kernel.poll_network());
+
+    const auto send = [&](uptr socket, const auto& address)
+    {
+        std::memcpy(mock::memory.data() + 768, &address, sizeof(address));
+        CHECK(
+            call(
+                kernel,
+                syscall::Number::sendto,
+                {socket, hw::user_begin + 128, 1, 0, hw::user_begin + 768, sizeof(address)}
+            )
+            == 1
+        );
+    };
+    send(fd, ok_sockaddr_in{OK_AF_INET, {0, 53}, {192, 0, 2, 3}, {}});
+    send(fd, ok_sockaddr_in{OK_AF_INET, {0, 53}, {192, 0, 2, 4}, {}});
+    const auto& link = network.link;
+    const auto peer = wire::link_local_from_mac(link.peer_mac);
+    ok_sockaddr_in6 address{OK_AF_INET6, {0, 53}, {}, {}, 0};
+    std::memcpy(address.address, peer.data(), peer.size());
+    send(fd6, address);
+    CHECK(kernel.posix().close(fd) && kernel.posix().close(static_cast<i32>(fd6)));
+    auto& nic = kernel.network_interface();
+    CHECK(nic.arp().pending() == 2 && nic.neighbours().pending() == 1);
+
+    // One held packet reaches Ethernet between PREPARE and COMMIT.
+    CHECK(prepare(kernel) == 1);
+    std::array<std::byte, 60> reply{};
+    auto arp =
+        wire::build_arp(std::span{reply}.subspan(14), 2, link.peer_mac, {192, 0, 2, 3}, link.local_mac, link.local_ip);
+    CHECK(arp && wire::build_ethernet(reply, link.local_mac, link.peer_mac, wire::ethertype_arp, arp.value()));
+    nic.receive(reply, mock::now / 1'000'000);
+    CHECK(kernel.poll_network() && nic.arp().pending() == 1 && nic.neighbours().pending() == 1);
+    CHECK(kernel.transmit_backlog().empty());
+    CHECK(commit(kernel) == 0 && native_shutdown_loss().frames == 2);
+    CHECK(commit(kernel) == 0 && native_shutdown_loss().frames == 2);
+    advance(kernel);
+    CHECK(boundary_status && storage_seals == 1 && !native_shutdown_loss().stages);
+}
+
 // TCP owners stay refused; a closed stream leaves only the network clock,
 // which is not an owner.
 void tcp_owner(Kernel& kernel)
@@ -1407,6 +1455,10 @@ int main(int argc, char** argv)
         CHECK(rescue_transfer.after_retirement == (stuck ? 0u : 2u));
         CHECK(rescue_transfer.inspections == 2 + rescue_transfer.after_retirement);
         CHECK(boundary_status.ok() != stuck && storage_seals == !stuck && boundary_action == SystemPowerAction::halt);
+    }
+    else if (mode == "udp-neighbours")
+    {
+        udp_neighbours(kernel);
     }
     else if (mode == "udp-gate")
     {
