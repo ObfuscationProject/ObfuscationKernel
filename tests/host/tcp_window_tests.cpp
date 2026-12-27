@@ -1161,6 +1161,86 @@ void probe_window()
     }
 }
 
+// Plain sender ledger: one lost ACK, then a late report during a local outage.
+void route_ledger()
+{
+    constexpr u64 retry[]{0, 1, 1001, 3001, 7001, 15001, 31001, 63001, 123001};
+    u32 seed = 0x5ac90u;
+    const auto draw = [&] { return seed = seed * 1664525u + 1013904223u; };
+    for (unsigned run = 0; run < 512; ++run)
+    {
+        Big c;
+        establish(c);
+        const u32 sent = 2 + draw() % 500;
+        CHECK(c.write(pattern(sent)).value() == sent);
+        CHECK(take(c, 101).parsed().payload.size() == sent);
+        const u64 start = 1101;
+        const unsigned failures = 2 + (draw() >> 16) % 7;
+        const auto attempt = [&](u64 now, bool up)
+        {
+            Packet p;
+            auto plan = c.prepare(p.bytes, now);
+            CHECK(plan && plan.value());
+            p.length = plan.value()->length;
+            CHECK(c.complete_transmit(plan.value()->token, up, now, !up));
+            return p;
+        };
+        for (unsigned i = 0; i < failures; ++i)
+        {
+            attempt(start + retry[i], false);
+            CHECK(c.snapshot().failure == Failure::none);
+        }
+        const auto mode = (draw() >> 16) % 6;
+        // A partial ACK restarts the wire timer. Leave one RTO before the next retry.
+        const auto gap = retry[failures] - retry[failures - 1];
+        const auto report = start + retry[failures - 1] + draw() % (mode ? gap : gap - 999);
+        const u32 accepted = mode == 0 ? 1 + draw() % (sent - 1) : sent;
+        const bool queued = mode == 1, closing = mode == 2, owes_ack = mode == 3;
+        if (queued)
+        {
+            CHECK(c.write(pattern(10)));
+        }
+        if (closing)
+        {
+            CHECK(c.shutdown_write());
+        }
+        if (owes_ack)
+        {
+            input(c, peer({0, 0, irs + 1, iss + 1, tcp_ack, 60000}, pattern(1)), report);
+        }
+        input(c, peer({0, 0, irs + 1 + owes_ack, iss + 1 + accepted, tcp_ack, 60000}), report);
+        CHECK(c.snapshot().send_buffered == sent - accepted + (queued ? 10 : 0));
+        if (accepted < sent || queued || closing || owes_ack)
+        {
+            // Partial progress cannot buy another budget on a dead route.
+            for (unsigned i = failures; i < std::size(retry); ++i)
+            {
+                CHECK(!next(c, start + retry[i] - 1));
+                CHECK(c.snapshot().failure == Failure::none);
+                const auto packet = attempt(start + retry[i], false);
+                const auto segment = packet.parsed();
+                CHECK(segment.fields.sequence == iss + 1 + accepted);
+                CHECK(segment.fields.acknowledgment == irs + 1 + owes_ack);
+                CHECK(bool(segment.fields.flags & tcp_fin) == closing);
+                CHECK(segment.payload.size() == sent - accepted + (queued ? 10 : 0));
+            }
+            CHECK(c.snapshot().failure == Failure::network_unreachable);
+        }
+        else
+        {
+            CHECK(c.write(pattern(1)));
+            const bool recovered = mode == 4;
+            CHECK(attempt(report, recovered).parsed().payload.size() == 1);
+            if (!recovered)
+            {
+                attempt(report + 1, true);
+            }
+            CHECK(c.snapshot().state == State::established && c.snapshot().failure == Failure::none);
+            CHECK(c.snapshot().send_next == iss + 2 + sent);
+        }
+    }
+}
+
 void route_failure()
 {
     auto fail = [](auto& c, u64 now)
@@ -1244,6 +1324,7 @@ int main()
     persist_recovery();
     probe_window();
     route_failure();
+    route_ledger();
     acknowledgments();
     wrapped_copy();
     slow_start_and_peer_window();

@@ -1657,6 +1657,12 @@ private:
             peer_window_ -= min(peer_window_, ack - snd_una_);
         }
         snd_una_ = ack;
+        // A late ACK can retire the last work that needed the failed route.
+        if (snd_una_ == snd_max_ && !tx_size_ && (!write_shutdown_ || fin || fin_acknowledged_) && !pending_ack_
+            && !ack_deadline_)
+        {
+            route_ = {};
+        }
         // A queued fast retransmission belonged to the old head.
         retransmit_head_ = false;
         correction_.reset();

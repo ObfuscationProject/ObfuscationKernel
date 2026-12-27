@@ -160,7 +160,10 @@ Layers:
   failure also keeps it pending, with a separate retry after 1 ms,
   then exponential backoff from 1 s to 60 s. The connection spends no
   sequence space or wire retries. A successful submission clears
-  this backoff. After eight failed retries the stream reports network
+  this backoff. A cumulative ACK also clears it when no data, FIN or
+  ACK remains to send. Partial progress preserves the retry budget.
+  With output due and credit at every deadline, the eighth failed retry
+  comes 123001 ms after the first failure. The stream then reports network
   unreachable. A passive handshake returns to listen and TIME_WAIT
   retains its normal deadline. Unroutable resets are discarded.
   In a receive batch, targeted replies leave the last credit and packet
