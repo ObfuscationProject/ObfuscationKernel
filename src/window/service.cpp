@@ -1,5 +1,7 @@
 #include "ok/window/service.hpp"
 
+#include "ok/uapi/input.h"
+
 namespace ok::window
 {
 namespace
@@ -60,6 +62,16 @@ void take_text(const char (&source)[OK_WINDOW_TEXT_CAPACITY], Text& text)
     }
 }
 
+bool valid_type(const char (&source)[OK_WINDOW_TYPE_CAPACITY])
+{
+    usize size = 0;
+    while (size < OK_WINDOW_TYPE_CAPACITY && source[size] > ' ' && source[size] <= '~')
+    {
+        ++size;
+    }
+    return size && size < OK_WINDOW_TYPE_CAPACITY && !source[size];
+}
+
 bool edge(u32 value)
 {
     return value != 0 && value <= OK_WINDOW_MAX_EDGE;
@@ -75,9 +87,9 @@ u32 clamp(u32 value, u32 minimum, u32 maximum)
 }
 
 // The window whose popups, and theirs, `window` is among.
-const Window& root_of(const Window& window)
+Window& root_of(Window& window)
 {
-    const auto* root = &window;
+    auto* root = &window;
     while (root->parent)
     {
         root = root->parent;
@@ -108,6 +120,85 @@ bool zero(const u32 (&words)[Count])
     return true;
 }
 
+// The keys a modifier mask is made of; the locks are kept apart.
+constexpr u32 key_caps_lock = 58;
+constexpr u32 key_num_lock = 69;
+
+u8 modifier_of(u32 code)
+{
+    switch (code)
+    {
+        case 42:
+        case 54:
+            return OK_WINDOW_MODIFIER_SHIFT;
+        case 29:
+        case 97:
+            return OK_WINDOW_MODIFIER_CONTROL;
+        case 56:
+            return OK_WINDOW_MODIFIER_ALT;
+        case 100:
+            return OK_WINDOW_MODIFIER_ALT_GR;
+        case 125:
+        case 126:
+            return OK_WINDOW_MODIFIER_SUPER;
+        default:
+            return 0;
+    }
+}
+
+bool is_button(u32 code)
+{
+    return code >= OK_INPUT_BTN_LEFT && code < OK_INPUT_BTN_LEFT + 8;
+}
+
+// Joysticks, tablets' tools and touch: no window gets them yet.
+bool is_other_button(u32 code)
+{
+    return code >= 0x100 && code < 0x160 && !is_button(code);
+}
+
+i32 bounded(i64 value, i64 minimum, i64 maximum)
+{
+    return static_cast<i32>(value < minimum ? minimum : value > maximum ? maximum : value);
+}
+
+// The last window of a toplevel's group: its popups follow it in the order.
+Window& group_end(Window& toplevel)
+{
+    auto* last = &toplevel;
+    while (last->above && last->above->parent)
+    {
+        last = last->above;
+    }
+    return *last;
+}
+
+// Moves a toplevel and its popups directly above `below`, null for the bottom.
+void restack(Desktop& desktop, Window& toplevel, Window* below)
+{
+    auto& last = group_end(toplevel);
+    if (below == &last || toplevel.below == below)
+    {
+        return;
+    }
+    for (auto* at = &toplevel; at != last.above; at = at->above)
+    {
+        desktop.index->erase(*at);
+    }
+    u32 rank = below ? desktop.index->rank(*below) + 1 : 0;
+    for (auto* at = &toplevel; at != last.above; at = at->above)
+    {
+        desktop.index->insert(*at, rank++);
+    }
+    (toplevel.below ? toplevel.below->above : desktop.bottom) = last.above;
+    (last.above ? last.above->below : desktop.top) = toplevel.below;
+    auto* const above = below ? below->above : desktop.bottom;
+    toplevel.below = below;
+    last.above = above;
+    (below ? below->above : desktop.bottom) = &toplevel;
+    (above ? above->below : desktop.top) = &last;
+}
+
 // Whether the connection may ask for windows at all.
 Status usable(const Connection& connection)
 {
@@ -126,16 +217,16 @@ Status usable(const Connection& connection)
     return Status::success();
 }
 
+constexpr u32 slot_of(u32 number)
+{
+    static_assert(OK_WINDOW_MAX_DESKTOP_WINDOWS == 256 && OK_WINDOW_MAX_EDGE == 8192);
+    return number % OK_WINDOW_MAX_DESKTOP_WINDOWS;
+}
+
 Window* own_window(const Connection& connection, uptr number)
 {
-    for (auto* window = connection.windows; window; window = window->next)
-    {
-        if (window->number == number)
-        {
-            return window;
-        }
-    }
-    return nullptr;
+    auto* window = connection.desktop->index->slots[slot_of(static_cast<u32>(number))];
+    return window && window->number == number && window->connection == &connection ? window : nullptr;
 }
 
 struct Owned
@@ -165,17 +256,34 @@ void stack(Desktop& desktop, Window& window)
     auto* below = desktop.top;
     if (window.parent)
     {
-        const auto& root = root_of(window);
-        while (&root_of(*below) != &root)
-        {
-            below = below->below;
-        }
+        below = &group_end(root_of(window));
     }
     window.below = below;
     window.above = below ? below->above : nullptr;
     (window.above ? window.above->below : desktop.top) = &window;
     (below ? below->above : desktop.bottom) = &window;
+    if (window.parent)
+    {
+        window.popup_link = &desktop.popups;
+        window.popup_next = desktop.popups;
+        if (desktop.popups)
+        {
+            desktop.popups->popup_link = &window.popup_next;
+        }
+        desktop.popups = &window;
+    }
+    desktop.index->insert(window, below ? desktop.index->rank(*below) + 1 : 0);
     ++desktop.windows;
+}
+
+void unlink_popup(Window& window)
+{
+    *window.popup_link = window.popup_next;
+    if (window.popup_next)
+    {
+        window.popup_next->popup_link = window.popup_link;
+    }
+    window.popup_link = nullptr;
 }
 
 void unstack(Desktop& desktop, Window& window)
@@ -184,6 +292,11 @@ void unstack(Desktop& desktop, Window& window)
     (window.below ? window.below->above : desktop.bottom) = window.above;
     window.above = nullptr;
     window.below = nullptr;
+    const u32 slot = slot_of(window.number);
+    auto& block = desktop.index->blocks[slot / 32];
+    block.visible &= ~(1U << (slot % 32));
+    block.focusable &= ~(1U << (slot % 32));
+    desktop.index->erase(window);
     --desktop.windows;
 }
 
@@ -195,11 +308,160 @@ ok_window_event event_of(u32 type, u32 window)
     event.window = window;
     return event;
 }
+
+// One bit per slot in each plane, least significant plane first.
+template <usize N>
+void write_bits(std::array<u32, N>& planes, u32 bit, u32 value)
+{
+    for (auto& plane : planes)
+    {
+        plane = (value & 1) ? plane | bit : plane & ~bit;
+        value >>= 1;
+    }
+}
+
+template <usize N>
+u32 greater_than(const std::array<u32, N>& planes, u32 value)
+{
+    u32 greater = 0;
+    for (const auto plane : planes)
+    {
+        greater = (value & 1) ? greater & plane : greater | plane;
+        value >>= 1;
+    }
+    return greater;
+}
+
+// Shift the ranks above a cut without walking the stacking list.
+void shift_ranks(WindowIndex& index, u32 cut, bool insert)
+{
+    for (auto& block : index.blocks)
+    {
+        u32 carry = cut ? greater_than(block.rank, cut - 1) : ~u32{0};
+        for (auto& plane : block.rank)
+        {
+            const u32 next = carry & (insert ? plane : ~plane);
+            plane ^= carry;
+            carry = next;
+        }
+    }
+}
 } // namespace
+
+u32 WindowIndex::rank(const Window& window) const
+{
+    const u32 slot = slot_of(window.number);
+    const auto& planes = blocks[slot / 32].rank;
+    u32 result = 0;
+    for (usize i = 0; i < planes.size(); ++i)
+    {
+        result |= ((planes[i] >> (slot % 32)) & 1) << i;
+    }
+    return result;
+}
+
+void WindowIndex::insert(Window& window, u32 position)
+{
+    const u32 slot = slot_of(window.number);
+    shift_ranks(*this, position, true);
+    write_bits(blocks[slot / 32].rank, 1U << (slot % 32), position);
+    slots[slot] = &window;
+}
+
+void WindowIndex::erase(Window& window)
+{
+    shift_ranks(*this, rank(window) + 1, false);
+    slots[slot_of(window.number)] = nullptr;
+}
+
+Window* WindowIndex::highest(i32 x, i32 y, bool focus) const
+{
+    Window* best = nullptr;
+    u32 highest = 0;
+    for (usize i = 0; i < blocks.size(); ++i)
+    {
+        const auto& block = blocks[i];
+        u32 candidates = focus ? block.focusable : block.visible;
+        if (!focus && candidates)
+        {
+            candidates &= ~greater_than(block.left, x) & ~greater_than(block.top, y);
+            candidates &= (x ? greater_than(block.right, x - 1) : ~u32{0});
+            candidates &= (y ? greater_than(block.bottom, y - 1) : ~u32{0});
+        }
+        if (!candidates)
+        {
+            continue;
+        }
+        // Select the greatest rank, even when every rectangle overlaps.
+        u32 position = 0;
+        for (usize j = block.rank.size(); j; --j)
+        {
+            if (const u32 upper = candidates & block.rank[j - 1])
+            {
+                position |= 1U << (j - 1);
+                candidates = upper;
+            }
+        }
+        if (!best || position > highest)
+        {
+            highest = position;
+            usize bit = 0;
+            while (!(candidates & 1))
+            {
+                candidates >>= 1;
+                ++bit;
+            }
+            best = slots[i * 32 + bit];
+        }
+    }
+    return best;
+}
+
+void Service::index_window(Window& window)
+{
+    const u32 slot = slot_of(window.number);
+    const u32 bit = 1U << (slot % 32);
+    auto& block = window.connection->desktop->index->blocks[slot / 32];
+    block.visible &= ~bit;
+    block.focusable &= ~bit;
+    if (!visible(window))
+    {
+        return;
+    }
+    if (!window.parent)
+    {
+        block.focusable |= bit;
+    }
+    const auto area = content_area(window);
+    const i64 grip = window.parent ? 0 : window.state & OK_WINDOW_STATE_MAXIMIZED ? screen_.border : screen_.grip;
+    const i64 left = area.x - grip;
+    const i64 top = area.y - grip - (window.parent ? 0 : screen_.title);
+    const i64 right = i64{area.x} + area.width + grip - 1;
+    const i64 bottom = i64{area.y} + area.height + grip - 1;
+    constexpr i64 last = OK_WINDOW_MAX_EDGE - 1;
+    if (right < 0 || bottom < 0 || left > last || top > last)
+    {
+        return;
+    }
+    block.visible |= bit;
+    write_bits(block.left, bit, bounded(left, 0, last));
+    write_bits(block.top, bit, bounded(top, 0, last));
+    write_bits(block.right, bit, bounded(right, 0, last));
+    write_bits(block.bottom, bit, bounded(bottom, 0, last));
+}
+
+void Service::index_group(Window& window)
+{
+    index_window(window);
+    for (auto* at = window.above; at && at->parent; at = at->above)
+    {
+        index_window(*at);
+    }
+}
 
 // ---- Connections and desktops ------------------------------------------------
 
-Status Service::open(Connection& connection, u32 uid, void* file)
+Status Service::open(Connection& connection, u32 uid, void* file, Account* candidate)
 {
     u32 open = 0;
     for (const auto* other = connections_; other; other = other->next)
@@ -209,6 +471,26 @@ Status Service::open(Connection& connection, u32 uid, void* file)
     if (uid && open >= user_connection_capacity)
     {
         return Status::no_space("the user's connections");
+    }
+    if (candidate)
+    {
+        auto* account = accounts_;
+        while (account && account->pid != candidate->pid)
+        {
+            account = account->next;
+        }
+        if (!account)
+        {
+            account = candidate;
+            account->next = accounts_;
+            accounts_ = account;
+        }
+        if (account->connections == process_connection_capacity)
+        {
+            return Status::no_space("the process's connections");
+        }
+        ++account->connections;
+        connection.account = account;
     }
     connection.owner = uid;
     connection.file = file;
@@ -224,6 +506,15 @@ void Service::close(Connection& connection, Retired& retired)
     {
         manager_ = nullptr;
     }
+    if (compositor_ == &connection)
+    {
+        compositor_gone();
+        if (cover_ != Cover::blanking)
+        {
+            complete_lock(false);
+        }
+    }
+    settle();
     if (connection.desktop)
     {
         --connection.desktop->connections;
@@ -234,9 +525,30 @@ void Service::close(Connection& connection, Retired& retired)
         link = &(*link)->next;
     }
     *link = connection.next;
+    if (connection.account)
+    {
+        --connection.account->connections;
+        release_account(*connection.account, retired);
+    }
 }
 
-Status Service::connect(Connection& connection, u32 uid, const ok_window_connect& request)
+void Service::release_account(Account& account, Retired& retired)
+{
+    if (account.connections || account.pages)
+    {
+        return;
+    }
+    auto** link = &accounts_;
+    while (*link != &account)
+    {
+        link = &(*link)->next;
+    }
+    *link = account.next;
+    account.next = retired.accounts;
+    retired.accounts = &account;
+}
+
+Status Service::connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat)
 {
     if (request.version != OK_WINDOW_UAPI_VERSION || !zero(request.reserved))
     {
@@ -264,6 +576,25 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         connection.role = request.role;
         return Status::success();
     }
+    if (request.role == OK_WINDOW_ROLE_COMPOSITOR)
+    {
+        if (request.desktop)
+        {
+            return Status::invalid_argument("a compositor shows every desktop");
+        }
+        if (!seat)
+        {
+            return Status::permission("the caller does not hold the seat");
+        }
+        if (compositor_)
+        {
+            return Status::busy("the screen has a compositor");
+        }
+        compositor_ = &connection;
+        connection.role = request.role;
+        scene_changed();
+        return Status::success();
+    }
     if (request.role != OK_WINDOW_ROLE_PROGRAM)
     {
         return Status::invalid_argument("window service role");
@@ -277,7 +608,7 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     {
         return Status::permission("another user's desktop");
     }
-    if (desktop->connections == OK_WINDOW_MAX_CONNECTIONS)
+    if (desktop->connections == desktop_connection_capacity)
     {
         return Status::no_space("the desktop's connections");
     }
@@ -287,7 +618,7 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     return Status::success();
 }
 
-Status Service::create_desktop(const Connection& manager, ok_window_desktop& request)
+Status Service::create_desktop(const Connection& manager, ok_window_desktop& request, WindowIndex& index)
 {
     if (manager_ != &manager)
     {
@@ -318,6 +649,7 @@ Status Service::create_desktop(const Connection& manager, ok_window_desktop& req
         ++last_desktop_;
     } while (!last_desktop_ || find_desktop(last_desktop_));
     *slot = {};
+    slot->index = &index;
     slot->number = last_desktop_;
     slot->uid = request.uid;
     slot->greeter = greeter;
@@ -344,13 +676,21 @@ Status Service::end_desktop(const Connection& manager, uptr number, Retired& ret
             connection->desktop = nullptr;
             connection->ended = true;
             connection->ended_unread = true;
+            connection->queue_count = 0;
+            connection->queue_lost = false;
+            connection->clipboard_unread = false;
             notify(*connection);
         }
     }
     if (shown_ == desktop->number)
     {
-        shown_ = 0;
+        show(nullptr);
     }
+    if (desktop->clipboard)
+    {
+        drop_buffer(*desktop->clipboard, retired);
+    }
+    retired.index = desktop->index;
     *desktop = {};
     return Status::success();
 }
@@ -361,11 +701,87 @@ Status Service::show_desktop(const Connection& manager, uptr number)
     {
         return Status::permission("not the manager");
     }
-    if (number && !find_desktop(number))
+    auto* desktop = find_desktop(number);
+    if (number && !desktop)
     {
         return Status::no_device("no such desktop");
     }
-    shown_ = static_cast<u32>(number);
+    if (desktop && desktop->locked)
+    {
+        return Status::busy("the desktop is locked");
+    }
+    show(desktop);
+    return Status::success();
+}
+
+Status Service::lock_desktop(const Connection& manager, uptr number, u64 nanoseconds)
+{
+    if (manager_ != &manager)
+    {
+        return Status::permission("not the manager");
+    }
+    auto* desktop = find_desktop(number);
+    Desktop* greeter{};
+    for (auto& other : desktops_)
+    {
+        greeter = other.number && other.greeter ? &other : greeter;
+    }
+    if (!desktop || !greeter)
+    {
+        return Status::no_device("no such desktop, or no login screen");
+    }
+    if (desktop == greeter)
+    {
+        return Status::invalid_argument("the login screen locks the others");
+    }
+    ++cover_generation_;
+    uncovered_ = exposed_;
+    desktop->locked = true;
+    if (shown_ == desktop->number)
+    {
+        show(greeter);
+    }
+    if (!lock_waits())
+    {
+        cover_nanoseconds_ = nanoseconds > ~u64{0} - cover_nanoseconds ? ~u64{0} : nanoseconds + cover_nanoseconds;
+    }
+    // Even a desktop hidden before may be on the screen until the next frame.
+    desktop->cover_wanted = true;
+    desktop->retiring = retiring_;
+    desktop->blanked = false;
+    desktop->locked_unread = false;
+    scene_.lock_eligible = false;
+    if (compositor_)
+    {
+        scene_changed();
+    }
+    else if (exposed_ || cover_ == Cover::blanking)
+    {
+        cover_ = Cover::blanking;
+    }
+    else
+    {
+        complete_lock(false);
+    }
+    return Status::success();
+}
+
+Status Service::unlock_desktop(const Connection& manager, uptr number)
+{
+    if (manager_ != &manager)
+    {
+        return Status::permission("not the manager");
+    }
+    auto* desktop = find_desktop(number);
+    if (!desktop)
+    {
+        return Status::no_device("no such desktop");
+    }
+    ++cover_generation_;
+    desktop->locked = false;
+    desktop->cover_wanted = false;
+    desktop->retiring = 0;
+    desktop->locked_unread = false;
     return Status::success();
 }
 
@@ -398,13 +814,22 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     {
         return Status::no_space("the windows");
     }
+    if (connection.account)
+    {
+        if (connection.account->windows == process_window_capacity)
+        {
+            return Status::no_space("the process's windows");
+        }
+        ++connection.account->windows;
+    }
     do
     {
         ++last_window_;
-    } while (!last_window_ || find_window(last_window_));
+    } while (!last_window_ || desktop.index->slots[slot_of(last_window_)] || find_window(last_window_));
     record.number = last_window_;
     record.kind = request.kind;
     record.connection = &connection;
+    record.born = desktop.input_serial;
     record.x = request.x;
     record.y = request.y;
     if (!popup)
@@ -433,6 +858,7 @@ Status Service::destroy_window(Connection& connection, uptr number, Retired& ret
         return Status::no_device("no such window");
     }
     remove_window(*window, retired);
+    settle();
     return Status::success();
 }
 
@@ -447,8 +873,10 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
     {
         return Status::no_device("no such window");
     }
-    constexpr u32 known = OK_WINDOW_SET_TITLE | OK_WINDOW_SET_APPLICATION | OK_WINDOW_SET_LIMITS | OK_WINDOW_SET_STATE;
-    if (!request.fields || (request.fields & ~known))
+    constexpr u32 known = OK_WINDOW_SET_TITLE | OK_WINDOW_SET_APPLICATION | OK_WINDOW_SET_LIMITS | OK_WINDOW_SET_STATE
+                          | OK_WINDOW_SET_CURSOR;
+    if (!request.fields || (request.fields & ~known) || !zero(request.reserved)
+        || ((request.fields & OK_WINDOW_SET_CURSOR) && request.cursor > OK_WINDOW_CURSOR_HIDDEN))
     {
         return Status::invalid_argument("window fields");
     }
@@ -463,7 +891,7 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
         return Status::invalid_argument("window limits");
     }
     const bool state = request.fields & OK_WINDOW_SET_STATE;
-    if (state && (window->parent || (request.state & ~OK_WINDOW_STATE_MINIMIZED)))
+    if (state && (window->parent || (request.state & ~(OK_WINDOW_STATE_MINIMIZED | OK_WINDOW_STATE_MAXIMIZED))))
     {
         return Status::invalid_argument("window state");
     }
@@ -475,6 +903,15 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
     if (request.fields & OK_WINDOW_SET_TITLE)
     {
         take_text(request.title, window->title);
+        ++window->title_serial;
+    }
+    if (request.fields & OK_WINDOW_SET_CURSOR)
+    {
+        window->cursor = request.cursor;
+    }
+    if (connection.desktop->number == shown_)
+    {
+        scene_changed();
     }
     if (request.fields & OK_WINDOW_SET_APPLICATION)
     {
@@ -487,13 +924,21 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
         window->maximum_width = request.maximum_width;
         window->maximum_height = request.maximum_height;
     }
-    const bool changed = state && window->state != request.state;
-    if (changed)
+    if (state && window->state != request.state)
     {
-        window->state = request.state;
+        auto& desktop = *connection.desktop;
+        if ((window->state & OK_WINDOW_STATE_MINIMIZED) && !(request.state & OK_WINDOW_STATE_MINIMIZED) && desktop.focus
+            && desktop.focus != window)
+        {
+            restack(desktop, *window, desktop.focus->below);
+        }
+        set_state(*window, request.state);
+        settle();
     }
-    if (changed || clamp(window->width, window->minimum_width, window->maximum_width) != window->width
-        || clamp(window->height, window->minimum_height, window->maximum_height) != window->height)
+    else if (
+        clamp(window->width, window->minimum_width, window->maximum_width) != window->width
+        || clamp(window->height, window->minimum_height, window->maximum_height) != window->height
+    )
     {
         configure(*window, window->width, window->height);
     }
@@ -501,6 +946,14 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
 }
 
 // ---- Buffers -----------------------------------------------------------------
+
+namespace
+{
+usize storage_pages(usize pages)
+{
+    return pages + buffer_tables(pages);
+}
+} // namespace
 
 Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request, Buffer& record)
 {
@@ -526,19 +979,42 @@ Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request
     auto& desktop = *connection.desktop;
     const usize bytes = usize{request.width} * 4 * request.height;
     const usize pages = (bytes + buffer_page_size - 1) / buffer_page_size;
-    const usize total = desktop.greeter ? limits_.total : limits_.total - limits_.reserve;
-    if (!room || desktop.pages + pages > limits_.desktop || pages_ + pages > total)
+    if (!room)
     {
-        return Status::no_space("the window's buffers or the desktop's memory");
+        return Status::no_space("the window's buffers");
+    }
+    if (connection.account && connection.account->pages + storage_pages(pages) > limits_.desktop / 2)
+    {
+        return Status::no_space("the process's buffer memory");
+    }
+    if (auto status = charge(desktop, pages, record); !status)
+    {
+        return status;
+    }
+    record.account = connection.account;
+    if (record.account)
+    {
+        record.account->pages += storage_pages(pages);
     }
     record.width = request.width;
     record.height = request.height;
     record.format = request.format;
     record.pitch = request.width * 4;
+    return Status::success();
+}
+
+Status Service::charge(Desktop& desktop, usize pages, Buffer& record)
+{
+    const usize total = desktop.greeter ? limits_.total : limits_.total - limits_.reserve;
+    const usize storage = storage_pages(pages);
+    if (desktop.pages + storage > limits_.desktop || pages_ + storage > total)
+    {
+        return Status::no_space("the desktop's memory");
+    }
     record.pages = pages;
     record.desktop = desktop.number;
-    desktop.pages += pages;
-    pages_ += pages;
+    desktop.pages += storage;
+    pages_ += storage;
     return Status::success();
 }
 
@@ -565,7 +1041,13 @@ Status Service::attach_buffer(Connection& connection, ok_window_buffer& request,
             connection.last_buffer = connection.last_buffer % last_buffer_number + 1;
         } while (own_buffer(connection, connection.last_buffer).window);
         record.number = connection.last_buffer;
-        record.references = 1;
+        record.picture = next_picture();
+        if (!record.picture)
+        {
+            return Status::no_space("picture numbers");
+        }
+        record.state = BufferState::pending;
+        record.references = 2; // The window may disappear during copyout.
         slot = &record;
         request.buffer = record.number;
         request.pitch = record.pitch;
@@ -576,9 +1058,31 @@ Status Service::attach_buffer(Connection& connection, ok_window_buffer& request,
     return Status::no_space("the window's buffers");
 }
 
-void Service::cancel_buffer(const Buffer& record)
+Status Service::finish_buffer(Connection& connection, Buffer& record, bool publish, Retired& retired)
 {
-    uncharge(record);
+    const auto owned = own_buffer(connection, record.number);
+    if (!owned.slot || *owned.slot != &record)
+    {
+        drop_buffer(record, retired);
+        return Status::no_device("the window closed during buffer creation");
+    }
+    if (publish)
+    {
+        record.state = BufferState::program;
+    }
+    else
+    {
+        *owned.slot = nullptr;
+        drop_buffer(record, retired);
+    }
+    drop_buffer(record, retired);
+    return Status::success();
+}
+
+void Service::refund_pages(Retired& retired)
+{
+    pages_ -= retired.pages;
+    retired.pages = 0;
 }
 
 Status Service::destroy_buffer(Connection& connection, uptr number, Retired& retired)
@@ -588,7 +1092,7 @@ Status Service::destroy_buffer(Connection& connection, uptr number, Retired& ret
         return status;
     }
     const auto owned = own_buffer(connection, number);
-    if (!owned.window)
+    if (!owned.window || (*owned.slot)->state == BufferState::pending)
     {
         return Status::no_device("no such buffer");
     }
@@ -609,12 +1113,22 @@ Status Service::present(Connection& connection, const ok_window_present& request
         return status;
     }
     auto* window = own_window(connection, request.window);
-    const auto owned = own_buffer(connection, request.buffer);
-    if (!window || window->dismissed || owned.window != window)
+    Buffer* selected = nullptr;
+    if (window && !window->dismissed)
+    {
+        for (auto* candidate : window->buffers)
+        {
+            if (candidate && candidate->number == request.buffer)
+            {
+                selected = candidate;
+            }
+        }
+    }
+    if (!selected || selected->state == BufferState::pending)
     {
         return Status::no_device("no such window or buffer");
     }
-    auto& buffer = **owned.slot;
+    auto& buffer = *selected;
     if (request.damage_count > OK_WINDOW_MAX_DAMAGE || !zero(request.reserved) || request.serial > window->serial)
     {
         return Status::invalid_argument("present record");
@@ -632,37 +1146,82 @@ Status Service::present(Connection& connection, const ok_window_present& request
     {
         return Status::busy("the buffer is in use");
     }
-    if (window->content)
+    const auto* const old = window->content;
+    const bool changed = !old || old->width != buffer.width || old->height != buffer.height;
+    if (old)
     {
-        window->content->state = BufferState::program;
-        window->content->release_unread = true;
-        notify(connection);
+        if (window->moving_edges & OK_WINDOW_EDGE_LEFT)
+        {
+            window->x += static_cast<i32>(old->width) - static_cast<i32>(buffer.width);
+        }
+        if (window->moving_edges & OK_WINDOW_EDGE_TOP)
+        {
+            window->y += static_cast<i32>(old->height) - static_cast<i32>(buffer.height);
+        }
+        give_back(*window, *window->content);
+    }
+    // The last picture of a finished resize: the edges are free again.
+    if (grab_.window != window
+        && (request.serial == window->serial || (buffer.width == window->width && buffer.height == window->height)))
+    {
+        window->moving_edges = 0;
     }
     buffer.state = BufferState::content;
     buffer.release_unread = false;
     window->content = &buffer;
+    window->frame_wanted = true;
+    picture_changed(*window, request, changed);
+    if (!old && !window->parent)
+    {
+        appear(*window);
+    }
+    if (changed)
+    {
+        index_group(*window);
+        settle();
+    }
     return Status::success();
 }
 
-Result<Buffer*> Service::map_buffer(Connection& connection, u64 offset, u64 length)
+Result<Buffer*> Service::map_buffer(Connection& connection, u64 offset, u64 length, bool write)
 {
-    if (auto status = usable(connection); !status)
+    const u64 number = offset >> buffer_offset_shift;
+    Buffer* buffer{};
+    if (&connection == compositor_)
+    {
+        // Only what the scene shows, so nothing of a desktop that was hidden since.
+        for (auto* each = held_[number % held_.size()]; each; each = each->next)
+        {
+            if (each->picture == number && each->desktop == shown_)
+            {
+                buffer = each;
+                break;
+            }
+        }
+        if (buffer && write)
+        {
+            return Status::denied("the compositor only reads pictures");
+        }
+    }
+    else if (auto status = usable(connection); !status)
     {
         return status;
     }
-    const u64 number = offset >> buffer_offset_shift;
-    const auto owned = number <= last_buffer_number ? own_buffer(connection, static_cast<uptr>(number)) : Owned{};
-    if (!owned.window)
+    else if (number <= last_buffer_number)
+    {
+        const auto owned = own_buffer(connection, static_cast<uptr>(number));
+        buffer = owned.window ? *owned.slot : nullptr;
+    }
+    if (!buffer || buffer->state == BufferState::pending)
     {
         return Status::no_device("no such buffer");
     }
-    auto& buffer = **owned.slot;
-    if (offset != number << buffer_offset_shift || !length || length > u64{buffer.pages} * buffer_page_size)
+    if (offset != number << buffer_offset_shift || !length || length > u64{buffer->pages} * buffer_page_size)
     {
         return Status::invalid_argument("buffer range");
     }
-    ++buffer.references;
-    return &buffer;
+    ++buffer->references;
+    return buffer;
 }
 
 void Service::duplicate_mapping(Buffer& buffer)
@@ -719,24 +1278,1453 @@ Status Service::dismiss(u32 number)
     {
         return Status::invalid_argument("not a popup");
     }
-    auto& connection = *popup->connection;
-    for (auto* window = connection.windows; window; window = window->next)
+    dismiss_popup(*popup);
+    settle();
+    return Status::success();
+}
+
+void Service::dismiss_one(Window& popup)
+{
+    unlink_popup(popup);
+    popup.dismissed = true;
+    popup.dismissed_serial = popup.connection->desktop->input_serial;
+    popup.dismissed_unread = true;
+    if (popup.content)
     {
-        if (window->dismissed || !within(*window, *popup))
+        give_back(popup, *popup.content);
+        popup.content = nullptr;
+    }
+    index_window(popup);
+    notify(*popup.connection);
+}
+
+void Service::dismiss_popup(Window& popup)
+{
+    for (auto* at = &popup; at && at->parent; at = at->above)
+    {
+        if (!at->dismissed && within(*at, popup))
+        {
+            dismiss_one(*at);
+        }
+    }
+}
+
+// ---- The scene ---------------------------------------------------------------
+
+Status Service::check_compositor(const Connection& connection) const
+{
+    if (connection.ended)
+    {
+        return Status::no_device("connection ended");
+    }
+    return compositor_ == &connection ? Status::success() : Status::permission("not the compositor");
+}
+
+Status Service::take_scene(
+    const Connection& compositor,
+    ok_window_scene& request,
+    const SceneWindows& windows,
+    u64& generation
+)
+{
+    if (auto status = check_compositor(compositor); !status)
+    {
+        return status;
+    }
+    if (!zero(request.reserved))
+    {
+        return Status::invalid_argument("scene record");
+    }
+    const auto* desktop = find_desktop(shown_);
+    auto* const bottom = desktop ? desktop->bottom : nullptr;
+    usize count = 0;
+    for (const auto* window = bottom; window; window = window->above)
+    {
+        count += visible(*window);
+    }
+    if (count > request.capacity)
+    {
+        return Status::no_space("the scene's room");
+    }
+    for (usize i = 0; i * SceneWindows::per_page < count; ++i)
+    {
+        if (!windows.pages[i])
+        {
+            return Status::no_space("missing scene page");
+        }
+    }
+    let_go(true);
+    count = 0;
+    for (auto* window = bottom; window; window = window->above)
+    {
+        if (!visible(*window))
         {
             continue;
         }
-        window->dismissed = true;
-        window->dismissed_unread = true;
-        if (window->content)
+        auto& picture = *window->content;
+        const auto area = content_area(*window);
+        auto& entry = windows[count++];
+        entry = {};
+        entry.window = window->number;
+        entry.kind = window->kind;
+        entry.state = window->state;
+        entry.flags = focused_ == window ? OK_WINDOW_SCENE_FOCUSED : 0U;
+        entry.x = area.x;
+        entry.y = area.y;
+        entry.width = picture.width;
+        entry.height = picture.height;
+        entry.format = picture.format;
+        entry.pitch = picture.pitch;
+        entry.picture = picture.picture;
+        entry.title = window->title_serial;
+        entry.length = u64{picture.pages} * buffer_page_size;
+        entry.offset = u64{picture.picture} << buffer_offset_shift;
+        entry.damage_count = window->damage_count;
+        for (u32 i = 0; i < window->damage_count; ++i)
         {
-            window->content->state = BufferState::program;
-            window->content->release_unread = true;
-            window->content = nullptr;
+            entry.damage[i] = window->damage[i];
         }
-        notify(connection);
+        window->damage_count = 0;
+        window->frame_composed = window->frame_wanted;
+        window->frame_wanted = false;
+        picture.held = true;
+        auto& bucket = held_[picture.picture % held_.size()];
+        picture.next = bucket;
+        bucket = &picture;
+        window->scene_next = composing_;
+        window->scene_link = &composing_;
+        if (composing_)
+        {
+            composing_->scene_link = &window->scene_next;
+        }
+        composing_ = window;
+    }
+    scene_ = {scene_.serial == ~u32{0} ? 1 : scene_.serial + 1, ScenePhase::copying};
+    compositor_->scene_unread = false;
+    generation = cover_generation_;
+    request.serial = scene_.serial;
+    request.desktop = shown_;
+    request.count = static_cast<u32>(count);
+    request.cursor = cursor();
+    request.pointer_x = pointer_x_;
+    request.pointer_y = pointer_y_;
+    return Status::success();
+}
+
+void Service::finish_scene(const Connection& compositor, u32 serial, u64 generation, bool copied)
+{
+    if (compositor_ != &compositor || serial != scene_.serial || scene_.phase != ScenePhase::copying)
+    {
+        scene_changed();
+        return;
+    }
+    if (!copied)
+    {
+        let_go(true);
+        scene_changed();
+        return;
+    }
+    scene_.phase = ScenePhase::delivered;
+    if (generation != cover_generation_ || cover_ == Cover::blanking)
+    {
+        scene_changed();
+        return;
+    }
+    cover_ = Cover::open;
+    scene_.lock_eligible = true;
+}
+
+Status Service::frame_done(const Connection& compositor, const ok_window_frame& request)
+{
+    if (auto status = check_compositor(compositor); !status)
+    {
+        return status;
+    }
+    if (request.reserved || !request.serial || request.serial != scene_.serial)
+    {
+        return Status::invalid_argument("not the newest scene");
+    }
+    if (scene_.phase == ScenePhase::copying)
+    {
+        return Status::would_block("scene copy in progress");
+    }
+    if (scene_.lock_eligible && !uncovered_ && !covered() && !scene_.black)
+    {
+        complete_lock(false);
+    }
+    if (scene_.phase == ScenePhase::done)
+    {
+        return Status::success();
+    }
+    // A vblank for black still ends the scene, but cannot pace its windows.
+    if (covered() || scene_.black)
+    {
+        let_go(true);
+        scene_changed();
+        return Status::success();
+    }
+    let_go(false, request.milliseconds);
+    return Status::success();
+}
+
+Status Service::read_title(const Connection& compositor, ok_window_title& request)
+{
+    if (auto status = check_compositor(compositor); !status)
+    {
+        return status;
+    }
+    const auto* window = find_window(request.window);
+    if (!window || window->connection->desktop->number != shown_)
+    {
+        return Status::no_device("no such window");
+    }
+    if (request.reserved)
+    {
+        return Status::invalid_argument("title record");
+    }
+    request.serial = window->title_serial;
+    for (usize at = 0; at < OK_WINDOW_TEXT_CAPACITY; ++at)
+    {
+        request.title[at] = window->title.bytes[at];
     }
     return Status::success();
+}
+
+// A present can race LOCK between its first pixel and the driver's flush.
+bool Service::begin_present(u32 display)
+{
+    if (covered())
+    {
+        scene_.black |= 1U << display;
+        return false;
+    }
+    exposed_ |= 1U << display;
+    uncovered_ |= 1U << display;
+    presenting_scene_ = scene_.lock_eligible ? scene_.serial : 0;
+    return true;
+}
+
+void Service::presented(u32 display)
+{
+    if (scene_.lock_eligible && presenting_scene_ == scene_.serial)
+    {
+        scene_.black &= ~(1U << display);
+        uncovered_ &= ~(1U << display);
+    }
+}
+
+u64 Service::cover(u64 nanoseconds)
+{
+    if (cover_ != Cover::blanking)
+    {
+        if (!lock_waits())
+        {
+            return 0;
+        }
+        if (compositor_ && nanoseconds < cover_nanoseconds_)
+        {
+            return 0;
+        }
+        cover_ = Cover::blanking;
+    }
+    return cover_generation_;
+}
+
+void Service::confirm_cover(u64 generation, bool performed)
+{
+    if (cover_ != Cover::blanking || generation != cover_generation_)
+    {
+        return;
+    }
+    ++cover_generation_; // A scene still being copied predates this blank.
+    cover_ = Cover::covered;
+    exposed_ = uncovered_ = 0;
+    scene_.lock_eligible = false;
+    // Even a greeter already awaiting vblank was erased.
+    scene_changed();
+    complete_lock(performed);
+}
+
+bool Service::lock_waits() const
+{
+    bool waits = false;
+    for (const auto& desktop : desktops_)
+    {
+        waits |= desktop.cover_wanted;
+    }
+    return waits;
+}
+
+void Service::complete_lock(bool blanked)
+{
+    for (auto& desktop : desktops_)
+    {
+        if (desktop.cover_wanted)
+        {
+            desktop.cover_wanted = false;
+            desktop.retiring = retiring_;
+            desktop.blanked |= blanked;
+            publish_lock(desktop);
+        }
+    }
+}
+
+void Service::publish_lock(Desktop& desktop)
+{
+    if (!desktop.cover_wanted && !desktop.retiring)
+    {
+        desktop.locked_unread = true;
+        if (manager_)
+        {
+            notify(*manager_);
+        }
+    }
+}
+
+void Service::scene_changed()
+{
+    if (compositor_ && !compositor_->scene_unread)
+    {
+        compositor_->scene_unread = true;
+        notify(*compositor_);
+    }
+}
+
+void Service::picture_changed(Window& window, const ok_window_present& request, bool size)
+{
+    if (size || !request.damage_count || window.damage_count + request.damage_count > OK_WINDOW_MAX_DAMAGE)
+    {
+        window.damage[0] = {0, 0, window.content->width, window.content->height};
+        window.damage_count = 1;
+    }
+    else
+    {
+        for (u32 i = 0; i < request.damage_count; ++i)
+        {
+            window.damage[window.damage_count++] = request.damage[i];
+        }
+    }
+    if (window.connection->desktop->number == shown_)
+    {
+        scene_changed();
+    }
+}
+
+u32 Service::cursor() const
+{
+    const auto target = grab_.part == Part::none ? hit() : Hit{grab_.window, grab_.part, grab_.edges};
+    if (target.part == Part::content)
+    {
+        return target.window->cursor;
+    }
+    if (target.part != Part::edge)
+    {
+        return OK_WINDOW_CURSOR_ARROW;
+    }
+    constexpr u32 across = OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_RIGHT;
+    constexpr u32 along = OK_WINDOW_EDGE_TOP | OK_WINDOW_EDGE_BOTTOM;
+    if (!(target.edges & across) || !(target.edges & along))
+    {
+        return target.edges & across ? OK_WINDOW_CURSOR_HORIZONTAL : OK_WINDOW_CURSOR_VERTICAL;
+    }
+    const bool same = !(target.edges & OK_WINDOW_EDGE_LEFT) == !(target.edges & OK_WINDOW_EDGE_TOP);
+    return same ? OK_WINDOW_CURSOR_DIAGONAL : OK_WINDOW_CURSOR_ANTIDIAGONAL;
+}
+
+void Service::give_back(Window& window, Buffer& buffer)
+{
+    if (buffer.held)
+    {
+        buffer.state = BufferState::screen;
+        return;
+    }
+    buffer.state = BufferState::program;
+    buffer.release_unread = true;
+    notify(*window.connection);
+}
+
+void Service::release_picture(Buffer& buffer)
+{
+    auto** link = &held_[buffer.picture % held_.size()];
+    while (*link != &buffer)
+    {
+        link = &(*link)->next;
+    }
+    *link = buffer.next;
+    buffer.next = nullptr;
+    buffer.held = false;
+}
+
+void Service::let_go(bool superseded, u32 milliseconds)
+{
+    scene_.phase = ScenePhase::done;
+    while (auto* window = composing_)
+    {
+        composing_ = window->scene_next;
+        window->scene_link = nullptr;
+        if (window->frame_composed)
+        {
+            window->frame_composed = false;
+            if (superseded)
+            {
+                window->frame_wanted = true;
+            }
+            else
+            {
+                window->frame_unread = true;
+                window->frame_time = milliseconds;
+                notify(*window->connection);
+            }
+        }
+        for (auto* buffer : window->buffers)
+        {
+            if (buffer && buffer->held)
+            {
+                release_picture(*buffer);
+                if (buffer->state == BufferState::screen)
+                {
+                    give_back(*window, *buffer);
+                }
+            }
+        }
+    }
+}
+
+void Service::compositor_gone()
+{
+    drop_input();
+    compositor_->scene_unread = false;
+    compositor_ = nullptr;
+    let_go(true);
+    scene_.lock_eligible = false;
+    cover_ = exposed_ || cover_ == Cover::blanking ? Cover::blanking : Cover::covered;
+}
+
+// Retired mappings still own their picture numbers.
+u32 Service::next_picture()
+{
+    for (u32 tried = 0; tried < last_buffer_number; ++tried)
+    {
+        last_picture_ = last_picture_ % last_buffer_number + 1;
+        auto& word = pictures_[last_picture_ / 64];
+        const u64 bit = u64{1} << (last_picture_ % 64);
+        if (!(word & bit))
+        {
+            word |= bit;
+            return last_picture_;
+        }
+    }
+    return 0;
+}
+
+// ---- The screen, the pointer and the keys ------------------------------------
+
+Status Service::set_screen(const Connection& compositor, const ok_window_screen& request)
+{
+    if (auto status = check_compositor(compositor); !status)
+    {
+        return status;
+    }
+    constexpr u32 far = 256;
+    if (!edge(request.width) || !edge(request.height) || request.reserved || request.title > far || request.button > far
+        || request.border > far || request.grip > far || request.grip < request.border
+        || request.title + 2 * request.border >= request.height || 2 * request.border >= request.width)
+    {
+        return Status::invalid_argument("screen record");
+    }
+    const bool first = !screen_.width;
+    screen_ = request;
+    if (first)
+    {
+        pointer_x_ = static_cast<i32>(request.width / 2);
+        pointer_y_ = static_cast<i32>(request.height / 2);
+    }
+    pointer_x_ = bounded(pointer_x_, 0, request.width - 1);
+    pointer_y_ = bounded(pointer_y_, 0, request.height - 1);
+    for (auto& desktop : desktops_)
+    {
+        for (auto* window = desktop.bottom; window; window = window->above)
+        {
+            if (window->state & OK_WINDOW_STATE_MAXIMIZED)
+            {
+                fill_screen(*window);
+            }
+            else if (!window->parent)
+            {
+                keep_reachable(*window);
+            }
+            index_window(*window);
+        }
+    }
+    settle();
+    return Status::success();
+}
+
+void Service::seat_lost(u32 pending, bool blanked)
+{
+    if (compositor_)
+    {
+        compositor_->ended = true;
+        notify(*compositor_);
+        compositor_gone();
+        settle();
+    }
+    ++cover_generation_;
+    cover_ = Cover::open;
+    exposed_ = uncovered_ = 0;
+    retiring_ = pending;
+    complete_lock(blanked);
+}
+
+void Service::retirement_blanked(u32 displays)
+{
+    retiring_ &= ~displays;
+    for (auto& desktop : desktops_)
+    {
+        if (desktop.retiring & displays)
+        {
+            desktop.retiring &= ~displays;
+            desktop.blanked = true;
+            publish_lock(desktop);
+        }
+    }
+}
+
+void Service::input_lost(u32 device, u32 milliseconds)
+{
+    if (device >= OK_INPUT_MAX_DEVICES)
+    {
+        return;
+    }
+    const u32 bit = 1U << device;
+    now_ = milliseconds;
+    for (auto& down : pressed_)
+    {
+        if (down.devices & bit)
+        {
+            down.devices &= ~bit;
+            if (!down.devices)
+            {
+                release(down, milliseconds);
+            }
+        }
+    }
+    if (!button_down())
+    {
+        grab_ = {}; // Unplugging must not click a frame button.
+    }
+    settle();
+}
+
+// Every key and button is up again and the pointer over no window.
+void Service::drop_input()
+{
+    for (auto& pressed : pressed_)
+    {
+        if (pressed.code)
+        {
+            release(pressed, now_);
+        }
+    }
+    if (hover_)
+    {
+        tell_pointer(*hover_, false, now_);
+        hover_ = nullptr;
+    }
+    grab_ = {};
+}
+
+void Service::key(u32 code, bool pressed, u32 milliseconds, u32 device)
+{
+    static_assert(OK_INPUT_MAX_DEVICES <= 32);
+    if (device >= OK_INPUT_MAX_DEVICES || !compositor_ || !code || is_other_button(code))
+    {
+        return;
+    }
+    now_ = milliseconds;
+    Pressed* found{};
+    for (auto& entry : pressed_)
+    {
+        if (entry.code == code)
+        {
+            found = &entry;
+        }
+    }
+    const u32 bit = 1U << device;
+    if (pressed && !found)
+    {
+        press(code, milliseconds, bit);
+    }
+    else if (pressed)
+    {
+        found->devices |= bit;
+    }
+    else if (found)
+    {
+        found->devices &= ~bit;
+        if (found->devices)
+        {
+            return;
+        }
+        release(*found, milliseconds);
+        if (is_button(code) && !button_down())
+        {
+            release_frame();
+            grab_ = {};
+        }
+    }
+    settle();
+}
+
+void Service::press(u32 code, u32 milliseconds, u32 devices)
+{
+    Pressed* slot{};
+    for (auto& entry : pressed_)
+    {
+        if (!entry.code)
+        {
+            slot = &entry;
+            break;
+        }
+    }
+    if (!slot)
+    {
+        return;
+    }
+    const bool first = !button_down();
+    auto* desktop = find_desktop(shown_);
+    if (!desktop)
+    {
+        return;
+    }
+    if (!++desktop->input_serial)
+    {
+        ++desktop->input_serial;
+    }
+    *slot = {code, devices, 0, shown_, desktop->input_serial};
+    desktop->caps_lock ^= code == key_caps_lock;
+    desktop->num_lock ^= code == key_num_lock;
+    if (is_button(code))
+    {
+        press_button(*slot, first, milliseconds);
+    }
+    else if (focused_)
+    {
+        slot->window = focused_->number;
+        QueuedEvent event{};
+        event.type = OK_WINDOW_EVENT_KEY;
+        event.code = static_cast<u16>(code);
+        event.on = true;
+        event.serial = slot->serial;
+        event.milliseconds = milliseconds;
+        focused_->connection->last_serial = slot->serial;
+        send(*focused_, event);
+    }
+}
+
+void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
+{
+    if (first)
+    {
+        grab_ = {};
+        auto* desktop = find_desktop(shown_);
+        const auto target = hit();
+        if (desktop)
+        {
+            dismiss_others(*desktop, target.part == Part::content ? target.window : nullptr);
+        }
+        if (!target.window)
+        {
+            return;
+        }
+        auto& toplevel = root_of(*target.window);
+        pressed.window = target.window->number;
+        activate(toplevel);
+        settle(); // The focus is told before the press.
+        // Even a frame press without a drag owns the whole sequence.
+        grab_.window = target.window;
+        if (target.part == Part::content)
+        {
+            grab_.part = Part::content;
+        }
+        else if (pressed.code == OK_INPUT_BTN_LEFT)
+        {
+            const bool twice = target.part == Part::title && title_window_ == &toplevel
+                               && milliseconds - title_time_ <= double_click_milliseconds;
+            title_window_ = target.part == Part::title && !twice ? &toplevel : nullptr;
+            title_time_ = milliseconds;
+            if (twice)
+            {
+                set_state(toplevel, toplevel.state ^ OK_WINDOW_STATE_MAXIMIZED);
+            }
+            else
+            {
+                begin_drag(toplevel, target.part, target.edges);
+            }
+        }
+    }
+    if (grab_.window)
+    {
+        pressed.window = grab_.window->number;
+    }
+    if (grab_.part != Part::content)
+    {
+        pressed.frame = true;
+        return;
+    }
+    const auto area = content_area(*grab_.window);
+    QueuedEvent event{};
+    event.type = OK_WINDOW_EVENT_BUTTON;
+    event.code = static_cast<u16>(pressed.code);
+    event.on = true;
+    event.serial = pressed.serial;
+    event.milliseconds = milliseconds;
+    event.x = pointer_x_ - area.x;
+    event.y = pointer_y_ - area.y;
+    grab_.window->connection->last_serial = pressed.serial;
+    send(*grab_.window, event);
+}
+
+void Service::release(Pressed& pressed, u32 milliseconds)
+{
+    const auto was = pressed;
+    pressed = {};
+    auto* window = was.window && !was.frame ? find_window(was.window) : nullptr;
+    if (!window)
+    {
+        return;
+    }
+    QueuedEvent event{};
+    event.type = is_button(was.code) ? OK_WINDOW_EVENT_BUTTON : OK_WINDOW_EVENT_KEY;
+    event.code = static_cast<u16>(was.code);
+    event.serial = was.serial;
+    event.milliseconds = milliseconds;
+    if (is_button(was.code) && window->connection->desktop->number == shown_)
+    {
+        const auto area = content_area(*window);
+        event.x = pointer_x_ - area.x;
+        event.y = pointer_y_ - area.y;
+    }
+    else if (is_button(was.code))
+    {
+        event.x = window->pointer_x; // Where it was when the desktop was hidden.
+        event.y = window->pointer_y;
+    }
+    send(*window, event);
+}
+
+// The last button went up: a frame button counts when it is still under the pointer.
+void Service::release_frame()
+{
+    const auto target = hit();
+    if (!grab_.window || target.window != grab_.window || target.part != grab_.part)
+    {
+        return;
+    }
+    auto& window = *grab_.window;
+    switch (grab_.part)
+    {
+        case Part::minimize:
+            set_state(window, window.state | OK_WINDOW_STATE_MINIMIZED);
+            break;
+        case Part::maximize:
+            set_state(window, window.state ^ OK_WINDOW_STATE_MAXIMIZED);
+            break;
+        case Part::close:
+            static_cast<void>(ask_close(window.number));
+            break;
+        default:
+            break;
+    }
+}
+
+void Service::move_pointer(i32 right, i32 down, u32 milliseconds)
+{
+    if (!compositor_ || !screen_.width)
+    {
+        return;
+    }
+    pointer_x_ = bounded(i64{pointer_x_} + right, 0, i64{screen_.width} - 1);
+    pointer_y_ = bounded(i64{pointer_y_} + down, 0, i64{screen_.height} - 1);
+    pointer_moved(milliseconds);
+}
+
+void Service::place_pointer(u32 x, u32 y, u32 milliseconds)
+{
+    if (!compositor_ || !screen_.width)
+    {
+        return;
+    }
+    constexpr u32 range = 65535;
+    const auto pixel = [](u32 value, u32 extent)
+    { return static_cast<i32>(((value < range ? value : range) * (extent - 1) + range / 2) / range); };
+    pointer_x_ = pixel(x, screen_.width);
+    pointer_y_ = pixel(y, screen_.height);
+    pointer_moved(milliseconds);
+}
+
+void Service::pointer_moved(u32 milliseconds)
+{
+    now_ = milliseconds;
+    scene_changed();
+    if (grab_.part == Part::content)
+    {
+        const auto area = content_area(*grab_.window);
+        const i64 x = i64{pointer_x_} - area.x;
+        const i64 y = i64{pointer_y_} - area.y;
+        tell_pointer(*grab_.window, x >= 0 && y >= 0 && x < area.width && y < area.height, milliseconds);
+        return;
+    }
+    if (grab_.part == Part::title || grab_.part == Part::edge)
+    {
+        drag();
+        return;
+    }
+    rehover();
+    if (hover_)
+    {
+        tell_pointer(*hover_, true, milliseconds);
+    }
+}
+
+void Service::wheel(i32 up, i32 right, u32 milliseconds)
+{
+    auto* window = grab_.part == Part::content ? grab_.window : hover_;
+    if (!compositor_ || !window || (!up && !right))
+    {
+        return;
+    }
+    constexpr i32 far = 1 << 20;
+    window->wheel_up = bounded(i64{window->wheel_up} + up, -far, far);
+    window->wheel_right = bounded(i64{window->wheel_right} + right, -far, far);
+    const u32 slot = slot_of(window->number);
+    window->connection->wheel_updated[slot / 32] |= 1U << (slot % 32);
+    window->wheel_modifiers = modifiers(*window->connection->desktop);
+    const auto area = content_area(*window);
+    window->wheel_x = pointer_x_ - area.x;
+    window->wheel_y = pointer_y_ - area.y;
+    window->wheel_time = milliseconds;
+    notify(*window->connection);
+}
+
+void Service::tell_pointer(Window& window, bool inside, u32 milliseconds)
+{
+    const auto area = content_area(window);
+    window.pointer_x = pointer_x_ - area.x;
+    window.pointer_y = pointer_y_ - area.y;
+    window.pointer_inside = inside;
+    window.pointer_time = milliseconds;
+    const u32 slot = slot_of(window.number);
+    window.connection->pointer_updated[slot / 32] |= 1U << (slot % 32);
+    window.pointer_modifiers = modifiers(*window.connection->desktop);
+    window.pointer_unread = true;
+    notify(*window.connection);
+}
+
+u8 Service::modifiers(const Desktop& desktop) const
+{
+    u32 mask =
+        (desktop.caps_lock ? OK_WINDOW_MODIFIER_CAPS_LOCK : 0U) | (desktop.num_lock ? OK_WINDOW_MODIFIER_NUM_LOCK : 0U);
+    for (const auto& pressed : pressed_)
+    {
+        if (pressed.desktop == desktop.number)
+        {
+            mask |= modifier_of(pressed.code);
+        }
+    }
+    return static_cast<u8>(mask);
+}
+
+bool Service::button_down() const
+{
+    for (const auto& pressed : pressed_)
+    {
+        if (pressed.desktop == shown_ && is_button(pressed.code))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Service::queue(Connection& connection, const QueuedEvent& event)
+{
+    if (connection.queue_lost || connection.queue_count == OK_WINDOW_MAX_QUEUED)
+    {
+        connection.queue_lost = true;
+        connection.last_serial = 0;
+        // Keep the physical codes so repeats cannot start new presses.
+        for (auto& down : pressed_)
+        {
+            if (down.window && own_window(connection, down.window))
+            {
+                down.window = down.desktop = 0;
+            }
+        }
+        if (grab_.window && grab_.window->connection == &connection)
+        {
+            grab_ = {};
+            scene_changed();
+        }
+        connection.recovery_modifiers =
+            modifiers(*connection.desktop) & (OK_WINDOW_MODIFIER_CAPS_LOCK | OK_WINDOW_MODIFIER_NUM_LOCK);
+        connection.pointer_updated = {};
+        connection.wheel_updated = {};
+        return;
+    }
+    connection.queue[(connection.queue_head + connection.queue_count++) % OK_WINDOW_MAX_QUEUED] = event;
+}
+
+void Service::send(Window& window, const QueuedEvent& event)
+{
+    auto sent = event;
+    sent.window = window.number;
+    sent.modifiers = modifiers(*window.connection->desktop);
+    queue(*window.connection, sent);
+    notify(*window.connection);
+}
+
+// ---- Places ------------------------------------------------------------------
+
+bool Service::visible(const Window& window)
+{
+    for (const auto* at = &window; at; at = at->parent)
+    {
+        if (!at->content || at->dismissed || (at->state & OK_WINDOW_STATE_MINIMIZED))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+Service::Area Service::content_area(const Window& window)
+{
+    i64 x = 0;
+    i64 y = 0;
+    for (const auto* at = &window; at; at = at->parent)
+    {
+        x += at->x;
+        y += at->y;
+    }
+    constexpr i64 far = 1 << 24; // 64 popups deep stay inside.
+    return {
+        bounded(x, -far, far),
+        bounded(y, -far, far),
+        window.content ? window.content->width : window.width,
+        window.content ? window.content->height : window.height
+    };
+}
+
+Service::Hit Service::hit() const
+{
+    const auto* desktop = this->desktop(shown_);
+    if (!desktop || !screen_.width)
+    {
+        return {};
+    }
+    const i64 x = pointer_x_;
+    const i64 y = pointer_y_;
+    if (auto* window = desktop->index->highest(pointer_x_, pointer_y_, false))
+    {
+        const auto area = content_area(*window);
+        const i64 left = area.x;
+        const i64 right = left + area.width;
+        const i64 top = area.y;
+        const i64 bottom = top + area.height;
+        if (x >= left && x < right && y >= top && y < bottom)
+        {
+            return {window, Part::content};
+        }
+        if (window->parent)
+        {
+            return {};
+        }
+        const i64 title = top - screen_.title;
+        if (x >= left && x < right && y >= title && y < top)
+        {
+            const i64 from_right = right - 1 - x;
+            const i64 button = screen_.button;
+            const auto fits = [&](i64 width) { return area.width >= width && from_right < width; };
+            const auto part = fits(button)       ? Part::close
+                              : fits(2 * button) ? Part::maximize
+                              : fits(3 * button) ? Part::minimize
+                                                 : Part::title;
+            return {window, part};
+        }
+        const i64 grip = window->state & OK_WINDOW_STATE_MAXIMIZED ? screen_.border : screen_.grip;
+        if (x < left - grip || x >= right + grip || y < title - grip || y >= bottom + grip)
+        {
+            return {};
+        }
+        if (window->state & OK_WINDOW_STATE_MAXIMIZED)
+        {
+            return {window, Part::none};
+        }
+        // Near a corner the edge beside it moves too.
+        constexpr i64 corner = 16;
+        const bool side = x < left || x >= right;
+        const bool end = y < title || y >= bottom;
+        const u32 edges = (x < left || (end && x < left + corner) ? OK_WINDOW_EDGE_LEFT : 0U)
+                          | (x >= right || (end && x >= right - corner) ? OK_WINDOW_EDGE_RIGHT : 0U)
+                          | (y < title || (side && y < title + corner) ? OK_WINDOW_EDGE_TOP : 0U)
+                          | (y >= bottom || (side && y >= bottom - corner) ? OK_WINDOW_EDGE_BOTTOM : 0U);
+        constexpr u32 across = OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_RIGHT;
+        constexpr u32 along = OK_WINDOW_EDGE_TOP | OK_WINDOW_EDGE_BOTTOM;
+        // A window smaller than its corners: only the edges themselves.
+        const u32 exact = (x < left     ? OK_WINDOW_EDGE_LEFT
+                           : x >= right ? OK_WINDOW_EDGE_RIGHT
+                                        : 0U)
+                          | (y < title     ? OK_WINDOW_EDGE_TOP
+                             : y >= bottom ? OK_WINDOW_EDGE_BOTTOM
+                                           : 0U);
+        const bool both = (edges & across) == across || (edges & along) == along;
+        return {window, Part::edge, both ? exact : edges};
+    }
+    return {};
+}
+
+void Service::begin_drag(Window& window, Part part, u32 edges)
+{
+    grab_ = {
+        &window,
+        part,
+        edges,
+        pointer_x_,
+        pointer_y_,
+        window.x,
+        window.y,
+        window.content ? window.content->width : window.width,
+        window.content ? window.content->height : window.height
+    };
+    if (part == Part::edge)
+    {
+        window.moving_edges = edges & (OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_TOP);
+    }
+}
+
+void Service::drag()
+{
+    auto& window = *grab_.window;
+    if (window.state & OK_WINDOW_STATE_MAXIMIZED)
+    {
+        return;
+    }
+    const i64 right = i64{pointer_x_} - grab_.x;
+    const i64 down = i64{pointer_y_} - grab_.y;
+    if (grab_.part == Part::title)
+    {
+        window.x = bounded(grab_.window_x + right, -i64{OK_WINDOW_MAX_EDGE}, OK_WINDOW_MAX_EDGE);
+        window.y = bounded(grab_.window_y + down, -i64{OK_WINDOW_MAX_EDGE}, OK_WINDOW_MAX_EDGE);
+        keep_reachable(window);
+        index_group(window);
+        if (right || down)
+        {
+            title_window_ = nullptr; // Not the first half of a double click.
+        }
+        return;
+    }
+    const auto length = [](i64 start, i64 change, bool before, bool after)
+    { return static_cast<u32>(bounded(start + (after ? change : 0) - (before ? change : 0), 1, OK_WINDOW_MAX_EDGE)); };
+    const u32 width = length(grab_.width, right, grab_.edges & OK_WINDOW_EDGE_LEFT, grab_.edges & OK_WINDOW_EDGE_RIGHT);
+    const u32 height =
+        length(grab_.height, down, grab_.edges & OK_WINDOW_EDGE_TOP, grab_.edges & OK_WINDOW_EDGE_BOTTOM);
+    if (clamp(width, window.minimum_width, window.maximum_width) != window.width
+        || clamp(height, window.minimum_height, window.maximum_height) != window.height)
+    {
+        configure(window, width, height);
+    }
+}
+
+// Its title bar can always be taken hold of again.
+void Service::keep_reachable(Window& window) const
+{
+    if (!screen_.width)
+    {
+        return;
+    }
+    constexpr i64 part = 48;
+    const i64 width = window.content ? window.content->width : window.width;
+    const i64 left = (width < part ? width : part) - width;
+    const i64 top = i64{screen_.title} + screen_.border;
+    const i64 last = i64{screen_.width} - (part < screen_.width ? part : screen_.width);
+    window.x = bounded(window.x, left < last ? left : last, last);
+    window.y = bounded(window.y, top, i64{screen_.height} - 1);
+}
+
+void Service::fill_screen(Window& window)
+{
+    window.x = static_cast<i32>(screen_.border);
+    window.y = static_cast<i32>(screen_.border + screen_.title);
+    configure(window, screen_.width - 2 * screen_.border, screen_.height - 2 * screen_.border - screen_.title);
+}
+
+// ---- Focus and order ---------------------------------------------------------
+
+Status Service::act(Connection& connection, const ok_window_action& request)
+{
+    if (auto status = usable(connection); !status)
+    {
+        return status;
+    }
+    auto* window = own_window(connection, request.window);
+    if (!window)
+    {
+        return Status::no_device("no such window");
+    }
+    const bool resizing = request.action == OK_WINDOW_ACTION_RESIZE;
+    constexpr u32 across = OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_RIGHT;
+    constexpr u32 along = OK_WINDOW_EDGE_TOP | OK_WINDOW_EDGE_BOTTOM;
+    if (!request.action || request.action > OK_WINDOW_ACTION_RESIZE || !zero(request.reserved) || window->parent
+        || (request.edges & ~(across | along)) || (request.edges & across) == across || (request.edges & along) == along
+        || resizing != (request.edges != 0))
+    {
+        return Status::invalid_argument("window action");
+    }
+    if (!newest_press(connection, request.serial))
+    {
+        return Status::permission("not the user's newest press");
+    }
+    if (request.action == OK_WINDOW_ACTION_ACTIVATE)
+    {
+        activate(*window);
+        settle();
+        return Status::success();
+    }
+    if (grab_.part != Part::content || &root_of(*grab_.window) != window || (window->state & OK_WINDOW_STATE_MAXIMIZED))
+    {
+        return Status::busy("the pointer does not hold the window");
+    }
+    begin_drag(*window, resizing ? Part::edge : Part::title, request.edges);
+    scene_changed();
+    return Status::success();
+}
+
+bool Service::newest_press(const Connection& connection, u32 serial) const
+{
+    return serial && connection.desktop->number == shown_ && serial == connection.desktop->input_serial
+           && serial == connection.last_serial;
+}
+
+Status Service::reserve_clipboard(const Connection& connection, const ok_window_clipboard& request, Buffer& record)
+{
+    if (auto status = usable(connection); !status)
+    {
+        return status;
+    }
+    if (!request.length || request.length > OK_WINDOW_MAX_CLIPBOARD)
+    {
+        return Status::invalid_argument("clipboard size");
+    }
+    if (!newest_press(connection, request.serial))
+    {
+        return Status::permission("not the user's newest press");
+    }
+    return charge(*connection.desktop, (request.length + buffer_page_size - 1) / buffer_page_size, record);
+}
+
+Status Service::prepare_clipboard(
+    const Connection& connection,
+    ok_window_clipboard& request,
+    const Buffer* record
+) const
+{
+    // Checked again: the user may have pressed something while it was copied.
+    if (auto status = usable(connection); !status)
+    {
+        return status;
+    }
+    if (!zero(request.reserved) || request.item || !request.length != !record || !valid_type(request.type))
+    {
+        return Status::invalid_argument("clipboard record");
+    }
+    if (!newest_press(connection, request.serial))
+    {
+        return Status::permission("not the user's newest press");
+    }
+    const u32 current = connection.desktop->clipboard_item;
+    request.item = current == ~u32{0} ? 1 : current + 1;
+    return Status::success();
+}
+
+Status Service::set_clipboard(
+    Connection& connection,
+    ok_window_clipboard& request,
+    Buffer* record,
+    Retired& retired,
+    u32 expected
+)
+{
+    if (auto status = prepare_clipboard(connection, request, record); !status)
+    {
+        return status;
+    }
+    if (expected && expected != request.item)
+    {
+        return Status::busy("the clipboard changed");
+    }
+    auto& desktop = *connection.desktop;
+    if (desktop.clipboard)
+    {
+        drop_buffer(*desktop.clipboard, retired);
+    }
+    desktop.clipboard = record;
+    desktop.clipboard_length = request.length;
+    desktop.clipboard_item = request.item;
+    desktop.clipboard_type = {};
+    for (usize at = 0; request.type[at]; ++at)
+    {
+        desktop.clipboard_type[at] = request.type[at];
+    }
+    if (record)
+    {
+        record->references = 1;
+    }
+    connection.clipboard_item = desktop.clipboard_item;
+    connection.clipboard_unread = false;
+    offer_clipboard();
+    return Status::success();
+}
+
+Result<Buffer*> Service::read_clipboard(const Connection& connection, ok_window_clipboard& request)
+{
+    if (auto status = usable(connection); !status)
+    {
+        return status;
+    }
+    if (request.serial || request.item || !zero(request.reserved))
+    {
+        return Status::invalid_argument("clipboard record");
+    }
+    if (!focused_ || focused_->connection != &connection)
+    {
+        return Status::permission("only the program with the focus reads the clipboard");
+    }
+    const auto& desktop = *connection.desktop;
+    request.item = desktop.clipboard_item;
+    request.length = desktop.clipboard_length;
+    for (usize at = 0; at < OK_WINDOW_TYPE_CAPACITY; ++at)
+    {
+        request.type[at] = desktop.clipboard_type[at];
+    }
+    if (desktop.clipboard)
+    {
+        ++desktop.clipboard->references;
+    }
+    return desktop.clipboard;
+}
+
+void Service::offer_clipboard()
+{
+    if (!focused_)
+    {
+        return;
+    }
+    auto& connection = *focused_->connection;
+    if (connection.clipboard_item != connection.desktop->clipboard_item)
+    {
+        connection.clipboard_item = connection.desktop->clipboard_item;
+        connection.clipboard_unread = true;
+        notify(connection);
+    }
+}
+
+void Service::activate(Window& toplevel)
+{
+    auto& desktop = *toplevel.connection->desktop;
+    if (toplevel.state & OK_WINDOW_STATE_MINIMIZED)
+    {
+        set_state(toplevel, toplevel.state & ~OK_WINDOW_STATE_MINIMIZED);
+    }
+    if (&group_end(toplevel) != desktop.top)
+    {
+        restack(desktop, toplevel, desktop.top);
+    }
+    desktop.focus = &toplevel;
+}
+
+// A window's first picture. It takes the focus unless the user has turned to
+// something else since the program asked for it; then it comes right behind.
+void Service::appear(Window& toplevel)
+{
+    auto& desktop = *toplevel.connection->desktop;
+    keep_reachable(toplevel);
+    if (toplevel.state & OK_WINDOW_STATE_MINIMIZED)
+    {
+        return;
+    }
+    if (!desktop.focus || desktop.number != shown_ || toplevel.born == desktop.input_serial)
+    {
+        activate(toplevel);
+    }
+    else if (desktop.focus != &toplevel)
+    {
+        restack(desktop, toplevel, desktop.focus->below);
+    }
+}
+
+void Service::set_state(Window& toplevel, u32 state)
+{
+    const u32 changed = toplevel.state ^ state;
+    toplevel.state = state;
+    if (!(changed & OK_WINDOW_STATE_MAXIMIZED))
+    {
+        configure(toplevel, toplevel.width, toplevel.height);
+        index_group(toplevel);
+        return;
+    }
+    toplevel.moving_edges = 0;
+    if (state & OK_WINDOW_STATE_MAXIMIZED)
+    {
+        toplevel.normal_x = toplevel.x;
+        toplevel.normal_y = toplevel.y;
+        toplevel.normal_width = toplevel.width;
+        toplevel.normal_height = toplevel.height;
+        if (screen_.width)
+        {
+            fill_screen(toplevel);
+        }
+        else
+        {
+            configure(toplevel, toplevel.width, toplevel.height); // SET_SCREEN brings the size.
+        }
+        index_group(toplevel);
+        return;
+    }
+    toplevel.x = toplevel.normal_x;
+    toplevel.y = toplevel.normal_y;
+    keep_reachable(toplevel);
+    configure(toplevel, toplevel.normal_width, toplevel.normal_height);
+    index_group(toplevel);
+}
+
+// A press outside a menu closes it: every popup that `kept` is not part of.
+void Service::dismiss_others(Desktop& desktop, const Window* kept)
+{
+    for (auto* window = desktop.popups; window; window = window->popup_next)
+    {
+        if (!kept || !within(*kept, *window))
+        {
+            dismiss_one(*window);
+        }
+    }
+}
+
+void Service::show(Desktop* desktop)
+{
+    const u32 number = desktop ? desktop->number : 0;
+    if (number != shown_)
+    {
+        // A hidden desktop learns nothing about the pointer from here on.
+        auto* const inside = grab_.part == Part::content ? grab_.window : hover_;
+        if (inside)
+        {
+            tell_pointer(*inside, false, now_);
+        }
+        hover_ = nullptr;
+        for (auto* connection = connections_; connection; connection = connection->next)
+        {
+            connection->last_serial = 0;
+        }
+        shown_ = number;
+        grab_ = {};
+        title_window_ = nullptr;
+    }
+    settle();
+}
+
+void Service::settle()
+{
+    scene_changed();
+    auto* desktop = find_desktop(shown_);
+    for (auto& each : desktops_)
+    {
+        if (each.number && (!each.focus || !visible(*each.focus)))
+        {
+            each.focus = each.index->highest(0, 0, true);
+        }
+    }
+    auto* const focus = desktop ? desktop->focus : nullptr;
+    if (focus != focused_)
+    {
+        QueuedEvent event{};
+        event.type = OK_WINDOW_EVENT_FOCUS;
+        if (auto* const old = focused_)
+        {
+            focused_ = nullptr;
+            send(*old, event);
+            for (auto* at = old->above; at && at->parent; at = at->above)
+            {
+                if (!at->dismissed)
+                {
+                    dismiss_one(*at);
+                }
+            }
+        }
+        focused_ = focus;
+        if (focus)
+        {
+            event.on = true;
+            send(*focus, event);
+            offer_clipboard();
+        }
+    }
+    rehover();
+}
+
+void Service::rehover()
+{
+    if (!compositor_ || grab_.window || button_down())
+    {
+        return;
+    }
+    const auto target = hit();
+    auto* const hover = target.part == Part::content ? target.window : nullptr;
+    if (hover != hover_)
+    {
+        if (hover_)
+        {
+            tell_pointer(*hover_, false, now_);
+        }
+        hover_ = hover;
+        if (hover)
+        {
+            tell_pointer(*hover, true, now_);
+        }
+    }
+}
+
+// The window's record goes away.
+void Service::forget(const Window& window)
+{
+    auto& connection = *window.connection;
+    u32 kept = 0;
+    for (u32 i = 0; i < connection.queue_count; ++i)
+    {
+        const auto& event = connection.queue[(connection.queue_head + i) % OK_WINDOW_MAX_QUEUED];
+        if (event.window != window.number)
+        {
+            connection.queue[(connection.queue_head + kept++) % OK_WINDOW_MAX_QUEUED] = event;
+        }
+    }
+    connection.queue_count = kept;
+    // Suppress repeats until every device releases the physical code.
+    for (auto& down : pressed_)
+    {
+        if (down.window == window.number)
+        {
+            down.window = down.desktop = 0;
+        }
+    }
+    if (grab_.window == &window)
+    {
+        grab_ = {};
+    }
+    hover_ = hover_ == &window ? nullptr : hover_;
+    focused_ = focused_ == &window ? nullptr : focused_;
+    title_window_ = title_window_ == &window ? nullptr : title_window_;
+    auto& desktop = *window.connection->desktop;
+    desktop.focus = desktop.focus == &window ? nullptr : desktop.focus;
 }
 
 // ---- Events ------------------------------------------------------------------
@@ -756,6 +2744,22 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
     {
         put(connection.ended_unread, event_of(OK_WINDOW_EVENT_DESKTOP_ENDED, 0));
         return count;
+    }
+    if (!connection.ended && connection.role == OK_WINDOW_ROLE_COMPOSITOR)
+    {
+        put(connection.scene_unread, event_of(OK_WINDOW_EVENT_SCENE, 0));
+        return count ? Result<usize>{count} : Status::would_block("no event");
+    }
+    if (connection.role == OK_WINDOW_ROLE_MANAGER)
+    {
+        for (auto& desktop : desktops_)
+        {
+            auto locked = event_of(OK_WINDOW_EVENT_LOCKED, 0);
+            locked.values[0] = static_cast<i32>(desktop.number);
+            locked.values[1] = desktop.blanked;
+            put(desktop.locked_unread, locked);
+        }
+        return count ? Result<usize>{count} : Status::would_block("no event");
     }
     if (auto status = usable(connection); !status)
     {
@@ -778,8 +2782,76 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
                 put(buffer->release_unread, released);
             }
         }
+        auto frame = event_of(OK_WINDOW_EVENT_FRAME, window->number);
+        frame.milliseconds = window->frame_time;
+        put(window->frame_unread, frame);
         put(window->close_unread, event_of(OK_WINDOW_EVENT_CLOSE, window->number));
-        put(window->dismissed_unread, event_of(OK_WINDOW_EVENT_DISMISSED, window->number));
+        auto dismissed = event_of(OK_WINDOW_EVENT_DISMISSED, window->number);
+        dismissed.serial = window->dismissed_serial;
+        put(window->dismissed_unread, dismissed);
+    }
+    while (connection.queue_count && count < out.size())
+    {
+        const auto& queued = connection.queue[connection.queue_head];
+        connection.queue_head = (connection.queue_head + 1) % OK_WINDOW_MAX_QUEUED;
+        --connection.queue_count;
+        auto event = event_of(queued.type, queued.window);
+        event.serial = queued.serial;
+        event.modifiers = queued.modifiers;
+        event.milliseconds = queued.milliseconds;
+        if (queued.type == OK_WINDOW_EVENT_FOCUS)
+        {
+            event.values[0] = queued.on;
+        }
+        else
+        {
+            event.values[0] = queued.code;
+            event.values[1] = queued.on;
+            event.values[2] = queued.x;
+            event.values[3] = queued.y;
+        }
+        out[count++] = event;
+    }
+    if (!connection.queue_count && connection.queue_lost && count < out.size())
+    {
+        const bool focus = focused_ && focused_->connection == &connection;
+        auto event = event_of(OK_WINDOW_EVENT_SYNC_LOST, focus ? focused_->number : 0);
+        event.modifiers = connection.recovery_modifiers;
+        put(connection.queue_lost, event);
+    }
+    if (!connection.queue_count)
+    {
+        put(connection.clipboard_unread, event_of(OK_WINDOW_EVENT_CLIPBOARD, 0));
+    }
+    // The pointer is where it is after every button above.
+    for (auto* window = connection.windows; window && !connection.queue_count; window = window->next)
+    {
+        auto event = event_of(OK_WINDOW_EVENT_POINTER, window->number);
+        const u32 slot = slot_of(window->number);
+        const u32 bit = 1U << (slot % 32);
+        event.modifiers =
+            connection.pointer_updated[slot / 32] & bit ? window->pointer_modifiers : connection.recovery_modifiers;
+        event.milliseconds = window->pointer_time;
+        event.values[0] = window->pointer_x;
+        event.values[1] = window->pointer_y;
+        event.values[2] = window->pointer_inside;
+        put(window->pointer_unread, event);
+        if (bool turned = window->wheel_up || window->wheel_right; turned && !window->pointer_unread)
+        {
+            event.type = OK_WINDOW_EVENT_WHEEL;
+            event.modifiers =
+                connection.wheel_updated[slot / 32] & bit ? window->wheel_modifiers : connection.recovery_modifiers;
+            event.values[0] = window->wheel_up;
+            event.values[1] = window->wheel_right;
+            event.milliseconds = window->wheel_time;
+            event.values[2] = window->wheel_x;
+            event.values[3] = window->wheel_y;
+            put(turned, event);
+            if (!turned)
+            {
+                window->wheel_up = window->wheel_right = 0;
+            }
+        }
     }
     if (!count)
     {
@@ -788,15 +2860,27 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
     return count;
 }
 
-bool Service::readable(const Connection& connection)
+bool Service::readable(const Connection& connection) const
 {
-    if (connection.ended_unread)
+    if (connection.ended_unread || connection.queue_count || connection.queue_lost || connection.clipboard_unread
+        || connection.scene_unread)
     {
         return true;
     }
+    if (connection.role == OK_WINDOW_ROLE_MANAGER)
+    {
+        for (const auto& desktop : desktops_)
+        {
+            if (desktop.locked_unread)
+            {
+                return true;
+            }
+        }
+    }
     for (const auto* window = connection.windows; window; window = window->next)
     {
-        if (window->configure_unread || window->close_unread || window->dismissed_unread)
+        if (window->configure_unread || window->close_unread || window->dismissed_unread || window->frame_unread
+            || window->pointer_unread || window->wheel_up || window->wheel_right)
         {
             return true;
         }
@@ -809,24 +2893,6 @@ bool Service::readable(const Connection& connection)
         }
     }
     return false;
-}
-
-Connection* Service::take_wake()
-{
-    if (!wake_)
-    {
-        return nullptr;
-    }
-    for (auto* connection = connections_; connection; connection = connection->next)
-    {
-        if (connection->wake)
-        {
-            connection->wake = false;
-            return connection;
-        }
-    }
-    wake_ = false;
-    return nullptr;
 }
 
 const Desktop* Service::desktop(uptr number) const
@@ -852,12 +2918,10 @@ Window* Service::find_window(u32 number)
 {
     for (auto& desktop : desktops_)
     {
-        for (auto* window = desktop.bottom; window; window = window->above)
+        auto* window = desktop.index ? desktop.index->slots[slot_of(number)] : nullptr;
+        if (window && window->number == number)
         {
-            if (window->number == number)
-            {
-                return window;
-            }
+            return window;
         }
     }
     return nullptr;
@@ -880,11 +2944,32 @@ void Service::remove_window(Window& target, Retired& retired)
         last = &window == &target;
         *link = window.next;
         --connection.window_count;
+        if (connection.account)
+        {
+            --connection.account->windows;
+        }
+        if (window.scene_link)
+        {
+            *window.scene_link = window.scene_next;
+            if (window.scene_next)
+            {
+                window.scene_next->scene_link = window.scene_link;
+            }
+        }
+        if (window.parent && !window.dismissed)
+        {
+            unlink_popup(window);
+        }
         unstack(*connection.desktop, window);
+        forget(window);
         for (auto*& buffer : window.buffers)
         {
             if (buffer)
             {
+                if (buffer->held)
+                {
+                    release_picture(*buffer);
+                }
                 drop_buffer(*buffer, retired);
                 buffer = nullptr;
             }
@@ -908,18 +2993,28 @@ void Service::drop_buffer(Buffer& buffer, Retired& retired)
     {
         return;
     }
-    uncharge(buffer);
-    buffer.next = retired.buffers;
-    retired.buffers = &buffer;
+    if (buffer.picture)
+    {
+        pictures_[buffer.picture / 64] &= ~(u64{1} << (buffer.picture % 64));
+    }
+    cancel_buffer(buffer, retired);
 }
 
-void Service::uncharge(const Buffer& buffer)
+void Service::cancel_buffer(Buffer& buffer, Retired& retired)
 {
-    pages_ -= buffer.pages;
+    const usize storage = storage_pages(buffer.pages);
+    if (buffer.account)
+    {
+        buffer.account->pages -= storage;
+        release_account(*buffer.account, retired);
+    }
     if (auto* desktop = find_desktop(buffer.desktop))
     {
-        desktop->pages -= buffer.pages;
+        desktop->pages -= storage;
     }
+    retired.pages += storage;
+    buffer.next = retired.buffers;
+    retired.buffers = &buffer;
 }
 
 void Service::configure(Window& window, u32 width, u32 height)

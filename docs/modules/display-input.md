@@ -46,18 +46,18 @@ devfs open; ioctl, read and mmap on these descriptors go to
 | Node | Call | Behavior |
 | --- | --- | --- |
 | seat0 | `OK_SEAT_IOC_ACQUIRE` | The lease; `EBUSY` while another live process holds it. A dead holder's lease is reclaimed. Acquiring discards input queued while nobody held it. |
-| seat0 | `OK_SEAT_IOC_RELEASE` | Ends the lease: every activated scanout is deactivated and the rescue console reclaims the display. |
+| seat0 | `OK_SEAT_IOC_RELEASE` | Ends the lease and starts blanking and deactivating each active scanout. Reports a driver failure even though the lease has ended. |
 | displayN | `GET_INFO` | The driver's modes (up to 8) and the active one, the name, buffer counts, `OK_DISPLAY_MODE_SOFTWARE_VBLANK` unless the driver has a hardware vblank. |
-| displayN | `SET_MODE` | Lease holder only: switches to a listed mode (`ScanoutDevice::set_mode`), keeps buffers (present clips), queues `MODE_CHANGED` with the index. |
+| displayN | `SET_MODE` | Lease holder only: switches to a listed mode (`ScanoutDevice::set_mode`), keeps buffers (present clips), queues `MODE_CHANGED` with the index. A retiring scanout returns `EAGAIN`. |
 | displayN | `CREATE_BUFFER` / `DESTROY_BUFFER` | XRGB8888 dumb buffers up to the mode size and 1920x1080; 16 in the system. Storage is a sealed shared-memory file of the native page pool (which draws from the kernel frame allocator); pitch is width * 4, length whole pages, mmap offset handle * 16 MiB. |
 | displayN | `mmap(MAP_SHARED, offset)` | Only the creating process, only within the buffer; the memfd mapping path (aliases keep pages alive after destroy or exit). |
-| displayN | `PRESENT` | Requires the lease. The first present after acquisition activates the scanout; the buffer is copied into the driver's framebuffer and flushed; the flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event (16 unread at most). |
+| displayN | `PRESENT` | Requires the lease. The first present clears and flushes the whole scanout before activation. Then the buffer is copied into the driver's framebuffer and flushed; the flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event. If the scanout is retiring or an event is requested with all 16 slots full, `EAGAIN` precedes activation, copying and presentation accounting. |
 | displayN | `WAIT_VBLANK` | Blocks until the given (or next) sequence starts. |
-| displayN | `read` | Whole `ok_display_event` records whose vblank has started; blocks until one is due (`EAGAIN` with `O_NONBLOCK`). A process whose lease was revoked reads one `LEASE_REVOKED`, then `EACCES`. |
-| displayN, eventN | `poll`/`select` | `POLLIN` when a read would return an event, `POLLERR` without the lease or device. |
+| displayN | `read` | Whole `ok_display_event` records whose vblank has started; blocks until one is due (`EAGAIN` with `O_NONBLOCK`). A former holder reads one pending `LEASE_REVOKED` per display even after another acquisition, then `EACCES` while unleased. |
+| displayN, eventN | `poll`/`select` | `POLLIN` for a readable event, including an unread revocation on that display. Otherwise `POLLERR` without the lease or device. |
 | eventN | `GET_INFO` | Capabilities, queue capacity (512), queued and dropped counts, name. |
 | eventN | `GET_AXIS` | The range of one absolute axis (`ok_input_axis_info`: minimum, maximum, resolution), asked of the driver (`InputDevice::axis`). `ENOENT` when the device does not report the axis or answers an empty range; no lease needed. Kernels before UAPI 0.19.0 answer `ENOTTY`. |
-| eventN | `read` | Requires the lease. Returns whole `ok_input_event` records from the bounded queue (oldest dropped and counted), up to the queue's 512 per call; blocks while it is empty (`EAGAIN` with `O_NONBLOCK`). |
+| eventN | `read` | Requires the lease. Delivers nothing while the holder is the window service's compositor: the input goes to the windows (`window-service.md`). Returns whole `ok_input_event` records from the bounded queue (oldest dropped and counted), up to the queue's 512 per call; blocks while it is empty (`EAGAIN` with `O_NONBLOCK`). |
 
 Absolute devices (tablets, touch pads that report positions) send
 `OK_INPUT_TYPE_ABS` events in their own units. The kernel does not rescale
@@ -73,6 +73,26 @@ device, so the queue holds two full passes, and a burst of 100 key events
 after the pass that took the burst. A read copies through a 64-record stack
 chunk, refilling it until the request or the queue is exhausted.
 
+Acquisition empties the seat queues and discards up to 64 polls per device.
+A device stays in discard mode across bounded passes and reads until
+`InputDevice::poll` returns zero. New records arriving before that empty poll
+are discarded too. Discarded records cannot trigger the rescue chord.
+
+On confirmed device loss the driver clears staged reports and its previous
+key and button state, calls the protected `InputDevice::report_loss()` in
+`poll` and returns zero. An empty poll alone signals no loss. The seat clears
+that device's rescue modifiers and discards its unread queue immediately.
+Each discarded record, including each SYN, adds one to that device's
+`GET_INFO.dropped`. A raw reader that sees the counter change should clear
+its held keys and buttons for that device because it may have missed a
+release. Loss itself queues no raw event and does not make an empty queue
+readable.
+
+For the window service the loss enters the timestamp merge at detection.
+Before any later input, the service resets the decoder, releases that
+device's share of held codes and cancels the grab if no button remains
+down. The device slot stays attached.
+
 Blocking and readiness: a blocking read with nothing to return parks the
 thread in `ThreadWaitReason::device_read`, linked on the channel keyed by its
 node; a poll or select of a display or input node watches the same channel.
@@ -81,13 +101,49 @@ deadline is due), which drains seat0's input devices while a lease is held
 (so queues fill from device interrupts and ticks, not only on read), handles
 the rescue chord and wakes the channel of every readable node; a lease
 change or a mode change wakes from its ioctl. A woken read re-dispatches.
-Wakeups: virtio-input binds its interrupt line, whose interrupt ends the
-kernel's idle wait; the PC's PS/2 lines (bound by the kernel) do the same;
-while a lease is held CPU 0's step keeps its pass going, for polled
-controllers (xHCI) and display events, which are due on the clock.
+The virtio-input interrupt and the PC's PS/2 lines end the kernel's idle wait.
+With an empty run queue CPU 0 still halts while a lease is held. The idle
+tick (100 Hz) ends the halt, and the pass after it polls controllers without
+a line (xHCI), checks vblank deadlines and retries devices that are retiring.
+
+The window service takes input from compositor `CONNECT` until the connection
+ends. Both readiness and the read path consult the current owner. A raw read
+that drains records during that interval hands them to the service after
+checking the rescue chord. Both paths sample the collection clock under
+the kernel lock and select the oldest queue head, with the lower device
+number first on ties. A span ends at the ring boundary or when another
+device would win. Each handover queries each contributing device's axes
+once and collects wakes once for all accepted spans and losses. A declined
+span stays queued for the raw reader. The seat takes the window lock
+under the kernel lock. No path takes the kernel lock under the window lock.
+
+Before activation the seat clears the entire framebuffer and flushes it while
+the scanout is still detached. A failed flush prevents activation. This clears
+ramfb's retained storage and lets virtio-gpu transfer black to the host resource
+before attaching it. Drivers must support a full flush before activation.
+
+On release, exit or revocation each active scanout must flush black before
+deactivation, since it can keep scanning its memory. Housekeeping retries
+the failed step until the driver confirms it. A new owner can use every other
+display. On the affected display `EAGAIN` precedes activation, copies, flushes,
+presentation accounting and events. The global rescue hook waits until all
+scanouts are idle. A failed input deactivation is retried independently,
+even without a holder. A successor can use other devices immediately.
+The affected input resumes after deactivation, activation and backlog
+discard. At exit the runtime logs `OK_SEAT_BLANK_RETRY` for a scanout or
+`OK_SEAT_INPUT_RETRY` for an input device and continues. A buffer storage
+release error still fails process cleanup.
+
+The seat reports the start of a present and a successful full update to the
+window service. The service can substitute black for an outdated picture.
+On timeout or compositor disconnect the seat asks for a blanking decision,
+clears the current lease's active displays outside the window lock and confirms
+the decision only after all flushes succeed. Each successful watchdog
+blank counts for that display and cover generation. The next pass retries
+outstanding displays even when the holder has closed `/dev/windows`.
 
 Locking (`docs/modules/locking.md`): seat0's state (the lease, dumb buffers,
-present and vblank, the input queues, the revocation record) is big kernel
+present and vblank, the input queues, the revocation records) is big kernel
 lock state. A free ioctl or poll that names a display, input or seat node
 bails out to the lock (the route, and `begin_poll` before any side effect);
 read and file mmap of these nodes bail out as for any provider without
@@ -99,19 +155,21 @@ never races a reader on another CPU: every reader of the lease and the queues
 holds the same lock. Devices attach only through the module loader
 (`acquire_device`, `check_bkl("module.*")`).
 
-The poll audit is exact for these waits (spec 4.10): the service pass is the
-only producer of readiness, poll readiness is read at the time of the last
-pass rather than the live clock (so a vblank deadline alone never makes a
-parked poll ready without a wake), and each wake is covered by an owed-wake
-mark from before the commit is visible (under the lock) until
-`wake_waiters` returned.
+The poll audit is exact for these waits (spec 4.10). Timed readiness uses
+the last service pass so a vblank deadline alone never makes a parked poll
+ready without a wake. Each wake is covered by an owed-wake mark under the
+kernel lock until `wake_waiters` returns.
 
 Rescue chord: Ctrl+Alt+Backspace on any seat input device, seen by the
 service pass even when the holder never reads, revokes the lease: scanouts
-and input devices are deactivated (ramfb and the lent i8042 go back to the
-rescue console), the console prints
+start retirement, input devices deactivate and the console prints
 `OK_SEAT_REVOKE scope=hardware reason=rescue-chord pid=P rescue_input=returned|lent`,
-and the former holder's next display read returns `LEASE_REVOKED`.
+and the former holder's next display read returns `LEASE_REVOKED`. Each
+process has at most one pending notification per display. Repeated revocations
+of that process coalesce at the latest timestamp. Reading consumes only that
+display's notification and wakes its channel before copying to user memory.
+An error-only poll can then see `POLLERR` even if that copy faults.
+Process retirement drops any notifications that remain.
 
 Software vblank: sequence N of a display starts at N * 10^12 / refresh_mhz ns
 of `CLOCK_MONOTONIC`. Neither ramfb nor 2D virtio-gpu has a vblank; the
@@ -130,16 +188,19 @@ console on fw_cfg boards, VGA text on the PC without ramfb) and its own
 keyboard paths (PS/2 on the PC, the first Virtio keyboard and mouse of the
 Arm, RISC-V and LoongArch virt boards). A display module that shares the
 rescue console's device, ramfb, points the firmware at its own framebuffer
-on `activate`; when the lease ends `ok_platform_display_reclaim` points it
-back. Driver modules take only devices nobody has claimed (a Virtio device
-whose status is nonzero belongs to the kernel rescue console).
+on `activate`. Once all scanouts are idle `ok_platform_display_reclaim`
+points it back. Driver modules take only devices nobody has claimed (a Virtio
+device whose status is nonzero belongs to the kernel rescue console).
 
 ## Evidence
 
 - Model (scope=model): `scripts/test_display_seat.py` (fake devices and
   pages; lease, buffers, present across pages, vblank, input queues and
   drops, retirement, device nodes) and `scripts/test_display_input_uapi.py`
-  (LP64/ILP32 layouts).
+  (LP64/ILP32 layouts). `scripts/test_module_files.py` drives native
+  process cleanup with failed flush and deactivation, checks that
+  retries leave CPU 0 idle, passes a stale step time to housekeeping and
+  parks an error-only poll across a faulting revocation read.
 - QEMU guests (scope=hardware, emulated devices): ObfuscationOS
   `scripts/test_display_input.py` runs `seatprobe` through the OS driver
   modules and checks QMP screendumps and QMP key input; per-profile device

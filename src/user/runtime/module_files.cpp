@@ -191,6 +191,17 @@ i64 restart_module_call(Kernel& kernel, sched::ProcessControlBlock& process, i32
 
 constinit ModuleMappings module_mappings{};
 
+void* RuntimeMappingBackend::allocate_page()
+{
+    auto run = page_pool.allocate_object_run(1, hw::page_size, false);
+    return run ? reinterpret_cast<void*>(run.value()) : nullptr;
+}
+
+void RuntimeMappingBackend::release_page(void* page)
+{
+    static_cast<void>(page_pool.release_object_run(reinterpret_cast<uptr>(page), 1));
+}
+
 uptr RuntimeMappingBackend::clear(const void* owner, uptr address, usize pages)
 {
     const auto& resources = *static_cast<const sched::ProcessResources*>(owner);
@@ -257,6 +268,20 @@ enum class PageFault : u8
     not_permitted,
 };
 
+// Finish outside both mm holds, including on a refusal or retry.
+struct FaultPin
+{
+    const user::ModuleFaultTicket& ticket;
+
+    ~FaultPin()
+    {
+        if (auto status = module_mappings.finish(ticket); !status)
+        {
+            runtime_failure = status;
+        }
+    }
+};
+
 // One page of a module file mapping: prepare under mm, the module's fault
 // with no lock, commit under mm; a commit that finds the area changed or
 // zapped asks again. `present` when the page already had a translation.
@@ -279,14 +304,14 @@ PageFault module_page_fault(sched::ProcessResources& resources, uptr address)
             }
             present = hw::user_range(resources.native_space, ticket->address, 1, false);
         }
+        // A fault's waits stay uninterruptible, even under a read's record.
+        const ModuleCallScope masked{nullptr, nullptr};
+        const FaultPin pin{*ticket};
         if (present || !ticket->flags)
         {
-            static_cast<void>(fs::kernel_module_files.put(ticket->file));
             return present ? PageFault::present : PageFault::not_permitted;
         }
         ModuleFault answer{};
-        // A fault's waits stay uninterruptible, even under a read's record.
-        const ModuleCallScope masked{nullptr, nullptr};
         const i64 status = ticket->file->operations->fault(*ticket->file, ticket->object, ticket->page, answer);
         auto committed = user::ModuleCommit::failed;
         if (status >= 0 && module_page_frame(answer.frame))
@@ -308,7 +333,6 @@ PageFault module_page_fault(sched::ProcessResources& resources, uptr address)
                 }
             }
         }
-        static_cast<void>(fs::kernel_module_files.put(ticket->file));
         if (committed == user::ModuleCommit::installed)
         {
             return PageFault::installed;
@@ -636,7 +660,10 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
         file.value(),
         mapping.object,
         mapping.first_page,
-        flags
+        flags,
+        mapping.read_only,
+        call.euid,
+        mapping.greeter
     );
     if (!placed)
     {

@@ -36,6 +36,8 @@ namespace mock
 {
 alignas(16) std::array<std::byte, 4096> memory{};
 u64 now = 3000000042;
+bool fail_copy{};
+sched::AddressSpaceGate* fork_parent{};
 } // namespace mock
 
 namespace ok::arch
@@ -80,6 +82,10 @@ Status initialize()
 
 Result<AddressSpace> create_space(MappingView)
 {
+    if (mock::fork_parent)
+    {
+        return AddressSpace{1, 0, 1};
+    }
     return Status::unsupported();
 }
 
@@ -90,6 +96,11 @@ Status update_space(const AddressSpace&, MappingView, MappingView)
 
 Status destroy_space(AddressSpace& space)
 {
+    if (mock::fork_parent)
+    {
+        CHECK(!mock::fork_parent->owned_by_current_cpu());
+        mock::fork_parent = nullptr;
+    }
     space = {};
     return Status::success();
 }
@@ -153,7 +164,7 @@ Status copy_from_user(const AddressSpace& space, void* out, uptr address, usize 
 
 Status copy_to_user(const AddressSpace& space, uptr address, const void* in, usize size)
 {
-    if (!user_range(space, address, size, true))
+    if (mock::fail_copy || !user_range(space, address, size, true))
     {
         return Status::fault();
     }
@@ -263,6 +274,99 @@ struct Anonymous final : ModuleFileOperations
         return module_poll_in;
     }
 } anonymous;
+
+void check_failed_fork(Kernel& kernel, sched::ProcessControlBlock& process)
+{
+    auto& parent = process.resources();
+    CHECK(native::allocate(parent.native_pages, hw::user_begin, hw::page_read));
+    Anonymous operations;
+    auto file = fs::kernel_module_files.create_anonymous(0, operations, nullptr, OK_O_RDWR, "fork");
+    CHECK(file);
+    auto& mappings = native::module_mappings;
+    const usize before = native::page_pool.object_count();
+    const auto saved = process.credentials();
+    process.set_credentials(user::default_user_credentials());
+    const u32 uid = process.credentials().euid;
+    constexpr usize count = user::module_mapping_owner_limit;
+    for (usize i = 0; i < count; ++i)
+    {
+        CHECK(!i || mappings.backend().reference(file.value()));
+        CHECK(
+            native::native_mmap_module(
+                parent,
+                hw::user_begin + (i + 1) * hw::page_size,
+                hw::page_size,
+                false,
+                file.value(),
+                nullptr,
+                i,
+                hw::page_read,
+                false,
+                uid
+            )
+        );
+    }
+    static sched::ProcessResources peers[user::module_mapping_capacity / count - 1];
+    const auto refused = [&]
+    {
+        mock::fork_parent = &parent.mm;
+        bool complete = true;
+        CHECK(native::fork_process(kernel, process.pid(), &process, process.leader().tid, complete) == -12);
+        CHECK(!mock::fork_parent && native::runtime_status() && mappings.areas_of(&parent) == count);
+    };
+    for (auto& peer : peers)
+    {
+        const u32 owner = &peer == peers ? uid : 0;
+        CHECK(mappings.drain([&](auto& pending, usize& at)
+                             { return mappings.copy(&parent, &peer, pending, at, owner); }));
+        if (&peer == peers)
+        {
+            // Only this user is full. The real fork path must charge its child.
+            refused();
+        }
+    }
+    CHECK(native::page_pool.object_count() == before + user::module_mapping_capacity / user::module_mapping_chunk);
+    process.set_credentials(user::root_credentials());
+    refused();
+    process.set_credentials(saved);
+
+    // The reserve follows the node's grant, even for MAP_FIXED.
+    static sched::ProcessResources view;
+    ModuleFile window{&operations, nullptr, nullptr, fs::window_major, fs::window_minor, 0, 0};
+    const auto place = [&](ModuleFile* source, bool read_only, bool fixed, bool greeter = false)
+    {
+        return native::native_mmap_module(
+            view,
+            hw::user_begin + hw::page_size,
+            hw::page_size,
+            fixed,
+            source,
+            nullptr,
+            0,
+            hw::page_read,
+            read_only,
+            uid,
+            greeter
+        );
+    };
+    CHECK(!place(file.value(), true, false) && !place(&window, false, true));
+    for (bool fixed : {false, true})
+    {
+        CHECK(!place(file.value(), false, fixed, true));
+        CHECK(place(&window, false, fixed, true));
+        CHECK(!mappings.detach(&view) && mappings.areas_of(&view) == 0);
+        CHECK(place(&window, true, fixed));
+        // The synthetic node has no file table reference to put.
+        CHECK(!mappings.detach(&view) && mappings.areas_of(&view) == 0);
+    }
+    for (auto& peer : peers)
+    {
+        CHECK(mappings.detach(&peer));
+    }
+    CHECK(mappings.detach(&parent) && operations.releases == 1);
+    CHECK(native::page_pool.object_count() == before);
+    native::release(parent.native_space, parent.native_pages);
+}
 
 u32 token_storage = anon_token;
 
@@ -381,6 +485,172 @@ struct Device final : ModuleFileOperations
     }
 } device;
 
+// A failed exit flush belongs to seat housekeeping, even with no lease left.
+struct ExitScreen final : display::ScanoutDevice
+{
+    u32 pixel{};
+    bool fail{};
+    bool busy{};
+    usize deactivations{};
+    usize flushes{};
+
+    display::ScanoutMode mode() const override
+    {
+        return {1, 1, 4};
+    }
+
+    u32* framebuffer() override
+    {
+        return &pixel;
+    }
+
+    Status activate() override
+    {
+        return {};
+    }
+
+    Status deactivate() override
+    {
+        ++deactivations;
+        return busy ? Status::io_error("command pending") : Status::success();
+    }
+
+    Status flush(u32, u32, u32, u32) override
+    {
+        ++flushes;
+        return fail ? Status::io_error("exit flush") : Status::success();
+    }
+};
+
+struct TestKeyboard final : display::InputDevice
+{
+    bool pending{};
+
+    u32 capabilities() const override
+    {
+        return 1U << OK_INPUT_TYPE_KEY;
+    }
+
+    usize poll(std::span<display::InputRecord> events) override
+    {
+        if (!pending)
+        {
+            return 0;
+        }
+        pending = false;
+        events[0] = {OK_INPUT_TYPE_KEY, 30, OK_INPUT_KEY_PRESSED};
+        return 1;
+    }
+};
+
+void display_exit(Kernel& kernel)
+{
+    auto created = kernel.scheduler().create_user_process(
+        "display-exit",
+        kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
+    );
+    CHECK(created);
+    const auto owner = created.value();
+    static ExitScreen screen;
+    auto& seat = display::seat();
+    static TestKeyboard keyboard;
+    CHECK(seat.add_scanout(screen, "test") && seat.add_input(keyboard, "test"));
+    CHECK(kernel.posix().activate(owner));
+    auto& process = *kernel.scheduler().find(owner);
+    const auto control = kernel.posix().open("/dev/seat0", posix::o_RDWR);
+    CHECK(control);
+    const auto lease = [&](uptr command)
+    {
+        put(0, ok_seat_lease{sizeof(ok_seat_lease), OK_SEAT_UAPI_VERSION, 0, 0, 0});
+        i64 result{};
+        bool complete = true;
+        CHECK(
+            native::display_ioctl(
+                kernel,
+                process,
+                {static_cast<uptr>(control.value()), command, ua(0)},
+                complete,
+                result
+            )
+        );
+        CHECK(complete && !result);
+    };
+    lease(OK_SEAT_IOC_ACQUIRE);
+    CHECK(native::display_service_due());
+    lease(OK_SEAT_IOC_RELEASE);
+    CHECK(!native::display_service_due());
+    lease(OK_SEAT_IOC_ACQUIRE);
+    native::runtime_kernel = &kernel;
+    native::started = true;
+    // The step sampled its deadline clock before another CPU read input.
+    const auto deadline_sample = mock::now;
+    ok_input_event key{};
+    ++mock::now;
+    keyboard.pending = true;
+    CHECK(seat.read_input(owner, 0, mock::now, {&key, 1}) && key.timestamp_ns == mock::now);
+    ++mock::now;
+    keyboard.pending = true;
+    {
+        native::StepLock lock;
+        CHECK(native::housekeeping(kernel, lock, 0, deadline_sample));
+    }
+    CHECK(seat.read_input(owner, 0, mock::now, {&key, 1}) && key.timestamp_ns == mock::now);
+    const auto fd = kernel.posix().open("/dev/display0", posix::o_RDWR);
+    CHECK(fd);
+    const auto id = kernel.scheduler().find(owner)->fd_table().entry(fd.value())->description;
+    CHECK(seat.revoke(mock::now) == owner && seat.take_revocation() == owner);
+    const auto alive = [](display::SeatPid) { return true; };
+    CHECK(seat.acquire(owner + 1, alive));
+    u16 ready{};
+    CHECK(native::display_poll_events(kernel, owner, id, OK_POLLIN, ready) && ready == OK_POLLIN);
+    // A sibling consumes the revocation, then faults on the user copy.
+    const ok_pollfd poll{fd.value(), 0, 0};
+    bool complete = true;
+    CHECK(native::begin_poll(kernel, owner, {ua(0), {&poll, 1}}, complete) == 0 && !complete);
+    CHECK(process.state() == sched::ProcessState::blocked);
+    mock::fail_copy = true;
+    complete = true;
+    i64 result{};
+    CHECK(
+        native::display_read(
+            kernel,
+            process,
+            {static_cast<uptr>(fd.value()), ua(0), sizeof(ok_display_event)},
+            complete,
+            result
+        )
+    );
+    mock::fail_copy = false;
+    CHECK(complete && result == -OK_EFAULT && process.state() != sched::ProcessState::blocked);
+    native::cancel_poll(kernel, owner);
+    CHECK(native::display_poll_events(kernel, owner, id, OK_POLLIN, ready) && ready == OK_POLLERR);
+    CHECK(seat.release(owner + 1) && seat.acquire(owner, alive));
+    auto buffer = seat.reserve_buffer(owner, 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0);
+    CHECK(buffer);
+    auto storage = native::allocate_storage(buffer.value()->length, 0, 0);
+    CHECK(storage && seat.commit_buffer(*buffer.value(), storage.value()));
+    CHECK(seat.present(owner, 0, buffer.value()->handle, 0, mock::now, native::storage_page));
+    screen.fail = screen.busy = true;
+    native::release_process(kernel, owner);
+    CHECK(native::runtime_failure && !seat.holder() && !seat.buffer_count());
+    CHECK(kernel.scheduler().exit_process(owner, 0));
+    CHECK(kernel.scheduler().enter_idle(0) == sched::SchedulerState::IdleCheck::halt && native::idle());
+    CHECK(native::display_service_due() && native::display_service(kernel, mock::now));
+    CHECK(!screen.deactivations && seat.active(0));
+    screen.fail = false;
+    CHECK(native::display_service(kernel, mock::now) && screen.deactivations == 1 && seat.active(0));
+    const auto flushed = screen.flushes;
+    CHECK(native::display_service(kernel, mock::now) && native::runtime_failure);
+    screen.busy = false;
+    CHECK(!native::display_service(kernel, mock::now) && !seat.retirement_pending());
+    CHECK(!seat.active(0) && screen.deactivations == 3 && screen.flushes == flushed);
+    CHECK(native::idle());
+    kernel.scheduler().leave_idle(0);
+    native::started = false;
+    native::runtime_kernel = nullptr;
+    std::puts("PASS hosted display exit with deferred blank and deactivation");
+}
+
 constexpr i64 at_fdcwd = -100;
 constexpr u64 o_rdwr = 2, o_nonblock = 0x800, o_cloexec = 0x80000;
 } // namespace
@@ -404,6 +674,8 @@ int main()
     process->resources().personality = sched::UserPersonality::linux;
     CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
     CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
+    CHECK(native::entry_stacks.activate(native::entry_stack_arena));
+    check_failed_fork(kernel, *process);
     auto& table = fs::kernel_module_files;
 
     // Row 12: regions and nodes.
@@ -687,4 +959,5 @@ int main()
     std::puts(
         "PASS hosted module file lifetime: busy region and unload, exit releases each file once, nodes withdrawn"
     );
+    display_exit(kernel);
 }

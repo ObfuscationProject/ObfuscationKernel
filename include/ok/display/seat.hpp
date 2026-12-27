@@ -13,10 +13,12 @@
 
 #include "ok/core/fixed.hpp"
 #include "ok/display/device.hpp"
+#include "ok/sched/task_table.hpp"
 #include "ok/uapi/display.h"
 #include "ok/uapi/input.h"
 
 #include <array>
+#include <atomic>
 #include <span>
 #include <string_view>
 
@@ -24,6 +26,7 @@ namespace ok::display
 {
 
 inline constexpr usize max_scanouts = OK_DISPLAY_MAX_DEVICES;
+static_assert(max_scanouts <= 32);
 inline constexpr usize max_inputs = OK_INPUT_MAX_DEVICES;
 inline constexpr usize max_buffers = OK_DISPLAY_MAX_BUFFERS;
 // One service pass (drain) pulls at most input_drain_rounds batches of
@@ -54,6 +57,33 @@ inline constexpr u16 chord_left_ctrl = 29, chord_right_ctrl = 97, chord_left_alt
                      chord_key = 14;
 
 using SeatPid = u64;
+
+// Takes the seat's input instead of the lease holder's reads of /dev/input: the
+// window service (docs/modules/window-service.md). Called under the kernel lock.
+class InputTaker
+{
+public:
+    // Queried at delivery, since CONNECT need not wait for a seat pass.
+    virtual bool takes() = 0;
+    // Each bit names a scanout still awaiting its retirement blank.
+    virtual void seat_lost(u32 pending, bool blanked) = 0;
+    virtual void retirement_blanked(u32 displays) = 0;
+    virtual void input_lost(u32 device, u64 now_ns) = 0;
+    // The absolute x and y ranges are empty for a device without them.
+    // False leaves this batch in the raw queue.
+    virtual bool input(u32 device, std::span<const ok_input_event> events, const std::array<InputAxis, 2>& axes) = 0;
+    // Collect wakes once for all accepted records, including losses.
+    virtual void finish_input() = 0;
+    // Confirm a decision only once all the screens are black.
+    virtual u64 blanks(u64 now_ns) = 0;
+    virtual void blanked(u64 generation, bool performed) = 0;
+    // False substitutes black. Report only a successful full-screen update.
+    virtual bool begin_present(u32 display) = 0;
+    virtual void presented(u32 display) = 0;
+
+protected:
+    ~InputTaker() = default;
+};
 
 // What the runtime keeps per buffer to reach its pages; opaque here.
 struct BufferStorage
@@ -113,7 +143,6 @@ public:
                 {
                     slot.mode.refresh_mhz = default_refresh_mhz;
                 }
-                slot.active = false;
                 slot.pending_count = 0;
                 slot.event_head = slot.event_count = 0;
                 slot.presents = 0;
@@ -207,21 +236,23 @@ public:
             static_cast<void>(end_lease());
         }
         holder_ = pid;
+        recent_holder_.store(static_cast<uptr>(pid), std::memory_order_relaxed);
         ++generation_;
-        revoked_pid_ = 0;
-        revoked_events_ = {};
         // Input that arrived while nobody held the lease belongs to nobody.
-        for (auto& slot : inputs_)
+        for (u32 i = 0; i < max_inputs; ++i)
         {
+            auto& slot = inputs_[i];
             if (slot.device)
             {
-                static_cast<void>(slot.device->activate());
-                std::array<InputRecord, 16> scratch{};
-                for (usize round = 0; round < 64 && slot.device->poll(scratch) == scratch.size(); ++round)
-                {
-                }
                 slot.head = slot.count = 0;
                 slot.modifiers = 0;
+                slot.loss_pending = false;
+                slot.discarding = true;
+                if (!slot.deactivating)
+                {
+                    static_cast<void>(slot.device->activate());
+                    static_cast<void>(drain(i, 0, 64));
+                }
             }
         }
         for (auto& slot : scanouts_)
@@ -232,15 +263,16 @@ public:
         return generation_;
     }
 
-    // Ends the holder's lease and deactivates every scanout it activated.
-    // Returns the first deactivate failure; the lease is released either way.
+    // Ends the holder's lease and starts retiring its active scanouts.
+    // A blank or deactivate failure is reported after releasing the lease.
     Status release(SeatPid pid)
     {
         if (!pid || holder_ != pid)
         {
             return Status::denied("caller does not hold the seat lease");
         }
-        return end_lease();
+        const auto [scanout, input] = end_lease();
+        return scanout ? input : scanout;
     }
 
     [[nodiscard]] bool holds(SeatPid pid) const
@@ -262,9 +294,20 @@ public:
     // kernel glue then lets its rescue console reclaim the displays.
     [[nodiscard]] bool take_reclaim()
     {
-        const bool value = reclaim_;
+        if (!reclaim_)
+        {
+            return false;
+        }
+        // The platform reclaim hook is global. Never switch out a successor.
+        for (const auto& slot : scanouts_)
+        {
+            if (slot.state != ScanoutState::idle)
+            {
+                return false;
+            }
+        }
         reclaim_ = false;
-        return value;
+        return true;
     }
 
     // The kernel takes the lease back (the rescue chord). The former holder
@@ -278,19 +321,32 @@ public:
             return 0;
         }
         static_cast<void>(end_lease());
-        revoked_pid_ = pid;
-        revoked_at_ = now_ns;
         revocation_ = pid;
-        for (u32 index = 0; index < max_scanouts; ++index)
+        // At most one record per process, returned on retirement or last read.
+        auto* record = revocation_for(pid);
+        if (!record)
         {
-            revoked_events_[index] = scanouts_[index].device != nullptr;
+            record = revocation_for(0);
+        }
+        const auto count = scanout_count();
+        if (record && count)
+        {
+            // Attachment numbers are contiguous and slots are never detached.
+            *record = {pid, now_ns, static_cast<u32>((u64{1} << count) - 1)};
         }
         return pid;
     }
 
-    [[nodiscard]] SeatPid revoked() const
+    [[nodiscard]] bool revocation_pending(SeatPid pid, u32 display) const
     {
-        return revoked_pid_;
+        for (const auto& record : revocations_)
+        {
+            if (record.pid == pid && display < max_scanouts && (record.pending & (1U << display)))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     // The pid a revocation took the lease from since the last call, or 0.
@@ -308,18 +364,95 @@ public:
     // the chord revoked the lease from, or 0.
     SeatPid service(u64 now_ns)
     {
-        if (!holder_)
+        u32 blanked = 0;
+        for (u32 i = 0; i < max_scanouts; ++i)
         {
-            return 0;
+            if (scanouts_[i].retiring())
+            {
+                static_cast<void>(retire_scanout(i, blanked));
+            }
         }
-        for (auto& slot : inputs_)
+        if (taker_ && blanked)
         {
-            if (slot.device && drain(slot, now_ns))
+            taker_->retirement_blanked(blanked);
+        }
+        if (const u64 generation = taker_ ? taker_->blanks(now_ns) : 0)
+        {
+            bool success = true;
+            bool performed = false;
+            for (auto& slot : scanouts_)
+            {
+                if (slot.state != ScanoutState::active)
+                {
+                    continue;
+                }
+                if (slot.blank_generation != generation)
+                {
+                    if (!blank(slot))
+                    {
+                        success = false;
+                        continue;
+                    }
+                    slot.blank_generation = generation;
+                }
+                performed = true;
+            }
+            if (success)
+            {
+                taker_->blanked(generation, performed);
+            }
+        }
+        for (u32 index = 0; index < max_inputs; ++index)
+        {
+            auto& slot = inputs_[index];
+            if (slot.deactivating && slot.device->deactivate())
+            {
+                slot.deactivating = false;
+                if (holder_)
+                {
+                    static_cast<void>(slot.device->activate());
+                }
+            }
+            if (holder_ && slot.device && drain(index, now_ns))
             {
                 return revoke(now_ns);
             }
         }
+        if (holder_)
+        {
+            hand_over();
+        }
         return 0;
+    }
+
+    [[nodiscard]] bool retirement_pending() const
+    {
+        for (const auto& slot : scanouts_)
+        {
+            if (slot.retiring())
+            {
+                return true;
+            }
+        }
+        for (const auto& slot : inputs_)
+        {
+            if (slot.deactivating)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void set_input_taker(InputTaker& taker)
+    {
+        taker_ = &taker;
+    }
+
+    // The holder for a caller without the kernel lock: may be a moment old.
+    [[nodiscard]] SeatPid recent_holder() const
+    {
+        return recent_holder_.load(std::memory_order_relaxed);
     }
 
     // Readiness for poll and for blocked reads; a caller without the lease is
@@ -330,7 +463,7 @@ public:
         {
             return true;
         }
-        if (!holds(pid))
+        if (!holds(pid) || revocation_pending(pid, display))
         {
             return true;
         }
@@ -355,7 +488,7 @@ public:
         {
             return true;
         }
-        return inputs_[index].count != 0;
+        return inputs_[index].count && !(taker_ && taker_->takes());
     }
 
     // The earliest instant a blocked display read becomes ready, or 0.
@@ -380,13 +513,31 @@ public:
 
     // Process exit: the lease ends and every buffer the process owned is
     // destroyed; `release_storage(const BufferStorage &)` frees each one.
+    // Device errors belong to the seat. Only storage errors stop cleanup.
     template <typename Release>
-    Status retire(SeatPid pid, Release&& release_storage)
+    Status retire(
+        SeatPid pid,
+        Release&& release_storage,
+        Status* scanout_error = nullptr,
+        Status* input_error = nullptr
+    )
     {
         Status result{};
+        if (auto* record = revocation_for(pid))
+        {
+            *record = {};
+        }
         if (pid && holder_ == pid)
         {
-            result = end_lease();
+            const auto [scanout, input] = end_lease();
+            if (scanout_error)
+            {
+                *scanout_error = scanout;
+            }
+            if (input_error)
+            {
+                *input_error = input;
+            }
         }
         for (auto& buffer : buffers_)
         {
@@ -593,13 +744,27 @@ public:
         }
         const auto& buffer = *owned.value();
         auto& slot = scanouts_[display];
-        if (!slot.active)
+        if (slot.retiring())
         {
+            return Status::would_block("display still retiring");
+        }
+        if ((flags & OK_DISPLAY_PRESENT_EVENT) && slot.pending_count == slot.pending.size())
+        {
+            return Status::would_block("too many unread flip events");
+        }
+        if (slot.state == ScanoutState::idle)
+        {
+            // Push black into retained host resources before attaching them.
+            if (auto status = blank(slot); !status)
+            {
+                return status;
+            }
             if (auto status = slot.device->activate(); !status)
             {
                 return status;
             }
-            slot.active = true;
+            slot.state = ScanoutState::active;
+            slot.blank_generation = 0;
         }
         auto* target = reinterpret_cast<std::byte*>(slot.device->framebuffer());
         if (!target)
@@ -608,7 +773,8 @@ public:
         }
         const u32 rows = buffer.height < slot.mode.height ? buffer.height : slot.mode.height;
         const u32 row_bytes = (buffer.width < slot.mode.width ? buffer.width : slot.mode.width) * 4u;
-        for (u32 row = 0; row < rows; ++row)
+        const bool outdated = taker_ && !taker_->begin_present(display);
+        for (u32 row = 0; row < rows && !outdated; ++row)
         {
             usize source = usize{row} * buffer.pitch;
             usize copied = 0;
@@ -634,19 +800,20 @@ public:
                 source += chunk;
             }
         }
-        if (auto status = slot.device->flush(0, 0, row_bytes / 4u, rows); !status)
+        const auto flushed = outdated ? blank(slot) : slot.device->flush(0, 0, row_bytes / 4u, rows);
+        if (!flushed)
         {
-            return status;
+            return flushed;
+        }
+        if (taker_ && !outdated && rows == slot.mode.height && row_bytes == slot.mode.width * 4u)
+        {
+            taker_->presented(display);
         }
         ++slot.presents;
         PresentResult result{.sequence = sequence_at(display, now_ns) + 1, .deadline_ns = 0};
         result.deadline_ns = deadline_of(display, result.sequence);
         if (flags & OK_DISPLAY_PRESENT_EVENT)
         {
-            if (slot.pending_count == slot.pending.size())
-            {
-                return Status::would_block("too many unread flip events");
-            }
             slot.pending[slot.pending_count++] = {result.sequence, handle};
         }
         return result;
@@ -659,7 +826,7 @@ public:
 
     [[nodiscard]] bool active(u32 display) const
     {
-        return has_scanout(display) && scanouts_[display].active;
+        return has_scanout(display) && scanouts_[display].state != ScanoutState::idle;
     }
 
     // --- Display events ----------------------------------------------------
@@ -669,10 +836,14 @@ public:
         {
             return Status::no_device("display has no attached device");
         }
-        if (pid && pid == revoked_pid_ && revoked_events_[display] && !out.empty())
+        if (auto* record = revocation_for(pid); record && (record->pending & (1U << display)) && !out.empty())
         {
-            revoked_events_[display] = false;
-            out[0] = {sizeof(ok_display_event), OK_DISPLAY_EVENT_LEASE_REVOKED, 0, revoked_at_, 0, 0};
+            out[0] = {sizeof(ok_display_event), OK_DISPLAY_EVENT_LEASE_REVOKED, 0, record->at, 0, 0};
+            record->pending &= ~(1U << display);
+            if (!record->pending)
+            {
+                *record = {};
+            }
             return usize{1};
         }
         if (!holds(pid))
@@ -727,11 +898,12 @@ public:
             return Status::denied("input events require the seat lease");
         }
         auto& slot = inputs_[index];
-        if (drain(slot, now_ns))
+        if (drain(index, now_ns))
         {
             static_cast<void>(revoke(now_ns));
             return Status::denied("the rescue chord revoked the seat lease");
         }
+        hand_over();
         if (!slot.count)
         {
             return Status::would_block("no input event is queued");
@@ -843,6 +1015,10 @@ public:
         {
             return Status::denied("mode setting requires the seat lease");
         }
+        if (slot.retiring())
+        {
+            return Status::would_block("display still retiring");
+        }
         if (mode == slot.device->active_mode())
         {
             return Status::success();
@@ -851,6 +1027,7 @@ public:
         {
             return status;
         }
+        slot.blank_generation = 0; // A mode change may replace the framebuffer.
         const auto changed = slot.device->mode();
         if (!changed.width || !changed.height || changed.pitch < changed.width * 4u || !slot.device->framebuffer())
         {
@@ -889,18 +1066,51 @@ private:
         u32 handle{0};
     };
 
+    struct Revocation
+    {
+        SeatPid pid{};
+        u64 at{};
+        u32 pending{};
+    };
+
+    Revocation* revocation_for(SeatPid pid)
+    {
+        for (auto& record : revocations_)
+        {
+            if (record.pid == pid)
+            {
+                return &record;
+            }
+        }
+        return nullptr;
+    }
+
+    enum class ScanoutState : u8
+    {
+        idle,
+        active,
+        blank,
+        deactivate,
+    };
+
     struct ScanoutSlot
     {
         ScanoutDevice* device{nullptr};
         FixedString<OK_DISPLAY_NAME_CAPACITY> name{};
         ScanoutMode mode{};
-        bool active{false};
+        ScanoutState state{};
+        u64 blank_generation{};
         u64 presents{0};
         std::array<Flip, display_event_capacity> pending{};
         usize pending_count{0};
         std::array<ok_display_event, display_event_capacity> events{};
         usize event_head{0};
         usize event_count{0};
+
+        bool retiring() const
+        {
+            return state == ScanoutState::blank || state == ScanoutState::deactivate;
+        }
     };
 
     struct InputSlot
@@ -912,6 +1122,10 @@ private:
         usize count{0};
         u32 dropped{0};
         u64 delivered{0};
+        u64 lost_at{};
+        bool loss_pending{};
+        bool discarding{};
+        bool deactivating{};
         u8 modifiers{0}; // Rescue chord state: 1 Ctrl, 2 Alt.
     };
 
@@ -931,15 +1145,55 @@ private:
         ++slot.event_count;
     }
 
+    static Status blank(ScanoutSlot& slot)
+    {
+        auto* pixels = slot.device->framebuffer();
+        if (!pixels)
+        {
+            return Status::fault("scanout device lost its framebuffer");
+        }
+        for (usize at = 0; at < usize{slot.mode.pitch} / 4 * slot.mode.height; ++at)
+        {
+            pixels[at] = 0;
+        }
+        return slot.device->flush(0, 0, slot.mode.width, slot.mode.height);
+    }
+
     // Returns true when the rescue chord was pressed (its keys are queued like
     // any other; the queue is discarded with the lease).
-    static bool drain(InputSlot& slot, u64 now_ns)
+    bool drain(u32 device, u64 now_ns, usize rounds = input_drain_rounds)
     {
+        auto& slot = inputs_[device];
+        if (slot.deactivating)
+        {
+            return false;
+        }
         bool chord = false;
         std::array<InputRecord, input_drain_batch> records{};
-        for (usize round = 0; round < input_drain_rounds; ++round)
+        for (usize round = 0; round < rounds; ++round)
         {
             const auto polled = slot.device->poll(records);
+            if (slot.device->lost_)
+            {
+                slot.device->lost_ = false;
+                slot.dropped += static_cast<u32>(slot.count);
+                slot.head = slot.count = 0;
+                slot.modifiers = 0;
+                slot.discarding = false;
+                slot.lost_at = now_ns;
+                slot.loss_pending = taker_ && taker_->takes();
+                break;
+            }
+            if (!polled)
+            {
+                slot.discarding = false;
+                break;
+            }
+            // Even a short nonempty poll may leave pre-lease records behind.
+            if (slot.discarding)
+            {
+                continue;
+            }
             const auto count = polled < records.size() ? polled : records.size();
             for (usize index = 0; index < count; ++index)
             {
@@ -979,28 +1233,148 @@ private:
         return chord;
     }
 
-    Status end_lease()
+    // A loss precedes any later records on its device.
+    struct Head
     {
-        Status result{};
-        for (auto& slot : scanouts_)
+        u64 time{~u64{0}};
+        u32 device{max_inputs};
+
+        bool operator<(const Head& other) const
         {
-            if (slot.device && slot.active)
+            return time < other.time || (time == other.time && device < other.device);
+        }
+    };
+
+    void hand_over()
+    {
+        std::array<std::array<InputAxis, 2>, max_inputs> axes{};
+        std::array<bool, max_inputs> queried{};
+        bool delivered = false;
+        while (taker_)
+        {
+            Head first, next;
+            for (u32 i = 0; i < max_inputs; ++i)
             {
-                if (auto status = slot.device->deactivate(); !status && result)
+                const auto& slot = inputs_[i];
+                if (!slot.loss_pending && !slot.count)
                 {
-                    result = status;
+                    continue;
                 }
-                slot.active = false;
-                reclaim_ = true;
+                const Head head{slot.loss_pending ? slot.lost_at : slot.queue[slot.head].timestamp_ns, i};
+                if (head < first)
+                {
+                    next = first;
+                    first = head;
+                }
+                else if (head < next)
+                {
+                    next = head;
+                }
+            }
+            const u32 index = first.device;
+            if (index == max_inputs || (!delivered && !taker_->takes()))
+            {
+                break;
+            }
+            auto& slot = inputs_[index];
+            if (slot.loss_pending)
+            {
+                slot.loss_pending = false;
+                taker_->input_lost(index, first.time);
+                delivered = true;
+                continue;
+            }
+            // Stop only at the ring boundary or when another device wins.
+            usize count = 1;
+            while (count < slot.count && slot.head + count < slot.queue.size()
+                   && Head{slot.queue[slot.head + count].timestamp_ns, index} < next)
+            {
+                ++count;
+            }
+            if (!queried[index])
+            {
+                queried[index] = true;
+                for (u32 code = 0; code < axes[index].size(); ++code)
+                {
+                    if (const auto axis = input_axis(index, code))
+                    {
+                        axes[index][code] = {axis.value().minimum, axis.value().maximum, axis.value().resolution};
+                    }
+                }
+            }
+            if (!taker_->input(index, {slot.queue.data() + slot.head, count}, axes[index]))
+            {
+                break;
+            }
+            delivered = true;
+            slot.head = (slot.head + count) % slot.queue.size();
+            slot.count -= count;
+            slot.delivered += count;
+        }
+        if (delivered)
+        {
+            taker_->finish_input();
+        }
+    }
+
+    Status retire_scanout(u32 index, u32& blanked)
+    {
+        auto& slot = scanouts_[index];
+        if (slot.state == ScanoutState::blank)
+        {
+            // Some devices keep scanning their memory after deactivate.
+            if (auto status = blank(slot); !status)
+            {
+                return status;
+            }
+            blanked |= 1U << index;
+            slot.state = ScanoutState::deactivate;
+        }
+        if (auto status = slot.device->deactivate(); !status)
+        {
+            return status;
+        }
+        slot.state = ScanoutState::idle;
+        reclaim_ = true;
+        return {};
+    }
+
+    struct DeviceErrors
+    {
+        Status scanout{};
+        Status input{};
+    };
+
+    DeviceErrors end_lease()
+    {
+        DeviceErrors result{};
+        u32 blanked = 0;
+        u32 pending = 0;
+        for (u32 i = 0; i < max_scanouts; ++i)
+        {
+            auto& slot = scanouts_[i];
+            if (slot.state == ScanoutState::active)
+            {
+                slot.state = ScanoutState::blank;
+                if (auto status = retire_scanout(i, blanked); !status && result.scanout)
+                {
+                    result.scanout = status;
+                }
+            }
+            if (slot.state == ScanoutState::blank)
+            {
+                pending |= 1U << i;
             }
         }
         for (auto& slot : inputs_)
         {
             if (slot.device)
             {
-                if (auto status = slot.device->deactivate(); !status && result)
+                const auto status = slot.device->deactivate();
+                slot.deactivating = !status;
+                if (!status && result.input)
                 {
-                    result = status;
+                    result.input = status;
                 }
             }
         }
@@ -1010,6 +1384,11 @@ private:
             slot.event_head = slot.event_count = 0;
         }
         holder_ = 0;
+        recent_holder_.store(0, std::memory_order_relaxed);
+        if (taker_)
+        {
+            taker_->seat_lost(pending, blanked != 0);
+        }
         return result;
     }
 
@@ -1017,12 +1396,12 @@ private:
     std::array<InputSlot, max_inputs> inputs_{};
     std::array<BufferRecord, max_buffers> buffers_{};
     SeatPid holder_{0};
+    std::atomic<uptr> recent_holder_{0}; // A word: 32-bit profiles have no wider atomic.
+    InputTaker* taker_{nullptr};
     u64 generation_{0};
     bool reclaim_{false};
-    SeatPid revoked_pid_{0};
     SeatPid revocation_{0};
-    u64 revoked_at_{0};
-    std::array<bool, max_scanouts> revoked_events_{};
+    std::array<Revocation, sched::max_processes> revocations_{};
 };
 
 // The kernel's seat0 (src/driver/display_seat.cpp).

@@ -11,46 +11,66 @@
  *
  *   manager  effective uid 0, one in the system: creates, ends and shows
  *            desktops. Desktops outlive it, for the next manager.
+ *   compositor  the holder of the seat lease, one: says how large the screen
+ *            and its frames are, reads the shown desktop's scene and composes its
+ *            pictures. While it is connected, the seat's input goes to the shown
+ *            desktop's windows and /dev/input delivers nothing. It may leave and
+ *            another come: the windows stay.
  *   program  the uid of the desktop it names: owns windows on that desktop.
  *
- * A window appears with its first OK_WINDOW_IOC_PRESENT. The kernel allocates
+ * An unminimized window appears on its first PRESENT. The kernel allocates
  * its buffers; the program maps one with mmap(MAP_SHARED) at the returned
- * offset, draws, and presents it. From then on the buffer belongs to the
+ * offset, draws, and presents it. Buffer and picture offsets are opaque,
+ * page-aligned byte offsets that fit in 32 bits. Start each mapping exactly
+ * at the returned offset. From presentation the buffer belongs to the
  * service until OK_WINDOW_EVENT_BUFFER_RELEASED names it. A mapping keeps the
  * descriptor's connection, and so its windows, alive until it is unmapped.
  *
  * read() returns whole events: with O_NONBLOCK EAGAIN when none is due,
- * otherwise it blocks. They describe the window's present state, so an unread
- * one is updated in place and none is ever lost.
+ * otherwise it blocks. KEY, BUTTON and FOCUS come in the order they happened,
+ * from a queue of OK_WINDOW_MAX_QUEUED. The others describe the window's present
+ * state and are updated in place until taken. For read() and GET_SCENE the
+ * node checks the destinations first, then takes the events or scene once.
+ * If a thread withdraws a destination during the copy, EFAULT can lose
+ * only that connection's answer. A failed scene copy requests a new scene
+ * without restoring damage. Only a complete, current answer lifts a cover.
+ *
+ * Press serials are local to the desktop. A request that takes the
+ * user's attention needs the serial of the newest one, which only the program
+ * that received it may use. Switching desktops ends that permission.
  *
  * Errors: EPERM a role or uid the caller does not have; ENXIO no such desktop,
- * window or buffer, or the desktop has ended; EBUSY a role that is taken or a
+ * window or buffer, or the connection has ended; EBUSY a role that is taken or a
  * buffer in use; EINVAL a malformed record; ENOSPC a limit below; ENOMEM no
- * memory.
+ * memory; EACCES a writable mapping of a picture by the compositor.
  */
 
 #include <stdint.h>
 
 #define OK_WINDOW_UAPI_VERSION 1
 
-#define OK_WINDOW_MAX_DESKTOPS 9U     /* the greeter's included */
-#define OK_WINDOW_MAX_CONNECTIONS 64U /* programs per desktop */
-#define OK_WINDOW_MAX_WINDOWS 64U     /* per connection */
+#define OK_WINDOW_MAX_DESKTOPS 9U      /* the greeter's included */
+#define OK_WINDOW_MAX_CONNECTIONS 224U /* programs per desktop */
+#define OK_WINDOW_MAX_WINDOWS 64U      /* per connection */
 #define OK_WINDOW_MAX_DESKTOP_WINDOWS 256U
 #define OK_WINDOW_MAX_BUFFERS 3U /* per window */
 #define OK_WINDOW_MAX_DAMAGE 16U
 #define OK_WINDOW_MAX_EDGE 8192U     /* pixels; a buffer is at most 256 MiB */
+#define OK_WINDOW_MAX_QUEUED 256U    /* unread KEY, BUTTON and FOCUS events */
 #define OK_WINDOW_TEXT_CAPACITY 256U /* UTF-8 with its terminating zero */
+#define OK_WINDOW_TYPE_CAPACITY 64U
+#define OK_WINDOW_MAX_CLIPBOARD (1U << 20) /* bytes */
 
 #define OK_WINDOW_ROLE_MANAGER 1U
 #define OK_WINDOW_ROLE_PROGRAM 2U
+#define OK_WINDOW_ROLE_COMPOSITOR 3U
 
 struct ok_window_connect
 {
     uint32_t size;    /* sizeof(struct ok_window_connect) */
     uint32_t version; /* in: OK_WINDOW_UAPI_VERSION */
     uint32_t role;    /* OK_WINDOW_ROLE_* */
-    uint32_t desktop; /* program: the desktop's number; manager: 0 */
+    uint32_t desktop; /* program: the desktop's number; others: 0 */
     uint32_t reserved[4];
 };
 
@@ -85,8 +105,24 @@ struct ok_window_create
 #define OK_WINDOW_SET_APPLICATION 2U
 #define OK_WINDOW_SET_LIMITS 4U
 #define OK_WINDOW_SET_STATE 8U
+#define OK_WINDOW_SET_CURSOR 16U
 
 #define OK_WINDOW_STATE_MINIMIZED 1U
+#define OK_WINDOW_STATE_MAXIMIZED 2U
+
+/* What the pointer looks like. The kernel names the shape, the compositor has the
+ * pictures: a window's own over its content, a resize shape over an edge. */
+#define OK_WINDOW_CURSOR_ARROW 0U
+#define OK_WINDOW_CURSOR_TEXT 1U
+#define OK_WINDOW_CURSOR_HAND 2U
+#define OK_WINDOW_CURSOR_WAIT 3U
+#define OK_WINDOW_CURSOR_CROSS 4U
+#define OK_WINDOW_CURSOR_MOVE 5U
+#define OK_WINDOW_CURSOR_HORIZONTAL 6U   /* the left or right edge */
+#define OK_WINDOW_CURSOR_VERTICAL 7U     /* the top or bottom edge */
+#define OK_WINDOW_CURSOR_DIAGONAL 8U     /* the top left or bottom right corner */
+#define OK_WINDOW_CURSOR_ANTIDIAGONAL 9U /* the others */
+#define OK_WINDOW_CURSOR_HIDDEN 10U
 
 struct ok_window_set
 {
@@ -98,6 +134,8 @@ struct ok_window_set
     uint32_t minimum_height;
     uint32_t maximum_width;
     uint32_t maximum_height;
+    uint32_t cursor; /* OK_WINDOW_CURSOR_* */
+    uint32_t reserved[3];
     char title[OK_WINDOW_TEXT_CAPACITY];
     char application[OK_WINDOW_TEXT_CAPACITY];
 };
@@ -143,19 +181,155 @@ struct ok_window_present
 #define OK_WINDOW_EVENT_BUFFER_RELEASED 3U /* values[0]: the buffer */
 #define OK_WINDOW_EVENT_DISMISSED 4U       /* the user closed a popup: hidden for good, destroy it */
 #define OK_WINDOW_EVENT_DESKTOP_ENDED 5U   /* window 0; every later request is ENXIO */
+#define OK_WINDOW_EVENT_FOCUS 6U           /* values[0]: 1 keys come to this window, 0 no longer */
+#define OK_WINDOW_EVENT_KEY 7U             /* values: evdev code, 1 pressed or 0 released */
+#define OK_WINDOW_EVENT_BUTTON 8U          /* values: evdev code, 1 or 0, x, y in the window */
+#define OK_WINDOW_EVENT_POINTER 9U         /* values: x, y, 1 inside or 0 left */
+#define OK_WINDOW_EVENT_WHEEL 10U          /* values: steps up, steps right, x, y */
+/* Queue overflow cancels grabs and press serials. No key or button is
+ * down again until a fresh press. Window names the focus, or 0. */
+#define OK_WINDOW_EVENT_SYNC_LOST 11U
+#define OK_WINDOW_EVENT_CLIPBOARD 12U /* window 0; there is another item, for the program with the focus */
+
+/* Draw the next picture. A scene with this window's picture was shown
+ * or its turn passed. FRAME does not prove the picture was visible.
+ * A scene replaced with black leaves the request for a later scene. */
+#define OK_WINDOW_EVENT_FRAME 13U
+#define OK_WINDOW_EVENT_SCENE 14U  /* compositor, window 0: GET_SCENE has something new */
+#define OK_WINDOW_EVENT_LOCKED 15U /* manager, window 0; values: the desktop, 1 when the kernel blanked the screen */
+
+#define OK_WINDOW_MODIFIER_SHIFT 1U
+#define OK_WINDOW_MODIFIER_CONTROL 2U
+#define OK_WINDOW_MODIFIER_ALT 4U
+#define OK_WINDOW_MODIFIER_SUPER 8U
+#define OK_WINDOW_MODIFIER_CAPS_LOCK 16U
+#define OK_WINDOW_MODIFIER_NUM_LOCK 32U
+#define OK_WINDOW_MODIFIER_ALT_GR 64U /* the right Alt key */
 
 struct ok_window_event
 {
     uint32_t size; /* sizeof(struct ok_window_event) */
     uint32_t type; /* OK_WINDOW_EVENT_* */
     uint32_t window;
-    uint32_t serial; /* CONFIGURE */
+    uint32_t serial; /* CONFIGURE: its own; KEY, BUTTON, DISMISSED: of the press */
     int32_t values[4];
-    uint32_t reserved[4];
+    uint32_t modifiers;    /* OK_WINDOW_MODIFIER_* at the event, after a KEY */
+    uint32_t milliseconds; /* KEY, BUTTON, POINTER, WHEEL: when, modulo 2^32 */
+    uint32_t reserved[2];
 };
 
-/* ioctl requests in the 'oW' group. END_DESKTOP, SHOW_DESKTOP (0: none),
- * DESTROY_WINDOW and DESTROY_BUFFER take a number by value; the others take a
+/* The compositor's: the screen and what it draws around a toplevel. */
+struct ok_window_screen
+{
+    uint32_t size; /* sizeof(struct ok_window_screen) */
+    uint32_t width;
+    uint32_t height;
+    uint32_t title;  /* height of the title bar */
+    uint32_t button; /* cell width, whole cells from right: close, maximize, minimize */
+    uint32_t border; /* around the title bar and the window */
+    uint32_t grip;   /* how far outside the window the pointer still resizes, >= border */
+    uint32_t reserved;
+};
+
+#define OK_WINDOW_ACTION_ACTIVATE 1U /* on top, with the focus */
+#define OK_WINDOW_ACTION_MOVE 2U     /* the window follows the pointer until the release */
+#define OK_WINDOW_ACTION_RESIZE 3U   /* its edges do */
+
+#define OK_WINDOW_EDGE_LEFT 1U
+#define OK_WINDOW_EDGE_RIGHT 2U
+#define OK_WINDOW_EDGE_TOP 4U
+#define OK_WINDOW_EDGE_BOTTOM 8U
+
+struct ok_window_action
+{
+    uint32_t size; /* sizeof(struct ok_window_action) */
+    uint32_t window;
+    uint32_t action; /* OK_WINDOW_ACTION_* */
+    uint32_t serial; /* of the newest press, received by this connection */
+    uint32_t edges;  /* RESIZE: OK_WINDOW_EDGE_*, not opposite ones */
+    uint32_t reserved[3];
+};
+
+/* The desktop's one clipboard item. SET copies it and needs the newest press, as
+ * an action does; it outlives the program. GET is for the program whose window has
+ * the focus (EPERM otherwise) and copies as much as there is room for.
+ * SET leaves the old item on copy failure. A competing update can cause EBUSY. */
+struct ok_window_clipboard
+{
+    uint32_t size;   /* sizeof(struct ok_window_clipboard) */
+    uint32_t serial; /* SET: of the newest press; GET: 0 */
+    uint32_t length; /* SET: bytes, 0 clears it; GET: the room, out: the item's bytes */
+    uint32_t item;   /* SET: 0; out: the item's number, 0 when there never was one */
+    uint64_t data;   /* the address of the bytes, 0 with length 0 */
+    uint32_t reserved[2];
+    char type[OK_WINDOW_TYPE_CAPACITY]; /* a media type: printable ASCII with a zero; GET: out */
+};
+
+/* One window of the scene that has a picture and is not hidden. */
+#define OK_WINDOW_SCENE_FOCUSED 1U
+
+struct ok_window_scene_window
+{
+    uint32_t window;
+    uint32_t kind;  /* OK_WINDOW_KIND_*: a toplevel has a frame around it */
+    uint32_t state; /* OK_WINDOW_STATE_* */
+    uint32_t flags; /* OK_WINDOW_SCENE_* */
+    int32_t x;      /* of the picture on the screen; the frame is outside it */
+    int32_t y;
+    uint32_t width; /* of the picture */
+    uint32_t height;
+    uint32_t format; /* OK_WINDOW_FORMAT_* */
+    uint32_t pitch;
+    uint32_t picture; /* its number, not used for another as long as it is mapped */
+    uint32_t title;   /* another number whenever the title changed */
+    uint64_t length;  /* to map it, read only, at `offset` of this descriptor */
+    uint64_t offset;
+    uint32_t damage_count; /* what changed in the picture since the scene before; 0: nothing */
+    uint32_t reserved[3];
+    struct ok_window_rectangle damage[OK_WINDOW_MAX_DAMAGE];
+};
+
+/* The compositor's view of the shown desktop, bottom to top. The pictures of a
+ * scene stay as they are until its FRAME_DONE or the next GET_SCENE: their
+ * programs get them back only then. Both the array and the header must
+ * pass the initial write checks. A later copy fault loses the answer.
+ * On lease loss existing read-only picture mappings, including forked
+ * copies, read as zero. Scene and frame requests then return ENXIO. */
+struct ok_window_scene
+{
+    uint32_t size;     /* sizeof(struct ok_window_scene) */
+    uint32_t capacity; /* the room at `windows`; ENOSPC and nothing taken when it is too small */
+    uint64_t windows;  /* the address of struct ok_window_scene_window[capacity] */
+    uint32_t serial;   /* out: the scene's */
+    uint32_t desktop;  /* out: 0 when none is shown */
+    uint32_t count;    /* out */
+    uint32_t cursor;   /* out: OK_WINDOW_CURSOR_* */
+    int32_t pointer_x; /* out */
+    int32_t pointer_y;
+    uint32_t reserved[2];
+};
+
+/* The newest scene was shown or its turn passed. */
+struct ok_window_frame
+{
+    uint32_t size;         /* sizeof(struct ok_window_frame) */
+    uint32_t serial;       /* of the scene */
+    uint32_t milliseconds; /* completion time on the clock of the display events */
+    uint32_t reserved;
+};
+
+/* The compositor's: the title of a window of the shown desktop. */
+struct ok_window_title
+{
+    uint32_t size; /* sizeof(struct ok_window_title) */
+    uint32_t window;
+    uint32_t serial; /* out: as `title` of the scene */
+    uint32_t reserved;
+    char title[OK_WINDOW_TEXT_CAPACITY]; /* out */
+};
+
+/* ioctl requests in the 'oW' group. END_DESKTOP, SHOW_DESKTOP (0: none), LOCK
+ * and UNLOCK (a desktop), DESTROY_WINDOW and DESTROY_BUFFER take a number by value; the others take a
  * pointer to the record. */
 #define OK_WINDOW_IOC_CONNECT 0x6f570001U
 #define OK_WINDOW_IOC_CREATE_DESKTOP 0x6f570002U
@@ -167,5 +341,19 @@ struct ok_window_event
 #define OK_WINDOW_IOC_CREATE_BUFFER 0x6f570008U
 #define OK_WINDOW_IOC_DESTROY_BUFFER 0x6f570009U
 #define OK_WINDOW_IOC_PRESENT 0x6f57000aU
+#define OK_WINDOW_IOC_ACT 0x6f57000bU
+#define OK_WINDOW_IOC_SET_SCREEN 0x6f57000cU
+/* Manager. LOCK hides the desktop at once and shows the greeter's (ENXIO without
+ * one); it cannot be shown again before UNLOCK, which does not show it. The LOCKED
+ * event follows once its last picture has left every display. One second
+ * after the first pending LOCK, or on compositor loss, the kernel requests
+ * black and retries failed flushes. A blank requests a fresh scene. */
+#define OK_WINDOW_IOC_LOCK 0x6f57000dU
+#define OK_WINDOW_IOC_UNLOCK 0x6f57000eU
+#define OK_WINDOW_IOC_SET_CLIPBOARD 0x6f57000fU
+#define OK_WINDOW_IOC_GET_CLIPBOARD 0x6f570010U
+#define OK_WINDOW_IOC_GET_SCENE 0x6f570011U
+#define OK_WINDOW_IOC_FRAME_DONE 0x6f570012U
+#define OK_WINDOW_IOC_GET_TITLE 0x6f570013U
 
 #endif

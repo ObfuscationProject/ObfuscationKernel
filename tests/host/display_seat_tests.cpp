@@ -58,13 +58,13 @@ public:
     {
         ++flushes;
         last_flush = {x, y, width, height};
-        return {};
+        return flush_status;
     }
 
     Status deactivate() override
     {
         ++deactivations;
-        return {};
+        return deactivate_status;
     }
 
     u32 pixel(u32 x, u32 y) const
@@ -75,6 +75,8 @@ public:
     usize activations{}, flushes{}, deactivations{};
     std::array<u32, 4> last_flush{};
     Status activate_status{};
+    Status flush_status{};
+    Status deactivate_status{};
 
 private:
     display::ScanoutMode mode_;
@@ -86,7 +88,17 @@ class FakeInput final : public display::InputDevice
 public:
     u32 capabilities() const override
     {
-        return (1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_KEY);
+        return (1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_KEY) | (absolute ? 1u << OK_INPUT_TYPE_ABS : 0);
+    }
+
+    Result<display::InputAxis> axis(u16 code) const override
+    {
+        if (!absolute)
+        {
+            return InputDevice::axis(code);
+        }
+        ++queries;
+        return display::InputAxis{0, 100, 0};
     }
 
     usize poll(std::span<display::InputRecord> events) override
@@ -115,9 +127,12 @@ public:
     Status deactivate() override
     {
         ++deactivations;
-        return {};
+        return deactivate_status;
     }
 
+    Status deactivate_status{};
+    bool absolute{};
+    mutable usize queries{};
     std::vector<display::InputRecord> pending;
     usize next{}, polls{}, activations{}, deactivations{};
 };
@@ -261,7 +276,7 @@ void present_and_vblank(display::Seat& seat, FakeScanout& scanout)
     CHECK(seat.present(10, 0, 1, 4, now, page_of).status().code() == StatusCode::invalid_argument);
     CHECK(seat.present(10, 0, 2, 0, now, page_of).status().code() == StatusCode::invalid_argument);
     auto presented = seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of);
-    CHECK(presented && scanout.activations == 1 && scanout.flushes == 1 && seat.active(0));
+    CHECK(presented && scanout.activations == 1 && scanout.flushes == 2 && seat.active(0));
     CHECK(scanout.pixel(0, 0) == 0x00112233u && scanout.pixel(23, 10) == 0x00445566u);
     CHECK(scanout.pixel(24, 10) == 0x00778899u && scanout.pixel(99, 39) == 0x00abcdefu);
     CHECK((scanout.last_flush == std::array<u32, 4>{0, 0, 100, 40}));
@@ -288,7 +303,11 @@ void present_and_vblank(display::Seat& seat, FakeScanout& scanout)
     {
         CHECK(seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of));
     }
+    const auto flushes = scanout.flushes;
+    const auto presents = seat.presents(0);
+    put(buffer, 0, 0, 0x00ffffff);
     CHECK(seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of).status().code() == StatusCode::would_block);
+    CHECK(scanout.pixel(0, 0) == 0x00112233u && scanout.flushes == flushes && seat.presents(0) == presents);
 
     // Ending the lease deactivates the scanout and asks for the rescue console.
     CHECK(seat.release(10) && scanout.deactivations == 1 && !seat.active(0) && seat.take_reclaim());
@@ -449,7 +468,7 @@ void readiness_and_revocation(display::Seat& seat, FakeScanout& scanout, FakeInp
     input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_left_ctrl, 1});
     input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_right_alt, 1});
     input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_key, 1});
-    CHECK(seat.service(now + 1) == 30 && !seat.holds(30) && seat.revoked() == 30);
+    CHECK(seat.service(now + 1) == 30 && !seat.holds(30) && seat.revocation_pending(30, 0));
     CHECK(seat.take_revocation() == 30 && seat.take_revocation() == 0);
     CHECK(scanout.deactivations == deactivations + 1 && input.deactivations == input_deactivations + 1);
     CHECK(seat.take_reclaim());
@@ -463,9 +482,9 @@ void readiness_and_revocation(display::Seat& seat, FakeScanout& scanout, FakeInp
     CHECK(seat.read_display_events(30, 0, now + 3, events).status().code() == StatusCode::denied);
     CHECK(seat.present(30, 0, handle, 0, now, page_of).status().code() == StatusCode::denied);
     CHECK(seat.read_display_events(31, 0, now, events).status().code() == StatusCode::denied);
-    // Without a holder there is nothing to revoke; a new lease clears the record.
+    // Without a holder there is nothing to revoke.
     CHECK(seat.service(now) == 0 && seat.revoke(now) == 0);
-    CHECK(seat.acquire(32, alive_set({32})) && seat.revoked() == 0);
+    CHECK(seat.acquire(32, alive_set({32})) && !seat.revocation_pending(30, 0));
     // Modifiers released before the key: no chord.
     input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_left_ctrl, 1});
     input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_left_alt, 1});
@@ -473,6 +492,153 @@ void readiness_and_revocation(display::Seat& seat, FakeScanout& scanout, FakeInp
     input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_key, 1});
     CHECK(seat.service(now) == 0 && seat.holds(32));
     CHECK(seat.retire(32, release) && seat.retire(30, release));
+
+    // A deferred blank must not hide a failure to release storage.
+    CHECK(seat.acquire(33, alive_set({33})));
+    auto last = seat.reserve_buffer(33, 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0);
+    CHECK(last && seat.commit_buffer(*last.value(), allocate(last.value()->length).value()));
+    CHECK(seat.present(33, 0, last.value()->handle, 0, now, page_of));
+    scanout.flush_status = Status::io_error("blank");
+    CHECK(seat.release(33).code() == StatusCode::io_error && !seat.holder() && seat.retirement_pending());
+    scanout.flush_status = {};
+    CHECK(!seat.service(now) && !seat.retirement_pending());
+    CHECK(seat.acquire(33, alive_set({33})));
+    CHECK(seat.present(33, 0, last.value()->handle, 0, now, page_of));
+    scanout.flush_status = Status::io_error("blank");
+    Status deferred{};
+    const auto retired = seat.retire(33, [](const auto&) { return Status::fault("storage"); }, &deferred);
+    CHECK(retired.code() == StatusCode::fault && deferred.code() == StatusCode::io_error);
+    scanout.flush_status = {};
+    CHECK(!seat.service(now) && !seat.retirement_pending());
+}
+
+void successive_revocations()
+{
+    display::Seat seat;
+    FakeScanout first(1, 1, 4), second(1, 1, 4);
+    CHECK(seat.add_scanout(first, "first") && seat.add_scanout(second, "second"));
+    const auto alive = alive_set({1, 2, 3});
+    CHECK(seat.acquire(1, alive) && seat.revoke(100) == 1);
+    CHECK(seat.acquire(2, alive) && seat.revoke(200) == 2);
+    CHECK(seat.acquire(3, alive));
+    ok_display_event event{};
+    CHECK(seat.revocation_pending(1, 0) && seat.revocation_pending(2, 0) && !seat.revocation_pending(3, 0));
+    CHECK(seat.read_display_events(1, 0, 300, {&event, 1}) && event.timestamp_ns == 100);
+    CHECK(!seat.revocation_pending(1, 0) && seat.revocation_pending(1, 1));
+    CHECK(seat.read_display_events(1, 0, 300, {&event, 1}).status().code() == StatusCode::denied);
+    CHECK(seat.retire(1, release) && !seat.revocation_pending(1, 1));
+    CHECK(seat.read_display_events(2, 1, 300, {&event, 1}) && event.timestamp_ns == 200);
+    CHECK(seat.release(3) && seat.acquire(2, alive) && seat.display_readable(2, 0, 300));
+    CHECK(seat.read_display_events(2, 0, 300, {&event, 1}) && !seat.display_readable(2, 0, 300));
+}
+
+void successive_leases()
+{
+    for (const unsigned failures : {1U, 2U, 3U})
+    {
+        display::Seat seat;
+        FakeScanout first(1, 1, 4), second(1, 1, 4);
+        CHECK(seat.add_scanout(first, "first") && seat.add_scanout(second, "second"));
+        const auto buffer = [&](u32 owner, u32 display)
+        {
+            auto reserved = seat.reserve_buffer(owner, display, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0);
+            CHECK(reserved && seat.commit_buffer(*reserved.value(), allocate(4096).value()));
+            put(*reserved.value(), 0, 0, owner);
+            return reserved.value()->handle;
+        };
+        const auto alive = alive_set({1, 2});
+        CHECK(seat.acquire(1, alive));
+        CHECK(seat.present(1, 0, buffer(1, 0), 0, 0, page_of));
+        CHECK(seat.present(1, 1, buffer(1, 1), 0, 0, page_of));
+        const bool stall_blank = failures & 1;
+        const bool stall_stop = failures & 2;
+        if (stall_blank)
+        {
+            first.flush_status = Status::io_error("blank");
+        }
+        if (stall_stop)
+        {
+            first.deactivate_status = Status::io_error("stop");
+        }
+        Status device{};
+        CHECK(seat.retire(1, release, &device) && !device && seat.retirement_pending());
+        CHECK(first.deactivations == (stall_blank ? 0U : 1U) && seat.active(0));
+        CHECK(!seat.active(1) && second.deactivations == 1 && !seat.take_reclaim());
+        CHECK(seat.acquire(2, alive));
+        const auto handle = buffer(2, 0);
+        const auto refused = [&]
+        {
+            const auto calls = first.flushes + first.activations + first.deactivations;
+            const auto never = [](const auto&, usize) -> const std::byte* { std::abort(); };
+            CHECK(
+                seat.present(2, 0, handle, OK_DISPLAY_PRESENT_EVENT, 1, never).status().code()
+                == StatusCode::would_block
+            );
+            CHECK(seat.set_mode(2, 0, 0, 1).code() == StatusCode::would_block);
+            CHECK(seat.presents(0) == 1 && !seat.next_display_deadline(0) && seat.active(0));
+            CHECK(first.flushes + first.activations + first.deactivations == calls);
+        };
+        refused();
+        CHECK(seat.present(2, 1, buffer(2, 1), 0, 1, page_of) && second.pixel(0, 0) == 2);
+        const auto other = second.flushes;
+        CHECK(!seat.service(2) && !seat.take_reclaim());
+        refused();
+        CHECK(first.deactivations == (stall_blank ? 0U : 2U));
+        first.flush_status = {};
+        if (stall_stop)
+        {
+            CHECK(!seat.service(3) && seat.retirement_pending());
+            refused();
+        }
+        const auto flushed = first.flushes;
+        first.deactivate_status = {};
+        CHECK(!seat.service(4) && !seat.retirement_pending() && !seat.active(0));
+        CHECK(first.flushes == flushed + (stall_stop ? 0U : 1U));
+        CHECK(second.flushes == other && second.pixel(0, 0) == 2 && !seat.take_reclaim());
+        CHECK(seat.present(2, 0, handle, OK_DISPLAY_PRESENT_EVENT, 5, page_of));
+        CHECK(first.pixel(0, 0) == 2 && seat.presents(0) == 2 && seat.next_display_deadline(0));
+        CHECK(seat.retire(2, release) && seat.take_reclaim());
+    }
+}
+
+void input_retirement()
+{
+    display::Seat seat;
+    FakeInput first, second;
+    CHECK(seat.add_input(first, "first") && seat.add_input(second, "second"));
+    CHECK(seat.acquire(1, alive_set({1})));
+    first.deactivate_status = Status::io_error("controller busy");
+    Status scanout{}, input{};
+    CHECK(seat.retire(1, release, &scanout, &input) && scanout && !input && seat.retirement_pending());
+    CHECK(!seat.service(1) && first.deactivations == 2 && second.deactivations == 1);
+    first.key(30, 1);
+    CHECK(seat.acquire(2, alive_set({2})) && first.activations == 1 && second.activations == 2);
+    std::array<ok_input_event, 2> raw{};
+    CHECK(seat.read_input(2, 0, 2, raw).status().code() == StatusCode::would_block);
+    first.deactivate_status = {};
+    CHECK(!seat.service(3) && !seat.retirement_pending() && first.activations == 2);
+    CHECK(!seat.input_readable(2, 0) && first.deactivations == 3 && second.deactivations == 1);
+    first.key(31, 1);
+    CHECK(seat.read_input(2, 0, 4, raw).value() == 2 && raw[0].code == 31);
+    CHECK(seat.release(2));
+}
+
+void discard_backlog()
+{
+    display::Seat seat;
+    FakeInput input;
+    CHECK(seat.add_input(input, "keyboard"));
+    send_keys(input, 0, 700);
+    input.key(display::chord_left_ctrl, 1);
+    input.key(display::chord_left_alt, 1);
+    input.key(display::chord_key, 1);
+    CHECK(seat.acquire(1, alive_set({1})) && input.polls == 64);
+    CHECK(!seat.service(1) && input.polls == 64 + display::input_drain_rounds && !seat.input_readable(1, 0));
+    std::array<ok_input_event, 4> raw{};
+    CHECK(seat.read_input(1, 0, 2, raw).status().code() == StatusCode::would_block && seat.holds(1));
+    CHECK(input.next == input.pending.size() && !seat.input_dropped(0));
+    input.key(31, 1);
+    CHECK(seat.read_input(1, 0, 3, raw).value() == 2 && raw[0].code == 31 && raw[0].timestamp_ns == 3);
 }
 
 // An absolute device: two axes with their own ranges, one the driver got wrong.
@@ -508,6 +674,134 @@ public:
 
     u32 kinds{(1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_ABS)};
 };
+
+// The compositor leaves between readiness and delivery.
+struct Leaving final : display::InputTaker
+{
+    bool connected{true};
+    usize accept{};
+    usize batches{};
+    std::vector<u16> codes;
+
+    void finish_input() override
+    {
+        ++batches;
+    }
+
+    bool takes() override
+    {
+        return connected;
+    }
+
+    bool input(u32, std::span<const ok_input_event> events, const std::array<display::InputAxis, 2>&) override
+    {
+        if (accept)
+        {
+            --accept;
+            for (const auto& event : events)
+            {
+                if (event.type == OK_INPUT_TYPE_KEY)
+                {
+                    codes.push_back(event.code);
+                }
+            }
+            return true;
+        }
+        connected = false;
+        return false;
+    }
+
+    void seat_lost(u32, bool) override
+    {
+    }
+
+    u64 blanks(u64) override
+    {
+        return 0;
+    }
+
+    void retirement_blanked(u32) override
+    {
+    }
+
+    void input_lost(u32, u64) override
+    {
+    }
+
+    void blanked(u64, bool) override
+    {
+    }
+
+    bool begin_present(u32) override
+    {
+        return true;
+    }
+
+    void presented(u32) override
+    {
+    }
+};
+
+void merged_spans()
+{
+    display::Seat seat;
+    FakeInput first, second;
+    first.absolute = second.absolute = true;
+    CHECK(seat.add_input(first, "first") && seat.add_input(second, "second"));
+    CHECK(seat.acquire(42, alive_set({42})));
+    for (u16 code = 30; code < 36; ++code)
+    {
+        first.key(code, 1);
+        if (code == 32)
+        {
+            second.key(42, 1);
+        }
+        CHECK(!seat.service(code));
+    }
+    Leaving taker;
+    seat.set_input_taker(taker);
+    taker.accept = 3;
+    CHECK(!seat.service(40) && taker.connected && !taker.accept && taker.batches == 1);
+    CHECK((taker.codes == std::vector<u16>{30, 31, 32, 42, 33, 34, 35}));
+    CHECK(first.queries == 2 && second.queries == 2);
+    CHECK(seat.release(42));
+}
+
+void declined_input()
+{
+    display::Seat seat;
+    FakeInput input;
+    Leaving taker;
+    CHECK(seat.add_input(input, "keys") && seat.acquire(42, alive_set({42})));
+    seat.set_input_taker(taker);
+    input.key(30, 1);
+    CHECK(!seat.service(123) && !taker.connected);
+    CHECK(seat.input_readable(42, 0) && seat.input_info(0).value().queued == 2);
+    std::array<ok_input_event, 2> raw{};
+    CHECK(seat.read_input(42, 0, 124, raw).value() == 2 && raw[0].code == 30 && raw[0].timestamp_ns == 123);
+    taker.connected = true;
+    input.key(30, 0);
+    CHECK(seat.read_input(42, 0, 125, raw).value() == 2 && raw[0].value == 0 && !taker.connected);
+    // The next handover spans the end of the ring. Decline the last
+    // device's batch after accepting earlier timestamps on both devices.
+    FakeInput second;
+    CHECK(seat.add_input(second, "other"));
+    send_keys(input, 0, display::input_queue_capacity / 2 - 3);
+    CHECK(read_all(seat, 42, 126).size() == display::input_queue_capacity - 6);
+    second.key(42, 1);
+    CHECK(!seat.service(127));
+    input.key(30, 1);
+    input.key(31, 1);
+    second.key(42, 0);
+    CHECK(!seat.service(128));
+    taker.connected = true;
+    taker.accept = 3;
+    CHECK(!seat.service(129) && !taker.connected && (taker.codes == std::vector<u16>{42, 30, 31}));
+    CHECK(taker.batches == 1);
+    CHECK(!seat.input_readable(42, 0) && seat.read_input(42, 1, 130, raw).value() == 2);
+    CHECK(raw[0].code == 42 && !raw[0].value && raw[0].timestamp_ns == 128);
+    CHECK(seat.release(42));
+}
 
 void axes()
 {
@@ -699,6 +993,12 @@ int main()
     input_queues(seat, input);
     readiness_and_revocation(seat, scanout, input);
     modes();
+    successive_leases();
+    successive_revocations();
+    input_retirement();
+    discard_backlog();
+    merged_spans();
+    declined_input();
     axes();
     FakeScanout second(64, 32, 256);
     FakeInput keyboard;

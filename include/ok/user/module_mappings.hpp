@@ -12,35 +12,50 @@
 // module for the frame with no lock held and installs it here (commit).
 //
 // Locking. `module_maps` (rank 44, class A) guards the table: areas, their
-// generations and zap counts. Inside it the table takes a file reference
+// generations, pins and zap counts. Inside it the table takes a file reference
 // (module_files, 45) and the backend's translation writers (arch_spaces 64,
 // page_pool 70 for a leaf table). No module code runs under it; the backend's
 // quiesce (a wait for other CPUs) and every map_open, map_close and last file
-// put run after it is dropped (PendingCalls). The callers of add, remove,
-// copy, detach and protect hold the owning process's mm, so an area's range
+// put run after it is dropped. The callers of add, remove, copy, detach
+// and protect hold the owning process's mm, so an area's range
 // is stable for mm holders; a zap holds only module_maps, so it never waits
 // for a fault that holds mm while the module serves it.
 //
-// The fault protocol (prepare, then the module's fault, then commit) revalidates
+// The fault protocol (prepare, callback, commit, finish) revalidates
 // at commit: the area must still be the one prepare saw (slot and generation)
 // with no zap since (zap count). Otherwise the caller asks the module again.
 
 #include "ok/arch/execution.hpp"
 #include "ok/core/module_files.hpp"
+#include "ok/sched/task_table.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <array>
 #include <concepts>
+#include <new>
 #include <optional>
 
 namespace ok::user
 {
 namespace hw = arch::execution;
 
-inline constexpr usize module_mapping_capacity = 256;
+inline constexpr usize module_mapping_capacity = 4096;
+inline constexpr usize module_mapping_owner_limit = 1024;
+inline constexpr usize module_mapping_user_limit = 2048;
+inline constexpr usize module_mapping_compositor_reserve = 256;
+inline constexpr usize module_mapping_greeter_reserve = 8;
+inline constexpr usize module_mapping_chunk = 64;
+// Slots that only a replacement of an area takes, while a fault still keeps the
+// slot of the old one.
+inline constexpr usize module_mapping_spares = 8;
+inline constexpr usize module_mapping_pages =
+    (module_mapping_capacity + module_mapping_compositor_reserve + module_mapping_greeter_reserve
+     + module_mapping_spares + module_mapping_chunk - 1)
+    / module_mapping_chunk;
 
 // What the table needs from the kernel. A process is named by an opaque
 // owner pointer (its sched::ProcessResources in the kernel).
+//   allocate_page / release_page: one kernel object page under module_maps.
 //   clear(owner, address, pages): remove the driver-backed translations of the
 //     range in the owner's current space; returns the space root the caller
 //     must quiesce (0 for none). Under module_maps.
@@ -59,6 +74,8 @@ concept ModuleMappingBackend = requires(
     ModuleFile* file,
     uptr root
 ) {
+    { backend.allocate_page() } -> std::same_as<void*>;
+    { backend.release_page(static_cast<void*>(nullptr)) };
     { backend.clear(owner, address, pages) } -> std::same_as<uptr>;
     { backend.insert(owner, page) } -> std::same_as<Status>;
     { backend.quiesce(root) };
@@ -66,8 +83,8 @@ concept ModuleMappingBackend = requires(
     { backend.put(file) } -> std::same_as<Status>;
 };
 
-// A fault in progress: what prepare found, holding its own file reference
-// (put by the caller after the module's fault, with no lock held).
+// Each ticket pins the area, including its object and file, until finish().
+// The slot stays reserved even if the range or generation changes.
 struct ModuleFaultTicket
 {
     u32 slot{};
@@ -87,9 +104,12 @@ enum class ModuleCommit : u8
     failed,    // The backend refused; the access fails.
 };
 
+template <ModuleMappingBackend Backend>
+class ModuleMappingTable;
+
 // Module calls, quiesces and file puts a table operation owes once its locks
 // are dropped: run() does them in a safe order (quiesce the roots, then
-// map_open, then map_close followed by the area's file put). Small enough for
+// map_open, then drop removed areas' pins). Small enough for
 // a kernel stack: an operation that would overflow it stops at a cursor, and
 // its caller runs the calls and resumes (ModuleMappingTable::drain).
 template <usize N = 16, usize Roots = 8>
@@ -100,6 +120,7 @@ public:
     {
         ModuleFile* file{};
         void* object{};
+        u32 slot{}; // A close drops the removed area's pin after quiescence.
         bool open{};
     };
 
@@ -132,11 +153,11 @@ public:
         }
     }
 
-    void add_call(ModuleFile* file, void* object, bool open)
+    void add_call(Call call)
     {
         if (calls_ < N)
         {
-            list_[calls_++] = {file, object, open};
+            list_[calls_++] = call;
         }
         else
         {
@@ -145,12 +166,12 @@ public:
     }
 
     template <ModuleMappingBackend Backend>
-    Status run(Backend& backend)
+    Status run(ModuleMappingTable<Backend>& table)
     {
         Status result{};
         for (usize index = 0; index < roots_count_; ++index)
         {
-            backend.quiesce(roots_[index]);
+            table.backend().quiesce(roots_[index]);
         }
         for (usize index = 0; index < calls_; ++index)
         {
@@ -163,8 +184,7 @@ public:
         {
             if (!list_[index].open)
             {
-                list_[index].file->operations->map_close(*list_[index].file, list_[index].object);
-                if (auto status = backend.put(list_[index].file); !status && result)
+                if (auto status = table.unpin(list_[index].slot); !status && result)
                 {
                     result = status;
                 }
@@ -210,6 +230,13 @@ template <ModuleMappingBackend Backend>
 class ModuleMappingTable
 {
 public:
+    enum Pool : u8
+    {
+        ordinary,
+        compositor_view,
+        greeter_buffer
+    };
+
     struct Area
     {
         const void* owner{};
@@ -220,8 +247,12 @@ public:
         u64 first_page{};
         u32 generation{};
         u32 zap{};
+        u32 uid{};
+        u16 pins{}; // One until removal quiesces, plus one per fault.
         u8 flags{};
-        bool used{};
+        bool used : 1 {};
+        Pool reserved : 2 {};
+        bool read_only : 1 {}; // For good: protect() cannot add writing.
 
         [[nodiscard]] uptr end() const
         {
@@ -234,6 +265,8 @@ public:
         usize areas{}, made{}, closed{}, opened{}, faults{}, installs{}, stale{}, zaps{}, zapped_areas{}, cleared{};
     };
 
+    using Page = std::array<Area, module_mapping_chunk>;
+    static_assert(sizeof(Page) <= hw::page_size);
     using Pending = ModulePendingCalls<>;
 
     constexpr ModuleMappingTable() = default;
@@ -254,7 +287,11 @@ public:
         ModuleFile* file,
         void* object,
         u64 first_page,
-        u8 flags
+        u8 flags,
+        bool read_only = false,
+        u32 uid = 0,
+        bool compositor = false,
+        bool greeter = false
     )
     {
         if (!owner || !file || !pages || (begin & (hw::page_size - 1)) || pages > (~uptr{0} - begin) / hw::page_size)
@@ -266,14 +303,71 @@ public:
         {
             return Status::already_exists("module mapping areas overlap");
         }
-        auto* area = free_locked();
-        if (!area)
+        const auto slot = allocate_locked(owner, uid, pool_locked(compositor, greeter));
+        if (slot == capacity)
         {
             return Status::no_memory("module mapping table is full");
         }
-        *area = {owner, begin, pages, file, object, first_page, next_generation(), 0, flags, true};
-        ++statistics_.made;
-        return static_cast<u32>(area - areas_.data());
+        fill_locked(slot, begin, pages, file, object, first_page, flags, read_only);
+        return static_cast<u32>(slot);
+    }
+
+    // MAP_FIXED: takes the slot of the area that will replace [begin, end)
+    // before anything is removed. A full table has room when an area goes for
+    // it. fill() or cancel() must follow under the same hold of the owner's mm.
+    Result<u32> reserve(
+        const void* owner,
+        uptr begin,
+        uptr end,
+        u32 uid = 0,
+        bool compositor = false,
+        bool greeter = false
+    )
+    {
+        const Guard guard(lock_);
+        auto reserved = pool_locked(compositor, greeter);
+        bool replacing = false;
+        for (usize slot = 0; next_locked(slot, owner); ++slot)
+        {
+            const auto& area = at(slot);
+            // A replacement may borrow only against the account it will refund.
+            const bool eligible = area.reserved == ordinary || (area.reserved == compositor_view && compositor)
+                                  || (area.reserved == greeter_buffer && greeter);
+            if (area.used && area.uid == uid && eligible && area.begin >= begin && area.end() <= end)
+            {
+                reserved = area.reserved;
+                replacing = true;
+                break;
+            }
+        }
+        const auto slot = allocate_locked(owner, uid, reserved, replacing);
+        if (slot == capacity)
+        {
+            return Status::no_memory("module mapping table is full");
+        }
+        return static_cast<u32>(slot);
+    }
+
+    void cancel(u32 slot)
+    {
+        const Guard guard(lock_);
+        release_locked(slot);
+    }
+
+    // Like add(), in a reserved slot and a range that the caller has emptied.
+    void fill(
+        u32 slot,
+        uptr begin,
+        usize pages,
+        ModuleFile* file,
+        void* object,
+        u64 first_page,
+        u8 flags,
+        bool read_only
+    )
+    {
+        const Guard guard(lock_);
+        fill_locked(slot, begin, pages, file, object, first_page, flags, read_only);
     }
 
     // Whether any area of `owner` meets [begin, end), and the highest end of
@@ -282,9 +376,10 @@ public:
     {
         const Guard guard(lock_);
         std::optional<uptr> last;
-        for (const auto& area : areas_)
+        for (usize slot = 0; next_locked(slot, owner); ++slot)
         {
-            if (area.used && area.owner == owner && area.begin < end && begin < area.end())
+            const auto& area = at(slot);
+            if (area.used && area.begin < end && begin < area.end())
             {
                 if (!last || area.end() > *last)
                 {
@@ -295,65 +390,43 @@ public:
         return last;
     }
 
-    // Pages of `owner`'s areas inside [begin, end).
-    [[nodiscard]] usize pages_in(const void* owner, uptr begin, uptr end) const
+    // Count whole areas' pages and check permanent restrictions before staging changes.
+    Result<usize> admit_protection(const void* owner, uptr begin, uptr end, u8 flags) const
     {
         const Guard guard(lock_);
-        usize pages = 0;
-        for (const auto& area : areas_)
-        {
-            if (area.used && area.owner == owner && area.begin < end && begin < area.end())
-            {
-                const uptr from = begin > area.begin ? begin : area.begin;
-                const uptr to = end < area.end() ? end : area.end();
-                pages += (to - from) / hw::page_size;
-            }
-        }
-        return pages;
-    }
-
-    // Whether every area of `owner` that meets [begin, end) lies inside it.
-    [[nodiscard]] bool whole_areas(const void* owner, uptr begin, uptr end) const
-    {
-        const Guard guard(lock_);
-        for (const auto& area : areas_)
-        {
-            if (area.used && area.owner == owner && area.begin < end && begin < area.end()
-                && (area.begin < begin || area.end() > end))
-            {
-                return false;
-            }
-        }
-        return true;
+        return admit_protection_locked(owner, begin, end, flags);
     }
 
     [[nodiscard]] usize areas_of(const void* owner) const
     {
         const Guard guard(lock_);
         usize count = 0;
-        for (const auto& area : areas_)
+        for (usize slot = 0; next_locked(slot, owner); ++slot)
         {
-            count += area.used && area.owner == owner;
+            const auto& area = at(slot);
+            count += area.used;
         }
         return count;
     }
 
-    // The area of `address` and a ticket for its page, with a file reference.
+    // Pair each successful prepare with finish, even if no callback runs.
     std::optional<ModuleFaultTicket> prepare(const void* owner, uptr address)
     {
         const Guard guard(lock_);
-        for (auto& area : areas_)
+        for (usize slot = 0; next_locked(slot, owner); ++slot)
         {
-            if (area.used && area.owner == owner && address >= area.begin && address < area.end())
+            auto& area = at(slot);
+            if (area.used && address >= area.begin && address < area.end())
             {
-                if (!backend_.reference(area.file))
+                if (area.pins == 0xffff)
                 {
                     return std::nullopt;
                 }
+                ++area.pins;
                 ++statistics_.faults;
                 const uptr page = address & ~uptr{hw::page_size - 1};
                 return ModuleFaultTicket{
-                    static_cast<u32>(&area - areas_.data()),
+                    static_cast<u32>(slot),
                     area.generation,
                     area.zap,
                     area.file,
@@ -367,16 +440,22 @@ public:
         return std::nullopt;
     }
 
+    // Outside mm and module_maps: this may run the deferred map_close.
+    Status finish(const ModuleFaultTicket& ticket)
+    {
+        return unpin(ticket.slot);
+    }
+
     // Installs `page` (the ticket's address, the area's flags) if the area is
     // unchanged since prepare (the caller holds the owner's mm).
     ModuleCommit commit(const ModuleFaultTicket& ticket, hw::PageMapping page)
     {
         const Guard guard(lock_);
-        if (ticket.slot >= areas_.size())
+        if (!allocated(ticket.slot))
         {
             return ModuleCommit::failed;
         }
-        auto& area = areas_[ticket.slot];
+        auto& area = at(ticket.slot);
         if (!area.used || area.generation != ticket.generation || area.zap != ticket.zap)
         {
             ++statistics_.stale;
@@ -396,45 +475,39 @@ public:
     // unmap_mapping_range: clears object pages [first_page, first_page +
     // pages) (pages 0: to the end) of `object` in every area that shows them
     // and moves those areas' zap counts, then quiesces the spaces. Returns
-    // the number of areas it touched. A fault that commits between two
-    // chunks installs into an area a later chunk still zaps.
+    // the number of areas it touched.
     Result<usize> zap(const void* object, u64 first_page, u64 pages)
     {
         usize touched = 0;
         const u64 last = pages == 0 || first_page + pages < first_page ? ~u64{0} : first_page + pages;
+        // A split can put a tail behind a cursor as soon as the lock drops.
+        ModulePendingCalls<0, sched::max_processes> pending;
         {
             const Guard guard(lock_);
             ++statistics_.zaps;
-        }
-        for (usize cursor = 0; cursor < areas_.size();)
-        {
-            Pending pending;
+            for (usize cursor = 0; next_locked(cursor); ++cursor)
             {
-                const Guard guard(lock_);
-                for (; cursor < areas_.size() && pending.room(); ++cursor)
+                auto& area = at(cursor);
+                if (!area.used || area.object != object)
                 {
-                    auto& area = areas_[cursor];
-                    if (!area.used || area.object != object)
-                    {
-                        continue;
-                    }
-                    const u64 area_last = area.first_page + area.pages;
-                    const u64 from = first_page > area.first_page ? first_page : area.first_page;
-                    const u64 to = last < area_last ? last : area_last;
-                    if (from >= to)
-                    {
-                        continue;
-                    }
-                    ++area.zap;
-                    ++touched;
-                    ++statistics_.zapped_areas;
-                    clear_locked(area, area.begin + (from - area.first_page) * hw::page_size, to - from, pending);
+                    continue;
                 }
+                const u64 area_last = area.first_page + area.pages;
+                const u64 from = first_page > area.first_page ? first_page : area.first_page;
+                const u64 to = last < area_last ? last : area_last;
+                if (from >= to)
+                {
+                    continue;
+                }
+                ++area.zap;
+                ++touched;
+                ++statistics_.zapped_areas;
+                clear_locked(area, area.begin + (from - area.first_page) * hw::page_size, to - from, pending);
             }
-            if (auto status = pending.run(backend_); !status)
-            {
-                return status;
-            }
+        }
+        if (auto status = pending.run(*this); !status)
+        {
+            return status;
         }
         return touched;
     }
@@ -448,24 +521,11 @@ public:
     Result<bool> remove(const void* owner, uptr begin, uptr end, Pending& pending, usize& cursor)
     {
         const Guard guard(lock_);
-        if (cursor == 0)
+        // A split is the only overlap, so it can reserve its slot before any cut.
+        for (; next_locked(cursor, owner); ++cursor)
         {
-            // A split needs a free slot: check first, so a refusal changes nothing.
-            usize splits = 0, free = 0;
-            for (const auto& area : areas_)
-            {
-                splits += area.used && area.owner == owner && area.begin < begin && area.end() > end;
-                free += !area.used;
-            }
-            if (splits > free)
-            {
-                return Status::no_memory("module mapping table is full");
-            }
-        }
-        for (; cursor < areas_.size(); ++cursor)
-        {
-            auto& area = areas_[cursor];
-            if (!area.used || area.owner != owner || area.end() <= begin || area.begin >= end)
+            auto& area = at(cursor);
+            if (!area.used || area.end() <= begin || area.begin >= end)
             {
                 continue;
             }
@@ -475,41 +535,43 @@ public:
             }
             const uptr cut_begin = begin > area.begin ? begin : area.begin;
             const uptr cut_end = end < area.end() ? end : area.end();
+            const bool split = cut_begin > area.begin && cut_end < area.end();
+            if (split)
+            {
+                const auto slot = allocate_locked(owner, area.uid);
+                if (slot == capacity)
+                {
+                    return Status::no_memory("module mapping split");
+                }
+                if (auto status = backend_.reference(area.file); !status)
+                {
+                    release_locked(slot);
+                    return status;
+                }
+                const usize skipped = (cut_end - area.begin) / hw::page_size;
+                auto& tail = at(slot);
+                tail = area;
+                tail.reserved = ordinary;
+                tail.begin = cut_end;
+                tail.pages -= skipped;
+                tail.first_page += skipped;
+                tail.generation = next_generation();
+                tail.zap = 0;
+                tail.pins = 1;
+                pending.add_call({.file = area.file, .object = area.object, .open = true});
+                ++statistics_.opened;
+                ++statistics_.made;
+            }
             clear_locked(area, cut_begin, (cut_end - cut_begin) / hw::page_size, pending);
             if (cut_begin == area.begin && cut_end == area.end())
             {
-                pending.add_call(area.file, area.object, false);
-                area = {};
+                area.used = false;
+                pending.add_call({.slot = static_cast<u32>(cursor)});
                 ++statistics_.closed;
                 continue;
             }
             ++area.generation; // A fault prepared before the cut asks again.
-            if (cut_begin > area.begin && cut_end < area.end())
-            {
-                auto* tail = free_locked();
-                if (!tail || !backend_.reference(area.file))
-                {
-                    return Status::fault("module mapping split lost its slot");
-                }
-                const usize skipped = (cut_end - area.begin) / hw::page_size;
-                *tail = {
-                    owner,
-                    cut_end,
-                    area.pages - skipped,
-                    area.file,
-                    area.object,
-                    area.first_page + skipped,
-                    next_generation(),
-                    0,
-                    area.flags,
-                    true
-                };
-                area.pages = (cut_begin - area.begin) / hw::page_size;
-                pending.add_call(area.file, area.object, true);
-                ++statistics_.opened;
-                ++statistics_.made;
-            }
-            else if (cut_begin == area.begin)
+            if (cut_begin == area.begin)
             {
                 const usize skipped = (cut_end - area.begin) / hw::page_size;
                 area.first_page += skipped;
@@ -527,26 +589,27 @@ public:
     // fork: every area of `parent` gains a copy for `child` (map_open, and a
     // file reference for the copy). The child's space holds no translation
     // yet. The caller holds the parent's mm. Resumable like remove().
-    Result<bool> copy(const void* parent, const void* child, Pending& pending, usize& cursor)
+    Result<bool> copy(const void* parent, const void* child, Pending& pending, usize& cursor, u32 uid = 0)
     {
         const Guard guard(lock_);
+        usize available = available_locked(child, uid);
         if (cursor == 0)
         {
-            usize needed = 0, free = 0;
-            for (const auto& area : areas_)
+            usize needed = 0;
+            for (usize slot = 0; next_locked(slot, parent); ++slot)
             {
-                needed += area.used && area.owner == parent;
-                free += !area.used;
+                const auto& area = at(slot);
+                needed += area.used;
             }
-            if (needed > free)
+            if (needed > available)
             {
                 return Status::no_memory("module mapping table is full");
             }
         }
-        for (; cursor < areas_.size(); ++cursor)
+        for (; next_locked(cursor, parent); ++cursor)
         {
-            const auto area = areas_[cursor];
-            if (!area.used || area.owner != parent)
+            const auto area = at(cursor);
+            if (!area.used)
             {
                 continue;
             }
@@ -554,16 +617,26 @@ public:
             {
                 return false;
             }
-            auto* copy = free_locked();
-            if (!copy || !backend_.reference(area.file))
+            const auto slot = available ? take_locked(child, uid, ordinary) : capacity;
+            if (slot == capacity)
             {
-                return Status::fault("module mapping copy lost its slot");
+                return Status::no_memory("module mapping copy");
             }
-            *copy = area;
-            copy->owner = child;
-            copy->generation = next_generation();
-            copy->zap = 0;
-            pending.add_call(area.file, area.object, true);
+            --available;
+            if (auto status = backend_.reference(area.file); !status)
+            {
+                release_locked(slot);
+                return status;
+            }
+            auto& copy = at(slot);
+            copy = area;
+            copy.owner = child;
+            copy.uid = uid;
+            copy.reserved = ordinary;
+            copy.generation = next_generation();
+            copy.zap = 0;
+            copy.pins = 1;
+            pending.add_call({.file = area.file, .object = area.object, .open = true});
             ++statistics_.opened;
             ++statistics_.made;
         }
@@ -582,7 +655,7 @@ public:
         {
             Pending pending;
             const auto done = step(pending, cursor);
-            const auto ran = pending.run(backend_);
+            const auto ran = pending.run(*this);
             if (!done)
             {
                 return done.status();
@@ -612,28 +685,22 @@ public:
     Result<bool> protect(const void* owner, uptr begin, uptr end, u8 flags, Pending& pending)
     {
         const Guard guard(lock_);
-        bool met = false;
-        for (const auto& area : areas_)
+        const auto pages = admit_protection_locked(owner, begin, end, flags);
+        if (!pages)
         {
-            if (area.used && area.owner == owner && area.begin < end && begin < area.end())
-            {
-                if (area.begin < begin || area.end() > end)
-                {
-                    return Status::invalid_argument("mprotect would split a module mapping");
-                }
-                met = true;
-            }
+            return pages.status();
         }
-        for (auto& area : areas_)
+        for (usize slot = 0; next_locked(slot, owner); ++slot)
         {
-            if (area.used && area.owner == owner && area.begin >= begin && area.end() <= end)
+            auto& area = at(slot);
+            if (area.used && area.begin >= begin && area.end() <= end)
             {
                 area.flags = flags;
                 ++area.generation;
                 clear_locked(area, area.begin, area.pages, pending);
             }
         }
-        return met;
+        return pages.value() != 0;
     }
 
     [[nodiscard]] Statistics statistics() const
@@ -641,8 +708,9 @@ public:
         const Guard guard(lock_);
         auto copy = statistics_;
         copy.areas = 0;
-        for (const auto& area : areas_)
+        for (usize slot = 0; next_locked(slot); ++slot)
         {
+            const auto& area = at(slot);
             copy.areas += area.used;
         }
         return copy;
@@ -652,22 +720,70 @@ public:
     [[nodiscard]] std::optional<Area> area(u32 slot) const
     {
         const Guard guard(lock_);
-        if (slot >= areas_.size() || !areas_[slot].used)
+        if (!allocated(slot) || !at(slot).used)
         {
             return std::nullopt;
         }
-        return areas_[slot];
+        return at(slot);
     }
 
 private:
     using Lock = smp::RankedSpinLock<smp::LockRank::module_maps>;
     using Guard = Lock::Guard;
 
+    template <usize, usize>
+    friend class ModulePendingCalls;
+
+    // Removal and the last fault can finish in either order.
+    Status unpin(usize slot)
+    {
+        ModuleFile* file;
+        void* object;
+        {
+            const Guard guard(lock_);
+            auto& area = at(slot);
+            if (--area.pins)
+            {
+                return Status::success();
+            }
+            file = area.file;
+            object = area.object;
+            release_locked(slot);
+        }
+        file->operations->map_close(*file, object);
+        return backend_.put(file);
+    }
+
+    Result<usize> admit_protection_locked(const void* owner, uptr begin, uptr end, u8 flags) const
+    {
+        usize pages = 0;
+        bool read_only = false;
+        for (usize slot = 0; next_locked(slot, owner); ++slot)
+        {
+            const auto& area = at(slot);
+            if (area.used && area.begin < end && begin < area.end())
+            {
+                if (area.begin < begin || area.end() > end)
+                {
+                    return Status::invalid_argument("mprotect would split a module mapping");
+                }
+                read_only |= area.read_only;
+                pages += area.pages;
+            }
+        }
+        if (read_only && (flags & hw::page_write))
+        {
+            return Status::denied("the module only lets its pages be read");
+        }
+        return pages;
+    }
+
     bool overlap_locked(const void* owner, uptr begin, uptr end) const
     {
-        for (const auto& area : areas_)
+        for (usize slot = 0; next_locked(slot, owner); ++slot)
         {
-            if (area.used && area.owner == owner && area.begin < end && begin < area.end())
+            const auto& area = at(slot);
+            if (area.used && area.begin < end && begin < area.end())
             {
                 return true;
             }
@@ -675,16 +791,260 @@ private:
         return false;
     }
 
-    Area* free_locked()
+    struct Chunk
     {
-        for (auto& area : areas_)
+        Page* page{};
+        u64 owners{};
+        u32 users{};   // One UID, or a mask once the page mixes accounts.
+        u16 charged{}; // Includes reservations and removed areas with fault pins.
+        bool mixed{};
+
+        static u32 user_bit(u32 uid)
         {
-            if (!area.used)
+            return u32{1} << (uid & 31);
+        }
+
+        void charge(const void* owner, u32 uid)
+        {
+            owners |= owner_bit(owner);
+            if (!charged)
             {
-                return &area;
+                users = uid;
+            }
+            else if (!mixed && users != uid)
+            {
+                users = user_bit(users);
+                mixed = true;
+            }
+            if (mixed)
+            {
+                users |= user_bit(uid);
+            }
+            ++charged;
+        }
+    };
+
+    static constexpr usize capacity = module_mapping_pages * module_mapping_chunk;
+
+    [[nodiscard]] bool allocated(usize slot) const
+    {
+        return slot < capacity && chunks_[slot / module_mapping_chunk].page;
+    }
+
+    Area& at(usize slot) const
+    {
+        return (*chunks_[slot / module_mapping_chunk].page)[slot % module_mapping_chunk];
+    }
+
+    // A cursor names a stable slot even when other pages come and go between batches.
+    bool next_locked(usize& slot) const
+    {
+        while (slot < capacity)
+        {
+            if (allocated(slot))
+            {
+                return true;
+            }
+            slot += module_mapping_chunk - slot % module_mapping_chunk;
+        }
+        return false;
+    }
+
+    // Collisions and bits left until the page empties only cost an extra scan.
+    static u64 owner_bit(const void* owner)
+    {
+        const auto key = reinterpret_cast<uptr>(owner) >> 2;
+        return u64{1} << ((key ^ (key >> 6) ^ (key >> 12)) & 63);
+    }
+
+    bool next_locked(usize& slot, const void* owner) const
+    {
+        const auto bit = owner_bit(owner);
+        while (slot < capacity)
+        {
+            const auto& chunk = chunks_[slot / module_mapping_chunk];
+            const usize end = slot + module_mapping_chunk - slot % module_mapping_chunk;
+            if (chunk.owners & bit)
+            {
+                for (; slot < end; ++slot)
+                {
+                    if ((*chunk.page)[slot % module_mapping_chunk].owner == owner)
+                    {
+                        return true;
+                    }
+                }
+            }
+            slot = end;
+        }
+        return false;
+    }
+
+    void fill_locked(
+        usize slot,
+        uptr begin,
+        usize pages,
+        ModuleFile* file,
+        void* object,
+        u64 first_page,
+        u8 flags,
+        bool read_only
+    )
+    {
+        auto& area = at(slot);
+        area.begin = begin;
+        area.pages = pages;
+        area.file = file;
+        area.object = object;
+        area.first_page = first_page;
+        area.generation = next_generation();
+        area.flags = flags;
+        area.read_only = read_only;
+        area.used = true;
+        ++statistics_.made;
+    }
+
+    Pool pool_locked(bool compositor, bool greeter) const
+    {
+        if (compositor && reserved_ < module_mapping_compositor_reserve)
+        {
+            return compositor_view;
+        }
+        return greeter && greeter_ < module_mapping_greeter_reserve ? greeter_buffer : ordinary;
+    }
+
+    usize user_charges_locked(u32 uid) const
+    {
+        usize count = 0;
+        for (const auto& chunk : chunks_)
+        {
+            if (!chunk.mixed)
+            {
+                count += chunk.users == uid ? chunk.charged : 0;
+                continue;
+            }
+            if (!(chunk.users & Chunk::user_bit(uid)))
+            {
+                continue;
+            }
+            for (const auto& area : *chunk.page)
+            {
+                count += area.uid == uid && area.reserved == ordinary;
             }
         }
-        return nullptr;
+        return count;
+    }
+
+    [[nodiscard]] usize available_locked(
+        const void* owner,
+        u32 uid,
+        Pool reserved = ordinary,
+        bool replacing = false
+    ) const
+    {
+        if (!owner)
+        {
+            return 0;
+        }
+        usize local = 0;
+        for (usize slot = 0; next_locked(slot, owner); ++slot)
+        {
+            ++local;
+        }
+        const usize extra = replacing ? module_mapping_spares : 0;
+        const auto remaining = [extra](usize limit, usize count)
+        { return count < limit + extra ? limit + extra - count : 0; };
+        usize space = remaining(module_mapping_owner_limit, local);
+        const usize regular = taken_ - reserved_ - greeter_;
+        const usize limit = reserved == compositor_view  ? module_mapping_compositor_reserve
+                            : reserved == greeter_buffer ? module_mapping_greeter_reserve
+                                                         : module_mapping_capacity;
+        const usize used = reserved == compositor_view ? reserved_ : reserved == greeter_buffer ? greeter_ : regular;
+        // Replacements in different pools share the same eight spares.
+        if (replacing && used >= limit)
+        {
+            const auto excess = [](usize count, usize bound) { return count > bound ? count - bound : 0; };
+            if (excess(regular, module_mapping_capacity) + excess(reserved_, module_mapping_compositor_reserve)
+                    + excess(greeter_, module_mapping_greeter_reserve)
+                >= module_mapping_spares)
+            {
+                return 0;
+            }
+        }
+        const usize global = remaining(limit, used);
+        space = space < global ? space : global;
+        if (!space || !uid || reserved != ordinary)
+        {
+            return space;
+        }
+        const usize allowance = remaining(module_mapping_user_limit, user_charges_locked(uid));
+        return space < allowance ? space : allowance;
+    }
+
+    usize allocate_locked(const void* owner, u32 uid, Pool reserved = ordinary, bool replacing = false)
+    {
+        return available_locked(owner, uid, reserved, replacing) ? take_locked(owner, uid, reserved) : capacity;
+    }
+
+    // The caller has checked the allowance under this hold of module_maps.
+    usize take_locked(const void* owner, u32 uid, Pool reserved)
+    {
+        Chunk* selected = nullptr;
+        for (auto& chunk : chunks_)
+        {
+            if (chunk.page && chunk.charged < module_mapping_chunk)
+            {
+                selected = &chunk;
+                break;
+            }
+            if (!selected && !chunk.page)
+            {
+                selected = &chunk;
+            }
+        }
+        if (!selected)
+        {
+            return capacity;
+        }
+        if (!selected->page)
+        {
+            auto* storage = backend_.allocate_page();
+            if (!storage)
+            {
+                return capacity;
+            }
+            selected->page = new (storage) Page{};
+        }
+        for (usize i = 0; i < module_mapping_chunk; ++i)
+        {
+            auto& area = (*selected->page)[i];
+            if (!area.pins)
+            {
+                selected->charge(owner, reserved == ordinary ? uid : 0);
+                ++taken_;
+                reserved_ += reserved == compositor_view;
+                greeter_ += reserved == greeter_buffer;
+                area.owner = owner;
+                area.uid = uid;
+                area.reserved = reserved;
+                area.pins = 1;
+                return (selected - chunks_.data()) * module_mapping_chunk + i;
+            }
+        }
+        return capacity;
+    }
+
+    void release_locked(usize slot)
+    {
+        auto& chunk = chunks_[slot / module_mapping_chunk];
+        reserved_ -= at(slot).reserved == compositor_view;
+        greeter_ -= at(slot).reserved == greeter_buffer;
+        at(slot) = {};
+        --taken_;
+        if (!--chunk.charged)
+        {
+            backend_.release_page(chunk.page);
+            chunk = {};
+        }
     }
 
     u32 next_generation()
@@ -696,7 +1056,8 @@ private:
         return generation_;
     }
 
-    void clear_locked(const Area& area, uptr address, usize pages, Pending& pending)
+    template <typename Calls>
+    void clear_locked(const Area& area, uptr address, usize pages, Calls& pending)
     {
         if (!pages)
         {
@@ -707,7 +1068,8 @@ private:
     }
 
     mutable Lock lock_{};
-    std::array<Area, module_mapping_capacity> areas_{};
+    std::array<Chunk, module_mapping_pages> chunks_{};
+    usize taken_{}, reserved_{}, greeter_{};
     u32 generation_{};
     Statistics statistics_{};
     Backend backend_{};
