@@ -138,9 +138,15 @@ public:
     void update(u32 mask, u32 bits)
     {
         auto old = snapshot();
+#if defined(OK_ARCH_TARGET_I386) && !defined(OK_ARCH_SMP_START)
+        // No CMPXCHG on this profile: it runs one CPU, and kernel code runs
+        // with interrupts masked, so nothing comes between load and store.
+        value_.store((old & ~mask) | (bits & mask), std::memory_order_relaxed);
+#else
         while (!value_.compare_exchange_weak(old, (old & ~mask) | (bits & mask), std::memory_order_relaxed))
         {
         }
+#endif
     }
 
     void operator|=(u32 bits)
