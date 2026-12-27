@@ -118,13 +118,11 @@ Ordinary program files without private input retain their usual lifetime.
 - **No log line** carries a title or an application id.
 
 Record sizes include the size word. Supply sizeof the zero-initialized
-record. The header lists complete shorter prefixes. Missing input fields
-are zero, partial fields and unknown short lengths fail with EINVAL.
-Extensions through 4,096 bytes must be all zero beyond the known end.
-A reply writes only the common prefix and retains the caller's size.
-GET_DESKTOPS accepts room for whole 40-byte entries after its 8-byte
-header and returns ENOSPC if they do not fit. Scene entries are 336
-bytes. Events and array elements have fixed strides within version 3.
+record. A smaller size fails with EINVAL. Up to 4,096 bytes are taken if
+all beyond the known end are zero. A reply writes the known record and
+retains the caller's size. A later version of this interface may lengthen a
+record. It keeps taking the sizes of today and reads what they lack as zero.
+Scene entries are 336 bytes. Events and array elements have fixed strides within version 3.
 
 ## Names and lifetimes
 
@@ -541,12 +539,13 @@ unless a successful new activation already superseded it.
 
 - Tab, including Shift+Tab, resolves older keys first and is itself direct.
   A button delivered to the owner also resolves older keys before the
-  button, even if another toplevel of that same connection takes focus.
-  A focus transfer to another connection still cancels unanswered offers.
-  Wheel input to the owner ends interception. In all three cases
+  button. Wheel input to the owner ends interception. In all three cases
   the old field ends immediately. Following input stays direct. Finish
   the entire read batch and update widget focus before trying BEGIN again.
   Ignore a reset belonging to a batch already superseded by a new binding.
+- When the focus moves on the shown desktop, by a click, the task list or
+  an exclusive layer, the old program gets its unanswered presses back
+  before FOCUS, tagged and with values[2] zero. The new focus never sees them.
 - The seat holds at most 64 intercepted presses and releases. On capacity
   pressure, one second of waiting for the oldest pending press, engine
   queue loss or engine disappearance, the kernel forwards undecided input
@@ -560,9 +559,9 @@ unless a successful new activation already superseded it.
   Apply only a confirmed edit to its original recipient. The engine
   can pass a pending press or release its role.
 - Explicit field replacement, END with an unanswered offer, owner exit,
-  window destruction, loss of focus or seat, desktop switch, lock or end
-  cancels unanswered offers. Returning to the same window never revives
-  them. Neither endpoint can validate the retired generation.
+  destroying or minimizing the window, loss of the seat, desktop switch,
+  lock or end cancels unanswered offers. Returning to the same window
+  never revives them. Neither endpoint can validate the retired generation.
 - Either endpoint overflowing its ordered queue revokes the field before
   the service unlocks. The owner's overflow cancels pending input.
   SYNC_LOST follows surviving queued events. Clear press and repeat state,
@@ -819,7 +818,7 @@ whole number and the connection. Picture and buffer numbers use values
 
 | Admission | Bound | Charge and release |
 | --- | --- | --- |
-| Connections | 64 per opening PID, 212 per non-root opening UID, 212 programs per desktop | 220 ordinary opens system-wide including the compositor. The 256 kernel files leave two each for the manager, nine shells and eight engines. A protected open can only connect as its intended role. |
+| Connections | 64 per opening PID, 212 per non-root opening UID, 212 programs per desktop | Ordinary opens, the compositor's too, only while fewer than 220 of the 256 kernel files are open, whoever holds them. The 256 kernel files leave two each for the manager, nine shells and eight engines. A protected open can only connect as its intended role. |
 | Windows | 64 per connection, 128 per opening PID, 247 ordinary per desktop plus eight for its shell and one for its engine | One record on creation, returned on destruction, parent removal, desktop end or final file release. |
 | Buffer storage | Half of managed RAM less the shared revocation page globally, a quarter per desktop, an eighth reserved within the global allowance for the greeter | Data and table pages count together at every level. One opening PID can hold half a desktop allowance across all its connections. Clipboard storage counts against the desktop and global limits. Mapping lengths cover data only. |
 | Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views, 34 service picture mappings and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
@@ -838,36 +837,53 @@ background, leave room for the panel, overlay and other desktop clients.
 
 ### Protected service pictures
 
-CREATE_DESKTOP (including an unpublished reservation) and SET_SCREEN
-must leave space for two shell pictures per desktop and two engine
-pictures per ordinary desktop. One covers the running service and one
-its replacement. Managers own no windows. Each picture can cover the
-whole current output, so a panel of any depth and the greeter lock
-fit. An unaffordable creation or mode change returns ENOSPC without
-publishing it. Before SET_SCREEN the picture allowance is zero.
+Programs cannot use up the memory that a user needs to get a working
+desktop back. Every desktop keeps a share for its shell and every ordinary
+desktop one for its engine:
 
-Set ok_window_buffer.flags to OK_WINDOW_BUFFER_SERVICE on a shell layer
-or a candidate to claim one picture per connection. Use service_pixels
-and the current output dimensions. A second protected picture for that
-connection fails with ENOSPC. Use flags zero for ordinary double
-buffering. Protected charges are separate from ordinary PID and desktop
-allowances. Both consume global storage. Each protected slot accounts
-for the larger of its held storage and the current output requirement.
-Mappings survive retirement and stay charged. Reclaim the first generation
-before depending on a second replacement. Temporary allocations and
-copy failures return their slots on rollback.
+| Share | Size | Also at most |
+| --- | --- | --- |
+| Shell of an ordinary desktop | one output | an eighth of all buffer storage |
+| Engine of an ordinary desktop | a quarter of its shell's share | |
+| Greeter's shell | one output | the greeter's reserve, a quarter of all |
 
-At 1024 × 768, a protected slot needs 768 data pages plus two tables
-on a 64-bit profile, one on a 32-bit profile. For a greeter and one
-ordinary desktop the six slots require 4,620 or 4,614 pages. Of 8,191
-global storage pages that leaves 3,571 or 3,577. Four ordinary-desktop
-slots count against 6,143, leaving 3,063 or 3,067 ordinary pages.
-At 800 × 600 a slot costs 469 + 1 = 470 pages on either word size.
-Three ordinary desktops and a greeter require 14 × 470 = 6,580,
-including 5,640 ordinary pages. With no other charges a fourth ordinary
-desktop would exceed both limits. For other modes multiply
-ceil(width × height / 1024) plus its table count by two per shell
-and two per eligible engine. Count retained old slots after teardown too.
+Set ok_window_buffer.flags to OK_WINDOW_BUFFER_SERVICE on a shell layer or
+a candidate to take the picture from the share. A share holds at most two
+pictures of any size that fit it together. That is a panel with two buffers,
+or one picture of the whole screen. A single picture is never enough for
+something that changes: a presented buffer cannot be drawn again until
+another one replaces it. service_pixels is what one more such picture may
+have now, zero without a share or with two pictures. A picture larger
+than the whole share fails with EOVERFLOW, one that does not fit now with
+ENOSPC. Use flags zero for backgrounds and everything else that a desktop
+can do without. Shares are not charged to the PID or the desktop's quarter.
+
+A successor uses the same share. Its predecessor's pictures count until
+their last mapping goes, so recover in this order: RETIRE_SHELL, end the old
+process, start the new one. The compositor drops its view with its next
+scene. If CREATE_BUFFER still gives ENOSPC, wait a few milliseconds and try
+again, or start with what service_pixels allows.
+
+CREATE_DESKTOP fails with ENOSPC if the new shares do not fit. SET_SCREEN
+describes what the display already shows, so it never fails for memory. If
+larger shares do not fit then, ordinary programs get nothing more until they
+have given enough back. Before the first SET_SCREEN the shares are empty.
+
+At 1024 × 768 an output is 768 data pages plus two tables on 64-bit
+profiles, one on 32-bit profiles. With 64 MiB of managed RAM and 64-bit
+tables the shares and what they leave are, in pages:
+
+| Screen | Shell | Engine | Greeter | Left for ordinary desktops |
+| --- | --- | --- | --- | --- |
+| 800 × 600 | 470 | 117 | 470 | 5,556 |
+| 1024 × 768 | 770 | 192 | 770 | 5,181 |
+| 1280 × 1024 | 1,023 | 255 | 1,283 | 4,865 |
+| 1920 × 1080 | 1,023 | 255 | 2,029 | 4,865 |
+
+One desktop may use 4,096, so its shares never cost its own programs anything.
+Four programs beside a full background at 1024 × 768 have 3,326 pages, or
+two pictures of 800 × 529 each. A second user at 1024 × 768 can still log in
+while the first desktop is full.
 
 At 16,384 managed pages a single PID has 2,048 pages. A 1280 × 1024
 pair is too large. Each of two pictures may use 1,022 data pages on
@@ -885,10 +901,10 @@ Physical allocation, record allocation and the other admission limits
 can still prevent creation. The first direct mapping
 of a protected picture has a service slot even if ordinary mappings are
 full. Other mappings, including fork copies, use ordinary capacity.
-Two slots per shell and engine give 2 × (9 + 8) = 34 direct mappings
-and 34 picture numbers. Adding two manager files leaves 256 − 36 = 220
-ordinary opens. Per desktop 256 − 8 − 1 = 247 windows are available to
-ordinary users. Withdrawal frees the role's windows before its successor
+Two pictures per shell and engine give 2 × (9 + 8) = 34 direct mappings
+and 34 picture numbers. With two manager files that makes 36 files, so
+ordinary opens end at 256 − 36 = 220 open files. Per desktop
+256 − 8 − 1 = 247 windows are available to ordinary users. Withdrawal frees the role's windows before its successor
 connects. It need not wait for a surviving mapping to release the old file.
 
 For NEXT_OPEN, have the supervised child report readiness after exec and
@@ -917,18 +933,18 @@ Bytes below are hosted x86_64 C++23 `sizeof` values, excluding allocator
 headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
 page size is 4,096 bytes on all ten. The wire layout uses fixed widths.
-Together, the service and empty mapping table occupy 25,072 B in this model.
+Together, the service and empty mapping table occupy 25,064 B in this model.
 The desktop index and mapping pages are extra only while allocated.
 
 | Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
 | --- | --- |
-| Service | 23,288 B resident. Includes nine 864 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. Two shared rings of 64 × 32 B each for intercepted keys and waiting candidate actions. |
+| Service | 23,280 B resident. Includes nine 864 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. Two shared rings of 64 × 32 B each for intercepted keys and waiting candidate actions. |
 | Desktop index | One 4,032 B object per created desktop, freed on desktop end. 256 pointers (2,048 B) and eight 248 B blocks for geometry, visibility, focus and stacking rank. |
-| Connection and account | One 7,608 B record per open, charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
+| Connection and account | One 7,600 B record per open, charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
 | Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, decisions, repeat stops, buttons, candidate wheels and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 56 B = 896 B. A wake batch holds 256 file pointers (2,048 B). |
 | Input | 32 simultaneous press records × 24 B = 768 B. Eight device decoders × 36 B = 288 B. |
 | Native windows and surfaces | One 1,024 B record per window in a 1,024 B allocation, including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
-| Buffer records and pictures | Each buffer is 88 B, a 128 B slab charge. A compositor view is 16 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. Ordinary pictures may occupy 65,501 numbers, leaving 34 for services. The current scene uses 256 picture bucket heads (2,048 B). |
+| Buffer records and pictures | Each buffer is 80 B, a 128 B slab charge. A compositor view is 16 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. Ordinary pictures may occupy 65,501 numbers, leaving 34 for services. The current scene uses 256 picture bucket heads (2,048 B). |
 | Buffer pages | At most 8,192 × 8,192 × 4 B = 256 MiB each. For P data pages and W bytes per pointer, allocate T = ceil(P / (4,096 / W)) table pages and T × W bytes for their pointers. At maximum, 128 tables and 1,024 B on 64-bit, 64 tables and 256 B on 32-bit. One shared zero page for revoked views. |
 | Clipboard | One item per desktop, at most 1 MiB of data and a 64 B media type. Same page layout as buffers. |
 | Scene snapshot | 256 × 336 B = 86,016 B payload. Each connection has 22 page pointers (176 B). The compositor grows its snapshot by one page of 12 records at a time, at most 90,112 B cached. Concurrent copies borrow separate pages. |
@@ -1019,7 +1035,8 @@ outside the terminal and window locks.
   of modeled RAM it fills the ordinary allowance and allocates the full
   greeter reserve. The model checks that retired and cancelled buffers
   still count before disposal and only the first direct mapping of a
-  service picture gets the mapping grant. It also checks seat input handoff, two fake screens with
+  service picture gets the mapping grant. A panel is redrawn and replaced while
+  programs hold all they can get. It also checks seat input handoff, two fake screens with
   failed flushes, late copy faults and a mapping table with a recording
   backend for fork and revocation. Scene tests fragment free memory,
   take another scene, present black and attempt completion during copy.

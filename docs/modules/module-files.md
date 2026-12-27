@@ -44,8 +44,8 @@ bounded by the capacities above.
 The kernel's own services use the same table and page runs for their nodes
 (`window-service.md`). They own slot 16 (`kernel_file_slot`,
 `kernel_memory_slot`), which no module context can name, with files of their
-own, so neither side can use up the other's. The window node limits
-ordinary opens to 220 of 256 kernel files. Root and manager-designated
+own, so neither side can use up the other's. The window node refuses
+ordinary opens once 220 of its 256 files are open, its services' included. Root and manager-designated
 service opens can reach the reserve. The node checks authorization
 again before taking a reserved file. Poll and epoll pass the waiting
 process's identity to the window node even on a rescan from another task.

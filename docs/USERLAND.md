@@ -42,7 +42,7 @@ connection and activity with `GET_DESKTOPS`. `RETIRE_SHELL` withdraws
 the observed shell generation without ending the desktop. Use
 `GET_BUDGET` before sizing pictures. CREATE_BUFFER rejects ordinary
 pictures above the permanent two-picture limit with EOVERFLOW. Shell
-layers and candidates can claim a separate service picture. The child event syscall
+layers and candidates have a share of their own for two pictures. The child event syscall
 is separate from these ioctls.
 
 The roadmap tests compile this header into the kernel test path and assert that

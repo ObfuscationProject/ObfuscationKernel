@@ -724,13 +724,10 @@ void widget_boundaries()
         desk.press(30);
         desk.click(430, 120);
         const auto events = desk.events(owner);
-        CHECK(events.size() >= 2);
-        if (same)
-        {
-            CHECK(events.front().type == OK_WINDOW_EVENT_KEY && events.front().field == desk.field.field);
-            CHECK(events.front().window == desk.field.window && !events.front().values[2]);
-        }
-        CHECK(events[same].type == OK_WINDOW_EVENT_TEXT_FIELD && events[same + 1].type == OK_WINDOW_EVENT_FOCUS);
+        CHECK(events.size() >= 3);
+        CHECK(events[0].type == OK_WINDOW_EVENT_KEY && events[0].field == desk.field.field);
+        CHECK(events[0].window == desk.field.window && !events[0].values[2]);
+        CHECK(events[1].type == OK_WINDOW_EVENT_TEXT_FIELD && events[2].type == OK_WINDOW_EVENT_FOCUS);
         desk.finish_typing();
     }
     {
@@ -751,6 +748,89 @@ void widget_boundaries()
     next.press(31);
     CHECK(next.only(next.engine, OK_WINDOW_EVENT_KEY).empty());
     next.finish_typing();
+}
+
+// However the focus moves, what was typed before reaches the program it was typed
+// into. A window that is hidden, locked away or destroyed gets nothing more.
+void focus_recovery()
+{
+    enum class Way
+    {
+        click,
+        title,
+        task,
+        overlay,
+        minimize,
+        switched,
+        lock,
+        destroy
+    };
+    for (const auto way :
+         {Way::click, Way::title, Way::task, Way::overlay, Way::minimize, Way::switched, Way::lock, Way::destroy})
+    {
+        Typing desk;
+        auto& s = desk.service;
+        const auto next = desk.shown(desk.other, 410, 100);
+        const auto overlay = desk.layer(OK_WINDOW_LAYER_OVERLAY, OK_WINDOW_KEYBOARD_EXCLUSIVE);
+        CHECK(s.set_layer(desk.shell, overlay));
+        desk.click(70, 80);
+        desk.drain();
+        desk.enable();
+        desk.press(30);
+        desk.release(30);
+        desk.press(31);
+        const auto offer = desk.only(desk.engine, OK_WINDOW_EVENT_KEY).front();
+        switch (way)
+        {
+            case Way::click:
+                desk.click(430, 120);
+                break;
+            case Way::title:
+                desk.click(430, 95);
+                break;
+            case Way::task:
+                CHECK(s.task(desk.shell, {sizeof(ok_window_task), next, OK_WINDOW_TASK_ACTIVATE, 0}));
+                break;
+            case Way::overlay:
+                desk.paint(desk.shell, overlay.window);
+                break;
+            case Way::minimize:
+                CHECK(s.task(desk.shell, {sizeof(ok_window_task), desk.field.window, OK_WINDOW_TASK_MINIMIZE, 0}));
+                break;
+            case Way::switched:
+                CHECK(s.show_desktop(desk.manager, desk.greeter));
+                break;
+            case Way::lock:
+                CHECK(s.lock_desktop(desk.manager, desk.desktop_number, 1));
+                break;
+            case Way::destroy:
+                CHECK(desk.destroy_window(desk.program, desk.field.window));
+                break;
+        }
+        const bool kept = way <= Way::overlay;
+        CHECK(!s.focused() || s.focused()->number == (way == Way::overlay ? overlay.window : next));
+        CHECK(!desk.answer(offer.serial) && desk.only(desk.engine, OK_WINDOW_EVENT_KEY).empty());
+        desk.release(31);
+        std::vector<i32> told;
+        for (const auto& event : desk.events(desk.program))
+        {
+            if (event.type == OK_WINDOW_EVENT_KEY)
+            {
+                CHECK(event.window == desk.field.window && !event.values[2]);
+                CHECK(event.field == (event.serial == offer.serial && event.values[1] ? offer.field : 0));
+                told.push_back(event.values[1] ? event.values[0] : -event.values[0]);
+            }
+            else if (event.type == OK_WINDOW_EVENT_FOCUS)
+            {
+                CHECK(!event.values[0]);
+                told.push_back(0);
+            }
+        }
+        const std::vector<i32> all{30, -30, 31, 0, -31};
+        CHECK(told == (kept ? all : std::vector<i32>(way != Way::destroy)));
+        CHECK(desk.only(desk.other, OK_WINDOW_EVENT_KEY).empty() && desk.only(desk.shell, OK_WINDOW_EVENT_KEY).empty());
+        desk.finish_typing();
+    }
 }
 
 void shortcut_transition()
@@ -1407,30 +1487,100 @@ void one_popup_fit()
     desk.finish();
 }
 
+// Programs that hold all they can get cannot stop a panel, its successor or a
+// lock screen from being drawn, and drawn again.
 void protected_pictures()
 {
     Typing desk;
     auto& s = desk.service;
+    auto& shell = desk.shell;
     CHECK(s.set_screen(desk.compositor, Desk::screen(1024, 768)));
-    auto budget = sized<ok_window_budget>();
-    CHECK(s.get_budget(desk.shell, budget) && budget.service_pixels == 1024 * 768);
-    CHECK(s.get_budget(desk.program, budget) && !budget.service_pixels);
-    auto panel = desk.layer(OK_WINDOW_LAYER_PANEL);
-    CHECK(s.set_layer(desk.shell, panel));
-    auto picture1 = picture(panel.window, 1024, 768);
-    picture1.flags = OK_WINDOW_BUFFER_SERVICE;
-    auto bad = picture1;
-    bad.window = desk.field.window;
-    CHECK(code(desk.buffer(desk.program, bad).status()) == StatusCode::permission);
-    const auto before = s.pages();
-    const auto first = desk.buffer(desk.shell, picture1).value();
-    CHECK(s.pages() == before + 768 + buffer_tables(768));
-    CHECK(!desk.buffer(desk.shell, picture1) && s.get_budget(desk.shell, budget) && !budget.service_pixels);
-    CHECK(code(s.set_screen(desk.compositor, Desk::screen(8192, 8192))) == StatusCode::no_space);
-    CHECK(desk.output().width == 1024);
-    CHECK(desk.destroy_buffer(desk.shell, first.buffer));
-    CHECK(s.get_budget(desk.shell, budget) && budget.service_pixels && s.pages() == before);
+    const auto room = [&](Connection& connection)
+    {
+        auto budget = sized<ok_window_budget>();
+        CHECK(s.get_budget(connection, budget));
+        return budget;
+    };
+    const auto cost = [](u32 pages) { return pages + buffer_tables(pages); };
+    CHECK(room(shell).service_pixels == 1024 * 768 && !room(desk.program).service_pixels);
+    CHECK(room(desk.engine).service_pixels / 1024 == cost(768) / 4 - 1);
+    const auto claim = [&](Connection& connection, u32 window, u32 rows)
+    {
+        auto request = picture(window, 1024, rows);
+        request.flags = OK_WINDOW_BUFFER_SERVICE;
+        return desk.buffer(connection, request);
+    };
+    CHECK(code(claim(desk.program, desk.field.window, 1).status()) == StatusCode::permission);
+    const auto held = s.pages();
+    desk.fill(desk.other);
+    CHECK(!room(shell).available_pixels && s.pages() >= 4095);
+
+    auto options = desk.layer(OK_WINDOW_LAYER_PANEL);
+    CHECK(s.set_layer(shell, options));
+    CHECK(code(claim(shell, options.window, 769).status()) == StatusCode::overflow);
+    const auto full = s.pages();
+    const auto whole = claim(shell, options.window, 768).value();
+    CHECK(s.pages() == full + cost(768) && !room(shell).service_pixels);
+    CHECK(code(claim(shell, options.window, 1).status()) == StatusCode::no_space);
+    CHECK(desk.destroy_buffer(shell, whole.buffer) && s.pages() == full);
+    const std::array pictures{claim(shell, options.window, 383).value(), claim(shell, options.window, 383).value()};
+    CHECK(code(claim(shell, options.window, 1).status()) == StatusCode::no_space); // Two, whatever their size.
+    for (u32 i = 0; i < 6; ++i)
+    {
+        const auto& next = pictures[i % 2];
+        CHECK(s.present(shell, show(options.window, next.buffer)));
+        CHECK(desk.look().back().window == options.window && desk.done(desk.scene.serial));
+        const auto released = desk.only(shell, OK_WINDOW_EVENT_BUFFER_RELEASED);
+        CHECK(released.size() == (i ? 1 : 0));
+    }
+
+    // A successor gets the same as soon as nothing maps the old pictures.
+    auto* const old = s.map_buffer(shell, pictures[0].offset, pictures[0].length, true).value();
+    desk.close(shell);
+    shell = {};
+    CHECK(s.open(shell, 1000, nullptr, &desk.panel_owner) && desk.select_shell(desk.desktop_number, 12));
+    CHECK(s.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, desk.desktop_number)));
+    options = desk.layer(OK_WINDOW_LAYER_PANEL);
+    CHECK(code(claim(shell, options.window, 768).status()) == StatusCode::no_space);
+    CHECK(claim(shell, options.window, room(shell).service_pixels / 1024));
+    desk.unmap(*old);
+    CHECK(claim(shell, options.window, 383));
+    CHECK(s.pages() == full + cost(768));
+
+    // The screen is what it is. The shares grow as programs give memory back.
+    CHECK(s.set_screen(desk.compositor, Desk::screen(1920, 1080)) && desk.output().width == 1920);
+    CHECK(!room(desk.program).available_pixels);
+    desk.close(desk.other);
+    desk.other = {};
+    CHECK(room(desk.program).available_pixels && s.pages() < full && s.pages() > held);
     desk.finish_typing();
+}
+
+// On any screen the shares of one desktop fit beside all that its programs may use.
+void one_desktop_pays_nothing()
+{
+    for (const auto& [width, height] : {std::pair{800U, 600U}, {1024U, 768U}, {1920U, 1080U}, {8192U, 8192U}})
+    {
+        ShellDesk desk;
+        CHECK(desk.service.set_screen(desk.compositor, Desk::screen(width, height)));
+        desk.fill(desk.other);
+        CHECK(desk.service.desktop(desk.desktop_number)->pages >= 4095);
+        Connection login{};
+        CHECK(
+            desk.service.open(login, 0, nullptr, &desk.login_owner) && desk.select_shell(desk.greeter, 13)
+            && desk.service.connect(login, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter))
+        );
+        auto budget = sized<ok_window_budget>();
+        CHECK(desk.service.get_budget(login, budget));
+        CHECK(width > 1920 || budget.service_pixels >= width * height); // The lock screen covers it.
+        desk.close(login);
+        if (width <= 1024)
+        {
+            CHECK(desk.desktop(desk.manager, 3000)); // Another user still logs in.
+        }
+        desk.close(desk.shell);
+        desk.finish();
+    }
 }
 
 void repaint_budget()
@@ -1480,6 +1630,7 @@ void shell_tests()
 {
     close_during_offer();
     protected_pictures();
+    one_desktop_pays_nothing();
     repaint_budget();
     passive_chain();
     one_popup_fit();
@@ -1499,6 +1650,7 @@ void shell_tests()
     field_admission();
     candidate_fit();
     shortcut_transition();
+    focus_recovery();
     widget_boundaries();
     lost_field();
     field_peers();

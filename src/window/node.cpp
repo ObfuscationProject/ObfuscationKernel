@@ -23,7 +23,6 @@
 #include "ok/window/service.hpp"
 
 #include <new>
-#include <type_traits>
 #include <utility>
 
 namespace ok::window
@@ -240,26 +239,6 @@ Status run(Request&& request)
 }
 
 template <typename Record>
-constexpr bool known_size(u32 size)
-{
-    if (size >= sizeof(Record))
-    {
-        return size <= OK_WINDOW_MAX_RECORD;
-    }
-    if constexpr (std::is_same_v<Record, ok_window_desktops>)
-    {
-        return size >= 8 && (size - 8) % sizeof(ok_window_desktop_info) == 0;
-    }
-    return (std::is_same_v<Record, ok_window_connect> && size == 16)
-           || (std::is_same_v<Record, ok_window_create> && (size == 32 || size == 40))
-           || (std::is_same_v<Record, ok_window_screen> && size == 28)
-           || (std::is_same_v<Record, ok_window_frame> && size == 12)
-           || (std::is_same_v<Record, ok_window_output> && (size == 20 || size == 36))
-           || (std::is_same_v<Record, ok_window_budget> && (size == 8 || size == 12 || size == 16))
-           || (std::is_same_v<Record, ok_window_toplevel> && (size == 24 || size == 280));
-}
-
-template <typename Record>
 Status load(const ModuleCall& call, uptr address, Record& record)
 {
     u32 size{};
@@ -267,12 +246,11 @@ Status load(const ModuleCall& call, uptr address, Record& record)
     {
         return status;
     }
-    if (!known_size<Record>(size) || address > ~uptr{0} - (size - 1))
+    if (size < sizeof(Record) || size > OK_WINDOW_MAX_RECORD || address > ~uptr{0} - (size - 1))
     {
         return Status::invalid_argument("record size");
     }
-    const usize bytes = size < sizeof(record) ? size : sizeof(record);
-    if (auto status = native_module_copy_from_user(call, &record, address, bytes); !status)
+    if (auto status = native_module_copy_from_user(call, &record, address, sizeof(record)); !status)
     {
         return status;
     }
@@ -280,7 +258,7 @@ Status load(const ModuleCall& call, uptr address, Record& record)
     {
         return Status::invalid_argument("record size changed");
     }
-    for (usize at = bytes; at < size;)
+    for (usize at = sizeof(record); at < size;)
     {
         u8 tail[64];
         const usize count = size - at < sizeof(tail) ? size - at : sizeof(tail);
@@ -303,12 +281,7 @@ Status load(const ModuleCall& call, uptr address, Record& record)
 template <typename Record>
 Status store(const ModuleCall& call, uptr address, const Record& record)
 {
-    return native_module_copy_to_user(
-        call,
-        address,
-        &record,
-        record.size < sizeof(record) ? record.size : sizeof(record)
-    );
+    return native_module_copy_to_user(call, address, &record, sizeof(record));
 }
 
 Status create_desktop(Connection& connection, const ModuleCall& call, uptr argument)
@@ -802,13 +775,6 @@ i64 answer(const ModuleCall& call, uptr argument, Record record, Query&& query)
         const auto size = record.size;
         status = run([&](Retired&) { return query(record); });
         record.size = size;
-        if constexpr (std::is_same_v<Record, ok_window_desktops>)
-        {
-            if (status && size < 8 + record.count * sizeof(ok_window_desktop_info))
-            {
-                return -OK_ENOSPC;
-            }
-        }
     }
     return result(status ? store(call, argument, record) : status);
 }
@@ -1152,7 +1118,7 @@ public:
                     return result(buffer.status());
                 }
                 auto& picture = *buffer.value();
-                const bool reserved = picture.service_instance && !picture.mappings;
+                const bool reserved = picture.service && !picture.mappings;
                 ++picture.mappings;
                 mapping = {&picture, 0, false, reserved};
                 return 0;

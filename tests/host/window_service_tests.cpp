@@ -920,6 +920,17 @@ struct Desk : Session
         return number;
     }
 
+    // Ordinary pictures until nothing more fits.
+    void fill(Connection& connection)
+    {
+        auto budget = sized<ok_window_budget>();
+        for (u32 number = 0, count = 0; service.get_budget(connection, budget) && budget.available_pixels; ++count)
+        {
+            number = count % OK_WINDOW_MAX_BUFFERS ? number : window(connection, toplevel()).value();
+            CHECK(buffer(connection, picture(number, 1024, budget.available_pixels / 1024)));
+        }
+    }
+
     void drain()
     {
         static_cast<void>(events(program));
@@ -2524,8 +2535,8 @@ void known_orders(u32 seed)
     {
         Desk desk;
         auto& state = desk.service;
-        const usize spare = 6 * (469 + buffer_tables(469));
-        state.limit({12 + spare, 16, 4 + spare / 3});
+        // The shares of a shell and of a greeter are two pages each.
+        state.limit({16, 16, 2});
         Connection login{};
         CHECK(state.open(login, 0, nullptr) && state.connect(login, 0, role(OK_WINDOW_ROLE_PROGRAM, desk.greeter)));
         const auto form = desk.window(login, toplevel()).value();
@@ -3755,8 +3766,22 @@ void through_the_node(Machine& machine)
             CHECK(program(OK_WINDOW_IOC_CONNECT, old) == -OK_EOPNOTSUPP);
         }
     }
-    connect.size = 8;
-    CHECK(manager(OK_WINDOW_IOC_CONNECT, connect) == -OK_EINVAL);
+    // The drafts had shorter records. This version has one size for each.
+    const auto shorter = [&](u32 request, auto record)
+    {
+        for (u32 size = 0; size < sizeof(record); size += 4)
+        {
+            record.size = size;
+            CHECK(manager(request, record) == -OK_EINVAL);
+        }
+    };
+    shorter(OK_WINDOW_IOC_CONNECT, role(OK_WINDOW_ROLE_MANAGER));
+    shorter(OK_WINDOW_IOC_CREATE_WINDOW, toplevel());
+    shorter(OK_WINDOW_IOC_SET_SCREEN, Desk::screen(800, 600));
+    shorter(OK_WINDOW_IOC_FRAME_DONE, sized<ok_window_frame>());
+    shorter(OK_WINDOW_IOC_GET_BUDGET, sized<ok_window_budget>());
+    shorter(OK_WINDOW_IOC_GET_OUTPUT, sized<ok_window_output>());
+    shorter(OK_WINDOW_IOC_GET_TOPLEVEL, sized<ok_window_toplevel>());
     CHECK(manager.number(OK_WINDOW_IOC_CONNECT, 0) == -OK_EFAULT && manager.number(1, 0) == -OK_ENOTTY);
     connect = role(OK_WINDOW_ROLE_MANAGER);
     CHECK(program(OK_WINDOW_IOC_CONNECT, connect) == -OK_EPERM && manager(OK_WINDOW_IOC_CONNECT, connect) == 0);
@@ -3775,18 +3800,7 @@ void through_the_node(Machine& machine)
     CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == 0);
     CHECK(manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, desktop.desktop) == 0);
     connect = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
-    connect.size = 16;
-    connect.reserved[0] = 42;
     CHECK(program(OK_WINDOW_IOC_CONNECT, connect) == 0 && program.poll() == 0);
-    auto budget = sized<ok_window_budget>();
-    budget.size = 8;
-    budget.available_pixels = 123;
-    CHECK(
-        !program(OK_WINDOW_IOC_GET_BUDGET, budget) && budget.size == 8 && budget.max_pixels
-        && budget.available_pixels == 123
-    );
-    budget.size = 9;
-    CHECK(program(OK_WINDOW_IOC_GET_BUDGET, budget) == -OK_EINVAL);
 
     struct Extended
     {
@@ -3800,11 +3814,7 @@ void through_the_node(Machine& machine)
     extended.tail[127] = 0;
     CHECK(!manager(OK_WINDOW_IOC_GET_DESKTOPS, extended) && extended.list.size == sizeof(extended));
     CHECK(extended.list.count == 1 && extended.list.entries[0].size == sizeof(ok_window_desktop_info));
-    extended.list.size = 8;
-    CHECK(manager(OK_WINDOW_IOC_GET_DESKTOPS, extended) == -OK_ENOSPC);
-    extended.list.size = 48;
-    extended.list.entries[1].size = 123;
-    CHECK(!manager(OK_WINDOW_IOC_GET_DESKTOPS, extended) && extended.list.entries[1].size == 123);
+    shorter(OK_WINDOW_IOC_GET_DESKTOPS, sized<ok_window_desktops>());
 
     ok_window_event events[4]{};
     CHECK(program.read(events, sizeof(events)) == -OK_EAGAIN && program.read(events, 55) == -OK_EINVAL);
