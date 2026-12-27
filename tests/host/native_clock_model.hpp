@@ -155,6 +155,10 @@ Status release_idle_tables() noexcept
 OwnershipReport ownership_report() noexcept
 {
 #ifdef OK_SHUTDOWN_RUNTIME_MODEL
+#ifdef OK_NATIVE_POWER_MODEL
+    // The ownership scan may take the signal gate below net_service.
+    CHECK(!net::service_gate.owned_by_current_cpu());
+#endif
     return {
         .failure = mock::shutdown_backend_failure,
         .address_spaces = mock::shutdown_backend_owners,

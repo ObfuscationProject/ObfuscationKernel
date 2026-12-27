@@ -111,9 +111,11 @@ Layers:
   NIC in its own `shutdown_preflight`. One hold of the service gate covers the
   owner checks and the module and extension inspection. PREPARE only tries the
   gate for a moment (EBUSY), because a holder may wait for entropy longer than
-  PID 1's deadline. The drained inspection waits for it. At COMMIT the caller holds net_service across the decision and
-  up to 65536 TX-only samples. Each reaps completions and reports the
-  outstanding count. Only would_block is transient. Offer accepted frames
+  PID 1's deadline. The drained inspection waits for the gate. COMMIT validates
+  ownership under the BKL before taking `net_service` (see locking.md).
+  The gate covers publication of pending and up to 65536 TX-only samples.
+  Each reaps completions and reports the outstanding count.
+  Only would_block is transient. Offer accepted frames
   oldest first between samples. Count residual software frames as dropped
   and unconfirmed submissions as abandoned. A device error prevents a clean
   seal. Frames the device still holds at the bound do not (a NIC without a

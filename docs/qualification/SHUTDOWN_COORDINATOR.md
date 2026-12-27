@@ -22,9 +22,10 @@ entropy snapshots need their own gates. Only CPU 0 advances shutdown.
 PREPARE performs read-only capability and exact-owner admission before services
 retire. Unsupported preflight returns to idle without publishing an action. A
 repeat PREPARE for the prepared action returns the same ticket; conflicts fail.
-COMMIT reauthenticates the caller and checks actual service/child quiescence
-through the adapter, then closes network admission and queues cleanup. Repeated queued COMMIT acknowledges
-the same ticket without executing callbacks again.
+COMMIT reauthenticates the caller, checks service and child quiescence and
+queues cleanup under the BKL. The ownership report may take the signal gate,
+so validation finishes before COMMIT takes the network gate to close admission.
+Repeated queued COMMIT acknowledges the same ticket without executing callbacks again.
 
 The outer boot loop must observe the queued latch before network, GUI, module
 supervision or native dispatch. `check_outer_boundary` must prove that the entire

@@ -157,7 +157,7 @@ public:
 
     Status shutdown_transmit_idle(Kernel&, usize& pending) override
     {
-        CHECK(net::service_gate.owned_by_current_cpu());
+        CHECK(native_shutdown_pending() && net::service_gate.owned_by_current_cpu());
         pending = ++tx_samples <= busy_samples ? 2 : 0;
         if (tx_fault)
         {

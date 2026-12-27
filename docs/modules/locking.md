@@ -332,9 +332,12 @@ So does every syscall whose `bkl_required` row is `unlocked`
    while other CPUs can still issue requests under their own gates.
    COMMIT checks child quiescence before the native ownership report, since
    a running service updates its backend frame outside the BKL.
-   COMMIT publishes a one-way pending flag with release ordering under
-   `net_service`. The poller tests it inside the same gate. Unlocked
-   steps read it with acquire ordering before dispatch or secondary IRQ
+   Finish validation and queue the ticket under the BKL before taking
+   `net_service` (13). The report may take `signal` (12), and signal
+   teardown can enter the network gate. Never take them in reverse order.
+   COMMIT then holds `net_service` across the release store of the one-way
+   pending flag and the TX drain. The poller tests it inside the same gate.
+   Unlocked steps read it with acquire ordering before dispatch or secondary IRQ
    draining. CPU 0 closes steps and waits for empty slots, then stops the
    secondaries through hotplug. Both waits drop the BKL. Park acknowledges
    completion of any bottom half that passed the flag check. Only then

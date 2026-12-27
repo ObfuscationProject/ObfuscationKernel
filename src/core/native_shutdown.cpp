@@ -198,11 +198,12 @@ Status commit_native_shutdown(Kernel& kernel, ShutdownTicket ticket)
     {
         return caller.status();
     }
-    // Finish the last ordinary poll before the irreversible decision.
-    const net::ServiceScope service;
-    auto status = coordinator.commit(caller.value(), ticket);
+    // The BKL protects the ticket. The ownership report may take the signal gate.
+    const auto status = coordinator.commit(caller.value(), ticket);
     if (status && !native_shutdown_pending())
     {
+        // Finish the last ordinary poll before closing admission to the poller.
+        const net::ServiceScope service;
         pending.store(true, std::memory_order_release);
         services.transmit_status = kernel.shutdown_drain_transmit(services.abandoned_frames);
         if (smp::current_cpu())
