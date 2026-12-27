@@ -439,6 +439,7 @@ void pressure_and_cleanup(Kernel& kernel)
         CHECK(kernel.scheduler().open_description(owners[i].read_description)->references == 9);
     }
     CHECK(count == 64 && native::poll_objects.accounting().live_objects == 64);
+    CHECK(native::wait_scan(native::poll_objects, native::poll_waits).size() == native::poll_waits.size());
     CHECK(native::poll_objects.accounting().backing_pages == native::poll_object_pages);
     CHECK(
         native::page_pool.object_count() == native::poll_object_pages

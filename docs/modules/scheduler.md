@@ -334,3 +334,11 @@ fork, clone, exec, exit and wait still dispatch under the lock:
 Their lineage writes also hold the task table, so the free readers
 (getppid, getpgid, getsid, kill's lookups) see a consistent tree.
 
+
+### Empty wait indexes
+
+Housekeeping reads the live object count under each pool lock before
+walking the poll, pipe read/write, PTY, child and UDP indexes. The two
+Linux UDP passes share a pool. The eight empty walks cost zero index
+visits instead of 1,024 per pass. Populated indexes retain their full
+ownership checks. UDP change notifications still run for poll listeners.

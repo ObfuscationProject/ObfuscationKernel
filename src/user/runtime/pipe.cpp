@@ -1,5 +1,6 @@
 // Blocking pipe read/write continuations, including vectored I/O.
 #include "private.hpp"
+#include "wait_scan.hpp"
 
 namespace ok::user::native
 {
@@ -272,7 +273,7 @@ void cancel_pipe_read(Kernel& kernel, sched::ProcessId pid)
 
 void prune_pipe_reads(Kernel& kernel)
 {
-    for (const auto& entry : pipe_read_waits)
+    for (const auto& entry : wait_scan(pipe_read_objects, pipe_read_waits))
     {
         if (!entry.pid)
         {
@@ -687,7 +688,7 @@ bool IoOwner::current(const sched::ProcessControlBlock& process, const sched::Th
 
 void prune_pipe_writes(Kernel& kernel)
 {
-    for (const auto& entry : pipe_write_waits)
+    for (const auto& entry : wait_scan(pipe_write_objects, pipe_write_waits))
     {
         if (!entry.pid)
         {

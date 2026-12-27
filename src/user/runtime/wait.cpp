@@ -4,6 +4,7 @@
 #include "ok/abi/linux_usage.hpp"
 #include "ok/smp/hotplug.hpp"
 #include "private.hpp"
+#include "wait_scan.hpp"
 
 namespace ok::user::native
 {
@@ -214,7 +215,7 @@ static bool tcp_installed(const sched::ProcessControlBlock& process, const PollW
 // here; wakes and deadlines complete a poll and its owner settles it.
 void prune_poll_waits(Kernel& kernel)
 {
-    for (const auto& entry : poll_waits)
+    for (const auto& entry : wait_scan(poll_objects, poll_waits))
     {
         if (!entry.pid)
         {
@@ -1285,7 +1286,7 @@ void cancel_child_wait(Kernel& kernel, sched::ProcessId pid)
 
 void prune_child_waits(Kernel& kernel)
 {
-    for (const auto& entry : child_waits)
+    for (const auto& entry : wait_scan(child_wait_objects, child_waits))
     {
         if (!entry.pid)
         {

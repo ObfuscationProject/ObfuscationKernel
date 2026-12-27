@@ -21,6 +21,26 @@ int main()
     CHECK(native::prepare_native_thread(thread));
     thread.native_active = true;
     native::started = true;
+    const auto scan = []
+    {
+        usize slots = 0;
+        for (const auto& entry : native::wait_scan(native::poll_objects, native::poll_waits))
+        {
+            static_cast<void>(entry);
+            ++slots;
+        }
+        return slots;
+    };
+    const auto empty_pass = [&]
+    {
+        return scan() + native::wait_scan(native::pipe_read_objects, native::pipe_read_waits).size()
+               + native::wait_scan(native::pipe_write_objects, native::pipe_write_waits).size()
+               + native::wait_scan(native::pty_wait_objects, native::pty_waits).size()
+               + native::wait_scan(native::child_wait_objects, native::child_waits).size()
+               + native::wait_scan(native::native_udp_receive_objects, native::native_udp_receive_waits).size()
+               + 2 * native::wait_scan(native::linux_udp_receive_objects, native::linux_udp_receive_waits).size();
+    };
+    CHECK(empty_pass() == 0);
     auto pipes = kernel.posix().pipe(posix::o_NONBLOCK);
     CHECK(pipes);
     const auto reader = process->fd_table().entry(pipes.value()[0])->description;
@@ -33,6 +53,7 @@ int main()
     request.timeout = {0, 50};
     bool complete = true;
     CHECK(native::begin_poll(kernel, pid, request, complete) == 0 && !complete);
+    CHECK(empty_pass() == native::poll_waits.size());
     const auto first = thread.wait_registration.ticket();
     CHECK(thread.wait_registration.pending(first));
     CHECK(kernel.scheduler().open_description(reader)->references == 2);
@@ -49,6 +70,7 @@ int main()
     CHECK(native::step(kernel));
     CHECK(mock::outputs == outputs && thread.native_frame.registers[0] == 0xabc);
     CHECK(kernel.scheduler().open_description(reader)->references == 1);
+    CHECK(scan() == 0);
     CHECK(thread.wait_registration.pending(replacement) && thread.native_deadline.armed());
     CHECK(!kernel.scheduler().complete_wait(first, WaitCompletion::ready));
     mock::now += 100;
