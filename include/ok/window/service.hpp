@@ -242,6 +242,23 @@ struct Desktop
     u32 windows{};
     WindowIndex* index{};
     Window* popups{};
+
+    template <typename Visit>
+    void visit_popups(Visit&& visit)
+    {
+        // Snapshot newest first. A visit may unlink its popup.
+        std::array<u8, OK_WINDOW_MAX_DESKTOP_WINDOWS> slots;
+        usize count = 0;
+        for (auto* popup = popups; popup; popup = popup->popup_next)
+        {
+            slots[count++] = static_cast<u8>(popup->number);
+        }
+        while (count)
+        {
+            visit(*index->slots[slots[--count]]);
+        }
+    }
+
     Connection* shell{};
     u64 shell_generation{};
     Account* designated{};

@@ -115,22 +115,12 @@ void Service::hide_popup(Window& window)
 
 void Service::fit_popups(Desktop& desktop)
 {
-    if (!desktop.popups)
-    {
-        return;
-    }
-    // The popup list is newest first. Place parents before their children.
-    std::array<u8, OK_WINDOW_MAX_DESKTOP_WINDOWS> slots;
-    usize count = 0;
-    for (auto* popup = desktop.popups; popup; popup = popup->popup_next)
-    {
-        slots[count++] = static_cast<u8>(popup->number);
-    }
-    while (count)
-    {
-        auto& window = *desktop.index->slots[slots[--count]];
-        resolve_popup(window);
-        index_window(window);
-    }
+    desktop.visit_popups(
+        [&](Window& window)
+        {
+            resolve_popup(window);
+            index_window(window);
+        }
+    );
 }
 } // namespace ok::window

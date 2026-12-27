@@ -3246,18 +3246,33 @@ void Service::set_state(Window& toplevel, u32 state)
 // A press outside a menu closes it: every popup that `kept` is not part of.
 void Service::dismiss_others(Desktop& desktop, const Window* kept, u32 serial)
 {
-    for (auto* window = desktop.popups; window; window = window->popup_next)
+    if (!desktop.popups)
     {
-        const auto* ancestor = window;
-        while (ancestor->parent && ancestor->passive)
-        {
-            ancestor = ancestor->parent;
-        }
-        if (ancestor->parent && (!kept || !within(*kept, *ancestor)))
-        {
-            dismiss_one(*window, serial);
-        }
+        return;
     }
+    WindowMask survive{};
+    for (; kept && kept->parent; kept = kept->parent)
+    {
+        mark(survive, kept->number, true);
+    }
+    const auto stays = [&](const Window& window)
+    {
+        const u32 slot = slot_of(window.number);
+        return survive[slot / 32] & (1U << (slot % 32));
+    };
+    desktop.visit_popups(
+        [&](Window& window)
+        {
+            if (window.passive && (!window.parent->parent || stays(*window.parent)))
+            {
+                mark(survive, window.number, true);
+            }
+            if (!stays(window))
+            {
+                dismiss_one(window, serial);
+            }
+        }
+    );
 }
 
 void Service::show(Desktop* desktop)

@@ -1263,6 +1263,31 @@ void exclusive_retirement()
     desk.finish();
 }
 
+void passive_chain()
+{
+    Desk desk;
+    auto& p = desk.program;
+    auto parent = desk.shown(p, 100, 100);
+    std::vector<u32> order;
+    for (u32 i = 1; i < OK_WINDOW_MAX_WINDOWS; ++i)
+    {
+        auto menu = popup(parent);
+        menu.flags = i == 32 ? 0 : OK_WINDOW_CREATE_PASSIVE;
+        parent = desk.window(p, menu).value();
+        order.push_back(parent);
+    }
+    usize count = 0;
+    p.desktop->visit_popups([&](Window& popup) { CHECK(order.at(count++) == popup.number); });
+    CHECK(count == order.size());
+    desk.click(2, 2);
+    CHECK(desk.only(p, OK_WINDOW_EVENT_DISMISSED).size() == 32);
+    for (usize i = 0; i < order.size(); ++i)
+    {
+        CHECK(desk.at(order[i]).dismissed == (i >= 31));
+    }
+    desk.finish();
+}
+
 void one_popup_fit()
 {
     ShellDesk desk;
@@ -1332,6 +1357,7 @@ void shell_tests()
 {
     close_during_offer();
     repaint_budget();
+    passive_chain();
     one_popup_fit();
     exclusive_retirement();
     repeated_notifications();

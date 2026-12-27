@@ -193,7 +193,8 @@ the device that began it is lost, whatever other devices hold.
   still holds the buffer. Wait separately for BUFFER_RELEASED.
   Use GRABBED with the newest press serial received for this root to reject
   delayed openings. A press outside dismisses a grabbed or flagless popup.
-  PASSIVE skips this grab. Only GRABBED takes a serial. Ancestor dismissal
+  PASSIVE inherits survival from its parent. Outside presses mark the
+  target ancestry once, then visit each popup once, parent first. Only GRABBED takes a serial. Ancestor dismissal
   and root focus loss still close descendants. The toolkit handles keyboard
   navigation at the root.
   `DISMISSED` carries the outside press serial, or zero when no
