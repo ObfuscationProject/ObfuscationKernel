@@ -8,6 +8,7 @@ struct PathMetrics
 {
     unsigned walks{}, searches{}, crossings{}, sweeps{}, parents{}, operations{};
     unsigned clears{}, nodes{}, buffers{};
+    unsigned duplicate_slots{}, description_slots{}, detached_slots{};
     unsigned metadata{}, hits{}, evictions{}, crc_bytes{};
 };
 

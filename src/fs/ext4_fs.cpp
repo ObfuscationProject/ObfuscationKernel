@@ -196,6 +196,7 @@ Status Ext4FileSystem::drain_detached()
             }
             for (const auto& node : nodes_)
             {
+                OK_PATH_COUNT(detached_slots);
                 if (node.phase_ == Ext4Node::Phase::detached && !node.references_)
                 {
                     number = node.ino_;
@@ -266,6 +267,29 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
     {
         ext4_detail::latch_record.note(ext4_detail::latch_site::namespace_mutation, "uncommitted namespace mutation");
     }
+    const auto ready = [this]
+    {
+        for (const auto& node : nodes_)
+        {
+            OK_PATH_COUNT(detached_slots);
+            if (node.phase_ == Ext4Node::Phase::detached && !node.references_)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    // Without batch work the first empty scan can also be the last.
+    if (!failed_ && !transaction_count_ && !report_.dirty_pages && !undo_changed())
+    {
+        smp::ScopedSpinLock guard(identity_lock_);
+        if (!ready())
+        {
+            undo_active_ = false;
+            open_gate();
+            return {};
+        }
+    }
     for (;;)
     {
         auto status = drain_detached();
@@ -288,15 +312,7 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
             open_gate();
             return status;
         }
-        bool ready{};
-        for (const auto& node : nodes_)
-        {
-            if (node.phase_ == Ext4Node::Phase::detached && !node.references_)
-            {
-                ready = true;
-            }
-        }
-        if (ready)
+        if (ready())
         {
             continue;
         }
