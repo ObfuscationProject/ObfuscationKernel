@@ -2305,11 +2305,13 @@ bool route_module_file(Kernel& kernel, sched::ProcessControlBlock& process, i32 
     {
         return false;
     }
-    const auto* slot = process.fd_table().entry(fd);
-    const auto* open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-    if (!open || !open->module_file)
     {
-        return false;
+        const sched::FilesLock::Lock::Guard files(process.resources().files_lock.lock());
+        const auto* slot = process.fd_table().entry(fd);
+        if (!slot || !slot->used || !slot->open || !slot->open->module_file)
+        {
+            return false;
+        }
     }
     route_descriptor(kernel, process, fd, route);
     if (route.free && route.pinned && route.pinned->get() && route.pinned->get()->module_file)
@@ -2476,7 +2478,7 @@ void route_fd(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool 
     else
     {
         const auto* slot = process.fd_table().entry(fd);
-        open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+        open = slot && slot->used ? slot->open : nullptr;
     }
     // Desktop descriptors (eventfd, epoll) stay under the lock as well.
     route.console = open

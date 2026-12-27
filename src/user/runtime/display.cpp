@@ -93,14 +93,14 @@ struct Target
     const sched::OpenFileDescription* description{nullptr};
 };
 
-Target target_of(Kernel& kernel, sched::ProcessControlBlock& process, uptr fd)
+Target target_of(sched::ProcessControlBlock& process, uptr fd)
 {
     if (static_cast<__INTPTR_TYPE__>(fd) < 0 || fd >= sched::max_process_fds)
     {
         return {};
     }
     const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    const auto* description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+    const auto* description = slot && slot->used ? slot->open : nullptr;
     if (!description || !description->used || !description->node)
     {
         return {};
@@ -511,7 +511,7 @@ bool display_ioctl(
     i64& result
 )
 {
-    const auto target = target_of(kernel, process, a[0]);
+    const auto target = target_of(process, a[0]);
     if (target.node.kind != fs::DisplayNodeKind::none)
     {
         smp::check_bkl("display.ioctl");
@@ -591,7 +591,7 @@ bool display_read(
     i64& result
 )
 {
-    const auto target = target_of(kernel, process, a[0]);
+    const auto target = target_of(process, a[0]);
     if (target.node.kind == fs::DisplayNodeKind::none)
     {
         return false;
@@ -696,13 +696,13 @@ bool display_read(
     }
 }
 
-bool display_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const std::array<uptr, 6>& a, i64& result)
+bool display_mmap(Kernel&, sched::ProcessControlBlock& process, const std::array<uptr, 6>& a, i64& result)
 {
     if (a[3] & posix::map_ANONYMOUS)
     {
         return false;
     }
-    const auto target = target_of(kernel, process, a[4]);
+    const auto target = target_of(process, a[4]);
     if (target.node.kind == fs::DisplayNodeKind::none)
     {
         return false;

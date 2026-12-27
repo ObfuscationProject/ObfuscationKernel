@@ -84,7 +84,7 @@ i64 run_unix_path_call(
     for (unsigned attempt = 0; attempt < 8 && result == would_wait && !dontwait; ++attempt)
     {
         const auto* slot = process.fd_table().entry(static_cast<i32>(static_cast<u32>(fd)));
-        const auto* open = slot && slot->used ? scheduler.open_description(slot->description) : nullptr;
+        const auto* open = slot && slot->used ? slot->open : nullptr;
         if (!open || (open->flags & posix::o_NONBLOCK))
         {
             return result;

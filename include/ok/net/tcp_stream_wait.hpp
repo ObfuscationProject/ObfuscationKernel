@@ -167,7 +167,7 @@ public:
             return Status::no_memory("TCP wait record pool is full");
         }
         const auto* slot = process->fd_table().entry(fd);
-        const auto* open = slot && slot->used ? scheduler_.open_description(slot->description) : nullptr;
+        const auto* open = slot && slot->used ? slot->open : nullptr;
         if (!open || !open->references || !open->native_tcp_handle)
         {
             return Status::bad_descriptor("TCP wait descriptor is unavailable");

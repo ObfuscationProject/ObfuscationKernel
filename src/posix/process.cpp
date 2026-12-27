@@ -66,7 +66,10 @@ ResourceLimit PosixService::resource_limit(u32 resource) const
         case 3:
             return ResourceLimit{.current = 8 * 1024 * 1024, .maximum = 8 * 1024 * 1024};
         case 7:
-            return ResourceLimit{.current = max_open_files, .maximum = max_open_files};
+        {
+            const auto& limit = resources().limits.open_files;
+            return ResourceLimit{.current = limit.current, .maximum = limit.maximum};
+        }
         default:
             return ResourceLimit{.current = ~u64{0}, .maximum = ~u64{0}};
     }

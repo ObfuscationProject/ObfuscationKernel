@@ -93,6 +93,9 @@ public:
 
     OpenFileDescription* get(u16 id) const
     {
+#if defined(OK_HOSTED_LOCK_MODEL)
+        ++lookup_counts.descriptions;
+#endif
         auto* page = id < max_open_descriptions ? pages_[id / width] : nullptr;
         if (!page)
         {

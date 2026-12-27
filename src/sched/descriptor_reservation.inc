@@ -59,44 +59,29 @@ Result<DescriptorReservation> SchedulerState::prepare_descriptor(u64 pid)
     {
         return Status::overflow("prepared descriptor operation count exhausted");
     }
-    auto token = next_descriptor_token();
-    if (!token)
-    {
-        return token.status();
-    }
     auto id = allocate_description({});
     if (!id)
     {
         return id.status();
     }
-    i32 fd = -1;
-    {
-        const FilesGuard files(resources.files_lock.lock());
-        for (i32 candidate = 0; candidate < resources.limits.descriptors(); ++candidate)
-        {
-            if (!resources.files.contains(candidate))
-            {
-                fd = candidate;
-                break;
-            }
-        }
-        if (fd >= 0)
-        {
-            resources.files.entry(fd)->reservation = token.value();
-            ++resources.prepared_descriptor_operations;
-        }
-    }
-    if (fd < 0)
+    auto reserved = reserve_descriptor_slot(resources);
+    if (!reserved)
     {
         discard_description(id.value());
-        return Status::process_file_limit("prepared descriptor table is full");
+        return reserved.status();
+    }
+    const auto fd = reserved.value().fd;
+    const auto token = reserved.value().token;
+    {
+        const FilesGuard files(resources.files_lock.lock());
+        ++resources.prepared_descriptor_operations;
     }
     {
         const OfdGuard table(ofd_table_);
-        open_description(id.value())->reservation = token.value();
+        open_description(id.value())->reservation = token;
         ++active_descriptor_reservations_;
     }
-    return DescriptorReservation{*this, pid, fd, id.value(), token.value()};
+    return DescriptorReservation{*this, pid, fd, id.value(), token};
 }
 
 Status SchedulerState::validate_descriptor_reservation(const DescriptorReservation& operation) const
@@ -133,7 +118,7 @@ Status SchedulerState::cancel_descriptor_reservation(DescriptorReservation& oper
     auto& resources = find(operation.pid_)->resources();
     {
         const FilesGuard files(resources.files_lock.lock());
-        *resources.files.entry(operation.fd_) = {};
+        resources.files.assign(operation.fd_, {});
         --resources.prepared_descriptor_operations;
         const OfdGuard table(ofd_table_);
         descriptions_.retire(operation.description_);
@@ -159,12 +144,16 @@ i32 SchedulerState::publish_descriptor_reservation(
         descriptions_.publish(operation.description_, description);
         count_pipe_endpoints(description, +1);
         --active_descriptor_reservations_;
-        *resources.files.entry(operation.fd_) = FileDescriptor{
-            .used = true,
-            .close_on_exec = close_on_exec,
-            .description = operation.description_,
-            .installation = operation.token_
-        };
+        resources.files.assign(
+            operation.fd_,
+            FileDescriptor{
+                .used = true,
+                .close_on_exec = close_on_exec,
+                .description = operation.description_,
+                .open = open_description(operation.description_),
+                .installation = operation.token_
+            }
+        );
         --resources.prepared_descriptor_operations;
     }
     operation.owner_ = nullptr;

@@ -1417,11 +1417,10 @@ public:
     );
     // Gives an unpublished reserved slot back; nothing else changes.
     void cancel_descriptor_slot(ProcessResources& resources, DescriptorSlot& slot);
-    // Clears every slot in [first, last] that `select` accepts (close_range,
+    // Clears matching slots in [first, last] (close_range,
     // exec's close-on-exec pass) under the files lock, a batch at a time, and
     // releases each batch's descriptions after dropping the lock (RetireList).
-    template <typename Select>
-    Status close_descriptors(ProcessResources& resources, i32 first, i32 last, Select select);
+    Status close_descriptors(ProcessResources& resources, i32 first, i32 last, bool exec);
     Status close_descriptor_range(ProcessResources& resources, i32 first, i32 last);
     Status close_on_exec_descriptors(ProcessResources& resources);
     // Arms the calling thread's pipe read or write wait under the pipe lock

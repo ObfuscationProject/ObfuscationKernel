@@ -364,7 +364,21 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
 )
 {
     static_cast<void>(nonblocking);
+    const auto capacity = descriptor_capacity;
+    const auto destination = preview;
+    i32 missing = -1;
+    for (;;)
     {
+        if (missing >= 0)
+        {
+            if (auto status = resources.files.ensure(missing, pipe_pages_, &resources.files_lock); !status)
+            {
+                return status;
+            }
+            missing = -1;
+        }
+        descriptor_capacity = capacity;
+        preview = destination;
         const FilesGuard files(resources.files_lock.lock());
         const auto* slot = resources.files.entry(fd);
         if (!slot || !slot->used)
@@ -425,6 +439,26 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
                     return Status::overflow("open description reference limit exceeded");
                 }
             }
+            // Grow outside all three locks, then revalidate the stream and rights.
+            i32 start = 0;
+            for (usize i = 0; i < held; ++i)
+            {
+                const auto number = resources.files.lowest_free(start, resources.limits.descriptors());
+                if (number < 0)
+                {
+                    break;
+                }
+                if (!resources.files.entry(number))
+                {
+                    missing = number;
+                    break;
+                }
+                start = number + 1;
+            }
+            if (missing >= 0)
+            {
+                continue;
+            }
         }
         ++open->references; // The operation's hold of the stream.
         const auto token = next_unix_receive_token_++;
@@ -447,15 +481,15 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
         {
             const auto& record = buffer.rights[operation.record_];
             const auto limit = descriptor_capacity < max_unix_rights ? descriptor_capacity : max_unix_rights;
-            for (i32 number = 0; number < resources.limits.descriptors() && operation.held_count_ < record.count
-                                 && operation.held_count_ < limit;
-                 ++number)
+            i32 start = 0;
+            while (operation.held_count_ < record.count && operation.held_count_ < limit)
             {
-                auto* target = resources.files.entry(number);
-                if (target->used || target->reservation)
+                const auto number = resources.files.lowest_free(start, resources.limits.descriptors());
+                if (number < 0)
                 {
-                    continue;
+                    break;
                 }
+                start = number + 1;
                 const auto id = record.descriptions[operation.held_count_];
                 auto* held = open_description(id);
                 // A right's description is live (its queue edge holds it).
@@ -464,7 +498,7 @@ Result<UnixReceive> SchedulerState::prepare_unix_receive(
                     break;
                 }
                 ++held->references;
-                target->reservation = operation.token_;
+                resources.files.assign(number, {.reservation = operation.token_});
                 operation.fds_[operation.held_count_] = number;
                 operation.held_[operation.held_count_++] = id;
             }
@@ -487,7 +521,7 @@ void SchedulerState::cancel_unix_receive(UnixReceive& operation)
             auto* slot = resources.files.entry(operation.fds_[index]);
             if (slot && slot->reservation == operation.token_)
             {
-                *slot = {};
+                resources.files.assign(operation.fds_[index], {});
             }
         }
         --resources.unix_receive_operations;
@@ -545,12 +579,16 @@ Result<usize> SchedulerState::commit_unix_receive(UnixReceive& operation)
             {
                 for (usize index = 0; index < operation.held_count_; ++index)
                 {
-                    *resources.files.entry(operation.fds_[index]) = FileDescriptor{
-                        .used = true,
-                        .close_on_exec = operation.close_on_exec_,
-                        .description = operation.held_[index],
-                        .installation = operation.token_
-                    };
+                    resources.files.assign(
+                        operation.fds_[index],
+                        FileDescriptor{
+                            .used = true,
+                            .close_on_exec = operation.close_on_exec_,
+                            .description = operation.held_[index],
+                            .open = open_description(operation.held_[index]),
+                            .installation = operation.token_
+                        }
+                    );
                 }
                 --resources.unix_receive_operations;
                 --active_unix_receives_;

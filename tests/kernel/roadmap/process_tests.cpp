@@ -331,10 +331,8 @@ Status verify_process_lifecycle(Kernel& kernel, std::span<const std::byte> elf, 
 
     const auto references_before_fork = processes.scheduler().open_description(shared_description)->references;
     usize inherited_references{};
-    for (const auto& slot : user_process->fd_table().entries())
-    {
-        inherited_references += slot.used && slot.description == shared_description;
-    }
+    user_process->fd_table().visit([&](i32, const auto& slot)
+                                   { inherited_references += slot.description == shared_description; });
     auto child = processes.fork(user.value());
     if (!child)
     {

@@ -1618,6 +1618,111 @@ void description_capacity()
     CHECK(slots.claim(nullptr, false, {}).value() == 4000);
 }
 
+void descriptor_leaves()
+{
+    static_assert(sizeof(FileDescriptorTable) < 1024);
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto pid = f.process();
+    auto& r = f.resources(pid);
+    constexpr i32 last = max_process_fds - 1;
+    alignas(4096) static std::array<std::byte, 8192> backing{};
+    static memory::FrameAllocator frames;
+    static memory::FrameMetadataStorage<8> metadata;
+    static FilePages pool;
+    memory::MemoryRegion region{reinterpret_cast<uptr>(backing.data()), backing.size(), memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    CHECK(pool.activate(frames, FilePages::Source::linker_reserved, 1));
+    s.bind_pipe_pages(pool);
+    CHECK(!r.files.entry(last));
+    CHECK(s.install_descriptor(r, last, 1, true));
+    auto* open = s.open_description(1);
+    const auto refs = open->references;
+    CHECK(s.fork_process(pid).status().code() == StatusCode::no_memory);
+    CHECK(open->references == refs && pool.object_count() == 1);
+    CHECK(r.limits.update(r.limits.open_files, {3, max_process_fds}, false) == 0);
+    CHECK(!s.reserve_descriptor_slot(r));
+    for (bool shared : {false, true})
+    {
+        for (i32 fd : {1, last})
+        {
+            LookupCounts total{};
+            for (usize i = 0; i < 10000; ++i)
+            {
+                lookup_counts = {};
+                auto pin = s.pin_descriptor(r, fd, shared);
+                CHECK(pin.get() == open);
+                total.slots += lookup_counts.slots;
+                total.leaves += lookup_counts.leaves;
+                total.descriptions += lookup_counts.descriptions;
+            }
+            CHECK(total.slots == 10000 && total.leaves == (fd == last ? 10000u : 0u) && !total.descriptions);
+            std::printf(
+                "pins=10000 shared=%d fd=%d slots=%zu leaves=%zu ofd_probes=%zu\n",
+                shared,
+                fd,
+                total.slots,
+                total.leaves,
+                total.descriptions
+            );
+        }
+    }
+    CHECK(s.close_on_exec_descriptors(r));
+    CHECK(!r.files.contains(last) && pool.object_count() == 1);
+    CHECK(s.drain_all_resources() && !pool.object_count());
+    expect_clean_checks();
+}
+
+void descriptor_snapshot()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto pid = f.process();
+    auto& r = f.resources(pid);
+    constexpr i32 last = max_process_fds - 1;
+    auto a = s.reserve_descriptor_slot(r, 31);
+    auto b = s.reserve_descriptor_slot(r, 31);
+    CHECK(a && b && a.value().fd == 31 && b.value().fd == 32);
+    CHECK(s.install_descriptor(r, last, 1, true));
+    auto* open = s.open_description(1);
+    const auto refs = open->references;
+    const auto first = s.open_description(0)->references;
+    open->references = ~usize{0} - 1;
+    CHECK(s.fork_process(pid).status().code() == StatusCode::overflow);
+    CHECK(open->references == ~usize{0} - 1 && s.open_description(0)->references == first);
+    open->references = refs;
+    auto child = s.fork_process(pid);
+    CHECK(child);
+    auto& copy = f.resources(child.value());
+    CHECK(!copy.files.has_reservations() && copy.files.lowest_free(31, last) == 31);
+    CHECK(copy.files.entry(last)->open == open && open->references == refs + 2);
+    CHECK(s.close_descriptor_range(copy, 3, last - 1) && copy.files.contains(last));
+    CHECK(s.close_on_exec_descriptors(copy) && !copy.files.contains(last));
+    CHECK(r.files.contains(last));
+    s.cancel_descriptor_slot(r, a.value());
+    s.cancel_descriptor_slot(r, b.value());
+    for (i32 fd = 3; fd < last; ++fd)
+    {
+        CHECK(r.files.lowest_free(0, max_process_fds) == fd);
+        CHECK(s.install_descriptor(r, fd, 1));
+    }
+    CHECK(r.files.lowest_free(0, max_process_fds) == -1);
+    lookup_counts = {};
+    auto dense = s.fork_process(pid);
+    const auto probes = lookup_counts;
+    // Include child stdio setup and the private leaf rechecks.
+    CHECK(probes.slots <= 4 * max_process_fds + 32);
+    CHECK(probes.descriptions <= max_process_fds + 32);
+    std::printf("fork_fds=%zu slots=%zu ofd_probes=%zu\n", max_process_fds, probes.slots, probes.descriptions);
+    CHECK(dense && f.resources(dense.value()).files.open_count() == max_process_fds);
+    CHECK(s.close_descriptor_range(r, 31, last));
+    CHECK(r.files.open_count() == 31 && r.files.lowest_free(0, max_process_fds) == 31);
+    CHECK(s.drain_all_resources() && !s.open_description_count());
+    expect_clean_checks();
+}
+
 void poll_link_capacity()
 {
     const smp::ScopedHostedCpu cpu{0};
@@ -1640,6 +1745,8 @@ void poll_link_capacity()
 
 int main()
 {
+    descriptor_leaves();
+    descriptor_snapshot();
     poll_link_capacity();
     description_capacity();
     description_pages();

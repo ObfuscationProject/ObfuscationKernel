@@ -640,6 +640,7 @@ Status test_native_udp_description_owner(Kernel& kernel)
     static net::NativeUdpService alternate_service;
     auto& owner = kernel.native_udp();
     auto& scheduler = kernel.scheduler();
+    // These aliases precede activation of the native frame pool.
     sched::ProcessResources resources{};
     if (owner.active_sockets() || alternate_service.active_sockets())
     {
@@ -668,15 +669,15 @@ Status test_native_udp_description_owner(Kernel& kernel)
         return Status::fault("zero-reference UDP reservation allowed service replacement");
     }
 
-    if (auto status = scheduler.install_descriptor(resources, 10, description.value()); !status.ok())
+    if (auto status = scheduler.install_descriptor(resources, 3, description.value()); !status.ok())
     {
         return status;
     }
-    if (auto status = scheduler.install_descriptor(resources, 11, description.value()); !status.ok())
+    if (auto status = scheduler.install_descriptor(resources, 4, description.value()); !status.ok())
     {
         return status;
     }
-    if (auto status = scheduler.close_descriptor(resources, 10); !status.ok())
+    if (auto status = scheduler.close_descriptor(resources, 3); !status.ok())
     {
         return status;
     }
@@ -685,7 +686,7 @@ Status test_native_udp_description_owner(Kernel& kernel)
     {
         return Status::fault("shared UDP description lost its endpoint owner too early");
     }
-    if (auto status = scheduler.close_descriptor(resources, 11); !status.ok())
+    if (auto status = scheduler.close_descriptor(resources, 4); !status.ok())
     {
         return status;
     }
@@ -711,11 +712,11 @@ Status test_native_udp_description_owner(Kernel& kernel)
     {
         return alternate_description.status();
     }
-    if (auto status = scheduler.install_descriptor(resources, 12, alternate_description.value()); !status.ok())
+    if (auto status = scheduler.install_descriptor(resources, 5, alternate_description.value()); !status.ok())
     {
         return status;
     }
-    if (auto status = scheduler.close_descriptor(resources, 12); !status.ok())
+    if (auto status = scheduler.close_descriptor(resources, 5); !status.ok())
     {
         return status;
     }

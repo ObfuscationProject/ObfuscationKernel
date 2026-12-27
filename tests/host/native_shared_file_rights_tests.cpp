@@ -165,10 +165,7 @@ struct Fixture
     void idle()
     {
         CHECK(!resources().unix_receive_operations && !Access::receives(scheduler));
-        for (const auto& slot : resources().files.entries())
-        {
-            CHECK(!slot.reservation);
-        }
+        CHECK(!resources().files.has_reservations());
     }
 
     void baseline()

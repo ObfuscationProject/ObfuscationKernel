@@ -19,7 +19,7 @@ struct DesktopTarget
     const sched::OpenFileDescription* description{};
 };
 
-DesktopTarget desktop_target(Kernel& kernel, const sched::ProcessControlBlock& process, i64 fd)
+DesktopTarget desktop_target(const sched::ProcessControlBlock& process, i64 fd)
 {
     if (fd < 0 || fd >= static_cast<i64>(sched::max_process_fds))
     {
@@ -30,7 +30,7 @@ DesktopTarget desktop_target(Kernel& kernel, const sched::ProcessControlBlock& p
     {
         return {};
     }
-    const auto* description = kernel.scheduler().open_description(slot->description);
+    const auto* description = slot->open;
     if (!description || !description->used || !description->references)
     {
         return {};
@@ -226,7 +226,7 @@ bool desktop_io(
     i64& result
 )
 {
-    const auto target = desktop_target(kernel, process, static_cast<i64>(a[0]));
+    const auto target = desktop_target(process, static_cast<i64>(a[0]));
     if (!target.description || !target.description->desktop)
     {
         return false;
@@ -261,7 +261,7 @@ i64 desktop_vector_io(
     bool& complete
 )
 {
-    const auto target = desktop_target(kernel, process, fd);
+    const auto target = desktop_target(process, fd);
     if (!target.description || !target.description->desktop)
     {
         return -9;
@@ -389,8 +389,8 @@ i64 desktop_epoll_control(Kernel& kernel, sched::ProcessId pid, i32 epfd, u32 op
     {
         return -3;
     }
-    const auto epoll = desktop_target(kernel, *process, epfd);
-    const auto target = desktop_target(kernel, *process, fd);
+    const auto epoll = desktop_target(*process, epfd);
+    const auto target = desktop_target(*process, fd);
     if (!epoll.description || !target.description)
     {
         return -9;
@@ -460,7 +460,7 @@ i64 desktop_epoll_wait(
     {
         return -3;
     }
-    const auto epoll = desktop_target(kernel, *process, epfd);
+    const auto epoll = desktop_target(*process, epfd);
     if (!epoll.description)
     {
         return -9;
@@ -618,7 +618,7 @@ i64 desktop_timerfd_settime(
     {
         return -3;
     }
-    const auto target = desktop_target(kernel, *process, fd);
+    const auto target = desktop_target(*process, fd);
     if (!target.description)
     {
         return -9;
@@ -671,7 +671,7 @@ i64 desktop_timerfd_gettime(Kernel& kernel, sched::ProcessId pid, i32 fd, u64& v
     {
         return -3;
     }
-    const auto target = desktop_target(kernel, *process, fd);
+    const auto target = desktop_target(*process, fd);
     if (!target.description)
     {
         return -9;
@@ -712,7 +712,7 @@ i64 desktop_signalfd(
     if (fd != -1)
     {
         // Linux signalfd4 on an existing signalfd replaces its mask.
-        const auto target = desktop_target(kernel, *process, fd);
+        const auto target = desktop_target(*process, fd);
         if (!target.description)
         {
             return -9;
@@ -734,7 +734,7 @@ i64 desktop_signalfd(
     {
         return error(installed.status());
     }
-    const auto target = desktop_target(kernel, *process, installed.value());
+    const auto target = desktop_target(*process, installed.value());
     if (!target.description)
     {
         return -9;

@@ -47,7 +47,7 @@ public:
             return Status::denied("TCP original process/service is not canonical");
         }
         const auto* slot = process.fd_table().entry(fd);
-        const auto* open = slot && slot->used ? scheduler_.open_description(slot->description) : nullptr;
+        const auto* open = slot && slot->used ? slot->open : nullptr;
         if (!open || !open->references)
         {
             return TcpDescriptionKind::bad_fd;

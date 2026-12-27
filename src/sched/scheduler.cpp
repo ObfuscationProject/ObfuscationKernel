@@ -2645,27 +2645,60 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     {
         return Status::would_block("fork process or child table capacity exceeded");
     }
-    // Preflight every duplicated OFD edge before publishing or retaining child state.
-    for (const auto& slot : source->fd_table().entries())
+    FileDescriptorTable inherited;
+    for (;;)
     {
-        if (slot.used)
+        i32 missing;
         {
-            const auto* open = open_description(slot.description);
-            if (!open || !open->references)
+            const FilesLock::Lock::Guard files(source->resources().files_lock.lock());
+            const auto& parent_files = source->fd_table();
+            if (source->resources().unix_receive_operations || source->resources().prepared_descriptor_operations)
             {
-                return Status::bad_descriptor("fork found a stale open description");
+                return Status::busy("prepared descriptor operation cannot be cloned by fork");
             }
-            usize increment{};
-            for (const auto& other : source->fd_table().entries())
+            missing = inherited.missing_leaf(parent_files);
+            if (missing < 0)
             {
-                increment += other.used && other.description == slot.description;
-            }
-            if (open->references > ~usize{0} - increment)
-            {
-                return Status::overflow("fork open description references would overflow");
+                // The parent still holds each edge, so rollback cannot run a provider.
+                const OfdTableLock::Guard table(ofd_table_);
+                Status result{};
+                for (i32 fd = parent_files.next_open(0); fd >= 0; fd = parent_files.next_open(fd + 1))
+                {
+                    const auto& slot = *parent_files.entry(fd);
+                    auto* open = open_description(slot.description);
+                    if (!open || open != slot.open || !open->references)
+                    {
+                        result = Status::bad_descriptor("fork found a stale open description");
+                        break;
+                    }
+                    if (open->references == ~usize{0})
+                    {
+                        result = Status::overflow("fork open description references would overflow");
+                        break;
+                    }
+                    ++open->references;
+                    inherited.assign(fd, slot);
+                }
+                if (!result)
+                {
+                    inherited.visit([](i32, const FileDescriptor& slot) { --slot.open->references; });
+                    return result;
+                }
+                break;
             }
         }
+        if (auto status = inherited.ensure(missing, pipe_pages_); !status)
+        {
+            return status;
+        }
     }
+    auto rollback = [&]
+    {
+        inherited.visit(
+            [&](i32 fd, const FileDescriptor& slot)
+            { record_resource_failure(release_description(slot.description), fd, slot.description, 0, false); }
+        );
+    };
     const ThreadControlBlock* calling_thread = &source->leader();
     for (const auto& thread : source->thread_records())
     {
@@ -2678,12 +2711,14 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     {
         if (auto status = source->resources().cwd_node->retain(); !status.ok())
         {
+            rollback();
             return status;
         }
     }
     auto child_pid = create_process(source->name(), calling_thread->context);
     if (!child_pid)
     {
+        rollback();
         if (source->resources().cwd_node)
         {
             static_cast<void>(source->resources().cwd_node->release());
@@ -2700,23 +2735,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     const auto& parent_resources = source->resources();
     auto& child_resources = child->resources();
     child_resources.personality = parent_resources.personality;
-    {
-        // The parent's table under its files lock, the duplicated references
-        // under ofd_table (files -> ofd_table); the child is not visible yet.
-        const FilesLock::Lock::Guard files(source->resources().files_lock.lock());
-        const OfdTableLock::Guard table(ofd_table_);
-        child_resources.files = parent_resources.files;
-        for (const auto& slot : child_resources.files.entries())
-        {
-            if (slot.used)
-            {
-                if (auto* description = open_description(slot.description))
-                {
-                    ++description->references;
-                }
-            }
-        }
-    }
+    child_resources.files = std::move(inherited);
     child_resources.memory = parent_resources.memory;
     child_resources.mappings = parent_resources.mappings;
     child_resources.cwd = parent_resources.cwd;

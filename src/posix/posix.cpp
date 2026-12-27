@@ -319,7 +319,7 @@ const PosixService::FileDescriptor* PosixService::descriptor(Fd fd) const
         return binding->pin_ ? binding->pin_->get() : nullptr;
     }
     const auto* slot = resources().files.entry(fd);
-    return scheduler_ && slot && slot->used ? scheduler_->open_description(slot->description) : nullptr;
+    return scheduler_ && slot && slot->used ? slot->open : nullptr;
 }
 
 sched::PinnedDescription PosixService::pin(Fd fd) const
@@ -345,12 +345,12 @@ Result<Fd> PosixService::allocate_fd(Fd minimum)
     {
         return Status::invalid_argument("negative minimum descriptor");
     }
-    for (usize i = static_cast<usize>(minimum); i < static_cast<usize>(resources().limits.descriptors()); ++i)
+    auto& owned = resources();
+    const sched::FilesLock::Lock::Guard files(owned.files_lock.lock());
+    const auto fd = owned.files.lowest_free(minimum, owned.limits.descriptors());
+    if (fd >= 0)
     {
-        if (!resources().files.contains(static_cast<Fd>(i)))
-        {
-            return static_cast<Fd>(i);
-        }
+        return fd;
     }
     return Status::process_file_limit("file descriptor table full");
 }

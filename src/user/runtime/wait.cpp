@@ -1767,7 +1767,7 @@ static i64 begin_readiness_wait(
             const auto& descriptor = request.at(i);
             if (const auto* slot = process->fd_table().entry(descriptor.fd); slot && slot->used)
             {
-                if (const auto* open = kernel.scheduler().open_description(slot->description);
+                if (const auto* open = slot->open;
                     open
                     && (open->console || open->input_console
                         || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))

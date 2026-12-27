@@ -1055,6 +1055,15 @@ int main()
     const auto pid = made.value();
     CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
     CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
+    const auto range = [&](uptr first, uptr last, uptr flags = 0)
+    { return kernel.syscalls().dispatch({syscall::Number::close_range, pid, {first, last, flags}}).status; };
+    constexpr uptr last = sched::max_process_fds - 1;
+    CHECK(kernel.scheduler().install_descriptor(kernel.scheduler().find(pid)->resources(), last, 1));
+    CHECK(range(last + 1, last).code() == StatusCode::invalid_argument);
+    CHECK(range(last, ~uptr{0}, 1).code() == StatusCode::invalid_argument);
+    CHECK(range(last + 1, ~uptr{0}));
+    CHECK(kernel.scheduler().find(pid)->fd_table().contains(last));
+    CHECK(range(last, ~uptr{0}) && !kernel.scheduler().find(pid)->fd_table().contains(last));
     native_shared_syscalls(kernel, pid);
     descriptors<lu::Profile::i386>(kernel, pid, 7, {4, 6, 5, 1});
     descriptors<lu::Profile::x86_64>(kernel, pid, 14, {9, 10, 11, 5});

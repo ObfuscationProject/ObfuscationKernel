@@ -726,80 +726,88 @@ Result<UnixAccept> SchedulerState::prepare_unix_accept(
     {
         return Status::denied("scheduler shutdown admission is closed");
     }
-    const FilesGuard files(resources.files_lock.lock());
-    const OfdGuard table(ofd_table_);
-    auto* endpoint = unix_endpoint(description);
-    if (!unix_socket_locked(description) || !endpoint || endpoint->state != UnixEndpointState::listening)
+    i32 missing = -1;
+    for (;;)
     {
-        return Status::invalid_argument("UNIX accept requires a live listener");
-    }
-    if (!endpoint->pending_count && (open_description(description)->shutdown_mask & 1))
-    {
-        return Status::invalid_argument("listener shut down");
-    }
-    if (!endpoint->pending_count)
-    {
-        return Status::would_block("UNIX listener queue is empty");
-    }
-    // Another thread is taking the first child; its commit or cancellation
-    // wakes the channel for another child or terminal shutdown.
-    if (endpoint->accept_token)
-    {
-        return Status::would_block("UNIX listener child already has a prepared accept");
-    }
-    if (active_unix_receives_ == ~usize{0} || resources.unix_receive_operations == ~usize{0})
-    {
-        return Status::overflow("UNIX accept operation count exhausted");
-    }
-    i32 fd = -1;
-    for (i32 candidate = 0; candidate < resources.limits.descriptors(); ++candidate)
-    {
-        if (!resources.files.contains(candidate))
+        if (missing >= 0)
         {
-            fd = candidate;
-            break;
+            if (auto status = resources.files.ensure(missing, pipe_pages_, &resources.files_lock); !status)
+            {
+                return status;
+            }
         }
+        const FilesGuard files(resources.files_lock.lock());
+        const OfdGuard table(ofd_table_);
+        auto* endpoint = unix_endpoint(description);
+        if (!unix_socket_locked(description) || !endpoint || endpoint->state != UnixEndpointState::listening)
+        {
+            return Status::invalid_argument("UNIX accept requires a live listener");
+        }
+        if (!endpoint->pending_count && (open_description(description)->shutdown_mask & 1))
+        {
+            return Status::invalid_argument("listener shut down");
+        }
+        if (!endpoint->pending_count)
+        {
+            return Status::would_block("UNIX listener queue is empty");
+        }
+        // Another thread is taking the first child; its commit or cancellation
+        // wakes the channel for another child or terminal shutdown.
+        if (endpoint->accept_token)
+        {
+            return Status::would_block("UNIX listener child already has a prepared accept");
+        }
+        if (active_unix_receives_ == ~usize{0} || resources.unix_receive_operations == ~usize{0})
+        {
+            return Status::overflow("UNIX accept operation count exhausted");
+        }
+        const i32 fd = resources.files.lowest_free(0, resources.limits.descriptors());
+        if (fd >= 0 && !resources.files.entry(fd))
+        {
+            missing = fd;
+            continue;
+        }
+        if (fd < 0)
+        {
+            return Status::process_file_limit("UNIX accept descriptor table is full");
+        }
+        const auto child = endpoint->pending[0];
+        if (!canonical_unix_description(child))
+        {
+            return Status::io_error("UNIX listener child lost its canonical owner");
+        }
+        if (next_unix_receive_token_ == ~u64{0})
+        {
+            return Status::overflow("shared descriptor operation token exhausted");
+        }
+        auto* listener_open = open_description(description);
+        auto* child_open = open_description(child);
+        if (listener_open->references == ~usize{0} || child_open->references == ~usize{0})
+        {
+            return Status::overflow("open description reference limit exceeded");
+        }
+        // Both are live (a listener's description and a canonical child): these
+        // holds are plain references, with no first retain.
+        const auto token = next_unix_receive_token_++;
+        ++listener_open->references;
+        ++child_open->references;
+        endpoint->accept_token = token;
+        resources.files.assign(fd, {.reservation = token});
+        ++resources.unix_receive_operations;
+        ++active_unix_receives_;
+        return UnixAccept{
+            *this,
+            resources,
+            description,
+            child,
+            listener_open->unix_endpoint,
+            token,
+            fd,
+            close_on_exec,
+            status_flags,
+            unix_endpoint(child)->peer_credentials
+        };
     }
-    if (fd < 0)
-    {
-        return Status::process_file_limit("UNIX accept descriptor table is full");
-    }
-    const auto child = endpoint->pending[0];
-    if (!canonical_unix_description(child))
-    {
-        return Status::io_error("UNIX listener child lost its canonical owner");
-    }
-    if (next_unix_receive_token_ == ~u64{0})
-    {
-        return Status::overflow("shared descriptor operation token exhausted");
-    }
-    auto* listener_open = open_description(description);
-    auto* child_open = open_description(child);
-    if (listener_open->references == ~usize{0} || child_open->references == ~usize{0})
-    {
-        return Status::overflow("open description reference limit exceeded");
-    }
-    // Both are live (a listener's description and a canonical child): these
-    // holds are plain references, with no first retain.
-    const auto token = next_unix_receive_token_++;
-    ++listener_open->references;
-    ++child_open->references;
-    endpoint->accept_token = token;
-    resources.files.entry(fd)->reservation = token;
-    ++resources.unix_receive_operations;
-    ++active_unix_receives_;
-    return UnixAccept{
-        *this,
-        resources,
-        description,
-        child,
-        listener_open->unix_endpoint,
-        token,
-        fd,
-        close_on_exec,
-        status_flags,
-        unix_endpoint(child)->peer_credentials
-    };
 }
 
 void SchedulerState::cancel_unix_accept(UnixAccept& operation)
@@ -812,7 +820,7 @@ void SchedulerState::cancel_unix_accept(UnixAccept& operation)
         auto* slot = resources.files.entry(operation.fd_);
         if (slot && !slot->used && slot->reservation == operation.token_)
         {
-            *slot = {};
+            resources.files.assign(operation.fd_, {});
         }
         const OfdGuard table(ofd_table_);
         if (auto* endpoint = unix_endpoint(listener);
@@ -860,12 +868,16 @@ Result<i32> SchedulerState::commit_unix_accept(UnixAccept& operation)
         else
         {
             open->flags = 2u | operation.status_flags_;
-            *slot = FileDescriptor{
-                .used = true,
-                .close_on_exec = operation.close_on_exec_,
-                .description = child,
-                .installation = operation.token_
-            };
+            operation.resources_->files.assign(
+                fd,
+                FileDescriptor{
+                    .used = true,
+                    .close_on_exec = operation.close_on_exec_,
+                    .description = child,
+                    .open = open,
+                    .installation = operation.token_
+                }
+            );
             for (usize index = 1; index < endpoint->pending_count; ++index)
             {
                 endpoint->pending[index - 1] = endpoint->pending[index];

@@ -499,7 +499,10 @@ void bounded_endpoints_and_prepared_process_lifetime()
             CHECK(f.posix.close(unbound));
             // Independent resource tables fill global endpoint capacity while
             // the boot table still has available descriptor slots.
-            static std::array<sched::ProcessResources, sched::max_unix_endpoints / sched::max_process_fds> others{};
+            static std::array<
+                sched::ProcessResources,
+                (sched::max_unix_endpoints + sched::max_process_fds - 1) / sched::max_process_fds>
+                others{};
             for (usize index = 0; index < sched::max_unix_endpoints; ++index)
             {
                 CHECK(f.scheduler.create_unix_socket(others[index / sched::max_process_fds]));
@@ -557,7 +560,9 @@ void system_slots_survive_an_ordinary_user()
             const auto baseline = f.scheduler.open_tables_usage();
             CHECK(baseline.descriptions.used == 4 && baseline.unix_endpoints.used == 1 && !baseline.pipes.used);
 
-            static std::array<sched::ProcessResources, 2 * sched::max_open_descriptions / sched::max_process_fds>
+            static std::array<
+                sched::ProcessResources,
+                (2 * sched::max_open_descriptions + sched::max_process_fds - 1) / sched::max_process_fds>
                 holders{};
             // Fills one table through `claim`, over as many descriptor tables as it takes.
             const auto fill = [&](auto claim)

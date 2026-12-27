@@ -1864,7 +1864,7 @@ i64 native_udp_call(
             return Status::bad_descriptor("native UDP descriptor is out of range");
         }
         const auto* slot = process->fd_table().entry(static_cast<i32>(descriptor));
-        const auto* open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+        const auto* open = slot && slot->used ? slot->open : nullptr;
         if (!open || !open->native_udp_handle)
         {
             return Status::bad_descriptor("descriptor is not a native UDP socket");

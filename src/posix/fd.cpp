@@ -1860,7 +1860,9 @@ Result<i64> PosixService::fcntl(Fd fd, u32 command, u64 argument)
             {
                 return slot->close_on_exec ? fd_CLOEXEC : 0;
             }
-            slot->close_on_exec = (argument & fd_CLOEXEC) != 0;
+            auto changed = *slot;
+            changed.close_on_exec = (argument & fd_CLOEXEC) != 0;
+            owned.files.assign(fd, changed);
             return 0;
         }
         case f_GETFL:

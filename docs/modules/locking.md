@@ -76,7 +76,7 @@ has them all.
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Native modules' RCU grace-period state and callback lists (`module-services.md`) |
-| 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
+| 50 | `wait_hash` | A | 64 buckets and one allocator lock | Bucket links and page free lists use separate holds that never overlap. The per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
 | 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity, CPU residency, user time and reaped child totals |
 | 53 | `module_wait` | A (word lock) | per object | A module wait queue, completion or mutex |
@@ -154,6 +154,12 @@ and queues the thread only once. A signal path that already published
 EINTR or restart state finishes retiring its continuation. A path that
 claims first leaves a competing result to the waiter. User copies and
 signal frame publication stay outside the task lock.
+
+**Descriptor tables.** The files lock protects installed pointers, tokens and
+bitmaps. Missing leaves are allocated outside the lock and published after
+a recheck. Only process teardown frees a published leaf. Shared pins acquire
+`ofd_table` inside `files` before taking the reference. Fork uses the same
+order for its snapshot. Close drops both locks before provider callbacks.
 
 **File locks.** A record grant checks the pinned description under `files`
 and holds it through the `ofd_table` update. The runtime keeps the pin

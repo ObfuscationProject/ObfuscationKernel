@@ -1052,8 +1052,7 @@ i64 dispatch(
                 if (request.direct_fd || (path.empty() && request.fd != posix::at_FDCWD))
                 {
                     const auto* slot = process->fd_table().entry(request.fd);
-                    const auto* description =
-                        slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+                    const auto* description = slot && slot->used ? slot->open : nullptr;
                     if (!description || !description->used)
                     {
                         return Status::bad_descriptor("Linux fstat descriptor is not live");
@@ -1420,7 +1419,7 @@ i64 dispatch(
         // request and argument word the same way; the module interprets them.
         if (const auto* slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
         {
-            if (const auto* open = kernel.scheduler().open_description(slot->description);
+            if (const auto* open = slot->open;
                 open
                 && (open->module_file || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)))
             {
@@ -1478,8 +1477,7 @@ i64 dispatch(
         if (const auto request = lu::interface_ioctl(a[1]))
         {
             const auto* slot = process->fd_table().entry(Ioctl::scalar_argument(a[0]));
-            const auto* description =
-                slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+            const auto* description = slot && slot->used ? slot->open : nullptr;
             // The interface is network service state: the request runs under
             // the network service gate (rank 13, class B: it copies user
             // memory), which a free ioctl does not hold otherwise (its family
@@ -2383,7 +2381,7 @@ i64 dispatch(
             return -22;
         }
         const auto* slot = process->resources().files.entry(fd);
-        const auto* description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+        const auto* description = slot && slot->used ? slot->open : nullptr;
         if (!description)
         {
             return -9;
@@ -2911,7 +2909,7 @@ i64 dispatch(
     if (is(Operation::close))
     {
         const auto* slot = process->fd_table().entry(static_cast<i32>(a[0]));
-        if (!slot || !slot->used || !kernel.scheduler().open_description(slot->description))
+        if (!slot || !slot->used || !slot->open)
         {
             return -9;
         }

@@ -107,10 +107,7 @@ void unix_messages(Kernel& kernel, sched::ProcessId pid, usize number_slot, std:
             kernel.scheduler().open_description(id)->references == 2
             && kernel.scheduler().open_description(id)->unix_queue_references == 1
         );
-        for (const auto& slot : resources.files.entries())
-        {
-            CHECK(!slot.reservation);
-        }
+        CHECK(!resources.files.has_reservations());
     }
     initialize(C::max_control_bytes);
     CHECK(call(true, C::cmsg_cloexec) == 4);
