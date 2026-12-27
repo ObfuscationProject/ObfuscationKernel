@@ -211,10 +211,9 @@ struct KernelTask
     int exit_code{0};
     u64 switches{0};
     KernelTask* ready_next{nullptr};
-    KernelTimer timer{};          // Timed waits.
-    TaskWaitQueue exit_waiters{}; // Stop and join.
-    void* storage{nullptr};       // The glue's allocation cookie (stack run).
-    void* tasks{nullptr};         // The BasicKernelTasks it belongs to.
+    KernelTimer timer{};    // Timed waits.
+    void* storage{nullptr}; // The glue's allocation cookie (stack run).
+    void* tasks{nullptr};   // The BasicKernelTasks it belongs to.
     std::array<char, kernel_task_name_capacity> name{};
 };
 
@@ -312,7 +311,12 @@ struct ModuleWorkQueue
 {
     WorkQueueKind kind{WorkQueueKind::ordered};
     u8 owner{0xff};
-    bool stopping{false};
+    bool draining{false}; // Being stopped: takes only items its own workers queue.
+    bool stopping{false}; // Takes nothing; the workers leave.
+    usize delayed{0};     // Items whose timer still has to queue them here.
+    // The glue's, under its registry lock: calls that use the queue now.
+    usize users{0};
+    bool destroying{false};
     usize workers{0};
     std::array<KernelTask*, work_queue_max_active> worker{};
     std::array<WorkRun, work_queue_max_active> running{};
@@ -472,7 +476,7 @@ public:
         }
         wake_task(task, false);
         if (auto status = wait(
-                task.exit_waiters,
+                exit_waiters_,
                 &BasicKernelTasks::exited_condition,
                 &task,
                 WaitMode::uninterruptible,
@@ -1100,15 +1104,36 @@ public:
     }
 
     // Drains `queue` and stops its workers; the caller then releases them.
+    // Work functions may still queue items while everything queued before
+    // drains. Refused (busy) while a timer holds delayed work for the queue:
+    // its owner cancels that first.
     Status stop_work_queue(ModuleWorkQueue& queue)
     {
-        if (auto status = flush(queue); !status)
+        if (!wait_allowed(__func__))
         {
-            return status;
+            return Status::denied("cannot wait in this context");
         }
         {
             WorkQueueGuard guard(work_lock_);
-            queue.stopping = true;
+            if (owns_worker(queue, current_task()))
+            {
+                return Status::invalid_argument("a worker cannot stop its own queue");
+            }
+            if (queue.draining || queue.delayed != 0)
+            {
+                return Status::busy("work queue is being stopped or has delayed work");
+            }
+            queue.draining = true;
+        }
+        auto flushed = flush(queue);
+        {
+            WorkQueueGuard guard(work_lock_);
+            queue.draining = flushed.ok();
+            queue.stopping = flushed.ok();
+        }
+        if (!flushed)
+        {
+            return flushed;
         }
         wake_up(queue.idle, 0);
         for (usize i = 0; i < queue.workers; ++i)
@@ -1126,7 +1151,7 @@ public:
     bool queue_delayed(ModuleWorkQueue& queue, DelayedWork& work, u64 delay_ns, u8 owner)
     {
         WorkQueueGuard guard(work_lock_);
-        if (work.work.state == WorkState::pending || !admits(queue, work.work))
+        if (work.work.state == WorkState::pending || !admits(queue, work.work, delay_ns != 0))
         {
             return false;
         }
@@ -1142,7 +1167,7 @@ public:
         {
             WorkQueueGuard guard(work_lock_);
             was = work.work.state == WorkState::pending;
-            if (admits(queue, work.work))
+            if (admits(queue, work.work, delay_ns != 0))
             {
                 static_cast<void>(remove_pending(work.work, &work));
                 submit_delayed(queue, work, delay_ns, owner);
@@ -1437,9 +1462,20 @@ private:
 
     // Whether `queue` takes `item` now. A cancelled item stays out until its
     // canceller returns.
-    [[nodiscard]] bool admits(const ModuleWorkQueue& queue, const WorkItem& item) const
+    [[nodiscard]] bool admits(const ModuleWorkQueue& queue, const WorkItem& item, bool delayed = false) const
     {
-        return !queue.stopping && !cancelling(item);
+        const bool open = !queue.draining || (!queue.stopping && !delayed && owns_worker(queue, current_task()));
+        return open && !cancelling(item);
+    }
+
+    [[nodiscard]] static bool owns_worker(const ModuleWorkQueue& queue, const KernelTask* task)
+    {
+        bool found = false;
+        for (usize i = 0; task != nullptr && i < queue.workers; ++i)
+        {
+            found |= queue.worker[i] == task;
+        }
+        return found;
     }
 
     [[nodiscard]] bool cancelling(const WorkItem& item) const
@@ -1531,6 +1567,7 @@ private:
         work.work.state = WorkState::pending; // Pending while the timer runs.
         work.work.queue = &queue;
         work.target = &queue;
+        ++queue.delayed;
         // CPU 0 may be entering the callback of the time before: these are
         // written once.
         if (work.timer.callback != &BasicKernelTasks::delayed_timer || work.timer.data != this)
@@ -1541,11 +1578,13 @@ private:
         static_cast<void>(arm_timer(work.timer, deadline_after(delay_ns), owner));
     }
 
-    // `target` is set while the timer holds the item. The timer can have
-    // fired already and wait for the lock: it finds the item gone.
+    // `target` is set, and counted by that queue, while the timer holds the
+    // item. The timer can have fired already and wait for the lock: it finds
+    // the item gone and does not touch the queue.
     void release_timer(DelayedWork& work)
     {
         static_cast<void>(cancel_timer(work.timer));
+        --work.target->delayed;
         work.target = nullptr;
         work.work.state = WorkState::idle;
     }
@@ -1710,14 +1749,17 @@ private:
         }
         if (finished)
         {
-            wake_up(task->exit_waiters, 0);
+            // A joiner on another CPU may have freed the task by now.
+            wake_up(exit_waiters_, 0);
         }
         return true;
     }
 
     static bool exited_condition(void* data)
     {
-        return static_cast<KernelTask*>(data)->state == KernelTaskState::exited;
+        auto* task = static_cast<KernelTask*>(data);
+        TaskGuard guard(static_cast<BasicKernelTasks*>(task->tasks)->tasks_lock_);
+        return task->state == KernelTaskState::exited;
     }
 
     Status wait_outside_task(WaitCondition condition, void* data, WaitMode mode, u64 deadline)
@@ -1828,7 +1870,8 @@ private:
     std::atomic<u32> work_lock_{0}; // module_workqueue rank.
     WorkRun* runs_{nullptr};
     WorkCancel* cancels_{nullptr};
-    TaskWaitQueue work_done_{}; // Flushers and cancellers wait here.
+    TaskWaitQueue work_done_{};    // Flushers and cancellers wait here.
+    TaskWaitQueue exit_waiters_{}; // Stop and join.
     mutable smp::FineLock<smp::LockRank::module_tasks> tasks_lock_{};
     mutable smp::FineLock<smp::LockRank::module_timers> timers_lock_{};
     Policy policy_{};

@@ -322,13 +322,13 @@ int worker_entry(void* argument)
     return tasks_instance.run_worker(*worker->queue, worker->index);
 }
 
+// Under registry_lock.
 [[nodiscard]] bool known_queue(const ModuleWorkQueue* queue)
 {
     if (queue == nullptr)
     {
         return false;
     }
-    RegistryLock::Guard guard(registry_lock);
     for (const auto* entry : queues)
     {
         if (entry == queue)
@@ -338,6 +338,45 @@ int worker_entry(void* argument)
     }
     return false;
 }
+
+constinit sched::TaskWaitQueue queue_users{}; // Destroy waits here for the last use.
+
+// Keeps a queue allocated from its lookup until the call returns.
+class QueueUse final : NonCopyable
+{
+public:
+    explicit QueueUse(ModuleWorkQueue* queue)
+    {
+        RegistryLock::Guard guard(registry_lock);
+        if (known_queue(queue))
+        {
+            queue_ = queue;
+            ++queue_->users;
+        }
+    }
+
+    ~QueueUse()
+    {
+        bool last = false;
+        if (queue_)
+        {
+            RegistryLock::Guard guard(registry_lock);
+            last = --queue_->users == 0 && queue_->destroying;
+        }
+        if (last)
+        {
+            tasks_instance.wake_up(queue_users, 0);
+        }
+    }
+
+    explicit operator bool() const
+    {
+        return queue_ != nullptr;
+    }
+
+private:
+    ModuleWorkQueue* queue_{};
+};
 } // namespace
 
 // Hosted models have no kernel image bounds (both are null) and load no modules.
@@ -713,11 +752,47 @@ Status native_module_workqueue_destroy(const NativeModuleContext& context, Modul
     {
         return slot.status();
     }
-    if (!known_queue(queue) || queue->owner != slot.value())
     {
-        return Status::invalid_argument("not a work queue of this module");
+        RegistryLock::Guard guard(registry_lock);
+        if (!known_queue(queue) || queue->owner != slot.value())
+        {
+            return Status::invalid_argument("not a work queue of this module");
+        }
+        if (queue->destroying)
+        {
+            return Status::busy("work queue is being destroyed");
+        }
+        queue->destroying = true;
     }
     if (auto status = tasks_instance.stop_work_queue(*queue); !status)
+    {
+        RegistryLock::Guard guard(registry_lock);
+        queue->destroying = false;
+        return status;
+    }
+    {
+        // No call finds the queue from here on; those that did still use it.
+        RegistryLock::Guard guard(registry_lock);
+        for (auto& entry : queues)
+        {
+            if (entry == queue)
+            {
+                entry = nullptr;
+            }
+        }
+    }
+    if (auto status = tasks_instance.wait(
+            queue_users,
+            [](void* data)
+            {
+                RegistryLock::Guard guard(registry_lock);
+                return static_cast<ModuleWorkQueue*>(data)->users == 0;
+            },
+            queue,
+            WaitMode::uninterruptible,
+            sched::wait_forever
+        );
+        !status)
     {
         return status;
     }
@@ -728,23 +803,14 @@ Status native_module_workqueue_destroy(const NativeModuleContext& context, Modul
             return status;
         }
     }
-    {
-        RegistryLock::Guard guard(registry_lock);
-        for (auto& entry : queues)
-        {
-            if (entry == queue)
-            {
-                entry = nullptr;
-            }
-        }
-    }
     auto* allocation = reinterpret_cast<QueueAllocation*>(queue);
     return services().free(slot.value(), allocation, sizeof(QueueAllocation));
 }
 
 bool native_module_queue_work(ModuleWorkQueue* queue, WorkItem& item)
 {
-    return known_queue(queue) && item.function != nullptr && tasks_instance.queue_work(*queue, item);
+    const QueueUse use(queue);
+    return use && item.function != nullptr && tasks_instance.queue_work(*queue, item);
 }
 
 bool native_module_queue_delayed_work(
@@ -755,7 +821,8 @@ bool native_module_queue_delayed_work(
 )
 {
     const Submission submission(context);
-    if (!submission || !known_queue(queue) || queue->owner != context.slot || work.work.function == nullptr)
+    const QueueUse use(queue);
+    if (!submission || !use || queue->owner != context.slot || work.work.function == nullptr)
     {
         return false;
     }
@@ -770,7 +837,8 @@ bool native_module_mod_delayed_work(
 )
 {
     const Submission submission(context);
-    if (!submission || !known_queue(queue) || queue->owner != context.slot || work.work.function == nullptr)
+    const QueueUse use(queue);
+    if (!submission || !use || queue->owner != context.slot || work.work.function == nullptr)
     {
         return false;
     }
@@ -779,7 +847,8 @@ bool native_module_mod_delayed_work(
 
 Status native_module_flush_workqueue(ModuleWorkQueue* queue)
 {
-    if (!known_queue(queue))
+    const QueueUse use(queue);
+    if (!use)
     {
         return Status::invalid_argument("not a work queue");
     }

@@ -457,8 +457,17 @@ whose item is refused sees the same `false` as for a pending item. Delayed
 work needs `cancel_delayed_work_sync`, which covers the timer too.
 
 Delayed work uses a timer to queue the item on a queue owned by the same
-module. Destroying a queue drains it and stops its workers. Creation checks
-wait admission before allocating.
+module. The queue counts the items whose timer still has to use it.
+Destroying a queue is refused with `busy` while that count is not zero, and
+the queue stays as it was: the module cancels its delayed work first, and an
+unload that skipped this leaves the module defunct, not its timer on a freed
+queue. Otherwise the queue closes and drains. Until everything queued before
+the call has run, its own work functions may still queue items on it, but arm
+no delayed work; everyone else gets `false`. Then the workers stop. Calls
+that found the queue earlier (a flush on another CPU) are counted in `users`,
+and the memory is freed after the last one returned.
+
+Creation checks wait admission before allocating.
 If construction fails, it unregisters never-started workers without waiting
 before freeing their stacks, records and queue.
 
@@ -519,7 +528,8 @@ template on `ucontext` stacks behind `TaskSwitch` and the host clock behind
 - ordered queues in order, cancel of a pending item, an unbound queue whose
   two items overlap, an item that queues itself again and is cancelled, one
   that moves between queues while it runs, one that frees itself, delayed
-  work after its delay, cancel and modify;
+  work after its delay, cancel and modify, a stop that is refused under
+  delayed work and one that drains a chain, queues another CPU destroys;
 - RCU callbacks after a period, barriers, synchronize in and outside a task,
   a second online CPU that holds a period open until it reports or idles, a
   read-side section that refuses to block.

@@ -176,6 +176,8 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     WorkQueueKind kind,
     usize max_active
 );
+// Drains the queue, stops its workers and frees it. busy, with the queue left
+// open, while delayed work still has to be queued on it: cancel that first.
 Status native_module_workqueue_destroy(const NativeModuleContext& context, ModuleWorkQueue* queue);
 // False when the item was pending already or admission is closed.
 bool native_module_queue_work(ModuleWorkQueue* queue, WorkItem& item);

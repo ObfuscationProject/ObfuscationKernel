@@ -865,6 +865,78 @@ void work_between_queues()
     destroy_queue(state.second);
 }
 
+// A queue is not stopped under a timer that still has to use it.
+void delayed_lifetime()
+{
+    auto* queue = make_queue(WorkQueueKind::ordered, 1);
+    DelayedWork later{};
+    later.work.function = [](WorkItem*) { CHECK(false); };
+    CHECK(tasks.queue_delayed(*queue, later, wait_forever, 3));
+    CHECK(tasks.stop_work_queue(*queue).code() == StatusCode::busy);
+    CHECK(tasks.modify_delayed(*queue, later, wait_forever, 3)); // Still open.
+    CHECK(tasks.cancel_delayed_sync(later).value() && tasks.armed_timers(3) == 0);
+
+    // While the queue drains, a work function may queue an item but arm none.
+    struct Chain
+    {
+        ModuleWorkQueue* queue;
+        DelayedWork* later;
+        WorkItem next{};
+        unsigned calls{};
+    } chain{queue, &later};
+
+    WorkItem head{};
+    head.data = chain.next.data = &chain;
+    head.function = [](WorkItem* item)
+    {
+        auto& run = *static_cast<Chain*>(item->data);
+        tasks.yield(); // The stop is waiting by now.
+        CHECK(!tasks.queue_delayed(*run.queue, *run.later, 1, 3));
+        CHECK(tasks.queue_work(*run.queue, run.next));
+        CHECK(tasks.stop_work_queue(*run.queue).code() == StatusCode::invalid_argument);
+        ++run.calls;
+    };
+    chain.next.function = [](WorkItem* item) { ++static_cast<Chain*>(item->data)->calls; };
+    CHECK(tasks.queue_work(*queue, head));
+    destroy_queue(queue);
+    CHECK(chain.calls == 2 && later.work.state == WorkState::idle && tasks.armed_timers(3) == 0);
+
+    // Nothing left of a queue that is gone.
+    CHECK(!tasks.flush_work(chain.next).value() && !tasks.cancel_work_sync(chain.next).value());
+    CHECK(!tasks.cancel_delayed(later));
+}
+
+#if defined(OK_HOSTED_LOCK_MODEL)
+// Another CPU destroys queues whose workers run on CPU 0, and frees them at
+// once.
+void remote_destroy()
+{
+    std::atomic<bool> done{false};
+    static std::atomic<unsigned> ran{0};
+    constexpr unsigned rounds = 200;
+    std::thread owner(
+        [&]
+        {
+            const smp::ScopedHostedCpu here(1);
+            for (unsigned i = 0; i < rounds; ++i)
+            {
+                auto* queue = make_queue(WorkQueueKind::unbound, 2);
+                DelayedWork work{};
+                work.work.function = [](WorkItem*) { ran.fetch_add(1); };
+                CHECK(tasks.queue_delayed(*queue, work, i % 2, 3));
+                const bool cancelled = tasks.cancel_delayed_sync(work).value();
+                ran.fetch_add(cancelled);
+                destroy_queue(queue);
+            }
+            done = true;
+        }
+    );
+    drive([&] { return done.load(); });
+    owner.join();
+    CHECK(ran.load() == rounds && tasks.armed_timers(3) == 0 && tasks.statistics().live == 0);
+}
+#endif
+
 // ---- RCU ---------------------------------------------------------------------------------
 
 void rcu()
@@ -1271,9 +1343,11 @@ int main()
     work_queues();
     work_cancellation();
     work_between_queues();
+    delayed_lifetime();
     rcu();
     CHECK(tasks.statistics().canary_failures == 0 && tasks.statistics().live == 0);
 #if defined(OK_HOSTED_LOCK_MODEL)
+    remote_destroy();
     concurrent();
     std::puts("kernel tasks race model: pass");
 #else
