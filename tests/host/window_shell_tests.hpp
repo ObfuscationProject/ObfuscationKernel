@@ -1130,6 +1130,51 @@ void withdraw_pictures()
     desk.finish_typing();
 }
 
+void repeated_notifications()
+{
+    Typing desk;
+    auto& s = desk.service;
+    auto& p = desk.program;
+    auto& e = desk.engine;
+    const auto first = desk.field.window;
+    const auto second = desk.window(p, toplevel()).value();
+    desk.events(p);
+    CHECK(s.ask_close(first) && s.ask_close(second));
+    ok_window_event event{};
+    CHECK(s.read(p, {&event, 1}) && event.window == second);
+    CHECK(s.ask_close(second));
+    CHECK(s.read(p, {&event, 1}) && event.window == first);
+    desk.events(p);
+    desk.enable();
+    auto menu = toplevel(100, 60);
+    menu.kind = OK_WINDOW_KIND_CANDIDATE;
+    menu.field = desk.field.field;
+    desk.paint(e, desk.window(e, menu).value());
+    desk.events(e);
+    auto output = sized<ok_window_output>();
+    CHECK(s.get_output(e, output) && s.set_screen(desk.compositor, Desk::screen(600, 500)));
+    unsigned dismissed = 0, released = 0, changed = 0;
+    for (unsigned i = 0; i < 10; ++i)
+    {
+        desk.field.field = 0;
+        CHECK(s.set_text_field(p, desk.field));
+        CHECK(s.read(e, {&event, 1}));
+        dismissed += event.type == OK_WINDOW_EVENT_DISMISSED;
+        released += event.type == OK_WINDOW_EVENT_BUFFER_RELEASED;
+        changed += event.type == OK_WINDOW_EVENT_OUTPUT_CHANGED;
+    }
+    CHECK(dismissed == 1 && released == 1 && changed == 1);
+    desk.field.field = 0;
+    CHECK(s.set_text_field(p, desk.field));
+    desk.press(30);
+    const auto events = desk.events(e);
+    CHECK(
+        events.size() == 2 && events.front().type == OK_WINDOW_EVENT_TEXT_FIELD
+        && events.back().type == OK_WINDOW_EVENT_KEY
+    );
+    desk.finish_typing();
+}
+
 void short_state_reads()
 {
     Typing desk;
@@ -1289,6 +1334,7 @@ void shell_tests()
     repaint_budget();
     one_popup_fit();
     exclusive_retirement();
+    repeated_notifications();
     short_state_reads();
     withdraw_pictures();
     stale_popup();

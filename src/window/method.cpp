@@ -463,7 +463,7 @@ void Service::end_field(bool recover)
     if (auto* method = owner.desktop->method)
     {
         // All ordered engine events belong to the retired field.
-        method->pass = {};
+        method->pass.queued = 0;
         method->queue_count = 0;
         watch_queue(*method);
         field_changed(*method);

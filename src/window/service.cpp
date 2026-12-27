@@ -3403,6 +3403,10 @@ void Service::forget(const Window& window)
     }
     auto& connection = *window.connection;
     auto& pass = connection.pass;
+    if (pass.close == &window)
+    {
+        pass.close = window.next;
+    }
     if (pass.window == &window)
     {
         pass.window = window.next;
@@ -3516,7 +3520,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         // A place never overtakes the button that was pressed or released before it.
         if (!pass.active || (pass.motion && connection.queue_count))
         {
-            pass = {connection.windows, connection.queue_count, 0, true, false};
+            pass = {connection.windows, connection.queue_count, 0, true, false, 0, connection.windows};
         }
         while (pass.state < 3 && count < out.size())
         {
@@ -3647,8 +3651,10 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         {
             if (connection.closes)
             {
-                for (auto* at = connection.windows; at && count < out.size(); at = at->next)
+                while (pass.close && count < out.size())
                 {
+                    auto* at = pass.close;
+                    pass.close = at->next;
                     if (at->kind == OK_WINDOW_KIND_TOPLEVEL && at->close_unread && !at->close_after)
                     {
                         put(at->close_unread, event_of(OK_WINDOW_EVENT_CLOSE, at->number));
@@ -3664,6 +3670,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
             {
                 break;
             }
+            pass.close = connection.windows;
             remove_ordered(connection, 0);
             const auto& queued = connection.queue[connection.queue_head];
             connection.queue_head = (connection.queue_head + 1) % OK_WINDOW_MAX_QUEUED;

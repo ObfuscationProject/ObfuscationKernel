@@ -348,6 +348,7 @@ struct Connection
         bool active{};
         bool motion{};
         u8 state{};
+        Window* close{};
     } pass{};
 
     u32 queue_head{};

@@ -81,7 +81,9 @@ Ordinary program files without private input retain their usual lifetime.
   A toplevel CLOSE follows the input and confirmed edits already queued
   at its first request, even with a full queue. If presses for that window
   are still undecided, the request ends interception and recovers them
-  before CLOSE. Repeated requests coalesce.
+  before CLOSE. Repeated requests coalesce. Short reads resume the close
+  scan at each input boundary. Replacing a field drops obsolete engine
+  history without restarting output, release or dismissal delivery.
   An overlay outside CLOSE still precedes its click.
   Each pass first visits the engine field, output and task list once.
   A program reset waits for all earlier decisions, even if they joined
