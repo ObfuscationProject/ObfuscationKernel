@@ -216,7 +216,7 @@ polling, storage, tasks, RCU, housekeeping and input within the usual
 `smp::return_work[cpu]` is a coalescing word. Only CPU 0 currently uses
 it to repeat. It resets once before checking step admission, housekeeping
 and pick. The first repeat also looks for pre-existing peers, pending
-signals, events, bottom halves, hotplug, ready tasks and RCU work, and
+signals, events, bottom halves, hotplug, display service, ready tasks and RCU work, and
 samples the module timer. Subsequent decisions use the time and entry
 bounds and a final word load. The word neither consumes the source nor
 replaces its lock, notification or wake IPI.
@@ -226,7 +226,8 @@ replaces its lock, notification or wake IPI.
   queue and off-CPU mirrors are visible. Continuing a stopped process
   posts even if its entries never left their queues. Terminal outbox
   appends post before the signal drain. Affinity changes, earlier deadlines,
-  signal generation, deferred stops, IRQs, events, timers, ready tasks,
+  signal generation, deferred stops, display lease acquisition, IRQs,
+  events, timers, ready tasks,
   RCU requests, hotplug and shutdown invalidate CPU 0's decision.
 - Stop, exit and freeze publish run flags and inspect owners under the
   same task lock as pick and vacate. A new owner sees the flag at pick,

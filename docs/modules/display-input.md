@@ -88,7 +88,9 @@ pass also detects retirement and read-side revocation by comparing the
 holder and generation with the last sweep. Without a holder and with no
 change, the pass updates the readiness clock and skips node wakes, even
 while a revocation event remains readable. A mode change wakes from its
-ioctl. A woken read re-dispatches.
+ioctl. A woken read re-dispatches. A new lease posts CPU 0. While the
+lease is active CPU 0 runs a full pass between entries, including for
+event-only presents with no sleeping thread.
 Wakeups: virtio-input binds its interrupt line, whose interrupt ends the
 kernel's idle wait; the PC's PS/2 lines (bound by the kernel) do the same;
 while a lease is held CPU 0's step keeps its pass going, for polled

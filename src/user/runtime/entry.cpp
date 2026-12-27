@@ -3240,7 +3240,8 @@ struct ReturnBudget
         {
             auto& scheduler = kernel.scheduler();
             if (!scheduler.run_queue(0).empty() || scheduler.has_peer(0) || interrupt::platform_irq_pending()
-                || interrupt::events_posted() || smp::hotplug::pending() || sched::kernel_tasks_pending())
+                || interrupt::events_posted() || smp::hotplug::pending() || sched::kernel_tasks_pending()
+                || display_service_due())
             {
                 return false;
             }

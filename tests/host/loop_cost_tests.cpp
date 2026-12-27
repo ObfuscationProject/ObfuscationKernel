@@ -325,6 +325,41 @@ void interrupt_return()
     }
 }
 
+void acquire_display()
+{
+    auto& owner = *kernel.scheduler().cpu_slot(0).process;
+    const ok_seat_lease lease{sizeof(ok_seat_lease), OK_SEAT_UAPI_VERSION, 0, 0, 0};
+    std::memcpy(mock::memory.data() + info_address - hw::user_begin, &lease, sizeof(lease));
+    smp::bkl_lock();
+    CHECK(native::seat_control(kernel, owner, OK_SEAT_IOC_ACQUIRE, info_address) == 0);
+    smp::bkl_unlock();
+}
+
+void display_turn()
+{
+    const auto pid = create(kernel);
+    calls = 0;
+    post = []
+    {
+        if (calls == 2)
+        {
+            smp::rcu_resume();
+            acquire_display();
+        }
+    };
+    pass();
+    CHECK(calls == 2 && display::seat().holds(pid));
+    post = nullptr;
+    pass();
+    CHECK(calls == 3 && native::display_service_due());
+    smp::bkl_lock();
+    CHECK(display::seat().release(pid));
+    smp::bkl_unlock();
+    pass();
+    CHECK(calls == 11 && !native::display_service_due());
+    release(kernel, pid);
+}
+
 void proc_snapshot()
 {
     const auto source = kernel_proc_source(kernel);
@@ -383,6 +418,7 @@ int main(int argc, char** argv)
         bounds();
         interrupt_return();
         proc_snapshot();
+        display_turn();
     }
     CHECK(smp::lock_violation_count(0) == violations);
     std::puts("OK_LOOP_COST scope=model guest=0");

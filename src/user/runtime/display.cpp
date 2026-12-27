@@ -120,6 +120,8 @@ bool store_display(const hw::AddressSpace& space, uptr address, const T& value)
     return static_cast<bool>(uaccess::copy_to_user(space, address, &value, sizeof(value)));
 }
 
+constinit std::atomic<bool> service_due{};
+
 i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr request, uptr argument)
 {
     auto& space = process.resources().native_space;
@@ -159,6 +161,12 @@ i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr reque
             static_cast<void>(seat.release(process.pid()));
         }
         return -OK_EFAULT;
+    }
+    if (!held)
+    {
+        // Event-only presents rely on the service pass for poll readiness.
+        service_due.store(true, std::memory_order_release);
+        smp::return_work[0].post();
     }
     return 0;
 }
@@ -350,7 +358,6 @@ i64 display_control(
 // never makes a wait ready without a wake. Each wake is covered by an owed
 // mark (spec 4.10) so that the exact poll audit tells it from a lost one.
 constinit u64 serviced_ns{};
-constinit std::atomic<bool> service_due{};
 
 u64 node_key(fs::DisplayNode node)
 {
@@ -450,13 +457,13 @@ bool display_service(Kernel& kernel, u64 now)
     // (xHCI, PS/2 without a line) and for vblank deadlines: the step keeps
     // its pass going while one is held.
     const bool due = seat.holder() != 0;
-    service_due.store(due, std::memory_order_relaxed);
+    service_due.store(due, std::memory_order_release);
     return due;
 }
 
 bool display_service_due()
 {
-    return service_due.load(std::memory_order_relaxed);
+    return service_due.load(std::memory_order_acquire);
 }
 
 u64 display_node_wait_key(fs::DisplayNode node)
