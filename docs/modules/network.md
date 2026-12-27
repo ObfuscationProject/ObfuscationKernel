@@ -106,6 +106,10 @@ Layers:
   files and description table locks. It copies only the provider identity.
   TCP and Linux UDP dispatch follow the captured call through descriptor
   replacement. A replacement requiring a missing capture returns EBADF.
+  After a freeze, only the same pending trap can transfer an unclaimed
+  capture to the new dispatch. The owner, image, frame, inactive stack
+  lease and wait ticket must still match. A failed transfer returns EBADF
+  without entering the provider.
   TCP checks stream liveness under the network gate after pinning the
   operation's descriptor.
   The signal gate precedes the network gate for wait setup and SIGPIPE.

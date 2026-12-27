@@ -1664,6 +1664,45 @@ public:
         return true;
     }
 
+    // Only the frozen trap can carry unclaimed copy authority across a pick.
+    [[nodiscard]] bool resume_deferred_socket(
+        const sched::ProcessControlBlock& process,
+        const sched::ThreadControlBlock& thread
+    )
+    {
+        auto* record = owned(thread);
+        if (!thread.syscall_deferred || !thread.syscall_pending || !thread.native_active || !record || !record->live
+            || record->bound || !record->scheduler
+            || (record->kind != Kind::tcp_immediate && record->kind != Kind::linux_udp_immediate))
+        {
+            return false;
+        }
+        const bool tcp = record->kind == Kind::tcp_immediate;
+        const auto personality =
+            tcp && !record->tcp_linux ? sched::UserPersonality::native : sched::UserPersonality::linux;
+        const auto& identity = record->identity;
+        auto& scheduler = *record->scheduler;
+        const auto epoch = pool_->inactive_epoch(identity.lease, {identity.pid, identity.tid});
+        if (!identity.image || !identity.capture || !identity.epoch || !epoch || epoch.value() != identity.epoch
+            || scheduler.find(identity.pid) != &process || scheduler.find_thread(identity.pid, identity.tid) != &thread
+            || scheduler.current_thread() != &thread || scheduler.current_pid() != identity.pid || process.departed()
+            || process.resources().personality != personality
+            || !same_space(process.resources().native_space, identity.space)
+            || !same_frame(thread.native_frame, record->frame))
+        {
+            return false;
+        }
+        const auto wait = scheduler.wait_snapshot(process, thread);
+        if (wait.state != sched::ProcessState::running || wait.active
+            || wait.ticket != (tcp ? record->tcp_wait : record->linux_udp_wait))
+        {
+            return false;
+        }
+        auto& dispatch = tcp ? record->tcp_dispatch : record->linux_udp_dispatch;
+        dispatch = thread.dispatch_count;
+        return true;
+    }
+
     [[nodiscard]] bool has_tcp_immediate(const sched::ThreadControlBlock& thread) const
     {
         const auto* record = owned(thread);

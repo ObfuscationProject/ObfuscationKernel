@@ -1357,6 +1357,117 @@ void udp_configuration(Kernel& kernel)
     retire(kernel, group);
 }
 
+void capture_trap(Kernel& kernel, Group group)
+{
+    auto& process = *kernel.scheduler().find(group.pid);
+    auto& thread = process.leader();
+    const auto view = native::entry_stacks.activate_entry(thread.entry_stack, {group.pid, group.pid}, 0);
+    CHECK(view);
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    CHECK(
+        native::shared_capture.enter(
+            native::syscall_origins,
+            native::vfs_continuations,
+            process,
+            thread,
+            view.value(),
+            kernel.scheduler()
+        )
+    );
+    CHECK(native::entry_stacks.deactivate_entry(thread.entry_stack, {group.pid, group.pid}, 0));
+}
+
+void deferred_socket(Kernel& kernel)
+{
+    enum class Change
+    {
+        replacement,
+        none,
+        frame,
+        wait,
+        space,
+        epoch
+    };
+    enum class Provider
+    {
+        tcp,
+        linux_tcp,
+        linux_udp
+    };
+    for (auto provider : {Provider::tcp, Provider::linux_tcp, Provider::linux_udp})
+    {
+        const bool udp = provider == Provider::linux_udp;
+        for (auto change :
+             {Change::replacement, Change::none, Change::frame, Change::wait, Change::space, Change::epoch})
+        {
+            const auto group = create(kernel, provider != Provider::tcp);
+            auto& process = *kernel.scheduler().find(group.pid);
+            auto& thread = process.leader();
+            const auto socket = [&]
+            {
+                if (!udp)
+                {
+                    return kernel.native_tcp_operations().open(group.pid);
+                }
+                auto handle = kernel.native_udp().open();
+                CHECK(handle);
+                return kernel.posix().install_native_udp(handle.value());
+            }();
+            CHECK(socket);
+            auto& frame = thread.native_frame;
+            frame = {};
+            frame.pc = hw::user_begin + 256;
+            frame.sp = hw::user_begin + 4096;
+            frame.registers[14] = group.linux ? 51 : OK_SYS_GETSOCKNAME;
+            frame.registers[9] = socket.value();
+            frame.registers[10] = address_pointer;
+            frame.registers[11] = name_length_pointer;
+            std::memset(mock::memory.data() + 768, 0xa5, 16);
+            const u32 capacity = 16;
+            std::memcpy(mock::memory.data() + 1000, &capacity, sizeof(capacity));
+            capture_trap(kernel, group);
+            CHECK(
+                udp ? native::syscall_origins.has_linux_udp_immediate(thread)
+                    : native::syscall_origins.has_tcp_immediate(thread)
+            );
+            const auto dispatch = thread.dispatch_count;
+            thread.syscall_pending = thread.syscall_deferred = true;
+            if (change == Change::replacement)
+            {
+                auto local = kernel.posix().unix_socket();
+                CHECK(local && kernel.posix().duplicate_to(local.value(), socket.value()));
+                CHECK(native::unix_path_fd(kernel.scheduler(), process, socket.value()));
+            }
+            else if (change == Change::frame)
+            {
+                ++frame.registers[10];
+            }
+            else if (change == Change::wait)
+            {
+                CHECK(thread.wait_registration.arm(group.pid, thread.tid) && thread.wait_registration.cancel());
+            }
+            else if (change == Change::space)
+            {
+                ++process.resources().native_space.generation;
+            }
+            else if (change == Change::epoch)
+            {
+                CHECK(native::entry_stacks.activate_entry(thread.entry_stack, {group.pid, group.pid}, 0));
+                CHECK(native::entry_stacks.deactivate_entry(thread.entry_stack, {group.pid, group.pid}, 0));
+            }
+            mock::entry_trap = {hw::TrapKind::timer};
+            expect(native::step(kernel));
+            expect(thread.dispatch_count > dispatch && native::started && native::runtime_status().ok());
+            expect(!thread.syscall_pending && !thread.syscall_deferred);
+            const i64 expected = change == Change::none ? 0 : change == Change::replacement ? -88 : -9;
+            expect(static_cast<i64>(frame.registers[14]) == expected);
+            expect(mock::memory[768] == (expected ? std::byte{0xa5} : std::byte{2}));
+            expect(!native::syscall_origins.thread_ownership(thread).live);
+            retire(kernel, group);
+        }
+    }
+}
+
 // Freeze after actual trap capture, replace the slot, then run locked dispatch.
 void replaced_pipe(Kernel& kernel)
 {
@@ -1375,20 +1486,7 @@ void replaced_pipe(Kernel& kernel)
     frame.registers[9] = fd;
     frame.registers[10] = payload_pointer;
     frame.registers[11] = 1;
-    const auto view = native::entry_stacks.activate_entry(thread.entry_stack, {group.pid, group.pid}, 0);
-    CHECK(view);
-    mock::entry_trap = {hw::TrapKind::syscall, 256};
-    CHECK(
-        native::shared_capture.enter(
-            native::syscall_origins,
-            native::vfs_continuations,
-            process,
-            thread,
-            view.value(),
-            kernel.scheduler()
-        )
-    );
-    CHECK(native::entry_stacks.deactivate_entry(thread.entry_stack, {group.pid, group.pid}, 0));
+    capture_trap(kernel, group);
     CHECK(!native::syscall_origins.has_tcp_immediate(thread));
     CHECK(kernel.posix().duplicate_to(stream.value(), fd));
     CHECK(native::tcp_immediate_frame(kernel, process, thread));
@@ -2260,6 +2358,7 @@ int main()
     late_interface(kernel);
     kernel.posix().set_entropy_source(&entropy);
     replaced_pipe(kernel);
+    deferred_socket(kernel);
     original_guard_closes(kernel);
     CHECK(kernel.activate_network());
     local_sockets(kernel, false);

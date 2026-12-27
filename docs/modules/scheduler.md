@@ -293,7 +293,10 @@ with `publish_fork`, which refuses a parent with a pending exit under the
 task table, and no thread joins a group with a pending exit or a
 transition. A syscall a frozen thread trapped stays pending with
 `syscall_deferred` (and its MIPS delay-slot exclusion in
-`syscall_delay_slot`), and its dispatch after a thaw is that trap's. `stopped_processes()` scans the slots' stop flags.
+`syscall_delay_slot`), and its dispatch after a thaw is that trap's.
+Immediate TCP and Linux UDP captures are revalidated before their dispatch
+count changes. A stale capture completes with EBADF.
+`stopped_processes()` scans the slots' stop flags.
 
 The native step uses the queues on every profile, UP and `-smp 1` included
 (queue 0 only on one CPU), in the order above; the earlier `(pid,

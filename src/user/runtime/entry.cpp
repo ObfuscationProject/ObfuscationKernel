@@ -3292,13 +3292,14 @@ bool step(Kernel& kernel)
     // A syscall the frozen check kept (spec 4.8) is dispatched as the trap it
     // was: never with a stored result, and with that trap's delay-slot
     // exclusion.
-    bool deferred_trap = false;
+    bool deferred_trap = false, rejected_socket = false;
     if (running->syscall_deferred)
     {
         deferred_trap = running->syscall_pending && !owned_settled;
         if (deferred_trap)
         {
             linux_udp_delay_slot = running->syscall_delay_slot;
+            rejected_socket = captured_socket(*running) && !syscall_origins.resume_deferred_socket(*process, *running);
         }
         running->syscall_deferred = false;
         running->syscall_delay_slot = false;
@@ -3750,6 +3751,10 @@ bool step(Kernel& kernel)
         // clauses bind unambiguously.)
         if (route.free)
         {
+        }
+        else if (rejected_socket)
+        {
+            result = -9;
         }
         else
             // Captured Linux ownership precedes signal-call/frame decoding and all
