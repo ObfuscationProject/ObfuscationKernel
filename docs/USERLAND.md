@@ -33,8 +33,12 @@ engine opener. The program and engine authenticate their private socket
 peers against a 64-bit field. The kernel offers one press at a time and
 orders engine decisions and program dispatch by serial. See the
 [field contract and example](modules/window-service.md#text-fields-and-keys).
-The manager can recover desktops and sample readiness and activity with
-`GET_DESKTOPS`. The child event syscall is separate from these ioctls.
+The manager can inspect picture readiness, shell ownership, engine
+connection and activity with `GET_DESKTOPS`. `RETIRE_SHELL` withdraws
+the observed shell generation without ending the desktop. Use
+`GET_BUDGET` before sizing pictures. Version 2 rejects pictures above
+the permanent two-picture limit with EOVERFLOW. The child event syscall
+is separate from these ioctls.
 
 The roadmap tests compile this header into the kernel test path and assert that
 the constants and native struct layouts match the C++ kernel implementation.

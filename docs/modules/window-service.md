@@ -72,11 +72,13 @@ Ordinary program files without private input retain their usual lifetime.
 - **Events.** Most are kept in the window they are about: the newest size, a
   wish to close, a released buffer, where the pointer is, how far the wheel
   turned. A newer one updates an unread one in place. Keys, decisions,
-  buttons and the focus are a history: they wait in a queue of 256 per connection, in
-  their order. Short reads resume a pass through window state, the history
+  buttons, candidate wheels, repeat stops and focus wait in order in a queue
+  of 256 per connection. Short reads resume a pass through window state, the history
   present at its start, the clipboard, then pointer and wheel updates.
   A toplevel CLOSE follows the input and confirmed edits already queued
-  at its first request, even with a full queue. Repeated requests coalesce.
+  at its first request, even with a full queue. If presses for that window
+  are still undecided, the request ends interception and recovers them
+  before CLOSE. Repeated requests coalesce.
   An overlay outside CLOSE still precedes its click.
   Each pass first visits the engine field, output and task list once.
   A program reset waits for all earlier decisions, even if they joined
@@ -100,9 +102,10 @@ Ordinary program files without private input retain their usual lifetime.
   destinations before taking anything. It then takes the events or scene once.
   If a thread removes write access during the copy, the call can return
   `EFAULT` and lose only that connection's answer. The node does not restore the
-  records. A lost scene answer requests a fresh scene. On a failed desktop
-  or window reply the node requests destruction. A new buffer stays private
-  until the reply succeeds. A failed reply cancels the slot and charge.
+  records. A lost scene answer requests a fresh scene. A failed desktop
+  reply requests destruction. A failed window reply cancels publication.
+  A new buffer stays private until the reply succeeds. A failed reply
+  cancels the slot and charge.
 - **No log line** carries a title or an application id.
 
 ## Input
@@ -127,7 +130,8 @@ wheel reports through the next SYN, including a switch away and back. Key and
 button releases and absolute places still go through. A release that the user
 did not make carries `OK_WINDOW_RELEASE_CANCELLED`: its device was lost, the
 compositor left, or the desktop was hidden while the button was down. It ends
-the press in its order among the other events and is not a click. Losing the last button cancels the grab without clicking a
+the press in order without clicking. Withdrawal of a fitted popup can
+also cancel its held buttons. Losing the last button cancels the grab without clicking a
 frame button. A move, a resize or a press on a frame button also ends when
 the device that began it is lost, whatever other devices hold.
 
@@ -273,7 +277,8 @@ Keep all 64 bits, including in socket messages.
 
 Version 1 keeps the 48-byte `ok_window_event`. Version 2 reads whole
 56-byte `ok_window_event_v2` records with the same prefix. Both carry
-release flags at offset 40. Only version 2 carries `field` at offset 48. Poll the window fd alongside the socket. POLLIN is normal,
+release flags at offset 40. Only version 2 carries `field` at offset 48.
+Poll the window fd alongside the socket. POLLIN is normal,
 including on the engine fd. Drain reads through EAGAIN and dispatch the
 records in order. POLLHUP ends the role even without a readable event.
 DESKTOP_ENDED ends the connection. Stop work, unmap pictures and close
@@ -443,9 +448,8 @@ x and y. Use the resolved extent to lay out rows, hit-test in window
 coordinates and allocate a fitting picture. Use CREATE_BUFFER, shared
 mmap and PRESENT on the engine fd with the configure serial. A larger
 picture follows the same EAGAIN and EINVAL rules as a popup. Drain
-new configurations and
-redraw. Withdrawal of an oversized candidate also completes its
-outstanding FRAME, independently of BUFFER_RELEASED. The original
+new configurations and redraw. Withdrawing an oversized candidate completes
+its outstanding FRAME independently of BUFFER_RELEASED. The original
 preferred extent is retained for later growth.
 
 Candidate BUTTON and WHEEL records wait for KEY_DISPATCHED on every
@@ -500,6 +504,9 @@ current at one instant. Read coalesced `LIST_CHANGED` and repeat the pass
 when the list changes. Use the full window number for `TASK`. ACTIVATE
 restores and raises, MINIMIZE hides, CLOSE asks the owner to save and exit.
 The session chooses its grace period and whether to end a process or desktop.
+The opening PID may identify a bridge shared by several clients.
+Use the full window number for operations and never infer a bridged
+application process from that PID alone.
 
 For `lib/gui/shell.h`, translate SCENE_FOCUSED to GUI_TOPLEVEL_ACTIVATED
 and STATE_MINIMIZED to GUI_TOPLEVEL_MINIMIZED. Pass `application` as the
@@ -540,9 +547,9 @@ stalled shell including exclusive layers. A stale generation gets ENXIO.
 Existing mappings retain their charges. Reopen for the replacement.
 
 The first query subscribes that manager to coalesced `DESKTOPS_CHANGED`
-on membership, visibility, lock, role, shell responsiveness and readiness changes. Read the event
-and query again. `LOCKED` stays separate. Key, button and pointer reports
-advance only the shown desktop's `activity_ns` on the monotonic seat clock,
+on membership, visibility, lock, role, shell responsiveness and readiness
+changes. Read the event and query again. `LOCKED` stays separate. Key, button
+and pointer reports advance only the shown desktop's `activity_ns` on the monotonic seat clock,
 without a wake on each input. Zero means no recorded input. Session policy
 chooses when to sample it and how to handle idle time or a new session.
 
@@ -714,8 +721,9 @@ can keep the opener's buffer charge even after the program file is gone.
 The last buffer reference releases the opener and desktop charges. The
 system charge stays until the node frees the pages. Failed buffer reservations,
 allocations and buffer reply copies leave no new charge. Old compositor
-views occupy their slots until the last pin drops. A service limit
-or quota gives `ENOSPC`, a failed allocation or mapping gives `ENOMEM`,
+views occupy their slots until the last pin drops. Apart from the v2
+repaint limit, a service limit or quota gives `ENOSPC`.
+A failed allocation or mapping gives `ENOMEM`,
 and full process or global file tables give `EMFILE` or `ENFILE`. A short
 scene array gives `ENOSPC` without taking the previous scene.
 
@@ -724,18 +732,18 @@ scene array gives `ENOSPC` without taking the previous scene.
 Bytes below are hosted x86_64 C++23 `sizeof` values, excluding allocator
 headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
-page size is 4,096 bytes on all ten. Only the v1 wire sizes are portable.
-Together, the service and empty mapping table occupy 22,424 B in this model.
+page size is 4,096 bytes on all ten. Both wire layouts use fixed widths.
+Together, the service and empty mapping table occupy 24,552 B in this model.
 The desktop index and mapping pages are extra only while allocated.
 
 | Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
 | --- | --- |
-| Service | 20,640 B resident, formerly 12,712. Includes nine 800 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. One shared ring of 64 × 32 B for intercepted keys. |
+| Service | 22,768 B resident, formerly 12,712. Includes nine 808 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. Two shared rings of 64 × 32 B each for intercepted keys and waiting candidate actions. |
 | Desktop index | One 4,032 B object per created desktop, freed on desktop end. 256 pointers (2,048 B) and eight 248 B blocks for geometry, visibility, focus and stacking rank. |
-| Connection and account | One 7,584 B record per open (formerly 7,496 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
-| Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, decisions, buttons and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 56 B = 896 B. A wake batch holds 256 file pointers (2,048 B). |
+| Connection and account | One 7,592 B record per open (formerly 7,496 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
+| Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, decisions, repeat stops, buttons, candidate wheels and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 56 B = 896 B. A wake batch holds 256 file pointers (2,048 B). |
 | Input | 32 simultaneous press records × 24 B = 768 B. Eight device decoders × 36 B = 288 B. |
-| Native windows and surfaces | One 1,024 B record per window (formerly 1,000 B), including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
+| Native windows and surfaces | One 1,016 B record per window in a 1,024 B allocation, including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
 | Buffer records and pictures | Each buffer is 72 B (formerly 64 B), a 128 B slab charge. A compositor view is 16 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. A full bitmap refuses attachment. The current scene uses 256 picture bucket heads (2,048 B). |
 | Buffer pages | At most 8,192 × 8,192 × 4 B = 256 MiB each. For P data pages and W bytes per pointer, allocate T = ceil(P / (4,096 / W)) table pages and T × W bytes for their pointers. At maximum, 128 tables and 1,024 B on 64-bit, 64 tables and 256 B on 32-bit. One shared zero page for revoked views. |
 | Clipboard | One item per desktop, at most 1 MiB of data and a 64 B media type. Same page layout as buffers. |
@@ -746,7 +754,7 @@ The desktop index and mapping pages are extra only while allocated.
 | Module mappings (`ok/user/module_mappings.hpp`) | 1,784 B fixed, including 69 directory entries × 24 B with owner and UID summaries. Up to 69 shared pages (276 KiB), each holding 64 areas of 64 B. A pending batch of 16 calls and eight roots is 472 B. A zap collects up to 64 roots in 544 B. A placement pass sorts up to 32 areas in 512 B. Commit indexes the pinned slot directly. |
 | Translation cache (`ok/arch/execution_spaces.hpp`) | Where used, 256 × 32 B plus counters = 8,208 B. Eviction causes a refault and frees no area. |
 | Module files (`ok/fs/module_file_table.hpp`) | 256 kernel and 128 module slots × 72 B = 27,648 B. One window node uses one of 16 node records (80 B each) and one of eight regions (120 B each). |
-| Scheduler (`ok/sched/resources.hpp`, `scheduler.hpp`) | 64 process slots × 19,696 B. Each descriptor table has 64 × 32 B = 2,048 B. The 512 shared open descriptions use 512 × 336 B = 172,032 B. The ordinary VM area limit does not count module mappings. |
+| Scheduler (`ok/sched/resources.hpp`, `scheduler.hpp`) | 64 process slots × 19,824 B. Each descriptor table has 64 × 32 B = 2,048 B. The 512 shared open descriptions use 512 × 336 B = 172,032 B. The ordinary VM area limit does not count module mappings. |
 | Optional descriptor events (`ok/sched/desktop_objects.hpp`) | 16 epolls × 2,064 B including 64 registrations each, 32 eventfds × 24 B, 64 timerfds × 48 B and 16 signalfds × 24 B. Native windows require none of these. |
 | Seat (`ok/display/seat.hpp`) | Eight input queues of 512 × 16 B = 65,536 B total. Four displays each have 16 flips × 16 B and 16 events × 32 B. The 16 display buffers use 72 B each plus up to 8,294,400 B of pixels each. These are scanout buffers. The 64 revocation records use 24 B each. Input drains in batches of 16, up to 16 batches per device per pass. |
 | ObfuscationOS window compositor | 256 scene answers × 336 B, two scenes of 256 × 336 B items, 256 × 40 B picture entries and 256 × 40 B title entries plus masks. Damage merges at 24 rectangles (408 B including bounds and count). |
@@ -763,8 +771,8 @@ updates its own rectangles and shifts ranks with word operations.
 Parent-first indexing caches screen positions and visibility. Work-area
 changes refit descendants once after updating maximized roots. Seat
 handover keeps chronological order and drops the window lock between
-spans of at most 16 records. A press
-outside menus visits the live popups. Key releases use the recorded number.
+spans of at most 16 records. A press outside menus visits the live popups.
+Key releases use the recorded number.
 `PRESENT` looks up the window and checks only its three buffers. `GET_SCENE`
 still walks stacking order to produce the snapshot. Completion visits only
 members of that scene still alive, including pictures replaced since capture.
@@ -779,10 +787,12 @@ for `LOCK`. One pass over the connections with news, each listed once, collects
 their file references. The node wakes that batch outside the lock. Later changes
 belong to the calls that made them. Creating a window reserves its number
 and quota privately. Only after a successful reply and a fresh check of the
-desktop and popup parent does the node publish the window and its initial
-`CONFIGURE`. A failed reply releases the reservation. Creating a buffer charges it
-under the lock and finds and clears its pages without it. The node reserves
-a number and slot under the lock and holds a reference during copyout.
+desktop, parent, opening press, candidate generation and available layer
+slot as applicable does the node publish the window. Layers get their first
+`CONFIGURE` after layout. A failed reply releases the reservation. Creating a
+buffer charges it under the lock and finds and clears its pages without it.
+The node reserves a number and slot under the lock and holds a reference
+during copyout.
 Mapping, presentation and destruction reject the pending buffer. The node
 then publishes it or cancels it under the lock. If the window disappeared,
 the node drops the reply reference without touching a reused number.

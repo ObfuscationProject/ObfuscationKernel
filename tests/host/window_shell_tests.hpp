@@ -1262,8 +1262,26 @@ void repaint_budget()
     desk.finish_typing();
 }
 
+void close_during_offer()
+{
+    Typing desk;
+    desk.enable();
+    desk.press(30);
+    const auto offered = desk.only(desk.engine, OK_WINDOW_EVENT_KEY).front();
+    desk.release(30);
+    CHECK(desk.service.ask_close(desk.field.window));
+    CHECK(!desk.answer(offered.serial, OK_WINDOW_KEY_CONSUME));
+    const auto events = desk.events(desk.program);
+    CHECK(events.size() == 4 && events[0].type == OK_WINDOW_EVENT_KEY && events[0].values[1]);
+    CHECK(!events[0].values[2] && events[0].field == offered.field);
+    CHECK(events[1].serial == offered.serial && !events[1].field && !events[1].values[1]);
+    CHECK(events[2].type == OK_WINDOW_EVENT_CLOSE && events[3].type == OK_WINDOW_EVENT_TEXT_FIELD);
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    close_during_offer();
     repaint_budget();
     one_popup_fit();
     exclusive_retirement();

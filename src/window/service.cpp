@@ -1714,6 +1714,11 @@ Status Service::ask_close(u32 number)
     }
     else if (!window->close_unread)
     {
+        // A later answer must not commit an earlier edit behind CLOSE.
+        if (field_ == window && key_count_)
+        {
+            end_field(true);
+        }
         window->close_unread = true;
         window->close_after = window->connection->queue_count;
         ++window->connection->closes;

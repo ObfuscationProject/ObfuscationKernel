@@ -2,12 +2,12 @@
 #define OK_UAPI_WINDOW_H
 
 /*
- * Window service UAPI, version 1 (docs/modules/window-service.md): desktops,
+ * Window service UAPI, versions 1 and 2 (docs/modules/window-service.md): desktops,
  * windows and their buffers on /dev/windows. Fixed-width records with a size
  * prefix; no pointers, no C++ types, the same layout on every profile.
  *
  * Each open of the node is one connection. It takes one role with
- * OK_WINDOW_IOC_CONNECT and keeps it until it is closed:
+ * OK_WINDOW_IOC_CONNECT until close or revocation.
  *
  *   manager  effective uid 0, one in the system: creates, ends and shows
  *            desktops. Desktops outlive it, for the next manager.
@@ -29,9 +29,9 @@
  * descriptor's connection alive until unmap. Revocation still ends roles.
  *
  * read() returns whole events: with O_NONBLOCK EAGAIN when none is due,
- * otherwise it blocks. KEY, KEY_CONSUMED, BUTTON and FOCUS are ordered
- * in a queue of OK_WINDOW_MAX_QUEUED. The others describe the window's present
- * state and are updated in place until taken. For read() and GET_SCENE the
+ * otherwise it blocks. KEY, KEY_CONSUMED, REPEAT_STOP, BUTTON, candidate
+ * WHEEL and FOCUS share an ordered queue of OK_WINDOW_MAX_QUEUED. A toplevel
+ * CLOSE follows older input. State changes coalesce. For read() and GET_SCENE the
  * node checks the destinations first, then takes the events or scene once.
  * If a thread withdraws a destination during the copy, EFAULT can lose
  * only that connection's answer. A failed scene copy requests a new scene
@@ -44,7 +44,8 @@
  * Errors: EPERM a role or uid the caller does not have; ENXIO no such desktop,
  * window or buffer, and any request of a connection that has ended; EBUSY a role
  * that is taken or a buffer in use; EINVAL a malformed record; ENOSPC a limit
- * below; ENOMEM no memory; EACCES a writable mapping of a picture by the compositor.
+ * below; EOVERFLOW a v2 picture above the repaint limit; ENOMEM no memory;
+ * EACCES a writable mapping of a picture by the compositor.
  */
 
 #include <stdint.h>
@@ -60,7 +61,7 @@
 #define OK_WINDOW_MAX_BUFFERS 3U /* per window */
 #define OK_WINDOW_MAX_DAMAGE 16U
 #define OK_WINDOW_MAX_EDGE 8192U     /* pixels; a buffer is at most 256 MiB */
-#define OK_WINDOW_MAX_QUEUED 256U    /* unread KEY, BUTTON and FOCUS events */
+#define OK_WINDOW_MAX_QUEUED 256U    /* ordered events per connection */
 #define OK_WINDOW_TEXT_CAPACITY 256U /* UTF-8 with its terminating zero */
 #define OK_WINDOW_TYPE_CAPACITY 64U
 #define OK_WINDOW_MAX_CLIPBOARD (1U << 20) /* bytes */
@@ -107,7 +108,7 @@ struct ok_window_input_method
 #define OK_WINDOW_DESKTOP_READY 16U
 #define OK_WINDOW_DESKTOP_BLANKED 32U
 #define OK_WINDOW_DESKTOP_SHELL_UNRESPONSIVE 64U
-#define OK_WINDOW_DESKTOP_INPUT_METHOD 128U /* connected, not a readiness handshake */
+#define OK_WINDOW_DESKTOP_INPUT_METHOD 128U /* connected engine */
 
 /* Manager: withdraw only the shell observed in GET_DESKTOPS. */
 struct ok_window_retire_shell
@@ -323,8 +324,8 @@ struct ok_window_return_key
 
 /* In `flags` of a KEY or BUTTON release: the user did not let go. The device that
  * held it was unplugged, the compositor went away, or the desktop was hidden
- * while the button was down. The press is over, in its order among the other
- * events, but it is no click: undo what it began. */
+ * while the button was down. A withdrawn popup can also cancel its grab.
+ * End the press in order and undo what it began without clicking. */
 #define OK_WINDOW_RELEASE_CANCELLED 1U
 
 #define OK_WINDOW_MODIFIER_SHIFT 1U
@@ -360,7 +361,7 @@ struct ok_window_event_v2
     uint32_t milliseconds;
     uint32_t flags;
     uint32_t reserved;
-    uint64_t field; /* TEXT_FIELD, engine keys and program decisions */
+    uint64_t field; /* TEXT_FIELD, engine keys, decisions and recovered offers */
 };
 
 /* The compositor's: the screen and what it draws around a toplevel. */
