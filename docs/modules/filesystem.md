@@ -8,9 +8,13 @@ drivers, disk-image creation and root-selection policy.
 
 ## VFS and file semantics
 
-The mount table holds eight roots. Lookup normalizes `.` and `..` before
-selecting the longest matching mount path, so `/mount/../tmp` resolves through
-the parent namespace. Lookup, creation, directory listing, removal, metadata,
+The mount table holds eight roots. Lookup crosses a mount at the covered
+node in its parent mount, so `/mount/../tmp` resolves through the parent
+namespace. Borrowed, owned and RAM mounts reject an attached path or a
+resolved mount root with `busy`. This includes FAT case variants and 8.3
+aliases. The same provider can still be mounted at distinct points.
+
+Lookup, creation, directory listing, removal, metadata,
 read/write, truncate, rename, hard links and sync delegate to the selected filesystem's nodes.
 Mounted nodes are not cast to `RamNode`. Unmount and user-facing mount syscalls
 are not implemented.

@@ -239,6 +239,30 @@ int main(int argc, char** argv)
     }
     auto* root = volume.root();
     CHECK(root);
+    if (std::strcmp(argv[2], "aliases") == 0)
+    {
+        disk.model = true;
+        CHECK(root->create("Folder", fs::NodeType::directory));
+        CHECK(root->lookup("Folder") == root->lookup("F0000001.DAT"));
+        fs::VirtualFileSystem vfs;
+        CHECK(vfs.create("/media", fs::NodeType::directory));
+        CHECK(vfs.create("/other", fs::NodeType::directory));
+        CHECK(vfs.mount_borrowed("/media", *root));
+        auto first = vfs.mount_ram_owned("/media/Folder");
+        CHECK(first && first.value().id() == 2);
+        for (auto path : {"/media/folder", "/media/F0000001.DAT"})
+        {
+            CHECK(vfs.mount_borrowed(path, *root).code() == StatusCode::busy);
+            CHECK(vfs.mount_ram_owned(path).status().code() == StatusCode::busy);
+            auto held = vfs.resolve({}, path);
+            CHECK(held && held.value().handle().mount_id == first.value().id());
+            CHECK(held.value().release());
+        }
+        CHECK(vfs.mount_borrowed("/other", *root));
+        auto second = vfs.mount_ram_owned("/other/Folder");
+        CHECK(second && second.value().id() == 4);
+        return 0;
+    }
     if (std::strcmp(argv[2], "orphans") == 0 || std::strcmp(argv[2], "partial") == 0)
     {
         orphan_model(disk, volume, argc == 4 ? std::strtoul(argv[3], nullptr, 10) : 0);

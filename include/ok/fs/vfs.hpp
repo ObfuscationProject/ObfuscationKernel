@@ -1099,6 +1099,7 @@ private:
         std::optional<PathReference> retained{};
     };
 
+    [[nodiscard]] bool mount_point_busy(std::string_view path, PathHandle target) const;
     Result<VfsMountHandle> mount_ram_unlocked(std::string_view path, u32 mode, u32 uid, u32 gid);
     Result<PathReference> create_unlocked(
         const ResolveContext& context,

@@ -1555,6 +1555,20 @@ RamNode* VirtualFileSystem::ram_node(Node* node)
     return offset < sizeof(nodes_) && offset % sizeof(RamNode) == 0 ? &nodes_[offset / sizeof(RamNode)] : nullptr;
 }
 
+bool VirtualFileSystem::mount_point_busy(std::string_view path, PathHandle target) const
+{
+    // An alias crosses the existing mount before resolution returns.
+    for (usize i = 0; i < mounts_.size(); ++i)
+    {
+        const auto& entry = mounts_[i];
+        if (entry.attached() && (entry.path.view() == path || target == PathHandle{entry.root, i + 1}))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 Status VirtualFileSystem::mount_borrowed(std::string_view path, Node& root)
 {
     OperationGuard operation(*this, nullptr, OperationMode::exclusive);
@@ -1605,12 +1619,9 @@ Status VirtualFileSystem::mount_borrowed(std::string_view path, Node& root)
             {
                 return Status::not_found("mount point is not a directory");
             }
-            for (auto& entry : mounts_)
+            if (mount_point_busy(path, resolved.value().object))
             {
-                if (entry.attached() && entry.path.view() == path)
-                {
-                    return Status::busy("mount point is already mounted");
-                }
+                return Status::busy("mount point is already mounted");
             }
             for (auto& entry : mounts_)
             {
@@ -1734,12 +1745,9 @@ Result<VfsMountHandle> VirtualFileSystem::mount_owned(std::string_view path, Mou
         {
             return Status::not_found("mount point is not a directory");
         }
-        for (const auto& entry : mounts_)
+        if (mount_point_busy(path, resolved.value().object))
         {
-            if (entry.attached() && entry.path.view() == path)
-            {
-                return Status::busy("mount point is already mounted");
-            }
+            return Status::busy("mount point is already mounted");
         }
         usize index = 0;
         while (index < mounts_.size() && mounts_[index].phase != MountPhase::unused)
@@ -1947,12 +1955,9 @@ Result<VfsMountHandle> VirtualFileSystem::mount_ram_unlocked(std::string_view pa
             {
                 return Status::not_found("RAM mount point was removed");
             }
-            for (const auto& entry : mounts_)
+            if (mount_point_busy(path, resolved.value().object))
             {
-                if (entry.attached() && entry.path.view() == path)
-                {
-                    return Status::busy("RAM mount point is already mounted");
-                }
+                return Status::busy("RAM mount point is already mounted");
             }
             usize index = 0;
             while (index < mounts_.size() && mounts_[index].phase != MountPhase::unused)

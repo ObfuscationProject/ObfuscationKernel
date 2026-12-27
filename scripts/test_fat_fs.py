@@ -61,6 +61,9 @@ def run_model(output, root, names, args):
         subprocess.run([checker, '-n', disk], check=True)
     else:
         print('SKIP fsck.fat (not installed)')
+    disk = output / 'aliases.img'
+    sparse_fat32(disk)
+    subprocess.run([binary, disk, 'aliases'], env=env, check=True)
     disk = output / 'partial.img'
     for seed in range(1, 17):
         sparse_fat32(disk)
