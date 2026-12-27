@@ -4,14 +4,15 @@
 // user code, reads the firmware description the boot handoff kept and installs
 // what it found. Nothing here writes a power register.
 //
-// The PC's CMOS clock is described by the same ACPI table, so its discovery
-// for src/arch/realtime.cpp is here too.
+// Clock discovery reuses these ACPI and FDT handoffs.
+#include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/arch/terminal_power.hpp"
 #include "ok/boot/acpi.hpp"
 #include "ok/boot/boot_memory.hpp"
 #include "ok/boot/fdt.hpp"
 #include "ok/boot/qualified_memory.hpp"
+#include "platform_rtc.hpp"
 
 #include <bit>
 #include <span>
@@ -263,16 +264,6 @@ void discover(PlatformPowerControls& controls, Report& report)
 }
 
 #elif defined(__powerpc__) || defined(__PPC__)
-// boot.S maps the 1 MiB CCSR window at physical 0xfe0000000 to EA 0xe0000000.
-constexpr u64 ccsr_physical = 0xfe0000000ull;
-constexpr u64 ccsr_bytes = 0x100000;
-constexpr uptr ccsr_virtual = 0xe0000000u;
-
-bool in_ccsr(u64 physical, u64 bytes)
-{
-    return physical >= ccsr_physical && physical - ccsr_physical <= ccsr_bytes - bytes;
-}
-
 void discover(PlatformPowerControls& controls, Report& report)
 {
     const auto blob = fdt_blob(report.reason);
@@ -393,7 +384,51 @@ void discover_terminal_power(PowerReportWrite write) noexcept
 
 void discover_realtime_source([[maybe_unused]] void (*write)(std::string_view text)) noexcept
 {
-#if defined(__x86_64__) || defined(__i386__) || defined(__mips__)
+#if defined(OK_ARCH_TARGET_LOONGARCH64) || defined(OK_ARCH_TARGET_PPC)
+#if defined(OK_ARCH_TARGET_LOONGARCH64)
+    constexpr auto device = boot::FdtRtc::ls7a;
+#else
+    constexpr auto device = boot::FdtRtc::ds1338;
+#endif
+    std::string_view reason;
+    const auto blob = fdt_blob(reason);
+    const auto base = blob.empty() ? Result<uptr>{Status::unsupported(reason)} : rtc_registers(blob, device);
+    install_fdt_clock(base ? base.value() : 0);
+
+    // Standalone boots have no user runtime to acquire the anchor.
+    auto status = initialize_clock();
+    if (status)
+    {
+        status = initialize_realtime();
+    }
+    if (!write)
+    {
+        return;
+    }
+    const auto now = status ? realtime() : Result<time::EpochTime>{status};
+    write("OK_RTC_PLATFORM device=");
+    write(!base ? "none" : device == boot::FdtRtc::ls7a ? "ls7a" : "ds1338");
+    write(" description=fdt");
+    if (!now)
+    {
+        write(" available=0 reason=");
+        write(base ? now.status().message() : base.status().message());
+    }
+    else
+    {
+        write(" available=1 epoch_seconds=");
+        auto seconds = static_cast<u64>(now.value().seconds);
+        char digits[20];
+        usize start = sizeof(digits);
+        do
+        {
+            digits[--start] = static_cast<char>('0' + seconds % 10);
+            seconds /= 10;
+        } while (seconds);
+        write({digits + start, sizeof(digits) - start});
+    }
+    write("\n");
+#elif defined(__x86_64__) || defined(__i386__) || defined(__mips__)
     CmosClock clock{.present = true};
     // Malta has no firmware description of its clock. A PC without readable
     // ACPI tables still has one at the ISA ports.

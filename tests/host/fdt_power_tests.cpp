@@ -1,6 +1,5 @@
-// Hosted model of boot::parse_fdt_power: prints the controls found in each
-// device tree given on the command line, one line per file, for the runner
-// (scripts/test_fdt_power.py) to compare. No register is written.
+// Report the controls and mapped clocks to scripts/test_platform_power.py.
+#include "../../src/arch/platform_rtc.hpp"
 #include "ok/boot/fdt.hpp"
 
 #include <cstdio>
@@ -16,8 +15,8 @@ int main(int argc, char** argv)
         const std::vector<char> bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
         ok::boot::FdtPowerMap map{};
         map.guts = 0xdead; // failure must leave the output unchanged
-        const auto status =
-            ok::boot::parse_fdt_power({reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()}, map);
+        const auto blob = std::as_bytes(std::span{bytes});
+        const auto status = ok::boot::parse_fdt_power(blob, map);
         if (!status)
         {
             std::printf(
@@ -76,6 +75,17 @@ int main(int argc, char** argv)
         else
         {
             std::printf(" guts=none");
+        }
+        for (auto device : {ok::boot::FdtRtc::ls7a, ok::boot::FdtRtc::ds1338})
+        {
+            if (auto base = ok::arch::rtc_registers(blob, device))
+            {
+                std::printf(
+                    " %s=0x%llx",
+                    device == ok::boot::FdtRtc::ls7a ? "ls7a" : "ds1338",
+                    static_cast<unsigned long long>(base.value())
+                );
+            }
         }
         std::printf("\n");
     }

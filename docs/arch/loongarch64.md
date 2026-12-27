@@ -8,6 +8,8 @@ the architecture-neutral model tests.
 - `boot.S` enables scalar floating point, establishes the bootstrap stack,
   clears `.bss` and enters the kernel.
 - `platform.cpp` provides NS16550 serial and RAM framebuffer support.
+- The [boot clock](../qualification/QUALIFIED_REALTIME.md#the-ls7a-and-ds1338)
+  uses the LS7A TOY calendar described by the virt device tree.
 - `linker.ld` places the kernel ELF at `0x90000000`.
 - `ops.cpp` supplies statically selected architecture instructions.
 

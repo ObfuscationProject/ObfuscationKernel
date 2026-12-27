@@ -1,5 +1,6 @@
 #include "ok/boot/fdt.hpp"
 
+#include "fdt_rtc.hpp"
 #include "ok/boot/cpu_topology.hpp"
 
 #include <string_view>
@@ -984,8 +985,7 @@ private:
     bool boot_recorded_{};
 };
 
-// Platform power controls (parse_fdt_power): a flat table of every node with
-// the properties the controls need, resolved once the walk is complete.
+// Platform power and RTC discovery share the node table and bus translations.
 constexpr usize max_power_nodes = 512;
 
 struct PowerNode
@@ -1003,6 +1003,7 @@ struct PowerNode
     bool address_seen{}, size_seen{}, ranges_seen{}, reg_seen{}, gpios_seen{}, phandle_seen{};
     bool regmap_seen{}, offset_seen{}, value_seen{}, mask_seen{}, width_seen{}, method_seen{}, status_seen{};
     bool compatible_seen{}, enabled{true};
+    bool ls7a{}, mpc_i2c{}, ds1338{};
     bool psci_02{}, syscon_poweroff{}, syscon_reboot{}, gpio_poweroff{}, gpio_controller{}, guts{}, has_rstcr{};
 };
 
@@ -1023,23 +1024,20 @@ bool list_any(std::span<const std::byte> value, Match&& match)
     return false;
 }
 
-class PowerVisitor final
+class PlatformVisitor final
 {
 public:
-    // One static instance (the table is too large for a kernel stack);
-    // parse_fdt_power runs at boot, before any other CPU or thread.
     void reset(const Layout& layout)
     {
         blob_ = layout.blob;
         count_ = 0;
-        map_ = {};
     }
 
     Status begin(usize level, std::string_view)
     {
         if (count_ == nodes_.size())
         {
-            return Status::overflow("FDT node capacity exceeded for power discovery");
+            return Status::overflow("FDT node capacity exceeded for platform discovery");
         }
         PowerNode node;
         node.parent = level ? static_cast<i32>(stack_[level - 1]) : -1;
@@ -1185,11 +1183,19 @@ public:
             );
             node.guts =
                 list_any(value, [](std::string_view s) { return s.starts_with("fsl,") && s.ends_with("-guts"); });
+            node.ls7a = list_any(value, [](std::string_view s) { return s == "loongson,ls7a-rtc"; });
+            node.mpc_i2c = list_any(value, [](std::string_view s) { return s == "fsl-i2c"; });
+            node.ds1338 = list_any(value, [](std::string_view s) { return s == "pericom,pt7c4338"; });
         }
         return Status::success();
     }
 
     Status complete()
+    {
+        return Status::success();
+    }
+
+    Status power(FdtPowerMap& output) const
     {
         FdtPowerMap map{};
         for (usize index = 0; index < count_; ++index)
@@ -1230,16 +1236,57 @@ public:
                 map.guts = address.value();
             }
         }
-        map_ = map;
+        output = map;
         return Status::success();
     }
 
-    [[nodiscard]] const FdtPowerMap& map() const
+    Result<PhysicalRange> rtc(FdtRtc device) const
     {
-        return map_;
+        usize target = count_;
+        for (usize index = 1; index < count_; ++index)
+        {
+            const auto& node = nodes_[index];
+            const bool matches = device == FdtRtc::ls7a ? node.ls7a : node.ds1338;
+            if (!matches || !enabled(index))
+            {
+                continue;
+            }
+            if (target != count_)
+            {
+                return Status::invalid_argument("multiple enabled RTC nodes");
+            }
+            target = index;
+            if (device == FdtRtc::ds1338)
+            {
+                target = static_cast<usize>(node.parent);
+                const auto& bus = nodes_[target];
+                if (!bus.mpc_i2c || bus.address_cells != 1 || bus.size_cells != 0 || node.reg_size != 4
+                    || be32(blob_.data() + node.reg_offset) != ds1338_address)
+                {
+                    return Status::unsupported("invalid ppce500 RTC attachment");
+                }
+            }
+        }
+        if (target == count_)
+        {
+            return Status::unsupported("no enabled RTC in device tree");
+        }
+        return register_range(target, device == FdtRtc::ls7a ? toy_bytes : mpc_i2c_bytes);
     }
 
 private:
+    bool enabled(usize index) const
+    {
+        for (i32 at = static_cast<i32>(index); at >= 0; at = nodes_[at].parent)
+        {
+            if (!nodes_[at].enabled)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     Result<u64> cells(usize offset, u32 count) const
     {
         if (count == 1)
@@ -1253,25 +1300,49 @@ private:
         return Status::unsupported("FDT address with more than two cells");
     }
 
-    // The first reg address of a node, translated to the root's address space.
     Result<u64> register_address(usize index) const
+    {
+        auto range = register_range(index, 0);
+        if (!range)
+        {
+            return range.status();
+        }
+        return range.value().address;
+    }
+
+    // Power controls need the first address. An RTC needs one complete register block.
+    Result<PhysicalRange> register_range(usize index, u32 required) const
     {
         const auto& node = nodes_[index];
         if (!node.reg_seen || node.parent < 0)
         {
-            return Status::invalid_argument("FDT power register node has no reg");
+            return Status::invalid_argument("FDT register node has no reg");
         }
         const auto& parent = nodes_[static_cast<usize>(node.parent)];
-        if (node.reg_size < 4 * usize{parent.address_cells})
+        if (parent.address_cells > 2 || node.reg_size < 4 * usize{parent.address_cells})
         {
             return malformed();
         }
         auto address = cells(node.reg_offset, parent.address_cells);
         if (!address)
         {
-            return address;
+            return address.status();
         }
         u64 value = address.value();
+        u64 span = 1;
+        if (required)
+        {
+            if (parent.size_cells > 2 || node.reg_size != 4 * (parent.address_cells + parent.size_cells))
+            {
+                return malformed();
+            }
+            auto size = cells(node.reg_offset + 4 * parent.address_cells, parent.size_cells);
+            if (!size || size.value() < required || !validate_range({value, size.value()}))
+            {
+                return Status::invalid_argument("invalid RTC register span");
+            }
+            span = size.value();
+        }
         for (i32 at = node.parent; at > 0; at = nodes_[static_cast<usize>(at)].parent)
         {
             const auto& bus = nodes_[static_cast<usize>(at)];
@@ -1279,6 +1350,10 @@ private:
             if (!bus.ranges_seen)
             {
                 return Status::unsupported("FDT bus without ranges cannot be translated");
+            }
+            if (bus.address_cells > 2 || above.address_cells > 2 || bus.size_cells > 2)
+            {
+                return malformed();
             }
             if (!bus.ranges_size)
             {
@@ -1300,18 +1375,23 @@ private:
                 {
                     return Status::unsupported("FDT range with more than two cells");
                 }
-                if (value >= child.value() && value - child.value() < length.value())
+                if (value >= child.value() && length.value() >= span && value - child.value() <= length.value() - span)
                 {
+                    if (!validate_range({host.value(), length.value()})
+                        || !validate_range({child.value(), length.value()}))
+                    {
+                        return Status::overflow("FDT bus range wraps");
+                    }
                     value = host.value() + (value - child.value());
                     found = true;
                 }
             }
             if (!found)
             {
-                return Status::invalid_argument("FDT power register lies outside its bus ranges");
+                return Status::invalid_argument("FDT register lies outside its bus ranges");
             }
         }
-        return value;
+        return PhysicalRange{value, span};
     }
 
     Result<usize> by_phandle(u32 handle) const
@@ -1396,8 +1476,25 @@ private:
     std::array<PowerNode, max_power_nodes> nodes_{};
     std::array<usize, max_fdt_depth> stack_{};
     usize count_{};
-    FdtPowerMap map_{};
 };
+
+// Boot only, before secondary CPUs. The table is too large for a kernel stack.
+constinit PlatformVisitor platform{};
+
+Status read_platform(std::span<const std::byte> blob)
+{
+    Layout layout;
+    if (auto status = read_layout(blob, layout); !status.ok())
+    {
+        return status;
+    }
+    if (auto status = walk_reservations(layout, [](PhysicalRange) { return Status::success(); }); !status.ok())
+    {
+        return status;
+    }
+    platform.reset(layout);
+    return walk(layout, platform);
+}
 
 } // namespace
 
@@ -1444,23 +1541,20 @@ Status parse_fdt_cpus(std::span<const std::byte> blob, FdtCpuFlavor flavor, CpuT
 
 Status parse_fdt_power(std::span<const std::byte> blob, FdtPowerMap& output)
 {
-    Layout layout;
-    if (auto status = read_layout(blob, layout); !status.ok())
+    if (auto status = read_platform(blob); !status)
     {
         return status;
     }
-    if (auto status = walk_reservations(layout, [](PhysicalRange) { return Status::success(); }); !status.ok())
+    return platform.power(output);
+}
+
+Result<PhysicalRange> parse_fdt_rtc(std::span<const std::byte> blob, FdtRtc device)
+{
+    if (auto status = read_platform(blob); !status)
     {
         return status;
     }
-    static constinit PowerVisitor visitor{};
-    visitor.reset(layout);
-    if (auto status = walk(layout, visitor); !status.ok())
-    {
-        return status;
-    }
-    output = visitor.map();
-    return Status::success();
+    return platform.rtc(device);
 }
 
 } // namespace ok::boot

@@ -718,16 +718,21 @@ RTC_PLATFORM = {
     "mips": "window-1970-2069",
     "mips64": "window-1970-2069",
 }
+FDT_RTC = {"loongarch64": "ls7a", "ppc": "ds1338"}
 
 
 def rtc_platform_problem(arch: str, lines: list[str]) -> str | None:
-    if arch not in RTC_PLATFORM:
+    if arch not in RTC_PLATFORM and arch not in FDT_RTC:
         return None
     found = [line for line in lines if line.startswith("OK_RTC_PLATFORM ")]
     if not found:
         return "did not report OK_RTC_PLATFORM"
     fields = parse_fields(found[-1])
-    if fields.get("device") != "mc146818" or fields.get("century") != RTC_PLATFORM[arch]:
+    if arch in FDT_RTC:
+        if (fields.get("device") != FDT_RTC[arch] or fields.get("description") != "fdt"
+                or fields.get("available") != "1" or not fields.get("epoch_seconds", "").isdigit()):
+            return "failed to read the board clock: " + found[-1].strip()
+    elif fields.get("device") != "mc146818" or fields.get("century") != RTC_PLATFORM[arch]:
         return "found no platform clock: " + found[-1].strip()
     return None
 

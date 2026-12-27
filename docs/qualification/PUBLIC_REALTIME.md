@@ -7,8 +7,9 @@ additional epoch0/2040 boots on all four positive profiles and a forced shared
 x86 rebuild passed. Source capability and broader limits below remain explicit.
 
 The kernel initializes one RTC anchor after the monotonic clock starts.
-The paired OS may request it during root mount, before the native runtime
-does so at startup. Unavailable RTC does not prevent boot. Fork, exec,
+On loongarch64 and ppc the kernel acquires it during FDT device discovery.
+On other profiles the paired OS may request it during root mount, before
+the native runtime does so at startup. Unavailable RTC does not prevent boot. Fork, exec,
 process switching and runtime retry never rebase or retry the first
 acquisition. Capability diagnostics retain unknown UTC accuracy, source
 resolution and acquisition interval. Boot may enable the LS7A calendar.
