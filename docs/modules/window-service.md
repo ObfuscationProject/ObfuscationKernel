@@ -442,7 +442,9 @@ have reached the engine.
    in the calling opener's descriptor table. Both raw and ptmx pairs
    need an open slave that does not hide its line, a session and a
    positive foreground group with a live thread in that session. A zombie
-   alone cannot qualify.
+   alone cannot qualify. A refusal with ENXIO for one of these reasons has
+   already ended the connection's earlier field, so no key typed at a
+   private terminal goes to the engine under the field of another one.
 2. Use the returned field for CHECK, UPDATE, END, peer authentication,
    decisions, dispatch and candidate windows as above. This single
    never-reused generation also names the terminal input binding. It
@@ -979,9 +981,10 @@ generation before reply copy. It revokes that generation under `window`
 before changing the recipient under `tty`. Thus the live field itself
 authorizes interception, initial and delayed offers, engine reads and
 decisions throughout their window lock hold. These paths take no new
-lock and scan no tasks. Only a terminal activation or write checks the
-live group under `task_table` and the member's task lock. The scheduler
-also checks for surviving members at departure. Both locks are dropped
+lock and scan no tasks. Neither does a write to the terminal, which
+checks only that the watch still stands. An activation looks once for a
+live group member under `task_table` and the member's task lock. The
+scheduler also checks for surviving members at departure. Both locks are dropped
 before the window callback. The node copies user records and wakes files
 outside the terminal and window locks.
 

@@ -4422,28 +4422,20 @@ bool SchedulerState::live_recipient(ProcessId session, ProcessId group, ProcessI
     return false;
 }
 
-bool SchedulerState::pty_recipient(private_pty::Handle master)
-{
-    smp::check_held(tty_lock_, "SchedulerState::pty_recipient");
-    const auto* target = pty_transport_.terminal(master.slot, master.generation);
-    const private_pty::Handle slave{master.slot, master.generation, private_pty::Side::slave};
-    return master.side == private_pty::Side::master && target && !target->hung_up && pty_transport_.open_count(master)
-           && pty_transport_.open_count(slave) && !tty::hides_line(target->termios) && target->session
-           && target->foreground && live_recipient(target->session, target->foreground);
-}
-
 PtyField* SchedulerState::watch_pty(private_pty::Handle master, u64 generation, PtyField::Revoke revoke)
 {
     smp::check_held(tty_lock_, "SchedulerState::watch_pty");
     const auto* target = pty_transport_.terminal(master.slot, master.generation);
-    if (!target)
+    const private_pty::Handle slave{master.slot, master.generation, private_pty::Side::slave};
+    if (!target || !pty_transport_.open_count(slave) || !target->session || !target->foreground
+        || tty::hides_line(target->termios))
     {
         return nullptr;
     }
     // Publish before sampling membership under task_table and task. A
     // departing member either sees the watch or is gone from this sample.
     pty_field_.foreground.store(static_cast<u32>(target->foreground), std::memory_order_relaxed);
-    if (!pty_recipient(master))
+    if (!live_recipient(target->session, target->foreground))
     {
         pty_field_.foreground.store(0, std::memory_order_relaxed);
         return nullptr;

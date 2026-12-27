@@ -706,10 +706,7 @@ Status begin_pty_field(Connection& connection, const ModuleCall& call, uptr argu
         record.master_fd,
         [&](sched::SchedulerState& scheduler, sched::private_pty::Handle master, sched::OwedWakeBatch&) -> Result<u8>
         {
-            if (!scheduler.pty_recipient(master))
-            {
-                return Status::no_device("no eligible PTY recipient");
-            }
+            // First: a refused terminal must not leave the keys with the last one's field.
             if (auto reserved = service.set_text_field(connection, field, true); !reserved)
             {
                 return reserved;
@@ -718,13 +715,13 @@ Status begin_pty_field(Connection& connection, const ModuleCall& call, uptr argu
             if (!watch)
             {
                 service.finish_field(connection, field, false);
-                return Status::no_device("PTY group departed");
+                return Status::no_device("no eligible PTY recipient");
             }
             service.bind_pty(*watch);
             return u8{};
         }
     );
-    // A failed reservation can still have ended the preceding field.
+    // Also after a failure: the preceding field may have ended.
     wake();
     if (!status)
     {

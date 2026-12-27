@@ -120,6 +120,16 @@ struct PtyDesk
         CHECK(!display::seat().service(clock += 1'000'000));
     }
 
+    // Another terminal of the same program, not in a session: nobody reads there.
+    std::array<i32, 2> second()
+    {
+        auto made = s.prepare_pty_pair(pid, 0);
+        CHECK(made && made.value().validate());
+        const auto fds = made.value().descriptors();
+        made.value().publish_checked();
+        return fds;
+    }
+
     static std::vector<ok_window_event> drain(Program& file)
     {
         std::vector<ok_window_event> events;
@@ -187,6 +197,24 @@ void pty_fields(Machine& machine)
     };
     CHECK(d.begin() == -OK_ENXIO && !d.valid() && !d.engine.poll());
     CHECK(!d.begin() && d.valid());
+    // The program went to another terminal: a refusal leaves no field behind.
+    d.drain(d.engine);
+    const auto first = std::exchange(d.field.master_fd, d.second()[0]);
+    CHECK(d.begin() == -OK_ENXIO);
+    d.type(16);
+    const auto none = d.drain(d.engine);
+    CHECK(none.size() == 1 && none[0].type == OK_WINDOW_EVENT_TEXT_FIELD && !none[0].field);
+    const auto typed = d.drain(d.program);
+    CHECK(typed.size() == 3 && typed[0].type == OK_WINDOW_EVENT_TEXT_FIELD && !typed[1].field);
+    d.field.master_fd = first;
+#if defined(OK_LOCK_DEBUG)
+    const auto looks = [] { return smp::lock_stat_total(smp::LockStat::task_table, false); };
+    const auto looked = looks();
+#endif
+    CHECK(!d.begin() && d.valid());
+#if defined(OK_LOCK_DEBUG)
+    CHECK(looks() == looked + 1);
+#endif
     const auto offer = d.drain(d.engine);
     CHECK(offer.size() == 1 && offer[0].field == d.field.field && offer[0].values[0] == 12);
 #if defined(OK_LOCK_DEBUG)
@@ -523,11 +551,7 @@ void pty_conversions(Machine& machine)
     ++text.field;
     during_copy = [&] { CHECK(commit() == -OK_ENXIO); };
     CHECK(!d.begin() && text.field == d.field.field);
-    auto other = d.s.prepare_pty_pair(d.pid, 0);
-    CHECK(other && other.value().validate());
-    const auto fds = other.value().descriptors();
-    other.value().publish_checked();
-    text.master_fd = fds[0];
+    text.master_fd = d.second()[0];
     CHECK(commit() == -OK_ENXIO && !buffered());
     text.master_fd = d.field.master_fd;
     CHECK(!commit());

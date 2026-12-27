@@ -1103,10 +1103,6 @@ void test_pty_field()
     const auto bind = [&](u64 generation)
     {
         const TtyLock::Guard tty(s.tty_lock());
-        if (!s.pty_recipient(endpoint))
-        {
-            return false;
-        }
         return s.watch_pty(
                    endpoint,
                    generation,

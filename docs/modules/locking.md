@@ -308,8 +308,8 @@ mutex.
 
 **PTY fields.** The window node pins the master under `files` and
 `ofd_table`, drops those locks and acquires `tty` (36) before `window`
-(41). Activation and conditional enqueue can then check membership under
-`task_table` (46) and `task` (52). Terminal changes revoke a matching
+(41). Activation can then check membership under `task_table` (46) and
+`task` (52). Terminal changes revoke a matching
 field synchronously under `window` before publishing the change under
 `tty`. Activation publishes the watched group before its final live
 member check. A departure looks for that group under its usual table

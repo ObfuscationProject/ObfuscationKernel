@@ -1818,8 +1818,8 @@ public:
         return console_terminal_;
     }
 
-    // Check and watch in one tty hold, with the window lock inside it.
-    [[nodiscard]] bool pty_recipient(private_pty::Handle master);
+    // Null unless somebody reads there and shows what is typed. Under tty and
+    // the window lock: from here on every change calls `revoke` first.
     [[nodiscard]] PtyField* watch_pty(private_pty::Handle master, u64 generation, PtyField::Revoke revoke);
     // Enqueue under both locks, then deliver the returned wakes outside them.
     Result<u8> enqueue_pty_text(
