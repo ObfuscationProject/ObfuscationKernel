@@ -422,6 +422,8 @@ sched::ProcessControlBlock* space_owner(const hw::AddressSpace& space)
     return nullptr;
 }
 
+constexpr u8 shm_named = 8, shm_shared = 16, shm_readonly = 32, shm_revoked = 64, shm_pending = 128, shm_access = 7;
+
 usize record_at(const Pages& pages, uptr address);
 bool ordinary(const hw::PageMapping& page);
 
@@ -529,8 +531,21 @@ bool resolve_user_fault(sched::ProcessResources& resources, const hw::Trap& trap
     // or still withheld while another thread resolved it. Holding mm, that
     // writer is done; the access repeats if the page is accessible now. (A fault the change did not cause faults again,
     // and with no further change it is not resumed twice.)
-    return resources.mm.translation_sequence.load(std::memory_order_relaxed) != translations
-           && hw::user_range(space, trap.fault_address, 1);
+    if (resources.mm.translation_sequence.load(std::memory_order_relaxed) == translations)
+    {
+        return false;
+    }
+    if (hw::user_range(space, trap.fault_address, 1))
+    {
+        return true;
+    }
+    // A shrink on another CPU revoked the page after resolve_shm_fault() had
+    // passed it on. The repeated access faults there again, which restores the
+    // page (the shrink failed, or the file grew back) or ends in SIGBUS.
+    const auto& pages = resources.native_pages;
+    const uptr address = trap.fault_address & ~(hw::page_size - 1);
+    const auto index = record_at(pages, address);
+    return index < pages.size() && pages[index].virtual_address == address && (pages[index].shm & shm_revoked);
 }
 
 namespace
@@ -542,7 +557,6 @@ static_assert(smp::LockRank::block_request < shm_rank && shm_rank < smp::LockRan
 using ShmGate = smp::ServingGate<shm_rank>;
 constinit ShmGate shm_gate{};
 constinit std::array<sched::ProcessResources*, sched::max_processes> shm_owners{};
-constexpr u8 shm_named = 8, shm_shared = 16, shm_readonly = 32, shm_revoked = 64, shm_pending = 128, shm_access = 7;
 
 bool ordinary(const hw::PageMapping& page)
 {

@@ -757,9 +757,19 @@ int main(int argc, char** argv)
     mock::fail_update = false;
     CHECK(node->query_metadata().value().size == size * 3);
     const auto frame = *native::owned_frame(r.native_pages, *record(tail));
+    // A store takes its write fault, then a shrink that fails revokes the page
+    // between the two fault handlers. The access has to be repeated.
+    hw::Trap store{};
+    store.kind = hw::TrapKind::page_fault;
+    store.fault_address = tail + 1;
+    CHECK(!hw::user_range(r.native_space, tail, 1, true));
+    const auto entered = r.mm.translation_sequence.load();
+    CHECK(native::resolve_shm_fault(r, tail) == native::ModuleFaultResult::none);
     CHECK(native::page_pool.pin(frame));
     CHECK(node->truncate(size + 6).code() == StatusCode::busy);
     CHECK(native::page_pool.unpin(frame));
+    CHECK(native::resolve_user_fault(r, store, entered));
+    CHECK(!native::resolve_user_fault(r, store, r.mm.translation_sequence.load()));
     CHECK(native::resolve_shm_fault(r, tail) == native::ModuleFaultResult::resolved);
     CHECK(node->truncate(size + 6));
     CHECK(native::resolve_shm_fault(r, tail) == native::ModuleFaultResult::bus_error);
