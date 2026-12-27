@@ -1956,6 +1956,11 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
         pressed.window = target.window->number;
         activate(toplevel);
         settle(); // The focus is told before the press.
+        if (pressed.window != target.window->number || target.window->connection->queue_lost)
+        {
+            pressed.window = pressed.desktop = 0; // Its release is not told either.
+            return;
+        }
         // Even a frame press without a drag owns the whole sequence.
         grab_.window = target.window;
         grab_.device = pressed.devices;
@@ -2168,6 +2173,10 @@ void Service::queue(Connection& connection, const QueuedEvent& event)
     if (connection.queue_lost || connection.queue_count == OK_WINDOW_MAX_QUEUED)
     {
         connection.queue_lost = true;
+        if (title_window_ && title_window_->connection == &connection)
+        {
+            title_window_ = nullptr;
+        }
         connection.last_serial = 0;
         // Keep the physical codes so repeats cannot start new presses.
         for (auto& down : pressed_)

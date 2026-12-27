@@ -58,7 +58,8 @@ takes, and the kernel decides that from the caller's effective uid.
   and the focus are a history: they wait in a queue of 256 per connection, in
   their order. When it is full the program reads what is there and then
   `SYNC_LOST`. Overflow cancels the connection's press ownership, grabs and
-  permission to act on a press. Physical codes stay down until release so
+  pending title clicks and permission to act on a press, even if the
+  focus event itself overflowed. Physical codes stay down until release so
   repeats and unmatched releases are ignored. Recovery retains only the
   desktop's lock modifiers. Destroying a window drops its logical presses
   and queued events immediately and preserves the order of the others.

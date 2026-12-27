@@ -1169,6 +1169,17 @@ void grabs_and_buttons()
     desk.go(410, 410);
     desk.release(left_button);
     CHECK(desk.events(desk.program).empty());
+    // Nor does one that comes while the loss is still unread.
+    desk.go(110, 110);
+    for (u32 i = 0; i <= OK_WINDOW_MAX_QUEUED / 2; ++i)
+    {
+        desk.press(30);
+        desk.release(30);
+    }
+    desk.press(left_button);
+    CHECK(desk.only(desk.program, OK_WINDOW_EVENT_SYNC_LOST).size() == 1);
+    desk.release(left_button);
+    CHECK(desk.only(desk.program, OK_WINDOW_EVENT_BUTTON).empty());
     desk.finish();
 }
 
@@ -2194,6 +2205,33 @@ void random_requests(u32 seed)
         desk.draw(desk.other, slow, 80, 40);
         CHECK(state.show_desktop(desk.manager, desk.desktop_number));
         CHECK(state.focused()->number == first && desk.stacking(desk.desktop_number).back() == first);
+        desk.finish();
+    }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        const auto first = desk.shown(desk.program, 100, 100);
+        for (u32 i = 0; i < OK_WINDOW_MAX_QUEUED / 2 - 1; ++i)
+        {
+            desk.press(30);
+            desk.release(30);
+        }
+        desk.press(31);
+        const auto second = desk.window(desk.other, toplevel(80, 40)).value();
+        desk.draw(desk.other, second, 80, 40);
+        CHECK(state.focused()->number == second && desk.program.queue_count == OK_WINDOW_MAX_QUEUED);
+        const bool close = seed % 2;
+        desk.go(close ? 290 : 165, 90);
+        desk.press(left_button);
+        CHECK(desk.program.queue_lost);
+        if (!close)
+        {
+            desk.go(130 + random() % 50, 90);
+        }
+        desk.release(left_button);
+        desk.release(31);
+        CHECK(!desk.at(first).close_unread && desk.at(first).x == 100);
+        CHECK(desk.only(desk.program, OK_WINDOW_EVENT_SYNC_LOST).size() == 1);
         desk.finish();
     }
     Model model;
