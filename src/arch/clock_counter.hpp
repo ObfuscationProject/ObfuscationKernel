@@ -7,6 +7,10 @@
 namespace ok::arch::detail
 {
 
+// Idle comparators need the exact counter used for the conversion.
+Result<u64> monotonic_at_counter(u64& counter);
+u64 read_clock_counter();
+
 // Shared integer conversion, independently testable without privileged reads.
 // A narrow counter must be sampled at least once per hardware wrap. Retaining
 // the fractional numerator prevents frequent reads from discarding elapsed time.

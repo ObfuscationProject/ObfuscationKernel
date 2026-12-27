@@ -3,6 +3,7 @@
 #include "cpu_local.hpp"
 #include "ioapic.hpp"
 #include "lapic.hpp"
+#include "ok/arch/clock.hpp"
 #include "ok/arch/code_publication.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/arch/kernel_mappings.hpp"
@@ -219,7 +220,7 @@ using arch::x86::Pit;
 // completes at its own ports, the I/O APIC at this CPU's local APIC. The
 // kernel takes interrupts only in its explicit waits (halt_until_interrupt,
 // wait_local, serve_local_interrupts).
-void complete_irq(uptr vector, interrupt::TimerWake wake)
+void complete_irq(uptr vector, Trap* user = nullptr)
 {
     if (!platform_vector(vector))
     {
@@ -228,8 +229,7 @@ void complete_irq(uptr vector, interrupt::TimerWake wake)
     const bool apic = ioapic::active();
     if (vector == ioapic::tick_vector())
     {
-        interrupt::record_timer_latency(wake, Pit::late(inb, outb), Pit::frequency);
-        ok_interrupt_tick();
+        Pit::tick(inb, outb, arch::monotonic_nanoseconds, user);
     }
     else if (interrupt::platform_irqs_started())
     {
@@ -1251,7 +1251,7 @@ extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
     // A device line routed to this CPU runs its top half here, on any CPU.
     if (!complete_local(vector))
     {
-        complete_irq(vector, interrupt::TimerWake::user);
+        complete_irq(vector, &cpu.last_trap);
     }
 }
 
@@ -1262,7 +1262,7 @@ extern "C" void ok_x86_execution_kernel_trap(const SavedTrap* saved)
 {
     if (platform_vector(saved->vector))
     {
-        complete_irq(saved->vector, interrupt::TimerWake::idle);
+        complete_irq(saved->vector);
         return;
     }
     if (complete_local(saved->vector))

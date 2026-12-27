@@ -77,21 +77,25 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
 
 `ok/time/interval_timer.hpp` holds one timer's state with no signal state;
 `src/user/runtime/timers.cpp` owns a side table per process and serves the
-calls. Each runtime step reads the monotonic clock (and the wall clock for
-realtime-based timers), expires due timers, queues their signals through
-`private_timer_signal`, refreshes the overrun of a queued record, and rearms a
-timer whose record left its queue since the last step. Records live in the
-existing pending-signal queues (`PendingSignalInfo` gained the timer id,
-overrun and value), so delivery, `sigwaitinfo`, `sigsuspend` and EINTR from a
-sleep are the existing paths. The kernel reports `OK_TIMERS scope=hardware
+calls. Housekeeping expires due timers, queues their signals through
+`private_timer_signal`, refreshes pending overruns and settles records
+removed since the last pass. Under the signal gate, handler delivery,
+`rt_sigtimedwait` and `signalfd` sample the selected POSIX timer's clock
+again. They use the updated overrun for the frame or return record and
+keep the original queue ticket for validation. Successful consumption
+rearms the interval timer past that sample and publishes its next deadline
+on the consuming CPU. The kernel reports `OK_TIMERS scope=hardware
 armed=… expired=… signalled=… rearmed=… retried=…` with its interrupt report
 once a timer was armed.
 
 Only armed signal-producing expirations occupy scheduler process keys.
 Pending, parked and owed signals use a separate set of slots reviewed on
-each housekeeping pass. Absolute realtime timers use a paired wall and
-monotonic sample to project their next expiry and remain in that set for
-clock changes. Without a wall sample they contribute no wake target.
+each housekeeping pass. The signal gate protects this set. An atomic flag
+lets a secondary CPU try housekeeping even with an empty heap so queued
+records and retries can progress while CPU 0 sleeps.
+Absolute realtime timers use a paired wall and monotonic sample to project
+their next expiry and remain in that set for clock changes. Without a wall
+sample they contribute no wake target.
 
 ## Limits
 

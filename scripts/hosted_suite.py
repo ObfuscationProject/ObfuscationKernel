@@ -54,6 +54,7 @@ TOOLCHAIN = {
     'persistent_sync_cross': ['--toolchain-root', '{tc}'],
     'power_uapi_cross': ['--toolchain-root', '{tc}'],
     'shutdown_cross': ['--toolchain-root', '{tc}'],
+    'idle_timer_cross': ['--toolchain-root', '{tc}'],
     'linux_bootstrap': ['--toolchain-root', '{tc}'],
     'service_stack': ['--toolchains', '{tc}'],
     'module_loader': ['--toolchain-root', '{tc}'],

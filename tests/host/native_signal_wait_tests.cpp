@@ -928,7 +928,7 @@ void fallback_and_realtime(Kernel& kernel)
     retire(kernel, g);
 }
 
-void scheduler_steps(Kernel& kernel, bool finite)
+void scheduler_steps(Kernel& kernel, bool finite, bool cross_deadline = false)
 {
     const auto g = create(kernel);
     auto& t = thread(kernel, g.pid, g.peer);
@@ -943,6 +943,12 @@ void scheduler_steps(Kernel& kernel, bool finite)
     if (finite)
     {
         mock::now = native::signal_waits.find(t)->timeout.deadline();
+        if (cross_deadline)
+        {
+            // Expiry probes the owner after the first step sample.
+            --mock::now;
+            mock::after_sample_ns = 1;
+        }
     }
     else
     {
@@ -1692,6 +1698,7 @@ int main()
     cancellation_and_wake(kernel, false, false, true);
     scheduler_steps(kernel, false);
     scheduler_steps(kernel, true);
+    scheduler_steps(kernel, true, true);
     owner_retirement(kernel, false);
     owner_retirement(kernel, true);
     admission_rollback(kernel);

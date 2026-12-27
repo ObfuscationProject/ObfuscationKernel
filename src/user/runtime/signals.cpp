@@ -974,6 +974,45 @@ void private_signal_thread_retire(sched::ProcessId pid, sched::ThreadId tid, mem
 
 namespace
 {
+// Signal frames and synchronous reads report the same dequeue-time overrun.
+struct SignalDequeue
+{
+    PrivateSignalView& queue;
+    sched::ProcessId pid;
+
+    struct Delivery
+    {
+        PrivateSignalView::Delivery ticket{};
+        sched::PendingSignalInfo info{};
+    };
+
+    void prepare(Delivery& out)
+    {
+        out.info = out.ticket.info;
+        private_timer_preview(pid, out.info);
+    }
+
+    bool peek(const sched::SignalMask& blocked, Delivery& out)
+    {
+        if (!queue.peek(blocked, out.ticket))
+        {
+            return false;
+        }
+        prepare(out);
+        return true;
+    }
+
+    bool consume(const Delivery& selected)
+    {
+        if (!queue.consume(selected.ticket))
+        {
+            return false;
+        }
+        private_timer_dequeued(pid, selected.info, selected.ticket.from_shared);
+        return true;
+    }
+};
+
 PrivateSignalView private_signal_pending(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
@@ -1371,8 +1410,9 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
 #else
         constexpr u32 cpu_context = 0xffbf;
 #endif
+        SignalDequeue dequeue{queue, process.pid()};
         const auto result = PrivateSignalDelivery::deliver(
-            queue,
+            dequeue,
             *actions,
             thread.native_signal_mask,
             thread.native_frame,
@@ -2924,7 +2964,10 @@ i64 private_signal_wait_copy(
 )
 {
     std::array<std::byte, 128> info{};
-    if (!PrivateSignalWaitCodec::encode_info(ticket.info, info) || !queue.consume(ticket))
+    SignalDequeue dequeue{queue, process.pid()};
+    SignalDequeue::Delivery selected{ticket};
+    dequeue.prepare(selected);
+    if (!PrivateSignalWaitCodec::encode_info(selected.info, info) || !dequeue.consume(selected))
     {
         runtime_failure = Status::fault("signal wait lost selected queue authority");
         started = false;
@@ -4292,10 +4335,11 @@ i64 signalfd_take(
     }
     const auto selection = PrivateSignalWaitCodec::selection_mask(mask);
     usize written = 0;
-    PrivateSignalView::Delivery ticket;
-    while (written + 128 <= output.size() && queue.peek(selection, ticket))
+    SignalDequeue dequeue{queue, process.pid()};
+    SignalDequeue::Delivery ticket;
+    while (written + 128 <= output.size() && dequeue.peek(selection, ticket))
     {
-        if (!queue.consume(ticket))
+        if (!dequeue.consume(ticket))
         {
             break;
         }

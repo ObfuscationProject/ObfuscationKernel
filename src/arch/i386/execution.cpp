@@ -1,5 +1,6 @@
 #include "../x86_common/entry_pic.hpp"
 #include "../x86_common/pit.hpp"
+#include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/arch/pci_window.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -182,7 +183,7 @@ using arch::x86::Pit;
 // Vector 32 is the PIT tick; 33..47 are platform lines whose top half the
 // interrupt service runs once it has started. Before that, only acknowledge.
 // The kernel takes interrupts only in the idle wait.
-void complete_irq(uptr vector, interrupt::TimerWake wake)
+void complete_irq(uptr vector, Trap* user = nullptr)
 {
     if (vector < 32 || vector >= 48)
     {
@@ -190,8 +191,7 @@ void complete_irq(uptr vector, interrupt::TimerWake wake)
     }
     if (vector == 32)
     {
-        interrupt::record_timer_latency(wake, Pit::late(inb, outb), Pit::frequency);
-        ok_interrupt_tick();
+        Pit::tick(inb, outb, arch::monotonic_nanoseconds, user);
     }
     if (vector == 32 || !interrupt::platform_irqs_started())
     {
@@ -967,14 +967,14 @@ extern "C" void ok_i386_execution_trap(const SavedTrap* saved)
         fault_address,
         reinterpret_cast<uptr>(saved)
     };
-    complete_irq(saved->vector, interrupt::TimerWake::user);
+    complete_irq(saved->vector, &last_trap);
 }
 
 extern "C" void ok_i386_execution_kernel_trap(const SavedTrap* saved)
 {
     if (saved->vector >= 32 && saved->vector < 48)
     {
-        complete_irq(saved->vector, interrupt::TimerWake::idle);
+        complete_irq(saved->vector);
         return;
     }
     console("OK_NATIVE_KERNEL_FAULT vector=");

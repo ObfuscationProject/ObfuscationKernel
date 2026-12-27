@@ -53,22 +53,37 @@ static void service(void* context, interrupt::IrqLine line)
 static void check_pit()
 {
     using arch::x86::Pit;
-    // Only channel 0 ports are admissible. Model a latch, the two-byte
-    // count and the mode in effect at the interrupt and on return.
+    using interrupt::IdleDeadline;
+    // Model channel 0, including the status byte ahead of the latched count.
     u8 mode = 0x34;
     u16 count = Pit::divisor;
-    bool high = false;
-    usize programs = 0, wakes = 0;
+    bool high = false, status = false, out = false;
+    u64 now{}, latch_delay{}, load_delay{};
+    usize programs = 0, wakes = 0, drains = 0;
+    const auto clock = [&] { return Result<u64>(now); };
     const auto write = [&](u16 port, u8 value)
     {
         if (port == 0x43)
         {
-            CHECK(!high);
-            if (value)
+            CHECK(!high && !status);
+            if (!value)
+            {
+                now += latch_delay;
+            }
+            else if (value == 0xc2)
+            {
+                status = true;
+            }
+            else
             {
                 CHECK(value == 0x30 || value == 0x34);
                 mode = value;
+                out = false;
                 ++programs;
+                if (mode == 0x30)
+                {
+                    now += load_delay;
+                }
             }
             return;
         }
@@ -79,58 +94,142 @@ static void check_pit()
     const auto read = [&](u16 port) -> u8
     {
         CHECK(port == 0x40);
+        if (status)
+        {
+            status = false;
+            return mode | (out ? 0x80 : 0);
+        }
         high = !high;
         return static_cast<u8>(high ? count : count >> 8);
     };
+    const auto late = [&] { return Pit::late(read, write, clock); };
+    const auto periodic = [&] { CHECK(mode == 0x34 && count == Pit::divisor && !high && !status); };
+    const auto drain = [&] { ++drains; };
     const auto ready = [] { return true; };
-    const auto periodic = [&] { CHECK(mode == 0x34 && count == Pit::divisor && !high); };
+    const auto wait = [&](u64 ns, auto admit, auto halt, auto service)
+    {
+        IdleDeadline idle{now + ns};
+        return Pit::wait(idle, clock, read, write, admit, halt, service);
+    };
     const auto tick = [&]
     {
         periodic();
         ++wakes;
     };
-    constexpr usize baseline = 120 * 1193182ULL / 11932;
+    constexpr usize baseline = 120 * Pit::frequency / Pit::divisor;
     for (u64 remaining = 120 * Pit::frequency; remaining >= count; remaining -= count)
     {
-        CHECK(Pit::wait(Pit::divisor, read, write, ready, tick));
+        CHECK(wait(20000000, ready, tick, drain));
     }
     const usize empty = wakes;
-    CHECK(programs == 0 && empty == baseline);
-    const auto short_wait = interrupt::IdleDeadline{1000000}.ticks(0, {Pit::frequency, Pit::divisor});
-    CHECK(short_wait == 1194);
+    CHECK(programs == 0 && empty == baseline && !drains);
     const auto early = [&]
     {
-        CHECK(mode == 0x30 && count == short_wait);
-        CHECK(Pit::late(read, write) == 0);
+        CHECK(mode == 0x30 && count == 1194);
+        CHECK(!late());
         ++wakes;
     };
     const auto timer = [&]
     {
         early();
+        out = true;
         count = 65530;
-        CHECK(Pit::late(read, write) == 6);
+        CHECK(late() == 6);
     };
     for (usize i = 0; i < 100; ++i)
     {
-        CHECK(Pit::wait(short_wait, read, write, ready, timer));
+        CHECK(wait(1000000, ready, timer, drain));
         periodic();
-        CHECK(Pit::wait(short_wait, read, write, ready, early));
+        CHECK(wait(1000000, ready, early, drain));
         periodic();
-        CHECK(!Pit::wait(short_wait, read, write, [] { return false; }, early));
+        CHECK(!wait(1000000, [] { return false; }, early, drain));
         periodic();
         tick();
     }
-    CHECK(programs == 600 && wakes == empty + 300);
+    CHECK(programs == 600 && drains == 600 && wakes == empty + 300);
     count = 700;
-    CHECK(Pit::wait(short_wait, read, write, ready, [&] { CHECK(mode == 0x34 && count == 700); }));
-    CHECK(!Pit::wait(0, read, write, ready, tick));
-    CHECK(programs == 600 && Pit::late(read, write) == Pit::divisor - 700);
+    CHECK(wait(1000000, ready, [&] { CHECK(mode == 0x34 && count == 700); }, drain));
+    CHECK(!wait(0, ready, tick, drain));
+    now += 11000000;
+    CHECK(programs == 600 && late() == Pit::divisor - 700);
+    count = Pit::divisor;
+
+    latch_delay = 3000000;
+    CHECK(wait(4000000, ready, early, drain));
+    latch_delay = 0;
+    load_delay = 3000000;
+    CHECK(!wait(4000000, ready, [] { CHECK(false); }, drain));
+    load_delay = 0;
+    periodic();
+
+    // The same low count occurs before expiry and 60,000 ticks after it.
+    CHECK(wait(
+        8380900,
+        ready,
+        [&]
+        {
+            CHECK(count == 10000);
+            count = 5536;
+            CHECK(!late());
+            out = true;
+            CHECK(late() == 60000);
+            count = 0;
+            CHECK(late() == 0);
+        },
+        drain
+    ));
+
+    // Failed admission and a device wake both leave a loan edge pending.
+    for (bool device : {false, true})
+    {
+        bool pending = false;
+        usize acknowledged = 0;
+        const auto expire = [&]
+        {
+            out = pending = true;
+            count = 65531;
+        };
+        const auto admit = [&]
+        {
+            if (!device)
+            {
+                expire();
+            }
+            return device;
+        };
+        const auto service = [&]
+        {
+            if (mode == 0x30)
+            {
+                CHECK(pending && late() == 5);
+                pending = false;
+            }
+            else
+            {
+                // Restoring mode 2 can raise a second edge.
+                CHECK(!late());
+            }
+            ++acknowledged;
+        };
+        CHECK(wait(1000000, admit, expire, service) == device);
+        periodic();
+        CHECK(!pending && acknowledged == 2);
+        // An in-flight edge reaches user entry before the first periodic tick.
+        const auto& histogram = interrupt::timer_latency(interrupt::TimerWake::user);
+        const auto samples = histogram.count();
+        arch::execution::Trap trap{arch::execution::TrapKind::timer};
+        Pit::tick(read, write, clock, &trap);
+        CHECK(trap.kind == arch::execution::TrapKind::interrupt && histogram.count() == samples);
+        now += 11000000;
+        trap.kind = arch::execution::TrapKind::timer;
+        Pit::tick(read, write, clock, &trap);
+        CHECK(trap.kind == arch::execution::TrapKind::timer && histogram.count() == samples + 1);
+    }
     std::printf(
-        "i386/x86_64 PIT model: empty 120s %zu -> %zu, 1ms ticks %u -> %u, restorations %zu\n",
+        "i386/x86_64 PIT model: empty 120s %zu -> %zu, 1ms ticks %u -> 1194, restorations %zu\n",
         baseline,
         empty,
         Pit::divisor,
-        short_wait,
         programs / 2
     );
 }
@@ -1028,6 +1127,26 @@ static void check_idle_timer(const char* profile, interrupt::IdleTimer timer, u3
     }
     CHECK(empty == baseline);
     CHECK(IdleDeadline{1000000}.ticks(0, timer) == expected);
+    // A 3 ms deschedule during conversion cannot move a 4 ms comparator.
+    u64 counter = 0xfffffff0;
+    const auto read = [&] { return counter; };
+    const auto sample = [&](u64& origin)
+    {
+        origin = counter;
+        counter += 3 * timer.hz / 1000;
+        return Result<u64>{0};
+    };
+    IdleDeadline delayed{4000000};
+    const auto arm = interrupt::idle_arm(&delayed, timer, sample, read);
+    const auto end = 0xfffffff0ULL + time::duration_ticks(4000000, timer.hz).value();
+    CHECK(arm.compare() == end);
+    CHECK(static_cast<u32>(arm.origin) + arm.ticks == static_cast<u32>(end));
+    u32 loaded{};
+    CHECK(arm.countdown(timer, read, [&](u32 count) { loaded = count; }));
+    CHECK(counter + loaded >= end && counter + loaded - end < timer.quantum);
+    CHECK(!arm.countdown(timer, read, [&](u32) { counter += timer.hz / 2000; }));
+    counter = end;
+    CHECK(!arm.countdown(timer, read, [](u32) { CHECK(false); }));
     usize before = 0, after = 0;
     for (const u64 us : {100, 500, 1000, 2000, 5000, 9000, 10000, 11000, 100000})
     {
@@ -1070,6 +1189,7 @@ static void check_one_shots()
     check_idle_timer("mips", IdleTimer::malta(160000000), 160000);
     check_idle_timer("mips64", IdleTimer::malta(160000000), 160000);
     check_idle_timer("ppc", IdleTimer::booke(), 400000);
+    CHECK((interrupt::IdleArm{~u64{0} - 2, 3}.compare() == 0));
     CHECK(arch::mips::compare_ahead(0xfffffff0, 3, 20));
     CHECK(!arch::mips::compare_ahead(0xfffffff0, 4, 20));
     CHECK(!arch::ppc::decrementer_live(30, 32, 1));
@@ -1383,7 +1503,6 @@ static void check_latency_histogram()
 
 int main()
 {
-    check_pit();
     check_entry_pic();
     check_irq_router();
     check_irq_routing();
@@ -1408,6 +1527,7 @@ int main()
     check_timer_codec();
     check_timer_records();
     check_latency_histogram();
+    check_pit();
     std::puts("OK_HOST irq_wait_time model=pass");
     return 0;
 }

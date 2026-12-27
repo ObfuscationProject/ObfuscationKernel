@@ -1,7 +1,6 @@
 // Linux personality interval timers: ITIMER_REAL (setitimer, getitimer, alarm)
-// and the timer_create family. The runtime step expires them on the boot CPU
-// and queues their signals; an interval timer rearms once the step observes
-// that its signal left the queue (Linux dequeue-time rearm).
+// and the timer_create family. Housekeeping queues expiry signals and
+// the consuming CPU rearms an interval timer at dequeue.
 #include "ok/abi/linux_timer.hpp"
 #include "ok/time/interval_timer.hpp"
 #include "private.hpp"
@@ -338,6 +337,8 @@ void service_posix(Kernel& kernel, sched::ProcessControlBlock& process, PosixTim
 // A pending signal must not hide another timer's hardware deadline.
 static_assert(sched::max_processes <= 64);
 constinit u64 timer_reviews{};
+// Secondary CPUs decide whether to try housekeeping outside the signal gate.
+constinit std::atomic<bool> review_pending{};
 
 u64 timers_next(const ProcessTimers& timers, bool& review)
 {
@@ -393,6 +394,7 @@ void schedule_timers(const ProcessTimers& timers)
     const auto deadline = timers_next(timers, review);
     const u64 bit = u64{1} << index;
     timer_reviews = review ? timer_reviews | bit : timer_reviews & ~bit;
+    review_pending.store(timer_reviews != 0, std::memory_order_release);
     runtime_kernel->scheduler().set_process_deadline(index, deadline);
 }
 
@@ -820,6 +822,62 @@ bool private_timer_call(
     // Whatever the call changed, the process key follows (spec 4.6).
     schedule_timers(process.pid());
     return true;
+}
+
+bool private_timer_review_pending()
+{
+    return review_pending.load(std::memory_order_acquire);
+}
+
+// The signal gate spans selection, frame preparation and commit. Keep the
+// queue ticket intact until the consume succeeds.
+void private_timer_preview(sched::ProcessId pid, sched::PendingSignalInfo& info)
+{
+    if (info.code != timer_code)
+    {
+        return;
+    }
+    auto* timer = find_posix(find_timers(pid), info.timer);
+    if (timer && timer->timer.state() == TimerState::signalled)
+    {
+        const auto now = timer->realtime ? realtime_now() : arch::monotonic_nanoseconds();
+        if (now)
+        {
+            info.overrun = timer->timer.preview(now.value());
+        }
+    }
+}
+
+void private_timer_dequeued(sched::ProcessId pid, const sched::PendingSignalInfo& info, bool shared)
+{
+    const bool alarm = shared && info.signal == alarm_signal;
+    if (!alarm && info.code != timer_code)
+    {
+        return;
+    }
+    auto* timers = find_timers(pid);
+    if (!timers)
+    {
+        return;
+    }
+    if (alarm && timers->real.state() == TimerState::signalled && !timers->real_owed)
+    {
+        if (const auto now = arch::monotonic_nanoseconds())
+        {
+            static_cast<void>(timers->real.preview(now.value()));
+        }
+        settle_real(*timers);
+    }
+    if (info.code == timer_code)
+    {
+        auto* timer = find_posix(timers, info.timer);
+        if (timer && timer->timer.state() == TimerState::signalled)
+        {
+            timer->timer.dequeued();
+            ++timer_counters.dequeued;
+        }
+    }
+    schedule_timers(*timers);
 }
 
 bool private_timer_service(Kernel& kernel, u64 now)

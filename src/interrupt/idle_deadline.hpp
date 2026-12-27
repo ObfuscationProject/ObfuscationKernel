@@ -36,6 +36,33 @@ struct IdleTimer
     }
 };
 
+struct IdleArm
+{
+    u64 origin{};
+    u32 ticks{};
+
+    [[nodiscard]] u64 compare() const
+    {
+        return ticks > ~u64{0} - origin ? 0 : origin + ticks;
+    }
+
+    // A relative timer can lose the CPU even between its last read and
+    // the load. Bound that uncertainty to ten microseconds.
+    bool countdown(IdleTimer timer, auto read, auto load) const
+    {
+        const u64 start = read();
+        const u64 elapsed = start - origin;
+        if (elapsed >= ticks)
+        {
+            return false;
+        }
+        const auto count = ticks - static_cast<u32>(elapsed) / timer.quantum * timer.quantum;
+        load(count);
+        const u64 end = read();
+        return end - origin < ticks && end - start <= timer.hz / 100000;
+    }
+};
+
 struct IdleDeadline
 {
     static constexpr u64 never = ~u64{0};
@@ -79,4 +106,20 @@ struct IdleDeadline
         return static_cast<u32>(rounded);
     }
 };
+
+// A full watchdog remains available before the clock is initialized.
+inline IdleArm idle_arm(IdleDeadline* idle, IdleTimer timer, auto sample, auto read)
+{
+    if (!idle)
+    {
+        return {read(), timer.maximum};
+    }
+    u64 origin{};
+    const auto now = sample(origin);
+    if (!now || !timer.hz)
+    {
+        return idle->target == IdleDeadline::never ? IdleArm{read(), timer.maximum} : IdleArm{};
+    }
+    return {origin, idle->ticks(now.value(), timer)};
+}
 } // namespace ok::interrupt

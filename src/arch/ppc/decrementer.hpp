@@ -26,12 +26,17 @@ constexpr bool decrementer_live(u64 start, u64 now, u32 count)
 // early. A virtual CPU can lose the host for longer than the count between the
 // two writes: the clear would then take this count's only expiry with it, and
 // a loop in user mode would never be interrupted again. The timebase tells.
+inline void load_decrementer(u32 count)
+{
+    asm volatile("mtspr 22, %0" : : "r"(count) : "memory");
+    asm volatile("mtspr 336, %0\n\tisync" : : "r"(u32{0x08000000}) : "memory");
+}
+
 inline bool try_arm_decrementer(u32 count, u64& deadline)
 {
     const u64 start = timebase();
     deadline = start + count;
-    asm volatile("mtspr 22, %0" : : "r"(count) : "memory");
-    asm volatile("mtspr 336, %0\n\tisync" : : "r"(u32{0x08000000}) : "memory");
+    load_decrementer(count);
     return decrementer_live(start, timebase(), count);
 }
 

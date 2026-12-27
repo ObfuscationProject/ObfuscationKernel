@@ -1947,12 +1947,14 @@ using StepLock = BasicStepLock<ServingAcquire>;
 // wait tables, run by one CPU at a time (the try-only housekeeping token)
 // under the kernel lock, which their tables still need. CPU 0 runs them on
 // every pass and waits for the lock (serving its lines); another CPU only
-// when a deadline is due, and only when the lock and the token are free: on
-// contention it skips and CPU 0's next pass runs them (HousekeepingTurn).
-// False when the runtime stopped.
-bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
+// for a due deadline or timer review when the lock and token are free.
+// A probed owner must resume with at least the sample that removed its key.
+bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64& now)
 {
-    const bool due = cpu == 0 || kernel.scheduler().earliest_deadline() <= now;
+    bool due = cpu == 0 || kernel.scheduler().earliest_deadline() <= now;
+#if defined(OK_STEP_SIGNALS)
+    due = due || private_timer_review_pending();
+#endif
     if (!due)
     {
         return true;

@@ -1,3 +1,4 @@
+#include "../arch/clock_counter.hpp"
 #include "idle_deadline.hpp"
 #include "isa_irq.hpp"
 #include "ok/arch/clock.hpp"
@@ -213,18 +214,9 @@ smp::CpuId spread_target(IrqLine line, u32 allowed)
 }
 
 #if defined(OK_PLATFORM_IRQ_WAIT)
-[[maybe_unused]] u32 idle_ticks(IdleDeadline* idle, IdleTimer timer)
+[[maybe_unused]] IdleArm idle_arm(IdleDeadline* idle, IdleTimer timer)
 {
-    if (!idle)
-    {
-        return timer.maximum;
-    }
-    const auto now = arch::monotonic_nanoseconds();
-    if (!now || !timer.hz)
-    {
-        return idle->target == IdleDeadline::never ? timer.maximum : 0;
-    }
-    return idle->ticks(now.value(), timer);
+    return interrupt::idle_arm(idle, timer, arch::detail::monotonic_at_counter, arch::detail::read_clock_counter);
 }
 
 [[maybe_unused]] bool admit_halt(const IdleDeadline* idle)
@@ -263,12 +255,16 @@ bool arm_idle_tick(IdleDeadline* idle)
 {
     u32 frequency;
     asm volatile("mrc p15, 0, %0, c14, c0, 0" : "=r"(frequency));
-    const u32 ticks = idle_ticks(idle, IdleTimer::generic(frequency)), enable = 1;
-    if (!ticks)
+    const auto arm = idle_arm(idle, IdleTimer::generic(frequency));
+    const auto compare = arm.compare();
+    if (!arm.ticks || !compare)
     {
         return false;
     }
-    asm volatile("mcr p15, 0, %0, c14, c2, 0\nmcr p15, 0, %1, c14, c2, 1\nisb" ::"r"(ticks), "r"(enable) : "memory");
+    asm volatile("mcrr p15, 2, %0, %1, c14\nmcr p15, 0, %2, c14, c2, 1\nisb"
+                 :
+                 : "r"(static_cast<u32>(compare)), "r"(static_cast<u32>(compare >> 32)), "r"(u32{1})
+                 : "memory");
     return true;
 }
 
@@ -290,12 +286,14 @@ bool arm_idle_tick(IdleDeadline* idle)
 {
     u64 frequency;
     asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
-    const u64 ticks = idle_ticks(idle, IdleTimer::generic(frequency));
-    if (!ticks)
+    // The boot path sets CNTVOFF to zero on the retained profile.
+    const auto arm = idle_arm(idle, IdleTimer::generic(frequency));
+    const auto compare = arm.compare();
+    if (!arm.ticks || !compare)
     {
         return false;
     }
-    asm volatile("msr cntp_tval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(ticks), "r"(u64{1}) : "memory");
+    asm volatile("msr cntp_cval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(compare), "r"(u64{1}) : "memory");
     return true;
 }
 
@@ -327,15 +325,21 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
         halt();
         return true;
     }
-    // Take a pending edge before borrowing channel 0. Restoring mode 2
-    // after a device wake can itself have raised IRQ0.
-    asm volatile("sti; nop; cli" : : : "memory");
+    const auto drain = [] { asm volatile("sti; nop; cli" : : : "memory"); };
+    drain();
     if (!admit_halt(idle))
     {
         return false;
     }
-    const auto ticks = idle_ticks(idle, {Pit::frequency, Pit::divisor});
-    return Pit::wait(ticks, X86PortIo::in, X86PortIo::out, [&] { return admit_halt(idle); }, halt);
+    return Pit::wait(
+        *idle,
+        arch::monotonic_nanoseconds,
+        X86PortIo::in,
+        X86PortIo::out,
+        [&] { return admit_halt(idle); },
+        halt,
+        drain
+    );
 #elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__arm__) || defined(__aarch64__))
     // WFI wakes on a pending IRQ even with the IRQ mask set, so the kernel
     // waits masked and claims the interrupt from the GIC instead of taking it.
@@ -388,16 +392,15 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv)
     // In M-mode WFI wakes when mip & mie is nonzero whatever mstatus.MIE says;
     // MIE stays clear, so nothing traps and the wait claims from the PLIC.
-    const auto ticks = idle_ticks(idle, IdleTimer::clint());
-    const u64 start = Clint::time();
-    if (!ticks || ticks > ~u64{0} - start)
+    const auto arm = idle_arm(idle, IdleTimer::clint());
+    const u64 deadline = arm.compare();
+    if (!arm.ticks || !deadline)
     {
         return false;
     }
     uptr status;
     asm volatile("csrrc %0, mstatus, %1" : "=r"(status) : "r"(uptr{8}) : "memory");
     // Another CPU's IPI (machine software interrupt) also ends the wait.
-    const u64 deadline = start + ticks;
     Clint::set_compare(deadline);
     if (!admit_halt(idle))
     {
@@ -437,28 +440,37 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__loongarch64)
     // IDLE wakes when ESTAT.IS & ECFG.LIE is nonzero whatever CRMD.IE says.
     // IE stays clear, so nothing traps and the wait claims from the EIOINTC.
-    uptr crmd, frequency, ratio, index = 4;
-    asm volatile("csrrd %0, 0x0" : "=r"(crmd));
-    asm volatile("csrxchg $zero, %0, 0x0" : : "r"(uptr{4}) : "memory");
+    const auto saved = arch::ArchOperations::save_and_disable_interrupts();
+    uptr frequency, ratio, index = 4;
     asm volatile("cpucfg %0, %1" : "=r"(frequency) : "r"(index));
     index = 5;
     asm volatile("cpucfg %0, %1" : "=r"(ratio) : "r"(index));
     const auto hz = (ratio >> 16) ? frequency * (ratio & 0xffff) / (ratio >> 16) : 100000000;
-    const uptr ticks = idle_ticks(idle, IdleTimer::stable(hz));
-    if (!ticks)
+    const auto timer = IdleTimer::stable(hz);
+    const auto arm = idle_arm(idle, timer);
+    const auto deadline = arm.compare();
+    if (!arm.ticks || !deadline)
     {
-        asm volatile("csrxchg %0, %1, 0x0" : : "r"(crmd & uptr{4}), "r"(uptr{4}) : "memory");
+        arch::ArchOperations::restore_interrupts(saved);
         return false;
     }
     // CSRWR swaps, so each write goes through a scratch register.
-    uptr sources = (uptr{1} << 11) | PlatformIrqChip::hwi0, compare = (ticks & ~uptr(3)) | 1;
+    uptr sources = (uptr{1} << 11) | PlatformIrqChip::hwi0;
     asm volatile("csrwr %0, 0x4" : "+r"(sources) : : "memory");
-    // The timer counts InitVal ticks of the stable counter from this write.
-    uptr deadline;
-    asm volatile("rdtime.d %0, $zero" : "=r"(deadline));
-    deadline += ticks & ~uptr(3);
-    asm volatile("csrwr %0, 0x41" : "+r"(compare) : : "memory");
-    const bool sleep = admit_halt(idle);
+    const auto load = [](u32 count)
+    {
+        uptr compare = count | 1;
+        asm volatile("csrwr %0, 0x41" : "+r"(compare) : : "memory");
+    };
+    bool sleep = true;
+    if (idle)
+    {
+        sleep = arm.countdown(timer, arch::detail::read_clock_counter, load) && admit_halt(idle);
+    }
+    else
+    {
+        load(timer.maximum);
+    }
     if (sleep)
     {
         asm volatile("dbar 0\nidle 0" : : : "memory");
@@ -471,7 +483,7 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     asm volatile("csrwr %0, 0x4" : "+r"(timer_only) : : "memory");
     if (!sleep)
     {
-        asm volatile("csrxchg %0, %1, 0x0" : : "r"(crmd & uptr{4}), "r"(uptr{4}) : "memory");
+        arch::ArchOperations::restore_interrupts(saved);
         return false;
     }
     if (estat & PlatformIrqChip::hwi0)
@@ -488,19 +500,23 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
         record_timer_latency(TimerWake::idle, now > deadline ? now - deadline : 0, arch::clock_frequency());
         ok_interrupt_tick();
     }
-    asm volatile("csrxchg %0, %1, 0x0" : : "r"(crmd & uptr{4}), "r"(uptr{4}) : "memory");
+    arch::ArchOperations::restore_interrupts(saved);
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__mips__)
     // WAIT on these pre-R6 cores wakes only for an interrupt it could take, so
     // ok_mips_idle enables IP2 (the 8259) and IP7 (CP0 timer) with Status.IE.
     // The exception vector recognizes the idle window and resumes after WAIT
     // with IE clear; the interrupt itself is claimed here.
-    const auto ticks = idle_ticks(idle, IdleTimer::malta(arch::clock_frequency()));
+    const auto timer = IdleTimer::malta(arch::clock_frequency());
     u32 compare;
     if (!idle)
     {
-        compare = arch::mips::arm_compare(ticks);
+        compare = arch::mips::arm_compare(timer.maximum);
     }
-    else if (!ticks || !arch::mips::try_arm_compare(ticks, compare) || !admit_halt(idle))
+    else if (
+        const auto arm = idle_arm(idle, timer);
+        !arm.ticks || !arch::mips::try_arm_compare(static_cast<u32>(arm.origin), arm.ticks, compare)
+        || !admit_halt(idle)
+    )
     {
         asm volatile("mtc0 %0, $11\n\tehb" : : "r"(u32{0}) : "memory");
         return false;
@@ -528,8 +544,9 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     // e500 dozes on MSR[WE] with HID0[DOZE]; QEMU's BookE model wakes only for
     // an interrupt MSR[EE] admits, so ok_ppc_idle sets EE for the window and the
     // vector returns past it with EE clear. The wait then claims from the MPIC.
-    const auto ticks = idle_ticks(idle, IdleTimer::booke());
-    if (!ticks)
+    constexpr auto timer = IdleTimer::booke();
+    const auto arm = idle_arm(idle, timer);
+    if (!arm.ticks)
     {
         return false;
     }
@@ -539,12 +556,12 @@ bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
     asm volatile("mfspr %0, 340" : "=r"(tcr));
     const u32 doze = hid0 | 0x00800000u, die = 0x04000000, dis = 0x08000000;
     asm volatile("mtspr 1008, %0\n\tisync" : : "r"(doze) : "memory");
-    u64 deadline;
+    u64 deadline = arm.origin + arm.ticks;
     if (!idle)
     {
-        deadline = arch::ppc::arm_decrementer(ticks);
+        deadline = arch::ppc::arm_decrementer(timer.maximum);
     }
-    else if (!arch::ppc::try_arm_decrementer(ticks, deadline) || !admit_halt(idle))
+    else if (!arm.countdown(timer, timebase, arch::ppc::load_decrementer) || !admit_halt(idle))
     {
         asm volatile("mtspr 336, %0\n\tmtspr 1008, %1\n\tisync" : : "r"(dis), "r"(hid0) : "memory");
         return false;

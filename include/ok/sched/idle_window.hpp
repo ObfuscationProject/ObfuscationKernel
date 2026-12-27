@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/core/types.hpp"
+#include "ok/smp/lock.hpp"
 
 #include <atomic>
 
@@ -30,6 +31,11 @@ public:
 
     [[nodiscard]] bool interrupt()
     {
+        // UP kernels have no remote writer and i386 has no CMPXCHG.
+        if constexpr (!smp::concurrent_locks && !__STDC_HOSTED__)
+        {
+            return false;
+        }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         u32 expected = waiting;
         return state_.compare_exchange_strong(expected, notified, std::memory_order_acq_rel);

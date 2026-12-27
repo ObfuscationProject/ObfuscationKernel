@@ -628,6 +628,90 @@ void posix_timers(Kernel& kernel)
     retire(kernel, g);
 }
 
+void secondary_dequeue(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    mock::now = 15000 * ms;
+    auto* process = kernel.scheduler().find(g.pid);
+    for (auto& t : process->thread_records())
+    {
+        t.native_signal_mask.set(40);
+    }
+    sigevent(0x55, 40, 0);
+    expect(call(kernel, g, g.pid, Op::timer_create, {1, event, id_out}) == 0 && get(id_out, 4) == 0);
+    itimerspec(spec, ms, ms);
+    expect(call(kernel, g, g.pid, Op::timer_settime, {0, 0, spec, 0}) == 0);
+    service(kernel, 15001 * ms);
+    expect(pending(kernel, g, 40) && kernel.scheduler().earliest_deadline() == ~u64{0});
+    {
+        const smp::ScopedHostedCpu secondary{1};
+        mock::now = 15004 * ms;
+        {
+            native::StepLock lock;
+            auto now = mock::now;
+            expect(native::housekeeping(kernel, lock, smp::current_cpu(), now));
+            native::PrivateProcessQueue::Delivery queued;
+            expect(shared(kernel, g).peek({}, queued) && queued.info.overrun == 3);
+        }
+        // Two more periods pass before the syscall takes the queued record.
+        mock::now = 15006 * ms;
+        put(scratch, u64{1} << 39);
+        auto& t = thread(kernel, g.pid, g.pid);
+        auto& f = t.native_frame;
+        f.registers[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(Op::rt_sigtimedwait);
+        f.registers[9] = scratch;
+        f.registers[10] = action_at;
+        f.registers[11] = 0;
+        f.registers[5] = 8;
+        bool complete = true;
+        i64 result{};
+        expect(native::private_signal_call(kernel, *process, t, complete, result) && complete && result == 40);
+        expect(get(action_at + 20, 4) == 5 && kernel.scheduler().earliest_deadline() == 15007 * ms);
+        expect(call(kernel, g, g.pid, Op::timer_getoverrun, {0}) == 5);
+        service(kernel, 15007 * ms);
+        native::PrivateProcessQueue::Delivery next;
+        expect(shared(kernel, g).peek({}, next) && next.info.overrun == 0);
+        mock::now = 15009 * ms;
+        std::array<std::byte, 128> record{};
+        expect(native::signalfd_take(kernel, *process, t, t.native_signal_mask, record) == 128);
+        expect(record[32] == std::byte{2} && kernel.scheduler().earliest_deadline() == 15010 * ms);
+
+        service(kernel, 15010 * ms);
+        mock::now = 15013 * ms;
+        action(kernel, g, 40);
+        reset_frame(t);
+        t.native_signal_mask = {};
+        expect(native::private_signal_deliver(kernel, *process, t));
+        expect(get(t.native_frame.registers[10] + 20, 4) == 3 && kernel.scheduler().earliest_deadline() == 15014 * ms);
+    }
+    retire(kernel, g);
+}
+
+void secondary_retry(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    mock::now = 16000 * ms;
+    action(kernel, g, 12);
+    sigevent(0, 12, 0);
+    itimerspec(spec, 0, ms);
+    for (u32 id : {0, 1})
+    {
+        expect(call(kernel, g, g.pid, Op::timer_create, {1, event, id_out}) == 0 && get(id_out, 4) == id);
+        expect(call(kernel, g, g.pid, Op::timer_settime, {id, 0, spec, 0}) == 0);
+    }
+    service(kernel, 16001 * ms);
+    expect(take(kernel, g).timer == 0 && kernel.scheduler().earliest_deadline() == ~u64{0});
+    // Only an owed one-shot remains. No heap deadline can admit CPU 1.
+    {
+        const smp::ScopedHostedCpu secondary{1};
+        native::StepLock lock;
+        auto now = mock::now;
+        expect(native::housekeeping(kernel, lock, smp::current_cpu(), now));
+        expect(pending(kernel, g, 12) && take(kernel, g).timer == 1);
+    }
+    retire(kernel, g);
+}
+
 void realtime_timers(Kernel& kernel)
 {
     const auto g = create(kernel);
@@ -722,6 +806,8 @@ int main()
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     itimer_real(kernel);
     posix_timers(kernel);
+    secondary_dequeue(kernel);
+    secondary_retry(kernel);
     realtime_timers(kernel);
     lifecycle(kernel);
     const auto counters = native::private_timer_counters();

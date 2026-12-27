@@ -79,10 +79,11 @@ chunk, refilling it until the request or the queue is exhausted.
 Blocking and readiness: a blocking read with nothing to return parks the
 thread in `ThreadWaitReason::device_read`, linked on the channel keyed by its
 node; a poll or select of a display or input node watches the same channel.
-Housekeeping runs `display_service` (CPU 0 on every pass, another CPU when a
-deadline is due), which drains seat0's input devices while a lease is held
-(so queues fill from device interrupts and ticks, not only on read), handles
-the rescue chord and wakes the channel of every readable node. Lease
+Housekeeping runs `display_service` on every CPU 0 pass. Another CPU can
+run it when a deadline is due or timer signals need review. The service
+drains seat0's input devices while a lease is held, handles the rescue
+chord and wakes the channel of every readable node. Device interrupts
+and ticks can therefore fill the queues between reads. Lease
 changes wake every attached node from the ioctl or service pass. The next
 pass also detects retirement and read-side revocation by comparing the
 holder and generation with the last sweep. Without a holder and with no

@@ -382,7 +382,18 @@ Status initialize_clock()
     return clock_failure = clock_state.initialize(frequency.value(), PlatformClock::read(), PlatformClock::width);
 }
 
+u64 detail::read_clock_counter()
+{
+    return PlatformClock::read();
+}
+
 Result<u64> monotonic_nanoseconds()
+{
+    u64 counter;
+    return detail::monotonic_at_counter(counter);
+}
+
+Result<u64> detail::monotonic_at_counter(u64& counter)
 {
     if (invalidated())
     {
@@ -392,9 +403,10 @@ Result<u64> monotonic_nanoseconds()
     {
         return clock_failure;
     }
-    auto sample = []
+    auto sample = [&counter]
     {
-        auto result = clock_state.sample(PlatformClock::read());
+        counter = PlatformClock::read();
+        auto result = clock_state.sample(counter);
         if (!result)
         {
             fail_clock(result.status());

@@ -1853,6 +1853,9 @@ bool private_timer_call(
 );
 // Every process's timers (models, and any pass that must see all of them).
 bool private_timer_service(Kernel& kernel, u64 now);
+bool private_timer_review_pending();
+void private_timer_preview(sched::ProcessId pid, sched::PendingSignalInfo& info);
+void private_timer_dequeued(sched::ProcessId pid, const sched::PendingSignalInfo& info, bool shared);
 // The timers of the process slots whose deadline key expired (spec 4.6);
 // each one's key is set to its next expiry again.
 void private_timer_service_due(Kernel& kernel, u64 now, std::span<const u16> slots);

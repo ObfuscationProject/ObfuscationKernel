@@ -177,19 +177,27 @@ them; their signals use the pending-signal queues and rearm on dequeue. See
 [Linux interval timers](../abi/linux-timers.md).
 
 Housekeeping samples monotonic time again after device service, immediately
-before expiring the heap. Process timers use that same sample. CPU 0 checks
-again before idle so a deadline crossed during selection gets another pass.
+before expiring the heap. Process timers and the same step's resume of a
+probed `rt_sigtimedwait` use that sample. This lets the owner recognize
+a timeout even if the step began before its deadline. CPU 0 checks again
+before idle so a deadline crossed during selection gets another pass.
 
 CPU 0 publishes an idle window before reading the scheduler and module
 timer heads. It passes the earlier monotonic deadline to the interrupt
 wait. An earlier remote head cancels the window and sends one kick after
 the queue lock is released. Further arms share that wake. A clock setting
 also forces a new pass for realtime projections. A kick after the final
-check stays pending for the masked wait. Device waits keep their original
+check stays pending for the masked wait. UP kernels omit the remote
+compare-exchange and keep local cancellation. Device waits keep their original
 watchdog and line protocol. Secondary idle ticks and user quanta are unchanged.
 
-Idle comparator counts round the remaining duration up. The following
-limits preserve the existing maintenance interval on an empty machine.
+Idle takes the raw counter and monotonic time from one clock sample.
+ARM writes the absolute physical compare register, RISC-V writes
+`mtimecmp` and Malta writes the low 32 bits of the target to CP0 Compare.
+The BookE and LoongArch countdowns subtract elapsed counter ticks just
+before loading. LoongArch uses the architecture interrupt save and restore
+operations on every exit. Counts round up to the timer quantum. The
+following limits preserve the maintenance interval on an empty machine.
 
 | Boot CPU | Idle timer | Maximum per wait |
 | --- | --- | --- |
@@ -200,16 +208,22 @@ limits preserve the existing maintenance interval on an empty machine.
 | ppc | BookE decrementer | 4,000,000 ticks |
 
 A spurious wake retains the absolute target. A missed Compare write or
-decrementer clear returns idle to normal service. User entry and driver
-waits still retry until the full watchdog is live. Without a clock and
-without a deadline, idle retains the profile's original timer setting.
+decrementer clear returns idle to normal service. For the relative timers
+(BookE, LoongArch and PIT), idle also abandons the halt if more than
+10 µs elapse between the final count calculation and the post-write
+sample. User entry and driver waits still retry missed writes until the
+full watchdog is live. Without a clock and without a deadline, idle
+retains the profile's original timer setting.
 
 On i386 and x86_64, CPU 0 normally leaves PIT channel 0 in mode 2 with
 divisor 11,932. For a shorter deadline it first admits pending interrupts,
-then latches the count. If the periodic edge would be later, it borrows
-channel 0 in mode 0 and restores mode 2 before leaving the masked wait,
-including after a device wake, IPI or failed admission. The PIC masks
-and I/O APIC routes stay unchanged. The latency sample uses the mode 0
-count past zero during the loan and the periodic reload phase otherwise.
-A pending edge can wake a pass early. Timeout completion still checks
-monotonic time. Secondary local APIC timers keep their periodic setting.
+then latches the count and recalculates the remaining time. If the periodic
+edge would be later, it borrows channel 0 in mode 0. On every exit, including
+failed admission, CPU 0 admits pending interrupts before and after restoring
+mode 2. The PIC masks and I/O APIC routes stay unchanged. An edge during
+restoration or before the first possible periodic tick receives EOI without
+a latency sample or a user CPU tick. A mode 0 read-back latches status and
+count together. OUT distinguishes a prior periodic edge from an expired
+one-shot, whose lateness is measured modulo 65,536 PIT ticks. Timeout
+completion still checks monotonic time. Secondary local APIC timers keep
+their periodic setting.
