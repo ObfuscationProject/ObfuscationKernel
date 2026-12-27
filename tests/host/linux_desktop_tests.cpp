@@ -525,7 +525,7 @@ int main()
         CHECK(scheduler.eventfd_read(target, false).value() == 1);
         thread.state = sched::ProcessState::running;
         scheduler.release_wait_links(*process, thread);
-        std::array<u16, 128> held{};
+        std::array<u16, sched::WaitChannels::block_size()> held{};
         if (fill_links)
         {
             // A new link page will take the last frame until cancellation.
