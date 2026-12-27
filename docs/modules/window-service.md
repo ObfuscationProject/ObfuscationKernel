@@ -195,8 +195,8 @@ time and find every window as it was.
    the last scene shows can be mapped, and nothing of a desktop hidden since.
    Each compositor mapping uses a separate view shared by its forked copies.
    On lease loss the node redirects picture faults to one shared read-only
-   zero page reserved at startup. It invalidates the old translations and
-   waits for them to retire outside the window lock before releasing the
+   zero page reserved at startup. It invalidates the old translations of all
+   pictures in one traversal of the mapping table (`zap_file`) and waits for them to retire outside the window lock before releasing the
    scene. A fault prepared before invalidation cannot reinstall an old pixel.
    Program mappings keep their access. The ended compositor gets `ENXIO` on
    scene, title, screen and frame requests.

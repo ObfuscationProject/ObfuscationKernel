@@ -510,7 +510,8 @@ the module keeps a frame it answered until it zapped it or the object's last
   a tail behind the cursor. The scan collects distinct roots, at most one
   per process slot. After dropping the lock it runs `quiesce_root` for each
   root. A fault callback runs without `mm` or `module_maps`. A commit
-  after a zap sees the changed count and asks again. A zap may wait, so
+  after a zap sees the changed count and asks again. `zap_file` does the same
+  for everything one file maps, in one traversal. A zap may wait, so
   no spin lock may be held across it.
 - **Teardown, fork, exec, mprotect.** `munmap` (and `MAP_FIXED`) trims an
   area, splits it in two (the tail is a new area: `map_open`) or removes it

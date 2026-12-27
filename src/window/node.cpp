@@ -34,18 +34,17 @@ using Guard = Lock::Guard;
 constinit Lock lock{};
 constinit Service service{};
 
-// A fork shares its view. Only the current compositor's views are linked.
+// A fork shares its view.
 struct PictureView
 {
-    PictureView* next{};
     Buffer* buffer{};
     usize references{};
-    bool revoked{};
 };
 
 // Reserved for the node's lifetime. Revocation must work without allocating.
 memory::PhysicalFrame zero_page{};
-PictureView* views{};
+// The file that mapped the last view, only compared; its mappings hold it.
+const ModuleFile* viewer{};
 bool revoking{};
 constinit std::array<InputDecoder, OK_INPUT_MAX_DEVICES> decoders{};
 
@@ -583,15 +582,6 @@ void close_view(PictureView& view)
         {
             return;
         }
-        if (!view.revoked)
-        {
-            auto** link = &views;
-            while (*link != &view)
-            {
-                link = &(*link)->next;
-            }
-            *link = view.next;
-        }
         service.unmap_buffer(*view.buffer, retired);
     }
     discard(retired);
@@ -643,6 +633,10 @@ public:
                 if (connection->role == OK_WINDOW_ROLE_COMPOSITOR && !connection->ended)
                 {
                     decoders = {};
+                }
+                if (viewer == &file)
+                {
+                    viewer = nullptr;
                 }
                 service.close(*connection, retired);
                 return Status::success();
@@ -787,7 +781,7 @@ public:
                 return 0;
             }
         }
-        if (!user::native::zap_module_mappings)
+        if (!user::native::zap_module_file_mappings)
         {
             return -OK_ENXIO;
         }
@@ -804,8 +798,8 @@ public:
                 auto buffer = service.map_buffer(connection, request.offset, request.length, write);
                 if (buffer)
                 {
-                    *view = {views, buffer.value(), 1, false};
-                    views = view;
+                    *view = {buffer.value(), 1};
+                    viewer = &file;
                     mapping = {view, 0, true};
                     return 0;
                 }
@@ -824,7 +818,7 @@ public:
             const Guard guard(lock);
             const auto& view = *static_cast<const PictureView*>(object);
             mapped = view.buffer;
-            if (page < mapped->pages && (revoking || view.revoked))
+            if (page < mapped->pages && (revoking || static_cast<const Connection*>(file.private_data)->ended))
             {
                 fault = {zero_page, memory::MappingAttribute::cached};
                 return 0;
@@ -887,37 +881,25 @@ public:
     void seat_lost(u32 pending, bool blanked) override
     {
         // Redirect faults first. Keep the scene until every translation is gone.
-        for (;;)
+        const ModuleFile* mapped{};
         {
-            PictureView* view{};
-            {
-                const Guard guard(lock);
-                view = views;
-                if (!view)
-                {
-                    revoking = false;
-                    service.seat_lost(pending, blanked);
-                    decoders = {};
-                    break;
-                }
-                revoking = true;
-                ++view->references;
-            }
-            const auto zapped = user::native::zap_module_mappings(view, 0, 0);
-            if (zapped)
-            {
-                const Guard guard(lock);
-                views = view->next;
-                view->revoked = true;
-            }
-            close_view(*view);
-            if (!zapped)
-            {
-                retry_ = true;
-                pending_ = pending;
-                blanked_ = blanked;
-                return;
-            }
+            const Guard guard(lock);
+            mapped = viewer;
+            revoking = true;
+        }
+        if (mapped && !user::native::zap_module_file_mappings(mapped))
+        {
+            retry_ = true;
+            pending_ = pending;
+            blanked_ = blanked;
+            return;
+        }
+        {
+            const Guard guard(lock);
+            viewer = nullptr;
+            revoking = false;
+            service.seat_lost(pending, blanked); // Its connection ends: its faults stay redirected.
+            decoders = {};
         }
         retry_ = false;
         wake();

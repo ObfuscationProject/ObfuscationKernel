@@ -695,6 +695,12 @@ ok::Status ok::user::native::zap_module_mappings(const void* object, u64 first_p
     return zapped ? Status::success() : zapped.status();
 }
 
+ok::Status ok::user::native::zap_module_file_mappings(const ModuleFile* file)
+{
+    auto zapped = module_mappings.zap_file(file);
+    return zapped ? Status::success() : zapped.status();
+}
+
 // The kernel task platform's question on every pass of an interruptible wait
 // outside a task (ok/sched/kernel_task_loop.hpp; module-files.md "Signals"):
 // the calling thread of this CPU's module call has a pending exit or group

@@ -264,6 +264,38 @@ void mappings()
     int unrelated = 0;
     CHECK(table.zap(&unrelated, 0, 0).value() == 0);
 
+    // A file's zap clears all of its objects in every space, waits once for each
+    // space, and leaves another file's mapping of the same object.
+    {
+        ModuleFile second{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+        const uptr far = base + 64 * page;
+        const auto map = [&](const void* owner, uptr address, ModuleFile& by, void* shown)
+        {
+            CHECK(table.backend().reference(&by));
+            CHECK(table.add(owner, address, 1, &by, shown, 0, 1));
+            CHECK(fault(table, owner, address) == user::ModuleCommit::installed);
+        };
+        for (usize i = 0; i < 6; ++i)
+        {
+            map(i % 2 ? child : parent, far + i * page, second, &buffer.frames[i]);
+        }
+        map(parent, far + 6 * page, file, &buffer.frames[0]);
+        recording.quiesced.clear();
+        CHECK(table.zap_file(&second).value() == 6);
+        for (usize i = 0; i < 6; ++i)
+        {
+            CHECK(!installed(i % 2 ? child : parent, far + i * page));
+        }
+        CHECK(installed(parent, far + 6 * page) && installed(parent, base) && installed(child, base));
+        CHECK(recording.quiesced[parent] == 1 && recording.quiesced[child] == 1);
+        for (const auto* owner : {parent, child})
+        {
+            CHECK(table.drain([&](Table::Pending& pending, usize& cursor)
+                              { return table.remove(owner, far, far + 7 * page, pending, cursor); }));
+        }
+        buffer.closes = 0;
+    }
+
     // A fault racing a zap: the module answered before the zap, the commit
     // sees the zap count moved and the fault asks again.
     buffer.frames[3] = 0x200000;

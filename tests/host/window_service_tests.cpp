@@ -133,19 +133,28 @@ user::ModuleMappingTable<Translations> areas;
 
 namespace ok::user::native
 {
-Status zap_module_mappings(const void* object, u64 first, u64 pages)
+Status zap_module_file_mappings(const ModuleFile* file)
 {
-    CHECK(object && !first && !pages);
     if (std::exchange(defer_zap, false))
     {
         return Status::busy("translation still live");
     }
     ModuleFault fault{};
-    CHECK(revoking_file->operations->fault(*revoking_file, const_cast<void*>(object), 0, fault) == 0);
+    void* object = nullptr;
+    for (usize slot = 0; slot < user::module_mapping_pages * user::module_mapping_chunk && !object; ++slot)
+    {
+        const auto area = areas.area(slot);
+        object = area && area->file == file ? area->object : nullptr;
+    }
+    if (!object)
+    {
+        return Status::success(); // Its last picture was unmapped before.
+    }
+    CHECK(file == revoking_file && file->operations->fault(*revoking_file, object, 0, fault) == 0);
     replacement_page = fault.frame.address;
     const auto* bytes = reinterpret_cast<const std::byte*>(replacement_page);
     CHECK(bytes[0] == std::byte{} && !std::memcmp(bytes, bytes + 1, 4095));
-    auto result = areas.zap(object, first, pages);
+    auto result = areas.zap_file(file);
     CHECK(result && result.value() == 2);
     return result.status();
 }

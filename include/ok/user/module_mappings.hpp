@@ -518,38 +518,14 @@ public:
     // the number of areas it touched.
     Result<usize> zap(const void* object, u64 first_page, u64 pages)
     {
-        usize touched = 0;
-        const u64 last = pages == 0 || first_page + pages < first_page ? ~u64{0} : first_page + pages;
-        // A split can put a tail behind a cursor as soon as the lock drops.
-        ModulePendingCalls<0, sched::max_processes> pending;
-        {
-            const Guard guard(lock_);
-            ++statistics_.zaps;
-            for (usize cursor = 0; next_locked(cursor); ++cursor)
-            {
-                auto& area = at(cursor);
-                if (!area.used || area.object != object)
-                {
-                    continue;
-                }
-                const u64 area_last = area.first_page + area.pages;
-                const u64 from = first_page > area.first_page ? first_page : area.first_page;
-                const u64 to = last < area_last ? last : area_last;
-                if (from >= to)
-                {
-                    continue;
-                }
-                ++area.zap;
-                ++touched;
-                ++statistics_.zapped_areas;
-                clear_locked(area, area.begin + (from - area.first_page) * hw::page_size, to - from, pending);
-            }
-        }
-        if (auto status = pending.run(*this); !status)
-        {
-            return status;
-        }
-        return touched;
+        return zap_areas([object](const Area& area) { return area.object == object; }, first_page, pages);
+    }
+
+    // The same for all that `file` maps, whatever the objects: one traversal
+    // and one quiesce of each space. The pointer is only compared.
+    Result<usize> zap_file(const ModuleFile* file)
+    {
+        return zap_areas([file](const Area& area) { return area.file == file; }, 0, 0);
     }
 
     // munmap and MAP_FIXED: the areas of `owner` lose [begin, end). An area
@@ -1096,6 +1072,43 @@ private:
         return generation_;
     }
 
+    template <typename Shows>
+    Result<usize> zap_areas(Shows shows, u64 first_page, u64 pages)
+    {
+        usize touched = 0;
+        const u64 last = pages == 0 || first_page + pages < first_page ? ~u64{0} : first_page + pages;
+        // A split can put a tail behind a cursor as soon as the lock drops.
+        ModulePendingCalls<0, sched::max_processes> pending;
+        {
+            const Guard guard(lock_);
+            ++statistics_.zaps;
+            for (usize cursor = 0; next_locked(cursor); ++cursor)
+            {
+                auto& area = at(cursor);
+                if (!area.used || !shows(area))
+                {
+                    continue;
+                }
+                const u64 area_last = area.first_page + area.pages;
+                const u64 from = first_page > area.first_page ? first_page : area.first_page;
+                const u64 to = last < area_last ? last : area_last;
+                if (from >= to)
+                {
+                    continue;
+                }
+                ++area.zap;
+                ++touched;
+                ++statistics_.zapped_areas;
+                clear_locked(area, area.begin + (from - area.first_page) * hw::page_size, to - from, pending);
+            }
+        }
+        if (auto status = pending.run(*this); !status)
+        {
+            return status;
+        }
+        return touched;
+    }
+
     template <typename Calls>
     void clear_locked(const Area& area, uptr address, usize pages, Calls& pending)
     {
@@ -1122,4 +1135,6 @@ namespace ok::user::native
 // The kernel's table's zap (src/user/runtime/module_files.cpp), linked only
 // where the native runtime is: native_module_unmap_mapping_range calls it.
 Status zap_module_mappings(const void* object, u64 first_page, u64 pages) __attribute__((weak));
+// Everything one file maps: a revoked window compositor's pictures.
+Status zap_module_file_mappings(const ModuleFile* file) __attribute__((weak));
 } // namespace ok::user::native
