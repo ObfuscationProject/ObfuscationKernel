@@ -25,6 +25,7 @@ namespace mock
 alignas(16) std::array<std::byte, 8192> memory{};
 uptr forbidden{};
 usize copies{};
+u64 entry_clock{1};
 } // namespace mock
 
 namespace ok::arch
@@ -87,6 +88,7 @@ Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntr
 {
     if (!view.valid())
     {
+        mock::entry_clock += 50000;
         return Status::invalid_argument("hosted entry requires a live lease");
     }
     auto result = enter(space, frame);
@@ -234,9 +236,9 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     kernel.scheduler().set_accounting_clock([]() noexcept { return cpu_clock; });
     auto peer = kernel.scheduler().create_thread(pid, kernel.scheduler().find(pid)->leader().context);
     CHECK(peer && peer.value() != pid && kernel.scheduler().activate_thread(pid, peer.value()));
-    kernel.scheduler().account_user_mode(true);
+    kernel.scheduler().account_user_mode(sched::SchedulerState::UserEntry::begin);
     cpu_clock += 1200003000;
-    kernel.scheduler().account_user_mode(false);
+    kernel.scheduler().account_user_mode(sched::SchedulerState::UserEntry::trapped);
     cpu_clock += 35000000;
     using Usage = lu::UsageCodec<P>;
     constexpr usize width = lu::Codec<P>::profile.word_bytes;
@@ -363,9 +365,9 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
         const auto before = kernel.scheduler().cpu_usage(*kernel.scheduler().find(pid), -1);
         const auto measured = kernel.posix().fork(pid);
         CHECK(measured && kernel.posix().activate(measured.value()));
-        kernel.scheduler().account_user_mode(true);
+        kernel.scheduler().account_user_mode(sched::SchedulerState::UserEntry::begin);
         cpu_clock += 2000004000;
-        kernel.scheduler().account_user_mode(false);
+        kernel.scheduler().account_user_mode(sched::SchedulerState::UserEntry::trapped);
         cpu_clock += 25000000;
         CHECK(kernel.posix().activate(pid));
         CHECK(kernel.posix().exit(measured.value(), 12));
@@ -577,4 +579,18 @@ int main()
     profile<lu::Profile::mips>(kernel, pid, 2, {4, 5, 6, 7});
     profile<lu::Profile::mips64>(kernel, pid, 2, {4, 5, 6, 7});
     profile<lu::Profile::ppc>(kernel, pid, 0, {3, 4, 5, 6});
+
+    // A backend refusal consumed CPU time without executing user code.
+    native::runtime_kernel = &kernel;
+    auto& scheduler = kernel.scheduler();
+    scheduler.set_accounting_clock([]() noexcept { return mock::entry_clock; });
+    CHECK(kernel.posix().activate(0) && kernel.posix().activate(pid));
+    auto& process = *scheduler.find(pid);
+    auto& thread = *scheduler.current_thread();
+    const auto before = scheduler.cpu_usage(process, 0);
+    const auto user = thread.user_ns;
+    CHECK(!native::enter_unlocked(process.resources().native_space, thread.native_frame, {}, {}, pid, thread.tid));
+    const auto after = scheduler.cpu_usage(process, 0);
+    CHECK(!thread.user_since_ns && thread.user_ns == user && after.user == before.user);
+    CHECK(after.system == before.system + 50000);
 }

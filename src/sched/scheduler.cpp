@@ -1307,22 +1307,23 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
     }
 }
 
-void SchedulerState::account_user_mode(bool entering)
+void SchedulerState::account_user_mode(UserEntry entry)
 {
     const auto& current = cpu_slots_[smp::current_cpu()];
     if (!current.thread || !current.process)
     {
         return;
     }
+    // Leave task-lock contention outside the measured stretch.
+    const auto now = entry == UserEntry::trapped ? accounting_now() : 0;
     TaskHold hold{task_slot(*current.process)};
     auto& thread = *current.thread;
-    const auto now = accounting_now();
-    if (entering)
+    if (entry == UserEntry::begin)
     {
-        thread.user_since_ns = now;
+        thread.user_since_ns = accounting_now();
         return;
     }
-    if (thread.user_since_ns && now > thread.user_since_ns)
+    if (entry == UserEntry::trapped && thread.user_since_ns && now > thread.user_since_ns)
     {
         const auto elapsed = now - thread.user_since_ns;
         thread.user_ns += elapsed;

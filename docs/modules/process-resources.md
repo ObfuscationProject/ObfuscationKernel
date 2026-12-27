@@ -144,7 +144,10 @@ for self and children at 100 Hz and returns monotonic elapsed ticks.
 
 CLOCK_PROCESS_CPUTIME_ID and CLOCK_THREAD_CPUTIME_ID read total CPU time
 in the caller's timespec layout. The [scheduler](scheduler.md) measures
-CPU residency and tracks user entry separately. Parked time is excluded.
+CPU residency and tracks user entry separately. A backend refusal clears
+the open measurement and leaves that CPU time in the system total. Only a
+returned trap commits user time. This interval includes the backend's entry
+and return work, with task-lock waits outside it. Parked time is excluded.
 A process clock includes the last slice of an exiting thread until the
 scheduler adds it to the process total. On exec the executing thread keeps
 its own CPU time, including when it takes the leader's identity. The process

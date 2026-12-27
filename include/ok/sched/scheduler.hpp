@@ -1060,7 +1060,13 @@ public:
     Status kill_process(ProcessId pid);
     Status activate(ProcessId pid, smp::CpuId cpu = smp::current_cpu());
     Status activate_thread(ProcessId pid, ThreadId tid, smp::CpuId cpu = smp::current_cpu());
-    void account_user_mode(bool entering);
+    enum class UserEntry : u8
+    {
+        begin,
+        trapped,
+        refused
+    };
+    void account_user_mode(UserEntry entry);
     [[nodiscard]] CpuUsage cpu_usage(const ProcessControlBlock& process, i32 who);
     Result<ProcessId> fork_process(ProcessId parent, bool publish = true);
     // Trusted serialized process mechanisms. Native and Linux syscall boundaries

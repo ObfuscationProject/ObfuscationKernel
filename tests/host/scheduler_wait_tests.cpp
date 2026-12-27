@@ -676,9 +676,9 @@ void test_queue_path_exec_from_sibling()
         CHECK(f.thread(pid).on_cpu == no_cpu && f.thread(pid).queued_cpu == no_cpu);
         f.run(pid, sibling.value());
         auto& process = *f.scheduler.find(pid);
-        f.scheduler.account_user_mode(true);
+        f.scheduler.account_user_mode(sched::SchedulerState::UserEntry::begin);
         clock += 45;
-        f.scheduler.account_user_mode(false);
+        f.scheduler.account_user_mode(sched::SchedulerState::UserEntry::trapped);
         clock += 52;
         f.scheduler.put_prev(0);
         f.run(pid, sibling.value());
