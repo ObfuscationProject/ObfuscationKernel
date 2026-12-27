@@ -5,6 +5,7 @@
 // a lock; user copies under a class A lock count class_asserts.
 // Model coverage only (scope=model).
 
+#include "ok/smp/rcu.hpp"
 #include "ok/user/uaccess.hpp"
 
 #include <array>
@@ -229,6 +230,15 @@ int main()
 {
     check_retries();
     check_user_word();
+#if defined(OK_LOCK_DEBUG)
+    {
+        smp::RcuReadGuard outer;
+        smp::RcuReadGuard inner;
+        u32 word{};
+        CHECK(uaccess::copy_from_user({}, &word, mock::base, sizeof(word)));
+        CHECK(smp::rcu_state.local().counts[static_cast<usize>(smp::RcuCheck::block)].load() == 1);
+    }
+#endif
     std::printf(
         "OK_UACCESS_MODEL scope=model retries=pass final_attempt=pass ownerless=pass user_word=pass "
         "class_rule=pass debug=%d\n",

@@ -651,6 +651,7 @@ void lock_kernel_serving_interrupts()
         smp::bkl_lock();
         return;
     }
+    smp::rcu_check(smp::RcuCheck::block, "lock_kernel_serving_interrupts");
     if (smp::bkl_try_lock())
     {
         return;

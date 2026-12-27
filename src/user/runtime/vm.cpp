@@ -474,6 +474,7 @@ Result<usize> resolve_withheld(
 
 bool resolve_user_fault(sched::ProcessResources& resources, const hw::Trap& trap, u32 translations)
 {
+    smp::rcu_check(smp::RcuCheck::block, __func__);
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     if (resources.mm.dead)
     {
@@ -2615,6 +2616,7 @@ ok::Status ok::user::native::resolve_user_access(
     const uaccess::Attempt* attempt
 )
 {
+    smp::rcu_check(smp::RcuCheck::block, __func__);
     auto* owner = space_owner(space);
     if (!owner)
     {

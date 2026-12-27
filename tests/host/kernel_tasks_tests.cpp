@@ -158,7 +158,8 @@ void interrupt_cpu(smp::CpuId cpu, bool on)
 }
 
 using Tasks = BasicKernelTasks<FifoTaskPolicy, HostedSwitch, ModelPlatform>;
-smp::BasicRcu<ModelPlatform> domain;
+smp::RcuState<ModelPlatform> model_state;
+smp::BasicRcu<ModelPlatform> domain{model_state};
 Tasks tasks{domain};
 
 struct Owned
@@ -818,6 +819,26 @@ void rcu()
     CHECK(tasks.sleep(1 * ms).code() == StatusCode::denied);
     domain.read_unlock();
     CHECK(tasks.statistics().read_side_blocks == 1);
+#if defined(OK_LOCK_DEBUG)
+    auto errors = [](smp::RcuCheck check) { return model_state.local().counts[static_cast<usize>(check)].load(); };
+    {
+        decltype(domain)::ReadGuard outer(domain);
+        decltype(domain)::ReadGuard inner(domain);
+        CHECK(!tasks.may_wait());
+        CHECK(!tasks.synchronize_rcu());
+        CHECK(!tasks.rcu_barrier());
+        KernelMutex mutex{};
+        CHECK(!tasks.lock(mutex, WaitMode::uninterruptible));
+        CHECK(tasks.try_lock(mutex) && tasks.unlock(mutex));
+        tasks.yield();
+        CHECK(!tasks.run_pending());
+        CHECK(errors(smp::RcuCheck::transition) == 2);
+        CHECK(errors(smp::RcuCheck::block) == 4);
+    }
+    domain.call_rcu(head, [](RcuHead*) { CHECK(!tasks.rcu_barrier()); });
+    CHECK(tasks.rcu_barrier());
+    CHECK(errors(smp::RcuCheck::barrier) == 1);
+#endif
 }
 
 #if defined(OK_HOSTED_LOCK_MODEL)

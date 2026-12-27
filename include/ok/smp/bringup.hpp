@@ -245,6 +245,7 @@ inline void local_tick() noexcept
 // that space.
 inline void begin_user(uptr root) noexcept
 {
+    rcu_check(RcuCheck::transition, "begin_user");
     auto& record = cpu_record(current_cpu());
     record.user_root.store(root, std::memory_order_relaxed);
     record.user_generation.fetch_add(1, std::memory_order_acq_rel);

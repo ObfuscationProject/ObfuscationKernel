@@ -501,6 +501,17 @@ void report_kernel_checks()
     {
         field(smp::kernel_check_names[check], smp::check_total(static_cast<smp::KernelCheck>(check)));
     }
+#if defined(OK_LOCK_DEBUG)
+    for (usize check = 0; check < smp::rcu_check_names.size(); ++check)
+    {
+        u64 total = 0;
+        for (const auto& cpu : smp::rcu_state.cpus)
+        {
+            total += cpu.counts[check].load(std::memory_order_relaxed);
+        }
+        field(smp::rcu_check_names[check], total);
+    }
+#endif
     field("max_lock_depth", depth);
     emit("\n");
     emit_line("OK_SMP_LOCKS scope=hardware debug=");
@@ -544,6 +555,22 @@ void report_kernel_checks()
     emit("\n");
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
+#if defined(OK_LOCK_DEBUG)
+        const auto& record = smp::rcu_state.cpus[cpu];
+        if (const char* site = record.first_site.load(std::memory_order_acquire))
+        {
+            emit("OK_SMP_RCU_SITE scope=hardware cpu=");
+            emit_number(cpu);
+            emit(" site=");
+            emit(site);
+            if (const auto* reader = record.first_reader.load(std::memory_order_relaxed))
+            {
+                emit(" reader=");
+                emit(reader);
+            }
+            emit("\n");
+        }
+#endif
         if (const char* site = smp::check_cpus[cpu].first_site.load(std::memory_order_relaxed))
         {
             emit("OK_SMP_CHECK_SITE scope=hardware cpu=");

@@ -5,6 +5,7 @@
 #include "ok/arch/arch.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/core/module_loader.hpp"
+#include "ok/core/module_services.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
 
 // The tasks fixture module for this profile (tests/kernel/modules/tasks.cpp).
@@ -60,6 +61,33 @@ inline Status check_native_module_tasks(Kernel& kernel)
     {
         return status;
     }
+#if defined(OK_LOCK_DEBUG)
+    // The fixture deliberately sleeps in a reader. Check only the expected
+    // failures before removing them from the normal qualification counters.
+    auto& local = smp::rcu_state.local();
+    {
+        smp::RcuReadGuard guard;
+        native_module_task_yield();
+    }
+    native_module_rcu_read_unlock();
+    for (auto check : {smp::RcuCheck::block, smp::RcuCheck::transition, smp::RcuCheck::depth})
+    {
+        if (local.counts[static_cast<usize>(check)].load() != 1)
+        {
+            return Status::fault("RCU reader checks missed a violation");
+        }
+    }
+    if (!local.first_site.load() || !local.first_reader.load())
+    {
+        return Status::fault("RCU reader check lost the first site");
+    }
+    for (auto check : {smp::RcuCheck::block, smp::RcuCheck::transition, smp::RcuCheck::depth})
+    {
+        local.counts[static_cast<usize>(check)].store(0);
+    }
+    local.first_site.store(nullptr);
+    local.first_reader.store(nullptr);
+#endif
     const auto after = sched::kernel_task_statistics();
     const u64 periods = sched::kernel_grace_periods() - periods_before;
     constexpr u64 sanity = 30'000 * ms; // An upper bound only against a wedged clock.

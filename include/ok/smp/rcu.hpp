@@ -19,39 +19,116 @@ namespace ok::smp
 {
 using sched::RcuHead;
 
-// Per-CPU RCU reports.
-struct alignas(64) RcuCpu
-{
-    std::atomic<usize> passes{0}; // Quiescent states passed (word-sized: no 64-bit atomics on 32-bit profiles).
-    std::atomic<u32> idle{0};     // In an extended quiescent state (idle wait).
-    std::atomic<u32> nesting{0};  // Read-side depth (this CPU only).
-};
-
 template <typename Platform>
 class BasicRcu final
 {
 public:
-    [[nodiscard]] bool reading() const
+    explicit constexpr BasicRcu(RcuState<Platform>& local_state)
+        : state(local_state)
     {
-        return rcu_cpus_[Platform::cpu()].nesting.load(std::memory_order_relaxed) != 0;
     }
 
-    void read_lock()
+    RcuState<Platform>& state;
+
+    bool read_lock(const char* site = __builtin_FUNCTION())
     {
-        rcu_cpus_[Platform::cpu()].nesting.fetch_add(1, std::memory_order_relaxed);
+        auto& cpu = state.local();
+        const u32 depth = cpu.nesting.load(std::memory_order_relaxed);
+        if (depth == ~u32{0})
+        {
+            state.violation(RcuCheck::depth, site);
+            return false;
+        }
+#if defined(OK_LOCK_DEBUG)
+        if (!reader_context(cpu, site))
+        {
+            return false;
+        }
+        if (depth == 0)
+        {
+            cpu.reader.store(site, std::memory_order_relaxed);
+        }
+#endif
+        // Non-preemptible, interrupts masked. Only this CPU writes its depth.
+        cpu.nesting.store(depth + 1, std::memory_order_relaxed);
         std::atomic_signal_fence(std::memory_order_seq_cst);
+        return true;
     }
 
-    void read_unlock()
+    void read_unlock(const char* site = __builtin_FUNCTION())
     {
         std::atomic_signal_fence(std::memory_order_seq_cst);
-        rcu_cpus_[Platform::cpu()].nesting.fetch_sub(1, std::memory_order_relaxed);
+        auto& cpu = state.local();
+#if defined(OK_LOCK_DEBUG)
+        if (!reader_context(cpu, site))
+        {
+            return;
+        }
+#endif
+        const u32 depth = cpu.nesting.load(std::memory_order_relaxed);
+        if (depth == 0)
+        {
+            state.violation(RcuCheck::depth, site);
+            return;
+        }
+        cpu.nesting.store(depth - 1, std::memory_order_relaxed);
+#if defined(OK_LOCK_DEBUG)
+        if (depth == 1)
+        {
+            cpu.reader.store(nullptr, std::memory_order_relaxed);
+        }
+#endif
     }
+
+    class ReadGuard
+    {
+    public:
+        explicit ReadGuard(BasicRcu& domain, const char* site = __builtin_FUNCTION())
+            : domain_(domain)
+            , cpu_(Platform::cpu())
+            , held_(domain.read_lock(site))
+        {
+        }
+
+        ~ReadGuard()
+        {
+            if (held_ && cpu_ != Platform::cpu())
+            {
+                domain_.state.violation(RcuCheck::transition, "RCU guard migrated");
+                return;
+            }
+            if (held_)
+            {
+                domain_.read_unlock("RCU guard release");
+            }
+        }
+
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+
+        template <typename T>
+        [[nodiscard]] T* load(const std::atomic<T*>& pointer) const
+        {
+#if defined(OK_LOCK_DEBUG)
+            if (cpu_ != Platform::cpu() || (held_ && !domain_.state.reading()))
+            {
+                domain_.state.violation(RcuCheck::transition, "invalid RCU guard load");
+                return nullptr;
+            }
+#endif
+            return held_ ? pointer.load(std::memory_order_acquire) : nullptr;
+        }
+
+    private:
+        BasicRcu& domain_;
+        CpuId cpu_;
+        bool held_;
+    };
 
     // This CPU passed a quiescent state (outside every read-side section).
     void report_quiescent()
     {
-        auto& cpu = rcu_cpus_[Platform::cpu()];
+        auto& cpu = state.local();
         if (cpu.nesting.load(std::memory_order_relaxed) != 0)
         {
             return;
@@ -63,7 +140,11 @@ public:
     // Around an idle wait: an extended quiescent state.
     void enter_idle()
     {
-        auto& cpu = rcu_cpus_[Platform::cpu()];
+        if (!state.outside(RcuCheck::transition, "enter_idle"))
+        {
+            return;
+        }
+        auto& cpu = state.local();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         cpu.idle.store(1, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -71,19 +152,24 @@ public:
 
     void leave_idle()
     {
-        auto& cpu = rcu_cpus_[Platform::cpu()];
+        auto& cpu = state.local();
         cpu.idle.store(0, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         cpu.passes.fetch_add(1, std::memory_order_release);
     }
 
     // Queues `head` to run function(head) after the next full grace period.
-    void call_rcu(RcuHead& head, void (*function)(RcuHead*), u8 owner)
+    void call_rcu(RcuHead& head, void (*function)(RcuHead*), u8 owner = 0xff)
     {
+        RcuGuard guard(rcu_lock_);
+        if (!function || head.target != 0)
+        {
+            state.violation(RcuCheck::retire, "call_rcu");
+            return;
+        }
         head.function = function;
         head.owner = owner;
         head.next = nullptr;
-        RcuGuard guard(rcu_lock_);
         head.target = request_locked();
         ++rcu_callbacks_queued_;
         if (rcu_tail_ != nullptr)
@@ -207,11 +293,18 @@ public:
                     rcu_ready_tail_ = nullptr;
                 }
                 head->next = nullptr;
+                head->target = 0;
                 executing_ = true;
                 executing_owner_ = head->owner;
             }
             // The callback can requeue or free its head.
+#if defined(OK_LOCK_DEBUG)
+            state.local().callback = true;
+#endif
             invoke(head->function, head);
+#if defined(OK_LOCK_DEBUG)
+            state.local().callback = false;
+#endif
             {
                 RcuGuard guard(rcu_lock_);
                 executing_ = false;
@@ -224,6 +317,19 @@ public:
 
 private:
     using RcuGuard = typename FineLock<LockRank::module_rcu>::Guard;
+
+#if defined(OK_LOCK_DEBUG)
+    bool reader_context(const RcuCpu& cpu, const char* site)
+    {
+        if (cpu.callback || cpu.idle.load(std::memory_order_relaxed) != 0
+            || (cpu_mode(Platform::cpu()) & cpu_mode_top_half) != 0)
+        {
+            state.violation(RcuCheck::context, site);
+            return false;
+        }
+        return true;
+    }
+#endif
 
     // The grace period that starts after now: its number.
     u64 request_locked()
@@ -243,9 +349,9 @@ private:
         const u32 online = Platform::online_mask();
         for (usize cpu = 0; cpu < smp::max_cpus; ++cpu)
         {
-            rcu_snapshot_[cpu] = rcu_cpus_[cpu].passes.load(std::memory_order_acquire);
+            rcu_snapshot_[cpu] = state.cpus[cpu].passes.load(std::memory_order_acquire);
             rcu_snapshot_idle_[cpu] =
-                (online & (u32{1} << cpu)) == 0 || rcu_cpus_[cpu].idle.load(std::memory_order_relaxed) != 0;
+                (online & (u32{1} << cpu)) == 0 || state.cpus[cpu].idle.load(std::memory_order_relaxed) != 0;
         }
     }
 
@@ -259,11 +365,11 @@ private:
             {
                 continue;
             }
-            if (rcu_cpus_[cpu].idle.load(std::memory_order_relaxed) != 0)
+            if (state.cpus[cpu].idle.load(std::memory_order_relaxed) != 0)
             {
                 continue;
             }
-            if (rcu_cpus_[cpu].passes.load(std::memory_order_acquire) == rcu_snapshot_[cpu])
+            if (state.cpus[cpu].passes.load(std::memory_order_acquire) == rcu_snapshot_[cpu])
             {
                 return false;
             }
@@ -274,7 +380,6 @@ private:
     mutable FineLock<LockRank::module_rcu> rcu_lock_{};
     bool executing_{false};
     u8 executing_owner_{0xff};
-    mutable std::array<RcuCpu, smp::max_cpus> rcu_cpus_{};
     std::array<usize, smp::max_cpus> rcu_snapshot_{};
     std::array<bool, smp::max_cpus> rcu_snapshot_idle_{};
     bool rcu_active_{false};
@@ -288,17 +393,22 @@ private:
     RcuHead* rcu_ready_tail_{nullptr};
 };
 
-struct RcuPlatform
-{
-    static CpuId cpu()
-    {
-        return current_cpu();
-    }
+OK_KERNEL_STATE BasicRcu<RcuPlatform> rcu OK_KERNEL_STATE_INIT({rcu_state});
 
-    static u32 online_mask();
+class RcuReadGuard final : public BasicRcu<RcuPlatform>::ReadGuard
+{
+public:
+    explicit RcuReadGuard(const char* site = __builtin_FUNCTION())
+        : ReadGuard(rcu, site)
+    {
+    }
 };
 
-OK_KERNEL_STATE BasicRcu<RcuPlatform> rcu OK_KERNEL_STATE_INIT({});
+template <typename T>
+inline void rcu_publish(std::atomic<T*>& pointer, std::type_identity_t<T*> replacement)
+{
+    pointer.store(replacement, std::memory_order_release);
+}
 
 // The task service supplies cooperative waits for the production domain.
 Status synchronize_rcu();

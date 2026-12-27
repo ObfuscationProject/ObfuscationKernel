@@ -425,6 +425,10 @@ public:
     // code; the caller then frees the task (release).
     Result<int> stop(KernelTask& task)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait inside an RCU read-side section");
+        }
         if (&task == current_task())
         {
             return Status::invalid_argument("a task cannot stop itself");
@@ -492,6 +496,10 @@ public:
     // Whether the caller may block or drive a wait.
     [[nodiscard]] bool may_wait() const
     {
+        if (rcu_.state.reading())
+        {
+            return false;
+        }
         if (Platform::cpu() != task_cpu)
         {
             return true;
@@ -503,7 +511,7 @@ public:
     void yield()
     {
         auto* task = current_task();
-        if (rcu_.reading())
+        if (!rcu_.state.outside(smp::RcuCheck::transition, "kernel task yield"))
         {
             read_side_blocks_.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -530,6 +538,10 @@ public:
     // switches), grace periods and RCU callbacks. True when it did work.
     bool run_pending(usize budget = 64)
     {
+        if (!rcu_.state.outside(smp::RcuCheck::transition, "run kernel tasks"))
+        {
+            return false;
+        }
         if (Platform::cpu() != task_cpu || current_ != nullptr || atomic_depth_ != 0)
         {
             return false;
@@ -585,6 +597,10 @@ public:
     // (module-services.md).
     Status wait(TaskWaitQueue& queue, WaitCondition condition, void* data, WaitMode mode, u64 timeout_ns)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait inside an RCU read-side section");
+        }
         if (condition == nullptr)
         {
             return Status::invalid_argument("wait needs a condition");
@@ -594,11 +610,6 @@ public:
         if (task == nullptr)
         {
             return wait_outside_task(condition, data, mode, deadline);
-        }
-        if (rcu_.reading())
-        {
-            read_side_blocks_.fetch_add(1, std::memory_order_relaxed);
-            return Status::denied("a task may not block inside an RCU read-side section");
         }
         for (;;)
         {
@@ -733,6 +744,10 @@ public:
 
     Status lock(KernelMutex& mutex, WaitMode mode)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait inside an RCU read-side section");
+        }
         if (try_lock(mutex))
         {
             return Status::success();
@@ -819,6 +834,10 @@ public:
     // itself.
     Result<bool> cancel_timer_sync(KernelTimer& timer)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait inside an RCU read-side section");
+        }
         const bool cancelled = cancel_timer(timer);
         while (running_timer_.load(std::memory_order_acquire) == &timer)
         {
@@ -846,6 +865,10 @@ public:
     // Sleeps `ns` nanoseconds at least.
     Status sleep(u64 ns)
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait inside an RCU read-side section");
+        }
         TaskWaitQueue none{};
         auto status = wait(none, [](void*) { return false; }, nullptr, WaitMode::uninterruptible, ns);
         return status.code() == StatusCode::would_block ? Status::success() : status;
@@ -1209,6 +1232,10 @@ public:
     // Waits for a full grace period.
     Status synchronize_rcu()
     {
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait inside an RCU read-side section");
+        }
         const u64 target = rcu_.request_period();
 
         struct Period
@@ -1235,6 +1262,15 @@ public:
     // Waits until every callback queued before the call has run.
     Status rcu_barrier()
     {
+        if (Platform::cpu() == task_cpu && atomic_depth_ != 0)
+        {
+            rcu_.state.violation(smp::RcuCheck::barrier, "rcu_barrier from callback");
+            return Status::denied("cannot wait for callbacks in atomic context");
+        }
+        if (!wait_allowed(__func__))
+        {
+            return Status::denied("cannot wait inside an RCU read-side section");
+        }
         const u64 target = rcu_.barrier_target();
 
         struct Barrier
@@ -1267,6 +1303,16 @@ public:
     }
 
 private:
+    bool wait_allowed(const char* site)
+    {
+        if (rcu_.state.outside(smp::RcuCheck::block, site))
+        {
+            return true;
+        }
+        read_side_blocks_.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
     using TaskGuard = typename smp::FineLock<smp::LockRank::module_tasks>::Guard;
     using TimerGuard = typename smp::FineLock<smp::LockRank::module_timers>::Guard;
 
@@ -1443,6 +1489,7 @@ private:
 
     void switch_out(KernelTask& task)
     {
+        rcu_.state.outside(smp::RcuCheck::transition, "switch out kernel task");
         ++task.switches;
         Switch::switch_to(task.context, runner_);
     }
@@ -1497,11 +1544,6 @@ private:
         if (task_cpu_here && atomic_depth_ != 0)
         {
             return Status::denied("cannot wait in atomic context");
-        }
-        if (rcu_.reading())
-        {
-            read_side_blocks_.fetch_add(1, std::memory_order_relaxed);
-            return Status::denied("cannot wait inside an RCU read-side section");
         }
         for (;;)
         {
@@ -1574,7 +1616,13 @@ private:
                 running_timer_.store(timer, std::memory_order_release);
             }
             ++atomic_depth_;
+#if defined(OK_LOCK_DEBUG)
+            rcu_.state.local().callback = true;
+#endif
             timer->callback(timer);
+#if defined(OK_LOCK_DEBUG)
+            rcu_.state.local().callback = false;
+#endif
             --atomic_depth_;
             {
                 TimerGuard guard(timers_lock_);

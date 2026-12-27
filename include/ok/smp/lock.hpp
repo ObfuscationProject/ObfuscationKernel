@@ -3,6 +3,7 @@
 #include "ok/arch/arch.hpp"
 #include "ok/core/kernel_state.hpp"
 #include "ok/smp/cpu.hpp"
+#include "ok/smp/rcu_state.hpp"
 #include "ok/smp/smp.hpp"
 
 #include <array>
@@ -44,7 +45,7 @@ enum class LockRank : u8
     module_files = 45,        // Leaf: native modules' character regions, device nodes and files.
     task_table = 46,
     device = 48,     // A driver's rings; the lowest rank a bottom half takes.
-    module_rcu = 49, // Native modules' RCU grace-period state (ok/sched/kernel_tasks.hpp).
+    module_rcu = 49, // Shared RCU grace-period state (ok/smp/rcu.hpp).
     wait_hash = 50,
     module_workqueue = 51, // A native module work queue's items and workers.
     task = 52,
@@ -733,8 +734,9 @@ inline void lock_debug_released(const void* lock, LockRank rank, CpuId cpu) noex
 // I1 and I2: no class B acquisition, device wait, user copy, quiesce or wait
 // for another CPU while this CPU holds a class A lock. Counted as
 // class_asserts where OK_LOCK_DEBUG records holds; false on a violation.
-inline bool check_class_wait([[maybe_unused]] const char* site) noexcept
+inline bool check_class_wait(const char* site) noexcept
 {
+    const bool outside = rcu_check(RcuCheck::block, site);
 #if defined(OK_LOCK_DEBUG)
     if (detail::lock_debug_holds_spin(current_cpu()))
     {
@@ -742,7 +744,7 @@ inline bool check_class_wait([[maybe_unused]] const char* site) noexcept
         return false;
     }
 #endif
-    return true;
+    return outside;
 }
 
 // For a gate that is not a RankedSpinLock (an owner word kept under an
@@ -877,6 +879,15 @@ private:
 
     bool acquire([[maybe_unused]] LockRank recorded) noexcept
     {
+        if constexpr (lock_class(Rank) == LockClass::serving)
+        {
+            rcu_check(
+                RcuCheck::block,
+                Rank == LockRank::ofd_position ? "description position lock"
+                : Rank == LockRank::big_kernel ? "big kernel lock"
+                                               : "serving lock"
+            );
+        }
         const auto cpu = current_cpu();
 #if defined(OK_LOCK_DEBUG)
         if (!detail::lock_debug_may_wait(

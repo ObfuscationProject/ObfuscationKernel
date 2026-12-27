@@ -54,6 +54,10 @@ public:
 
     [[nodiscard]] Status enter() noexcept
     {
+        if (!rcu_check(RcuCheck::block, "gate enter"))
+        {
+            return Status::denied("cannot enter a serving gate in an RCU reader");
+        }
         const auto cpu = current_cpu();
         if (owner_.load(std::memory_order_relaxed) == detail::gate_owner(cpu))
         {
@@ -185,6 +189,10 @@ public:
 
     [[nodiscard]] Status enter_shared() noexcept
     {
+        if (!rcu_check(RcuCheck::block, "gate enter_shared"))
+        {
+            return Status::denied("cannot enter a serving gate in an RCU reader");
+        }
         const auto cpu = current_cpu();
         if (owned_by(cpu))
         {
@@ -229,6 +237,10 @@ public:
 
     [[nodiscard]] Status enter_exclusive() noexcept
     {
+        if (!rcu_check(RcuCheck::block, "gate enter_exclusive"))
+        {
+            return Status::denied("cannot enter a serving gate in an RCU reader");
+        }
         const auto cpu = current_cpu();
         if (owned_by(cpu))
         {

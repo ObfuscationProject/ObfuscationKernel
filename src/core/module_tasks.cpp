@@ -711,6 +711,7 @@ void native_module_call_rcu(const NativeModuleContext& context, RcuHead& head, v
     auto slot = slot_of(context);
     if (!slot || function == nullptr)
     {
+        smp::rcu_state.violation(smp::RcuCheck::retire, "native_module_call_rcu");
         return;
     }
     smp::rcu.call_rcu(head, function, static_cast<u8>(slot.value()));
