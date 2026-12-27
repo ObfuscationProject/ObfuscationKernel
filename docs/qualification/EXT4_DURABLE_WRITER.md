@@ -276,8 +276,12 @@ Kept separate; none of them is physical power loss on hardware.
   - Two steady batches of 32 aligned 4 KiB appends in one initialized group
     with inline extents each issue 9 reads, 43 writes and 3 flushes. The
     recorder checks each data address and injects an ordered write failure
-    in a separate transaction to check quarantine. After sync, 32 one-byte
-    appends within a cached block issue 4 reads, 7 writes and 4 flushes.
+    in a separate transaction to check quarantine. After sync, the first
+    one-byte append reads the inode table at most twice. The size lookup
+    fills the clean cache for the write, and saving the inode can reread
+    the table. The next 30 appends use staged metadata and the cached
+    page. The 32nd commits, reading both superblocks. The batch issues
+    seven writes and four flushes.
   - A captured batch of 32 fresh 4 KiB pages has 35 waits and 38 submitted
     operations. Its trace and image match synchronous execution. A separate
     one-page batch injects errors at every device operation.

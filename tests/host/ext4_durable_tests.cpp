@@ -1132,7 +1132,7 @@ void verify(fs::Ext4FileSystem& filesystem, u32 block_size)
 
 void append_batch(const char* path)
 {
-    RecordingDevice disk(load(path), true);
+    DelayedDisk disk(load(path), true);
     fs::Ext4FileSystem filesystem;
     CHECK_OK(filesystem.mount(disk, options(true)));
     auto file = make(*filesystem.root(), "append");
@@ -1209,11 +1209,24 @@ void append_batch(const char* path)
     CHECK(sector_of_last_append() == start + block / 512);
     write_all(*stream.node, 2 * block, "x");
     CHECK_OK(filesystem.sync());
+    disk.trace.clear();
+    const auto first = disk.log().size();
     const auto reads = disk.reads(), writes = disk.writes(), flushes = disk.flushes();
+    usize table_reads{};
     for (usize i = 0; i < 32; ++i)
     {
         auto result = stream->append(bytes("y"));
         CHECK(result && result.value() == 2 * block + 1 + i);
+        if (!i)
+        {
+            // The size lookup supplies write_active's inode. Saving it can reread the table.
+            table_reads = disk.reads() - reads;
+            CHECK(table_reads <= 2);
+        }
+        if (i < 31)
+        {
+            CHECK(disk.trace.size() == table_reads); // Staged inode and cached data until commit.
+        }
     }
     std::printf(
         "append 32 bytes: %zu reads, %zu writes, %zu flushes\n",
@@ -1221,9 +1234,17 @@ void append_batch(const char* path)
         disk.writes() - writes,
         disk.flushes() - flushes
     );
-    CHECK(disk.reads() - reads == 4); // The clean metadata cache saves one.
     CHECK(disk.writes() - writes == 7);
     CHECK(disk.flushes() - flushes == 4);
+    // The home writes end with the inode table, the overwritten page and a flush.
+    const auto table = disk.log()[disk.log().size() - 3].sector;
+    CHECK(std::all_of(disk.trace.begin(), disk.trace.begin() + table_reads, [=](u64 op) { return op == table; }));
+    // Commit reads the journal superblock and the primary superblock's recovery marker.
+    const auto journal = disk.log()[first].sector;
+    constexpr u64 primary = 1024 / 512;
+    CHECK(disk.reads() - reads == table_reads + 2);
+    CHECK(std::count(disk.trace.begin(), disk.trace.end(), journal) == 1);
+    CHECK(std::count(disk.trace.begin(), disk.trace.end(), primary) == 1);
     save(path, disk.image());
 }
 
