@@ -1726,7 +1726,8 @@ Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
         return io_status(corrupt());
     }
     const auto group = (ino - 1) / inodes_per_group_;
-    Block buffer{};
+    Block buffer;
+    Inode out{};
     const auto table = group_layout_[group].table;
     const auto offset = ((ino - 1) % inodes_per_group_) * inode_size_;
     const auto block = table + offset / block_size_;
@@ -1747,16 +1748,13 @@ Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
                     return Status::io_error("ext4 inode checksum mismatch");
                 }
                 return {};
-            }
+            },
+            within,
+            {out.data(), inode_size_}
         );
         !status)
     {
         return status;
-    }
-    Inode out{};
-    for (usize i = 0; i < inode_size_; ++i)
-    {
-        out[i] = buffer[offset % block_size_ + i];
     }
     if (r32(out.data() + 108))
     {

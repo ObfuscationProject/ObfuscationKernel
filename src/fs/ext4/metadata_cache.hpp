@@ -80,13 +80,35 @@ public:
     }
 
     template <class Load, class Verify>
-    Status read(Key key, u32 mask, std::span<std::byte> bytes, bool bypass, Load load, Verify verify)
+    Status read(
+        Key key,
+        u32 mask,
+        std::span<std::byte> bytes,
+        bool bypass,
+        Load load,
+        Verify verify,
+        usize offset = 0,
+        std::span<std::byte> record = {}
+    )
     {
         OK_PATH_COUNT(metadata);
+        if (offset > bytes.size() || record.size() > bytes.size() - offset)
+        {
+            return Status::invalid_argument("ext4 record outside metadata block");
+        }
+        const auto checked = [&]() -> Status
+        {
+            auto status = verify();
+            if (status && !record.empty())
+            {
+                __builtin_memcpy(record.data(), bytes.data() + offset, record.size());
+            }
+            return status;
+        };
         if (bypass || !capacity_)
         {
             auto status = load();
-            return status ? verify() : status;
+            return status ? checked() : status;
         }
         if (auto* index = tags(pages_))
         {
@@ -104,11 +126,18 @@ public:
                     break;
                 }
                 OK_PATH_COUNT(hits);
-                __builtin_memcpy(bytes.data(), reinterpret_cast<const void*>(page.value().address), bytes.size());
-                if (!(tag.checked & mask))
+                const auto* data = reinterpret_cast<const std::byte*>(page.value().address);
+                // A verified inode needs only its own record. A new mask still
+                // follows the full block verification path.
+                const bool verified = tag.checked & mask;
+                auto output = verified && !record.empty() ? record : bytes;
+#ifdef OK_HOST_PATH_METRICS
+                path_metrics.cache_bytes += output.size();
+#endif
+                __builtin_memcpy(output.data(), data + (verified && !record.empty() ? offset : 0), output.size());
+                if (!verified)
                 {
-                    // Each inode in a table block has its own checksum.
-                    if (auto status = verify(); !status)
+                    if (auto status = checked(); !status)
                     {
                         static_cast<void>(pages_.clear());
                         return status;
@@ -122,7 +151,7 @@ public:
         {
             return status;
         }
-        if (auto status = verify(); !status)
+        if (auto status = checked(); !status)
         {
             forget(pages_, key.block);
             return status;

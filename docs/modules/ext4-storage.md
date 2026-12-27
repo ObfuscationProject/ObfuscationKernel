@@ -43,7 +43,9 @@ An allocation miss can always use the caller's uncached buffer.
 The cache covers inode table reads, directory lookup and enumeration
 (including htree blocks), owner-checked extent mapping and the durable
 allocator's inode and block bitmaps. Admission follows validation. A table
-block tracks verified inode records separately. Directory and extent tags
+block tracks verified inode records separately. A verified hit copies just
+the requested record. An unchecked record still takes the full block
+verification path, even if a neighbour has passed its checksum. Directory and extent tags
 include the inode and generation, and directory tags distinguish index
 and root formats. Bitmap checks use the descriptor checksum fields, except
 for a bitmap just synthesized from an uninitialized group. Regular data,

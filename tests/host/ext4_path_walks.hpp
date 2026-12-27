@@ -383,6 +383,17 @@ void path_walks(const Bytes& image, bool mounted)
         auto deep = count();
         CHECK(!fs::path_metrics.detached_slots);
         CHECK(fs::path_metrics.node_locks == 6 && fs::path_metrics.directory_searches == 6);
+        if (round)
+        {
+            const auto& open = fs::path_metrics;
+            CHECK(open.hits == 25 && !open.crc_bytes && open.cache_bytes == 19 * 256 + 6 * 4096);
+            std::printf(
+                "ext4 open depth=6 hits=%u copied=%u detached=%u\n",
+                open.hits,
+                open.cache_bytes,
+                open.detached_slots
+            );
+        }
         disk.arm();
         start_reads(service);
         auto start = count();
