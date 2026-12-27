@@ -1178,10 +1178,13 @@ bool Ext4Node::concurrent_io() const
     return true;
 }
 
-Status Ext4FileSystem::validate_times(const Inode& record) const
+Status Ext4FileSystem::validate_times(const Inode& record, FileAttributes* times) const
 {
-    FileAttributes attributes;
-    return io_status(decode_ext4_times(std::span<const std::byte>{record}.first(inode_size_), attributes));
+    OK_PATH_COUNT(time_decodes);
+    FileAttributes discarded;
+    return io_status(
+        decode_ext4_times(std::span<const std::byte>{record}.first(inode_size_), times ? *times : discarded)
+    );
 }
 
 Status Ext4FileSystem::apply_event(const TimestampEvent& event, Inode& record, Ext4TimestampFields fields) const
@@ -1715,7 +1718,7 @@ Status Ext4FileSystem::write_block(u32 block, const Block& data)
     return status;
 }
 
-Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
+Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino, FileAttributes* times) const
 {
     if (maintained() && failed_)
     {
@@ -1762,7 +1765,7 @@ Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
     }
     if (maintained())
     {
-        if (auto status = validate_times(out); !status)
+        if (auto status = validate_times(out, times); !status)
         {
             return status;
         }
@@ -3241,12 +3244,19 @@ Result<Metadata> Ext4Node::query_metadata_active() const
     {
         return Status::not_found("ext4 node was removed");
     }
-    auto data = fs_->inode(ino_);
+    FileAttributes times;
+    auto data = fs_->inode(ino_, &times);
     if (!data)
     {
         return data.status();
     }
     auto metadata = fs_->metadata(data.value());
+    if (fs_->maintained())
+    {
+        metadata.attributes = times;
+        metadata.attributes.access.source = metadata.attributes.modification.source =
+            metadata.attributes.change.source = TimestampSource::maintained_ext4;
+    }
     metadata.attributes.inode = ino_;
     metadata.attributes.mark(Attribute::inode);
     auto allocation = ext4_allocated_blocks512(
@@ -3264,21 +3274,12 @@ Result<Metadata> Ext4Node::query_metadata_active() const
     {
         return fs_->io_status(allocation.status());
     }
-    if (!fs_->writable_ || fs_->maintained())
+    if (!fs_->writable_)
     {
-        if (auto status = decode_ext4_times(
-                std::span<const std::byte>{data.value()}.first(fs_->inode_size_),
-                metadata.attributes
-            );
-            !status)
+        if (auto status = fs_->validate_times(data.value(), &metadata.attributes); !status)
         {
-            return fs_->io_status(status);
+            return status;
         }
-    }
-    if (fs_->maintained())
-    {
-        metadata.attributes.access.source = metadata.attributes.modification.source =
-            metadata.attributes.change.source = TimestampSource::maintained_ext4;
     }
     return metadata;
 }
@@ -5519,7 +5520,8 @@ Result<DirectoryListing> Ext4Node::list_active(DirectoryReadIntent intent, usize
                         full = true;
                         return false;
                     }
-                    auto child_inode = fs_->inode(number);
+                    FileAttributes times;
+                    auto child_inode = fs_->inode(number, &times);
                     if (!child_inode)
                     {
                         failure = child_inode.status();
@@ -5532,22 +5534,14 @@ Result<DirectoryListing> Ext4Node::list_active(DirectoryReadIntent intent, usize
                         return false;
                     }
                     target.metadata = fs_->metadata(child_inode.value());
-                    target.metadata.attributes.inode = number;
-                    target.metadata.attributes.mark(Attribute::inode);
                     if (fs_->maintained())
                     {
-                        if (auto status = decode_ext4_times(
-                                std::span<const std::byte>{child_inode.value()}.first(fs_->inode_size_),
-                                target.metadata.attributes
-                            );
-                            !status)
-                        {
-                            failure = fs_->io_status(status);
-                            return false;
-                        }
+                        target.metadata.attributes = times;
                         target.metadata.attributes.access.source = target.metadata.attributes.modification.source =
                             target.metadata.attributes.change.source = TimestampSource::maintained_ext4;
                     }
+                    target.metadata.attributes.inode = number;
+                    target.metadata.attributes.mark(Attribute::inode);
                     return true;
                 }
             ))

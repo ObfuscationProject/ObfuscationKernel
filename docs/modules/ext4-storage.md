@@ -29,6 +29,9 @@ the drain when it finishes.
 
 ## Clean metadata cache
 
+Maintained mounts decode timestamps while validating the inode. Metadata
+queries and directory listings reuse those values for the same record.
+
 A writable durable mount with a working 4 KiB page allocator uses the
 permanent root directory's otherwise unused `FilePageCache`. Page zero holds
 tags. Each other page holds one clean 1, 2 or 4 KiB filesystem block. The

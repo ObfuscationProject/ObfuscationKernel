@@ -539,7 +539,7 @@ private:
         return timestamps_ == Ext4TimestampPolicy::maintained;
     }
 
-    Status validate_times(const Inode& record) const;
+    Status validate_times(const Inode& record, FileAttributes* times = nullptr) const;
     Status prepare_event(TimestampEvent& event, std::span<const TimestampTarget> targets);
     Status apply_event(const TimestampEvent& event, Inode& record, Ext4TimestampFields fields) const;
     Status apply_mode(u32 ino, Inode& record, u32 mode);
@@ -574,7 +574,7 @@ private:
     Status write_block(u32 block, const Block& data);
     // File contents: always written to the home block (ordered data).
     Status write_data_block(u32 block, const Block& data);
-    Result<Inode> inode(u32 ino) const;
+    Result<Inode> inode(u32 ino, FileAttributes* times = nullptr) const;
     Status save_inode(u32 ino, const Inode& data);
     // A nonzero owner verifies extent block checksums with its inode seed.
     Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0) const;

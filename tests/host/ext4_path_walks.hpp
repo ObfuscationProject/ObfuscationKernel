@@ -192,6 +192,18 @@ void cache_contract(Disk& disk, fs::Ext4FileSystem& volume, memory::MemoryManage
 
 void path_walks(const Bytes& image, bool mounted)
 {
+    if (mounted)
+    {
+        testing::ext4_clock::set({{1700000111, 123456789}, {0, 1}, 1, time::RealtimeOrigin::administrator_software});
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(disk, {true, fs::Ext4TimestampPolicy::maintained}));
+        fs::path_metrics = {};
+        auto metadata = volume->root()->query_metadata();
+        CHECK(metadata && metadata.value().attributes.access.source == fs::TimestampSource::maintained_ext4);
+        CHECK(fs::path_metrics.time_decodes == 1);
+        testing::ext4_clock::reset();
+    }
     alignas(4096) static std::array<std::byte, 64 * 1024 * 1024> ram;
     memory::MemoryManager manager;
     memory::PhysicalMemoryMap map;
