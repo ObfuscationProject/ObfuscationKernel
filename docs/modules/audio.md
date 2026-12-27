@@ -44,6 +44,10 @@ Use `interrupt::DeviceIrq<interrupt::DeviceWait::audio>` with
 Audio serializes control with its own gate. No block request gate is
 needed. Mask the function's interrupt source and verify before removal.
 Keep an acknowledgement path pinned if masking and reset both fail.
+Return `Status::busy()` from reset for deferred IRQ synchronization.
+After loss the service retries only this result, once at committed
+shutdown after CPU parking and IRQ retirement. A second failure prevents
+a clean seal. Even successful retirement leaves the output lost and pinned.
 Use `ok/arch/pci_config.hpp` for serialized configuration access.
 
 The single output accepts 48,000 frames/s, stereo interleaved left then right,

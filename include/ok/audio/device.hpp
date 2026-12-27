@@ -81,6 +81,7 @@ public:
     // Flag unresolved periods and late XRUN. Fence old events before the next configure.
     virtual Status stop(bool discard) = 0;
     // Keep DMA charged and listed for shutdown until reset is acknowledged.
+    // Return busy for deferred IRQ retirement so shutdown can retry once.
     virtual Status reset() = 0;
 
 protected:

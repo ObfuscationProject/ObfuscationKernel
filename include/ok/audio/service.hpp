@@ -369,10 +369,17 @@ public:
         admitted_ = false;
         if (state_ == State::lost)
         {
+            // Committed shutdown has parked peers and retired IRQ delivery.
+            if (retry_reset_)
+            {
+                retry_reset_ = false;
+                quiesced_ = device_->reset().ok();
+            }
             return quiesced_ ? Status::success() : Status::io_error();
         }
         if (owner_.file && !release(owner_))
         {
+            retry_reset_ = false;
             return Status::io_error();
         }
         if (device_ && !device_->reset())
@@ -545,7 +552,9 @@ private:
         forget();
         transition(State::lost);
         // The attachment stays pinned even if reset cannot establish quiescence.
-        quiesced_ = device_->reset().ok();
+        const auto result = device_->reset();
+        quiesced_ = result.ok();
+        retry_reset_ = result.code() == StatusCode::busy;
         return Status::io_error();
     }
 
@@ -556,7 +565,7 @@ private:
     Progress progress_{};
     u64 generation_{}, session_{}, epoch_{}, serial_{}, serial_base_{}, changes_{};
     u64 accounted_{};
-    bool admitted_{}, blocked_{}, quiesced_{};
+    bool admitted_{}, blocked_{}, quiesced_{}, retry_reset_{};
     std::array<Token, periods> slots_{};
     u32 queued_{};
 };

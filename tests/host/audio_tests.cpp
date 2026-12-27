@@ -345,6 +345,19 @@ void idle_loss()
 
 void failures()
 {
+    for (bool stuck : {false, true})
+    {
+        Fixture f;
+        f.run();
+        f.device.busy_reset = true;
+        assert(f.device.post({f.device.tokens[0], 0, Outcome::lost}));
+        assert(!f.s.service() && f.device.resets == 1 && !f.s.present());
+        f.device.busy_reset = stuck;
+        assert(f.s.shutdown().ok() == !stuck && f.device.resets == 2);
+        f.device.busy_reset = false;
+        assert(f.s.shutdown().ok() == !stuck && f.device.resets == 2);
+        assert(f.s.state() == State::lost && !f.s.admitted() && !f.s.offer(&f, 7, 1));
+    }
     for (unsigned i = 0; i < 8; ++i)
     {
         Fixture f;

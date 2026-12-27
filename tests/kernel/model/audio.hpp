@@ -146,6 +146,10 @@ public:
     Status reset() override
     {
         ++resets;
+        if (busy_reset)
+        {
+            return Status::busy();
+        }
         if (fail_reset)
         {
             return Status::io_error();
@@ -167,7 +171,7 @@ public:
     Format format{playback_format};
     bool configured{}, running{}, blocked{}, lost{}, last_discard{}, oversize{};
     bool xrun_on_stop{}, consume_on_stop{}, consume_on_submit{}, uncertain_on_stop{};
-    bool fail_configure{}, fail_start{}, fail_submit{}, fail_stop{}, fail_reset{};
+    bool fail_configure{}, fail_start{}, fail_submit{}, fail_stop{}, fail_reset{}, busy_reset{};
     u32 head{}, depth{}, held{}, pending{}, stops{}, resets{}, flags{};
     u64 timestamp{}, submitted{}, completed{};
     std::array<Token, periods> tokens{};
