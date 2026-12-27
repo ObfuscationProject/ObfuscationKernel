@@ -1061,7 +1061,8 @@ Result<u32> attach_module_scanout(std::string_view device);
 Result<u32> attach_module_input(std::string_view device);
 
 // After a lease ended: let the kernel rescue console show its own image again
-// on the displays the lease holder used (ok_platform_display_reclaim).
+// on the displays the lease holder used (ok_platform_display_reclaim). What
+// did not finish stays recorded for settle_rescue_console (device.hpp).
 void reclaim_rescue_console();
 
 } // namespace ok::display

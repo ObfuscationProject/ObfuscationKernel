@@ -17,7 +17,7 @@ own display and keyboard paths remain only as the text rescue console.
 | Module device attachment | `src/core/display_attach.cpp` (`attach_module_scanout`, `attach_module_input`) |
 | Device nodes | `include/ok/fs/display_node.hpp`, `src/fs/devfs.cpp` |
 | System calls | `src/user/runtime/display.cpp` (native personality) |
-| Rescue console reclaim | `ok_platform_display_reclaim` in the fw_cfg platforms, `RamFbConsole::reclaim` |
+| Rescue console reclaim | `ok_platform_display_reclaim` and `ok_platform_display_settle` in the fw_cfg platforms, `RamFbConsole`, `FwCfgWrite` |
 
 ## Device attachment
 
@@ -178,7 +178,12 @@ keyboard paths (PS/2 on the PC, the first Virtio keyboard and mouse of the
 Arm, RISC-V and LoongArch virt boards). A display module that shares the
 rescue console's device, ramfb, points the firmware at its own framebuffer
 on `activate`; when the lease ends `ok_platform_display_reclaim` points it
-back. Driver modules take only devices nobody has claimed (a Virtio device
+back. The platform remembers a firmware transfer that did not finish
+(`FwCfgWrite`) and never reuses its descriptor before the device returned it.
+`settle_rescue_console(false)` looks at it, `settle_rescue_console(true)` waits
+for a bounded time and repeats a failed reclaim. A shutdown's PREPARE refuses
+an unfinished transfer (EBUSY), and after COMMIT the producers do not count as
+stopped while the device owns it. Display modules import the same call. Driver modules take only devices nobody has claimed (a Virtio device
 whose status is nonzero belongs to the kernel rescue console).
 
 ## Evidence

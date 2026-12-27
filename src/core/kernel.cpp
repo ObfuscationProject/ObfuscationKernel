@@ -9,6 +9,7 @@
 #include "ok/core/entry.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/core/native_shutdown.hpp"
+#include "ok/display/device.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/net/native_udp_sdk_profile.hpp"
@@ -2517,6 +2518,14 @@ Status Kernel::shutdown_preflight_producers(bool revalidating)
     {
         return status;
     }
+    if (!revalidating)
+    {
+        // Retirement itself waits for it (shutdown_stop_producers).
+        if (auto status = display::settle_rescue_console(false); !status)
+        {
+            return status;
+        }
+    }
     if (auto status = drivers_.shutdown_preflight(expected); !status)
     {
         return status;
@@ -2606,6 +2615,12 @@ Status Kernel::shutdown_stop_producers()
         }
     }
     if (auto status = native_module_loader().shutdown_stop(); !status)
+    {
+        return status;
+    }
+    // Every display module has stopped. A descriptor the device still owns is
+    // an unretired producer; a refused request left none.
+    if (auto status = display::settle_rescue_console(true); status.code() == StatusCode::busy)
     {
         return status;
     }

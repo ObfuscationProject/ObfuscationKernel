@@ -39,6 +39,22 @@ struct HostedModuleInventory
 
 namespace
 {
+// The platform's rescue scanout transfer: what the device leaves of it.
+struct RescueTransfer
+{
+    Status inspected{}, finished{};
+    usize inspections{}, waits{};
+} rescue_transfer;
+} // namespace
+
+extern "C" Status ok_platform_display_settle(bool finish)
+{
+    ++(finish ? rescue_transfer.waits : rescue_transfer.inspections);
+    return finish ? rescue_transfer.finished : rescue_transfer.inspected;
+}
+
+namespace
+{
 // A request owns its queue until completion. Only final preflight may inspect it.
 struct Request
 {
@@ -1343,6 +1359,20 @@ int main(int argc, char** argv)
     else if (mode == "udp-closed")
     {
         udp_closed(kernel);
+    }
+    else if (mode == "display-refused" || mode == "display-stuck")
+    {
+        // An unfinished transfer refuses PREPARE and, after COMMIT, the seal.
+        // A refused one left the device nothing.
+        rescue_transfer.inspected = Status::busy("hosted transfer");
+        CHECK(prepare(kernel) == -16 && commit(kernel) == -22 && !rescue_transfer.waits);
+        rescue_transfer.inspected = {};
+        const bool stuck = mode == "display-stuck";
+        rescue_transfer.finished = stuck ? Status::busy("hosted transfer") : Status::io_error("hosted refusal");
+        CHECK(prepare(kernel) == 1 && commit(kernel) == 0);
+        advance(kernel);
+        CHECK(rescue_transfer.waits == 1 && rescue_transfer.inspections == 2 && network.stops == 1);
+        CHECK(boundary_status.ok() != stuck && storage_seals == !stuck && boundary_action == SystemPowerAction::halt);
     }
     else if (mode == "udp-gate")
     {

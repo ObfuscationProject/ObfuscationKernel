@@ -3,12 +3,15 @@
 // src/core/display_attach.cpp.
 
 #include "ok/display/seat.hpp"
+#include "ok/smp/kernel_work.hpp"
 
 #include <atomic>
 
 // A platform whose rescue console scans out from kernel memory (ramfb) points
 // the display back at it; platforms without one leave this undefined.
-extern "C" void ok_platform_display_reclaim() __attribute__((weak));
+// The platform keeps what a reclaim could not finish; settle reports it.
+extern "C" ok::Status ok_platform_display_reclaim() __attribute__((weak));
+extern "C" ok::Status ok_platform_display_settle(bool finish) __attribute__((weak));
 
 extern "C" void ok_platform_ps2_handoff(bool lent, ok::display::Ps2Framing&) __attribute__((weak));
 
@@ -55,8 +58,14 @@ void reclaim_rescue_console()
 {
     if (seat_instance.take_reclaim() && ok_platform_display_reclaim != nullptr)
     {
-        ok_platform_display_reclaim();
+        static_cast<void>(ok_platform_display_reclaim());
     }
+}
+
+Status settle_rescue_console(bool finish)
+{
+    smp::check_bkl("display.settle_rescue_console");
+    return ok_platform_display_settle ? ok_platform_display_settle(finish) : Status{};
 }
 
 } // namespace ok::display

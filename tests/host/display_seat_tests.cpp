@@ -5,6 +5,7 @@
 // the device filesystem nodes that follow attachment. Hosted model with fake
 // devices and fake buffer pages; no syscall path, guest or hardware claim.
 #include "ok/display/seat.hpp"
+#include "ok/driver/qemu_virt/fw_cfg_write.hpp"
 #include "ok/fs/devfs.hpp"
 
 #include <cstdio>
@@ -27,6 +28,45 @@ static usize checks{};
 
 namespace
 {
+// A firmware device that keeps a descriptor until told otherwise.
+void rescue_transfer()
+{
+    using driver::qemu_virt::FwCfgWrite;
+    static FwCfgWrite item;
+    static const FwCfgWrite::Access* held{};
+    static usize submissions{};
+    static u32 answer{};
+    const auto finish = [](u32 control) { const_cast<FwCfgWrite::Access*>(held)->control = std::byteswap(control); };
+    const auto keep = [](const FwCfgWrite::Access* access)
+    {
+        held = access;
+        ++submissions;
+    };
+    const auto complete = [](const FwCfgWrite::Access* access)
+    {
+        ++submissions;
+        const_cast<FwCfgWrite::Access*>(access)->control = std::byteswap(answer);
+    };
+    item.describe(0x29, 0x1122334455667788, 28);
+    CHECK(item.inspect() && item.settle(keep) && !submissions); // Nothing is owed yet.
+    CHECK(item.restore(complete) && submissions == 1 && item.settle(complete) && submissions == 1);
+    // Out of time: the descriptor is neither reused nor forgotten.
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 2);
+    CHECK(held->control == std::byteswap(u32{0x290018}) && held->length == std::byteswap(u32{28}));
+    CHECK(held->address == std::byteswap(u64{0x1122334455667788}));
+    CHECK(item.inspect().code() == StatusCode::busy && item.settle(complete).code() == StatusCode::busy);
+    CHECK(item.restore(complete).code() == StatusCode::busy && submissions == 2);
+    // The late refusal ends the transfer. The picture is still owed.
+    finish(FwCfgWrite::error);
+    CHECK(item.inspect() && submissions == 2);
+    answer = FwCfgWrite::error;
+    CHECK(item.settle(complete).code() == StatusCode::io_error && submissions == 3 && item.inspect());
+    answer = 0;
+    CHECK(item.settle(complete) && submissions == 4 && item.settle(keep) && submissions == 4);
+    // Platforms without such a console owe nothing.
+    CHECK(display::settle_rescue_console(false) && display::settle_rescue_console(true));
+}
+
 constinit display::Seat constant_seat; // Kernel contract: no dynamic initializer.
 
 class FakeScanout final : public display::ScanoutDevice
@@ -695,6 +735,7 @@ extern "C" void ok_platform_ps2_handoff(bool lent, display::Ps2Framing& framing)
 int main()
 {
     CHECK(constant_seat.scanout_count() == 0 && constant_seat.generation() == 0);
+    rescue_transfer();
     CHECK(!display::rescue_input_lent());
     display::Ps2Framing framing{};
     static_assert(!std::is_invocable_v<decltype(display::lend_rescue_input), bool>);

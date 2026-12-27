@@ -203,4 +203,12 @@ private:
 void lend_rescue_input(bool lent, Ps2Framing& framing);
 [[nodiscard]] bool rescue_input_lent();
 
+// The platform's own transfer that gives a display back to the rescue console
+// (ok_platform_display_reclaim). Without `finish` it only looks: busy while
+// the device still owns the descriptor. With it the call waits for a bounded
+// time and repeats a reclaim that failed: busy when the device still owns the
+// descriptor, io_error when it refused. Success on platforms without one.
+// Under the kernel lock; `finish` only when no lease is left.
+[[nodiscard]] Status settle_rescue_console(bool finish);
+
 } // namespace ok::display

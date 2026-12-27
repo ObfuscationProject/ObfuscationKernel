@@ -260,6 +260,7 @@ namespace
 
     // Display and input drivers: borrowing the rescue console's keyboard controller.
     OK_MODULE_EXPORT(display::lend_rescue_input);
+    OK_MODULE_EXPORT(display::settle_rescue_console);
 
 #if defined(OK_ENABLE_TEST_POINTS)
     OK_MODULE_EXPORT(test::module_fixture_kernel_mix);
