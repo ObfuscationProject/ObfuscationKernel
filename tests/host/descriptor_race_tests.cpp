@@ -1598,8 +1598,52 @@ void shared_tcp_description()
     expect_clean_checks();
 }
 
+void descriptor_reservation_versus_pty()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto accepting = f.process(), terminal = f.process();
+    auto& scheduler = f.scheduler;
+    constexpr usize rounds = 256;
+    Barrier barrier{2};
+    std::thread publisher(
+        [&]
+        {
+            const smp::ScopedHostedCpu second{1};
+            for (usize round = 0; round < rounds; ++round)
+            {
+                barrier.arrive_and_wait();
+                auto pair = scheduler.prepare_pty_pair(terminal, 0);
+                CHECK(pair && pair.value().validate());
+                const auto fds = pair.value().descriptors();
+                pair.value().publish_checked();
+                for (const auto fd : fds)
+                {
+                    CHECK(scheduler.close_descriptor(f.resources(terminal), fd));
+                }
+            }
+        }
+    );
+    const auto& table = smp::lock_stat_cpus[0].acquired[static_cast<usize>(smp::LockStat::ofd_table)];
+    for (usize round = 0; round < rounds; ++round)
+    {
+        barrier.arrive_and_wait();
+        auto slot = scheduler.prepare_descriptor(accepting);
+        CHECK(slot);
+        const auto before = table.load();
+        CHECK(slot.value().validate());
+        CHECK(table.load() > before);
+        CHECK(slot.value().cancel());
+    }
+    publisher.join();
+    CHECK(scheduler.close_shutdown_admission());
+    CHECK(scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
 int main()
 {
+    descriptor_reservation_versus_pty();
     shared_tcp_description();
     detached_ticket_lifetime();
     connect_channels();

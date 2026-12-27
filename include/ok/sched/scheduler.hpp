@@ -2413,7 +2413,7 @@ private:
     friend class DescriptorReservation;
     friend class PreparedPtyPair;
     Result<u64> next_descriptor_token();
-    Status validate_descriptor_reservation(const DescriptorReservation& operation) const;
+    Status validate_descriptor_reservation(const DescriptorReservation& operation);
     Status cancel_descriptor_reservation(DescriptorReservation& operation);
     i32 publish_descriptor_reservation(
         DescriptorReservation& operation,

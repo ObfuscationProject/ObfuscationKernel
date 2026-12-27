@@ -116,7 +116,9 @@ Layers:
   `O_NONBLOCK` and `MSG_DONTWAIT` skip the wait. The vector limit is 64.
 - A blocking Linux accept or accept4 waits for a child. Only the winner
   takes it. Other waiters retry with their original deadlines. The flags
-  passed to accept4 apply to the child.
+  passed to accept4 apply to the child. Accept and PTY creation reserve
+  and validate slots under the files lock followed by the shared
+  description table lock. The latter protects the global reservation count.
 - `SO_RCVTIMEO` limits Linux TCP receives, accept and UDP recvfrom.
   `SO_SNDTIMEO` also limits TCP sends. Zero disables the deadline.
   With no progress, expiry gives EAGAIN and a caught signal gives EINTR.
