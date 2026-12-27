@@ -118,13 +118,11 @@ Ordinary program files without private input retain their usual lifetime.
 - **No log line** carries a title or an application id.
 
 Record sizes include the size word. Supply sizeof the zero-initialized
-record. The header lists complete shorter prefixes. Missing input fields
-are zero, partial fields and unknown short lengths fail with EINVAL.
-Extensions through 4,096 bytes must be all zero beyond the known end.
-A reply writes only the common prefix and retains the caller's size.
-GET_DESKTOPS accepts room for whole 40-byte entries after its 8-byte
-header and returns ENOSPC if they do not fit. Scene entries are 336
-bytes. Events and array elements have fixed strides within version 3.
+record. A smaller size fails with EINVAL. Up to 4,096 bytes are taken if
+all beyond the known end are zero. A reply writes the known record and
+retains the caller's size. A later version of this interface may lengthen a
+record. It keeps taking the sizes of today and reads what they lack as zero.
+Scene entries are 336 bytes. Events and array elements have fixed strides within version 3.
 
 ## Names and lifetimes
 

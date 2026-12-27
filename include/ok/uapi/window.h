@@ -5,15 +5,11 @@
  * Window service UAPI (docs/modules/window-service.md): desktops,
  * windows and their buffers on /dev/windows. Native-endian, fixed-width
  * fields have the same layout on every profile. Initialize to zero and
- * set size to sizeof the record. Omitted fields of a known shorter prefix
- * are zero. Larger records through OK_WINDOW_MAX_RECORD require a zero
- * tail. Replies preserve size and write only the known portion that fits.
- * Event and array strides are fixed for this interface.
- *
- * Short sizes in bytes: CONNECT 16, CREATE_WINDOW 32 or 40, SET_SCREEN 28,
- * FRAME_DONE 12, GET_BUDGET 8, 12 or 16, GET_OUTPUT 20 or 36, GET_TOPLEVEL
- * 24 or 280, GET_DESKTOPS 8 plus whole entries (ENOSPC if too few).
- * All other requests require at least the declared record.
+ * set size to sizeof the record. A smaller size fails with EINVAL. A larger
+ * one, through OK_WINDOW_MAX_RECORD, needs a zero tail, which replies leave
+ * alone. So a program built with a later, longer record runs on this kernel
+ * while it does not use the new fields, and a later kernel takes the sizes
+ * declared here. Event and array strides are fixed for this interface.
  *
  * Each open of the node is one connection. It takes one role with
  * OK_WINDOW_IOC_CONNECT until close or revocation. Only the live opening
