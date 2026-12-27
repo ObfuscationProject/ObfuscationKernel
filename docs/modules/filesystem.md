@@ -91,6 +91,12 @@ components, symlinks, misses and failed validation use the locked path.
 The borrowed `VirtualFileSystem::lookup()` walks retained components that
 can use the index before exposing the final identity.
 
+A retained lookup in the local RAM pool returns the child type under the
+child lock on both paths. Ordinary walks query full metadata once per
+parent for search permission and once on the final file for stat or open.
+That gives 2, 4 and 7 queries at depths 1, 3 and 6. Symlinks still need a
+size check. Other providers keep their checked child metadata query.
+
 The first build takes eight successful non-symlink component lookups without
 an entry change. An entry change resets partial progress. If the index served
 an ordinary read, invalidation restores the threshold to eight. Otherwise

@@ -899,7 +899,7 @@ private:
     template <typename Operation>
     Result<Node*> with_child_identity(std::string_view child, Operation&& operation);
     template <bool Changing>
-    Result<Node*> lookup_retained(std::string_view child, bool final = true);
+    Result<Node*> lookup_retained(std::string_view child, bool final = true, NodeType* type = nullptr);
 
     // One name in a directory, on the directory's list in creation order.
     // `node` is null exactly while the entry is free. Entries change under

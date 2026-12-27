@@ -43,9 +43,9 @@ struct RamDirectoryIndex final : smp::RcuHead
 
     // The caller holds topology, the parent and the successful lookup's child.
     static void remember(RamNode& parent, RamNode& held);
-    [[nodiscard]] Node* try_retain(RamNode& parent, std::string_view name) const;
-    [[nodiscard]] static Node* try_retain_for_change(RamNode& parent, std::string_view name);
-    [[nodiscard]] Node* retain_locked(RamNode& parent, u8 position) const;
+    [[nodiscard]] Node* try_retain(RamNode& parent, std::string_view name, NodeType* type = nullptr) const;
+    [[nodiscard]] static Node* try_retain_for_change(RamNode& parent, std::string_view name, NodeType* type = nullptr);
+    [[nodiscard]] Node* retain_locked(RamNode& parent, u8 position, NodeType* type) const;
 
     // Both publication states sit above the warm-up counts under the parent lock.
     static constexpr u8 indexed = 254;
@@ -135,14 +135,14 @@ inline void RamDirectoryIndex::remember(RamNode& parent, RamNode& held)
     parent.index_hits_ = indexed;
 }
 
-inline Node* RamDirectoryIndex::try_retain(RamNode& parent, std::string_view name) const
+inline Node* RamDirectoryIndex::try_retain(RamNode& parent, std::string_view name, NodeType* type) const
 {
     const auto position = table[bucket(name)];
     if (!position || !parent.lock_.try_lock())
     {
         return nullptr;
     }
-    auto* result = retain_locked(parent, position);
+    auto* result = retain_locked(parent, position, type);
     if (result && parent.index_hits_ == indexed)
     {
         parent.index_hits_ = used;
@@ -151,7 +151,7 @@ inline Node* RamDirectoryIndex::try_retain(RamNode& parent, std::string_view nam
     return result;
 }
 
-inline Node* RamDirectoryIndex::try_retain_for_change(RamNode& parent, std::string_view name)
+inline Node* RamDirectoryIndex::try_retain_for_change(RamNode& parent, std::string_view name, NodeType* type)
 {
     // Keep an existing index alive under the parent lock for this short walk.
     if (!parent.lock_.try_lock())
@@ -160,12 +160,12 @@ inline Node* RamDirectoryIndex::try_retain_for_change(RamNode& parent, std::stri
     }
     auto* index = parent.index_.load(std::memory_order_acquire);
     const auto position = index ? index->table[index->bucket(name)] : 0;
-    auto* result = position ? index->retain_locked(parent, position) : nullptr;
+    auto* result = position ? index->retain_locked(parent, position, type) : nullptr;
     parent.lock_.unlock();
     return result;
 }
 
-inline Node* RamDirectoryIndex::retain_locked(RamNode& parent, u8 position) const
+inline Node* RamDirectoryIndex::retain_locked(RamNode& parent, u8 position, NodeType* type) const
 {
     const auto& entry = entries[position - 1];
     auto* child = entry.node;
@@ -178,6 +178,10 @@ inline Node* RamDirectoryIndex::retain_locked(RamNode& parent, u8 position) cons
         if (child->metadata_.attributes.inode == entry.inode && child->metadata_.type != NodeType::symlink
             && child->metadata_.link_count && child->retain_locked())
         {
+            if (type)
+            {
+                *type = child->metadata_.type;
+            }
             result = child;
         }
         child->lock_.unlock();

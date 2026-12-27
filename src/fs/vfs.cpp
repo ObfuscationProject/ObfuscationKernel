@@ -785,6 +785,7 @@ Status RamNode::rename(std::string_view old_name, Node& destination, std::string
 
 Metadata RamNode::metadata() const
 {
+    OK_PATH_COUNT(ram_metadata);
     Metadata out{};
     user::native::SharedFileHandle handle{};
     {
@@ -1094,7 +1095,7 @@ Result<Node*> RamNode::lookup_child_retained(std::string_view child)
 }
 
 template <bool Changing>
-Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] bool final)
+Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] bool final, NodeType* type)
 {
     // The RAM tree holds names of at most 31 bytes: a longer one is
     // ENAMETOOLONG here, as on any filesystem with a shorter NAME_MAX.
@@ -1109,14 +1110,14 @@ Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] 
         Node* found = nullptr;
         if constexpr (Changing)
         {
-            found = RamDirectoryIndex::try_retain_for_change(*this, child);
+            found = RamDirectoryIndex::try_retain_for_change(*this, child, type);
         }
         else
         {
             smp::RcuReadGuard guard;
             if (auto* index = guard.load(index_))
             {
-                found = index->try_retain(*this, child);
+                found = index->try_retain(*this, child, type);
             }
         }
         if (found)
@@ -1136,6 +1137,10 @@ Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] 
             if (auto status = node.retain_locked(); !status)
             {
                 return status;
+            }
+            if (type)
+            {
+                *type = node.metadata_.type;
             }
             positive = ordinary && node.metadata_.type != NodeType::symlink;
 #if defined(OK_RAM_DIRECTORY_INDEX)
@@ -3869,8 +3874,11 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         }
         const bool changing = context.for_change || policy == FinalComponent::parent
                               || policy == FinalComponent::create_directory || policy == FinalComponent::create_target;
-        auto found =
-            changing ? lookup_for_change(current.node, segment, final) : current.node->lookup_child_retained(segment);
+        NodeType type{};
+        auto* ram = ram_node(current.node);
+        auto found = !ram       ? current.node->lookup_child_retained(segment)
+                     : changing ? ram->lookup_retained<true>(segment, final, &type)
+                                : ram->lookup_retained<false>(segment, final, &type);
         if (!found)
         {
             if (found.status().code() != StatusCode::not_found)
@@ -3894,23 +3902,29 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         {
             *device = node->module_device();
         }
-        auto metadata = node->query_metadata();
-        if (!metadata)
+        // A retained RAM node keeps its type. Other providers can fail validation.
+        usize size{};
+        if (!ram || type == NodeType::symlink)
         {
-            return metadata.status();
+            auto metadata = node->query_metadata();
+            if (!metadata)
+            {
+                return metadata.status();
+            }
+            type = metadata.value().type;
+            size = metadata.value().size;
         }
-        if (metadata.value().type == NodeType::symlink && policy == FinalComponent::no_symlinks)
+        if (type == NodeType::symlink && policy == FinalComponent::no_symlinks)
         {
             return Status::too_many_symlinks("mount path must not contain a symlink");
         }
-        if (metadata.value().type == NodeType::symlink
+        if (type == NodeType::symlink
             && (!final || trailing || policy == FinalComponent::follow || policy == FinalComponent::create_target))
         {
             if (++expansions > 40)
             {
                 return Status::too_many_symlinks("symlink traversal limit exceeded");
             }
-            const auto size = metadata.value().size;
             if (!size)
             {
                 return Status::not_found("empty symlink target");
