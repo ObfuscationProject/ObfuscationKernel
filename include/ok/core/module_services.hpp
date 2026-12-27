@@ -186,7 +186,9 @@ bool native_module_queue_delayed_work(
     DelayedWork& work,
     u64 delay_ns
 );
-// Re-arms pending delayed work (true) or queues it as above (false).
+// True when pending delayed work was re-armed. False when it was queued as
+// above, and also when admission is closed or the owner differs: work already
+// pending then keeps its old deadline.
 bool native_module_mod_delayed_work(
     const NativeModuleContext& context,
     ModuleWorkQueue* queue,

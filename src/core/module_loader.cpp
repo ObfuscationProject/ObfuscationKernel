@@ -667,7 +667,6 @@ Status NativeModuleLoader::place(std::span<const std::byte> image, Record& entry
 Status NativeModuleLoader::discard(Record& entry, usize slot, bool run_fini)
 {
     const bool left_devices = entry.state == NativeModuleState::exiting && entry.devices != 0;
-    entry.state = NativeModuleState::exiting;
     sched::set_task_owner_generation(slot, 0);
     for (auto& device : devices_)
     {
@@ -697,6 +696,9 @@ Status NativeModuleLoader::discard(Record& entry, usize slot, bool run_fini)
         entry.state = NativeModuleState::defunct;
         return Status::busy("native module memory is still bound to an interrupt line");
     }
+    // Written only now: until the checks above, a callback on another CPU may
+    // still read this state through the module's memory services.
+    entry.state = NativeModuleState::exiting;
     if (run_fini)
     {
         for (usize table = entry.fini_sections; table != 0; --table)
