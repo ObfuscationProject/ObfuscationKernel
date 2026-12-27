@@ -19,6 +19,9 @@ def main():
         raise RuntimeError("RAM directory indexes must be opt-in")
     sources = ("tests/host/ram_directory_tests.cpp", "src/fs/vfs.cpp",
                "src/smp/smp.cpp", "src/arch/arch.cpp", "src/arch/terminal_power.cpp", "src/arch/x86_64/ops.cpp")
+    indexed = ("src/core/module_tasks.cpp", "src/posix/posix.cpp", "src/posix/fd.cpp",
+               "src/sched/scheduler.cpp", "src/sched/descriptions.cpp", "src/sched/process.cpp",
+               "src/driver/driver.cpp", "src/memory/memory.cpp", "src/net/native_udp.cpp")
     flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
              "-fno-pie", "-no-pie"] if args.sanitize else []
     with tempfile.TemporaryDirectory(prefix="ok-ram-directory-") as directory:
@@ -27,7 +30,7 @@ def main():
         if args.sanitize:
             # LeakSanitizer cannot inspect threads on ptraced hosts.
             env.setdefault("ASAN_OPTIONS", "detect_leaks=0")
-        for options in ([], ["-DOK_RAM_DIRECTORY_INDEX", root / "src/core/module_tasks.cpp"]):
+        for options in ([], ["-DOK_RAM_DIRECTORY_INDEX", *(root / source for source in indexed)]):
             subprocess.run([*shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Werror",
                             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-pthread",
                             "-DOK_ARCH_TARGET_X86_64", *options, "-DOK_HOSTED_LOCK_MODEL",

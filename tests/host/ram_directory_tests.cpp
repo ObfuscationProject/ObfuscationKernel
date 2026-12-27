@@ -1,6 +1,7 @@
 // Simulated CPUs. Private access lets the model stop a lookup after its acquire load.
 #include "../../src/fs/ram_directory.hpp"
 #include "../../src/fs/ram_lookup_stats.hpp"
+#include "ok/posix/posix.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
 
 #include <cassert>
@@ -107,16 +108,30 @@ void mutation_cost()
     constexpr auto file = "/dev/shm/work/d/file";
     constexpr auto moved = "/dev/shm/work/d/moved";
     assert(fs->create(path, NodeType::directory));
+    assert(!directory_indexes.charged_bytes());
+    const auto before = ram_lookup_totals().topology;
+    const auto hits = ram_lookups[0].rcu_hits.read();
+    u64 last = 0;
+    for (int cycle = 0; cycle < 32; ++cycle)
+    {
+        const auto start = ram_lookup_totals().topology;
+        assert(fs->create(file, NodeType::regular));
+        assert(fs->rename(file, moved));
+        assert(fs->unlink(moved));
+        last = ram_lookup_totals().topology - start;
+    }
+    const auto total = ram_lookup_totals().topology - before;
+    std::printf(
+        "RAM cold VFS model: cycles=32 lookup_topology=%llu last_cycle=%llu\n",
+        static_cast<unsigned long long>(total),
+        static_cast<unsigned long long>(last)
+    );
+    assert(last == 4 && total <= 32 * 4 + 8 * 4 && ram_lookups[0].rcu_hits.read() == hits);
     for (int n = 0; n < 12; ++n)
     {
         char name[48];
         std::snprintf(name, sizeof(name), "%s/entry%d", path, n);
         assert(fs->create(name, NodeType::directory));
-    }
-    assert(!directory_indexes.charged_bytes());
-    for (int i = 0; i < 16; ++i)
-    {
-        assert(fs->stat(path));
     }
     auto& directory = *static_cast<RamNode*>(fs->lookup(path));
     assert(rcu_barrier());
@@ -205,9 +220,110 @@ void backoff()
         }
         lookup(root, "tmp");
         assert(root.index_.load());
+        // A mutation probe alone must not cancel backoff.
+        assert(fs->create("/tmp", NodeType::regular).code() == StatusCode::already_exists);
         assert(fs->create("/extra", NodeType::regular) && !root.index_.load());
         assert(fs->unlink("/extra"));
     }
+    warm(root, "tmp");
+    assert(fs->create("/extra", NodeType::regular));
+    const auto before = locks();
+    warm(root, "tmp");
+    assert(locks() == before + 8);
+}
+
+void useful_indexes()
+{
+    auto fs = std::make_unique<VirtualFileSystem>();
+    auto& root = *fs->root_;
+    auto reads = [&](int count)
+    {
+        const auto before = locks();
+        for (int i = 0; i < count; ++i)
+        {
+            lookup(root, "tmp");
+        }
+        return locks() - before;
+    };
+    u64 warmup = 0;
+    for (int i = 0; i < 4; ++i)
+    {
+        warmup += reads(1000);
+        assert(fs->create("/extra", NodeType::regular) && fs->unlink("/extra"));
+        assert(rcu_barrier());
+    }
+    const auto next = reads(100);
+    std::printf(
+        "RAM useful index model: 4x1000_topology=%llu next_100_topology=%llu\n",
+        static_cast<unsigned long long>(warmup),
+        static_cast<unsigned long long>(next)
+    );
+    assert(warmup == 32 && next == 8);
+}
+
+void prime_probe(VirtualFileSystem& fs)
+{
+    assert(fs.create("/a", NodeType::regular));
+    for (int i = 0; i < 7; ++i)
+    {
+        lookup(*fs.root_, "a");
+    }
+    assert(!directory_indexes.charged_bytes());
+}
+
+void check_probe(const char* operation)
+{
+    const auto builds = directory_indexes.charged_bytes() / sizeof(RamDirectoryIndex);
+    assert(rcu_barrier());
+    const auto retired = builds - directory_indexes.charged_bytes() / sizeof(RamDirectoryIndex);
+    std::printf("RAM probe model: op=%s builds=%zu retirements=%zu\n", operation, builds, retired);
+    assert(!builds && !retired);
+}
+
+void link_probe()
+{
+    auto fs = std::make_unique<VirtualFileSystem>();
+    prime_probe(*fs);
+    assert(fs->link("/a", "/b"));
+    check_probe("link");
+    assert(fs->create({}, "/sym", NodeType::symlink, 0777, 0, 0, "/a"));
+    assert(fs->link("/sym", "/alias"));
+    auto alias = fs->resolve({}, "/alias", FinalComponent::no_follow);
+    assert(alias && alias.value().node()->metadata().type == NodeType::symlink);
+}
+
+void open_probe()
+{
+    auto fs = std::make_unique<VirtualFileSystem>();
+    auto scheduler = std::make_unique<sched::Scheduler>();
+    driver::ConsoleDriver console;
+    auto service = std::make_unique<posix::PosixService>();
+    assert(console.start() && service->initialize(*fs, console, *scheduler));
+    prime_probe(*fs);
+    auto existing = service->open("/a", posix::o_CREAT);
+    assert(existing && service->close(existing.value()));
+    // Opening an existing file leaves any wasted build for the next change.
+    assert(fs->create("/b", NodeType::regular));
+    check_probe("O_CREAT");
+    auto& root = *fs->root_;
+    warm(root, "tmp");
+    const auto hits = ram_lookups[0].rcu_hits.read();
+    const auto changes = ram_lookups[0].change_hits.read();
+    auto fd = service->open("/tmp/fresh", posix::o_CREAT);
+    assert(fd && service->close(fd.value()));
+    const auto rcu = ram_lookups[0].rcu_hits.read() - hits;
+    const auto locked = ram_lookups[0].change_hits.read() - changes;
+    std::printf(
+        "RAM O_CREAT miss model: rcu_hits=%llu change_hits=%llu\n",
+        static_cast<unsigned long long>(rcu),
+        static_cast<unsigned long long>(locked)
+    );
+    assert(!rcu && locked == 2);
+    assert(fs->create({}, "/sym", NodeType::symlink, 0777, 0, 0, "/a"));
+    assert(service->open("/sym", posix::o_CREAT | posix::o_EXCL).status().code() == StatusCode::already_exists);
+    assert(service->open("/sym", posix::o_CREAT | posix::o_NOFOLLOW).status().code() == StatusCode::too_many_symlinks);
+    auto followed = service->open("/sym", posix::o_CREAT);
+    assert(followed && service->close(followed.value()));
 }
 
 void mutations()
@@ -434,7 +550,18 @@ void race()
 int main()
 {
 #if defined(OK_RAM_DIRECTORY_INDEX)
-    for (auto test : {mutations, validation, reconfiguration, pressure, backoff, race, counters, mutation_cost})
+    for (auto test :
+         {mutations,
+          validation,
+          reconfiguration,
+          pressure,
+          backoff,
+          race,
+          counters,
+          mutation_cost,
+          useful_indexes,
+          link_probe,
+          open_probe})
     {
         test();
         assert(rcu_barrier() && !directory_indexes.charged_bytes());

@@ -475,6 +475,7 @@ struct ResolveContext
     PathHandle start{};
     Credentials credentials{};
     bool check_search{false};
+    bool for_change{false};
 };
 
 enum class FinalComponent : u8
@@ -710,7 +711,7 @@ private:
     template <typename Operation>
     Result<Node*> with_child_identity(std::string_view child, Operation&& operation);
     template <bool Changing>
-    Result<Node*> lookup_retained(std::string_view child);
+    Result<Node*> lookup_retained(std::string_view child, bool final = true);
 
     // One name in a directory, on the directory's list in creation order.
     // `node` is null exactly while the entry is free. Entries change under
@@ -1088,7 +1089,7 @@ private:
     [[nodiscard]] Status validate_mount_id(usize mount_id) const;
     [[nodiscard]] PathHandle root_handle() const;
     [[nodiscard]] Result<PathReference> parent_reference(PathHandle directory, PathHandle root);
-    [[nodiscard]] Result<Node*> lookup_for_change(Node* parent, std::string_view name);
+    [[nodiscard]] Result<Node*> lookup_for_change(Node* parent, std::string_view name, bool final = true);
     [[nodiscard]] Result<Resolution> resolve_unlocked(
         const ResolveContext& context,
         std::string_view path,

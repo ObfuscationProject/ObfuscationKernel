@@ -64,11 +64,15 @@ components, symlinks, misses and failed validation use the locked path.
 The borrowed `VirtualFileSystem::lookup()` walks retained components that
 can use the index before exposing the final identity.
 
-The first build takes eight successful non-symlink component reads without
-an entry change. An entry change resets partial progress. Invalidating a
-published index doubles the next threshold up to 128 reads. Reusing the
-node for a new directory restores the initial threshold. At the threshold
-the locked walk tries to build an immutable hash table in a reserved slot.
+The first build takes eight successful non-symlink component lookups without
+an entry change. An entry change resets partial progress. If the index served
+an ordinary read, invalidation restores the threshold to eight. Otherwise
+invalidation doubles it up to 128. Mutation hits alone do not cancel this
+backoff. Reusing the node for a new directory also restores the initial
+threshold.
+
+At the threshold the locked walk tries to build an immutable hash table
+in a reserved slot.
 It copies names and inode numbers under the directory and node locks. A failed
 try-lock, foreign child or pool pressure leaves the directory uncached. A
 reader searches under [RCU](rcu.md), tries the parent lock, rechecks the
@@ -76,11 +80,15 @@ publication and parent inode, then tries the child lock and validates the
 inode before retaining it. No stale reader can touch a reused slot through
 an invalidated index. The guard ends before fallback or further traversal.
 
-Parent and creation walks and the destination or victim checks for entry
-changes do not advance the build threshold. On a published index they try
-the parent lock before loading and searching the table. This keeps the
-table alive without entering RCU for each ancestor. They use the same
-inode and reference checks and fall back to topology on contention.
+During an entry change, successful intermediate lookups can warm stable
+ancestors. Final lookups, including destination and victim checks, do not
+advance construction. This also applies to the hard-link source and the
+initial lookup and retry of an `O_CREAT` open, even when the file exists.
+Mutation intent is independent of symlink policy. Hard links retain the
+final symlink itself and open still honors `O_NOFOLLOW` and `O_EXCL`.
+Mutation walks try the parent lock before loading and searching a published
+table. This keeps it alive without entering RCU for each ancestor. They use
+the same inode and reference checks and fall back to topology on contention.
 
 Every entry change clears the publication before editing the list. Rename
 holds both directories across both invalidations and the move. New walks
@@ -97,12 +105,17 @@ charge excludes the pool lock, counter, occupancy map and pool padding.
 `scripts/test_ram_directory.py` exercises retained lookup with simulated
 CPU identities, forced interleavings, concurrent writers and readers,
 mount retirement and pressure with a held reader. It reports both the
-full pool size and maximum slot charge. Its churn model warms four RAM
-ancestors, then repeats create, rename and unlink 32 times with zero,
-seven or eight reads of a stable sibling before each mutation. A barrier
-after each mutation isolates the work from pool pressure. The model
-counts builds, invalidations, callbacks and sibling locks per mutation.
-RCU hits and lookup topology counts cover just the mutation walks.
+full pool size and maximum slot charge. The direct VFS model starts with
+four uncached RAM ancestors and counts lookup topology acquisitions over
+32 create, rename and unlink cycles without preliminary reads. It then
+repeats 32 cycles per case with zero, seven or eight reads of a stable
+sibling before each mutation. A barrier after each mutation isolates the
+work from pool pressure. The model counts builds, invalidations, callbacks
+and sibling locks per mutation. RCU hits and lookup topology counts cover
+just the mutation walks. Separate cases measure rebuilding after ordinary
+hits, hard-link source resolution and POSIX `open(O_CREAT)`. Opening an
+existing file leaves the entry unchanged, so that case follows the open
+with a creation to count any retirement.
 
 ### Measuring RAM lookup
 

@@ -47,8 +47,9 @@ struct RamDirectoryIndex final : smp::RcuHead
     [[nodiscard]] static Node* try_retain_for_change(RamNode& parent, std::string_view name);
     [[nodiscard]] Node* retain_locked(RamNode& parent, u8 position) const;
 
-    // Only writers under the parent lock consult this warm-up state.
-    static constexpr u8 indexed = 255;
+    // Both publication states sit above the warm-up counts under the parent lock.
+    static constexpr u8 indexed = 254;
+    static constexpr u8 used = 255;
     static constexpr u8 max_threshold = 128;
 
     struct Retirement
@@ -61,11 +62,15 @@ struct RamDirectoryIndex final : smp::RcuHead
             {
                 return;
             }
-            if (parent.index_hits_ == indexed)
+            if (parent.index_hits_ >= indexed)
             {
                 old = parent.index_.load(std::memory_order_relaxed);
                 smp::rcu_publish(parent.index_, nullptr);
-                if (parent.index_threshold_ < max_threshold)
+                if (parent.index_hits_ == used)
+                {
+                    parent.index_threshold_ = RamNode::initial_index_threshold;
+                }
+                else if (parent.index_threshold_ < max_threshold)
                 {
                     parent.index_threshold_ *= 2;
                 }
@@ -92,7 +97,7 @@ inline RamDirectoryIndex::Retirement::~Retirement()
 inline void RamDirectoryIndex::remember(RamNode& parent, RamNode& held)
 {
     // Avoid building for one-off walks and repeatedly modified directories.
-    if (parent.index_hits_ == indexed || ++parent.index_hits_ < parent.index_threshold_)
+    if (parent.index_hits_ >= indexed || ++parent.index_hits_ < parent.index_threshold_)
     {
         return;
     }
@@ -138,6 +143,10 @@ inline Node* RamDirectoryIndex::try_retain(RamNode& parent, std::string_view nam
         return nullptr;
     }
     auto* result = retain_locked(parent, position);
+    if (result && parent.index_hits_ == indexed)
+    {
+        parent.index_hits_ = used;
+    }
     parent.lock_.unlock();
     return result;
 }

@@ -894,7 +894,7 @@ Result<Node*> RamNode::lookup_child_retained(std::string_view child)
 }
 
 template <bool Changing>
-Result<Node*> RamNode::lookup_retained(std::string_view child)
+Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] bool final)
 {
     // The RAM tree holds names of at most 31 bytes: a longer one is
     // ENAMETOOLONG here, as on any filesystem with a shorter NAME_MAX.
@@ -939,7 +939,7 @@ Result<Node*> RamNode::lookup_retained(std::string_view child)
             }
             positive = ordinary && node.metadata_.type != NodeType::symlink;
 #if defined(OK_RAM_DIRECTORY_INDEX)
-            if (!Changing && positive)
+            if (positive && (!Changing || !final))
             {
                 RamDirectoryIndex::remember(*this, node);
             }
@@ -2810,7 +2810,9 @@ Status VirtualFileSystem::link(
     {
         return operation.status();
     }
-    auto source = resolve_unlocked(source_context, oldpath, FinalComponent::no_follow);
+    auto source_walk = source_context;
+    source_walk.for_change = true;
+    auto source = resolve_unlocked(source_walk, oldpath, FinalComponent::no_follow);
     if (!source)
     {
         return source.status();
@@ -3445,13 +3447,13 @@ Result<PathReference> VirtualFileSystem::parent_reference(PathHandle directory, 
     return PathReference({parent.value(), directory.mount_id});
 }
 
-Result<Node*> VirtualFileSystem::lookup_for_change(Node* parent, std::string_view name)
+Result<Node*> VirtualFileSystem::lookup_for_change(Node* parent, std::string_view name, [[maybe_unused]] bool final)
 {
 #if defined(OK_RAM_DIRECTORY_INDEX)
     // Avoid an RCU guard per ancestor and a build just before editing the leaf.
     if (auto* ram = ram_node(parent))
     {
-        return ram->lookup_retained<true>(name);
+        return ram->lookup_retained<true>(name, final);
     }
 #endif
     return parent->lookup_child_retained(name);
@@ -3572,9 +3574,10 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         {
             return Status::name_too_long("pathname component exceeds capacity");
         }
-        const bool changing = policy == FinalComponent::parent || policy == FinalComponent::create_directory
-                              || policy == FinalComponent::create_target;
-        auto found = changing ? lookup_for_change(current.node, segment) : current.node->lookup_child_retained(segment);
+        const bool changing = context.for_change || policy == FinalComponent::parent
+                              || policy == FinalComponent::create_directory || policy == FinalComponent::create_target;
+        auto found =
+            changing ? lookup_for_change(current.node, segment, final) : current.node->lookup_child_retained(segment);
         if (!found)
         {
             if (found.status().code() != StatusCode::not_found)
