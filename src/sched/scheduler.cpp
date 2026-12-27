@@ -176,28 +176,6 @@ bool process_counts_as_cpu_work(const ProcessControlBlock& process)
 {
     return process.cpu_accounting() == ProcessCpuAccounting::accounted && !is_idle_process(process);
 }
-
-// Linux getters accept a live nonleader TID as well as a PID. Completed
-// nonleaders are no longer addressable, while a leader remains until reap.
-const ProcessControlBlock* session_process(const SchedulerState& scheduler, ProcessId task)
-{
-    if (const auto* process = scheduler.find(task))
-    {
-        return process;
-    }
-    for (const auto& process : scheduler.processes())
-    {
-        for (const auto& thread : process.live_threads())
-        {
-            if (thread.tid == task && thread.owner == process.pid())
-            {
-                return &process;
-            }
-        }
-    }
-    return nullptr;
-}
-
 } // namespace
 
 ProcessControlBlock::ProcessControlBlock(ProcessId pid, std::string_view name, bool background)
@@ -2863,6 +2841,28 @@ Status SchedulerState::publish_fork(ProcessId parent, ProcessId child)
     return {};
 }
 
+// Linux getters accept a live nonleader TID as well as a PID. Completed
+// nonleaders are no longer addressable, while a leader remains until reap.
+const ProcessControlBlock* SchedulerState::session_process(ProcessId task) const
+{
+    if (const auto* process = find(task))
+    {
+        return process;
+    }
+    for (const auto& process : processes())
+    {
+        TaskHold hold{const_cast<SchedulerState*>(this)->task_slot(process)};
+        for (const auto& thread : process.live_threads())
+        {
+            if (thread.tid == task && thread.owner == process.pid())
+            {
+                return &process;
+            }
+        }
+    }
+    return nullptr;
+}
+
 Result<ProcessId> SchedulerState::process_group(ProcessId caller, i32 pid) const
 {
     if (!find(caller))
@@ -2873,7 +2873,7 @@ Result<ProcessId> SchedulerState::process_group(ProcessId caller, i32 pid) const
     {
         return Status::no_process("process identity is negative");
     }
-    const auto* process = session_process(*this, pid == 0 ? caller : static_cast<ProcessId>(pid));
+    const auto* process = session_process(pid == 0 ? caller : static_cast<ProcessId>(pid));
     if (!process)
     {
         return Status::no_process("process group target not found");
@@ -2891,7 +2891,7 @@ Result<ProcessId> SchedulerState::session_id(ProcessId caller, i32 pid) const
     {
         return Status::no_process("process identity is negative");
     }
-    const auto* process = session_process(*this, pid == 0 ? caller : static_cast<ProcessId>(pid));
+    const auto* process = session_process(pid == 0 ? caller : static_cast<ProcessId>(pid));
     if (!process)
     {
         return Status::no_process("session target not found");
@@ -2926,7 +2926,7 @@ Status SchedulerState::set_process_group(ProcessId caller, i32 pid, i32 pgid)
     auto* process = find(static_cast<ProcessId>(pid));
     if (!process)
     {
-        return session_process(*this, static_cast<ProcessId>(pid))
+        return session_process(static_cast<ProcessId>(pid))
                    ? Status::invalid_argument("only a thread group leader may change process groups")
                    : Status::no_process("process group target not found");
     }

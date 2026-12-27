@@ -319,6 +319,53 @@ void exit_versus_remote_dispatch()
     expect_clean_checks();
 }
 
+// Getters hold the table while the group or its nonleader retires under task.
+void lineage_versus_retirement()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto caller = f.process();
+    for (bool whole : {false, true})
+    {
+        const auto pid = f.process();
+        const auto tid = f.add_thread(pid);
+        std::atomic<bool> ready{}, retired{};
+        std::thread reader(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                do
+                {
+                    const TaskTableLock::Guard table{s.task_table_lock()};
+                    const auto group = s.process_group(caller, tid);
+                    const auto session = s.session_id(caller, tid);
+                    CHECK(!group || group.value() == pid);
+                    CHECK(!session || session.value() == pid);
+                    CHECK(!s.session_id(caller, 1000000));
+                    ready.store(true, std::memory_order_relaxed);
+                } while (!retired.load(std::memory_order_relaxed));
+            }
+        );
+        while (!ready.load(std::memory_order_relaxed))
+        {
+            std::this_thread::yield();
+        }
+        if (whole)
+        {
+            CHECK(s.exit_process(pid, 0));
+        }
+        else
+        {
+            CHECK(s.exit_thread(pid, tid));
+        }
+        retired.store(true, std::memory_order_relaxed);
+        reader.join();
+        CHECK(!s.process_group(caller, tid) && !s.session_id(caller, tid));
+        CHECK(s.process_group(caller, pid) && s.session_id(caller, pid));
+    }
+    expect_clean_checks();
+}
+
 Scheduler* frozen_scheduler{};
 
 bool model_frozen(u64 pid) noexcept
@@ -1399,9 +1446,10 @@ void stop_continue_versus_wake()
 // those, for repeating one under a pinned or loaded host.
 int main(int argc, char** argv)
 {
-    constexpr std::array<std::pair<std::string_view, void (*)()>, 10> models{{
+    constexpr std::array<std::pair<std::string_view, void (*)()>, 11> models{{
         {"native_adoption_versus_pick", native_adoption_versus_pick},
         {"exit_versus_remote_dispatch", exit_versus_remote_dispatch},
+        {"lineage_versus_retirement", lineage_versus_retirement},
         {"exec_quiesces_user_siblings", exec_quiesces_user_siblings},
         {"exec_quiesces_free_siblings", exec_quiesces_free_siblings},
         {"housekeeping_token_exclusion", housekeeping_token_exclusion},

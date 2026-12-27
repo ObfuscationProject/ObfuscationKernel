@@ -349,7 +349,10 @@ fork, clone, exec, exit and wait still dispatch under the lock:
 - `reap_process`.
 
 Their lineage writes also hold the task table, so the free readers
-(getppid, getpgid, getsid, kill's lookups) see a consistent tree.
+(getppid, getpgid, getsid, kill's lookups) see a consistent tree. For getpgid
+and getsid, a PID miss falls back to a live nonleader TID search. The
+reader keeps the table and takes one candidate's task lock at a time
+so retirement cannot change the slots during that check.
 
 ### Child wait channels
 

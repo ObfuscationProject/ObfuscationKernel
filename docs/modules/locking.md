@@ -134,6 +134,10 @@ checks the descriptor installation, endpoint generation and exact wait
 ticket before continuing. Accept holds no child reservation across a sleep.
 A losing waiter links a new ticket under the same gates.
 
+**Lineage lookup.** With `task_table` (46) held, a PID miss in getpgid
+or getsid tests live TIDs under each candidate's `task` (52), one at a
+time. The table protects lineage while the task lock protects retirement.
+
 **Wait observation.** `wait_snapshot` takes the task lock once for thread
 state, placement, class, ticket, channel and result. A completed ticket
 retains its channel for descriptor binding. Pruning uses the stored process
