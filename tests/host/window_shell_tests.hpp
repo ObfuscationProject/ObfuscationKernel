@@ -425,8 +425,46 @@ void input_method()
     desk.finish_typing();
 }
 
+void candidate_popup()
+{
+    Typing desk;
+    auto& engine = desk.engine;
+    auto& s = desk.service;
+    auto candidate = toplevel(100, 50);
+    candidate.kind = OK_WINDOW_KIND_CANDIDATE;
+    CHECK(!desk.window(engine, candidate));
+    desk.enable();
+    candidate.serial = desk.field.generation;
+    CHECK(!desk.window(desk.program, candidate));
+    auto number = desk.window(engine, candidate).value();
+    CHECK(!desk.window(engine, candidate));
+    desk.paint(engine, number);
+    auto view = desk.look();
+    CHECK(view.size() == 2 && view.back().window == number && view.back().x == 62 && view.back().y == 91);
+    desk.click(65, 95);
+    CHECK(s.focused()->number == desk.field.window && desk.only(engine, OK_WINDOW_EVENT_BUTTON).size() == 2);
+    desk.field.caret = {750, 530, 1, 10};
+    CHECK(s.set_text_field(desk.program, desk.field) && desk.field.generation == candidate.serial);
+    view = desk.look();
+    CHECK(view.back().x == 700 && view.back().y == 540);
+    desk.field.flags = OK_WINDOW_FIELD_SECRET;
+    CHECK(s.set_text_field(desk.program, desk.field));
+    CHECK(desk.look().size() == 1 && desk.only(engine, OK_WINDOW_EVENT_DISMISSED).size() == 1);
+    CHECK(!desk.window(engine, candidate));
+    CHECK(desk.destroy_window(engine, number));
+    desk.field.caret = {12, 15, 1, 16};
+    desk.enable();
+    candidate.serial = desk.field.generation;
+    number = desk.window(engine, candidate).value();
+    desk.paint(engine, number);
+    CHECK(desk.destroy_window(desk.program, desk.field.window));
+    CHECK(desk.look().empty() && desk.only(engine, OK_WINDOW_EVENT_DISMISSED).size() == 1);
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    candidate_popup();
     input_method();
     menus();
     shell_tasks();

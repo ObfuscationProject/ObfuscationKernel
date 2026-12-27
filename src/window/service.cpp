@@ -210,7 +210,8 @@ Status usable(const Connection& connection)
     {
         return Status::invalid_argument("the connection has no role");
     }
-    if (connection.role != OK_WINDOW_ROLE_PROGRAM && connection.role != OK_WINDOW_ROLE_SHELL)
+    if (connection.role != OK_WINDOW_ROLE_PROGRAM && connection.role != OK_WINDOW_ROLE_SHELL
+        && connection.role != OK_WINDOW_ROLE_INPUT_METHOD)
     {
         return Status::permission("not a program");
     }
@@ -419,6 +420,10 @@ Window* WindowIndex::highest(i32 x, i32 y, bool focus) const
 
 void Service::index_window(Window& window)
 {
+    if (field_ == &window && candidate_)
+    {
+        place_candidate();
+    }
     const u32 slot = slot_of(window.number);
     const u32 bit = 1U << (slot % 32);
     auto& block = window.connection->desktop->index->blocks[slot / 32];
@@ -853,17 +858,30 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     const bool passive = request.flags & OK_WINDOW_CREATE_PASSIVE;
     const bool layer = request.kind == OK_WINDOW_KIND_LAYER;
     const bool top = request.kind == OK_WINDOW_KIND_TOPLEVEL;
+    const bool candidate = request.kind == OK_WINDOW_KIND_CANDIDATE;
+    if (candidate != (connection.role == OK_WINDOW_ROLE_INPUT_METHOD))
+    {
+        return Status::permission("candidate rights");
+    }
+    if (candidate && (!field_ || field_->connection->desktop != connection.desktop || request.serial != generation_))
+    {
+        return Status::no_device("old field");
+    }
+    if (candidate && candidate_)
+    {
+        return Status::busy("the field has a candidate");
+    }
     if (layer && connection.role != OK_WINDOW_ROLE_SHELL)
     {
         return Status::permission("not the shell");
     }
-    if ((!popup && !top && !layer)
+    if ((!popup && !top && !layer && !candidate)
         || (layer ? (request.width || request.height) : (!edge(request.width) || !edge(request.height)))
         || (request.flags
             & ~(top     ? OK_WINDOW_CREATE_UNDECORATED
                 : popup ? OK_WINDOW_CREATE_GRABBED | OK_WINDOW_CREATE_PASSIVE
                         : 0U))
-        || (passive && grabbed) || (grabbed != (request.serial != 0)) || !zero(request.reserved)
+        || (passive && grabbed) || ((grabbed || candidate) != (request.serial != 0)) || !zero(request.reserved)
         || (!popup && (request.parent || request.x || request.y)) || request.x < -far || request.x > far
         || request.y < -far || request.y > far)
     {
@@ -941,6 +959,15 @@ Status Service::create_window(Connection& connection, ok_window_create& request,
     if (available)
     {
         available->window = &record;
+    }
+    else if (candidate)
+    {
+        candidate_ = &record;
+        record.layer = OK_WINDOW_LAYER_OVERLAY;
+        record.popup_width = request.width;
+        record.popup_height = request.height;
+        raise_root(record);
+        place_candidate();
     }
     else if (popup)
     {
@@ -1252,7 +1279,8 @@ Status Service::present(Connection& connection, const ok_window_present& request
     {
         return Status::invalid_argument("set the layer first");
     }
-    if (window->parent && (selected->width > window->width || selected->height > window->height))
+    if ((window->parent || window == candidate_)
+        && (selected->width > window->width || selected->height > window->height))
     {
         return Status::invalid_argument("picture exceeds popup");
     }
@@ -1299,7 +1327,7 @@ Status Service::present(Connection& connection, const ok_window_present& request
     window->content = &buffer;
     window->frame_wanted = true;
     picture_changed(*window, request, changed);
-    if (!old && !window->parent)
+    if (!old && !window->parent && window != candidate_)
     {
         if (!(window->state & OK_WINDOW_STATE_MINIMIZED))
         {
@@ -2101,7 +2129,7 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
         const auto target = hit();
         if (desktop)
         {
-            if (focused_ && focused_->layer == OK_WINDOW_LAYER_OVERLAY
+            if (focused_ && (!candidate_ || target.window != candidate_) && focused_->layer == OK_WINDOW_LAYER_OVERLAY
                 && (!target.window || &root_of(*target.window) != focused_))
             {
                 focused_->close_unread = true;
@@ -2600,8 +2628,8 @@ Status Service::act(Connection& connection, const ok_window_action& request)
 
 bool Service::newest_press(const Connection& connection, u32 serial) const
 {
-    return serial && connection.desktop->number == shown_ && serial == connection.desktop->input_serial
-           && serial == connection.last_serial;
+    return serial && connection.role != OK_WINDOW_ROLE_INPUT_METHOD && connection.desktop->number == shown_
+           && serial == connection.desktop->input_serial && serial == connection.last_serial;
 }
 
 Status Service::reserve_clipboard(const Connection& connection, const ok_window_clipboard& request, Buffer& record)
@@ -2731,7 +2759,13 @@ void Service::offer_clipboard()
 void Service::raise_root(Window& window)
 {
     auto& desktop = *window.connection->desktop;
+
     Window* next{};
+    if (candidate_ && candidate_ != &window && candidate_->connection->desktop == &desktop
+        && window.layer < OK_WINDOW_LAYER_LOCK)
+    {
+        next = candidate_;
+    }
     for (const auto& entry : desktop.layers)
     {
         auto* other = entry.window;
@@ -3021,8 +3055,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         put(connection.desktops_unread, event_of(OK_WINDOW_EVENT_DESKTOPS_CHANGED, 0));
         return count ? Result<usize>{count} : Status::would_block("no event");
     }
-    if (auto status = usable(connection);
-        !status && (connection.role != OK_WINDOW_ROLE_INPUT_METHOD || connection.ended))
+    if (auto status = usable(connection); !status)
     {
         return status;
     }
@@ -3249,7 +3282,11 @@ void Service::remove_window(Window& target, Retired& retired)
         {
             unlink_popup(window);
         }
-        if (!window.parent && visible(window))
+        if (&window == candidate_)
+        {
+            candidate_ = nullptr;
+        }
+        if (!window.parent && window.kind != OK_WINDOW_KIND_CANDIDATE && visible(window))
         {
             ready_changed(*connection.desktop, false);
         }

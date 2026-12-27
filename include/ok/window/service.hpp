@@ -572,6 +572,9 @@ private:
 
     // Only the shown desktop can have an active field.
     Window* field_{};
+    Window* candidate_{};
+    void place_candidate();
+    void dismiss_candidate();
     u32 generation_{};
     ok_window_rectangle caret_{};
     std::array<Intercept, OK_WINDOW_MAX_INTERCEPTED> intercepted_{};

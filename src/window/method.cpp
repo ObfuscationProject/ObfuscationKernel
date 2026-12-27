@@ -49,6 +49,11 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
         request.generation = generation_;
     }
     caret_ = caret;
+    if (candidate_)
+    {
+        place_candidate();
+        rehover();
+    }
     if (auto* method = connection.desktop->method)
     {
         field_changed(*method);
@@ -199,6 +204,7 @@ void Service::end_field(bool recover)
             down.route = Route::direct;
         }
     }
+    dismiss_candidate();
     field_ = nullptr;
     offered_ = 0;
     if (auto* method = owner.desktop->method)
@@ -218,5 +224,68 @@ void Service::end_field(bool recover)
         field_changed(*method);
     }
     field_changed(owner);
+}
+
+void Service::place_candidate()
+{
+    auto& window = *candidate_;
+    const auto& work = window.connection->desktop->work;
+    const auto area = content_area(*field_);
+    const auto fit = [](i32 wanted, u32 start, u32 room, u32& size)
+    {
+        if (!room)
+        {
+            return wanted;
+        }
+        size = size > room ? room : size;
+        const auto low = static_cast<i32>(start);
+        const auto high = static_cast<i32>(start + room - size);
+        return wanted < low ? low : wanted > high ? high : wanted;
+    };
+    u32 width = window.popup_width;
+    u32 height = window.popup_height;
+    const auto x = fit(area.x + static_cast<i32>(caret_.x), work.x, work.width, width);
+    const auto top = area.y + static_cast<i32>(caret_.y);
+    const auto below = top + static_cast<i32>(caret_.height);
+    const auto y =
+        fit(below + static_cast<i32>(height) > static_cast<i32>(work.y + work.height) ? top - static_cast<i32>(height)
+                                                                                      : below,
+            work.y,
+            work.height,
+            height);
+    if (x != window.x || y != window.y || width != window.width || height != window.height)
+    {
+        window.x = x;
+        window.y = y;
+        configure(window, width, height);
+        index_window(window);
+        scene_changed();
+    }
+}
+
+void Service::dismiss_candidate()
+{
+    if (!candidate_)
+    {
+        return;
+    }
+    auto& window = *candidate_;
+    candidate_ = nullptr;
+    window.dismissed = true;
+    window.dismissed_unread = true;
+    window.dismissed_serial = generation_;
+    if (window.content)
+    {
+        give_back(window, *window.content);
+        window.content = nullptr;
+    }
+    if (grab_.window == &window)
+    {
+        grab_ = {};
+    }
+    index_window(window);
+    notify(*window.connection);
+    scene_changed();
+    rehover();
 }
 } // namespace ok::window

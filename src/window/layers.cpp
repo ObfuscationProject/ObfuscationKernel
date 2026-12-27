@@ -113,6 +113,10 @@ Status Service::set_layer(Connection& connection, const ok_window_layer& request
             entry.options = request;
             window->layer = request.layer;
             window->keyboard = request.keyboard;
+            if (field_ == window && window->layer == OK_WINDOW_LAYER_LOCK)
+            {
+                end_field(false);
+            }
             if (desktop.focus == window && window->keyboard != OK_WINDOW_KEYBOARD_ON_DEMAND)
             {
                 desktop.focus = nullptr;
@@ -237,5 +241,9 @@ void Service::update_work(Desktop& desktop, bool screen_changed)
         }
     }
     fit_popups(desktop);
+    if (candidate_ && candidate_->connection->desktop == &desktop)
+    {
+        place_candidate();
+    }
 }
 } // namespace ok::window

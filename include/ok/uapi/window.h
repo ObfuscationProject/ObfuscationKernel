@@ -113,8 +113,9 @@ struct ok_window_desktops
 };
 
 #define OK_WINDOW_KIND_TOPLEVEL 1U
-#define OK_WINDOW_KIND_LAYER 3U /* shell: zero extent until SET_LAYER */
-#define OK_WINDOW_KIND_POPUP 2U /* bound to a parent, above it, gone with it */
+#define OK_WINDOW_KIND_LAYER 3U     /* shell: zero extent until SET_LAYER */
+#define OK_WINDOW_KIND_POPUP 2U     /* bound to a parent, above it, gone with it */
+#define OK_WINDOW_KIND_CANDIDATE 4U /* input method, serial names the active field */
 
 #define OK_WINDOW_CREATE_UNDECORATED 1U /* toplevel with client-side decorations */
 #define OK_WINDOW_CREATE_GRABBED 2U     /* popup: serial of opening press required */
@@ -139,7 +140,7 @@ struct ok_window_create
     int32_t y;
     uint32_t window; /* out: its number, never 0 */
     uint32_t flags;  /* OK_WINDOW_CREATE_* */
-    uint32_t serial; /* opening press for GRABBED, otherwise zero */
+    uint32_t serial; /* GRABBED: press; candidate: generation; else zero */
     uint32_t reserved[2];
 };
 

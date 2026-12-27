@@ -208,6 +208,17 @@ text. Bind messages to the window and generation, reject obsolete edits
 and never send secret content. The kernel exchanges no text for these
 operations. Keymaps, repetition and engine selection stay in user space.
 
+### Candidates
+
+Only the engine can create a `KIND_CANDIDATE`, with the active generation
+in `serial`, no parent or offsets and the desired extent. One can be live.
+It uses the ordinary buffer protocol. It follows the caret below or above,
+fits the work rectangle, stacks above overlays and below lock, takes
+pointer input and never takes focus. The engine cannot create application
+windows or use candidate presses to set the clipboard. The field ending
+hides the candidate and releases its picture. Destroy it on `DISMISSED`.
+The engine never acquires a reference to an application buffer.
+
 ## Task list
 
 The shell alone enumerates presented toplevels on its desktop, including
