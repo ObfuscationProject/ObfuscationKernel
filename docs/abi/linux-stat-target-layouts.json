@@ -4,7 +4,7 @@
     {
       "architecture": "i386",
       "command": [
-        "/media/data1/Project/System/ObfuscationProject/ObfuscationKernel/toolchains/i386-elf/bin/i386-elf-gcc",
+        "ObfuscationKernel/toolchains/i386-elf/bin/i386-elf-gcc",
         "-m32",
         "-march=i686",
         "-O2",
@@ -12,7 +12,7 @@
         "-std=c11",
         "-nostdinc",
         "-isystem",
-        "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/i386/debug-optimized-v1/sysroot/usr/include",
+        "ObfuscationOS/build/ports/musl/1.2.5/i386/debug-optimized-v1/sysroot/usr/include",
         "-c",
         "/tmp/obfuscation-linux-stat-design/layouts-v2/i386/layout.c",
         "-o",
@@ -124,7 +124,7 @@
         "statx.stx_uid.offset": 20,
         "statx.stx_uid.size": 4
       },
-      "manifest": "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/i386/debug-optimized-v1/manifest.json",
+      "manifest": "ObfuscationOS/build/ports/musl/1.2.5/i386/debug-optimized-v1/manifest.json",
       "manifest_sha256": "c928225d66d0d2cd7039d285896164acb4e36f8571de35d99dacb99a9d21821f",
       "object_sha256": "b8d8b3028d199fec68b08040ddeec0833bb5aa14f7ae40fef9f8adb88148e2b1",
       "scope": "target object layout only; not executed",
@@ -133,7 +133,7 @@
     {
       "architecture": "x86_64",
       "command": [
-        "/media/data1/Project/System/ObfuscationProject/ObfuscationKernel/toolchains/x86_64-elf/bin/x86_64-elf-gcc",
+        "ObfuscationKernel/toolchains/x86_64-elf/bin/x86_64-elf-gcc",
         "-m64",
         "-mno-red-zone",
         "-O2",
@@ -141,7 +141,7 @@
         "-std=c11",
         "-nostdinc",
         "-isystem",
-        "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/x86_64/debug-optimized-v1/sysroot/usr/include",
+        "ObfuscationOS/build/ports/musl/1.2.5/x86_64/debug-optimized-v1/sysroot/usr/include",
         "-c",
         "/tmp/obfuscation-linux-stat-design/layouts-v2/x86_64/layout.c",
         "-o",
@@ -253,7 +253,7 @@
         "statx.stx_uid.offset": 20,
         "statx.stx_uid.size": 4
       },
-      "manifest": "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/x86_64/debug-optimized-v1/manifest.json",
+      "manifest": "ObfuscationOS/build/ports/musl/1.2.5/x86_64/debug-optimized-v1/manifest.json",
       "manifest_sha256": "e5cbc9bb89105870ed1ce5a0824897b14369be8870a33363e7e9433402c3624d",
       "object_sha256": "c45ed6216b9bebb84237d9287c854597b1372078963717df5e80b3ad12e9150a",
       "scope": "target object layout only; not executed",
@@ -262,14 +262,14 @@
     {
       "architecture": "aarch64",
       "command": [
-        "/media/data1/Project/System/ObfuscationProject/ObfuscationKernel/toolchains/aarch64-elf/bin/aarch64-elf-gcc",
+        "ObfuscationKernel/toolchains/aarch64-elf/bin/aarch64-elf-gcc",
         "-march=armv8-a",
         "-O2",
         "-g",
         "-std=c11",
         "-nostdinc",
         "-isystem",
-        "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/aarch64/debug-optimized-v1/sysroot/usr/include",
+        "ObfuscationOS/build/ports/musl/1.2.5/aarch64/debug-optimized-v1/sysroot/usr/include",
         "-c",
         "/tmp/obfuscation-linux-stat-design/layouts-v2/aarch64/layout.c",
         "-o",
@@ -381,7 +381,7 @@
         "statx.stx_uid.offset": 20,
         "statx.stx_uid.size": 4
       },
-      "manifest": "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/aarch64/debug-optimized-v1/manifest.json",
+      "manifest": "ObfuscationOS/build/ports/musl/1.2.5/aarch64/debug-optimized-v1/manifest.json",
       "manifest_sha256": "6b498e2457da8bfacec5c17d05be72ece4939c3765f67a64e838e8297e6b6db0",
       "object_sha256": "77b67ea645e9a1928f7f44f8548c20ffb806e5db5dc682cd9a129078089affb2",
       "scope": "target object layout only; not executed",
@@ -390,7 +390,7 @@
     {
       "architecture": "arm32",
       "command": [
-        "/media/data1/Project/System/ObfuscationProject/ObfuscationKernel/toolchains/arm-none-eabi/bin/arm-none-eabi-gcc",
+        "ObfuscationKernel/toolchains/arm-none-eabi/bin/arm-none-eabi-gcc",
         "-march=armv7-a",
         "-marm",
         "-mfloat-abi=soft",
@@ -399,7 +399,7 @@
         "-std=c11",
         "-nostdinc",
         "-isystem",
-        "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/arm32/debug-optimized-v1/sysroot/usr/include",
+        "ObfuscationOS/build/ports/musl/1.2.5/arm32/debug-optimized-v1/sysroot/usr/include",
         "-c",
         "/tmp/obfuscation-linux-stat-design/layouts-v2/arm32/layout.c",
         "-o",
@@ -511,7 +511,7 @@
         "statx.stx_uid.offset": 20,
         "statx.stx_uid.size": 4
       },
-      "manifest": "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/arm32/debug-optimized-v1/manifest.json",
+      "manifest": "ObfuscationOS/build/ports/musl/1.2.5/arm32/debug-optimized-v1/manifest.json",
       "manifest_sha256": "2c6e0cfdc59282aaa4aaec7f296ba0db6a3d4b24eb9666e28f3a165119176a3f",
       "object_sha256": "e9f6138908d372a524e4d1036ce2138e08b4d10c484022ea4c3fb78dc4a20cc3",
       "scope": "target object layout only; not executed",
@@ -520,7 +520,7 @@
     {
       "architecture": "rv64",
       "command": [
-        "/media/data1/Project/System/ObfuscationProject/ObfuscationKernel/toolchains/riscv64-elf/bin/riscv64-elf-gcc",
+        "ObfuscationKernel/toolchains/riscv64-elf/bin/riscv64-elf-gcc",
         "-march=rv64gc",
         "-mabi=lp64d",
         "-O2",
@@ -528,7 +528,7 @@
         "-std=c11",
         "-nostdinc",
         "-isystem",
-        "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/rv64/debug-optimized-v1/sysroot/usr/include",
+        "ObfuscationOS/build/ports/musl/1.2.5/rv64/debug-optimized-v1/sysroot/usr/include",
         "-c",
         "/tmp/obfuscation-linux-stat-design/layouts-v2/rv64/layout.c",
         "-o",
@@ -640,7 +640,7 @@
         "statx.stx_uid.offset": 20,
         "statx.stx_uid.size": 4
       },
-      "manifest": "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/rv64/debug-optimized-v1/manifest.json",
+      "manifest": "ObfuscationOS/build/ports/musl/1.2.5/rv64/debug-optimized-v1/manifest.json",
       "manifest_sha256": "e03ba8377581547ec5e0772367e46e92b326868d76ec56d7061c567c500318f2",
       "object_sha256": "7dc924208957e754cb8db40c018825726536f55a769f82386cb410c9cdfe940a",
       "scope": "target object layout only; not executed",
@@ -649,7 +649,7 @@
     {
       "architecture": "rv32",
       "command": [
-        "/media/data1/Project/System/ObfuscationProject/ObfuscationKernel/toolchains/riscv32-elf/bin/riscv32-elf-gcc",
+        "ObfuscationKernel/toolchains/riscv32-elf/bin/riscv32-elf-gcc",
         "-march=rv32gc",
         "-mabi=ilp32d",
         "-O2",
@@ -657,7 +657,7 @@
         "-std=c11",
         "-nostdinc",
         "-isystem",
-        "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/rv32/debug-optimized-v1/sysroot/usr/include",
+        "ObfuscationOS/build/ports/musl/1.2.5/rv32/debug-optimized-v1/sysroot/usr/include",
         "-c",
         "/tmp/obfuscation-linux-stat-design/layouts-v2/rv32/layout.c",
         "-o",
@@ -736,7 +736,7 @@
         "statx.stx_uid.offset": 20,
         "statx.stx_uid.size": 4
       },
-      "manifest": "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/rv32/debug-optimized-v1/manifest.json",
+      "manifest": "ObfuscationOS/build/ports/musl/1.2.5/rv32/debug-optimized-v1/manifest.json",
       "manifest_sha256": "7214bab27061dc2132c4a808895daadf01515005d53794582f6e075393be6ef3",
       "object_sha256": "f9037593c800c415b03e816bb86dfbdcaef93241ce833d8c8685b55ee9858d5b",
       "scope": "target object layout only; not executed",
@@ -745,7 +745,7 @@
     {
       "architecture": "loongarch64",
       "command": [
-        "/media/data1/Project/System/ObfuscationProject/ObfuscationKernel/toolchains/loongarch64-elf/bin/loongarch64-elf-gcc",
+        "ObfuscationKernel/toolchains/loongarch64-elf/bin/loongarch64-elf-gcc",
         "-march=loongarch64",
         "-mabi=lp64d",
         "-msimd=none",
@@ -754,7 +754,7 @@
         "-std=c11",
         "-nostdinc",
         "-isystem",
-        "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/loongarch64/debug-optimized-v1/sysroot/usr/include",
+        "ObfuscationOS/build/ports/musl/1.2.5/loongarch64/debug-optimized-v1/sysroot/usr/include",
         "-c",
         "/tmp/obfuscation-linux-stat-design/layouts-v2/loongarch64/layout.c",
         "-o",
@@ -833,7 +833,7 @@
         "statx.stx_uid.offset": 20,
         "statx.stx_uid.size": 4
       },
-      "manifest": "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/loongarch64/debug-optimized-v1/manifest.json",
+      "manifest": "ObfuscationOS/build/ports/musl/1.2.5/loongarch64/debug-optimized-v1/manifest.json",
       "manifest_sha256": "377d964fa1161b4abc65780fabe39c2f43cbe6176d7cc849799863a77170b459",
       "object_sha256": "1d14dd37fa226ed8aa04785fcbd7b01f32dba03f1787ca00e53f3be9863943d4",
       "scope": "target object layout only; not executed",
@@ -842,7 +842,7 @@
     {
       "architecture": "mips",
       "command": [
-        "/media/data1/Project/System/ObfuscationProject/ObfuscationKernel/toolchains/mips-elf/bin/mips-elf-gcc",
+        "ObfuscationKernel/toolchains/mips-elf/bin/mips-elf-gcc",
         "-march=mips32r2",
         "-mabi=32",
         "-EB",
@@ -854,7 +854,7 @@
         "-std=c11",
         "-nostdinc",
         "-isystem",
-        "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/mips/debug-optimized-v1/sysroot/usr/include",
+        "ObfuscationOS/build/ports/musl/1.2.5/mips/debug-optimized-v1/sysroot/usr/include",
         "-c",
         "/tmp/obfuscation-linux-stat-design/layouts-v2/mips/layout.c",
         "-o",
@@ -966,7 +966,7 @@
         "statx.stx_uid.offset": 20,
         "statx.stx_uid.size": 4
       },
-      "manifest": "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/mips/debug-optimized-v1/manifest.json",
+      "manifest": "ObfuscationOS/build/ports/musl/1.2.5/mips/debug-optimized-v1/manifest.json",
       "manifest_sha256": "47bcbcc5dea66bcfccdc45f9f9194ded99ea639822ff1fc7998ee013d50e2066",
       "object_sha256": "f9389cd016e4fee80bb8604619c92ba7b1e650689e25cccef7ceb0d7cc005e5f",
       "scope": "target object layout only; not executed",
@@ -975,7 +975,7 @@
     {
       "architecture": "mips64",
       "command": [
-        "/media/data1/Project/System/ObfuscationProject/ObfuscationKernel/toolchains/mips64-elf/bin/mips64-elf-gcc",
+        "ObfuscationKernel/toolchains/mips64-elf/bin/mips64-elf-gcc",
         "-march=mips64r2",
         "-mabi=64",
         "-EB",
@@ -987,7 +987,7 @@
         "-std=c11",
         "-nostdinc",
         "-isystem",
-        "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/mips64/debug-optimized-v1/sysroot/usr/include",
+        "ObfuscationOS/build/ports/musl/1.2.5/mips64/debug-optimized-v1/sysroot/usr/include",
         "-c",
         "/tmp/obfuscation-linux-stat-design/layouts-v2/mips64/layout.c",
         "-o",
@@ -1099,7 +1099,7 @@
         "statx.stx_uid.offset": 20,
         "statx.stx_uid.size": 4
       },
-      "manifest": "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/mips64/debug-optimized-v1/manifest.json",
+      "manifest": "ObfuscationOS/build/ports/musl/1.2.5/mips64/debug-optimized-v1/manifest.json",
       "manifest_sha256": "920d6dc06980eb6e05bc79397da3eb0b2a82d7b94139d1e9e1b7325ee3f474c3",
       "object_sha256": "f120bf130e9889dcbb677ce78f53ad0135973db971779c2fc51c5b8d22fabe9a",
       "scope": "target object layout only; not executed",
@@ -1108,7 +1108,7 @@
     {
       "architecture": "ppc",
       "command": [
-        "/media/data1/Project/System/ObfuscationProject/ObfuscationKernel/toolchains/powerpc-eabi/bin/powerpc-eabi-gcc",
+        "ObfuscationKernel/toolchains/powerpc-eabi/bin/powerpc-eabi-gcc",
         "-mcpu=8548",
         "-msoft-float",
         "-mlong-double-64",
@@ -1118,7 +1118,7 @@
         "-std=c11",
         "-nostdinc",
         "-isystem",
-        "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/ppc/debug-optimized-v1/sysroot/usr/include",
+        "ObfuscationOS/build/ports/musl/1.2.5/ppc/debug-optimized-v1/sysroot/usr/include",
         "-c",
         "/tmp/obfuscation-linux-stat-design/layouts-v2/ppc/layout.c",
         "-o",
@@ -1230,7 +1230,7 @@
         "statx.stx_uid.offset": 20,
         "statx.stx_uid.size": 4
       },
-      "manifest": "/home/tab/data1/Project/System/ObfuscationProject/ObfuscationOS/build/ports/musl/1.2.5/ppc/debug-optimized-v1/manifest.json",
+      "manifest": "ObfuscationOS/build/ports/musl/1.2.5/ppc/debug-optimized-v1/manifest.json",
       "manifest_sha256": "ce4a0d9155d90e20841e6f55ff9482d39dc13f9286007bc331373f671fae3565",
       "object_sha256": "42f14fc995aa3b20aeec2f80d038b5419dd8c8f8fee1c7bf6cb862309e124e93",
       "scope": "target object layout only; not executed",

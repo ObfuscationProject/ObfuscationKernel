@@ -155,6 +155,12 @@ Module code may call these from any CPU, outside interrupt top halves.
 writes window entries and invalidates TLBs outside it, and a shootdown's
 wait for other CPUs holds no lock.
 
+**Another thread's wait.** A waker completes a wait under the waiter's task
+lock alone, so code that asks how a wait stands (the housekeeping prunes, the
+syscall-origin checks) uses `SchedulerState::observe_wait`, one look under that
+lock. Read one by one, the registration, state, reason and key can show a wait
+that was completed in between as a replaced one.
+
 **Blocking contexts (GPU plan K1 rows 8 to 11).** The objects a module
 embeds (wait queues, completions, mutexes, work queues) carry a word lock
 that `WordLock<rank>` takes with an atomic exchange and records under its

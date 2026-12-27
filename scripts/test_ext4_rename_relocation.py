@@ -18,7 +18,7 @@ from test_ext4_owned import PROFILES, TARGET_FLAGS
 SOURCE = Path(__file__).resolve().parents[1]
 LANE = SOURCE.parents[1]
 WORKSPACE = LANE.parents[2]
-XMAKE = Path('/home/tab/.local/bin/xmake')
+XMAKE = Path(shutil.which('xmake') or 'xmake')
 HOST = Path('/usr/bin/x86_64-linux-gnu-g++-13')
 LIMIT = Path('/usr/bin/prlimit')
 SOURCES = ('src/fs/ext4_recovery.cpp', 'src/memory/memory.cpp', 'src/net/native_udp.cpp',
