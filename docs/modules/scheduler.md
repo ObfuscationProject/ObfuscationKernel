@@ -322,6 +322,13 @@ The scheduler's state is split across the locks of [locking](locking.md):
 | The online mask | an atomic word with one writer, CPU 0 |
 | Descriptions, pipes, terminals | `ofd_table` (32), `pipe` (34), `tty` (36) |
 
+All providers read and change shared open-description reference counts
+under `ofd_table`. A pin keeps the description alive across slot replacement.
+It does not serialize count reads. Retained POSIX and PTY operations use
+`referenced_description` before taking the pipe or terminal lock.
+TCP open rollback checks ownership and the zero count in the same hold
+before discarding an unpublished description.
+
 `pick`, `put_prev`, `complete_wait`, the probe and stop/continue take no
 kernel lock. These entry points still require it (`check_bkl`), which is why
 fork, clone, exec, exit and wait still dispatch under the lock:

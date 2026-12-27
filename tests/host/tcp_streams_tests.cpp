@@ -337,6 +337,17 @@ void capacity_and_publication()
     CHECK(scheduler.drain_all_resources());
     auto owner = fixture();
     auto& f = *owner;
+    // A late TCP rollback must leave a reused slot alone.
+    auto fresh = f.service.open();
+    CHECK(fresh);
+    auto unpublished = f.scheduler.allocate_description({.native_tcp_handle = fresh.value()});
+    CHECK(unpublished && f.scheduler.discard_description(unpublished.value(), fresh.value()));
+    CHECK(f.service.close(fresh.value()));
+    auto reused = f.scheduler.allocate_description({.readable = true});
+    CHECK(reused && reused.value() == unpublished.value());
+    CHECK(!f.scheduler.discard_description(unpublished.value(), fresh.value()));
+    CHECK(f.scheduler.open_description(reused.value()));
+    f.scheduler.discard_description(reused.value());
     for (i32 fd = 3; fd < static_cast<i32>(sched::max_process_fds); ++fd)
     {
         CHECK(f.scheduler.install_descriptor(f.process().resources(), fd, 1));

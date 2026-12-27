@@ -1178,6 +1178,8 @@ public:
     Result<u16> allocate_description(OpenFileDescription description);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
+    // A failed publication may already have released and recycled the slot.
+    [[nodiscard]] bool discard_description(u16 id, net::TcpStreamHandle expected);
     // Linux desktop ABI objects (desktop_objects.hpp, docs/modules/desktop-abi.md),
     // table state under ofd_table. A parking call registers the caller's wait
     // on the object's channel in the same hold as its check, so a producer's

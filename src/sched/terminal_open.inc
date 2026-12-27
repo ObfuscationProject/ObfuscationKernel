@@ -14,7 +14,10 @@ Result<TerminalOpenResult> SchedulerState::open_terminal(ProcessId pid, u16 id, 
     using Kind = fs::TerminalNodeKind;
     if (shutdown_admission_closed_) return Status::denied("scheduler shutdown admission is closed");
     auto *open = open_description(id);
-    if (!pty_bindable(open)) return Status::invalid_argument("terminal open needs a fresh provider-free description");
+    if (!pty_bindable(open, ofd_table_))
+    {
+        return Status::invalid_argument("terminal open needs a fresh provider-free description");
+    }
     if (!request.readable && !request.writable) return Status::invalid_argument("terminal open needs an access mode");
     auto *caller = find(pid);
     if (!terminal_open_live(caller)) return Status::no_process("terminal open has no live caller");

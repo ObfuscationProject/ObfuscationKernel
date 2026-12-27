@@ -1159,11 +1159,19 @@ void SchedulerState::unclaim_pipe(u16 pipe)
 
 void SchedulerState::discard_description(u16 id)
 {
+    static_cast<void>(discard_description(id, {}));
+}
+
+bool SchedulerState::discard_description(u16 id, net::TcpStreamHandle expected)
+{
     const OfdGuard table(ofd_table_);
-    if (auto* open = open_description(id); open && !open->references)
+    auto* open = open_description(id);
+    if (!open || open->references || (expected && open->native_tcp_handle != expected))
     {
-        *open = {};
+        return false;
     }
+    *open = {};
+    return true;
 }
 
 // Capacity charges move only under ofd_table. A page straddling the

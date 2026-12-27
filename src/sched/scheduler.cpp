@@ -2514,6 +2514,7 @@ Status SchedulerState::drain_all_resources()
             record_resource_failure(consumed, -1, invalid_description, 0, false);
         }
     }
+    const OfdTableLock::Guard table(ofd_table_);
     resource_drain_report_.descriptions_remaining = 0;
     resource_drain_report_.reservations_remaining = 0;
     for (usize id = 0; id < descriptions_.size(); ++id)
@@ -2543,6 +2544,7 @@ Status SchedulerState::drain_all_resources()
 
 usize SchedulerState::open_description_count() const
 {
+    const OfdTableLock::Guard table(ofd_table_);
     usize count = 0;
     for (const auto& open : descriptions_)
     {

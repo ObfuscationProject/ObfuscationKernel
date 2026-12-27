@@ -744,8 +744,8 @@ Result<DescriptorReadiness> PosixService::ready_events(Fd fd, ReadyEvents reques
     {
         return Status::not_initialized("POSIX service not initialized");
     }
-    const auto* slot = resources().files.entry(fd);
-    return ready_description(slot && slot->used ? slot->description : sched::invalid_description, requested);
+    const auto pinned = pin(fd);
+    return ready_description(pinned ? pinned.id() : sched::invalid_description, requested);
 }
 
 Result<DescriptorReadiness> PosixService::ready_description(u16 id, ReadyEvents requested) const
@@ -760,8 +760,8 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
     {
         return Status::not_initialized("POSIX service not initialized");
     }
-    const auto* entry = scheduler_->open_description(id);
-    if (!entry || !entry->references)
+    const auto* entry = scheduler_->referenced_description(id);
+    if (!entry)
     {
         return DescriptorReadiness{.events = ReadyEvents::invalid};
     }

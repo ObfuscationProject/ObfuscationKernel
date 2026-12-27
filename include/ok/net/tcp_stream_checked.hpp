@@ -380,16 +380,10 @@ private:
             return fd;
         }
         scheduler_.cancel_descriptor_slot(resources, slot);
-        if (id)
+        // Only the owner of an unpublished description still owes the close.
+        if (id && !scheduler_.discard_description(id.value(), stream))
         {
-            // Still unpublished (no reference taken): the stream is ours to close.
-            const auto* open = scheduler_.open_description(id.value());
-            const bool unpublished = open && open->used && !open->references && open->native_tcp_handle == stream;
-            scheduler_.discard_description(id.value());
-            if (!unpublished)
-            {
-                return status;
-            }
+            return status;
         }
         const auto retired = service_.close(stream);
         if (!retired && failure_)

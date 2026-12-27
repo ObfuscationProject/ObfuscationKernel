@@ -18,6 +18,7 @@
 #include "ok/net/native_udp.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/net/tcp_stream_checked.hpp"
+#include "ok/posix/posix.hpp"
 #include "ok/sched/scheduler.hpp"
 #include "ok/user/unix_pathname_wait.hpp"
 #include "race_coverage.hpp"
@@ -1638,6 +1639,71 @@ void shared_tcp_description()
     expect_clean_checks();
 }
 
+void retained_provider_counts()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& scheduler = f.scheduler;
+    auto vfs = std::make_unique<fs::VirtualFileSystem>();
+    driver::ConsoleDriver console;
+    posix::PosixService service;
+    CHECK(service.initialize(*vfs, console, scheduler));
+    const auto pid = f.process();
+    auto& resources = f.resources(pid);
+    auto pipe = scheduler.create_pipe(resources);
+    auto pair = scheduler.prepare_pty_pair(pid, 0);
+    CHECK(pipe && pair && pair.value().validate());
+    pair.value().publish_checked();
+    const auto reader = f.description(pid, pipe.value()[0]);
+    const auto master = f.description(pid, pair.value().descriptors()[0]);
+    auto instance = scheduler.create_desktop_object(DesktopKind::epoll);
+    CHECK(instance);
+    auto ep = scheduler.allocate_description({.desktop = instance.value()});
+    CHECK(ep && scheduler.install_descriptor(resources, 12, ep.value()));
+    CHECK(scheduler.epoll_control(ep.value(), 1, reader, pipe.value()[0], 1, 1));
+    CHECK(scheduler.epoll_control(ep.value(), 1, master, pair.value().descriptors()[0], 1, 2));
+    auto child = scheduler.fork_process(pid);
+    CHECK(child);
+    auto& inherited = f.resources(child.value());
+    const auto& table = smp::lock_stat_cpus[0].acquired[static_cast<usize>(smp::LockStat::ofd_table)];
+    constexpr usize rounds = 256;
+    Barrier barrier{2};
+    {
+        const FreePaths free_paths;
+        std::thread sibling(
+            [&]
+            {
+                const smp::ScopedHostedCpu second{1};
+                for (usize i = 0; i < rounds; ++i)
+                {
+                    barrier.arrive_and_wait();
+                    EpollSnapshot snapshot{};
+                    CHECK(scheduler.epoll_registrations(ep.value(), snapshot).value() == 2);
+                    CHECK(scheduler.pin_descriptor(inherited, pipe.value()[0], true));
+                }
+            }
+        );
+        for (usize i = 0; i < rounds; ++i)
+        {
+            EpollSnapshot snapshot{};
+            CHECK(scheduler.epoll_registrations(ep.value(), snapshot).value() == 2);
+            barrier.arrive_and_wait();
+            auto count = table.load();
+            CHECK(service.ready_description(reader, posix::ReadyEvents::readable));
+            CHECK(table.load() > count);
+            count = table.load();
+            CHECK(scheduler.pty_description_readiness(master));
+            CHECK(table.load() > count);
+            count = table.load();
+            CHECK(scheduler.pty_write_progress(master, std::byte{'x'}));
+            CHECK(table.load() > count);
+        }
+        sibling.join();
+    }
+    CHECK(scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
 void watched_description_reuse()
 {
     const smp::ScopedHostedCpu cpu{0};
@@ -1725,6 +1791,7 @@ void descriptor_reservation_versus_pty()
 
 int main()
 {
+    retained_provider_counts();
     watched_description_reuse();
     descriptor_reservation_versus_pty();
     shared_udp_description();
