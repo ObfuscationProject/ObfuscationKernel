@@ -2243,14 +2243,18 @@ Node* FatNode::lookup(std::string_view name)
 
 Result<Node*> FatNode::create_child(std::string_view name, const InitialNodeAttributes& attributes)
 {
+    if (!fs_)
+    {
+        return Status::not_found();
+    }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("FAT operation already active");
+    }
     const NameCommit commit;
     if (!commit.status)
     {
         return commit.status;
-    }
-    if (!fs_)
-    {
-        return Status::not_found();
     }
     FatFileSystem::Guard guard(*fs_);
     if (!guard.status)
@@ -2272,14 +2276,18 @@ Result<Node*> FatNode::create_child(std::string_view name, const InitialNodeAttr
 
 Result<Node*> FatNode::create_child_retained(std::string_view name, const InitialNodeAttributes& attributes)
 {
+    if (!fs_)
+    {
+        return Status::not_found();
+    }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("FAT operation already active");
+    }
     const NameCommit commit;
     if (!commit.status)
     {
         return commit.status;
-    }
-    if (!fs_)
-    {
-        return Status::not_found();
     }
     FatFileSystem::Guard guard(*fs_);
     if (!guard.status)
@@ -2312,14 +2320,18 @@ Status FatNode::remove(std::string_view name, bool directory)
 
 Status FatNode::remove_checked(std::string_view name, bool directory, const ResolveContext&, RemovalCheck* check)
 {
+    if (!fs_)
+    {
+        return Status::not_found();
+    }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("FAT operation already active");
+    }
     const NameCommit commit;
     if (!commit.status)
     {
         return commit.status;
-    }
-    if (!fs_)
-    {
-        return Status::not_found();
     }
     FatFileSystem::Guard guard(*fs_);
     if (!guard.status)

@@ -62,6 +62,12 @@ public:
             probe = nullptr;
             CHECK(node->query_metadata().status().code() == StatusCode::busy);
             CHECK(node->metadata().size == fs::Metadata{}.size);
+            const auto before = smp::lock_violation_count(smp::current_cpu());
+            const fs::InitialNodeAttributes attributes{fs::NodeType::regular, 0644, 0, 0};
+            CHECK(node->create_child("nested", attributes).status().code() == StatusCode::busy);
+            CHECK(node->create_child_retained("nested", attributes).status().code() == StatusCode::busy);
+            CHECK(node->remove("file", false).code() == StatusCode::busy);
+            CHECK(smp::lock_violation_count(smp::current_cpu()) == before);
         }
         if (fail_read && !--fail_read)
         {
@@ -265,6 +271,8 @@ int main(int argc, char** argv)
         auto* node = child.value();
         CHECK(node->truncate(123));
         disk.probe = node;
+        CHECK(node->read(0, 1) && !disk.probe);
+        disk.probe = root;
         CHECK(node->read(0, 1) && !disk.probe);
         CHECK(node->metadata().size == 123);
         auto listing = root->list();

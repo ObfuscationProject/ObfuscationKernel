@@ -220,11 +220,13 @@ every name change, including direct node calls and trees mounted through
 another VFS. RAM takes it before `ram_topology` and the directory locks.
 Both ext4 providers take it before operation or update admission, including
 for creation and symlinks. FAT takes it before its provider gate for
-creation and removal. After four conflicts the VFS takes the gate
-exclusive for the fifth walk through commit. That commit uses the existing
-hold. Other RAM, ext4 and FAT name changes can wait across device I/O. Waiting
-writers hold off new readers and waiters serve interrupts. Only the number
-of attempts is bounded.
+creation and removal. A device callback re-entering the same FAT or
+block ext4 volume returns `busy` before it can wait on the lower-ranked
+name gate. After four conflicts the VFS takes the gate exclusive for
+the fifth walk through commit. That commit uses the existing hold. Other
+RAM, ext4 and FAT name changes can wait across device I/O. Waiting writers
+hold off new readers and waiters serve interrupts. Only the number of
+attempts is bounded.
 
 In RAM, under `ram_topology` and the locks of the directories being changed:
 

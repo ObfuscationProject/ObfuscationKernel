@@ -50,7 +50,7 @@ def run_model(output, root, names, args):
     flags = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-no-pie'] if args.sanitize else []
     subprocess.run([os.environ.get('CXX', 'g++'), '-std=c++23', '-O1', '-Wall', '-Wextra', '-Werror',
                     '-fno-exceptions', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
-                    '-DOK_ARCH_TARGET_X86_64', '-Iinclude', *flags,
+                    '-DOK_ARCH_TARGET_X86_64', '-DOK_LOCK_DEBUG', '-Iinclude', *flags,
                     *(name for name in names if name.endswith('.cpp')), '-o', binary], cwd=root, check=True)
     disk = output / 'model.img'
     env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0:halt_on_error=1', UBSAN_OPTIONS='halt_on_error=1')
