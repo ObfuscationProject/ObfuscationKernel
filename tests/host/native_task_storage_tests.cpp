@@ -61,9 +61,45 @@ int main()
     CHECK(admitted > 64 && admitted < owners.size() && frames.free_frames() >= 32);
     CHECK(scheduler.process_count() == admitted);
     CHECK(!native::page_pool.object_count());
-    auto indexed = [] { return native::scan_table(native::poll_waits, false).size(); };
+    auto indexed = [] { return native::scan_table(native::futex_waits, false).size(); };
     CHECK(indexed() == admitted);
     auto* last = scheduler.find(owners[admitted - 1]);
+    // A chain supplies a distinct live child to each waiter within 64 MiB.
+    constexpr usize parents = 301;
+    CHECK(admitted > parents + 1);
+    const auto pending_children = [] { return native::scan_table(native::child_waits, false).size(); };
+    CHECK(!pending_children());
+    for (usize i = 0; i < parents; ++i)
+    {
+        const auto pid = owners[i], child = owners[i + 1];
+        auto& parent = *scheduler.find(pid);
+        CHECK(parent.add_child(child));
+        scheduler.find(child)->set_parent(pid);
+        parent.leader().native_active = true;
+        parent.leader().syscall_pending = true;
+        CHECK(scheduler.set_runnable(pid) && scheduler.activate_thread(pid, pid));
+        bool complete = true;
+        CHECK(native::start_child_wait(kernel, pid, {.selector = -1}, complete) == -11 && !complete);
+        scheduler.put_prev(0);
+    }
+    CHECK(pending_children() == parents && native::child_wait_objects.accounting().live_objects == parents);
+    native::prune_child_waits(kernel);
+    for (usize i = 0; i < parents; ++i)
+    {
+        auto& parent = *scheduler.find(owners[i]);
+        const auto& entry = native::child_waits[parent.leader().entry_stack.slot];
+        CHECK(entry.pid == parent.pid() && entry.object.pool);
+        native::cancel_child_wait(kernel, entry.object);
+        parent.leader().native_active = false;
+        parent.leader().syscall_pending = false;
+        CHECK(parent.remove_child(owners[i + 1]));
+        scheduler.find(owners[i + 1])->set_parent(0);
+        if (i + 2 == parents)
+        {
+            CHECK(pending_children() == 1);
+        }
+    }
+    CHECK(!pending_children() && !native::page_pool.object_count());
     last->resources().personality = sched::UserPersonality::linux;
     last->leader().native_active = true;
     CHECK(scheduler.set_runnable(last->pid()) && scheduler.block_process(last->pid()));

@@ -24,6 +24,7 @@
 #include "ok/user/native_sleep.hpp"
 #include "ok/user/runtime.hpp"
 #include "ok/user/uaccess.hpp"
+#include "wait_scan.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
@@ -814,6 +815,8 @@ struct PollWaitIndex
     std::atomic<u32> tid{};
     memory::ObjectHandle object{};
 
+    u16 index{}; // Lease position survives assignment of the wait identity.
+
     constexpr PollWaitIndex() = default;
 
     PollWaitIndex(sched::ProcessId owner, sched::ThreadId thread, memory::ObjectHandle wait)
@@ -850,7 +853,12 @@ PollWaitIndex* lease_wait_slot(Table& table, const sched::ThreadControlBlock& th
     if (thread.entry_stack.pool && thread.entry_stack.slot < table.size())
     {
         auto& entry = table[thread.entry_stack.slot];
-        return entry.pid.load(std::memory_order_acquire) ? nullptr : &entry;
+        if (entry.pid.load(std::memory_order_acquire))
+        {
+            return nullptr;
+        }
+        entry.index = static_cast<u16>(thread.entry_stack.slot);
+        return &entry;
     }
     for (auto& entry : table)
     {
@@ -880,6 +888,7 @@ const sched::ThreadControlBlock* unlink_wait_index(
     {
         if (entry.pid.load(std::memory_order_acquire) == wait.pid && entry.tid == wait.tid && entry.object == object)
         {
+            table.mark(entry.index, false);
             entry = {};
         }
     };
@@ -898,7 +907,7 @@ const sched::ThreadControlBlock* unlink_wait_index(
 }
 
 // This bounded index contains identities only; the records live in owned pages.
-extern memory::LeaseTable<PollWaitIndex> poll_waits;
+extern WaitTable<PollWaitIndex> poll_waits;
 Status activate_pool(Kernel* kernel = nullptr);
 void emit(std::string_view text);
 void emit_number(u64 value);
@@ -1058,9 +1067,10 @@ struct PipeSlot
     Lock lock{};
     std::atomic<u32> pid{};
     PipeContinuation call{};
+    u16 index{};
 };
 
-extern memory::LeaseTable<PipeSlot> pipe_slots;
+extern WaitTable<PipeSlot> pipe_slots;
 PipeContinuation pipe_continuation(const sched::ThreadControlBlock& thread);
 
 // Writes retain the copied request and original open description across waits.
@@ -1157,7 +1167,7 @@ constexpr usize pty_wait_object_pages =
     (pty_wait_capacity + PtyWaitObjectsLayout::slots_per_page - 1) / PtyWaitObjectsLayout::slots_per_page;
 using PtyWaitObjects = memory::ObjectPool<PtyWait, NativePagePool, pty_wait_object_pages, true>;
 extern PtyWaitObjects pty_wait_objects;
-extern memory::LeaseTable<PollWaitIndex> pty_waits;
+extern WaitTable<PollWaitIndex> pty_waits;
 
 struct ChildWait
 {
@@ -1175,7 +1185,7 @@ constexpr usize child_wait_object_pages =
     (child_wait_capacity + ChildWaitObjectsLayout::slots_per_page - 1) / ChildWaitObjectsLayout::slots_per_page;
 using ChildWaitObjects = memory::ObjectPool<ChildWait, NativePagePool, child_wait_object_pages, true>;
 extern ChildWaitObjects child_wait_objects;
-extern memory::LeaseTable<PollWaitIndex> child_waits;
+extern WaitTable<PollWaitIndex> child_waits;
 enum class NativeUdpOwnerPhase : u8
 {
     staged,
@@ -1219,7 +1229,7 @@ constexpr usize native_udp_receive_pages =
 using NativeUdpReceiveObjects =
     memory::ObjectPool<NativeUdpReceiveWait, NativePagePool, native_udp_receive_pages, true>;
 extern NativeUdpReceiveObjects native_udp_receive_objects;
-extern memory::LeaseTable<PollWaitIndex> native_udp_receive_waits;
+extern WaitTable<PollWaitIndex> native_udp_receive_waits;
 using LinuxUdpReceiveWait = LinuxUdpReceiveOwner<lu::configured_native_profile()>;
 using LinuxUdpReceiveStore = LinuxUdpReceiveOwnerStore<lu::configured_native_profile(), NativePagePool>;
 constexpr usize linux_udp_receive_pages = LinuxUdpReceiveStore::pages;

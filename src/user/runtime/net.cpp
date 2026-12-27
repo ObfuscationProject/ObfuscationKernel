@@ -9,7 +9,7 @@ inline namespace runtime_detail
 static_assert(std::is_nothrow_copy_constructible_v<NativeUdpReceiveWait>);
 static_assert(std::is_nothrow_destructible_v<NativeUdpReceiveWait>);
 constinit NativeUdpReceiveObjects native_udp_receive_objects{page_pool, native_udp_receive_capacity};
-memory::LeaseTable<PollWaitIndex> native_udp_receive_waits{};
+WaitTable<PollWaitIndex> native_udp_receive_waits{};
 
 namespace
 {
@@ -193,6 +193,7 @@ void retire_native_udp_receive(Kernel& kernel, memory::ObjectHandle object)
     owned.ticket = {};
     owned.retained_description = sched::invalid_description;
     owned.origin_binding.reset();
+    native_udp_receive_waits.mark(member->index, false);
     *member = {};
     // All release edges are consumed locally before any fallible/callback boundary.
     if (detached.origin_binding)
@@ -476,6 +477,7 @@ i64 begin_native_udp_receive(
     }
     const auto object = created.value();
     slot->object = object; // Staged ownership is discoverable before any fallible step.
+    native_udp_receive_waits.mark(slot->index, true);
     auto resolved = native_udp_receive_objects.resolve(object);
     if (!resolved)
     {
@@ -1074,6 +1076,7 @@ private:
     owned.capture.reset();
     owned.binding.reset();
     owned.ticket = {};
+    linux_udp_receive_waits.mark(member->index, false);
     owned.retained_description = sched::invalid_description;
     *member = {}; // Consume every release edge before the first cleanup boundary.
     Status failure{};
@@ -1130,6 +1133,7 @@ private:
         {
             if (!entry.object.pool)
             {
+                linux_udp_receive_waits.mark(entry.index, false);
                 entry = {};
                 continue;
             } // Reserved before object allocation.

@@ -1,5 +1,6 @@
 #pragma once
 #include "linux_udp_receive_authority.hpp"
+#include "runtime/wait_scan.hpp"
 
 namespace ok::user::native
 {
@@ -26,6 +27,7 @@ public:
         sched::ThreadId tid{};
         memory::ObjectHandle object{};
         u64 reservation{};
+        u16 index{};
     };
 
     struct Staged
@@ -126,7 +128,8 @@ public:
             return {{}, Status::overflow("Linux UDP reservation generation exhausted"), false};
         }
         const Reservation reservation{this, slot, ++sequences_[slot], process.pid(), thread.tid};
-        members_[slot] = {reservation.pid, reservation.tid, {}, reservation.generation};
+        members_[slot] = {reservation.pid, reservation.tid, {}, reservation.generation, static_cast<u16>(slot)};
+        members_.mark(slot, true);
         const auto created = objects_.create(reservation.pid, reservation.tid);
         if (!created)
         {
@@ -204,6 +207,7 @@ private:
     {
         if (reserved(id, object))
         {
+            members_.mark(id.slot, false);
             members_[id.slot] = {};
         }
     }
@@ -232,7 +236,7 @@ private:
 
     Origins& issuer_;
     Objects objects_;
-    memory::LeaseTable<Member> members_{};
+    WaitTable<Member> members_{};
     memory::LeaseTable<u64> sequences_{};
     Status failure_{};
     bool contained_{};

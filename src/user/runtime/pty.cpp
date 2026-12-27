@@ -17,7 +17,7 @@ static_assert(
     "PTY staging uses the separately checked native vector leaf capacity"
 );
 constinit PtyWaitObjects pty_wait_objects{page_pool, pty_wait_capacity};
-memory::LeaseTable<PollWaitIndex> pty_waits{};
+WaitTable<PollWaitIndex> pty_waits{};
 
 memory::ObjectHandle pty_wait_object(sched::ProcessId pid, sched::ThreadId tid)
 {
@@ -800,6 +800,7 @@ i64 begin_pty_io(
     wait.request = wait.ticket.generation;
     pty_arm_deadline(kernel, wait);
     *slot = {wait.pid, wait.tid, object};
+    pty_waits.mark(slot->index, true);
     if (wait.personality == Personality::linux)
     {
         // Bound when armed, so a caught signal can interrupt or restart it.

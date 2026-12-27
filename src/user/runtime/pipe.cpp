@@ -22,7 +22,7 @@ SyscallOrigins::PipeBinding pipe_origin_binding(memory::ObjectHandle object, con
 }
 
 constinit PipeReadObjects pipe_read_objects{page_pool, pipe_read_capacity};
-constinit memory::LeaseTable<PipeSlot> pipe_slots{};
+constinit WaitTable<PipeSlot> pipe_slots{};
 
 SyscallOrigins::PipeWriteBinding pipe_write_origin_binding(memory::ObjectHandle object, const PipeWriteWait& wait)
 {
@@ -202,11 +202,14 @@ PipeSlot* vacant_pipe_slot(const sched::ThreadControlBlock& thread)
     return nullptr;
 }
 
-void publish_pipe(PipeSlot& slot, PipeContinuation call)
+void publish_pipe(usize index, PipeContinuation call)
 {
+    auto& slot = pipe_slots[index];
     const PipeSlot::Lock::Guard hold(slot.lock);
+    slot.index = static_cast<u16>(index);
     slot.call = call;
     slot.pid.store(static_cast<u32>(call.ticket.owner), std::memory_order_release);
+    pipe_slots.mark(index, true);
 }
 
 PipeContinuation detach_pipe(PipeSlot& slot)
@@ -214,6 +217,7 @@ PipeContinuation detach_pipe(PipeSlot& slot)
     const auto call = slot.call;
     slot.call = {};
     slot.pid.store(0, std::memory_order_release);
+    pipe_slots.mark(slot.index, false);
     return call;
 }
 
@@ -428,7 +432,7 @@ i64 resume_pipe_read(Kernel& kernel, sched::ProcessControlBlock& process, memory
             syscall_origins.revoke(*thread);
         }
         publish_pipe(
-            pipe_slots[wait.slot],
+            wait.slot,
             {object, wait.ticket, wait.pipe, false, description->unix_write_pipe != sched::invalid_description}
         );
         emit_pipe_read(wait, false, "rearm");
@@ -547,7 +551,7 @@ i64 begin_pipe_read(
         }
     }
     publish_pipe(
-        pipe_slots[wait.slot],
+        wait.slot,
         {object, wait.ticket, wait.pipe, false, description->unix_write_pipe != sched::invalid_description}
     );
     emit_pipe_read(wait, false, "arm");
@@ -1170,7 +1174,7 @@ i64 resume_pipe_write(Kernel& kernel, sched::ProcessControlBlock& process, memor
             syscall_origins.revoke(*thread);
         }
         publish_pipe(
-            pipe_slots[wait.slot],
+            wait.slot,
             {object, wait.ticket, wait.pipe, true, description->unix_write_pipe != sched::invalid_description}
         );
         emit_pipe_write(wait, false, "rearm");
@@ -1314,7 +1318,7 @@ i64 begin_pipe_write(
         }
     }
     publish_pipe(
-        pipe_slots[wait.slot],
+        wait.slot,
         {object, wait.ticket, wait.pipe, true, description->unix_write_pipe != sched::invalid_description}
     );
     emit_pipe_write(wait, false, "arm");

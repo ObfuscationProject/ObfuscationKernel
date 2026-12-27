@@ -477,13 +477,15 @@ that process's task lock. The waiting thread retains its original
 selector for restart and status checks. A second waiter in the same parent
 may need to recheck after a sibling consumes the report.
 
-### Empty wait indexes
+### Pending wait indexes
 
 Housekeeping reads the live object count under each pool lock before
 walking the poll, pipe, PTY, child and UDP indexes. A walk of the shared
 pipe continuation table can skip it when both read and write pools are
 empty. A pass over a single kind checks just that pool. The two Linux UDP
-passes share a pool. Populated indexes retain their full ownership checks.
+passes share a pool. Each populated index uses a bitmap of published waits
+so a single pending call visits only its own lease. Writers serialize bit
+updates. Readers still check the identity and ticket before acting.
 UDP change notifications still run for poll listeners.
 
 ## Task indexes

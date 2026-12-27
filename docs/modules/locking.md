@@ -386,6 +386,8 @@ can read it during a device wait without entering the gate.
   `VirtualFileSystem::lock_`, `ram_pool_`, ext4 `identity_lock_`, the
   journalled filesystem's locks and `BlockSessions::lock_`.
 - The spare channel list lock never nests with a channel bucket lock.
+- Each pending wait bitmap has a writer lock. Readers use the published
+  words and recheck the owner. A pipe slot lock can enclose a bit update.
 
 ## What still takes the big kernel lock
 

@@ -11,7 +11,7 @@ namespace ok::user::native
 inline namespace runtime_detail
 {
 constinit PollObjects poll_objects{page_pool, sched::max_thread_slots};
-memory::LeaseTable<PollWaitIndex> poll_waits{};
+WaitTable<PollWaitIndex> poll_waits{};
 
 SyscallOrigins::ChildBinding child_origin_binding(memory::ObjectHandle object, const ChildWait& wait)
 {
@@ -19,7 +19,7 @@ SyscallOrigins::ChildBinding child_origin_binding(memory::ObjectHandle object, c
 }
 
 constinit ChildWaitObjects child_wait_objects{page_pool, child_wait_capacity};
-memory::LeaseTable<PollWaitIndex> child_waits{};
+WaitTable<PollWaitIndex> child_waits{};
 
 [[maybe_unused]] memory::ObjectHandle poll_object(sched::ProcessId pid, sched::ThreadId tid)
 {
@@ -1723,6 +1723,7 @@ i64 start_child_wait(Kernel& kernel, sched::ProcessId pid, const ChildWaitReques
     wait.ticket = ticket.value();
     wait.request = wait.ticket.generation;
     *slot = {pid, wait.tid, object};
+    child_waits.mark(slot->index, true);
     const auto origin = syscall_origins.identity(*process, *thread);
     if (syscall_origins.live(origin)
         && !syscall_origins.bind(origin, thread->native_frame, child_origin_binding(object, wait)))
@@ -2064,6 +2065,7 @@ static i64 begin_readiness_wait(
     // would cancel the poll under its arm (freeing the object and dropping the
     // channel link the arm just made: a lost wake).
     *entry = {pid, current->tid, object};
+    poll_waits.mark(entry->index, true);
     emit_poll_arm(*wait);
     complete = false;
     return 0;
