@@ -94,7 +94,7 @@ def main():
                 text = text.replace(fix, without)
             source = output / f'{case}.cpp'
             source.write_text(text)
-            program = linked(f'without-{case}', compiled(source, case, '-finstrument-functions'), test, *others)
+            program = linked(f'without-{case}', compiled(source, case, '-finstrument-functions', f'-I{(ROOT / VFS).parent}'), test, *others)
             result = subprocess.run([program, case], stderr=subprocess.PIPE, text=True)
             if result.returncode != 1 or not result.stderr.startswith('FAIL '):
                 raise ValueError(f'the {case} test did not fail without its fix: {result.returncode} {result.stderr}')
