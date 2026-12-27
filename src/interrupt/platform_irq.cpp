@@ -1088,7 +1088,9 @@ void count_device_wait(DeviceWait device, bool interrupt)
         return;
     }
     auto& waits = device_waits[cpu];
-    bump(interrupt ? waits.interrupt[index] : waits.polled[index]);
+    // Shutdown retains bindings, but a final FLUSH can only poll.
+    const bool driven = interrupt && !retired.load(std::memory_order_acquire);
+    bump(driven ? waits.interrupt[index] : waits.polled[index]);
 }
 
 DeviceWaitStatistics device_wait_statistics(DeviceWait device)

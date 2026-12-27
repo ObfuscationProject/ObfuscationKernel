@@ -104,8 +104,10 @@ halting and consumes it at the next seat service pass
 ([display and input](display-input.md)).
 
 `count_device_wait()` records how a driver waited for its device (on its
-bound line, rechecking only after its own interrupt, or polled), and `record_timer_latency()` how
-long after its programmed expiry each timer interrupt was observed, for the
+bound line or by polling). After IRQ retirement it counts all completions
+as polled, including the final storage FLUSH on a still-bound line.
+`record_timer_latency()` records how long after its programmed expiry each
+timer interrupt was observed, for the
 idle wait's tick and the tick that preempts user code
 (`time::LatencyHistogram`, `ok/time/latency_histogram.hpp`). The interrupt
 report prints both as `OK_IRQ_COMPLETIONS` and `OK_TIMER_LATENCY`. With

@@ -1,5 +1,6 @@
 #include "arch/x86_common/entry_pic.hpp"
 #include "interrupt/console_ring.hpp"
+#include "interrupt/shutdown.hpp"
 #include "ok/abi/linux_timer.hpp"
 #include "ok/interrupt/irq_chip.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -1270,6 +1271,22 @@ static void check_network_binding()
     CHECK(violations.load() == before + 2);
 }
 
+static void check_final_flush()
+{
+    using namespace interrupt;
+    const auto before = device_wait_statistics(DeviceWait::block);
+    const auto handler = +[](void*, IrqLine) {};
+    CHECK(start_platform_irqs());
+    smp::bkl_lock();
+    CHECK(bind_platform_irq(9, IrqTrigger::level, handler, nullptr));
+    smp::bkl_unlock();
+    CHECK(retire_platform_irqs());
+    CHECK(platform_irq_bound(9) && !wait_for_line(9));
+    count_device_wait(DeviceWait::block, true);
+    const auto after = device_wait_statistics(DeviceWait::block);
+    CHECK(after.interrupt == before.interrupt && after.polled == before.polled + 1);
+}
+
 int main()
 {
     check_entry_pic();
@@ -1295,6 +1312,7 @@ int main()
     check_timer_records();
     check_latency_histogram();
     check_network_binding();
+    check_final_flush();
     std::puts("OK_HOST irq_wait_time model=pass");
     return 0;
 }
