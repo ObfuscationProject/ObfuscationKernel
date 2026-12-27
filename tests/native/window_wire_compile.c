@@ -9,6 +9,7 @@
 WINDOW_RECORD(create, 48);
 WINDOW_RECORD(event, 48);
 WINDOW_RECORD(desktops, 224);
+WINDOW_RECORD(input_method, 16);
 WINDOW_RECORD(reposition, 24);
 WINDOW_RECORD(output, 40);
 WINDOW_RECORD(layer, 56);

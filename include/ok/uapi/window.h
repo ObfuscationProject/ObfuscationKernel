@@ -18,7 +18,7 @@
  *            another come: the windows stay.
  *   program  the uid of the desktop it names: owns windows on that desktop.
  *   shell  one program per desktop with layer and task rights.
- *   input method  one per desktop UID and desktop, keys for an active field.
+ *   input method  manager-designated process on an ordinary desktop.
  *
  * An unminimized window appears on its first PRESENT. The kernel allocates
  * its buffers; the program maps one with mmap(MAP_SHARED) at the returned
@@ -87,6 +87,15 @@ struct ok_window_desktop
     uint32_t uid;     /* whose programs may connect */
     uint32_t flags;   /* OK_WINDOW_DESKTOP_* */
     uint32_t desktop; /* out: its number, never 0 and not reused soon */
+};
+
+/* Manager: designate a live opener before CONNECT. Zero revokes. */
+struct ok_window_input_method
+{
+    uint32_t size;
+    uint32_t desktop;
+    uint32_t pid;
+    uint32_t reserved;
 };
 
 /* GET_DESKTOPS subscribes the manager to DESKTOPS_CHANGED. */
@@ -503,5 +512,6 @@ struct ok_window_title
 #define OK_WINDOW_IOC_REPOSITION 0x6f570019U
 #define OK_WINDOW_IOC_SET_TEXT_FIELD 0x6f57001aU
 #define OK_WINDOW_IOC_RETURN_KEY 0x6f57001bU
+#define OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD 0x6f57001cU
 
 #endif

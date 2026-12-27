@@ -237,6 +237,7 @@ struct Desktop
     WindowIndex* index{};
     Window* popups{};
     Connection* shell{};
+    Account* designated{};
     Connection* method{};
     Connection* observers{};
     std::array<Layer, OK_WINDOW_MAX_LAYERS> layers{};
@@ -294,6 +295,12 @@ struct Connection
     Window* windows{};
     u32 window_count{};
     u32 last_buffer{};
+
+    [[nodiscard]] bool opened_by(u32 pid, u32 uid) const
+    {
+        return pid && account && !account->retired && account->pid == pid && owner == uid;
+    }
+
     bool ended{}; // Its desktop is gone.
     bool ended_unread{};
     bool watch_desktops{};
@@ -359,6 +366,7 @@ public:
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
+    Status designate(const Connection& manager, const ok_window_input_method& request, Retired& retired);
     Status set_text_field(Connection& connection, ok_window_text_field& request, bool defer = false);
     Status finish_field(const Connection& connection, const ok_window_text_field& request, bool copied);
     Status return_key(Connection& method, const ok_window_return_key& request);
@@ -585,6 +593,7 @@ private:
     u32 first_key_{};
     u32 key_count_{};
     u32 offered_{};
+    void revoke_method(Desktop& desktop, Retired& retired);
     void field_changed(Connection& connection);
     void end_field(bool recover);
     bool intercept(Pressed& pressed, QueuedEvent event);

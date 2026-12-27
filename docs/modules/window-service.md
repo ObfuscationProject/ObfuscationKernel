@@ -191,7 +191,15 @@ Observers are linked per desktop and removed on disconnect or desktop end.
 
 ## Text fields and keys
 
-One desktop UID connection may take `ROLE_INPUT_METHOD`. Only the window
+The engine first opens `/dev/windows` as the desktop UID. Before CONNECT
+the root manager names its PID and desktop with `DESIGNATE_INPUT_METHOD`
+(`ok_window_input_method`, reserved zero). An unconnected open pins the
+identity. The greeter refuses designation and the role. Only that process
+may connect as `ROLE_INPUT_METHOD`, once. Clear with PID zero. Replacement
+or clearing, process retirement and desktop end hang up the old connection
+even with outstanding references. Final release also clears the designation.
+
+Only the window
 with keyboard focus calls `SET_TEXT_FIELD`. ENABLED with generation zero
 starts a field and returns a nonzero generation. Use it to update the
 window-relative caret. An old generation fails. A disabled or SECRET field

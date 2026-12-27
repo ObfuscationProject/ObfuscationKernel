@@ -305,6 +305,7 @@ void menus()
 
 struct Typing : ShellDesk
 {
+    Account engine_account{};
     Connection engine{};
     ok_window_text_field field = sized<ok_window_text_field>();
 
@@ -319,10 +320,18 @@ struct Typing : ShellDesk
     void connect_engine()
     {
         engine = {};
-        CHECK(
-            service.open(engine, 1000, nullptr)
-            && service.connect(engine, 1000, role(OK_WINDOW_ROLE_INPUT_METHOD, desktop_number))
-        );
+        engine_account = {.pid = 19};
+        CHECK(service.open(engine, 1000, nullptr, &engine_account));
+        CHECK(designate(19));
+        CHECK(service.connect(engine, 1000, role(OK_WINDOW_ROLE_INPUT_METHOD, desktop_number)));
+    }
+
+    Status designate(u32 pid)
+    {
+        Retired retired{};
+        auto status = service.designate(manager, {sizeof(ok_window_input_method), desktop_number, pid, 0}, retired);
+        collect(retired);
+        return status;
     }
 
     void enable()
@@ -477,8 +486,37 @@ void opening_identity()
     desk.close(fresh);
 }
 
+void engine_lifetime()
+{
+    Typing desk;
+    auto& service = desk.service;
+    Retired retired{};
+    Connection next{}, wrong{};
+    Account replacement{.pid = 20}, foreign{.pid = 21};
+    CHECK(service.open(next, 1000, nullptr, &replacement) && service.open(wrong, 0, nullptr, &foreign));
+    auto grant = sized<ok_window_input_method>();
+    grant.desktop = desk.greeter;
+    grant.pid = foreign.pid;
+    CHECK(code(service.designate(desk.manager, grant, retired)) == StatusCode::permission);
+    CHECK(!service.connect(wrong, 0, role(OK_WINDOW_ROLE_INPUT_METHOD, desk.greeter)));
+    CHECK(!desk.designate(foreign.pid) && !desk.designate(99) && !desk.engine.ended);
+    desk.enable();
+    desk.press(30);
+    CHECK(desk.designate(replacement.pid));
+    CHECK(desk.engine.ended && !service.readable(desk.engine) && !desk.engine.desktop);
+    desk.release(30);
+    CHECK(desk.only(desk.program, OK_WINDOW_EVENT_KEY).size() == 2);
+    CHECK(service.connect(next, 1000, role(OK_WINDOW_ROLE_INPUT_METHOD, desk.desktop_number)));
+    service.retire_process(replacement.pid, retired);
+    CHECK(next.ended && !desk.program.desktop->method && !desk.program.desktop->designated);
+    desk.close(next);
+    desk.close(wrong);
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    engine_lifetime();
     opening_identity();
     candidate_popup();
     input_method();

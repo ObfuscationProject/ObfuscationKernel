@@ -509,7 +509,7 @@ Status Service::open(Connection& connection, u32 uid, void* file, Account* candi
     return Status::success();
 }
 
-void Service::retire_process(u32 pid, Retired&)
+void Service::retire_process(u32 pid, Retired& retired)
 {
     for (auto* account = accounts_; account; account = account->next)
     {
@@ -520,6 +520,13 @@ void Service::retire_process(u32 pid, Retired&)
             {
                 end_field(false);
             }
+            for (auto& desktop : desktops_)
+            {
+                if (desktop.designated == account)
+                {
+                    revoke_method(desktop, retired);
+                }
+            }
             return;
         }
     }
@@ -529,11 +536,7 @@ void Service::close(Connection& connection, Retired& retired)
 {
     if (connection.desktop && connection.desktop->method == &connection)
     {
-        if (field_ && field_->connection->desktop == connection.desktop)
-        {
-            end_field(true);
-        }
-        connection.desktop->method = nullptr;
+        revoke_method(*connection.desktop, retired);
     }
     remove_all(connection, retired);
     connection.queue_count = 0;
@@ -569,6 +572,16 @@ void Service::close(Connection& connection, Retired& retired)
     if (connection.account)
     {
         --connection.account->connections;
+        if (!connection.account->connections)
+        {
+            for (auto& desktop : desktops_)
+            {
+                if (desktop.designated == connection.account)
+                {
+                    desktop.designated = nullptr;
+                }
+            }
+        }
         release_account(*connection.account, retired);
     }
 }
@@ -668,11 +681,12 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         {
             return Status::busy("the desktop has an input method");
         }
-        desktop->method = &connection;
-        if (field_ && field_->connection->desktop == desktop)
+        if (desktop->greeter || !desktop->designated || desktop->designated != connection.account
+            || connection.owner != uid || connection.account->retired)
         {
-            field_changed(connection);
+            return Status::permission("not the designated engine");
         }
+        desktop->method = &connection;
     }
     connection.role = request.role;
     connection.desktop = desktop;

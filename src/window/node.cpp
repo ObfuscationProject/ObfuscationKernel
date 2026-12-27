@@ -690,6 +690,14 @@ public:
     i64 ioctl(ModuleFile& file, const ModuleCall& call, u32 command, uptr argument) override
     {
         auto& connection = *static_cast<Connection*>(file.private_data);
+        {
+            const Guard guard(lock);
+            if (command != OK_WINDOW_IOC_CONNECT && (!connection.role || connection.role == OK_WINDOW_ROLE_INPUT_METHOD)
+                && !connection.opened_by(call.pid, call.euid))
+            {
+                return connection.ended ? -OK_ENXIO : -OK_EPERM;
+            }
+        }
         // A request that only reads its record.
         const auto with = [&]<typename Record>(Record record, auto&& request)
         {
@@ -703,10 +711,32 @@ public:
                     ok_window_connect{},
                     [&](const auto& record)
                     {
+                        if (record.role == OK_WINDOW_ROLE_INPUT_METHOD && !connection.opened_by(call.pid, call.euid))
+                        {
+                            return Status::permission("not the engine opener");
+                        }
                         const bool seat = !revoking && call.pid && display::seat().recent_holder() == call.pid;
                         return service.connect(connection, call.euid, record, seat);
                     }
                 );
+            case OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD:
+            {
+                ok_window_input_method record{};
+                if (auto status = load(call, argument, record); !status)
+                {
+                    return result(status);
+                }
+                return result(run(
+                    [&](Retired& retired)
+                    {
+                        if (call.euid || !connection.opened_by(call.pid, call.euid))
+                        {
+                            return Status::permission("not the manager process");
+                        }
+                        return service.designate(connection, record, retired);
+                    }
+                ));
+            }
             case OK_WINDOW_IOC_SET_TEXT_FIELD:
                 return result(text_field(connection, call, argument));
             case OK_WINDOW_IOC_RETURN_KEY:
@@ -827,7 +857,13 @@ public:
         const auto count = [&]
         {
             const Guard guard(lock);
-            return service.read(*static_cast<Connection*>(file.private_data), {events.data(), wanted});
+            auto& connection = *static_cast<Connection*>(file.private_data);
+            if (connection.role == OK_WINDOW_ROLE_INPUT_METHOD && !connection.ended
+                && !connection.opened_by(call.pid, call.euid))
+            {
+                return Result<usize>{Status::permission("not the engine process")};
+            }
+            return service.read(connection, {events.data(), wanted});
         }();
         if (!count)
         {
@@ -846,7 +882,7 @@ public:
         return (service.readable(connection) ? module_poll_in : 0U) | (connection.ended ? module_poll_hup : 0U);
     }
 
-    i64 mmap(ModuleFile& file, const ModuleCall&, const ModuleMapRequest& request, ModuleMapping& mapping) override
+    i64 mmap(ModuleFile& file, const ModuleCall& call, const ModuleMapRequest& request, ModuleMapping& mapping) override
     {
         auto& connection = *static_cast<Connection*>(file.private_data);
         const bool write = request.protection & OK_PROT_WRITE;
@@ -854,6 +890,11 @@ public:
             const Guard guard(lock);
             if (!compositor_file(file))
             {
+                if (connection.role == OK_WINDOW_ROLE_INPUT_METHOD && !connection.ended
+                    && !connection.opened_by(call.pid, call.euid))
+                {
+                    return -OK_EPERM;
+                }
                 auto buffer = service.map_buffer(connection, request.offset, request.length, write);
                 if (!buffer)
                 {

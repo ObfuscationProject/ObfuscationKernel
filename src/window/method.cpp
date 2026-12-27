@@ -2,6 +2,76 @@
 
 namespace ok::window
 {
+Status Service::designate(const Connection& manager, const ok_window_input_method& request, Retired& retired)
+{
+    if (manager_ != &manager)
+    {
+        return Status::permission("not the manager");
+    }
+    if (request.reserved)
+    {
+        return Status::invalid_argument("input method record");
+    }
+    auto* desktop = find_desktop(request.desktop);
+    if (!desktop)
+    {
+        return Status::no_device("no such desktop");
+    }
+    if (desktop->greeter)
+    {
+        return Status::permission("no input method on the greeter");
+    }
+    Account* next{};
+    if (request.pid)
+    {
+        for (auto* at = connections_; at; at = at->next)
+        {
+            if (!at->role && at->account && at->account->pid == request.pid && !at->account->retired)
+            {
+                if (at->owner != desktop->uid)
+                {
+                    return Status::permission("another user's engine");
+                }
+                next = at->account;
+                break;
+            }
+        }
+        if (!next)
+        {
+            return Status::no_device("no live engine opener");
+        }
+    }
+    revoke_method(*desktop, retired);
+    desktop->designated = next;
+    return Status::success();
+}
+
+void Service::revoke_method(Desktop& desktop, Retired& retired)
+{
+    desktop.designated = nullptr;
+    auto* method = desktop.method;
+    if (!method)
+    {
+        return;
+    }
+    if (focused_ && focused_->connection->desktop == &desktop)
+    {
+        end_field(true);
+    }
+    desktop.method = nullptr;
+    remove_all(*method, retired);
+    detach_observer(*method);
+    --desktop.connections;
+    method->desktop = nullptr;
+    method->ended = true;
+    method->field_unread = false;
+    method->queue_count = 0;
+    method->queue_lost = false;
+    watch_queue(*method);
+    notify(*method);
+    settle();
+}
+
 void Service::field_changed(Connection& connection)
 {
     connection.field_unread = true;
