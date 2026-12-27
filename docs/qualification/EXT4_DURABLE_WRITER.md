@@ -273,7 +273,9 @@ Kept separate; none of them is physical power loss on hardware.
   cut and every fourth all-issued cut on a copy-on-write view; each recovered
   tree must match a step boundary, and the final image (journal excluded) must
   hash to the value the hosted reference produced and e2fsck checked
-  (`scripts/make_ext4_durable_fixture.py --check`). This runs the code on every
+  (`scripts/make_ext4_durable_fixture.py --check`, which
+  `scripts/test_ext4_durable.py` runs first). A change of the allocation order
+  needs a new header from the same script without `--check`. This runs the code on every
   CPU profile, including the big-endian ones; the disk is modelled.
 - The OS lane (Virtio disk, journalled root, QEMU) is recorded in the OS repo.
   It also runs on 4 vCPUs on x86_64, aarch64 and rv64 (`test_durable_ext4.py

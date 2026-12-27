@@ -4,6 +4,10 @@ power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
 
   test_ext4_durable.py [--cxx g++] [--sanitize] [--output DIR] [--quick]
 
+0. Guest fixture: the committed header of the durable test point must hold what
+   the hosted reference makes from this source (make_ext4_durable_fixture.py
+   --check). A guest compares its final image with that header at boot, so a
+   change of the block allocation needs a new header.
 1. Round trip, per block size and feature profile: mke2fs makes the image, the
    durable writer mutates it (files, extent-tree growth to depth 2, htree with
    an index-node level, symlinks, links, renames, orphans, uninitialised
@@ -494,6 +498,8 @@ def main():
     tmp = Path(context.name) if context else args.output.resolve()
     if not context:
         tmp.mkdir(parents=True, exist_ok=False)
+    print(run([sys.executable, '-B', ROOT / 'scripts/make_ext4_durable_fixture.py', '--check',
+               '--cxx', args.cxx]).stdout.strip(), flush=True)
     app = tmp / 'ext4-durable-test'
     flags = ['-std=c++23', '-O1' if args.sanitize else '-O2', '-g', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
              '-DOK_ARCH_TARGET_X86_64', '-I' + str(ROOT / 'include')]
