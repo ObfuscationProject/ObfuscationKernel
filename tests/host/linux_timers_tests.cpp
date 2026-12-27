@@ -56,12 +56,11 @@ void reset_frame(sched::ThreadControlBlock& t)
     }
 }
 
-Group create(Kernel& kernel)
+Group create(Kernel& kernel, bool init = false)
 {
-    auto made = kernel.scheduler().create_user_process(
-        "linux-timers",
-        kernel.arch().make_user_context({site, hw::user_begin + 8192})
-    );
+    const auto context = kernel.arch().make_user_context({site, hw::user_begin + 8192});
+    auto made = init ? kernel.scheduler().create_init_process(context)
+                     : kernel.scheduler().create_user_process("linux-timers", context);
     CHECK(made);
     auto* p = kernel.scheduler().find(made.value());
     p->resources().personality = sched::UserPersonality::linux;
@@ -813,6 +812,59 @@ void realtime_timers(Kernel& kernel)
     retire(kernel, g);
 }
 
+void ignored_dequeue(Kernel& kernel, bool init)
+{
+    const auto g = create(kernel, init);
+    auto& process = *kernel.scheduler().find(g.pid);
+    auto& t = thread(kernel, g.pid, g.peer);
+    for (auto& member : process.thread_records())
+    {
+        member.native_signal_mask.set(40);
+    }
+    action(kernel, g, 40, init ? 0 : 1);
+    mock::now = 31000 * ms;
+    sigevent(0, 40, 0);
+    expect(call(kernel, g, g.pid, Op::timer_create, {1, event, id_out}) == 0);
+    itimerspec(spec, ms, ms);
+    expect(call(kernel, g, g.pid, Op::timer_settime, {0, 0, spec, 0}) == 0);
+    service(kernel, 31001 * ms);
+    expect(pending(kernel, g, 40));
+    const auto dequeued = native::private_timer_counters().dequeued;
+    mock::now = 31006 * ms;
+    if (init)
+    {
+        t.native_signal_mask = {};
+        expect(native::private_signal_deliver(kernel, process, t) && t.native_frame.pc == site);
+    }
+    else
+    {
+        CHECK(kernel.scheduler().activate_thread(g.pid, t.tid));
+        put(scratch, 0);
+        t.native_frame.registers[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(Op::rt_sigsuspend);
+        t.native_frame.registers[9] = scratch;
+        t.native_frame.registers[10] = 8;
+        t.syscall_pending = true;
+        bool complete = true;
+        i64 result{};
+        expect(native::private_signal_call(kernel, process, t, complete, result) && !complete);
+        expect(!native::private_signal_wait_complete(kernel, process, t, mock::now));
+        expect(t.syscall_pending && t.wait_registration.active() && t.native_signal_mask == sched::SignalMask{});
+        kernel.scheduler().put_prev(0);
+    }
+    expect(!pending(kernel, g, 40));
+    expect(native::private_timer_counters().dequeued == dequeued + 1);
+    expect(kernel.scheduler().earliest_deadline() == 31007 * ms);
+    expect(call(kernel, g, g.pid, Op::timer_getoverrun, {0}) == 5);
+    if (init)
+    {
+        native::release_process(kernel, g.pid);
+    }
+    else
+    {
+        retire(kernel, g);
+    }
+}
+
 void lifecycle(Kernel& kernel)
 {
     const auto g = create(kernel);
@@ -868,6 +920,8 @@ int main()
     interrupted_sleep(kernel);
     realtime_timers(kernel);
     lifecycle(kernel);
+    ignored_dequeue(kernel, false);
+    ignored_dequeue(kernel, true);
     const auto counters = native::private_timer_counters();
     expect(counters.armed && counters.expired && counters.signalled && counters.dequeued && counters.retried);
     expect(native::entry_stacks.accounting().leased_slots == 0);

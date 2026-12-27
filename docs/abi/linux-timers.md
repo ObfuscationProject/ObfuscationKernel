@@ -84,7 +84,10 @@ removed since the last pass. Under the signal gate, handler delivery,
 again. They use the updated overrun for the frame or return record and
 keep the original queue ticket for validation. Successful consumption
 rearms the interval timer past that sample and publishes its next deadline
-on the consuming CPU. The kernel reports `OK_TIMERS scope=hardware
+on the consuming CPU. The same accounting applies when `sigsuspend`
+drains an ignored occurrence or init drops a queued default-fatal
+signal. Neither path builds a handler frame for that occurrence.
+The kernel reports `OK_TIMERS scope=hardware
 armed=… expired=… signalled=… rearmed=… retried=…` with its interrupt report
 once a timer was armed.
 

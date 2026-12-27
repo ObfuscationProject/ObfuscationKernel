@@ -1002,6 +1002,13 @@ struct SignalDequeue
         return true;
     }
 
+    bool drop(const PrivateSignalView::Delivery& ticket)
+    {
+        Delivery selected{ticket};
+        prepare(selected);
+        return consume(selected);
+    }
+
     bool consume(const Delivery& selected)
     {
         if (!queue.consume(selected.ticket))
@@ -1302,6 +1309,7 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
         started = false;
         return false;
     }
+    SignalDequeue dequeue{queue, process.pid()};
     for (;;)
     {
         if (process.pid() == sched::user_init_pid)
@@ -1312,7 +1320,7 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
                 queue.peek(thread.native_signal_mask, next) ? actions->find(next.info.signal) : nullptr;
             if (action && private_init_drops(process, next.info.signal, *action))
             {
-                if (!queue.consume(next))
+                if (!dequeue.drop(next))
                 {
                     runtime_failure = Status::fault("private init signal drop lost owner");
                     started = false;
@@ -1410,7 +1418,6 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
 #else
         constexpr u32 cpu_context = 0xffbf;
 #endif
-        SignalDequeue dequeue{queue, process.pid()};
         const auto result = PrivateSignalDelivery::deliver(
             dequeue,
             *actions,
@@ -2995,7 +3002,7 @@ bool private_signal_wait_complete(
         // Like Linux get_signal, suspend drains unblocked ignored occurrences
         // without returning to userspace or restoring its temporary mask.
         auto queue = private_signal_pending(kernel, process, thread);
-        if (!queue.consume(selected.pending))
+        if (!SignalDequeue{queue, process.pid()}.drop(selected.pending))
         {
             runtime_failure = Status::fault("suspend ignored dequeue lost owner");
             started = false;
