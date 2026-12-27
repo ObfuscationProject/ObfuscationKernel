@@ -5,6 +5,7 @@
 #define OK_PIPE_WRITE_SIGNAL_MODEL 1
 #include "native_child_exit_runtime_fixture.hpp"
 #include "native_pending_exit.hpp"
+#include "ok/fs/procfs.hpp"
 
 namespace
 {
@@ -733,6 +734,22 @@ void under_task(Kernel& kernel, u64 pid, Read&& read)
     expect(count() > before);
 }
 
+void proc_readers(Kernel& kernel)
+{
+    const auto pid = create(kernel);
+    const auto source = kernel_proc_source(kernel);
+    fs::ProcProcess snapshot;
+    const auto before = smp::lock_stat_total(smp::LockStat::mm, false);
+    expect(source.process(source.context, pid, snapshot));
+    expect(snapshot.state == 'R' && snapshot.threads == 1 && snapshot.resident_pages == 1);
+    expect(smp::lock_stat_total(smp::LockStat::mm, false) > before);
+    under_task(kernel, pid, [&] { expect(source.system(source.context).running > 0); });
+    CHECK(kernel.scheduler().stop_process(pid, 19));
+    expect(source.process(source.context, pid, snapshot) && snapshot.state == 'T');
+    release(kernel, pid);
+    expect(!source.process(source.context, pid, snapshot));
+}
+
 void unpublished_indexes(Kernel& kernel)
 {
     const auto pid = create(kernel);
@@ -1291,6 +1308,7 @@ int main()
     own_group_orphan(kernel, false);
     unpublished_indexes(kernel);
     task_locked_readers(kernel);
+    proc_readers(kernel);
     provisional_default(kernel);
     udp_membership_gate();
     signal_during_arm(kernel);

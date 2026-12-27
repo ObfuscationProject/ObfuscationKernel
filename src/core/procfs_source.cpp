@@ -1,8 +1,7 @@
 // The kernel's side of procfs (ok/fs/procfs.hpp). Reads hold the kernel lock
 // (Node::concurrent_io is false), but path walks, stat and directory listings
-// run without it: every process is looked up and read under the task table,
-// which keeps its record. Names, credentials and sizes are bounded words that
-// an execve or a mapping change on another CPU may replace meanwhile.
+// run without it. The table protects lineage, task protects thread state
+// and mm protects the mapping count.
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/core/kernel.hpp"
@@ -71,7 +70,7 @@ usize list_pids(void* context, u64 after, std::span<u64> out)
 
 [[nodiscard]] char state_of(const sched::ProcessControlBlock& process)
 {
-    if (process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited)
+    if (process.departed())
     {
         return 'Z';
     }
@@ -92,12 +91,20 @@ usize list_pids(void* context, u64 after, std::span<u64> out)
 bool describe(void* context, u64 pid, fs::ProcProcess& out)
 {
     auto& scheduler = kernel_of(context).scheduler();
-    const TaskTableHold table{scheduler};
-    const auto* process = scheduler.find(pid);
-    if (!process)
+    // mm precedes the table. A pin keeps the record, but reap may hide it.
+    const auto pin = scheduler.pin(pid);
+    if (!pin)
     {
         return false;
     }
+    const sched::AddressSpaceGate::Hold mm{pin->resources().mm};
+    const TaskTableHold table{scheduler};
+    if (!pin.slot()->names(pid))
+    {
+        return false;
+    }
+    const sched::TaskGuard task{*pin.slot()};
+    const auto* process = pin.get();
     out = {
         .pid = process->pid(),
         .parent = process->parent_pid(),
@@ -150,7 +157,11 @@ fs::ProcSystem describe_system(void* context)
         for (const auto& process : scheduler.processes())
         {
             ++out.processes;
-            out.running += state_of(process) == 'R';
+            if (const auto pin = scheduler.pin(process.pid()))
+            {
+                const sched::TaskGuard task{*pin.slot()};
+                out.running += state_of(process) == 'R';
+            }
             if (process.pid() > out.last_pid)
             {
                 out.last_pid = process.pid();
