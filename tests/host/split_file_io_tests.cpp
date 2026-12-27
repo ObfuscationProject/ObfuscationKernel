@@ -1503,6 +1503,61 @@ void joined_read(Kernel& kernel, const std::vector<std::byte>& image)
     release(kernel, pid);
 }
 
+// Others may commit without a pause. Each call still runs after a bounded number.
+void passed_by(Kernel& kernel, const std::vector<std::byte>& image)
+{
+    auto& s = kernel.scheduler();
+    for (const auto operation : {N::read, N::write, N::ftruncate, N::fsync})
+    {
+        Disk disk(image);
+        auto volume = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(volume->mount(disk, fs::Ext4MountOptions{.batch_operations = 1, .submission = &disk}));
+        CHECK(volume->root()->create("late", fs::NodeType::regular));
+        auto* node = volume->root()->lookup("late");
+        CHECK(node && node->write(0, {user(input), page}));
+        const auto pid = create(kernel);
+        auto& p = *s.find(pid);
+        auto& t = p.leader();
+        activate(kernel, pid, pid);
+        const auto id = s.allocate_description({.readable = true, .writable = true, .node = node});
+        CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+        fs::SyncTicket other{};
+        const auto commit = [&]
+        {
+            const fs::SyncScope scope(node, other);
+            CHECK(!node->sync() && other.waiting && !other.retry);
+        };
+        commit();
+        t.syscall_pending = true;
+        bool complete = true;
+        const uptr address = operation == N::ftruncate ? 0 : input;
+        const usize size = operation == N::write ? 2 * page : page;
+        CHECK(native::dispatch(kernel, pid, {static_cast<uptr>(operation), {4, address, size}}, complete) == 0);
+        CHECK(!complete && kernel.posix().activate(0));
+        auto& request = io::requests[p.thread_index(t)];
+        usize passed{};
+        while (request.sync.retry && passed < 64)
+        {
+            // The other caller ends its commit and starts the next before this one runs.
+            ++passed;
+            CHECK(other.poll(true));
+            commit();
+            CHECK(native::step(kernel));
+        }
+        CHECK(passed == fs::SyncTicket::join_limit);
+        for (usize turn = 0; t.syscall_pending && turn < 64; ++turn)
+        {
+            // The second page waits for commits again.
+            CHECK(request.progress.done != page || !request.sync.joins);
+            CHECK(native::step(kernel));
+        }
+        const bool transfer = operation == N::read || operation == N::write;
+        CHECK(!t.syscall_pending && t.native_frame.registers[14] == (transfer ? size : 0));
+        CHECK(other.poll(true) && !disk.active && !io::owners && !io::polling);
+        release(kernel, pid);
+    }
+}
+
 void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, memory::MemoryManager& memory)
 {
     auto& s = kernel.scheduler();
@@ -1938,6 +1993,7 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
     automatic_writes(kernel, image, memory);
     competing_calls(kernel, image, memory);
     joined_read(kernel, image);
+    passed_by(kernel, image);
     stopped_truncation(kernel, image, memory);
     deferred_cleanup(image, memory);
     checkpoint_helpers(image, memory);

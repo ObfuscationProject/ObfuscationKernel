@@ -102,14 +102,15 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
         }
         // Captured calls have not touched the mount yet. Retry admission
         // after helping the owner, even when the arriving call is fsync.
-        if (auto* ticket = SyncScope::current(node))
+        if (auto* ticket = SyncScope::current(node); ticket && ticket->joins < SyncTicket::join_limit)
         {
             bind_checkpoint(*ticket);
             ticket->retry = true;
             gate_.leave();
             return Status::would_block("ext4 checkpoint owns the batch");
         }
-        // An operation already in progress cannot restart its path walk.
+        // An operation already in progress cannot restart its path walk, and
+        // one passed by too often waits no more.
         // Help the older batch to completion before touching its buffers.
         if (auto status = finish_checkpoint(nullptr); !status)
         {

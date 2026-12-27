@@ -21,6 +21,11 @@ struct SyncTicket
     bool waiting{};
     bool draining{};
     bool retry{}; // Joined before admission. The original operation still has to run.
+    // Checkpoints of others met since the call last moved data. Callers that
+    // commit without a pause could pass it by for ever: at the limit it drains
+    // the one it meets and is admitted in the same gate turn.
+    static constexpr u32 join_limit = 8;
+    u32 joins{};
     u64 request{};
     bool (*ready)(void*, u64, u64){};
     // A pending write already copied the input and resolved append.

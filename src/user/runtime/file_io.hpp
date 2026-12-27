@@ -75,6 +75,7 @@ struct Request
     };
 
     linux_file_io::Progress progress{};
+    usize counted{}; // The progress that sync.joins counts from.
 
     void target_truncation(sched::SchedulerState& scheduler, usize size)
     {
@@ -531,6 +532,7 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
             // Staging it may have crossed vectors: find the range anew.
             request.progress.index = request.progress.start = 0;
             sync.retry = false;
+            ++sync.joins;
         }
         else
         {
@@ -543,6 +545,10 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
             }
             sync.length = 0;
         }
+    }
+    if (std::exchange(request.counted, request.progress.done) != request.progress.done)
+    {
+        sync.joins = 0;
     }
     if (request.owns && stop_signal(request).load(std::memory_order_acquire))
     {
