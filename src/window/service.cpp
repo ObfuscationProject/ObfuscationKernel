@@ -499,34 +499,58 @@ void Service::index_group(Window& window, bool force)
 
 // ---- Connections and desktops ------------------------------------------------
 
-Status Service::open(Connection& connection, u32 uid, void* file, Account* candidate)
+Designation* Service::pending_open(u32 pid, u32 uid, Connection& connection)
 {
-    Designation* grant{};
-    if (candidate && candidate->pid)
+    if (pid)
     {
         for (auto& desktop : desktops_)
         {
             if (desktop.number && desktop.uid == uid)
             {
-                if (desktop.shell_grant.next_pid == candidate->pid)
+                if (desktop.shell_grant.next_pid == pid || desktop.method_grant.next_pid == pid)
                 {
-                    grant = &desktop.shell_grant;
-                    break;
-                }
-                if (desktop.method_grant.next_pid == candidate->pid)
-                {
-                    grant = &desktop.method_grant;
-                    break;
+                    const bool shell = desktop.shell_grant.next_pid == pid;
+                    connection.reserved_role = shell ? OK_WINDOW_ROLE_SHELL : OK_WINDOW_ROLE_INPUT_METHOD;
+                    connection.reserved_desktop = desktop.number;
+                    return shell ? &desktop.shell_grant : &desktop.method_grant;
                 }
             }
         }
     }
-    u32 open = 0;
+    return nullptr;
+}
+
+Status Service::open(Connection& connection, u32 uid, void* file, Account* candidate)
+{
+    auto* grant = pending_open(candidate ? candidate->pid : 0, uid, connection);
+    u32 open = 0, total = 0, protected_opens = 0, managers = 0;
     for (const auto* other = connections_; other; other = other->next)
     {
-        open += other->owner == uid;
+        if (!other->reserved_role)
+        {
+            ++total;
+            open += other->owner == uid;
+        }
+        else
+        {
+            protected_opens += other->reserved_role == connection.reserved_role
+                               && other->reserved_desktop == connection.reserved_desktop;
+            managers += other->reserved_role == OK_WINDOW_ROLE_MANAGER;
+        }
     }
-    if (uid && open >= user_connection_capacity)
+    if (grant && protected_opens >= 2)
+    {
+        return Status::no_space("service files still held");
+    }
+    if (!grant && total >= ordinary_connections)
+    {
+        if (uid || managers >= 2)
+        {
+            return Status::no_space("window connections");
+        }
+        connection.reserved_role = OK_WINDOW_ROLE_MANAGER;
+    }
+    if (!grant && uid && open >= user_connection_capacity)
     {
         return Status::no_space("the user's connections");
     }
@@ -543,7 +567,11 @@ Status Service::open(Connection& connection, u32 uid, void* file, Account* candi
             account->next = accounts_;
             accounts_ = account;
         }
-        if (account->connections == process_connection_capacity)
+        if (!uid && !grant && account->connections >= process_connection_capacity && managers < 2)
+        {
+            connection.reserved_role = OK_WINDOW_ROLE_MANAGER;
+        }
+        if (!connection.reserved_role && account->connections >= process_connection_capacity)
         {
             return Status::no_space("the process's connections");
         }
@@ -732,6 +760,11 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     {
         return Status::busy("the connection has a role");
     }
+    if (connection.reserved_role
+        && (request.role != connection.reserved_role || request.desktop != connection.reserved_desktop))
+    {
+        return Status::permission("open reserved for another role");
+    }
     if (request.role != OK_WINDOW_ROLE_PROGRAM && connection.opener_retired)
     {
         return Status::permission("retired opener");
@@ -792,7 +825,9 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
     {
         return Status::permission("another user's desktop");
     }
-    if (desktop->connections == desktop_connection_capacity)
+    if (request.role == OK_WINDOW_ROLE_PROGRAM
+        && desktop->connections
+               >= desktop_connection_capacity + (desktop->shell != nullptr) + (desktop->method != nullptr))
     {
         return Status::no_space("the desktop's connections");
     }
@@ -1139,13 +1174,20 @@ Status Service::reserve_window(Connection& connection, ok_window_create& request
             return Status::no_space("desktop layers");
         }
     }
-    if (connection.window_count == OK_WINDOW_MAX_WINDOWS || desktop.windows == OK_WINDOW_MAX_DESKTOP_WINDOWS)
+    const auto shell = desktop.shell ? desktop.shell->window_count : 0;
+    const auto method = desktop.method ? desktop.method->window_count : 0;
+    const bool protected_window =
+        (&connection == desktop.shell && shell < OK_WINDOW_MAX_LAYERS) || (&connection == desktop.method && !method);
+    const auto ordinary =
+        desktop.windows - (shell < OK_WINDOW_MAX_LAYERS ? shell : OK_WINDOW_MAX_LAYERS) - (method != 0);
+    if (connection.window_count == OK_WINDOW_MAX_WINDOWS
+        || (!protected_window && ordinary >= OK_WINDOW_MAX_PROGRAM_WINDOWS))
     {
         return Status::no_space("the windows");
     }
     if (connection.account)
     {
-        if (connection.account->windows == process_window_capacity)
+        if (!protected_window && connection.account->windows >= process_window_capacity)
         {
             return Status::no_space("the process's windows");
         }

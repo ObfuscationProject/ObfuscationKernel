@@ -44,7 +44,8 @@ constexpr usize buffer_tables(usize pages)
 inline constexpr u32 buffer_offset_shift = 12;
 inline constexpr u32 last_buffer_number = 0xffff;
 // Connections one user other than root may hold open, in all roles.
-inline constexpr u32 user_connection_capacity = 224;
+inline constexpr u32 user_connection_capacity = OK_WINDOW_MAX_CONNECTIONS;
+inline constexpr u32 ordinary_connections = 220;
 inline constexpr u32 desktop_connection_capacity = OK_WINDOW_MAX_CONNECTIONS;
 inline constexpr u32 process_connection_capacity = 64;
 inline constexpr u32 process_window_capacity = OK_WINDOW_MAX_DESKTOP_WINDOWS / 2;
@@ -335,6 +336,8 @@ struct Connection
     Window* reservations{};
     u32 window_count{};
     u32 last_buffer{};
+    u32 reserved_role{};
+    u32 reserved_desktop{};
 
     [[nodiscard]] bool opened_by(u32 pid, u32 uid) const
     {
@@ -424,6 +427,7 @@ public:
     // caller holds the seat lease.
     // The node lends a fresh account. Only the first open retains it.
     Status open(Connection& connection, u32 uid, void* file, Account* candidate = nullptr);
+    Designation* pending_open(u32 pid, u32 uid, Connection& connection);
     void retire_process(u32 pid, Retired& retired);
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);

@@ -713,7 +713,7 @@ identify which resource ran out. Check the failed operation and errno.
 A program opening one descriptor per window can still hit its file limit.
 Starting a new process per window can still fill the process table.
 
-`OK_WINDOW_MAX_CONNECTIONS` now gives the service's limit of 224 programs
+`OK_WINDOW_MAX_CONNECTIONS` now gives the service's limit of 212 programs
 per desktop. That constant sizes no wire array. The compositor uses
 `OK_WINDOW_MAX_DESKTOP_WINDOWS` for its scene, picture and title arrays.
 A desktop still has at most 256 windows, including popups and hidden windows.
@@ -723,8 +723,8 @@ whole number and the connection. Picture and buffer numbers use values
 
 | Admission | Bound | Charge and release |
 | --- | --- | --- |
-| Connections | 64 per opening PID, 224 per non-root opening UID (formerly 128), 224 programs per desktop (formerly 64) | All roles count on open. A desktop counts a program on connection. The 256 kernel files include the manager and compositor. |
-| Windows | 64 per connection, 128 per opening PID, 256 per desktop | One record on creation, returned on destruction, parent removal, desktop end or final file release. |
+| Connections | 64 per opening PID, 212 per non-root opening UID, 212 programs per desktop | 220 ordinary opens system-wide including the compositor. The 256 kernel files leave two each for the manager, nine shells and eight engines. A protected open can only connect as its intended role. |
+| Windows | 64 per connection, 128 per opening PID, 247 ordinary per desktop plus eight for its shell and one for its engine | One record on creation, returned on destruction, parent removal, desktop end or final file release. |
 | Buffer storage | Half of managed RAM less the shared revocation page globally, a quarter per desktop, an eighth reserved within the global allowance for the greeter | Data and table pages count together at every level. One opening PID can hold half a desktop allowance across all its connections. Clipboard storage counts against the desktop and global limits. Mapping lengths cover data only. |
 | Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views, eight greeter mappings and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
 
@@ -758,9 +758,9 @@ programs on the greeter desktop share eight slots for direct mappings of
 their own buffers. The node checks the desktop at mmap time, so this also
 works for a non-root greeter. Old mappings occupy their slots until released.
 
-The two 224 limits leave 32 of the kernel's 256 file slots outside
-any one desktop or non-root UID. Several users together can still fill
-the kernel file table. The opener's account follows the file through
+NEXT_OPEN protects a service file even at the ordinary PID and UID
+limits. At saturation a root open is restricted to the manager.
+The opener's account follows the file through
 duplication, passing and fork. A process using connections from two
 opening PIDs can therefore hold more than 128 windows.
 A mapping charges its own address space for the area. A compositor mapping

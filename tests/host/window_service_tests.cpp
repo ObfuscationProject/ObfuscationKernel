@@ -642,16 +642,16 @@ void windows()
     // Per connection and per desktop.
     std::vector<std::unique_ptr<Connection>> programs;
     usize made = 1;
-    while (made < OK_WINDOW_MAX_DESKTOP_WINDOWS)
+    while (made < OK_WINDOW_MAX_PROGRAM_WINDOWS)
     {
         programs.push_back(std::make_unique<Connection>());
         CHECK(service.open(*programs.back(), 1000, nullptr));
         CHECK(service.connect(*programs.back(), 1000, role(OK_WINDOW_ROLE_PROGRAM, model.desktop_number)));
-        for (u32 i = 0; i < OK_WINDOW_MAX_WINDOWS && made < OK_WINDOW_MAX_DESKTOP_WINDOWS; ++i, ++made)
+        for (u32 i = 0; i < OK_WINDOW_MAX_WINDOWS && made < OK_WINDOW_MAX_PROGRAM_WINDOWS; ++i, ++made)
         {
             CHECK(model.window(*programs.back(), toplevel()));
         }
-        if (made < OK_WINDOW_MAX_DESKTOP_WINDOWS)
+        if (made < OK_WINDOW_MAX_PROGRAM_WINDOWS)
         {
             CHECK(code(model.window(*programs.back(), toplevel()).status()) == StatusCode::no_space);
         }
@@ -4660,11 +4660,9 @@ void full_desktop(Machine& machine)
     CHECK(compositor(OK_WINDOW_IOC_SET_SCREEN, screen) == 0);
     connect = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
     std::vector<std::unique_ptr<Program>> clients;
-    constexpr usize count = OK_WINDOW_MAX_DESKTOP_WINDOWS;
+    constexpr usize count = OK_WINDOW_MAX_PROGRAM_WINDOWS;
     std::array<int, 8> owners{};
-    static_assert(
-        count >= 256 && OK_WINDOW_MAX_CONNECTIONS == 224 && desktop_connection_capacity == OK_WINDOW_MAX_CONNECTIONS
-    );
+    static_assert(count == 247 && desktop_connection_capacity == OK_WINDOW_MAX_CONNECTIONS);
     for (usize i = 0; i < desktop_connection_capacity; ++i)
     {
         clients.push_back(std::make_unique<Program>(machine, desktop.uid, 100 + i % owners.size()));
@@ -4727,18 +4725,34 @@ void full_desktop(Machine& machine)
         CHECK(entries[i].window == numbers[i] && entries[i].damage_count);
         CHECK(map(compositor, &compositor, i, entries[i].offset) == frames[i]);
     }
+    // No ordinary file, desktop connection or window slot remains for this UID.
+    ok_window_designate grant{sizeof(grant), desktop.desktop, 400, OK_WINDOW_DESIGNATE_NEXT_OPEN};
+    CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_SHELL, grant));
+    Program support(machine, desktop.uid, 400);
+    CHECK(support(OK_WINDOW_IOC_CONNECT, connect) == -OK_EPERM);
+    auto as_shell = role(OK_WINDOW_ROLE_SHELL, desktop.desktop);
+    CHECK(!support(OK_WINDOW_IOC_CONNECT, as_shell));
+    for (u32 i = 0; i < OK_WINDOW_MAX_LAYERS; ++i)
+    {
+        auto layer = toplevel(0, 0);
+        layer.kind = OK_WINDOW_KIND_LAYER;
+        CHECK(!support(OK_WINDOW_IOC_CREATE_WINDOW, layer));
+    }
+    CHECK(support(OK_WINDOW_IOC_CREATE_WINDOW, full) == -OK_ENOSPC);
+    support.close();
+
     // Invisible windows keep their pictures but do not join the delivered frame.
     auto hidden = sized<ok_window_desktop>();
     hidden.uid = 1001;
     CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, hidden) == 0);
     connect = role(OK_WINDOW_ROLE_PROGRAM, hidden.desktop);
     std::vector<std::unique_ptr<Program>> others;
-    for (usize i = 0; i < count / OK_WINDOW_MAX_WINDOWS; ++i)
+    for (usize i = 0; i * OK_WINDOW_MAX_WINDOWS < count; ++i)
     {
         others.push_back(std::make_unique<Program>(machine, hidden.uid, 200 + i));
         auto& client = *others.back();
         CHECK(client(OK_WINDOW_IOC_CONNECT, connect) == 0);
-        for (usize j = 0; j < OK_WINDOW_MAX_WINDOWS; ++j)
+        for (usize j = 0; j < OK_WINDOW_MAX_WINDOWS && i * OK_WINDOW_MAX_WINDOWS + j < count; ++j)
         {
             auto window = toplevel(32, 32);
             CHECK(client(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
@@ -4752,7 +4766,7 @@ void full_desktop(Machine& machine)
     CHECK(areas.statistics().areas == count * 5);
     auto* desk = static_cast<Connection*>(clients.front()->file->private_data)->desktop;
     CHECK(desk->index->highest(799, 599, false) == nullptr);
-    CHECK(desk->index->highest(32, 34, false)->number == numbers[count - 8]);
+    CHECK(desk->index->highest(32, 34, false)->number == numbers[(count - 1) / 8 * 8]);
     CHECK(desk->index->highest(0, 0, true)->number == numbers.back());
     // Compare the index to the scene, including frame edges and misses.
     for (i32 y = 0; y < 600; y += 7)

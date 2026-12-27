@@ -68,7 +68,7 @@
 
 #define OK_WINDOW_MAX_RECORD 4096U
 #define OK_WINDOW_MAX_DESKTOPS 9U      /* the greeter's included */
-#define OK_WINDOW_MAX_CONNECTIONS 224U /* programs per desktop */
+#define OK_WINDOW_MAX_CONNECTIONS 212U /* programs per desktop */
 #define OK_WINDOW_MAX_WINDOWS 64U      /* per connection */
 #define OK_WINDOW_MAX_DESKTOP_WINDOWS 256U
 #define OK_WINDOW_MAX_BUFFERS 3U /* per window */
@@ -416,7 +416,9 @@ struct ok_window_task
     uint32_t reserved;
 };
 
+/* Eight shell windows and one candidate are outside ordinary admission. */
 #define OK_WINDOW_MAX_LAYERS 8U
+#define OK_WINDOW_MAX_PROGRAM_WINDOWS (OK_WINDOW_MAX_DESKTOP_WINDOWS - OK_WINDOW_MAX_LAYERS - 1U)
 #define OK_WINDOW_LAYER_BACKGROUND 1U
 #define OK_WINDOW_LAYER_PANEL 2U
 #define OK_WINDOW_LAYER_OVERLAY 3U

@@ -50,6 +50,10 @@ bool revoking{};
 constinit std::array<InputDecoder, OK_INPUT_MAX_DEVICES> decoders{};
 
 constexpr usize read_chunk = 16;
+static_assert(
+    ordinary_connections + 2 * (1 + OK_WINDOW_MAX_DESKTOPS + OK_WINDOW_MAX_DESKTOPS - 1)
+    == fs::ModuleFileTable::kernel_file_capacity
+);
 
 i64 result(const Status& status)
 {
