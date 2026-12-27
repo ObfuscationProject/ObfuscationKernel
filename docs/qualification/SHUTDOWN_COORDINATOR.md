@@ -33,8 +33,9 @@ immediately after the entire native step returns, before input or GUI work.
 
 At the committed outer boundary, once native steps have left, the native
 adapter stops periodic storage housekeeping and drains its checkpoint
-through the filesystem before the driver's second preflight. A drain error
-or exhausted poll budget fails the boundary and prevents seal and dispatch.
+through the filesystem before the driver's second preflight. The driver's
+request deadline bounds the wait; the kernel adds no limit of its own. A drain
+error fails the boundary and prevents seal and dispatch.
 An uncommitted reservation or refused request leaves housekeeping active.
 
 Advancement then revalidates capabilities, closes admission,

@@ -178,9 +178,9 @@ device wait or keeps a gate across a scheduler turn.
 After COMMIT, CPU 0 waits for native steps to leave, stops the age hook
 and polls its ticket through the filesystem before storage revalidation.
 Only the filesystem can consume the completion and advance the journal.
-An error stops shutdown. If the poll limit expires, the mount keeps its
-outstanding batch and the driver stays live. PREPARE and refused COMMIT
-leave housekeeping running.
+An error stops shutdown. The driver's deadline for each request is the only
+time limit, so a slow disk delays a shutdown and does not fail it.
+PREPARE and refused COMMIT leave housekeeping running.
 
 The other split ticket belongs to a file call. Group exit drains even a
 parked fsync before the child can be reaped. Page-cache write-back uses

@@ -50,21 +50,10 @@ Status stop_storage_housekeeping()
     {
         return {};
     }
-    // Poll without waiting for the gate so the limit covers contention too.
-    periodic.yield = nullptr;
+    // The driver bounds each request by its own deadline. A limit here would
+    // give up on a slow but healthy disk, and a failed boundary is final.
     const smp::SpinningScope spinning;
-    constexpr usize poll_limit = 1u << 26;
-    for (usize attempt = 0; attempt < poll_limit; ++attempt)
-    {
-        const auto status = periodic.poll();
-        if (!periodic.mount)
-        {
-            return status;
-        }
-        smp::serve_while_spinning();
-    }
-    // Keep the ticket: the device may still borrow the batch.
-    return Status::io_error("storage housekeeping drain timed out");
+    return periodic.poll(true);
 }
 
 Status run_storage_housekeeping(u64 now_ns)

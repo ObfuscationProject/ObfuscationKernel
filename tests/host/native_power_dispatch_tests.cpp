@@ -313,7 +313,7 @@ void preflight(Kernel& kernel)
 void periodic_shutdown(Kernel& kernel, std::string_view mode)
 {
     const bool stalled = mode == "periodic-timeout";
-    Status completion = stalled                      ? Status::would_block()
+    Status completion = stalled                      ? Status::io_error("periodic request timed out")
                         : mode == "periodic-failure" ? Status::io_error("periodic flush failed")
                                                      : Status{};
     fs::set_storage_housekeeping(
@@ -323,11 +323,12 @@ void periodic_shutdown(Kernel& kernel, std::string_view mode)
             CHECK(ticket && !storage_pending);
             storage_pending = true;
             ticket->mount = context;
-            ticket->advance = [](void* mount, u64, fs::SyncTicket*)
+            ticket->advance = [](void* mount, u64, fs::SyncTicket* next)
             {
-                CHECK(native::steps_closed.load() && storage_pending);
+                // To the end in one call: the driver, not the kernel, gives up.
+                CHECK(!next && native::steps_closed.load() && storage_pending);
                 const auto status = *static_cast<Status*>(mount);
-                storage_pending = status.code() == StatusCode::would_block;
+                storage_pending = status.message() == "periodic request timed out";
                 return status;
             };
             return Status::would_block();
@@ -342,7 +343,7 @@ void periodic_shutdown(Kernel& kernel, std::string_view mode)
     if (!completion)
     {
         CHECK(boundary_status.code() == StatusCode::io_error);
-        CHECK(boundary_status.message() == (stalled ? "storage housekeeping drain timed out" : completion.message()));
+        CHECK(boundary_status.message() == completion.message());
         CHECK(storage_preflights == 1 && !storage_seals && boundary_action == SystemPowerAction::none);
     }
     else
@@ -353,7 +354,7 @@ void periodic_shutdown(Kernel& kernel, std::string_view mode)
     completion = {};
     CHECK(fs::run_storage_housekeeping(1 + fs::storage_housekeeping_interval_ns) && storage_pending == stalled);
     fs::set_storage_housekeeping(nullptr, nullptr);
-    CHECK(!storage_pending);
+    CHECK(storage_pending == stalled);
 }
 
 void pending(Kernel& kernel)
