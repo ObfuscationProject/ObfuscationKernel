@@ -8,10 +8,13 @@
 // wake completes it), poll and epoll readiness, anonymous files installed by
 // an ioctl and got back by fget, dup, SCM_RIGHTS, close and process exit
 // releasing every file exactly once.
+#include "../kernel/model/audio.hpp"
 #include "native_runtime_units.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/fs/devfs.hpp"
 #include "ok/fs/sysfs.hpp"
+#include "ok/uapi/audio.h"
 #include "ok/uapi/window.h"
 #include "ok/user/linux_bootstrap.hpp"
 #include "ok/window/node.hpp"
@@ -790,6 +793,164 @@ void window_waits(Kernel& kernel)
     std::puts("PASS hosted windows: task slots, poll with child events, epoll, close during wait and exit");
 }
 
+void audio_waits(Kernel& kernel)
+{
+    using N = syscall::Number;
+    static audio::model::Fake output;
+    CHECK(audio::playback().attach(output, "fake") && audio::start_service());
+    auto& scheduler = kernel.scheduler();
+    auto& posix = kernel.posix();
+    const auto context = kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096});
+    auto manager = scheduler.create_user_process("manager", context);
+    auto mixer = scheduler.create_user_process("mixer", context);
+    CHECK(manager && mixer);
+    auto activate = [&](sched::ProcessId caller)
+    {
+        pid = caller;
+        CHECK(posix.activate(pid));
+    };
+    activate(manager.value());
+    scheduler.find(pid)->set_credentials(user::root_credentials());
+    auto windows = posix.open("/dev/windows", posix::o_RDWR);
+    CHECK(windows);
+    put(0, ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_MANAGER, 0, {}});
+    CHECK(native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
+    const auto create = [&](u32 flags)
+    {
+        put(0, ok_window_desktop{sizeof(ok_window_desktop), 42, flags, 0});
+        CHECK(native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_CREATE_DESKTOP, ua(0)) == 0);
+        return get<ok_window_desktop>(0).desktop;
+    };
+    const auto greeter = create(OK_WINDOW_DESKTOP_GREETER);
+    const auto desktop_id = create(0);
+    CHECK(native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_SHOW_DESKTOP, desktop_id) == 0);
+    auto authority = posix.open("/dev/audio0", posix::o_RDONLY);
+    CHECK(authority);
+    auto& process = *scheduler.find(mixer.value());
+    auto& thread = process.leader();
+    thread.native_active = true;
+    process.set_credentials({42, 42, 42, 42});
+    activate(mixer.value());
+    CHECK(!posix.open("/dev/audio0", posix::o_WRONLY));
+    activate(manager.value());
+    put_string(0, "/dev/audio0");
+    CHECK(!native_call(N::chown, ua(0), 42, 42));
+    const auto play = [&](u64 session)
+    {
+        put(0, ok_audio_session{sizeof(ok_audio_session), 1, session, 1, 0});
+        CHECK(!native_call(N::ioctl, authority.value(), OK_AUDIO_IOC_SESSION, ua(0)));
+        activate(mixer.value());
+        const auto mixer_fd = posix.open("/dev/audio0", posix::o_WRONLY | posix::o_NONBLOCK);
+        CHECK(mixer_fd);
+        const auto fd = mixer_fd.value();
+        put(0, ok_audio_lease{sizeof(ok_audio_lease), 1, session, 0, {}});
+        CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_ACQUIRE, ua(0)));
+        auto lease = get<ok_audio_lease>(0);
+        put(64, ok_audio_config{sizeof(ok_audio_config), 1, session, lease.generation, 1, 48000, 2, 960, 6, 0});
+        CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_CONFIGURE, ua(64)));
+        CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_PREPARE, ua(0)));
+        for (u32 i = 0; i < 5; ++i)
+        {
+            CHECK(native_call(N::write, fd, ua(256), 3840) == 3840);
+        }
+        CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_START, ua(0)));
+        ok_audio_status snapshot{};
+        snapshot.size = sizeof(snapshot);
+        snapshot.version = 1;
+        snapshot.session = session;
+        snapshot.generation = lease.generation;
+        put(64, snapshot);
+        CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_GET_STATUS, ua(64)));
+        CHECK(get<ok_audio_status>(64).queued_periods == 5);
+        return fd;
+    };
+
+    auto fd = play(1);
+    put(128, ok_pollfd{fd, OK_POLLOUT, 0});
+    CHECK(native_call(N::poll, ua(128), 1, ~uptr{0}) == 0 && !done);
+    scheduler.put_prev(0);
+    activate(manager.value());
+    CHECK(output.consume());
+    audio::poll_device();
+    CHECK(thread.wait_registration.completion() != sched::WaitCompletion::ready);
+    CHECK(output.consume());
+    audio::poll_device();
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    activate(mixer.value());
+    scheduler.settle_wait_links(0);
+    bool complete = true;
+    auto resumed = native::resume_owned_wait(kernel, process, thread, complete);
+    CHECK(resumed && *resumed == 1 && complete && get<ok_pollfd>(128).revents == OK_POLLOUT);
+    process.resources().personality = sched::UserPersonality::linux;
+    using D = lu::DesktopCodec<lu::Profile::x86_64>;
+    const auto epfd = desktop(D::epoll_create1, 0, 0, 0);
+    put<u32>(0, D::epollin);
+    put<u64>(4, 42);
+    CHECK(epfd >= 0 && desktop(D::epoll_ctl, epfd, D::epoll_ctl_add, fd, ua(0)) == 0);
+    CHECK(desktop(D::epoll_wait, epfd, ua(128), 1, -1) == 0 && !done);
+    scheduler.put_prev(0);
+    activate(manager.value());
+    CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_LOCK, desktop_id));
+    CHECK(!output.depth && output.last_discard && !audio::playback().admitted());
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    activate(mixer.value());
+    scheduler.settle_wait_links(0);
+    complete = true;
+    resumed = native::resume_owned_wait(kernel, process, thread, complete);
+    CHECK(resumed && *resumed == 1 && complete && get<u32>(128) == OK_POLLHUP);
+    CHECK(posix.close(epfd) && posix.close(fd));
+    activate(manager.value());
+    CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_UNLOCK, desktop_id));
+    CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_SHOW_DESKTOP, desktop_id));
+    CHECK(!audio::playback().admitted());
+    fd = play(3);
+    activate(manager.value());
+    CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_SHOW_DESKTOP, greeter));
+    CHECK(!output.depth && !audio::playback().admitted());
+    activate(mixer.value());
+    CHECK(posix.close(fd));
+    activate(manager.value());
+    CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_SHOW_DESKTOP, desktop_id));
+    CHECK(display::seat().acquire(pid, [](display::SeatPid) { return true; }));
+    fd = play(5);
+    activate(manager.value());
+    CHECK(display::seat().revoke(mock::now) == pid && !audio::playback().admitted() && !output.depth);
+    CHECK(display::seat().take_revocation() == pid);
+    activate(mixer.value());
+    CHECK(posix.close(fd));
+    activate(manager.value());
+    fd = play(7);
+
+    auto pair = posix.unix_socketpair(0);
+    CHECK(pair);
+    const std::array<i32, 1> rights{fd};
+    const std::array<std::byte, 1> payload{std::byte{1}};
+    CHECK(posix.send_unix_rights(pair.value()[0], payload, rights).value() == 1);
+    const auto child = scheduler.fork_process(pid);
+    CHECK(child);
+    activate(child.value());
+    CHECK(native_call(N::write, fd, ua(256), 3840) == -OK_EACCES);
+    std::array<std::byte, 1> data{};
+    auto received = posix.prepare_unix_receive(pair.value()[1], data, 1);
+    CHECK(received);
+    auto passed = received.value().descriptors()[0];
+    CHECK(received.value().commit().value() == 1);
+    CHECK(native_call(N::write, passed, ua(256), 3840) == -OK_EACCES);
+    activate(mixer.value());
+    CHECK(output.running);
+    native::finish(kernel, pid, 0);
+    CHECK(native::runtime_status() && !output.running && !output.depth && !audio::playback().owner().file);
+    activate(child.value());
+    put(128, ok_pollfd{passed, OK_POLLOUT, 0});
+    CHECK(native_call(N::poll, ua(128), 1, 0) == 1 && get<ok_pollfd>(128).revents == OK_POLLHUP);
+    native::finish(kernel, pid, 0);
+    activate(manager.value());
+    CHECK(audio::lifecycle.shutdown && audio::lifecycle.shutdown() && output.resets == 1);
+    native::finish(kernel, pid, 0);
+    CHECK(native::runtime_status() && !fs::kernel_module_files.statistics().files);
+    std::puts("PASS hosted audio dispatch, poll refill, epoll lock, switch, rescue, fork, SCM_RIGHTS and exit");
+}
+
 constexpr i64 at_fdcwd = -100;
 constexpr u64 o_rdwr = 2, o_nonblock = 0x800, o_cloexec = 0x80000;
 } // namespace
@@ -1104,4 +1265,5 @@ int main()
     );
     display_exit(kernel);
     window_waits(kernel);
+    audio_waits(kernel);
 }

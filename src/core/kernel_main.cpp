@@ -2,6 +2,7 @@
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/arch/terminal_power.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/boot/boot_memory.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/native_shutdown.hpp"
@@ -137,6 +138,7 @@ namespace ok::detail
             ok::smp::bkl_unlock();
         }
         static_cast<void>(ok::interrupt::drain_platform_irqs());
+        ok::audio::poll_device();
         // Retain link failure in the executor; unrelated tasks keep running.
         static_cast<void>(ok::ok_poll_network());
         // Storage housekeeping: the root provider's batch commits by age. The
@@ -313,6 +315,10 @@ extern "C" [[noreturn]] void kernel_main()
     }
     if (status.ok() && ok_boot_archive != nullptr)
     {
+        if (auto playback = ok::audio::start_service(); !playback)
+        {
+            platform_write("OK_AUDIO unavailable\n");
+        }
         auto native = ok::ok_start_userland(ok_boot_archive());
         if (!native.ok())
         {

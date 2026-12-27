@@ -1,4 +1,5 @@
 // Native page pool, address-space retirement, mmap/mprotect/munmap/brk and fork copies.
+#include "ok/audio/node.hpp"
 #include "ok/fs/display_node.hpp"
 #include "ok/uapi/window.h"
 #include "private.hpp"
@@ -1036,6 +1037,11 @@ void release(hw::AddressSpace& space, Pages& pages)
 // address space just dropped); seat0's lease ends with them.
 void release_process_memory(sched::ProcessControlBlock& process)
 {
+    // Fork and descriptor passing can keep a module file alive past exit.
+    if (audio::lifecycle.exit)
+    {
+        audio::lifecycle.exit(static_cast<u32>(process.pid()));
+    }
     release_address_space(process.resources());
     // Module file mappings close once the space is gone (map_close may wait).
     if (auto status = module_mappings.detach(&process.resources()); !status && runtime_failure)

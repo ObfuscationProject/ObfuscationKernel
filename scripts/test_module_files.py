@@ -67,7 +67,7 @@ def main():
         subprocess.run([*cxx, *warnings, "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", *flags,
                         "-DOK_ARCH_TARGET_X86_64", "-I", str(root / "include"),
                         *(str(path) for path in sources), str(root / "src/window/node.cpp"),
-                        str(root / "src/window/service.cpp"), "-o", str(runtime)], check=True)
+                        str(root / "src/window/service.cpp"), str(root / "src/audio/node.cpp"), "-o", str(runtime)], check=True)
         subprocess.run([str(runtime)], check=True)
         # The signal model compiles the same units with the signal runtime.
         signals = Path(directory) / "module-file-signals"

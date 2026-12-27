@@ -506,6 +506,7 @@ Status start_service()
     {
         return {};
     }
+    lifecycle = {retire_process, revoke, shutdown};
     auto& files = fs::kernel_module_files;
     auto region =
         files.register_region(fs::kernel_file_slot, fs::audio_major, fs::audio_minor, 1, "audio", node, nullptr);
@@ -523,7 +524,11 @@ Status start_service()
 
 void poll_device()
 {
-    static_cast<void>(run([] { return playback().service(); }, true));
+    // The attachment name is immutable once boot hands off to this loop.
+    if (!playback().name().empty())
+    {
+        static_cast<void>(run([] { return playback().service(); }, true));
+    }
 }
 
 void retire_process(u32 pid)

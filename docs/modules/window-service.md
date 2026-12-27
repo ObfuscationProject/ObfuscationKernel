@@ -37,6 +37,11 @@ keeps the file and buffer alive until the fault finishes (`module-files.md`).
 Mode 0666: anyone may open it. What a connection may do depends on the role it
 takes, and the kernel decides that from the caller's effective uid.
 
+The node revokes [playback](audio.md) when the visible desktop changes,
+including when a lock selects the greeter. It also revokes on manager close
+or seat loss. The device operation runs outside the window lock. Neither
+showing a desktop nor unlocking one grants playback.
+
 ## Rules
 
 - **Desktops.** Only the manager (root, one at a time) makes, ends and shows

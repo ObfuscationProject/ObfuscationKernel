@@ -179,6 +179,9 @@ of that process coalesce at the latest timestamp. Reading consumes only that
 display's notification and wakes its channel before copying to user memory.
 An error-only poll can then see `POLLERR` even if that copy faults.
 Process retirement drops any notifications that remain.
+When the window service is installed, ending the seat lease also closes
+playback admission and discards the outgoing queue (see [audio](audio.md)).
+This includes a rescue takeover even when the mixer has stopped responding.
 
 Software vblank: sequence N of a display starts at N * 10^12 / refresh_mhz ns
 of `CLOCK_MONOTONIC`. Neither ramfb nor 2D virtio-gpu has a vblank; the

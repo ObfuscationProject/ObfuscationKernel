@@ -1,6 +1,7 @@
 #include "ok/core/native_shutdown.hpp"
 
 #include "ok/arch/terminal_power.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/core/shutdown_storage.hpp"
 #include "ok/fs/page_cache.hpp"
@@ -92,6 +93,13 @@ public:
 
     Status stop_producers()
     {
+        if (audio::lifecycle.shutdown)
+        {
+            if (auto status = audio::lifecycle.shutdown(); !status)
+            {
+                return status;
+            }
+        }
         return kernel->shutdown_stop_producers();
     }
 

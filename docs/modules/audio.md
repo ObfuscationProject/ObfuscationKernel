@@ -109,3 +109,27 @@ The node reserves one record per possible kernel file and a stack period
 per write. The hosted node test includes lock diagnostics, copy faults,
 completion racing registration, last close during a wake and random file
 lifetimes.
+
+## Runtime
+
+The optional node starts after window service registration and before native
+userland. An absent device costs no file-table slot. Registration failure
+leaves the desktop bootable and the device pinned. CPU 0 attempts one
+completion batch per outer pass after draining interrupts and before network
+and storage work. A busy gate defers the batch. There is no worker, timer
+task or scheduler guarantee. File wakes use normal scheduler channels.
+
+The window service also closes admission on a change of visible desktop
+(including lock and logout), manager close or seat loss. Revocation runs
+after the window lock is released and before the operation returns. The
+session controller must still close admission at the start of locking and
+discard user buffers. Activate only after the switch completes. Both sides
+can read the current generation with GET_INFO. A restarted mixer can acquire
+a fresh lease in the same active session after owner exit.
+
+Native process teardown retires playback before releasing the address space.
+The committed native shutdown stops playback and resets the driver in the
+producer stop phase. Failed quiescence prevents a clean shutdown claim.
+The runtime part of `scripts/test_module_files.py` drives the actual dispatch,
+poll channels, window service, SCM_RIGHTS and process cleanup with a hosted
+copy backend and a fake device.
