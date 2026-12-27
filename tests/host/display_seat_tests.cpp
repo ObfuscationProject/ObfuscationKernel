@@ -26,6 +26,18 @@ static usize checks{};
         }                                                                                                              \
     } while (false)
 
+static bool reclaim_busy{};
+static usize inspections{};
+
+extern "C" Status ok_platform_display_settle(bool finish)
+{
+    if (!finish)
+    {
+        ++inspections;
+    }
+    return reclaim_busy ? Status::busy("hosted platform transfer") : Status{};
+}
+
 namespace
 {
 void rescue_dma()
@@ -114,7 +126,7 @@ void rescue_transfer()
     CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 10);
     finish(FwCfgWrite::error);
     CHECK(item.inspect() && item.settle(complete) && submissions == 11);
-    // Platforms without such a console owe nothing.
+    // An idle platform owes nothing.
     CHECK(display::settle_rescue_console(false) && display::settle_rescue_console(true));
 }
 
@@ -385,6 +397,17 @@ void present_and_vblank(display::Seat& seat, FakeScanout& scanout)
     CHECK(seat.release(10) && scanout.deactivations == 1 && !seat.active(0) && seat.take_reclaim());
     CHECK(!seat.take_reclaim());
     CHECK(seat.read_display_events(10, 0, now * 2, events).status().code() == StatusCode::denied);
+
+    // The next lease can start before firmware returns the old descriptor.
+    CHECK(seat.acquire(10, alive_set({10})));
+    reclaim_busy = true;
+    const auto before = inspections, flushes = scanout.flushes;
+    CHECK(seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of).status().code() == StatusCode::busy);
+    CHECK(!seat.active(0) && scanout.activations == 1 && scanout.flushes == flushes);
+    reclaim_busy = false;
+    CHECK(seat.present(10, 0, 1, 0, now, page_of) && scanout.activations == 2);
+    CHECK(seat.present(10, 0, 1, 0, now, page_of) && inspections == before + 2);
+    CHECK(seat.release(10) && seat.take_reclaim());
 }
 
 // Key events as the OS burst gate sends them: event n presses (even n) or

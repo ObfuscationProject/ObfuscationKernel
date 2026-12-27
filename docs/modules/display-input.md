@@ -54,7 +54,7 @@ its first kernel access.
 | displayN | `SET_MODE` | Lease holder only: switches to a listed mode (`ScanoutDevice::set_mode`), keeps buffers (present clips), queues `MODE_CHANGED` with the index. |
 | displayN | `CREATE_BUFFER` / `DESTROY_BUFFER` | XRGB8888 dumb buffers up to the mode size and 1920x1080; 16 in the system. Storage is a sealed shared-memory file of the native page pool (which draws from the kernel frame allocator); pitch is width * 4, length whole pages, mmap offset handle * 16 MiB. |
 | displayN | `mmap(MAP_SHARED, offset)` | Only the creating process, only within the buffer; the memfd mapping path (aliases keep pages alive after destroy or exit). |
-| displayN | `PRESENT` | Requires the lease. The first present after acquisition activates the scanout; the buffer is copied into the driver's framebuffer and flushed; the flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event (16 unread at most). |
+| displayN | `PRESENT` | Requires the lease. The first present returns `EBUSY` while firmware owns a rescue reclaim. The seat activates the scanout on first use. Each present copies the buffer into the driver's framebuffer and flushes it. Each flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event (16 unread at most). |
 | displayN | `WAIT_VBLANK` | Blocks until the given (or next) sequence starts. |
 | displayN | `read` | Whole `ok_display_event` records whose vblank has started; blocks until one is due (`EAGAIN` with `O_NONBLOCK`). A process whose lease was revoked reads one `LEASE_REVOKED`, then `EACCES`. |
 | displayN, eventN | `poll`/`select` | `POLLIN` when a read would return an event, `POLLERR` without the lease or device. |
@@ -193,9 +193,22 @@ reclaim. Either call can observe a late success. It completes only the
 submitted request. A newer reclaim stays pending. A late refusal cannot
 revive a forgotten request.
 
+Any active scanout can request platform reclaim at lease end, including
+a GPU scanout. A new lease may start while firmware still owns the descriptor.
+Under the kernel lock, the seat calls `settle_rescue_console(false)` before
+each new scanout activation. A busy descriptor returns EBUSY from present
+before calling the device, copying pixels or queuing a flip. The holder
+can retry with the same buffer. Already active scanouts skip this check.
+A platform without a settle hook always succeeds. The driver remains
+responsible for its own activation DMA.
+
 PREPARE refuses an unfinished transfer (EBUSY) but allows a live lease.
-After service groups quiesce, COMMIT refuses any remaining seat lease
-(EBUSY), including PID 1's. Producer retirement waits for the descriptor
+After service groups quiesce, COMMIT and final revalidation refuse any
+remaining seat lease (EBUSY), including PID 1's. Module capability and
+final preflight both check the module's own DMA. Only capability must
+refuse a busy platform descriptor. Final preflight must defer that wait
+to module stop, where `settle_rescue_console(true)` may run without a lease.
+A timeout must fail stop. The kernel also waits for the platform descriptor
 after display modules stop. The kernel inspects it again after native
 retirement and just before sealing storage. A device that still owns it
 prevents a clean seal. A terminal refusal returns the descriptor.

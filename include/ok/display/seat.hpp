@@ -616,6 +616,11 @@ public:
         auto& slot = scanouts_[display];
         if (!slot.active)
         {
+            // A late reclaim could replace the new scanout.
+            if (auto status = settle_rescue_console(false); !status)
+            {
+                return status;
+            }
             if (auto status = slot.device->activate(); !status)
             {
                 return status;
