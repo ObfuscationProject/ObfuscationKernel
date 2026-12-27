@@ -455,13 +455,13 @@ state after it started:
   before the halt and cleared after it, with a full fence on both sides);
 - a CPU outside the online mask is ignored.
 
-The grace-period state (`module_rcu` lock) keeps the completed count, the
+The common domain in `ok/smp/rcu.hpp` (`module_rcu` lock) keeps the completed count, the
 requested count and, for the period in progress, a snapshot of every CPU's
 pass count and idle flag. Any CPU may poll it; CPU 0 polls from its loop and
-from drivers. `synchronize_rcu` waits on a completion that a callback of
-the next full period completes; `call_rcu` queues a callback for after the
+from drivers. `synchronize_rcu` waits for the next full period count. `call_rcu` queues a callback for after the
 next full period, run by CPU 0 in atomic context; `rcu_barrier` waits until
-every callback queued before it has run. The hosted model races reader
+every callback queued before it has returned. The loader counts a callback
+against its owner through return. The hosted model races reader
 threads against updaters that free what readers might still hold.
 
 ### Locks

@@ -149,8 +149,8 @@ struct Switch
 };
 #endif
 
-using KernelTasks = sched::BasicKernelTasks<sched::FifoTaskPolicy, Switch, Platform>;
-KernelTasks tasks_instance;
+using KernelTasks = sched::BasicKernelTasks<sched::FifoTaskPolicy, Switch, Platform, decltype(smp::rcu)>;
+constinit KernelTasks tasks_instance{smp::rcu};
 
 constexpr usize stack_order = 2; // 16 KiB.
 constexpr usize max_work_queues = 32;
@@ -275,6 +275,21 @@ int worker_entry(void* argument)
 }
 } // namespace
 
+u32 smp::RcuPlatform::online_mask()
+{
+    return Platform::online_mask();
+}
+
+Status smp::synchronize_rcu()
+{
+    return tasks_instance.synchronize_rcu();
+}
+
+Status smp::rcu_barrier()
+{
+    return tasks_instance.rcu_barrier();
+}
+
 // ---- Hooks of the CPU loops (ok/sched/kernel_task_loop.hpp) ------------------
 
 namespace sched
@@ -291,25 +306,25 @@ bool kernel_tasks_pending()
 
 void kernel_tasks_quiescent()
 {
-    tasks_instance.report_quiescent();
+    smp::rcu.report_quiescent();
 }
 
 void kernel_tasks_idle(bool entering)
 {
     if (entering)
     {
-        tasks_instance.enter_idle();
+        smp::rcu.enter_idle();
     }
     else
     {
-        tasks_instance.leave_idle();
+        smp::rcu.leave_idle();
     }
 }
 
 bool kernel_tasks_clean(usize slot)
 {
     const auto owner = static_cast<u8>(slot);
-    return tasks_instance.armed_timers(owner) == 0 && tasks_instance.pending_callbacks(owner) == 0;
+    return tasks_instance.armed_timers(owner) == 0 && smp::rcu.pending_callbacks(owner) == 0;
 }
 
 KernelTaskStatistics kernel_task_statistics()
@@ -319,7 +334,7 @@ KernelTaskStatistics kernel_task_statistics()
 
 u64 kernel_grace_periods()
 {
-    return tasks_instance.grace_periods();
+    return smp::rcu.grace_periods();
 }
 } // namespace sched
 
@@ -678,17 +693,17 @@ Status native_module_mutex_unlock(KernelMutex& mutex)
 
 void native_module_rcu_read_lock()
 {
-    tasks_instance.read_lock();
+    smp::rcu.read_lock();
 }
 
 void native_module_rcu_read_unlock()
 {
-    tasks_instance.read_unlock();
+    smp::rcu.read_unlock();
 }
 
 Status native_module_synchronize_rcu()
 {
-    return tasks_instance.synchronize_rcu();
+    return smp::synchronize_rcu();
 }
 
 void native_module_call_rcu(const NativeModuleContext& context, RcuHead& head, void (*function)(RcuHead*))
@@ -698,12 +713,12 @@ void native_module_call_rcu(const NativeModuleContext& context, RcuHead& head, v
     {
         return;
     }
-    tasks_instance.call_rcu(head, function, static_cast<u8>(slot.value()));
+    smp::rcu.call_rcu(head, function, static_cast<u8>(slot.value()));
 }
 
 Status native_module_rcu_barrier()
 {
-    return tasks_instance.rcu_barrier();
+    return smp::rcu_barrier();
 }
 
 // ---- Debug evidence with every secondary CPU online ---------------------------
@@ -752,8 +767,8 @@ void smp_emit_number(u64 value)
 // receive_ipi; aarch64: the broadcast invalidation).
 void module_services_smp_check()
 {
-    const u64 periods = tasks_instance.grace_periods();
-    const bool grace_period = tasks_instance.synchronize_rcu().ok() && tasks_instance.grace_periods() > periods;
+    const u64 periods = smp::rcu.grace_periods();
+    const bool grace_period = smp::synchronize_rcu().ok() && smp::rcu.grace_periods() > periods;
     std::string_view shootdown = "none";
     bool flushed = true;
     u32 pending = 0;
