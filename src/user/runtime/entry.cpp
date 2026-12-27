@@ -1829,8 +1829,21 @@ InterruptedWait resume_interrupted_wait(
             return InterruptedWait::stay;
         }
     }
-    else if (private_signal_wait_ready(kernel, *owner, *selected, now))
+    else if (
+        const auto* wait = signal_waits.find(*selected); wait && wait->phase == PrivateSignalWaitState::Phase::waiting
+    )
     {
+        // Another CPU may have expired the key since this step began.
+        if (wait->timeout.armed())
+        {
+            const auto sample = arch::monotonic_nanoseconds();
+            if (!sample)
+            {
+                fail_runtime(sample.status());
+                return InterruptedWait::failed;
+            }
+            now = sample.value();
+        }
         if (!private_signal_wait_complete(kernel, *owner, *selected, now))
         {
             return InterruptedWait::stay;
@@ -1948,8 +1961,7 @@ using StepLock = BasicStepLock<ServingAcquire>;
 // under the kernel lock, which their tables still need. CPU 0 runs them on
 // every pass and waits for the lock (serving its lines); another CPU only
 // for a due deadline or timer review when the lock and token are free.
-// A probed owner must resume with at least the sample that removed its key.
-bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64& now)
+bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
 {
     bool due = cpu == 0 || kernel.scheduler().earliest_deadline() <= now;
 #if defined(OK_STEP_SIGNALS)

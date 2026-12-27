@@ -177,9 +177,10 @@ them; their signals use the pending-signal queues and rearm on dequeue. See
 [Linux interval timers](../abi/linux-timers.md).
 
 Housekeeping samples monotonic time again after device service, immediately
-before expiring the heap. Process timers and the same step's resume of a
-probed `rt_sigtimedwait` use that sample. This lets the owner recognize
-a timeout even if the step began before its deadline. CPU 0 checks again
+before expiring the heap. Process timers use that sample. A finite
+`rt_sigtimedwait` samples once under the kernel lock and signal gate at
+resume, after any CPU that expired its key. A matching pending signal
+still takes precedence over timeout. CPU 0 checks again
 before idle so a deadline crossed during selection gets another pass.
 
 CPU 0 publishes an idle window before reading the scheduler and module
