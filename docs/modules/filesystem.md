@@ -55,6 +55,14 @@ failed with ENOMEM. RAM, SimpleFS, boot-archive and FAT names
 are limited to 31 bytes (`max_path_segment`); a longer valid component is
 ENAMETOOLONG there, for lookups as for creations.
 
+Each operation on a name in a RAM file system takes effect at one point, also
+when several CPUs work in one directory: an unlink, rmdir or rename acts on
+the file it checked or starts again, a creation returns its own file even if
+the name is gone already, and nothing is created in a removed directory. A
+page of a directory is one consistent state. `locking.md` has the rules. ext4
+and FAT still find the names again when they commit an unlink or a rename;
+only the kind of the file (unlink or rmdir) is checked there a second time.
+
 ## Names, directory pages and sockets
 
 Pathname components and directory entries hold up to 255 bytes

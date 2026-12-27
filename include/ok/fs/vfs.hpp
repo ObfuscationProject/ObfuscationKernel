@@ -637,7 +637,18 @@ public:
     Status configure(std::string_view name, NodeType type, FileBuffer* data);
     Status configure_readonly(std::string_view name, std::span<const std::byte> data, u32 mode);
     Status attach_child(RamNode& child, std::string_view name = {});
-    Status detach_child(std::string_view child);
+    // Detaching and moving are told which nodes their caller found under the
+    // names and checked. False: a name has another node now, nothing changed,
+    // and the caller checks again.
+    Result<bool> detach_child(std::string_view name, const Node& expected);
+    // `target` is null when the caller found nothing under the new name.
+    Result<bool> move_child(
+        std::string_view old_name,
+        const Node& expected,
+        RamNode& new_parent,
+        std::string_view new_name,
+        const Node* target
+    );
 
     [[nodiscard]] std::string_view name() const override
     {
@@ -667,7 +678,6 @@ public:
     }
 
     Status link(std::string_view name, Node& target) override;
-    Status rename(std::string_view old_name, Node& new_parent, std::string_view new_name) override;
     Result<FixedString<96>> directory_path(const Node& root) const override;
     Node* lookup(std::string_view child) override;
     Result<Node*> lookup_child_retained(std::string_view child) override;
@@ -701,6 +711,8 @@ public:
 private:
     friend class VirtualFileSystem;
     [[nodiscard]] bool reusable() const;
+    // Gives up a node whose creation failed before it had a name.
+    void discard();
     Status configure_locked(std::string_view name, NodeType type, FileBuffer* data);
     Status write_locked(usize offset, std::span<const std::byte> data);
     template <typename Operation>
@@ -1080,6 +1092,16 @@ private:
         bool follow_final,
         bool socket_reference = false
     );
+    // One attempt, from path resolution on. `changed`: another CPU changed a
+    // name between its checks and the commit, so nothing was done.
+    Status rename_unlocked(
+        const ResolveContext& source_context,
+        std::string_view oldpath,
+        const ResolveContext& target_context,
+        std::string_view newpath,
+        bool& changed
+    );
+    Status remove_unlocked(const ResolveContext& context, std::string_view path, bool directory, bool& changed);
     [[nodiscard]] Status admit_socket_reference(PathHandle handle) const;
     void add_socket_reference(PathHandle handle);
     [[nodiscard]] Status release_socket_reference(PathHandle handle);

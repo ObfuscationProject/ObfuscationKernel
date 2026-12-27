@@ -161,6 +161,29 @@ across waits. Whole-file locks use the pinned description directly.
 Status flags use one atomic word, so a pipe caller takes no position
 lock into wait registration.
 
+**Names in the RAM file systems.** Path walks and checks run with no lock held
+between their steps, so the operation that commits a change decides again,
+under `ram_topology` and the locks of the directories it changes:
+
+- `attach_child` refuses a removed parent and a name that exists. The creator
+  holds a reference on the node before it has a name. Without one, another CPU
+  could remove the file and the creator would return the slot's next file.
+- `detach_child` and `move_child` are given the nodes the caller found under
+  the names (or none, for a free rename target). A name that has another node
+  now changes nothing, and `VirtualFileSystem` resolves and checks again. Each
+  repetition means that another CPU's change succeeded.
+- `link` is given the inode. As on Linux, the source name may change after it
+  was resolved.
+- A failed creation gives its node up with `discard()`, under the node lock:
+  statistics and allocation on other CPUs read the same link count.
+- Two RAM node locks are held together only under `ram_topology`, so their own
+  order does not matter. Enumeration takes `ram_topology` and no directory
+  lock, since it takes the lock of each child.
+
+`openat` applies the same rule to device nodes whose slot is used again (ptys
+and module nodes): it takes the node's generation before the access check, and
+the open is refused when the slot has another one.
+
 **Named shared memory.** A retained RAM node keeps its backing handle
 stable. RAM nodes release their leaf locks before entering the store,
 including on last close and unlink. Directory listing on this mount holds
@@ -400,4 +423,5 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | `scripts/test_linux_file_io_equivalence.py` | Free and BKL file paths on ten profiles, plus hosted races over offsets, descriptor replacement, append and status flags |
 | `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |
 | `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls |
+| `scripts/test_ram_name_races.py` | Creation, removal, rename and enumeration in the RAM file systems, each stopped where another CPU's change matters, and random operations compared with a serial model; `--controls` takes each fix out |
 | `scripts/test_static_dispatch.py` | The `bkl_required` rows on all ten profiles |
