@@ -593,4 +593,51 @@ int main()
     const auto after = scheduler.cpu_usage(process, 0);
     CHECK(!thread.user_since_ns && thread.user_ns == user && after.user == before.user);
     CHECK(after.system == before.system + 50000);
+
+    // A sibling samples the split while the backend result is still unknown.
+    using Entry = sched::SchedulerState::UserEntry;
+    for (auto outcome : {Entry::trapped, Entry::refused})
+    {
+        const auto start = scheduler.cpu_usage(process, 0);
+        const auto total = scheduler.process_cpu_ns(process);
+        const auto local = scheduler.cpu_usage(process, 1);
+        scheduler.account_user_mode(Entry::begin);
+        mock::entry_clock += 10'000'000;
+        const auto pending = scheduler.cpu_usage(process, 0);
+        CHECK(pending.user == start.user && pending.system == start.system);
+        const auto current = scheduler.cpu_usage(process, 1);
+        CHECK(current.user == local.user && current.system == local.system);
+        CHECK(scheduler.process_cpu_ns(process) == total + 10'000'000);
+        scheduler.account_user_mode(outcome);
+        const auto settled = scheduler.cpu_usage(process, 0);
+        CHECK(settled.user == start.user + (outcome == Entry::trapped ? 10'000'000 : 0));
+        CHECK(settled.system == start.system + (outcome == Entry::refused ? 10'000'000 : 0));
+    }
+
+    // A usage reader runs after the trap timestamp but before the task lock.
+    static auto* owner = &scheduler;
+    static auto* group = &process;
+    static bool closing{};
+    static sched::CpuUsage observed{};
+    scheduler.set_accounting_clock(
+        []() noexcept
+        {
+            const auto sampled = mock::entry_clock;
+            if (closing)
+            {
+                closing = false;
+                mock::entry_clock += 20'000'000;
+                observed = owner->cpu_usage(*group, 0);
+            }
+            return sampled;
+        }
+    );
+    const auto start = scheduler.cpu_usage(process, 0);
+    scheduler.account_user_mode(Entry::begin);
+    mock::entry_clock += 5'000'000;
+    closing = true;
+    scheduler.account_user_mode(Entry::trapped);
+    const auto settled = scheduler.cpu_usage(process, 0);
+    CHECK(observed.user == start.user && observed.system == start.system);
+    CHECK(settled.user == start.user + 5'000'000 && settled.system == start.system + 20'000'000);
 }

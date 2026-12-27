@@ -3012,8 +3012,20 @@ i64 dispatch(
             {
                 return 0;
             }
-            const auto usage = kernel.scheduler().cpu_usage(*process, clock == 3 ? 1 : 0);
-            const auto ns = resolution ? arch::clock_resolution_ns() : usage.user + usage.system;
+            u64 ns{};
+            if (resolution)
+            {
+                ns = arch::clock_resolution_ns();
+            }
+            else if (clock == 2)
+            {
+                ns = kernel.scheduler().process_cpu_ns(*process);
+            }
+            else
+            {
+                const auto usage = kernel.scheduler().cpu_usage(*process, 1);
+                ns = usage.user + usage.system;
+            }
             const auto format = is(Operation::clock_gettime64) || is(Operation::clock_getres_time64)
                                     ? lu::TimeFormat::kernel_timespec
                                     : lu::TimeFormat::legacy_timespec;

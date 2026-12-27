@@ -1332,6 +1332,33 @@ void SchedulerState::account_user_mode(UserEntry entry)
     thread.user_since_ns = 0;
 }
 
+static u64 residency_ns(
+    const SchedulerState& scheduler,
+    const ProcessControlBlock& process,
+    const ThreadControlBlock* selected,
+    u64 now,
+    bool classified
+)
+{
+    u64 total = selected ? selected->cpu_ns : process.cpu_ns();
+    // Exit marks a record before vacate_cpu_slot folds its last slice.
+    for (const auto& thread : process.thread_records())
+    {
+        if ((selected && &thread != selected) || thread.on_cpu >= smp::max_cpus)
+        {
+            continue;
+        }
+        const auto since = scheduler.cpu_slot(thread.on_cpu).times.read().since_ns;
+        // Neither side of the split can claim an entry until the backend returns.
+        const auto end = classified && thread.user_since_ns ? thread.user_since_ns : now;
+        if (since && end > since)
+        {
+            total += end - since;
+        }
+    }
+    return total;
+}
+
 CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
 {
     TaskHold hold{task_slot(process)};
@@ -1344,26 +1371,8 @@ CpuUsage SchedulerState::cpu_usage(const ProcessControlBlock& process, i32 who)
     {
         return {};
     }
-    u64 total = selected ? selected->cpu_ns : process.cpu_ns_;
-    u64 user = selected ? selected->user_ns : process.user_ns_;
-    const auto now = accounting_now();
-    // Exit marks a record before vacate_cpu_slot folds its last slice.
-    for (const auto& thread : process.thread_records())
-    {
-        if ((selected && &thread != selected) || thread.on_cpu >= smp::max_cpus)
-        {
-            continue;
-        }
-        const auto since = cpu_slots_[thread.on_cpu].times.read().since_ns;
-        if (since && now > since)
-        {
-            total += now - since;
-        }
-        if (thread.user_since_ns && now > thread.user_since_ns)
-        {
-            user += now - thread.user_since_ns;
-        }
-    }
+    const auto total = residency_ns(*this, process, selected, accounting_now(), true);
+    const auto user = selected ? selected->user_ns : process.user_ns_;
     return {user, total > user ? total - user : 0};
 }
 
@@ -1770,8 +1779,8 @@ u64 SchedulerState::process_cpu_ns(const ProcessControlBlock& process)
     {
         return process.cpu_ns_;
     }
-    const auto usage = cpu_usage(process, 0);
-    return usage.user + usage.system;
+    TaskHold hold{task_slot(process)};
+    return residency_ns(*this, process, nullptr, accounting_now(), false);
 }
 
 u64 SchedulerState::cpu_busy_ns(smp::CpuId cpu) const
