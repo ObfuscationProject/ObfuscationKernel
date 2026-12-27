@@ -317,30 +317,76 @@ void failures()
     assert(!f.s.shutdown() && !f.s.shutdown() && f.device.resets == 1);
 }
 
+// The device may have played everything while retaining all TX heads.
+void publication_boundary()
+{
+    for (bool drain : {false, true})
+    {
+        Fixture f;
+        f.run();
+        auto& d = f.device;
+        for (unsigned i = 0; i < target; ++i)
+        {
+            assert(d.take());
+        }
+        for (unsigned i = 1; i < target; ++i)
+        {
+            assert(d.publish());
+        }
+        assert(drain ? f.s.drain(f.owner) : f.write());
+        assert(f.s.queued() == (drain ? 1 : 2));
+        assert(d.publish() && f.s.service());
+        assert(f.s.state() == (drain ? State::configured : State::running));
+        assert(f.s.progress().completed == target * period_frames);
+        if (!drain)
+        {
+            assert(d.post({{f.s.epoch(), 0}, 0, Outcome::missed_refill}));
+            assert(f.s.service() && f.s.state() == State::xrun);
+            assert(f.s.progress().missed_refills == 1 && !f.s.progress().underruns);
+        }
+    }
+}
+
 // Independent queue depth, phase and file model. Each loss needs a fresh device.
 void random_model()
 {
     std::mt19937 random(0x53ab17);
     unsigned starts{}, gaps{}, drains{}, losses{}, exits{}, shutdowns{};
+    unsigned delayed{}, withheld{}, late{}, dry_refills{}, dry_drains{};
     for (unsigned trial = 0; trial < 500; ++trial)
     {
         Fake device;
+        device.uncertain_on_stop = true;
         Service s;
         assert(s.attach(device, "fake"));
         Owner owner{};
         u64 session = 1;
         assert(s.change_session(session, true));
         State state = State::idle;
-        u32 queued = 0;
+        u32 queued = 0, played = 0, unresolved = 0;
+        u64 completed = 0;
+        bool silent = false;
         unsigned file{};
         for (unsigned step = 0; step < 500; ++step)
         {
             const auto choice = random() % 32;
+            const bool active = state == State::running || state == State::draining;
+            if (active && played < queued && random() % 2)
+            {
+                const auto count = 1 + random() % (queued - played);
+                for (unsigned i = 0; i < count; ++i)
+                {
+                    assert(device.take());
+                }
+                played += count;
+                ++delayed;
+            }
             if (state == State::idle)
             {
                 owner = s.offer(&file, 1, session).value();
                 assert(s.acquire(owner, session));
                 state = State::acquired;
+                completed = unresolved = 0;
             }
             else if (state == State::acquired)
             {
@@ -351,12 +397,26 @@ void random_model()
             {
                 assert(s.prepare(owner));
                 state = State::prepared;
+                silent = random() % 4 == 0;
+                if (unresolved)
+                {
+                    completed = unresolved = 0;
+                }
+            }
+            else if (active && choice == 31)
+            {
+                assert(s.drop(owner));
+                state = State::configured;
+                withheld += silent && played;
+                unresolved = queued;
+                played = queued = 0;
             }
             else if (choice == 0)
             {
                 assert(s.change_session(++session, true));
                 state = State::idle;
-                queued = 0;
+                unresolved = active ? queued : 0;
+                played = queued = 0;
             }
             else if (choice == 1 || choice == 2)
             {
@@ -364,7 +424,8 @@ void random_model()
                 exits += choice == 2;
                 assert(s.release(owner));
                 state = State::idle;
-                queued = 0;
+                unresolved = active ? queued : 0;
+                played = queued = 0;
             }
             else if (choice == 3 && step > 350)
             {
@@ -390,16 +451,20 @@ void random_model()
                 assert(s.drain(owner));
                 state = State::draining;
                 ++drains;
+                dry_drains += played == queued;
             }
             else if (state == State::draining || (state == State::running && choice < 22))
             {
-                const auto count = 1 + random() % queued;
+                const auto count = silent ? 0U : random() % (played + 1);
+                late += count != 0;
                 for (unsigned i = 0; i < count; ++i)
                 {
-                    assert(device.consume());
+                    assert(device.publish());
                 }
                 assert(s.service());
+                played -= count;
                 queued -= count;
+                completed += count * period_frames;
                 if (!queued)
                 {
                     gaps += state == State::running;
@@ -408,6 +473,7 @@ void random_model()
             }
             else
             {
+                dry_refills += active && played == queued && queued < periods;
                 assert(s.write(owner, s.epoch(), pcm).ok() == (queued < periods));
                 if (queued < periods)
                 {
@@ -416,13 +482,15 @@ void random_model()
             }
             assert(s.state() == state && queued == s.queued() && queued == device.depth);
             auto p = s.progress();
-            assert(p.submitted - p.completed - p.discarded == queued * period_frames);
+            assert(device.held == played && p.completed == completed && p.uncertain == bool(unresolved));
+            assert(p.submitted - p.completed - p.discarded == (queued + unresolved) * period_frames);
             assert(
                 s.writable()
                 == ((state == State::prepared && queued < periods) || (state == State::running && queued <= refill))
             );
         }
     }
+    assert(delayed && late && withheld && dry_refills && dry_drains);
     assert(starts && gaps && drains && losses && exits && shutdowns);
 }
 } // namespace
@@ -446,6 +514,7 @@ int main()
     stop_position();
     terminal_batches();
     failures();
+    publication_boundary();
     random_model();
     std::puts("PASS audio playback model, counted attachment and randomized queue");
 }

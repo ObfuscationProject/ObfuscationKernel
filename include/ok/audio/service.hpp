@@ -402,7 +402,7 @@ public:
             blocked_ = false;
         }
         // Reap transfers the whole batch. Resolve terminal events only after accounting it.
-        bool lost{}, underrun{};
+        bool lost{}, underrun{}, missed{};
         for (u32 i = 0; i < count.value(); ++i)
         {
             const auto& record = batch[i];
@@ -410,9 +410,10 @@ public:
             {
                 continue;
             }
-            if (record.outcome == Outcome::underrun)
+            if (record.outcome == Outcome::underrun || record.outcome == Outcome::missed_refill)
             {
-                underrun = true;
+                underrun |= record.outcome == Outcome::underrun;
+                missed |= record.outcome == Outcome::missed_refill;
                 lost |= record.frames != 0;
                 continue;
             }
@@ -442,6 +443,10 @@ public:
         {
             ++progress_.underruns;
             return stop(State::xrun, true);
+        }
+        if (missed)
+        {
+            return missed_refill();
         }
         if (!queued_ && state_ == State::draining)
         {

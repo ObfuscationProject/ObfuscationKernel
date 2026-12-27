@@ -73,16 +73,32 @@ public:
         return true;
     }
 
-    bool consume()
+    bool take()
     {
-        if (!running || !depth || !post({tokens[head], period_frames, Outcome::consumed}))
+        if (!running || held == depth)
         {
             return false;
         }
+        ++held;
+        return true;
+    }
+
+    bool publish()
+    {
+        if (!held || !post({tokens[head], period_frames, Outcome::consumed}))
+        {
+            return false;
+        }
+        --held;
         completed += period_frames;
         head = (head + 1) % periods;
         --depth;
         return true;
+    }
+
+    bool consume()
+    {
+        return take() && publish();
     }
 
     Result<u32> reap(std::span<Completion> out) override
@@ -136,7 +152,7 @@ public:
 
     void clear()
     {
-        depth = pending = 0;
+        depth = pending = held = 0;
         running = configured = false;
         for (auto& period : storage)
         {
@@ -148,7 +164,7 @@ public:
     bool configured{}, running{}, blocked{}, lost{}, last_discard{}, oversize{};
     bool consume_on_stop{}, consume_on_submit{}, uncertain_on_stop{};
     bool fail_configure{}, fail_start{}, fail_submit{}, fail_stop{}, fail_reset{};
-    u32 head{}, depth{}, pending{}, stops{}, resets{}, flags{};
+    u32 head{}, depth{}, held{}, pending{}, stops{}, resets{}, flags{};
     u64 timestamp{}, submitted{}, completed{};
     std::array<Token, periods> tokens{};
     std::array<Completion, periods> events{};
