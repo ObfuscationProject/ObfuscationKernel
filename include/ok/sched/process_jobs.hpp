@@ -1,6 +1,8 @@
 #pragma once
 
 #include "ok/sched/task_table.hpp"
+#include "ok/uapi/job_control.h"
+#include "ok/uapi/signal.h"
 
 namespace ok::sched
 {
@@ -9,7 +11,12 @@ using JobId = u16;
 inline constexpr usize max_process_jobs = 64;
 inline constexpr usize max_job_depth = 1;
 inline constexpr usize job_signal_budget = 8;
-inline constexpr u8 job_kill = 9;
+inline constexpr u8 job_kill = OK_SIGKILL;
+
+[[nodiscard]] constexpr bool job_signal_supported(u64 signal)
+{
+    return signal == OK_SIGHUP || signal == OK_SIGTERM || signal == job_kill;
+}
 
 struct JobStatus
 {
@@ -31,10 +38,11 @@ class ProcessJobs
     struct Job
     {
         ProcessId owner{};
+        u32 sender_uid{};
         u16 head{invalid_process_slot}, cursor{invalid_process_slot};
         u16 live{};
         u8 signal{};
-        bool kill_on_close{}, bound{};
+        bool kill_on_close{}, bound{}, closed{};
     };
 
     std::array<Links, max_processes> links_{};
@@ -75,6 +83,7 @@ public:
     {
         usize slot;
         u8 signal;
+        u32 sender_pid, sender_uid;
     };
 
     Result<JobId> create(ProcessId owner, bool kill_on_close)
@@ -92,7 +101,7 @@ public:
     // Validate before the fallible child link, then attach before the runnable publication.
     Status admit(ProcessId owner, JobId inherited, JobId selected) const
     {
-        if (selected && (inherited || jobs_[selected - 1].owner != owner))
+        if (selected && (inherited || jobs_[selected - 1].closed || jobs_[selected - 1].owner != owner))
         {
             return Status::bad_descriptor("job belongs to another creator");
         }
@@ -148,15 +157,15 @@ public:
         return {job.live, job.signal == job_kill, job.kill_on_close, job.cursor != invalid_process_slot};
     }
 
-    Status signal(ProcessId owner, JobId id, u32 signal)
+    Status signal(ProcessId owner, JobId id, u32 signal, u32 uid)
     {
-        if (!id || jobs_[id - 1].owner != owner)
+        if (!id || jobs_[id - 1].closed || jobs_[id - 1].owner != owner)
         {
             return Status::bad_descriptor("not a job control descriptor");
         }
-        if (!signal || signal > 31)
+        if (!job_signal_supported(signal))
         {
-            return Status::invalid_argument("expected a standard signal");
+            return Status::invalid_argument("expected HUP, TERM or KILL");
         }
         auto& job = jobs_[id - 1];
         if (job.signal == job_kill)
@@ -167,6 +176,7 @@ public:
         {
             return Status::busy("another job signal is in progress");
         }
+        job.sender_uid = uid;
         post(id, static_cast<u8>(signal));
         return {};
     }
@@ -175,7 +185,8 @@ public:
     void close(JobId id)
     {
         auto& job = jobs_[id - 1];
-        job.owner = 0;
+        // An accepted broadcast keeps its sender after the last close.
+        job.closed = true;
         if (job.kill_on_close && job.signal != job_kill)
         {
             post(id, job_kill);
@@ -210,7 +221,7 @@ public:
         auto& job = jobs_[index];
         const auto slot = job.cursor;
         advance(index);
-        return Delivery{slot, job.signal};
+        return Delivery{slot, job.signal, static_cast<u32>(job.owner), job.sender_uid};
     }
 };
 } // namespace ok::sched

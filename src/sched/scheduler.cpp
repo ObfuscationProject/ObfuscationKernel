@@ -2825,7 +2825,7 @@ Status SchedulerState::signal_job(ProcessId pid, i32 fd, u32 signal)
     }
     {
         const TableHold table{task_table_};
-        if (auto status = process_jobs_.signal(pid, pin->process_job, signal); !status)
+        if (auto status = process_jobs_.signal(pid, pin->process_job, signal, owner->credentials().uid); !status)
         {
             return status;
         }
@@ -2890,7 +2890,12 @@ std::optional<SchedulerState::JobDelivery> SchedulerState::take_job_signal()
     const TableHold table{task_table_};
     if (const auto delivery = process_jobs_.take())
     {
-        return JobDelivery{slots_[delivery->slot].block().pid(), delivery->signal};
+        return JobDelivery{
+            slots_[delivery->slot].block().pid(),
+            delivery->signal,
+            delivery->sender_pid,
+            delivery->sender_uid
+        };
     }
     return {};
 }

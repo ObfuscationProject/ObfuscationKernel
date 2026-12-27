@@ -3695,6 +3695,28 @@ void private_signal_probe(Kernel& kernel, sched::ProcessControlBlock& process)
     }
 }
 
+JobSignalOutcome generate_native_process_signal(
+    Kernel& kernel,
+    sched::ProcessControlBlock& recipient,
+    u32 signal,
+    u32 sender_pid,
+    u32 sender_uid,
+    bool broadcast
+)
+{
+    const auto translated =
+        job::translate(job::native, private_job_numbering(recipient.resources().personality), signal);
+    if (!translated)
+    {
+        return JobSignalOutcome::invalid;
+    }
+    return private_generate_signal(
+        kernel,
+        recipient,
+        {.info = {translated, 0, sender_pid, sender_uid}, .broadcast = broadcast}
+    );
+}
+
 namespace
 {
 // Linux kill_pid_info for one process. The signal is in the Linux numbering;
@@ -3800,19 +3822,12 @@ i64 native_process_kill_one(Kernel& kernel, user::ProcessSignalSender sender, u6
     {
         return -1;
     }
-    const auto translated = job::translate(
-        job::native,
-        private_job_numbering(recipient->resources().personality),
-        static_cast<u32>(signal)
-    );
-    if (!translated)
-    {
-        return -22;
-    }
-    return private_job_signal_result(private_generate_signal(
+    return private_job_signal_result(generate_native_process_signal(
         kernel,
         *recipient,
-        {{translated, 0, static_cast<u32>(sender.pid), sender.credentials.uid}}
+        static_cast<u32>(signal),
+        static_cast<u32>(sender.pid),
+        sender.credentials.uid
     ));
 }
 

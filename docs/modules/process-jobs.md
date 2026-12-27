@@ -36,22 +36,48 @@ zero. A sealed job stays sealed even when empty. Continue collecting direct
 children with `OK_SYS_WAIT4`. A launch needs its own application readiness
 handshake. A fork result alone establishes membership.
 
-A broadcast snapshots live members. Standard native signals 1 through 31
-are accepted except 16 (no MIPS Linux counterpart) and the terminal stops
-20 through 22 (which require POSIX orphan-group checks). Use `OK_SIGSTOP`
-and `OK_SIGCONT` for job-wide stops and resumes. Generation uses kernel
-sender semantics, normal dispositions and recipient numbering. A concurrent
-ordinary broadcast can return EBUSY until dispatch finishes. A later fork
-inherits membership but no earlier ordinary signal. SIGKILL always supersedes
-pending dispatch, closes admission to the job and is idempotent.
-It cannot be caught or blocked. Wait for zero live members before cleanup.
+A broadcast snapshots live members. Only `OK_SIGHUP`, `OK_SIGTERM` and
+`OK_SIGKILL` are valid. For example, STOP and CONT return EINVAL. POSIX
+job control remains separate. Without the signal runtime only KILL is
+available (HUP and TERM return EOPNOTSUPP).
+
+The descriptor authorizes HUP and TERM across credential and SID changes.
+They use native kill's translation and dispositions. A Linux handler sees
+its own signal frame with SI_USER and the controller's PID and real UID
+at posting. A caught signal can stay pending in the shared queue through
+an uninterruptible wait. An accepted asynchronous broadcast cannot return
+a later per-recipient refusal to the caller.
+
+A concurrent HUP or TERM returns EBUSY until dispatch finishes. A later
+fork inherits membership but no earlier ordinary signal. SIGKILL always
+supersedes pending dispatch, seals the job and is idempotent. It cannot
+be caught or blocked. Wait for zero live members before cleanup.
 
 Wrong descriptors give EBADF. Invalid flags, reserved words, signal numbers
-or record sizes give EINVAL. Bad output memory gives EFAULT. Creation by a member or
-ordinary account and publication into a sealed job fail with EACCES.
-Creation can return EMFILE, ENFILE or EAGAIN (job table full). Normal fork resource errors
-also apply. A failed launch publishes neither child nor membership. If poll
-cannot allocate a wait, retain the fd and retry or query the count directly.
+or record sizes give EINVAL. Bad output memory gives EFAULT. Creation by a
+member or ordinary account and publication into a sealed job fail with
+EACCES. Creation can return EMFILE, ENFILE or EAGAIN (job table full).
+Normal fork resource errors also apply. A failed launch publishes neither
+child nor membership. If poll cannot allocate a wait, retain the fd and
+retry or query the count directly.
+
+## Session service
+
+Keep the controller in the system service. Create separate kill-on-close
+jobs for the greeter and the login, so locking can overlap the session.
+Use JOB_FORK for each root, including provisional launches. Keep
+authentication workers and the compositor outside both jobs. The child
+still sets up signals, SID, credentials, environment and readiness. A
+stable session leader can restart the shell inside the same job.
+
+For these launches the service can drop the guard process and PID and SID
+scans for teardown. Keep seat policy and tracking of already-running
+console leaders separate. Poll the job fds alongside child events and
+reap direct children. Close the compositor session first, send TERM,
+allow a grace period, then send KILL to seal and confirm empty before
+removing the runtime directory. Apply the same seal and empty check on
+rollback. Last close on a service crash posts an asynchronous kill. A
+replacement service cannot recover the old fd or assume cleanup finished.
 
 ## Ownership and synchronization
 
@@ -59,7 +85,8 @@ The creator's threads share control. Duplication within its files table is
 allowed. Fork omits every alias. Exec closes every alias even after dup or
 F_SETFD cleared CLOEXEC. UNIX rights transfer rejects the entire message
 with EINVAL. Credentials and SID never confer control. Ordinary fork
-inherits the parent's job. A thread clone shares its process's membership. No operation removes a live member. A change of image, thread
+inherits the parent's job. A thread clone shares its process's membership.
+No operation removes a live member. A change of image, thread
 leader, parent, SID, PGID, credentials or stop state leaves membership
 intact. The kernel currently has no ptrace implementation.
 
@@ -88,8 +115,9 @@ on the target. Housekeeping rotates among ready jobs and handles at most
 eight targets per pass. Pending work keeps the runtime out of idle and a
 post wakes CPU 0. SIGKILL uses the existing group-exit request and CPU kick,
 including for parked and stopped groups. The next eligible pick completes
-the exit. No job operation enumerates unrelated processes. Outside a job,
-fork and exit take no extra job lock or allocation.
+the exit. The dispatch limit covers member selection and posting. Exit
+can still walk children for adoption and scan processes for orphaned
+groups. Outside a job, fork and exit take no extra job lock or allocation.
 
 ## Coverage
 
@@ -97,8 +125,9 @@ fork and exit take no extra job lock or allocation.
 randomized scheduler transitions and host-thread publication races. It
 also checks the count after each exit in a job of 1,000 stopped processes.
 The native job-control and poll fixtures exercise dispatch, Linux vfork,
-rollback, stops, exit, close and the poll check/link race. The debug
-process roadmap checks membership and retirement. These are model checks.
+caught TERM and HUP frames, signal return, rollback, stopped exits, close
+and the poll check/link race. The debug process roadmap checks membership
+and retirement. These are model checks.
 Guest qualification must exercise the actual trap, return, IPI, user copy,
 exec and descriptor paths, including abrupt controller death and large
 stopped jobs. Measure masked time and fork/exit overhead on the target.

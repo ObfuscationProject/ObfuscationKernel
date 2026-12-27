@@ -1442,6 +1442,10 @@ void process_jobs(Kernel& kernel)
         expect(native_call(kernel, service, number, {}) == -38);
     }
     scheduler.find(service)->resources().personality = sched::UserPersonality::native;
+    auto& controller = *scheduler.find(service);
+    controller.set_credentials(user::default_user_credentials());
+    expect(native_call(kernel, service, N::job_create, {}) == -13);
+    controller.set_credentials({.uid = 73, .euid = 42});
     expect(native_call(kernel, service, N::job_create, {2}) == -22);
     expect(native_call(kernel, service, N::job_fork, {1}) == -9);
     expect(native_call(kernel, service, N::job_signal, {1, 9}) == -9);
@@ -1460,10 +1464,11 @@ void process_jobs(Kernel& kernel)
     expect(native_call(kernel, service, N::job_query, {fd, 0, 8}) == -14);
     expect(native_call(kernel, service, N::job_signal, {fd, 0}) == -22);
     expect(native_call(kernel, service, N::job_signal, {fd, 32}) == -22);
-    for (uptr unsupported : {16, 20, 21, 22})
+    for (uptr unsupported : {2, 10, 12, 16, OK_SIGCONT, OK_SIGSTOP, 20, 21, 22, 31})
     {
         expect(native_call(kernel, service, N::job_signal, {fd, unsupported}) == -22);
     }
+    expect(native_call(kernel, service, N::job_signal, {fd, (uptr{1} << 32) | OK_SIGKILL}) == -22);
     expect(native_call(kernel, service, N::job_fork, {fd, 1}) == -22);
     const auto before = scheduler.process_count();
     auto refused = [&]
@@ -1543,8 +1548,50 @@ void process_jobs(Kernel& kernel)
     auto& first = *scheduler.find(leader);
     expect(!first.fd_table().contains(fd) && first.leader().native_frame.registers[0] == 0);
     expect(query().live == 1);
+    expect(native_call(kernel, leader, N::job_create, {}) == -13);
     first.resources().personality = sched::UserPersonality::linux;
     first.set_credentials({.uid = 500, .euid = 500});
+    auto send = [&](u32 signal) { return native_call(kernel, service, N::job_signal, {fd, signal}); };
+    auto batch = [&]
+    {
+        const native::SignalHold signals;
+        native::service_job_signals(kernel);
+    };
+    // The credential change denies a direct kill. The controller still owns the job.
+    expect(native_kill(kernel, service, leader, OK_SIGTERM) == -1);
+    handle(kernel, leader, OK_SIGTERM);
+    handle(kernel, leader, OK_SIGHUP);
+    for (u32 signal : {OK_SIGTERM, OK_SIGHUP})
+    {
+        sched::WaitTicket wait{};
+        if (signal == OK_SIGHUP)
+        {
+            wait = park(kernel, leader);
+        }
+        expect(send(signal) == 0);
+        controller.set_credentials({.uid = 74, .euid = 42});
+        batch();
+        if (signal == OK_SIGHUP)
+        {
+            expect(scheduler.find_thread(leader, leader)->wait_registration.active());
+            unpark(kernel, leader, wait);
+        }
+        activate(kernel, leader, leader);
+        auto& thread = first.leader();
+        const auto pc = thread.native_frame.pc;
+        expect(native::private_signal_deliver(kernel, first, thread) && thread.native_frame.pc == handler);
+        auto& registers = thread.native_frame.registers;
+        const auto info = registers[10];
+        expect(registers[9] == signal && get64(info) == signal && get64(info + 8) == 0);
+        expect(get64(info + 16) == (service | (u64{73} << 32)));
+        thread.native_frame.sp += 8;
+        registers[14] = 15;
+        bool done = true;
+        i64 result = -1;
+        expect(native::private_signal_call(kernel, first, thread, done, result) && !done && !result);
+        expect(thread.native_frame.pc == pc && !thread.native_signal_mask.contains(signal));
+        controller.set_credentials({.uid = 73, .euid = 42});
+    }
     CHECK(scheduler.create_session(leader));
     activate(kernel, leader, leader);
     auto frame = first.leader().native_frame;
@@ -1563,21 +1610,25 @@ void process_jobs(Kernel& kernel)
     {
         members[i] = fork(kernel, members[i - 1]);
     }
-    auto send = [&](u32 signal) { return native_call(kernel, service, N::job_signal, {fd, signal}); };
-    auto batch = [&]
+    for (auto pid : members)
     {
-        const native::SignalHold signals;
-        native::service_job_signals(kernel);
-    };
-    expect(query().live == members.size() && send(OK_SIGSTOP) == 0);
+        handle(kernel, pid, OK_SIGTERM);
+        CHECK(scheduler.stop_process(pid, OK_SIGSTOP));
+    }
+    expect(query().live == members.size() && send(OK_SIGTERM) == 0);
     batch();
-    expect(scheduler.stopped_processes() == sched::job_signal_budget && (query().flags & OK_JOB_SENDING));
-    expect(send(OK_SIGCONT) == -16);
+    usize queued{};
+    for (auto pid : members)
+    {
+        queued += shared(pid).pending_mask().contains(OK_SIGTERM);
+    }
+    expect(queued == sched::job_signal_budget && (query().flags & OK_JOB_SENDING));
+    expect(send(OK_SIGHUP) == -16);
     batch();
     expect(scheduler.stopped_processes() == members.size() && query().live == members.size());
-    expect(send(OK_SIGCONT) == 0);
+    expect(send(OK_SIGHUP) == 0);
     expect(send(OK_SIGKILL) == 0 && send(OK_SIGKILL) == 0 && (query().flags & OK_JOB_SEALED));
-    expect(send(OK_SIGCONT) == -13);
+    expect(send(OK_SIGTERM) == -13);
     expect(
         native_call(kernel, service, N::job_fork, {fd}) == -13 && scheduler.process_count() == before + members.size()
     );
@@ -1621,7 +1672,7 @@ void process_jobs(Kernel& kernel)
         release(kernel, service);
     }
     expect(native::runtime_status().ok());
-    std::puts("PASS native jobs: fork, Linux vfork, stopped delivery, seal, query, rollback");
+    std::puts("PASS native jobs: fork, Linux vfork, caught TERM/HUP, stopped kill, seal, query, rollback");
 }
 
 // Shutdown's terminate path completes a stopped process.

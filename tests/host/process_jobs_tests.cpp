@@ -40,7 +40,14 @@ void snapshot()
     {
         jobs.attach(id, slot);
     }
-    assert(jobs.signal(1, id, 1));
+    for (u32 signal = 0; signal <= 64; ++signal)
+    {
+        if (signal != 1 && signal != 9 && signal != 15)
+        {
+            assert(jobs.signal(1, id, signal, 73).code() == StatusCode::invalid_argument && !jobs.pending());
+        }
+    }
+    assert(jobs.signal(1, id, 1, 73));
     assert(jobs.take()->slot == 1023);
     // Reuse both the cursor and the tail while the snapshot is active.
     assert(!jobs.depart(id, 21));
@@ -48,15 +55,19 @@ void snapshot()
     assert(!jobs.depart(id, 0));
     jobs.attach(id, 0);
     assert(jobs.take()->slot == 7 && !jobs.pending() && !jobs.status(id).sending);
-    assert(jobs.signal(1, id, 15));
+    assert(jobs.signal(1, id, 15, 73));
     for (u16 slot : {0, 21, 1023})
     {
         assert(!jobs.depart(id, slot) && jobs.pending());
     }
     jobs.attach(id, 0);
     assert(!jobs.depart(id, 7) && !jobs.pending() && !jobs.status(id).sending);
-    assert(jobs.depart(id, 0));
+    assert(jobs.signal(1, id, 15, 73));
     jobs.close(id);
+    assert(!jobs.admit(1, 0, id) && !jobs.signal(1, id, 1, 74));
+    const auto delivery = jobs.take();
+    assert(delivery && delivery->sender_pid == 1 && delivery->sender_uid == 73);
+    assert(jobs.depart(id, 0));
     jobs.unbind(id);
 }
 
@@ -67,7 +78,7 @@ void pressure()
     {
         jobs.attach(id, i);
     }
-    assert(jobs.signal(1, id, 15) && !jobs.signal(1, id, 1));
+    assert(jobs.signal(1, id, 15, 73) && !jobs.signal(1, id, 1, 73));
     assert(!jobs.depart(id, 9));
     jobs.attach(id, 9);
     usize sent = 0;
@@ -77,7 +88,7 @@ void pressure()
         ++sent;
     }
     assert(sent == 999 && jobs.status(id).live == 1000);
-    assert(jobs.signal(1, id, 1) && jobs.signal(1, id, job_kill));
+    assert(jobs.signal(1, id, 1, 73) && jobs.signal(1, id, job_kill, 73));
     jobs.close(id);
     jobs.unbind(id);
     usize empty = 0;
@@ -119,7 +130,7 @@ void concurrent_publication()
                         }
                         else
                         {
-                            assert(jobs.signal(1, id, job_kill));
+                            assert(jobs.signal(1, id, job_kill, 73));
                         }
                     }
                     else if (jobs.admit(2, id, 0))

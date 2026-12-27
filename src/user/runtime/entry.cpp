@@ -475,8 +475,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         }
         if (number == N::job_signal)
         {
-            // Standard signals with portable numbering and no terminal orphan scan.
-            if (!a[1] || a[1] > 31 || a[1] == 16 || (a[1] >= OK_SIGTSTP && a[1] <= OK_SIGTTOU))
+            if (!sched::job_signal_supported(a[1]))
             {
                 return -22;
             }
@@ -2307,9 +2306,16 @@ void service_job_signals(Kernel& kernel)
             request_group_exit(kernel, next->pid, {0, OK_SIGKILL});
         }
 #ifdef OK_PRIVATE_POLL_MASK
-        else
+        else if (auto* recipient = scheduler.find(next->pid))
         {
-            static_cast<void>(send_kernel_process_signal(kernel, next->pid, next->signal));
+            static_cast<void>(generate_native_process_signal(
+                kernel,
+                *recipient,
+                next->signal,
+                next->sender_pid,
+                next->sender_uid,
+                true
+            ));
         }
 #endif
     }

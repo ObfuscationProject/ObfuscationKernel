@@ -861,7 +861,7 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
             return JobSignalOutcome::accepted;
         }
         const bool acted = !request.replay && (signal == numbering.cont || job::stop_family(numbering, signal));
-        if (!acted && !(init && default_action))
+        if (!acted && !request.broadcast && !(init && default_action))
         {
             return request.kernel ? JobSignalOutcome::retry : JobSignalOutcome::refused;
         }

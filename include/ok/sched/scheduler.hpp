@@ -1330,6 +1330,7 @@ public:
     {
         ProcessId pid;
         u8 signal;
+        u32 sender_pid, sender_uid;
     };
 
     [[nodiscard]] std::optional<JobDelivery> take_job_signal();
