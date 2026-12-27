@@ -104,7 +104,8 @@ failing page (a short write). When a batch is due (see D10) it commits:
 Because the checkpoint completes before the next transaction starts, and every
 commit first moves `s_start` to itself, at most the newest committed
 transaction is replayable. A block freed by the batch is not reallocated until
-the batch is on disk (the allocator checks the committed bitmap); a block both
+the batch is on disk. Only after a free does the allocator need to consult
+committed ownership for a staged bitmap. A block both
 allocated and freed inside the batch may be reused at once, and its staged
 image is dropped so it never reaches the home block again. Revoke records are
 never needed for this writer's own log. When only blocks freed by the batch
@@ -124,7 +125,10 @@ the batch and copies its bytes into the page, marking it dirty. Dirty pages
 go home at every commit: blocks the batch allocated before the log (ordered
 mode), overwrites of blocks committed earlier after the commit block, so a
 crash never pairs new data with metadata older than the write that produced
-it. With nothing staged, sync and fsync write pages home directly. Page
+it. A 4 KiB page submitted in full before the log stays dirty through the
+commit barrier. The overwrite pass retires it without another write unless
+it was dirtied again. Smaller blocks retain both passes. With nothing
+staged, sync and fsync write pages home directly. Page
 account exhaustion commits and evicts clean pages; a truncation commits before
 it drops pages. Without `page_memory` data is written through; an overwrite of
 a committed block then commits the batch first, for the same guarantee.
@@ -208,7 +212,14 @@ Kept separate; none of them is physical power loss on hardware.
     older than the last batch that had committed, and pass `e2fsck -fn`. It
     runs batched with write-back, batched written through, and per operation;
     the workload includes syncs, an fsync, an overwrite and a truncate followed
-    by an extension past the partial block.
+    by an extension past the partial block. A second batched trace fills a
+    nearly full volume with a stream of appends, an overwrite and a truncate,
+    exercises ENOSPC, undo and reuse, and checks every surviving image after
+    replay against the reference tree and with `e2fsck -fn`.
+  - Two steady batches of 32 aligned 4 KiB appends in one initialized group
+    with inline extents each issue 9 reads, 43 writes and 3 flushes. The
+    recorder checks each data address and injects an ordered write failure
+    in a separate transaction to check quarantine.
   - ENOSPC inside a batch: the failing write is undone, the batch's earlier
     operations and completed pages stay, freed blocks become reusable after a
     forced commit; `e2fsck -fn` clean afterwards.

@@ -259,7 +259,7 @@ Status Ext4FileSystem::cache_write(
     return Status::success();
 }
 
-Result<bool> Ext4FileSystem::allocated_in_batch(u32 block)
+Result<bool> Ext4FileSystem::allocated_in_batch(u32 block, HomeBitmap& home)
 {
     const u32 index = block - first_data_;
     const u32 group = index / blocks_per_group_, bit = index % blocks_per_group_;
@@ -268,26 +268,30 @@ Result<bool> Ext4FileSystem::allocated_in_batch(u32 block)
     {
         return false;
     }
-    Block home{};
-    if (auto status = io_status(device_->read_blocks(
-            static_cast<u64>(descriptor_block(group)) * (block_size_ / 512),
-            {home.data(), block_size_}
-        ));
-        !status)
+    // Home ownership is stable throughout this pass, before any checkpoint writes.
+    if (home.group != group)
     {
-        return status;
+        const auto read_home = [&](u32 number)
+        {
+            return io_status(
+                device_->read_blocks(static_cast<u64>(number) * (block_size_ / 512), {home.data.data(), block_size_})
+            );
+        };
+        if (auto status = read_home(descriptor_block(group)); !status)
+        {
+            return status;
+        }
+        home.uninitialized = (std::to_integer<u8>(home.data[descriptor_offset(group) + 18]) & 2u) != 0;
+        if (!home.uninitialized)
+        {
+            if (auto status = read_home(bitmap); !status)
+            {
+                return status;
+            }
+        }
+        home.group = group;
     }
-    if (std::to_integer<u16>(home[descriptor_offset(group) + 18]) & 2u)
-    {
-        return true;
-    }
-    if (auto status =
-            io_status(device_->read_blocks(static_cast<u64>(bitmap) * (block_size_ / 512), {home.data(), block_size_}));
-        !status)
-    {
-        return status;
-    }
-    return !(std::to_integer<u8>(home[bit / 8]) & (1u << (bit % 8)));
+    return home.uninitialized || !(std::to_integer<u8>(home.data[bit / 8]) & (1u << (bit % 8)));
 }
 
 Status Ext4FileSystem::data_flush()
@@ -299,7 +303,7 @@ Status Ext4FileSystem::data_flush()
     return cache_writeback_all();
 }
 
-Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, bool fresh_only)
+Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, HomeBitmap* ordered)
 {
     if (!node.cache_dirty_)
     {
@@ -321,7 +325,8 @@ Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& ino
         {
             return frame.status();
         }
-        for (u32 k = 0; k < per; ++k)
+        const bool submitted = !ordered && node.cache_.submitted(index);
+        for (u32 k = 0; !submitted && k < per; ++k)
         {
             const u64 logical = index * per + k;
             if (logical * block_size_ >= size)
@@ -337,9 +342,9 @@ Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& ino
             {
                 continue;
             }
-            if (fresh_only)
+            if (ordered)
             {
-                auto fresh = allocated_in_batch(physical.value());
+                auto fresh = allocated_in_batch(physical.value(), *ordered);
                 if (!fresh)
                 {
                     return fresh.status();
@@ -357,8 +362,16 @@ Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& ino
             {
                 return status;
             }
+            // The pre-commit flush covers a whole page here. A new dirty mark cancels submission.
+            if (ordered && per == 1)
+            {
+                if (auto status = node.cache_.mark_submitted(index); !status)
+                {
+                    return status;
+                }
+            }
         }
-        if (fresh_only)
+        if (ordered)
         {
             from = index + 1;
             continue;
@@ -374,14 +387,14 @@ Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& ino
         ++report_.written_back_pages;
         from = index + 1;
     }
-    if (!fresh_only)
+    if (!ordered)
     {
         node.cache_dirty_ = false;
     }
     return Status::success();
 }
 
-Status Ext4FileSystem::cache_writeback_all(bool fresh_only)
+Status Ext4FileSystem::cache_writeback_all(HomeBitmap* ordered)
 {
     for (auto& node : nodes_)
     {
@@ -398,7 +411,7 @@ Status Ext4FileSystem::cache_writeback_all(bool fresh_only)
         {
             return io_status(record.status());
         }
-        if (auto status = cache_writeback(node, node.ino_, record.value(), fresh_only); !status)
+        if (auto status = cache_writeback(node, node.ino_, record.value(), ordered); !status)
         {
             return io_status(status);
         }

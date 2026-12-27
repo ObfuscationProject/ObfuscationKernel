@@ -1719,7 +1719,7 @@ Result<u32> Ext4FileSystem::map(const Inode& node, u32 logical, u32 owner) const
     }
     const std::byte* header = node.data() + 40;
     usize available = 60;
-    Block tree{};
+    Block tree; // Descent reads the entire filesystem block before inspecting it.
     int expected_depth = -1;
     for (usize level = 0; level < 5; ++level)
     {
@@ -2149,8 +2149,13 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
 {
     if (durable())
     {
-        for (u32 group = 0; group < groups_; ++group)
+        // The hint may be stale after undo. Visit the skipped prefix last.
+        const u32 hint =
+            !is_inode && next_block_ >= first_data_ && next_block_ < blocks_ ? next_block_ - first_data_ : 0;
+        const u32 first_group = hint / blocks_per_group_, first_bit = hint % blocks_per_group_;
+        for (u32 scan = 0; scan < groups_ + (first_bit != 0); ++scan)
         {
+            const u32 group = (first_group + scan) % groups_;
             Block buffer{};
             if (auto status = read_block(descriptor_block(group), buffer); !status.ok())
             {
@@ -2182,13 +2187,19 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
             const auto per = is_inode ? inodes_per_group_ : blocks_per_group_;
             const auto base = is_inode ? group * per + 1 : first_data_ + group * per;
             const auto total = is_inode ? inodes_ + 1 : blocks_;
-            for (u32 bit = 0; bit < per && base + bit < total; ++bit)
+            const u32 limit = scan == groups_ ? first_bit : per;
+            for (u32 bit = scan ? 0 : first_bit; bit < limit && base + bit < total; ++bit)
             {
                 if (is_inode && base + bit < first_inode_)
                 {
                     continue;
                 }
                 const auto byte = std::to_integer<u8>(buffer[bit / 8]);
+                if (byte == 0xff)
+                {
+                    bit |= 7u;
+                    continue;
+                }
                 const u8 mask = static_cast<u8>(1u << (bit % 8));
                 if (byte & mask)
                 {
@@ -2220,6 +2231,10 @@ Result<u32> Ext4FileSystem::allocate(bool is_inode, bool directory)
                 if (auto status = update_group(group, is_inode, &buffer, -1, directory, bit); !status.ok())
                 {
                     return status;
+                }
+                if (!is_inode)
+                {
+                    next_block_ = base + bit + 1;
                 }
                 return base + bit;
             }

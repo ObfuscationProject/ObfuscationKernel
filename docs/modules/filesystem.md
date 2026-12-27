@@ -99,15 +99,15 @@ continuations](scheduler.md#file-syscall-continuations).
 ## Page cache skeleton
 
 `fs::FilePageCache` (`ok/fs/page_cache.hpp`) holds the page-sized contents of
-one file and is owned by its VFS node; `Node::page_cache()` exposes it and
-returns null for providers that keep uncached `read`/`write`. No provider binds
-one yet: it is the base for shared file mappings and storage write-back, and it
-never performs backing-store I/O itself.
+one file and is owned by its VFS node. Durable ext4 binds a cache when the
+mount supplies page memory. The provider performs backing-store I/O.
 
 Pages are frames of kind `page_cache` from the kernel allocator, charged to the
 cache's page account; the sorted page index grows through the kernel slab and
 is charged to the cache in bytes. Per-page state is the frame's descriptor:
-uptodate and dirty flags and a pin count for mappings and in-flight I/O.
+uptodate, dirty and submitted flags and a pin count for mappings and in-flight I/O.
+A submitted page stays dirty until the provider marks it clean. A new dirty
+mark cancels the submission even when the page was already dirty.
 `obtain()` returns an existing page or a new zeroed one that is not uptodate;
 only an uptodate page can become dirty; `next_dirty()` walks dirty pages in file
 order for write-back, which then marks them clean. `evict_clean()` releases

@@ -18,9 +18,44 @@ ordered-mode transactions, mount-time recovery and the orphan list,
 `metadata_csum`, extent tree growth, htree directories, `flex_bg`,
 `resize_inode` and uninitialised groups. Its admission rules, transaction
 protocol, slice plan and evidence are in
-[EXT4_DURABLE_WRITER](../qualification/EXT4_DURABLE_WRITER.md). The rest of
-this page describes the **legacy** profile, which a volume without a journal
-keeps unchanged.
+[EXT4_DURABLE_WRITER](../qualification/EXT4_DURABLE_WRITER.md). A volume
+without a journal keeps the **legacy** profile described below.
+
+## Durable allocation and ordered data
+
+Until the first block free in a batch, a clear allocation bit cannot have
+a committed owner. Allocations only set bits. A group marked
+`BLOCK_UNINIT` has no committed file blocks, and initialization reserves
+metadata and padding and checks the free count before publishing its bitmap.
+After a free, candidates in staged bitmaps still require the home descriptor
+and, for initialized groups, the home bitmap. Undo restores staging and can
+only overcount frees. Whole-batch abort discards staging with the count.
+
+Ordered write-back tests freshness against home ownership. It borrows the
+journal payload buffer for the last group's home descriptor flag and bitmap.
+The provider gate excludes mutations and checkpoint writes have yet to start,
+so the home image stays fixed. A group change replaces the snapshot. Return
+or error ends its lifetime before the journal uses the buffer.
+
+For a 4 KiB block, successful ordered submission covers the entire dirty
+page. The page stays dirty and ineligible for eviction. The first flush
+makes the data durable before a commit can expose it. After the commit
+barrier, the overwrite pass retires this submission once without writing
+again. Dirtying a page clears its submission flag. An ordered I/O error
+quarantines the mount before commit. Overwrites still wait for commit and
+1 and 2 KiB filesystems retain both passes because one page can mix owners.
+
+Durable block allocation starts just past the last allocation, skips full
+bitmap bytes and wraps through the skipped prefix before reporting no space.
+The hint conveys no ownership. Frees and undo may leave it stale. Every
+candidate still needs a clear bit, a valid data address and the same
+committed-owner check.
+
+An initialized inline extent can grow in place when the logical and
+physical blocks are contiguous and the resulting length fits the 32,768
+block limit. This path updates the extent length and inode sector count
+without constructing the tree workspace. Mapping reads tree scratch only
+after a successful block read on descent.
 
 ## Supported on-disk format (legacy profile)
 

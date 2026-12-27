@@ -29,6 +29,28 @@ u32 entry_length(const std::byte* entry)
     return raw > 32768 ? raw - 32768u : raw;
 }
 
+bool extend_previous(std::byte* leaf, u32 logical, u32 physical, usize& position)
+{
+    position = 0;
+    while (position < le16(leaf + 2) && le32(leaf + 12 + position * 12) <= logical)
+    {
+        ++position;
+    }
+    if (!position)
+    {
+        return false;
+    }
+    auto* previous = leaf + position * 12;
+    const u16 length = le16(previous + 4);
+    if (!length || length >= 32768 || le16(previous + 6) || logical - le32(previous) != length
+        || static_cast<u64>(le32(previous + 8)) + length != physical)
+    {
+        return false;
+    }
+    put_le16(previous + 4, static_cast<u16>(length + 1));
+    return true;
+}
+
 void insert_at(std::byte* header, usize position, const std::byte* entry)
 {
     const u16 entries = le16(header + 2);
@@ -77,14 +99,28 @@ void Ext4FileSystem::seal_extent_block(u32 ino, const Inode& owner, Block& block
 
 Status Ext4FileSystem::extent_insert(u32 ino, Inode& node, u32 logical, u32 physical)
 {
-    std::byte* root = node.data() + 40;
-    const u16 block_max = static_cast<u16>((block_size_ - 12) / 12);
-    const u32 sectors = block_size_ / 512;
-    usize depth = le16(root + 6);
+    auto* root = node.data() + 40;
+    const auto depth = le16(root + 6);
     if (le16(root) != extent_magic || le16(root + 4) != 4 || le16(root + 2) > 4 || depth > max_depth)
     {
         return Status::unsupported("ext4 extent root layout");
     }
+    // A contiguous inline append needs no tree path.
+    usize position{};
+    if (!depth && extend_previous(root, logical, physical, position))
+    {
+        put_le32(node.data() + 28, le32(node.data() + 28) + block_size_ / 512);
+        return Status::success();
+    }
+    return extent_insert_tree(ino, node, logical, physical, position);
+}
+
+Status Ext4FileSystem::extent_insert_tree(u32 ino, Inode& node, u32 logical, u32 physical, usize position)
+{
+    auto* root = node.data() + 40;
+    const u16 block_max = static_cast<u16>((block_size_ - 12) / 12);
+    const u32 sectors = block_size_ / 512;
+    usize depth = le16(root + 6);
     // path[k]: the tree block at level k (0 = the inode root) and the entry
     // chosen on the way down.
     std::array<u32, max_depth + 2> blocks{};
@@ -158,10 +194,10 @@ Status Ext4FileSystem::extent_insert(u32 ino, Inode& node, u32 logical, u32 phys
     // Leaf: merge with a neighbour or find the insertion position.
     std::byte* leaf = header(depth);
     const u16 entries = le16(leaf + 2);
-    usize position = 0;
-    while (position < entries && le32(leaf + 12 + position * 12) <= logical)
+    if (depth && extend_previous(leaf, logical, physical, position))
     {
-        ++position;
+        put_le32(node.data() + 28, le32(node.data() + 28) + sectors);
+        return write_level(depth);
     }
     if (position)
     {
@@ -171,12 +207,6 @@ Status Ext4FileSystem::extent_insert(u32 ino, Inode& node, u32 logical, u32 phys
         {
             return le16(previous + 4) > 32768 ? Status::unsupported("write into an unwritten ext4 extent")
                                               : io_status(corrupt_tree());
-        }
-        if (le16(previous + 4) < 32768 && start + length == logical && le32(previous + 8) + length == physical)
-        {
-            put_le16(previous + 4, static_cast<u16>(length + 1));
-            put_le32(node.data() + 28, le32(node.data() + 28) + sectors);
-            return write_level(depth);
         }
     }
     if (position < entries)
