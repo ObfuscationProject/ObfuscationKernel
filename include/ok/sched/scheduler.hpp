@@ -1062,7 +1062,10 @@ public:
     Status activate_thread(ProcessId pid, ThreadId tid, smp::CpuId cpu = smp::current_cpu());
     void account_user_mode(bool entering);
     [[nodiscard]] CpuUsage cpu_usage(const ProcessControlBlock& process, i32 who);
+    // With publish=false only the builder, under the kernel lock, can address the embryo.
     Result<ProcessId> fork_process(ProcessId parent, bool publish = true);
+    [[nodiscard]] ProcessControlBlock* staged_fork(ProcessId parent, ProcessId child);
+    [[nodiscard]] Status discard_fork(ProcessId parent, ProcessId child);
     // Trusted serialized process mechanisms. Native and Linux syscall boundaries
     // authenticate the caller before entering these operations.
     [[nodiscard]] Result<ProcessId> process_group(ProcessId caller, i32 pid) const;
@@ -2575,6 +2578,7 @@ private:
     TaskTableLock task_table_{};
     static_assert(max_processes == 64);
     std::array<std::atomic<u32>, 2> occupied_{};
+    u64 staged_forks_{}; // Kernel lock only. Excluded from occupied_slots().
 
     [[nodiscard]] SlotIndices occupied_slots() const
     {

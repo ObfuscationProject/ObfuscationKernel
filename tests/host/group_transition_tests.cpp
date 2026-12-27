@@ -1174,7 +1174,9 @@ void fork_versus_group_kill()
                 }
                 auto made = f.scheduler.fork_process(parent, false);
                 CHECK(made);
-                f.thread(made.value()).native_active = true;
+                auto* staged = f.scheduler.staged_fork(parent, made.value());
+                CHECK(staged);
+                staged->leader().native_active = true;
                 child.store(made.value(), std::memory_order_release);
                 published = f.scheduler.publish_fork(parent, made.value());
             }
@@ -1219,7 +1221,8 @@ void fork_versus_group_kill()
         {
             CHECK(published.code() == StatusCode::interrupted);
             ++refused;
-            CHECK(f.scheduler.exit_process(id, 127)); // The caller undoes the child.
+            CHECK(!f.scheduler.find(id) && f.scheduler.find(parent)->children().empty());
+            CHECK(f.scheduler.discard_fork(parent, id));
         }
         else
         {

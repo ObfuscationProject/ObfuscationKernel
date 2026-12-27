@@ -189,8 +189,51 @@ void actual_waits_and_rollback(Kernel& kernel)
                before_stacks = native::entry_stacks.accounting().leased_slots;
     activate(kernel, parent, parent);
     mock::spaces_enabled = false;
+    // Observe the failed fork after page insertion, before the backend refuses it.
+    static std::atomic<bool> inspect{}, inspected{};
+    static bool reached{};
+    inspect = inspected = false;
+    reached = false;
+    mock::space_hook = []
+    {
+        reached = true;
+        inspect.store(true, std::memory_order_relaxed);
+        while (!inspected.load(std::memory_order_acquire))
+        {
+            std::this_thread::yield();
+        }
+    };
+    usize visible{}, pages{}, links{};
+    std::thread reader(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            while (!inspect.load(std::memory_order_relaxed))
+            {
+                std::this_thread::yield();
+            }
+            auto& scheduler = kernel.scheduler();
+            {
+                const sched::TaskTableLock::Guard table{scheduler.task_table_lock()};
+                links = scheduler.find(parent)->children().size();
+                for (const auto& process : scheduler.processes())
+                {
+                    ++visible;
+                    if (process.parent_pid() == parent)
+                    {
+                        pages += process.resources().native_pages.size();
+                    }
+                }
+            }
+            inspected.store(true, std::memory_order_release);
+        }
+    );
     bool complete = true;
-    expect(native::dispatch(kernel, parent, {OK_SYS_FORK, {}}, complete) < 0);
+    const auto failed = native::dispatch(kernel, parent, {OK_SYS_FORK, {}}, complete);
+    mock::space_hook = nullptr;
+    inspect.store(true, std::memory_order_relaxed);
+    reader.join();
+    expect(reached && failed < 0 && visible == before_processes && !links && !pages);
     expect(
         kernel.scheduler().process_count() == before_processes
         && native::entry_stacks.accounting().leased_slots == before_stacks

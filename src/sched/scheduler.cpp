@@ -251,6 +251,7 @@ Result<ProcessId> SchedulerState::create_process_with_pid(
     }
     const TableHold table{task_table_};
     publish_slot(*slot.value(), pid);
+    ++created_processes_;
     return pid;
 }
 
@@ -322,7 +323,6 @@ Result<ProcessSlot*> SchedulerState::prepare_process(
     {
         initialize_resources(process.resources());
     }
-    ++created_processes_;
     return slot;
 }
 
@@ -2268,8 +2268,9 @@ ThreadControlBlock* SchedulerState::thread_at(ThreadHandle handle)
     }
     auto& slot = slots_[handle.index / max_threads_per_process];
     auto& thread = slot.pcb.threads_[handle.index % max_threads_per_process];
-    return slot.state() != ProcessLifecycle::free && thread.slot_state != ThreadSlotState::free
-                   && thread.tid == handle.tid
+    const auto state = slot.state();
+    return state != ProcessLifecycle::free && state != ProcessLifecycle::embryo
+                   && thread.slot_state != ThreadSlotState::free && thread.tid == handle.tid
                ? &thread
                : nullptr;
 }
@@ -2689,8 +2690,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     {
         return Status::busy("prepared descriptor operation cannot be cloned by fork");
     }
-    if (source->state() == ProcessState::zombie || source->state() == ProcessState::exited
-        || source->record_count() == 0)
+    if (source->departed() || source->record_count() == 0)
     {
         return Status::invalid_argument("parent process is not alive");
     }
@@ -2779,21 +2779,99 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     child_thread.tls.robust_list = 0;
     child_thread.tls.robust_list_length = 0;
     child_thread.wait_reason = ThreadWaitReason::none;
-    {
-        // Lineage changes under the task table (spec 4.12), which lineage
-        // readers without the kernel lock hold (getppid, getpgid, getsid).
-        const TableHold table{task_table_};
-        child->set_parent(parent);
-        child->group_ = source->group_;
-        child->session_ = source->session_;
-        static_cast<void>(source->add_child(child->pid()));
-        publish_slot(*slot.value(), child->pid());
-    }
+    child->set_parent(parent);
+    staged_forks_ |= u64{1} << child->process_slot();
+    const auto id = child->pid();
     if (publish)
     {
-        static_cast<void>(set_runnable(child->pid()));
+        if (auto status = publish_fork(parent, id); !status)
+        {
+            if (auto discarded = discard_fork(parent, id); !discarded)
+            {
+                return discarded;
+            }
+            return status;
+        }
     }
-    return child->pid();
+    return id;
+}
+
+ProcessControlBlock* SchedulerState::staged_fork(ProcessId parent, ProcessId child)
+{
+    smp::check_bkl("SchedulerState::staged_fork");
+    for (auto index : SlotIndices{staged_forks_})
+    {
+        auto& slot = slots_[index];
+        if (slot.state() == ProcessLifecycle::embryo && slot.pcb.pid() == child && slot.pcb.parent_pid() == parent)
+        {
+            return &slot.pcb;
+        }
+    }
+    return nullptr;
+}
+
+Status SchedulerState::discard_fork(ProcessId parent, ProcessId child)
+{
+    auto* process = staged_fork(parent, child);
+    if (!process)
+    {
+        return Status::not_found("fork embryo not found");
+    }
+    if (process->leader().entry_stack.pool || process->leader().kernel_stack_top
+        || process->resources().native_space.root || !process->resources().native_pages.empty())
+    {
+        return Status::busy("fork still owns native resources");
+    }
+    staged_forks_ &= ~(u64{1} << process->process_slot());
+    release_resources(process->resources());
+    release_process_slot(task_slot(*process));
+    return {};
+}
+
+Status SchedulerState::publish_fork(ProcessId parent, ProcessId child)
+{
+    auto* process = staged_fork(parent, child);
+    if (!process)
+    {
+        return Status::not_found("fork embryo not found");
+    }
+    smp::CpuId placed = no_cpu;
+    {
+        // A group kill either sees the child or condemns the parent first.
+        const TableHold table{task_table_};
+        auto* source = visible_slot(parent);
+        if (!source || source->pcb.departed())
+        {
+            return Status::not_found("fork parent departed");
+        }
+        if (shutdown_admission_closed_)
+        {
+            return Status::denied("scheduler shutdown admission is closed");
+        }
+        {
+            TaskGuard guard{*source};
+            if (source->flagged(RunFlag::pending_exit) || source->transition == GroupTransition::exit)
+            {
+                return Status::interrupted("fork parent has a pending exit");
+            }
+        }
+        if (auto status = source->pcb.add_child(child); !status)
+        {
+            return status;
+        }
+        process->group_ = source->pcb.group_;
+        process->session_ = source->pcb.session_;
+        process->set_state(ProcessState::runnable);
+        process->leader().state = ProcessState::runnable;
+        staged_forks_ &= ~(u64{1} << process->process_slot());
+        auto& slot = task_slot(*process);
+        publish_slot(slot, child);
+        ++created_processes_;
+        TaskGuard guard{slot};
+        placed = enqueue_locked(slot, process->leader());
+    }
+    notify_cpu(placed);
+    return {};
 }
 
 Result<ProcessId> SchedulerState::process_group(ProcessId caller, i32 pid) const

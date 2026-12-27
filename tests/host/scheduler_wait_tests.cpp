@@ -340,12 +340,13 @@ void test_fork_and_live_adoption()
     CHECK(s.activate(parent.value()));
     forking = &s;
     auto child = s.fork_process(parent.value(), false);
+    CHECK(child && !linking && !s.find(child.value()));
+    CHECK(s.publish_fork(parent.value(), child.value()));
     forking = nullptr;
     CHECK(child && linking == child.value());
     auto* process = s.find(linking);
     CHECK(process && process->parent_pid() == parent.value());
     CHECK(process->process_group_id() == parent.value() && process->session_id() == parent.value());
-    CHECK(s.set_runnable(linking));
     auto ticket = f.wait(init.value(), ThreadWaitReason::child, 0);
     adopting = linking;
     CHECK(s.exit_process(parent.value(), 0));

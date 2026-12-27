@@ -149,8 +149,8 @@ struct Fixture
         owner.table = find(parent)->table.fork_copy();
         if (publish)
         {
-            scheduler.find_thread(result.value(), result.value())->native_active = true;
-            CHECK(scheduler.set_runnable(result.value()));
+            scheduler.staged_fork(parent, result.value())->leader().native_active = true;
+            CHECK(scheduler.publish_fork(parent, result.value()));
         }
         return result.value();
     }
@@ -325,12 +325,11 @@ void publication_and_failures()
     Fixture f;
     const auto parent = f.parent();
     f.action(parent, 2, Actions::no_child_wait);
-    // Missing lineage/owner is allowed only while the fork is unpublished.
+    // Rollback has no completion, wait status or parent notification.
     const auto rollback = f.child(parent, parent, false, false);
     f.retire(rollback);
-    CHECK(f.complete(rollback) == Lifecycle::Notification::skipped);
-    CHECK(f.scheduler.find(rollback)->parent_pid() == parent);
-    CHECK(f.scheduler.wait_process(parent, rollback));
+    CHECK(f.scheduler.discard_fork(parent, rollback));
+    CHECK(!f.scheduler.find(rollback) && !f.scheduler.wait_process(parent, rollback));
     CHECK(!f.find(parent)->shared.pending_mask().contains(child_signal));
     const auto child = f.child(parent);
     Lifecycle::Completion completion;

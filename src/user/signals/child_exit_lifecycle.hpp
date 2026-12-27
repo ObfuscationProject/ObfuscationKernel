@@ -187,7 +187,7 @@ struct ChildExitLifecycle
         Lookup&& lookup
     )
     {
-        const auto* process = scheduler.find(child);
+        const auto* process = scheduler.staged_fork(parent, child);
         const auto* source = scheduler.find(parent);
         auto* from = lookup(parent);
         auto* to = lookup(child);
@@ -229,7 +229,6 @@ struct ChildExitLifecycle
         next.parent = child->parent_pid();
         next.uid = child->credentials().uid;
         next.notification = next.wait_cause = cause;
-        // Unpublished fork rollback remains owned by its explicit cleanup wait.
         if (child->created() || child->resources().personality != sched::UserPersonality::linux)
         {
             out = next;

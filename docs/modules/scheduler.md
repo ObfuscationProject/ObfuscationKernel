@@ -290,12 +290,19 @@ for their own. An exit claim taken while `pending_exit` is recorded returns
 that status (`GroupClaim::owed`): a kill accepted first decides how the
 group exits. A kill never waits: `request_group_exit` sets `pending_exit`
 with its status, probes and queues the parked threads and returns the CPUs
-to kick; the group's next picked thread exits it. Fork initializes the
-child's parent, group and session while the slot is an embryo. It adds
-the parent's child link and publishes the slot in one task-table hold.
-The native runtime later makes the child runnable with `publish_fork`,
-which refuses a parent with a pending exit under the task table. No
-thread joins a group with a pending exit or a transition. A syscall a
+to kick. The group's next picked thread exits it.
+
+Fork builds an embryo outside the visible slot index. Only the builder under
+the kernel lock uses `staged_fork`. Native
+mappings, module references, entry stack and signal state are ready before
+`publish_fork`, the common commit for immediate and staged forks. Under
+the task table it checks the parent's pending exit under its task lock,
+drops that lock, links the child and publishes its runnable identity with
+the current group and session. The child is queued under its own task lock.
+Rollback releases native resources and discards the embryo without an
+exit, parent notification or wait.
+
+No thread joins a group with a pending exit or a transition. A syscall a
 frozen thread trapped stays pending with
 `syscall_deferred` (and its MIPS delay-slot exclusion in
 `syscall_delay_slot`), and its dispatch after a thaw is that trap's. `stopped_processes()` scans the slots' stop flags.

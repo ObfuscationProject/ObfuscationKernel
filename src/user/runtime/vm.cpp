@@ -3013,15 +3013,44 @@ i64 fork_process(
         return error(result.status());
     }
     const auto child_pid = result.value();
-    auto* child = kernel.scheduler().find(child_pid);
+    auto* child = kernel.scheduler().staged_fork(pid, child_pid);
+    if (!child)
+    {
+        return error(Status::fault("native fork lost its embryo"));
+    }
+    // An embryo has no waits, descendants or exit report.
+    const auto rollback = [&]
+    {
+        const SignalHold signal_hold;
+        if (child->leader().entry_stack.pool)
+        {
+            if (auto status = retire_native_thread(child->leader()); !status)
+            {
+                runtime_failure = status;
+                started = false;
+                return;
+            }
+        }
+#ifdef OK_PRIVATE_POLL_MASK
+        private_signal_retire(child_pid);
+#endif
+        release_process_memory(*child);
+        if (auto status = kernel.scheduler().discard_fork(pid, child_pid); !status)
+        {
+            runtime_failure = status;
+        }
+        if (!runtime_failure)
+        {
+            started = false;
+        }
+    };
     if (auto status = prepare_native_thread(child->leader()); !status)
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         return error(status);
     }
     // The copy runs under the parent's mm (its records and translations); a
-    // failure leaves it before the child is finished, which takes the child's.
+    // failure leaves it before rollback takes the child's mm.
     bool fatal = false;
     const auto copied = [&]() -> Status
     {
@@ -3125,14 +3154,14 @@ i64 fork_process(
     }();
     if (fatal)
     {
+        rollback();
         runtime_failure = copied;
         started = false;
         return error(copied);
     }
     if (!copied)
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         return error(copied);
     }
     // Module file mappings (module-files.md row 15): the child gets a copy of
@@ -3147,8 +3176,7 @@ i64 fork_process(
     }();
     if (!modules)
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         return error(modules);
     }
     if (vfork_stack)
@@ -3157,17 +3185,17 @@ i64 fork_process(
     }
     if (auto status = encode_result(*child, child->leader().native_frame, 0); !status.ok())
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         return error(status);
     }
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
+    // Keep the hidden signal owner reserved through publication or rollback.
+    const SignalHold signal_hold;
     if (auto status = private_signal_fork(kernel, pid, calling_tid, child_pid); !status)
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         return error(status);
     }
 #endif
@@ -3188,8 +3216,7 @@ i64 fork_process(
 #endif
     if (auto status = kernel.scheduler().publish_fork(pid, child_pid); !status)
     {
-        finish(kernel, child_pid, 127);
-        static_cast<void>(kernel.posix().wait(pid, child_pid));
+        rollback();
         if (status.code() != StatusCode::interrupted)
         {
             return error(status);

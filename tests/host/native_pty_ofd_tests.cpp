@@ -233,7 +233,7 @@ void actual_fork_and_exec_cloexec(Fixture& f)
     const auto master = f.id(pair[0]);
     const auto survivor = f.posix.duplicate(pair[0]);
     CHECK(survivor);
-    const auto child = f.scheduler.fork_process(f.pid, false);
+    const auto child = f.scheduler.fork_process(f.pid);
     CHECK(child);
     CHECK(f.scheduler.open_description(master)->references == 4);
     CHECK(f.scheduler.replace_image(child.value(), {}, {}));
@@ -635,7 +635,7 @@ void counted_slave_opens_and_slot_lifetime(Fixture& f)
     const auto duplicate = f.posix.duplicate(first.value());
     CHECK(duplicate);
     CHECK(f.scheduler.pty_audit().slave_opens == 2 && f.scheduler.terminal_audit());
-    const auto child = f.scheduler.fork_process(f.pid, false);
+    const auto child = f.scheduler.fork_process(f.pid);
     CHECK(child);
     CHECK(f.scheduler.pty_audit().slave_opens == 2 && f.scheduler.pty_audit().master_opens == 1);
     CHECK(f.scheduler.terminal_audit());

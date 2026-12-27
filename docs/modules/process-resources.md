@@ -23,6 +23,8 @@ slots in descriptor order. Fork starts with an empty child table, counts
 aliases by description and checks reference overflow before taking any
 references. It holds the parent's files lock and the description table lock
 across both passes. An outstanding reservation makes fork return busy.
+If native construction or publication fails, the builder drains the
+embryo's descriptors and retained cwd before freeing its hidden slot.
 
 Each description has a
 position lock (rank `ofd_position`) held across every offset-dependent read,

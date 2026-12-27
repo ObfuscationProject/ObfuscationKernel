@@ -190,22 +190,3 @@ GroupTransition SchedulerState::transition(ProcessId pid) const
     const auto *slot = visible_slot(pid);
     return slot ? slot->transition : GroupTransition::none;
 }
-
-Status SchedulerState::publish_fork(ProcessId parent, ProcessId child)
-{
-    {
-        // A kill(-pgrp) enumerates the group under the task table and sets
-        // pending_exit on the parent there: either it saw this child, or the
-        // parent's flag is visible here and the child is undone.
-        const TableHold table{task_table_};
-        auto *slot = visible_slot(parent);
-        if (!slot) return Status::not_found("fork parent departed");
-        {
-            TaskGuard guard{*slot};
-            if (slot->flagged(RunFlag::pending_exit) || slot->transition == GroupTransition::exit)
-                return Status::interrupted("fork parent has a pending exit");
-        }
-        // Published under the task table, after the parent's task lock.
-        return set_runnable(child);
-    }
-}
