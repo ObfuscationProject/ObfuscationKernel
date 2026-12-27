@@ -228,11 +228,14 @@ void prune_pty_waits(Kernel& kernel)
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
         if (!process || !thread || !pty_owner_current(*process, *thread, wait)
             || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited || thread->wait_registration.ticket() != wait.ticket
-            || (thread->wait_registration.active()
-                && (thread->state != sched::ProcessState::blocked
-                    || thread->wait_reason != pty_wait_reason(wait.writing)
-                    || thread->wait_key != pty_wait_key(wait.endpoint))))
+            || thread->state == sched::ProcessState::exited
+            || !kernel.scheduler().observe_wait(
+                *process,
+                *thread,
+                wait.ticket,
+                pty_wait_reason(wait.writing),
+                pty_wait_key(wait.endpoint)
+            ))
         {
             cancel_pty_wait(kernel, object);
         }
