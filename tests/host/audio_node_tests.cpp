@@ -322,6 +322,42 @@ void contracts()
     assert(!d.running && !d.depth);
 }
 
+void stop_lower_bound()
+{
+    Fixture f;
+    auto& d = f.device;
+    d.uncertain_on_stop = true;
+    File control(root, 0);
+    assert(!control.session(1, 1));
+    File a;
+    auto lease = a.acquire(1);
+    a.prepare(lease);
+    assert(a.write() == period_bytes && !a.control(OK_AUDIO_IOC_DROP, lease));
+    auto status = a.status(lease);
+    assert(!status.flags && status.discarded_frames == period_frames);
+    assert(!a.control(OK_AUDIO_IOC_PREPARE, lease));
+    a.start(lease);
+    assert(d.consume() && poll_device() && d.consume());
+    d.consume_on_stop = true;
+    assert(!a.control(OK_AUDIO_IOC_DROP, lease));
+    status = a.status(lease);
+    assert(status.flags == OK_AUDIO_POSITION_UNCERTAIN && !status.queued_periods);
+    assert(status.completed_frames == 3 * period_frames && status.discarded_frames == period_frames);
+    assert(status.submitted_frames == (target + 1) * period_frames && !status.error);
+    assert(!a.control(OK_AUDIO_IOC_DROP, lease) && !a.control(OK_AUDIO_IOC_GET_STATUS, status));
+    assert(status.flags == OK_AUDIO_POSITION_UNCERTAIN);
+    assert(!a.control(OK_AUDIO_IOC_PREPARE, lease) && !a.control(OK_AUDIO_IOC_GET_STATUS, status));
+    assert(!status.flags && !status.submitted_frames && !status.completed_frames && !status.discarded_frames);
+    d.consume_on_stop = false;
+    a.start(lease);
+    assert(d.post({d.tokens[d.head], 0, Outcome::underrun}) && poll_device());
+    status = a.status(lease);
+    assert(status.flags && status.underruns == 1 && !status.discarded_frames);
+    assert(!a.control(OK_AUDIO_IOC_PREPARE, lease));
+    status = a.status(lease);
+    assert(!status.flags && status.underruns == 1 && !status.submitted_frames);
+}
+
 void race()
 {
     Fixture f;
@@ -538,6 +574,7 @@ int main()
     assert(files.node(index_of_node).mode == 0600);
     admission_fence();
     contracts();
+    stop_lower_bound();
     race();
     random_model();
     assert(!test::lock_violations());

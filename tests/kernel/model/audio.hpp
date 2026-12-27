@@ -19,6 +19,7 @@ public:
         {
             return Status::io_error();
         }
+        flags = 0;
         configured = true;
         return {};
     }
@@ -99,7 +100,7 @@ public:
 
     Position position() const override
     {
-        return {submitted, completed, timestamp, blocked ? 0 : periods - depth, ~0U};
+        return {submitted, completed, timestamp, blocked ? 0 : periods - depth, ~0U, flags};
     }
 
     Status stop(bool discard) override
@@ -112,6 +113,10 @@ public:
         if (consume_on_stop && !consume())
         {
             return Status::io_error();
+        }
+        if (running && depth && uncertain_on_stop)
+        {
+            flags |= position_uncertain;
         }
         last_discard = discard;
         clear();
@@ -141,9 +146,9 @@ public:
 
     Format format{playback_format};
     bool configured{}, running{}, blocked{}, lost{}, last_discard{}, oversize{};
-    bool consume_on_stop{}, consume_on_submit{};
+    bool consume_on_stop{}, consume_on_submit{}, uncertain_on_stop{};
     bool fail_configure{}, fail_start{}, fail_submit{}, fail_stop{}, fail_reset{};
-    u32 head{}, depth{}, pending{}, stops{}, resets{};
+    u32 head{}, depth{}, pending{}, stops{}, resets{}, flags{};
     u64 timestamp{}, submitted{}, completed{};
     std::array<Token, periods> tokens{};
     std::array<Completion, periods> events{};

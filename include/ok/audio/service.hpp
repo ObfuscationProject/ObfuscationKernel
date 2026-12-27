@@ -31,6 +31,7 @@ struct Progress
 {
     u64 submitted{}, completed{}, discarded{};
     u64 underruns{}, missed_refills{};
+    bool uncertain{};
 
     void consume()
     {
@@ -226,6 +227,11 @@ public:
         if (!device_->configure(playback_format))
         {
             return lose();
+        }
+        if (progress_.uncertain)
+        {
+            progress_.submitted = progress_.completed = progress_.discarded = 0;
+            progress_.uncertain = false;
         }
         serial_base_ = serial_;
         accounted_ = device_->position().completed;
@@ -479,7 +485,10 @@ private:
 
     void forget()
     {
-        progress_.discarded += queued_ * period_frames;
+        if (!progress_.uncertain)
+        {
+            progress_.discarded += queued_ * period_frames;
+        }
         queued_ = 0;
         blocked_ = false;
         slots_ = {};
@@ -493,13 +502,18 @@ private:
             {
                 return lose();
             }
-            // The fence covers consumption racing stop, including unreaped periods.
-            const u64 final = device_->position().completed - accounted_;
+            const auto position = device_->position();
+            const u64 final = position.completed - accounted_;
+            const bool uncertain = position.flags & position_uncertain;
             if (final > queued_ * period_frames || (state_ == State::prepared && final)
-                || static_cast<u32>(final) % period_frames)
+                || static_cast<u32>(final) % period_frames
+                || (position.flags & ~(position_uncertain | position_underrun))
+                || (uncertain && (!discard || state_ == State::prepared || final == queued_ * period_frames)))
             {
                 return lose();
             }
+            // A returned buffer alone does not distinguish played from discarded.
+            progress_.uncertain = uncertain;
             progress_.completed += final;
             queued_ -= static_cast<u32>(final) / period_frames;
         }
@@ -512,6 +526,10 @@ private:
     {
         admitted_ = false;
         owner_ = {};
+        if (queued_ && state_ != State::prepared)
+        {
+            progress_.uncertain = true;
+        }
         forget();
         transition(State::lost);
         // The attachment stays pinned even if reset cannot establish quiescence.

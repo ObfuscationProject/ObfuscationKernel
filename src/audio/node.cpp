@@ -267,7 +267,7 @@ Status snapshot(Open& open, const ModuleCall& call, uptr address)
         const auto position = s.position();
         changes = s.changes();
         record.epoch = s.epoch();
-        record.flags = 0;
+        record.flags = progress.uncertain ? OK_AUDIO_POSITION_UNCERTAIN : 0;
         record.submitted_frames = progress.submitted;
         record.completed_frames = progress.completed;
         record.discarded_frames = progress.discarded;

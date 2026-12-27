@@ -188,6 +188,32 @@ void stop_position()
         assert(f.s.prepare(f.owner) && f.write() && f.s.drop(f.owner));
         assert(f.s.progress().completed == p.completed && f.s.progress().discarded == p.discarded + period_frames);
     }
+    for (unsigned path = 0; path < 4; ++path)
+    {
+        Fixture f;
+        f.run();
+        f.device.uncertain_on_stop = true;
+        assert(f.device.consume());
+        if (path == 0)
+        {
+            assert(f.s.release(f.owner));
+        }
+        else if (path == 1)
+        {
+            assert(f.s.change_session(2, false));
+        }
+        else if (path == 2)
+        {
+            assert(f.s.shutdown());
+        }
+        else
+        {
+            f.device.fail_stop = f.device.fail_reset = true;
+            assert(!f.s.drop(f.owner) && !f.s.shutdown() && f.device.depth == target - 1);
+        }
+        const auto p = f.s.progress();
+        assert(p.uncertain && !p.discarded && p.completed == (path == 3 ? 0 : period_frames));
+    }
     for (u64 invalid : {u64{1}, u64{periods * period_frames}, ~u64{}})
     {
         Fixture f;
@@ -221,7 +247,8 @@ void terminal_batches()
         assert(d.consume() && d.post({token, period_frames, Outcome::consumed}) && d.consume());
         assert(f.s.service().ok() == !fault);
         const auto progress = f.s.progress();
-        assert(progress.completed == 2 * period_frames && progress.discarded == 3 * period_frames);
+        assert(progress.completed == 2 * period_frames && progress.discarded == (fault ? 0 : 3 * period_frames));
+        assert(progress.uncertain == bool(fault));
         if (fault)
         {
             assert(f.s.state() == State::lost && !d.stops && d.resets == 1);
