@@ -81,10 +81,17 @@ are discarded too. Discarded records cannot trigger the rescue chord.
 On confirmed device loss the driver clears staged reports and its previous
 key and button state, calls the protected `InputDevice::report_loss()` in
 `poll` and returns zero. An empty poll alone signals no loss. The seat clears
-that device's queue and rescue modifiers immediately. The loss enters the
-timestamp merge at the time of detection. At its turn the window service
-resets the decoder and releases that device's share of held codes. The
-device slot stays attached.
+that device's rescue modifiers and discards its unread queue immediately.
+Each discarded record, including each SYN, adds one to that device's
+`GET_INFO.dropped`. A raw reader that sees the counter change should clear
+its held keys and buttons for that device because it may have missed a
+release. Loss itself queues no raw event and does not make an empty queue
+readable.
+
+For the window service the loss enters the timestamp merge at detection.
+Before any later input, the service resets the decoder, releases that
+device's share of held codes and cancels the grab if no button remains
+down. The device slot stays attached.
 
 Blocking and readiness: a blocking read with nothing to return parks the
 thread in `ThreadWaitReason::device_read`, linked on the channel keyed by its

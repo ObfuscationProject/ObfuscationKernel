@@ -1176,6 +1176,7 @@ private:
             if (slot.device->lost_)
             {
                 slot.device->lost_ = false;
+                slot.dropped += static_cast<u32>(slot.count);
                 slot.head = slot.count = 0;
                 slot.modifiers = 0;
                 slot.discarding = false;

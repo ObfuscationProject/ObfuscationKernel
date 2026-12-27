@@ -81,8 +81,10 @@ the connection immediately, including between seat passes. The seat removes
 each batch only when the service accepts it under the window lock. If the
 compositor has left, the raw reader can still take the records. Both paths
 merge queue heads by timestamp, breaking ties by device number and keeping
-each device's order. Loss clears that device's queue immediately. Its decoder
-reset and releases follow the same merge order as input from other devices.
+each device's order. Loss immediately clears that device's queue and counts
+its unread records as dropped. At the loss timestamp the service resets
+the decoder and releases the device's held codes before processing later
+input.
 A shared key or button stays down until the last device releases it or
 reports loss. Losing the last button cancels the grab without clicking a
 frame button.
