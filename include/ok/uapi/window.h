@@ -230,7 +230,8 @@ struct ok_window_present
     struct ok_window_rectangle damage[OK_WINDOW_MAX_DAMAGE]; /* inside the buffer */
 };
 
-/* Popup and candidate CONFIGURE: width, height, resolved x and y.
+/* Version 1: CONFIGURE always reports state in values[2].
+ * Version 2 popup and candidate CONFIGURE: width, height, resolved x and y.
  * Popup coordinates are parent-relative, candidate coordinates are on screen. */
 #define OK_WINDOW_EVENT_CONFIGURE 1U       /* values: width, height, OK_WINDOW_STATE_* */
 #define OK_WINDOW_EVENT_CLOSE 2U           /* overlay outside press: its serial, otherwise zero */

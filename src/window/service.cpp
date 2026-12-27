@@ -997,9 +997,9 @@ Status Service::reserve_window(Connection& connection, ok_window_create& request
             & ~(top     ? OK_WINDOW_CREATE_UNDECORATED
                 : popup ? OK_WINDOW_CREATE_GRABBED | OK_WINDOW_CREATE_PASSIVE
                         : 0U))
-        || (passive && grabbed) || (grabbed != (request.serial != 0)) || (!candidate && request.field)
-        || (!popup && (request.parent || request.x || request.y)) || request.x < -far || request.x > far
-        || request.y < -far || request.y > far)
+        || ((passive || grabbed) && !connection.extended) || (passive && grabbed) || (grabbed != (request.serial != 0))
+        || (!candidate && request.field) || (!popup && (request.parent || request.x || request.y)) || request.x < -far
+        || request.x > far || request.y < -far || request.y > far)
     {
         return Status::invalid_argument("window record");
     }
@@ -1464,7 +1464,7 @@ Status Service::present(Connection& connection, const ok_window_present& request
     {
         return Status::invalid_argument("set the layer first");
     }
-    if ((window->parent || window == candidate_)
+    if (connection.extended && (window->parent || window == candidate_)
         && (selected->width > window->width || selected->height > window->height))
     {
         return Status::invalid_argument("picture exceeds popup");
@@ -3439,7 +3439,8 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event_v2
                 size.serial = window->serial;
                 size.values[0] = static_cast<i32>(window->width);
                 size.values[1] = static_cast<i32>(window->height);
-                const bool positioned = window->parent || window->kind == OK_WINDOW_KIND_CANDIDATE;
+                const bool positioned =
+                    connection.extended && (window->parent || window->kind == OK_WINDOW_KIND_CANDIDATE);
                 size.values[2] = positioned ? window->x : static_cast<i32>(window->state);
                 size.values[3] = positioned ? window->y : 0;
                 emit(window->configure_unread, size);

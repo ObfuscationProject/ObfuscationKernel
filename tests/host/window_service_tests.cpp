@@ -529,13 +529,15 @@ struct Session : Model
     Connection manager{}, program{}, other{};
     u32 desktop_number{};
 
-    Session()
+    explicit Session(u32 version = OK_WINDOW_UAPI_VERSION)
     {
         CHECK(service.open(manager, 0, nullptr) && service.open(program, 1000, nullptr));
         CHECK(service.open(other, 1000, nullptr) && service.connect(manager, 0, role(OK_WINDOW_ROLE_MANAGER)));
         desktop_number = desktop(manager, 1000);
-        CHECK(service.connect(program, 1000, role(OK_WINDOW_ROLE_PROGRAM, desktop_number)));
-        CHECK(service.connect(other, 1000, role(OK_WINDOW_ROLE_PROGRAM, desktop_number)));
+        auto join = role(OK_WINDOW_ROLE_PROGRAM, desktop_number);
+        join.version = version;
+        CHECK(service.connect(program, 1000, join));
+        CHECK(service.connect(other, 1000, join));
     }
 };
 
@@ -835,7 +837,8 @@ struct Desk : Session
     u32 now{1000};
     std::vector<u32> buffers_of{};
 
-    Desk()
+    explicit Desk(u32 version = OK_WINDOW_UAPI_VERSION)
+        : Session(version)
     {
         CHECK(service.open(compositor, 71, nullptr));
         CHECK(code(service.connect(compositor, 71, role(OK_WINDOW_ROLE_COMPOSITOR))) == StatusCode::permission);

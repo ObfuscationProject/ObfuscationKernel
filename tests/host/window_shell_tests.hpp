@@ -79,6 +79,7 @@ struct ShellDesk : Desk
     Connection shell{};
 
     ShellDesk()
+        : Desk(OK_WINDOW_UAPI_VERSION_2)
     {
         CHECK(
             service.open(shell, 1000, nullptr)
@@ -1032,8 +1033,33 @@ void private_retirement()
     }
 }
 
+void popup_versions()
+{
+    Desk desk;
+    auto& s = desk.service;
+    auto& p = desk.program;
+    const auto root = desk.shown(p, 40, 50);
+    auto menu = popup(root);
+    menu.x = 11;
+    const auto id = desk.window(p, menu).value();
+    const auto configured = desk.only(p, OK_WINDOW_EVENT_CONFIGURE);
+    CHECK(configured.size() == 1 && !configured[0].values[2] && !configured[0].values[3]);
+    desk.draw(p, id, 120, 80);
+    CHECK(desk.look().back().x == 51);
+    CHECK(!s.reposition(p, {sizeof(ok_window_reposition), id, 1, 2, 3, 4}));
+    desk.finish();
+
+    Typing client;
+    menu.parent = client.field.window;
+    CHECK(client.window(client.program, menu));
+    const auto placed = client.only(client.program, OK_WINDOW_EVENT_CONFIGURE);
+    CHECK(placed.size() == 1 && placed[0].values[2] == 11 && placed[0].values[3] == menu.y);
+    client.finish_typing();
+}
+
 void shell_tests()
 {
+    popup_versions();
     private_retirement();
     candidate_barrier();
     stop_repeat();

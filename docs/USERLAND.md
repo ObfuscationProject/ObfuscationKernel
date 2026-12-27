@@ -23,7 +23,10 @@ This header is C-compatible and exposes:
 
 The [window service](modules/window-service.md) uses `ok/uapi/window.h`.
 Its version 1 requests on `/dev/windows` include `GET_SCENE`, `FRAME_DONE`
-and `GET_TITLE`. Desktop clients can query the output, place popups and opt
+and `GET_TITLE`. Version 1 reads 48-byte events with window state in
+CONFIGURE. CONNECT with `OK_WINDOW_UAPI_VERSION_2` selects 56-byte
+`ok_window_event_v2` records, fitted popup coordinates and support for
+text fields. Desktop clients can query the output, place popups and opt
 out of frames. The shell owns layers and task requests. With
 `OK_WINDOW_INPUT_METHOD_VERSION == 1`, the manager designates a live
 engine opener. The program and engine authenticate their private socket

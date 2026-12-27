@@ -8,6 +8,10 @@ Status Service::reposition(Connection& connection, const ok_window_reposition& r
     {
         return Status::no_device("the desktop has ended");
     }
+    if (!connection.extended)
+    {
+        return Status::invalid_argument("popup coordinates require version 2");
+    }
     if (!connection.desktop)
     {
         return Status::permission("no desktop");
@@ -38,6 +42,14 @@ void Service::resolve_popup(Window& window, bool force)
 {
     if (window.dismissed)
     {
+        return;
+    }
+    if (!window.connection->extended)
+    {
+        if (force)
+        {
+            configure(window, window.popup_width, window.popup_height);
+        }
         return;
     }
     const auto& work = window.connection->desktop->work;

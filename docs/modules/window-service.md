@@ -163,7 +163,10 @@ the device that began it is lost, whatever other devices hold.
   the opposite edge stays in place until the resize configure is answered
   or another size supersedes it. Release alone leaves an outstanding answer anchored.
   Each further resize motion that changes the size sets a new anchor.
-- **Popups.** Ask for a parent-relative rectangle at creation or with
+- **Popups.** Version 1 keeps the requested position and size, permits a
+  different picture size and reports state and zero in CONFIGURE words
+  2 and 3. For fitted popups, GRABBED, PASSIVE and REPOSITION negotiate
+  version 2. Ask for a parent-relative rectangle at creation or with
   `REPOSITION`. `CONFIGURE` values are width, height, resolved x and y. The
   service slides each axis into the work area, reducing an oversized extent.
   A move, new work area or screen can change that answer. The original
@@ -631,7 +634,7 @@ Starting a new process per window can still fill the process table.
 
 Base v1 record sizes and request numbers are unchanged. The new input
 method extension supersedes the draft field and key layouts. Recompile
-both endpoints. The final eight bytes of CREATE_WINDOW and event records
+both endpoints. The final eight bytes of CREATE_WINDOW and v2 event records
 now hold a field number where applicable.
 `OK_WINDOW_MAX_CONNECTIONS` now gives the service's limit of 224 programs
 per desktop. That constant sizes no wire array. The compositor uses
