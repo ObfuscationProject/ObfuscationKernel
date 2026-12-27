@@ -37,6 +37,7 @@ void set_storage_housekeeping(StorageHousekeeping hook, void* context)
     {
         static_cast<void>(periodic.poll(true));
     }
+    periodic = {};
     housekeeping_hook = hook;
     housekeeping_context = context;
     housekeeping_ran = false;
@@ -80,8 +81,15 @@ Status run_storage_housekeeping(u64 now_ns)
         if (!status)
         {
             housekeeping_hook = nullptr;
+            return status;
         }
-        return status;
+        if (!std::exchange(periodic.retry, false))
+        {
+            return status;
+        }
+        // Helping a different checkpoint did not run the age check.
+        ++periodic.joins;
+        housekeeping_ran = false;
     }
     if (housekeeping_ran && now_ns >= housekeeping_last
         && now_ns - housekeeping_last < storage_housekeeping_interval_ns)
@@ -92,6 +100,10 @@ Status run_storage_housekeeping(u64 now_ns)
     housekeeping_last = now_ns;
     const SyncScope scope(nullptr, periodic);
     const auto status = housekeeping_hook(housekeeping_context, now_ns);
+    if (!periodic.mount || !periodic.retry)
+    {
+        periodic.joins = 0;
+    }
     if (periodic.mount)
     {
         return {};

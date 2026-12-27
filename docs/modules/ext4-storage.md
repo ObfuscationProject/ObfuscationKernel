@@ -374,9 +374,9 @@ store. The node remains retained through close, unlink and replacement.
 
 munmap, MAP_FIXED replacement, exec and exit transfer dirty data to the
 writer after retiring translations. These operations do not force a
-device flush. When `commit_due` joins an older checkpoint, the next age
-check picks up the queued pages. Otherwise it transfers mapped changes
-before the batch age and pressure checks. Clean frames leave the index once
+device flush. When `commit_due` joins an older checkpoint, housekeeping
+retries it as soon as that ticket finishes. Once admitted it transfers
+mapped changes before checking batch age and pressure. Clean frames leave the index once
 their aliases and pins are gone. A failed transfer stays queued for retry
 while the file has a link, a mapping or an open description. With no
 aliases, the VM checks for zero links before checking that it holds the
@@ -535,7 +535,11 @@ including during cancellation. Admission joiners, explicit sync waiters
 and subsequent operations still see the failure.
 
 CPU 0 advances a periodic ticket on each housekeeping pass and starts new
-age checks at most once per second. Without a submission companion the same
+age checks at most once per second. If the tick joined another checkpoint
+before it could transfer mapped stores, it retries the hook on the pass
+that finishes the join. After eight joins it drains the next checkpoint
+under the gate. Admission resets the count for the next tick.
+Without a submission companion the same
 cursor can yield between synchronous writes and flushes. The 2 ms slice
 target cannot bound a synchronous device wait or journal preparation.
 
