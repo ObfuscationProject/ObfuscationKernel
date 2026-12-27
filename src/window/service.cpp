@@ -426,27 +426,34 @@ Window* WindowIndex::highest(i32 x, i32 y, bool focus) const
     return best;
 }
 
+// Its parent is indexed as it is now: a group goes from the bottom up, and
+// whatever moves or hides a window indexes the group. So a chain of popups
+// costs one step for each and not a walk to its toplevel for each.
 void Service::index_window(Window& window)
 {
+    const auto* const parent = window.parent;
+    window.shown_x = window.x + (parent ? parent->shown_x : 0);
+    window.shown_y = window.y + (parent ? parent->shown_y : 0);
+    window.shown = window.content && !window.dismissed && !(window.state & OK_WINDOW_STATE_MINIMIZED)
+                   && (!parent || parent->shown);
     const u32 slot = slot_of(window.number);
     const u32 bit = 1U << (slot % 32);
     auto& block = window.connection->desktop->index->blocks[slot / 32];
     block.visible &= ~bit;
     block.focusable &= ~bit;
-    if (!visible(window))
+    if (!window.shown)
     {
         return;
     }
-    if (!window.parent)
+    if (!parent)
     {
         block.focusable |= bit;
     }
-    const auto area = content_area(window);
-    const i64 grip = window.parent ? 0 : window.state & OK_WINDOW_STATE_MAXIMIZED ? screen_.border : screen_.grip;
-    const i64 left = area.x - grip;
-    const i64 top = area.y - grip - (window.parent ? 0 : screen_.title);
-    const i64 right = i64{area.x} + area.width + grip - 1;
-    const i64 bottom = i64{area.y} + area.height + grip - 1;
+    const i64 grip = parent ? 0 : window.state & OK_WINDOW_STATE_MAXIMIZED ? screen_.border : screen_.grip;
+    const i64 left = window.shown_x - grip;
+    const i64 top = window.shown_y - grip - (parent ? 0 : screen_.title);
+    const i64 right = i64{window.shown_x} + window.content->width + grip - 1;
+    const i64 bottom = i64{window.shown_y} + window.content->height + grip - 1;
     constexpr i64 last = OK_WINDOW_MAX_EDGE - 1;
     if (right < 0 || bottom < 0 || left > last || top > last)
     {
@@ -979,7 +986,7 @@ Status Service::set_window(Connection& connection, const ok_window_set& request)
     }
     if (request.fields & OK_WINDOW_SET_CURSOR)
     {
-        window->cursor = request.cursor;
+        window->cursor = static_cast<u8>(request.cursor);
     }
     if (connection.desktop->number == shown_ && visible(*window)
         && ((request.fields & OK_WINDOW_SET_TITLE)
@@ -2429,7 +2436,7 @@ void Service::drag()
         || clamp(height, window.minimum_height, window.maximum_height) != window.height)
     {
         configure(window, width, height);
-        window.moving_edges = grab_.edges & (OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_TOP);
+        window.moving_edges = static_cast<u8>(grab_.edges & (OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_TOP));
     }
 }
 

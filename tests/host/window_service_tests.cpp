@@ -2585,6 +2585,41 @@ void random_requests(u32 seed)
         }
     }
     {
+        // A window takes a chain of menus with it, each to its own place.
+        Desk desk;
+        auto& state = desk.service;
+        const auto top = desk.shown(desk.program, 200, 100);
+        std::vector<u32> chain{top};
+        for (u32 i = 0; i < 6; ++i)
+        {
+            auto next = popup(chain.back());
+            next.x = static_cast<i32>(random() % 60);
+            next.y = static_cast<i32>(random() % 60);
+            chain.push_back(desk.window(desk.program, next).value());
+            desk.draw(desk.program, chain.back(), 100, 50);
+        }
+        // A press in the last one closes none of them.
+        const auto last = desk.look().back();
+        desk.go(last.x + 1, last.y + 1);
+        desk.press(left_button);
+        const auto button = desk.only(desk.program, OK_WINDOW_EVENT_BUTTON).at(0);
+        CHECK(desk.act(desk.program, top, OK_WINDOW_ACTION_MOVE, button.serial));
+        const auto by = static_cast<i32>(random() % 80);
+        desk.go(last.x + 1 + by, last.y + 1 + by / 2);
+        CHECK(desk.at(top).x == 200 + by && desk.at(top).y == 100 + by / 2);
+        const auto moved = desk.look();
+        CHECK(moved.size() == chain.size());
+        for (const auto& shown : moved)
+        {
+            const auto* over = desk.at(shown.window).above;
+            const auto* hit = state.desktop(desk.desktop_number)->index->highest(shown.x, shown.y, false);
+            CHECK(hit && (hit == &desk.at(shown.window) || over));
+            CHECK(desk.at(shown.window).shown_x == shown.x && desk.at(shown.window).shown_y == shown.y);
+        }
+        desk.release(left_button);
+        desk.finish();
+    }
+    {
         // Closed in any order, a connection leaves the list of wakes; the others stay, each once.
         Desk desk;
         auto& state = desk.service;
@@ -2901,6 +2936,41 @@ void random_requests(u32 seed)
         }
         return below(5);
     };
+    // The window a point is on, from the lists alone, against the index.
+    const auto check_index = [&](const Desktop& desktop)
+    {
+        for (u32 tries = 2; tries; --tries)
+        {
+            const i32 at_x = static_cast<i32>(below(500)), at_y = static_cast<i32>(below(400));
+            const Window* expected = nullptr;
+            for (const auto* window = desktop.bottom; window; window = window->above)
+            {
+                i64 x = 0, y = 0;
+                bool hidden = false;
+                for (const auto* at = window; at; at = at->parent)
+                {
+                    x += at->x;
+                    y += at->y;
+                    hidden |= !at->content || at->dismissed || (at->state & OK_WINDOW_STATE_MINIMIZED);
+                }
+                if (hidden)
+                {
+                    continue;
+                }
+                CHECK(window->shown && window->shown_x == x && window->shown_y == y);
+                const i64 grip = window->parent                              ? 0
+                                 : window->state & OK_WINDOW_STATE_MAXIMIZED ? Desk::border
+                                                                             : Desk::grip;
+                const i64 title = window->parent ? 0 : Desk::title;
+                if (at_x >= x - grip && at_x < x + window->content->width + grip && at_y >= y - grip - title
+                    && at_y < y + window->content->height + grip)
+                {
+                    expected = window;
+                }
+            }
+            CHECK(desktop.index->highest(at_x, at_y, false) == expected);
+        }
+    };
     for (u32 step = 0; step < 6000; ++step)
     {
         for (u32 inputs = below(4); inputs; --inputs)
@@ -3145,6 +3215,7 @@ void random_requests(u32 seed)
                 seen.insert(window);
             }
             CHECK(seen.size() == windows && desktop.pages <= 400);
+            check_index(desktop);
         }
         live.insert(mappings.begin(), mappings.end());
         std::set<u32> numbers;

@@ -131,7 +131,9 @@ struct Window
     Text title{};
     Text application{};
     u32 title_serial{};
-    u32 cursor{}; // OK_WINDOW_CURSOR_*
+    // What its place in the index was made of, for the popups on it.
+    i32 shown_x{};
+    i32 shown_y{};
 
     std::array<Buffer*, OK_WINDOW_MAX_BUFFERS> buffers{};
     Buffer* content{}; // Null until the first PRESENT and once dismissed.
@@ -141,15 +143,17 @@ struct Window
     bool frame_wanted{};   // Presented, and in no scene yet.
     bool frame_composed{}; // In a scene that is not on the screen yet.
     bool dismissed{};
-    u32 born{}; // The newest press when it was created.
+    bool shown{}; // With shown_x: it and every parent has a picture and is not hidden.
+    // The edges that stay where they are while the size of its picture changes,
+    // because the user drags the opposite ones: OK_WINDOW_EDGE_LEFT or TOP.
+    u8 moving_edges{};
+    u8 cursor{}; // OK_WINDOW_CURSOR_*
+    u32 born{};  // The newest press when it was created.
     // Its place and size before it was maximized.
     i32 normal_x{};
     i32 normal_y{};
     u32 normal_width{};
     u32 normal_height{};
-    // The edges that stay where they are while the size of its picture changes,
-    // because the user drags the opposite ones: OK_WINDOW_EDGE_LEFT or TOP.
-    u32 moving_edges{};
 
     // What the program has not read.
     bool configure_unread{};
