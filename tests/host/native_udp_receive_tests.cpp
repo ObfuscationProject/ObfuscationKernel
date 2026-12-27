@@ -506,6 +506,23 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
     expect(!caller.syscall_pending && result(kernel, g) == 1);
     std::memcpy(&entry, mock::memory.data() + 896, sizeof(entry));
     expect(entry.revents == OK_POLLOUT);
+    CHECK(native::notify_udp_receives(kernel));
+    const auto stamp = [&]
+    { return kernel.scheduler().wake_sequence(sched::ThreadWaitReason::udp_receive, native::udp_credit_channel); };
+    const auto writable = stamp();
+    for (usize credit : {8, 7, 1})
+    {
+        CHECK(observer.observe_shared_link(credit, 0, 0));
+        expect(!native::udp_executor_wake_owed(kernel, true));
+        CHECK(native::notify_udp_receives(kernel));
+        expect(stamp() == writable);
+    }
+    CHECK(observer.observe_shared_link(0, 0, 0));
+    CHECK(observer.observe_shared_link(8, 0, 0));
+    CHECK(observer.observe_shared_link(7, 0, 0));
+    expect(native::udp_executor_wake_owed(kernel, true));
+    CHECK(native::notify_udp_receives(kernel));
+    expect(stamp() != writable && !native::udp_executor_wake_owed(kernel, true));
     CHECK(observer.observe_shared_link(0, 0, 0));
     CHECK(native::notify_udp_receives(kernel));
     const auto owner = arm(kernel, g);

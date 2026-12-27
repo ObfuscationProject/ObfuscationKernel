@@ -60,7 +60,8 @@ Layers:
   Distinct specific addresses can share a port. Delivery chooses the most
   specific matching local address and peer. Changes in local writability
   wake poll waiters even when the NIC has no transmit credit. Only output
-  watches link the shared transmit-credit channel. Link failure wakes
+  watches link the shared transmit-credit channel. It wakes when credit
+  returns from zero, even between notification passes. Link failure wakes
   all socket polls and blocked receivers.
 - By default the 16 UDP sockets share 64 datagram slots. Each socket retains two
   guaranteed slots (the SDK queue capacity) and can hold eight in total

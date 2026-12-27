@@ -72,7 +72,7 @@ std::array<UdpReceiveQueue, net::NativeUdpService::socket_capacity> udp_receive_
 // Count reservations too, across allocation callbacks.
 usize native_receivers{}, linux_receivers{};
 bool udp_receive_rescan{};
-u64 udp_executor_seen{};
+u64 udp_credit_seen{};
 bool udp_executor_failed_seen{};
 UdpWaitCounters udp_wait_counters{};
 
@@ -1746,7 +1746,7 @@ bool udp_executor_wake_owed(Kernel& kernel, bool credit)
     const auto state = kernel.native_udp_executor().state();
     const bool failed = state.failed || !kernel.native_udp().status();
     return failed != udp_executor_failed_seen
-           || (credit && state.transmit_credit && state.readiness_sequence != udp_executor_seen);
+           || (credit && state.transmit_credit && state.credit_sequence != udp_credit_seen);
 }
 
 Status notify_udp_receives(Kernel& kernel)
@@ -1755,8 +1755,8 @@ Status notify_udp_receives(Kernel& kernel)
     const auto state = kernel.native_udp_executor().state();
     const bool failed = state.failed || !kernel.native_udp().status();
     const bool all = failed != udp_executor_failed_seen;
-    const bool credit = state.transmit_credit && state.readiness_sequence != udp_executor_seen;
-    udp_executor_seen = state.readiness_sequence;
+    const bool credit = state.transmit_credit && state.credit_sequence != udp_credit_seen;
+    udp_credit_seen = state.credit_sequence;
     udp_executor_failed_seen = failed;
     Status failure{};
     const auto evaluate = [&](sched::WaitTicket ticket) -> bool

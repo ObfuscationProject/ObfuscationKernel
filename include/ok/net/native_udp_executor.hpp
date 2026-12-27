@@ -24,7 +24,7 @@ struct NativeUdpExecutorState
     usize transmit_credit{}, pending_control{};
     u64 dropped_control{};
     StatusCode failure_cause{StatusCode::ok};
-    u64 readiness_sequence{};
+    u64 readiness_sequence{}, credit_sequence{};
 };
 
 struct NativeUdpReceiveReadiness
@@ -88,7 +88,8 @@ public:
             count_,
             dropped_control_,
             failure_cause_,
-            readiness_sequence_.value()
+            readiness_sequence_.value(),
+            credit_sequence_
         };
     }
 
@@ -148,6 +149,11 @@ public:
             {
                 return failure_.ok() ? retire(Status::overflow("shared UDP readiness is exhausted")) : failure_;
             }
+        }
+        // Keep a return of credit visible even across several observations.
+        if (!before.transmit_credit && credit_)
+        {
+            credit_sequence_ = readiness_sequence_.value();
         }
         return failure_;
     }
@@ -287,7 +293,7 @@ private:
     Status failure_{};
     StatusCode failure_cause_{StatusCode::ok};
     usize head_{}, count_{}, credit_{};
-    u64 dropped_control_{};
+    u64 dropped_control_{}, credit_sequence_{};
     bool active_{}, shared_link_{};
     NativeUdpReadinessSequence<> readiness_sequence_{};
 };
