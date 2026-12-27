@@ -199,6 +199,12 @@ struct ok_window_present
 #define OK_WINDOW_EVENT_SCENE 14U  /* compositor, window 0: GET_SCENE has something new */
 #define OK_WINDOW_EVENT_LOCKED 15U /* manager, window 0; values: the desktop, 1 when the kernel blanked the screen */
 
+/* In `flags` of a KEY or BUTTON release: the user did not let go. The device that
+ * held it was unplugged, the compositor went away, or the desktop was hidden
+ * while the button was down. The press is over, in its order among the other
+ * events, but it is no click: undo what it began. */
+#define OK_WINDOW_RELEASE_CANCELLED 1U
+
 #define OK_WINDOW_MODIFIER_SHIFT 1U
 #define OK_WINDOW_MODIFIER_CONTROL 2U
 #define OK_WINDOW_MODIFIER_ALT 4U
@@ -216,7 +222,8 @@ struct ok_window_event
     int32_t values[4];
     uint32_t modifiers;    /* OK_WINDOW_MODIFIER_* at the event, after a KEY */
     uint32_t milliseconds; /* KEY, BUTTON, POINTER, WHEEL: when, modulo 2^32 */
-    uint32_t reserved[2];
+    uint32_t flags;        /* OK_WINDOW_RELEASE_*, otherwise 0 */
+    uint32_t reserved;
 };
 
 /* The compositor's: the screen and what it draws around a toplevel. */

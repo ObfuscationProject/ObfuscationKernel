@@ -1236,6 +1236,7 @@ void lost_grabs()
     const auto up = desk.events(desk.program);
     CHECK(up.size() == 3 && up[0].type == OK_WINDOW_EVENT_KEY && up[1].type == OK_WINDOW_EVENT_BUTTON);
     CHECK(!up[0].modifiers && !up[0].values[1] && !up[1].values[1] && up[1].milliseconds == 3);
+    CHECK(up[0].flags == OK_WINDOW_RELEASE_CANCELLED && up[1].flags == OK_WINDOW_RELEASE_CANCELLED);
     CHECK(up[2].type == OK_WINDOW_EVENT_POINTER && !up[2].values[2]);
     desk.go(590, 90);
     desk.press(left_button);
@@ -2544,6 +2545,44 @@ void random_requests(u32 seed)
         hide.state = 0;
         CHECK(state.set_window(desk.program, hide) && state.readable(desk.compositor));
         desk.finish();
+    }
+    {
+        // Each way a press can end over the same control. Only the user's own release is a click.
+        for (u32 way = 0; way < 4; ++way)
+        {
+            Desk desk;
+            auto& state = desk.service;
+            static_cast<void>(desk.shown(desk.program, 100, 100));
+            desk.go(110 + random() % 50, 120);
+            desk.drain();
+            desk.press(30);
+            desk.press(left_button);
+            const auto serial = desk.only(desk.program, OK_WINDOW_EVENT_BUTTON).at(0).serial;
+            if (way == 1)
+            {
+                state.input_lost(0, desk.now);
+            }
+            else if (way == 2)
+            {
+                desk.close(desk.compositor);
+                desk.compositor = {};
+            }
+            else if (way == 3)
+            {
+                CHECK(state.show_desktop(desk.manager, desk.greeter));
+                CHECK(random() % 2 || state.show_desktop(desk.manager, desk.desktop_number));
+            }
+            desk.release(left_button);
+            desk.release(30);
+            for (const auto& up : desk.events(desk.program))
+            {
+                const bool button = up.type == OK_WINDOW_EVENT_BUTTON;
+                const bool cancelled = way == 1 || way == 2 || (way == 3 && button);
+                CHECK(up.flags == (cancelled && (button || up.type == OK_WINDOW_EVENT_KEY) ? 1U : 0U));
+                CHECK(!button || (!up.values[1] && up.serial == serial));
+            }
+            desk.finish();
+        }
     }
     {
         // The lock ends without a manager. The next one polls before it connects.

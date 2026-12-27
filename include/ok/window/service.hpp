@@ -237,6 +237,7 @@ struct QueuedEvent
     u8 type{};
     bool on{}; // Pressed, or focused.
     u8 modifiers{};
+    bool cancelled{}; // A release that the user did not make.
 };
 
 // One snapshot in page-sized pieces. The node lends it to one call at a time.
@@ -541,7 +542,7 @@ private:
     [[nodiscard]] Hit hit() const;
     void press(u32 code, u32 milliseconds, u32 devices);
     void press_button(Pressed& pressed, bool first, u32 milliseconds);
-    void release(Pressed& pressed, u32 milliseconds);
+    void release(Pressed& pressed, u32 milliseconds, bool cancelled = false);
     void release_frame();
     void pointer_moved(u32 milliseconds);
     void drag();

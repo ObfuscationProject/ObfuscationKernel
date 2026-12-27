@@ -100,7 +100,10 @@ input.
 A shared key or button stays down until the last device releases it or
 reports loss. A desktop change discards unfinished relative movement and
 wheel reports through the next SYN, including a switch away and back. Key and
-button releases and absolute places still go through. Losing the last button cancels the grab without clicking a
+button releases and absolute places still go through. A release that the user
+did not make carries `OK_WINDOW_RELEASE_CANCELLED`: its device was lost, the
+compositor left, or the desktop was hidden while the button was down. It ends
+the press in its order among the other events and is not a click. Losing the last button cancels the grab without clicking a
 frame button. A move, a resize or a press on a frame button also ends when
 the device that began it is lost, whatever other devices hold.
 

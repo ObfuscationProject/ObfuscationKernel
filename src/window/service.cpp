@@ -1890,7 +1890,7 @@ void Service::input_lost(u32 device, u32 milliseconds)
             down.devices &= ~bit;
             if (!down.devices)
             {
-                release(down, milliseconds);
+                release(down, milliseconds, true);
             }
         }
     }
@@ -1914,7 +1914,7 @@ void Service::drop_input()
     {
         if (pressed.code)
         {
-            release(pressed, now_);
+            release(pressed, now_, true);
         }
     }
     if (hover_)
@@ -2082,7 +2082,7 @@ void Service::press_button(Pressed& pressed, bool first, u32 milliseconds)
     send(*grab_.window, event);
 }
 
-void Service::release(Pressed& pressed, u32 milliseconds)
+void Service::release(Pressed& pressed, u32 milliseconds, bool cancelled)
 {
     const auto was = pressed;
     pressed = {};
@@ -2096,6 +2096,8 @@ void Service::release(Pressed& pressed, u32 milliseconds)
     event.code = static_cast<u16>(was.code);
     event.serial = was.serial;
     event.milliseconds = milliseconds;
+    // A desktop switch has ended the pointer's sequence before.
+    event.cancelled = cancelled || (is_button(was.code) && !was.desktop);
     if (is_button(was.code) && window->connection->desktop->number == shown_)
     {
         const auto area = content_area(*window);
@@ -3003,6 +3005,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
             auto event = event_of(queued.type, queued.window);
             event.serial = queued.serial;
             event.modifiers = queued.modifiers;
+            event.flags = queued.cancelled ? OK_WINDOW_RELEASE_CANCELLED : 0;
             event.milliseconds = queued.milliseconds;
             if (queued.type == OK_WINDOW_EVENT_FOCUS)
             {
