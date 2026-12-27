@@ -117,7 +117,9 @@ revalidate the decision before retrying. The last generation is reserved
 for closing admission. Exhaustion returns EOVERFLOW and never wraps.
 Set inactive **at the beginning of locking**, before waiting
 for the compositor or mixer. Unlock alone cannot resume a stream.
-Process exit invalidates its opens even if another process holds a duplicate.
+Process exit and committed exec retire all opens of the old image,
+including control opens and files held by another process. A descriptor
+retained across exec reports hangup. Failure before commit preserves the lease.
 The node checks the opener's address space, PID and effective UID on calls.
 Descriptors duplicated within the process share the lease. Removing the
 opener's last descriptor drops the lease and publishes hangup even while a

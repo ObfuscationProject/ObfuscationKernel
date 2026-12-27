@@ -1013,6 +1013,27 @@ void audio_waits(Kernel& kernel)
     activate(manager.value());
     fd = play();
 
+    // Exec retains the descriptor and reuses the native_space storage.
+    auto invalid = context;
+    invalid.architecture = arch::Architecture::arm32;
+    CHECK(!posix.exec(pid, invalid, {}) && output.running);
+    CHECK(posix.exec(pid, context, {}) && process.fd_table().contains(fd));
+    {
+        auto& resources = process.resources();
+        const sched::AddressSpaceGate::Hold hold(resources.mm);
+        sched::publish_native_space(resources, {0x1000, 1, 2});
+    }
+    CHECK(!output.running && !audio::playback().owner().file);
+    scheduler.put_prev(0);
+    activate(mixer.value());
+    CHECK(native_call(N::write, fd, ua(256), 3840) == -OK_ENXIO);
+    CHECK(native_call(N::ioctl, fd, OK_AUDIO_IOC_ACQUIRE, ua(0)) == -OK_ENXIO);
+    put(128, ok_pollfd{fd, OK_POLLOUT, 0});
+    CHECK(native_call(N::poll, ua(128), 1, 0) == 1 && get<ok_pollfd>(128).revents == OK_POLLHUP);
+    CHECK(posix.close(fd));
+    activate(manager.value());
+    fd = play();
+
     auto pair = posix.unix_socketpair(0);
     CHECK(pair);
     const std::array<i32, 1> rights{fd};

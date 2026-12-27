@@ -3151,6 +3151,11 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
     );
     process->set_address_space_id(next_address_space_id_++);
     process->has_execed_ = true;
+    // The old image cannot resume. Exec reuses the native_space storage.
+    if (audio::lifecycle.exit)
+    {
+        audio::lifecycle.exit(static_cast<u32>(pid));
+    }
     // The exec runs on the caller's CPU, whose slot names the process: the
     // leader takes that slot (a sibling caller's record was freed above) and
     // stays on this CPU until the step's put_prev queues it. Picks run
