@@ -530,6 +530,8 @@ int main(int argc, char** argv)
             {
                 CHECK(owner.poll().code() == StatusCode::would_block);
             }
+            CHECK(!owner.waiting && !device.pending && !fs::mapped::gate.held());
+            CHECK(owner.poll().code() == StatusCode::would_block);
             CHECK(device.pending && !record(tail) && !file->dirty && file->size == size + 4);
         }
         CHECK(owner.poll(true) && !device.pending);

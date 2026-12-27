@@ -135,8 +135,10 @@ staged images to forget. Writable admission checks that one such step fits.
 After the first commit the truncate has the transaction to itself, so later
 steps stop at 72 slots unless the log is too short for 96. Neighbouring
 blocks of a scattered file otherwise reach 32 slots after a few blocks each
-time. Each step runs under the provider gate. A captured truncate can
-park at a commit barrier or home write. The mount keeps one checkpoint
+time. A captured walk also stops after 256 frees, even within one extent,
+plus up to three tree blocks on unwind or collapse. It yields after the
+home barrier before starting another walk, even on a synchronous device.
+It can also park at a commit barrier or home write. The mount keeps one checkpoint
 generation across the steps, so no other operation can use the batch
 between them. After each home flush the finisher reads the saved inode,
 reserves the next step and walks the remaining tree from the right.

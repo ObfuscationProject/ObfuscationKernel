@@ -623,6 +623,37 @@ void late_mutation(const std::vector<std::byte>& image)
     }
 }
 
+void bounded(const std::vector<std::byte>& image)
+{
+    RecordingDevice disk(image);
+    fs::Ext4FileSystem volume;
+    CHECK_OK(volume.mount(disk, options(true)));
+    auto file = make(*volume.root(), "dense");
+    const auto page = pattern(4096, 8);
+    for (usize i = 0; i < 193; ++i)
+    {
+        CHECK_OK(file->write(i * 4096, bytes(page)));
+    }
+    CHECK_OK(volume.sync());
+    const auto before = volume.durable_report().commits;
+    fs::SyncTicket owner{};
+    {
+        const fs::SyncScope scope(file.node, owner);
+        CHECK(file->truncate(0).code() == StatusCode::would_block);
+    }
+    for (usize step = 1; step <= 4; ++step)
+    {
+        CHECK(volume.durable_report().commits == before + step);
+        if (step < 4)
+        {
+            CHECK(owner.mount && !owner.waiting);
+            CHECK(owner.poll().code() == (step == 3 ? StatusCode::ok : StatusCode::would_block));
+        }
+    }
+    CHECK(!owner.mount && !file->metadata().blocks && !file->metadata().size);
+    CHECK_OK(volume.sync());
+}
+
 void automatic(const std::vector<std::byte>& image)
 {
     const auto run = [](DelayedDisk& disk, bool submit, usize fault, usize pages)
@@ -2089,6 +2120,11 @@ int main(int argc, char** argv)
     if (mode == "late")
     {
         late_mutation(load(argv[1]));
+        return 0;
+    }
+    if (mode == "bounded")
+    {
+        bounded(load(argv[1]));
         return 0;
     }
     if (mode == "short-log")

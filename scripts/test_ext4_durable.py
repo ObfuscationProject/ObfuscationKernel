@@ -408,8 +408,8 @@ def short_mappings(app, tmp):
 
 
 def scattered(app, tmp):
-    # About 40 of 64 groups fit one transaction, so the shrink may not commit per
-    # few blocks. A short log still finishes it, in small steps.
+    # A normal ring should reach the free budget on most steps.
+    # A short log can run out of journal credits first.
     image = tmp / 'scattered.img'
     run(['mke2fs', '-q', '-t', 'ext4', '-b', '1024', '-g', '256', '-I', '256', '-O', BASE + ',flex_bg',
          '-m', '0', '-N', '512', '-E', 'lazy_itable_init=0,lazy_journal_init=0', image, '16M'])
@@ -417,7 +417,7 @@ def scattered(app, tmp):
     short = tmp / 'scattered-short.img'
     shutil.copy(image, short)
     shorten_log(short)
-    for path, commits in ((image, 2), (short, 1000)):
+    for path, commits in ((image, 40), (short, 1000)):
         print(run([app, path, 'gather', commits]).stdout.strip(), flush=True)
         fsck_clean(path, 'scattered truncate')
 
@@ -646,6 +646,7 @@ def main():
     run([app, image, 'reuse'], mode='batched')
     run([app, image, 'prefix'], mode='batched')
     run([app, image, 'late'], mode='batched')
+    run([app, image, 'bounded'], mode='batched')
     run([app, image, 'reservations'], mode='batched')
     fsck_clean(image, 'journal reservations')
     image = tmp / 'short-log.img'

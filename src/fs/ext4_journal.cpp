@@ -1372,6 +1372,18 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                 return Status::would_block("ext4 checkpoint slice");
             }
             progressed = true;
+            if (state.phase == Phase::prune)
+            {
+                undo_begin();
+                if (auto status = continue_truncate(); !status)
+                {
+                    return fail(status);
+                }
+                state.home = 0;
+                state.bitmap.group = ~u32{0};
+                state.phase = Phase::ordered;
+                continue;
+            }
             const bool data = state.phase == Phase::ordered || state.phase == Phase::overwrites;
             if (data)
             {
@@ -1515,15 +1527,13 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                 batch_freed_ = 0;
                 if (state.truncate_ino)
                 {
-                    // Keep the generation frozen until the orphan retirement is durable.
-                    undo_begin();
-                    if (auto status = continue_truncate(); !status)
+                    // A captured caller releases both gates before another tree walk.
+                    state.phase = Phase::prune;
+                    if (ticket)
                     {
-                        return fail(status);
+                        bind_checkpoint(*ticket);
+                        return Status::would_block("ext4 truncate step");
                     }
-                    state.home = 0;
-                    state.bitmap.group = ~u32{0};
-                    state.phase = Phase::ordered;
                     break;
                 }
                 state.phase = state.quiesce ? Phase::empty_log : Phase::idle;

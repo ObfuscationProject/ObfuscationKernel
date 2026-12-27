@@ -583,6 +583,7 @@ private:
         home,
         overwrites,
         home_flush,
+        prune,
         empty_log,
         empty_flush,
         clear_recovery,
