@@ -821,12 +821,12 @@ public:
         {
             return Status::success();
         }
-        if (mutex.owner == holder())
-        {
-            return Status::busy("mutex is already held by this context");
-        }
         {
             WaitGuard guard(mutex.waiters.lock);
+            if (mutex.owner == holder())
+            {
+                return Status::busy("mutex is already held by this context");
+            }
             ++mutex.contentions;
         }
 
@@ -859,7 +859,7 @@ public:
             }
             mutex.owner = nullptr;
         }
-        // The first waiter retries; FIFO wakes keep waiters from starving.
+        // The first waiter retries. Another caller may already own the lock.
         wake_up(mutex.waiters, 1);
         return Status::success();
     }

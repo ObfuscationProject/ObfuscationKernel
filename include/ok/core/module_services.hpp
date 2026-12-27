@@ -242,6 +242,7 @@ Status native_module_wait_for_completion(
     u64 timeout_ns = sched::wait_forever
 );
 bool native_module_try_wait_for_completion(Completion& completion);
+// Unlock wakes the first queued task to retry. Acquisition order is unspecified.
 Status native_module_mutex_lock(KernelMutex& mutex, WaitMode mode = WaitMode::uninterruptible);
 bool native_module_mutex_trylock(KernelMutex& mutex);
 Status native_module_mutex_unlock(KernelMutex& mutex);

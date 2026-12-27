@@ -424,9 +424,15 @@ thread whose module file call the CPU runs must take a signal or exit
 condition is checked first on every pass, so a wake that lands with the
 signal wins and an interrupted wait consumes nothing.
 
-Mutexes are sleeping locks with an owner (a task, or a non-task context on a
-CPU) and a FIFO of waiters; unlock hands the lock to the first waiter, so a
-waiter cannot be starved. Completions are a count and a wait queue
+Mutexes are sleeping locks. The wait queue lock protects every owner check
+and change, including the recursive lock check (`busy`). Unlock clears the
+owner and wakes the first queued task to retry. A new caller or a non-task
+context polling on a CPU can acquire the mutex before that task runs.
+Only queued tasks have FIFO wake order. Acquisition order is unspecified
+and starvation is possible. An interrupted lock attempt leaves ownership
+unchanged.
+
+Completions are a count and a wait queue
 (`complete`, `complete_all`, waits with timeouts). `ww_mutex` is written in
 the OS layer on these.
 
@@ -548,7 +554,8 @@ template on `ucontext` stacks behind `TaskSwitch` and the host clock behind
   completion;
 - a mutex two tasks contend for across yields (no lost increment,
   contention counted), non-owner unlock and relock refused, a non-task lock
-  that drives the holder;
+  that drives the holder, a woken task retrying after repeated acquisitions
+  by a newcomer and concurrent owner checks on three model CPUs;
 - completions (one wake, complete_all), timeouts;
 - timers in deadline order, re-arm, cancel, cancel_sync, a callback's wait
   refused, a 10 ms timer first serviced at 300 ms on a model clock;
