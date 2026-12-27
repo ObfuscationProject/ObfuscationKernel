@@ -192,7 +192,7 @@ void acknowledgments()
 {
     Connection<16384, 16384, 1460> c;
     establish(c);
-    const auto data = pattern(65536);
+    const auto data = pattern(45 * 1460);
     std::array<std::byte, 1460> output{};
     u64 now = 100;
     usize replies = 0, frames = 0;
@@ -223,21 +223,38 @@ void acknowledgments()
     CHECK(seen(take(c, now)).fields.acknowledgment == irs + 1 + data.size());
     CHECK(!next(c, now));
     const auto one = Bytes{data}.first(1);
-    input(c, peer({0, 0, irs + 65537, iss + 1, tcp_ack, 60000}, one), now);
+    const auto seq = irs + 1 + static_cast<u32>(data.size());
+    input(c, peer({0, 0, seq, iss + 1, tcp_ack, 60000}, Bytes{data}.first(1460)), now);
+    CHECK(!next(c, now));
     CHECK(c.write(one));
     auto piggyback = seen(take(c, now));
-    CHECK(piggyback.payload.size() == 1 && piggyback.fields.acknowledgment == irs + 65538);
+    CHECK(piggyback.payload.size() == 1 && piggyback.fields.acknowledgment == seq + 1460);
     CHECK(!next(c, now + 40));
 
     Connection<32, 8, 8> small;
     establish(small);
     input(small, peer({0, 0, irs + 1, iss + 1, tcp_ack, 60000}, Bytes{data}.first(8)), 101);
     CHECK(seen(take(small, 101)).fields.window == 0);
-    CHECK(small.read(std::span{output}.first(1)).value() == 1 && !next(small, 102));
+    CHECK(small.read(std::span{output}.first(1)).value() == 1);
+    CHECK(seen(take(small, 102)).fields.window == 1);
     input(small, peer({0, 0, irs + 9, iss + 1, tcp_ack, 60000}, one), 103);
     CHECK(seen(take(small, 103)).fields.window == 0);
     CHECK(small.read(std::span{output}.first(3)).value() == 3);
-    CHECK(seen(take(small, 103)).fields.window == 4);
+    CHECK(seen(take(small, 103)).fields.window == 3);
+
+    // A read after an ACK has not yet extended the edge the sender sees.
+    Connection<32, 28, 8> edge;
+    establish(edge);
+    auto part = Bytes{data}.first(8);
+    input(edge, peer({0, 0, irs + 1, iss + 1, tcp_ack, 60000}, part), 101);
+    CHECK(!next(edge, 101));
+    input(edge, peer({0, 0, irs + 9, iss + 1, tcp_ack, 60000}, part), 102);
+    CHECK(seen(take(edge, 102)).fields.window == 12);
+    CHECK(edge.read(std::span{output}.first(8)).value() == 8 && !next(edge, 103));
+    input(edge, peer({0, 0, irs + 17, iss + 1, tcp_ack, 60000}, part), 104);
+    CHECK(seen(take(edge, 104)).fields.window == 12);
+    input(edge, peer({0, 0, irs + 25, iss + 1, tcp_ack, 60000}, one), 105);
+    CHECK(seen(take(edge, 105)).fields.acknowledgment == irs + 26);
 }
 
 void slow_start_and_peer_window()

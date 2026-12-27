@@ -117,14 +117,17 @@ Layers:
   Only untimed calls can restart with `SA_RESTART`. A signal, timeout or
   stream error after progress returns the count. A reset leaves queued
   data readable before the pending error is reported once.
-- TCP delays an ordinary in-order ACK up to 40 ms or the second segment.
-  Out-of-order data, gap fills, FINs and zero-window probes get prompt
-  ACKs subject to transmit credit. A successful piggyback cancels the timer.
-  Reads release window space in increments of the smaller of half the
-  buffer and the effective MSS. A small window can reopen immediately,
-  otherwise the next ACK carries the change (RFC 9293 §§3.8.6.2.2 and
-  3.8.6.3, RFC 5681 §4.2, RFC 1122 §§4.2.3.2–3). Repeated transmit
-  attempts at the same millisecond reuse the connection's timer decisions.
+- TCP delays an ACK or window update only while the peer can still send
+  another full segment within the last window advertised. The sender
+  gets a prompt ACK for a short segment, a second segment, a gap or gap
+  fill, a FIN or a zero-window probe. Other in-order data waits at most
+  40 ms. A read that reopens a closed or small window requests an update
+  immediately, even for one byte. This lets a blocking peek wait for a
+  refill. Otherwise reads can wait for the next ACK or half a buffer of
+  new space. Every ACK carries the current free space. Only a successful
+  submission advances the advertised edge and cancels the delay.
+  All transmissions depend on credit. Attempts at the same millisecond
+  reuse the connection's timer decisions.
 - TCP releases an implicit binding if listen or connect fails before
   allocating an endpoint. Explicit bindings survive. Shutdown validates the
   state and directions together. During a handshake it returns `ENOTCONN`

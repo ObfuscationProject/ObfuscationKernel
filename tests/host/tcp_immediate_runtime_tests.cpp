@@ -554,9 +554,7 @@ void poll_until_data(Kernel& kernel, Group group, i32 fd, Peer& peer, std::span<
     CHECK(peer.write(data));
     extension.send_peer(peer);
     CHECK(kernel.poll_network());
-    expect(!extension.count);
-    mock::now += Peer::ack_delay_ms * 1000000;
-    CHECK(kernel.poll_network());
+    expect(extension.count == 1);
     extension.receive_peer(peer);
     expect(native::step(kernel));
     expect(
@@ -1899,6 +1897,20 @@ void blocking_streams(Kernel& kernel)
             expect(invoke(kernel, group, 0, {child, payload_pointer, 4}) == 4);
         }
     }
+    // Fill the ring, reopen less than an MSS and peek through the refill.
+    constexpr usize capacity = net::NativeTcpStreamService::Table::receive_bytes;
+    constexpr uptr buffer = hw::user_begin + 4096;
+    expect(invoke(kernel, group, 1, {client, buffer, capacity}) == capacity);
+    expect(service.readiness(accepted).value().readable_bytes == capacity);
+    expect(invoke(kernel, group, 0, {child, buffer, 1024}) == 1024);
+    invoke(kernel, group, 45, {child, buffer, capacity, 0x102}, true);
+    expect(poll_wait(group.pid)->transfer.done == capacity - 1024);
+    std::array<std::byte, 1024> refill{};
+    CHECK(service.write(peer, refill).value() == refill.size());
+    CHECK(kernel.poll_network());
+    expect(service.readiness(accepted).value().readable_bytes == capacity);
+    resume(capacity);
+    expect(invoke(kernel, group, 0, {child, buffer, capacity}) == capacity);
     timeout(child, 20, 5000);
     invoke(kernel, group, 0, {child, payload_pointer, 4}, true);
     mock::now += 5000001;

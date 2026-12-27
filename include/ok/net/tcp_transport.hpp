@@ -557,23 +557,20 @@ private:
         return {};
     }
 
+    // Delay only while the peer still has room for another full segment.
+    bool can_delay_ack(usize arriving = 0) const
+    {
+        return advertised_ >= arriving + local_mss();
+    }
+
     void consume(usize count)
     {
-        const auto previous = window();
         rx_head_ = (rx_head_ + count) % ReceiveCapacity;
         rx_size_ -= count;
-        // RFC 9293 3.8.6.2.2: hold the right edge steady across small reads.
-        withheld_ += count;
-        const usize threshold = min((ReceiveCapacity + 1) / 2, segment());
-        if (withheld_ >= threshold)
+        if (!eof_ && state_ != State::closed
+            && (!can_delay_ack() || window() >= advertised_ + (ReceiveCapacity + 1) / 2))
         {
-            // Otherwise advertise the larger window with the next ACK.
-            if (!eof_ && state_ != State::closed && !ack_deadline_
-                && (previous < segment() || withheld_ >= (ReceiveCapacity + 1) / 2))
-            {
-                pending_ack_ = true;
-            }
-            withheld_ = 0;
+            pending_ack_ = true;
         }
     }
 
@@ -812,7 +809,9 @@ private:
         {
             return Ingress::ignored;
         }
+        const auto start = rcv_nxt_;
         consume(seg, now);
+        advertised_ -= min(advertised_, rcv_nxt_ - start);
         return Ingress::accepted;
     }
 
@@ -1060,6 +1059,7 @@ public:
         }
         if (sent.fields.flags & tcp_ack)
         {
+            advertised_ = sent.fields.window;
             pending_ack_ = false;
             ack_deadline_ = 0;
         }
@@ -1227,7 +1227,7 @@ private:
 
     u16 window() const
     {
-        return static_cast<u16>(ReceiveCapacity - rx_size_ - withheld_);
+        return static_cast<u16>(ReceiveCapacity - rx_size_);
     }
 
     u32 segment() const
@@ -1584,7 +1584,8 @@ private:
         }
         // RFC 5681 4.2: ACK above a hole and on every partial or complete fill.
         if (pending_ack_ || ack_deadline_ || fin || eof_ || ooo_count_ || f.sequence != rcv_nxt_
-            || seg.payload.size() >= window() || seg.payload.size() >= 2 * local_mss())
+            || seg.payload.size() < local_mss() || !can_delay_ack(seg.payload.size())
+            || seg.payload.size() >= 2 * local_mss())
         {
             pending_ack_ = true;
         }
@@ -1734,7 +1735,7 @@ private:
 
     void reset_fields()
     {
-        withheld_ = 0;
+        advertised_ = 0;
         timed_.reset();
         ack_deadline_ = 0;
         persist_due_ = false;
@@ -1781,7 +1782,7 @@ private:
     u64 rto_{1000}, srtt8_{}, variance4_{}, last_now_{}, next_token_{}, time_wait_deadline_{}, fin_wait_deadline_{},
         challenge_deadline_{};
     std::optional<u64> timed_{};
-    usize withheld_{};
+    usize advertised_{};
     u64 persist_deadline_{}, rtt_sent_at_{}, ack_deadline_{};
     bool persist_due_{};
     bool read_shutdown_{}, orphaned_{};
