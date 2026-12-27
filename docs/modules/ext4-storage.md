@@ -39,13 +39,15 @@ The cache covers inode table reads, directory lookup and enumeration
 allocator's inode and block bitmaps. Admission follows validation. A table
 block tracks verified inode records separately. Directory and extent tags
 include the inode and generation, and directory tags distinguish index
-and root formats. Bitmap checks use the descriptor checksum fields, except
-for a bitmap just synthesized from an uninitialized group. Regular data,
-symlinks, superblocks, descriptors, journal traffic and the committed-home
-reads used by ordered allocation do not enter this cache.
+and root formats. The allocator checks a disk bitmap against its descriptor
+once on admission. The mount seals its own staged images, including bitmaps
+synthesized for uninitialized groups. Regular data, symlinks, superblocks,
+descriptors, journal traffic and the home reads used to classify ordered
+data do not enter this cache.
 
 The running transaction wins on every read. A frozen transaction stays
 authoritative until checkpoint completion. Neither supplies cache fills.
+Suspending a writer preserves unrelated clean metadata.
 Staging, direct writes and forgetting a freed block invalidate all tags
 for its physical number before reuse. Undo cannot restore a stale tag.
 A failed check discards the suspect image. A failed mount operation that
@@ -60,6 +62,91 @@ periodic `commit_due` also release the entire cache when free frames fall
 to the atomic reserve plus 1/32 of managed frames. Reclaim runs under the
 provider gate, never from an allocator callback.
 
+## Durable journal reservations
+
+Under the provider gate each mutation reserves its worst case before its
+first change. A reservation can synchronously checkpoint the earlier batch.
+It fails without staging the operation if even an empty transaction is
+too small. The 96 payload slots include forgotten images until commit.
+The usable JBD2 ring must fit two copies of the payload budget with their
+descriptors and commit records. If the 40 undo slots could run out first,
+the writer checkpoints before starting the step.
+
+The following conservative bounds count filesystem blocks. One allocation
+costs a bitmap and descriptor, with the superblock shared across the step.
+A stale allocation hint can also initialize one extra bitmap and descriptor
+before wrapping. One extent insertion costs at most 14 blocks excluding the
+inode, superblock and hint allowance. That covers four allocations (data
+and three tree blocks) and both sides of three splits. A directory insert
+reserves 53 including the parent inode, superblock, hint, four existing
+htree blocks and up to three new directory blocks with their mappings.
+Inline directory expansion fits the same bound. Nested helpers never start
+a checkpoint inside a namespace change. In isolation, inline conversion
+costs at most six images for regular data and seven for a directory,
+whose contents are themselves journalled.
+
+| Operation | Payload bound |
+| --- | --- |
+| Read or listing with atime, set times, chmod, change mode, chown, mount free-count correction | 1 each |
+| Write-through write or append | 18 for the first block or a new mapping, 1 for a later overwrite |
+| Write-back write or append | 60, 32 or 18 per page on 1, 2 or 4 KiB blocks |
+| First write to an inline file | Add 2 for the conversion allocation |
+| Create file, socket, directory or symlink | 59 including the child inode and optional block |
+| Hard link | 54 |
+| Rename including replacement or cross-parent directory move | 62 including two possible inline conversions and the victim |
+| Unlink or rmdir | 8 before detached-inode cleanup |
+| Truncate to the same size or grow | 1, or 6 with inline conversion |
+| Shrink, last close, immediate reclamation after removal or replacement, classic orphan or orphan-file recovery | 56 per step |
+| Clear the orphan-file feature marker after cleanup | 1 |
+
+The old write-back reservation was 24 per page. Write-through asked for
+16 only when allocating. Namespace and single-inode changes relied on
+batch headroom or an inner conversion check. Free-count correction,
+orphan cleanup on mount and resize had no operation-wide reservation.
+Last close used the same 40 slots as the batch pressure threshold.
+
+For a single shrink, let G count the groups containing freed data or tree
+blocks and D the descriptor blocks covering them. A single transaction
+could need G + D + 6 slots including the superblock, inode, up to three
+surviving tree blocks and a partial tail. Deleting the whole inode could
+need G + D + 8 including the inode bitmap and descriptor, attribute
+release, chain predecessor or orphan-file slot. G can reach 1024 and D
+can reach 64. The old 40-block batch headroom did not bound either case.
+
+The right-to-left walk stops starting new groups or subtrees after adding
+32 slots. Starting at 31 it can still charge three for the last group,
+six for unwinding three tree levels and six for collapsing the root.
+Ten more cover the inode, superblock, tail, predecessor, orphan-file slot,
+attribute and inode allocation metadata with one slot spare. Reserving 56
+leaves at most 40 earlier slots to undo, even if many freed blocks have
+staged images to forget. Writable admission checks that one such step fits.
+After the first commit the truncate has the transaction to itself, so later
+steps stop at 72 slots unless the log is too short for 96. Neighbouring
+blocks of a scattered file otherwise reach 32 slots after a few blocks each
+time. Each step runs under the provider gate. A captured truncate can
+park at a commit barrier or home write. The mount keeps one checkpoint
+generation across the steps, so no other operation can use the batch
+between them. After each home flush the finisher reads the saved inode,
+reserves the next step and walks the remaining tree from the right.
+The last commit retires the generation. Direct truncation, recovery and
+last close run their internal commits synchronously.
+
+The first split publishes the target size, any zeroed tail, the shortened
+tree and a classic orphan link in one transaction. A file unlinked while
+open stays at its existing place on the chain. Each step saves the updated
+tree, checksums, block counts and allocation state before checkpointing.
+After replay, writable mount resumes a linked regular file at its recorded
+size and frees an unlinked inode completely. Inode flags that refuse writes
+(chattr +A) do not stop it. A linked file without a plain extent tree keeps
+its blocks and only leaves the list. Only the final step retires
+the marker. A cut during recovery can repeat this process. Truncates that
+fit one step need no new orphan link.
+
+An orphan-file block holds up to 254, 510 or 1022 entries. Recovery
+checkpoints one victim and its cleared, checksummed slot together before
+processing another. Clearing `orphan_present` takes one superblock image
+after all slots are empty.
+
 ## Durable allocation and ordered data
 
 Until the first block free in a batch, a clear allocation bit cannot have
@@ -70,13 +157,14 @@ After a free, candidates in staged bitmaps still require the home descriptor
 and, for initialized groups, the home bitmap. Undo restores staging and can
 only overcount frees. Whole-batch abort discards staging with the count.
 
-Ordered write-back tests freshness against home ownership. It borrows the
-journal payload buffer for the last group's home descriptor flag and bitmap.
-The provider gate excludes mutations and checkpoint writes have yet to start,
-so the home image stays fixed. A group change replaces the snapshot. Return
-or error ends its lifetime before the journal uses the buffer.
+Ordered write-back tests freshness against committed ownership. The mount
+keeps the last group's home descriptor flag and bitmap across waits, separate
+from the data the driver borrows. The frozen transaction excludes mutations
+and home metadata writes have yet to start. A group change replaces the
+snapshot. Journal preparation reuses the buffer for payloads. Each checkpoint
+starts with no group selected.
 
-For a 4 KiB block, successful ordered submission covers the entire dirty
+For a 4 KiB block, a completed ordered write covers the entire dirty
 page. The page stays dirty and ineligible for eviction. The first flush
 makes the data durable before a commit can expose it. After the commit
 barrier, the overwrite pass retires this submission once without writing
@@ -123,8 +211,8 @@ The initial writer deliberately supports a bounded, non-journalled ext4 subset:
 In this profile journal replay, metadata checksums, indexed directories,
 64-bit group descriptors, bigalloc and inline data are not implemented (the
 durable profile adds the first three). Unsupported feature bits are rejected
-before any write. The default modern `mke2fs -t ext4` feature set (`64bit`,
-`orphan_file`) is not writable by either profile. ObfuscationOS `tools/mkext4.py` produces the supported
+before any write. The durable profile accepts `64bit` and `orphan_file` within its geometry
+limits. The legacy profile rejects both. ObfuscationOS `tools/mkext4.py` produces the supported
 format explicitly, with initialized inode tables and no journal.
 
 ## Symbolic links
@@ -222,52 +310,204 @@ first pass after the latch, as
 control characters in the message are replaced, 96 bytes at most). A
 remount clears `failed_` but not the record.
 
+## Mapped file I/O
+
+Only the durable writer with a bound FilePageCache participates. The VM
+cannot map a storage frame directly because native translations, retirement
+and futex pins require a native user frame. The first mapping fills that
+frame through a regular read under `mapped_file`. While it is indexed,
+ordinary reads and each span of an executable image read use the mapped
+bytes for the overlapping range. Each completed cache-write chunk updates
+the same range of the mapped frame before releasing the gate, including
+append and a prefix completed before an error. Cache eviction and refill therefore cannot
+expose an older disk copy. Unmapped offsets always use the storage cache.
+
+For writable MAP_SHARED, ext4 checks the inode and the page-rounded
+range up to EOF at mmap time. The durable writer accepts plain extent
+inodes and supported inline data. It rejects extra extent inode flags
+such as noatime (`chattr +A`) and writes into unwritten extents such as
+preallocation from `fallocate`. A sparse hole can be allocated normally.
+A read-only mapping of an unsupported range cannot gain write access
+through mprotect. Admission reserves no space and cannot predict later
+changes to the file or failures during inline conversion.
+
+Captured writes resolve append, copy each accepted cache-page chunk and
+update its mapped aliases under the same `mapped_file` hold. The writer
+can then park with the mount's copy frozen. Resuming the ticket advances
+only the checkpoint. It never recopies input or updates an alias. A store
+made while the writer sleeps therefore survives its completion.
+
+Captured file sync, truncate and periodic write-back join an older
+checkpoint before changing permissions or taking the dirty list. A
+joining file call retries admission after the checkpoint. The mapping
+gate excludes another split writer between admission and page transfer.
+An admitted truncate revokes whole pages, discards their dirty entries
+and zeros the mapped tail under the same hold before it can sleep.
+A helper or exiting owner finishes the storage work without touching
+the aliases again. A refusal before admission leaves the old size intact.
+Calls without a ticket, including msync, detach and shutdown, drain
+outstanding work synchronously before the provider copies page data.
+
+The VM writes dirty pages through Ext4Node::write, clipped to the current
+size. This uses the ordinary allocation, undo, journal and ordered data
+paths. The provider skips copying this write back over a concurrent mapped
+store. The node remains retained through close, unlink and replacement.
+
+munmap, MAP_FIXED replacement, exec and exit transfer dirty data to the
+writer after retiring translations. These operations do not force a
+device flush. When `commit_due` joins an older checkpoint, the next age
+check picks up the queued pages. Otherwise it transfers mapped changes
+before the batch age and pressure checks. Clean frames leave the index once
+their aliases and pins are gone. A failed transfer stays queued for retry
+while the file has a link, a mapping or an open description. With no
+aliases, the VM checks for zero links before checking that it holds the
+last reference. This counts an open that raced the last unlink. Once all
+three are gone it discards the dirty data and saved error. A failed final
+node release consumes the reference and remains a provider failure.
+
+After a full scan finds no allocatable block, the durable allocator
+remembers a count of zero. Each block restored by rollback adds one
+to the count. Retries start in the groups of the last allocations,
+in reverse order, and decrement the count on success. At zero the
+allocator returns ENOSPC without reading another group descriptor.
+This covers partial pages and extent tree growth. Inode allocation
+and writes to existing blocks still proceed.
+
+- All explicit block frees go through `free_number`. `extent_truncate`
+  frees data and tree blocks on shrink and orphan reclamation.
+  `release_inode` also handles long symlinks and calls `attribute_release`
+  for external attribute blocks, freed on their last reference.
+  `create_symlink_active` can return a block on rollback. A block
+  allocated in this batch can be reused at once, so a free invalidates
+  the count.
+- `journal_commit` releases blocks freed in the batch that were still
+  owned on disk. A commit without frees preserves the result.
+- `journal_abort` and `mount_active` reset the count to unknown.
+
+fsync, fdatasync and persistent sync transfer mapped changes for the
+named node only. Hard links share one node. msync selects each file
+in the range once and completes all selected syncs. Filesystem sync,
+detach and freeze_clean visit the whole mount. All run the mount's
+durability barrier even after a transfer error. Within one file's write
+pass, other errors take precedence over both ENOSPC and unsupported
+writes. A failed file barrier also takes precedence over either. Other
+staged data can commit even when a sparse page needs space the volume
+lacks. A successful transfer can hand the barrier to the caller's ticket.
+After a transfer error the barrier runs to completion in the same call
+so that a later ticket result cannot hide the error. Device failures
+still quarantine the mount.
+
+The first pending background, retirement or mount-wide transfer error
+stays with the file until its next explicit file sync, even if a retry
+has succeeded. A mount-wide sync reports current failures without
+consuming the saved error. A fresh failed write on a later sync is a new
+failure. Clean frames can be freed while the file retains a saved error.
+When the file table is full, a new mapping takes the entry of a file with
+only a saved error that nobody has open. Unwritten pages keep their
+slots. If 64 closed, linked files have unwritable pages, a shared mapping
+of another file fails with ENOMEM until a slot can be reclaimed, for
+example after space is freed and write-back succeeds.
+
+Detach and freeze_clean refuse live mappings, pins and unwritten pages
+while the system runs. The caller can free space and try again.
+
+After userland retires, shutdown first releases unlinked files with no
+other references so their blocks can satisfy the final retry. It gives
+up pages only when all remaining write failures for that file are
+`no_space` or `unsupported`. Any other error keeps the failed pages
+and holds shutdown, even on an otherwise healthy mount. Each file that
+lost data gets one line.
+
+    OK_STORAGE_LOST file="db" inode=12 bytes=4103 reason=ext4 allocation exhausted
+
+`file` is one name of the file, without its directory (`debugfs -R 'ncheck
+12'` finds the paths), and `bytes` counts the dropped pages up to the end of
+the file. After the file barrier and before reporting or dropping any
+pages, ext4 sets and flushes `needs_recovery` on the primary superblock.
+Failure to persist it holds shutdown. The mount records the loss in
+`Ext4DurableReport::data_lost`, so later barriers leave the flag set
+even if detach or freeze fails. `freeze_clean` commits everything else,
+sets the flag again and refuses later writes. The next mount or e2fsck goes through recovery.
+The lost ranges read as they did before the stores. The kernel's last
+line says `OK_SHUTDOWN clean=0`. A quarantined mount still refuses the seal.
+
+Run `python3 -B scripts/test_mapped_files.py` and repeat with `--eager`.
+These hosted checks use the VM mock and real ext4 code on 1, 2 and 4 KiB
+block images. Delayed requests exercise mapped stores during a parked
+write, joined sync and shrink, transfer errors, detach, shutdown and
+read-back after remount. A 10 MiB write on small groups forces a second
+shrink step. The model checks that a revoked dirty page stays detached
+through the first commit and reads as zero after draining and regrowth.
+The tests bound descriptor reads during retries
+on nearly full 32-group volumes. The 4 KiB cases also exercise unsupported mappings,
+open and unlink races, orphan release, loss before a refused freeze,
+device failure and recovery by the kernel and e2fsck after shutdown.
+These checks do not exercise guest faults or disk transports.
+
 ## Split checkpoints on a durable mount
 
-The runtime can leave a durable ext4 checkpoint on the mount and return to
-the scheduler. This applies to file `fsync`, `fdatasync`, native persistent
-sync and the periodic age check. Direct kernel calls without a `SyncScope`,
-pressure commits inside mutations, recovery and the shutdown seal run to
-completion. A flush on a synchronous transport can still halt a CPU for
-the entire device latency. A 2 ms target between steps cannot bound that
-latency.
+A captured write that closes a batch waits for the checkpoint before it
+reports the accepted bytes. The same mount cursor serves truncate, file `fsync`,
+`fdatasync`, native persistent sync and the periodic age check. Direct
+kernel calls without a `SyncScope`, pressure commits inside mutations,
+recovery and the shutdown seal run to completion.
 
 ### What can be pending
 
-1. Under `fs_provider` the writer still prepares ordered data, the journal
-   superblock, recovery marker, descriptor and payload blocks, and the
-   commit record synchronously, with their original barriers.
-2. The mount records the next log head and starts the commit-record flush.
-   Only after that barrier completes can it issue home writes in transaction
-   order. Each submission describes at most eight blocks from the fixed
-   transaction array. Dirty overwrite pages still go home synchronously.
-   The home flush must complete before advancing the journal sequence,
-   dropping undo and transaction state or counting a commit. The periodic
-   commit ends here.
-3. Explicit sync also empties a nonempty log and flushes it, clears a set
-   recovery marker and waits for the final device flush. Even an already
-   empty, clean journal gets that last flush. Only completion permits a
-   successful return. Submission and completion errors quarantine the mount
-   and surface as EIO. No flush is combined with another or replaced by a
-   write. The current block API has no separate FUA argument.
-4. At a pending submission or between timed steps, the operation returns
-   through the gate. Only the mount retains the outstanding batch. The
-   calling thread keeps a counted description and a generation ticket.
-   The per-CPU binding that offered the ticket ends before parking. Device
-   waits use a scheduler retry deadline of 1 ms. Time slices requeue
-   immediately. CPU 0 polls a periodic ticket on each housekeeping pass
-   and still starts new age checks at most once per second. Hook removal
-   drains its ticket before the provider can go away.
+1. In ordered mode the mount visits dirty nodes, pages and filesystem
+   blocks in order. It saves the inode image and all three positions. It
+   classifies allocations against the committed home blocks synchronously.
+   Each fresh block goes home from an immutable mount-owned copy. The page
+   stays dirty throughout this pass.
+2. The writer still prepares the journal synchronously under `fs_provider`.
+   It updates the journal superblock, sets and flushes the recovery marker
+   when required, writes payloads and descriptors, flushes, then writes the
+   commit record.
+3. The commit-record flush must complete before home metadata writes begin.
+   Each submission describes up to eight blocks in transaction order. The
+   second pass retires fresh 4 KiB pages without resubmitting them. It writes
+   overwrites and all mapped blocks of dirty pages on smaller block sizes.
+   It marks a page clean only after its last required block succeeds. The
+   home flush must complete before the journal sequence advances, the mount
+   drops undo and transaction state or the commit count increases.
+   Automatic and periodic commits end here.
+4. Explicit sync also empties a nonempty log and flushes it, clears a set
+   recovery marker unless the mount has reported data loss, and waits
+   for the final device flush. Even an already empty, clean journal
+   gets that last flush. A submission or completion
+   error quarantines the mount and surfaces as EIO. The transport must
+   preserve every barrier.
 
-There is one transaction image. An arriving operation finishes the old
-checkpoint under the gate before starting its own undo record. It can
-therefore wait synchronously for a device, even on a different inode.
-This lets a path walk or mutation that already did work continue safely.
-A last release can leave a detached inode for the finisher. A late poll
-of an already completed generation never advances a newer one. A failed
-mount returns an error to late polls too. Exit drains an outstanding
-submission before dropping the pin. No caller runs another thread from a
-device wait or keeps a gate across a scheduler turn.
+On a durable mount, quarantine also rejects inode reads under either
+timestamp policy. A failed cache fill drops the file's clean pages so
+the incomplete frame cannot be returned as data.
+
+One transaction image stays frozen across turns. Before touching that
+image, an arriving captured call joins the active generation. It can help
+advance the checkpoint, then retries its own operation. An arriving fsync
+must still perform the explicit sync tail. After eight checkpoints of
+others without progress, a captured call drains the next one in place and
+runs, so callers that commit without a pause cannot hold it off. A path walk
+or mutation that cannot restart safely drains synchronously. Last release can leave a
+detached inode for the checkpoint finisher. Reclaiming it after the
+checkpoint counts as a new mutation and starts the next batch's age
+clock even when no dirty file pages remain.
+
+Each pending device request has a generation within the mount checkpoint.
+The native step polls registered requests before scheduling. The mount gate
+serializes pollers and protects the retired result until a finisher consumes
+it. The runtime completes exact scheduler tickets after releasing the
+provider and device gates. It rechecks after registration and keeps a 1 ms
+retry deadline for lost interrupts. Late polls cannot advance another
+checkpoint. The mount advances its checkpoint serial only on success.
+A late writer, including one being cancelled, counts a chunk from a
+retired generation even if a later device request failed. The failure
+still reaches sync waiters and subsequent operations.
+
+CPU 0 advances a periodic ticket on each housekeeping pass and starts new
+age checks at most once per second. Without a submission companion the same
+cursor can yield between synchronous writes and flushes. The 2 ms slice
+target cannot bound a synchronous device wait or journal preparation.
 
 After COMMIT, CPU 0 waits for native steps to leave, stops the age hook
 and polls its ticket through the filesystem before storage revalidation.
@@ -276,10 +516,11 @@ An error stops shutdown. The driver's deadline for each request is the only
 time limit, so a slow disk delays a shutdown and does not fail it.
 PREPARE and refused COMMIT leave housekeeping running.
 
-The other split ticket belongs to a file call. Group exit drains even a
-parked fsync before the child can be reaped. Page-cache write-back uses
-synchronous block writes. Native shared file mappings use shared memory
-and cannot map an ext4 file.
+Group exit drains a captured write, truncate or sync before releasing its
+original references and claims. Cancellation drops an unpublished open
+slot even when the truncate itself committed. A successful pending sequential write publishes
+its resolved end offset even if the caller exits. Failure of the chunk's
+own commit leaves it out of both the count and position.
 
 ### Driver and SDK boundary
 
@@ -309,37 +550,26 @@ place. If a later block fails and the batch is lost, the count still
 includes the contiguous prefix overwritten through committed mappings
 inside the committed file size. It stops at the first byte that needs a
 discarded allocation or size change.
-A failed batch commit takes precedence over the allocation error and
-leaves the description position unchanged for that operation. An accepted
+A failed batch commit takes precedence over the allocation error. The
+description position still reflects any earlier completed chunks. An accepted
 write can still require a later sync for durability.
-The exported mount options and filesystem layout change. Apply the
-worktree's single module ABI bump at merge and rebuild the paired
-ObfuscationOS SDK consumers. The paired OS mount passes the virtio-blk
+Module ABI 103 includes the changed mount options, durable report and
+filesystem layout. Rebuild the paired ObfuscationOS consumers with the
+matching SDK. The paired OS mount passes the virtio-blk
 companion when available. The kernel RAM model does not exercise that
 transport.
 
 ### Remaining work for fully sleeping commits
 
-- In the OS virtio-blk module, retain ring descriptors, DMA buffers and a
-  generation until the used entry is consumed. Publish completion from
-  the bottom half and wake the matching ticket after releasing the ring
-  lock. Recheck after arming to cover an early completion. Keep deadline
-  polling for lost interrupts and drain or reset DMA before timeout
-  retirement. Test CPU migration, hotplug and device removal.
-- Move the preparation cursor and every outstanding journal or superblock
-  image off the stack. Freeze ordered page contents before submission and
-  pin them until completion. Advance a phase only after all its writes and
-  required barriers succeed. Preserve any transport FUA requirements.
-- Reserve separate bounded storage for a running transaction and its undo
-  state. Keep the committing versions immutable. Charge both versions
-  before admitting a mutation. Delay reuse of freed blocks until checkpoint
-  completion. On a buffer conflict or insufficient credits, park before
-  side effects on the owning generation and revalidate on wake. Cover
-  namespace walks, faults, orphan cleanup and reclaim as well as file
-  transfers. A path that already mutated state cannot simply retry.
-- Drain both generations at shutdown and propagate failure to every
-  dependent waiter. Repeat the full power-cut matrices and compare recovery
-  with e2fsck. Measure peer latency separately with throttled guest disks.
+- Submitted reads would cover allocation classification, cache fills
+  and metadata traversal. These reads still use the synchronous device.
+- Splitting journal preparation and the explicit sync tail requires saving
+  the remaining journal and superblock images across turns.
+- Namespace walks, faults, mapped page transfers, orphan cleanup, reclaim and pressure commits
+  still need safe suspension points. A path that has already mutated
+  state cannot simply retry.
+- Measure peer latency with throttled guest disks and exercise IRQ delivery,
+  polling, migration, hotplug and device removal on the paired driver.
 
 ## Validation
 
@@ -353,7 +583,20 @@ not enter user mode.
 `python3 scripts/test_split_file_io.py` compares delayed and synchronous
 write and flush traces and final images, injects failed barriers and
 exercises an arriving writer with a two-page cache. It also checks report
-visibility during a flush and drains a periodic checkpoint before sealing.
+visibility during a flush, automatic commits, wait races, concurrent pollers,
+competing calls, cancellation and draining a periodic checkpoint before sealing.
+The truncate cases cover stop during admission, completion by path or
+descriptor and group exit during an unpublished `O_TRUNC` open.
+After a shrink inside a block, a captured append spans the retained block
+and a fresh block. A cut with the overwrite pending must recover the cleared
+tail and the new bytes in the fresh block.
+
+`python3 scripts/test_ext4_durable.py` compares synchronous and
+submitted traces and images, injects faults at each request in a small
+growth transaction and includes a submitted batch in the recovery matrix.
+The large and fragmented shrink matrices use delayed submissions under
+journal pressure. They also check recovery after another cut during
+cleanup and last release while a detached file's shrink is pending.
 These are hosted models.
 
 `python3 scripts/test_ext4_fs.py` builds a hosted file-backed block adapter,

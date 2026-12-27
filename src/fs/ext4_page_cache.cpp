@@ -18,6 +18,8 @@
 // every later one fail, unwritten dirty data is lost, and the last committed
 // transaction stays consistent on disk.
 
+#include "ext4/credits.hpp"
+#include "mapped_file.hpp"
 #include "ok/fs/ext4/layout.hpp"
 
 #include <new>
@@ -69,6 +71,12 @@ Status Ext4FileSystem::cache_bind(memory::MemoryManager* memory, u32 pages)
         }
     }
     cache_memory_ = memory;
+    static constexpr mapped::Provider provider{
+        Ext4Node::sole_reference,
+        Ext4Node::mapped_data_lost,
+        Ext4Node::check_mapping_write
+    };
+    mapped::provider = &provider;
     return Status::success();
 }
 
@@ -106,6 +114,12 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
     {
         return frame.status();
     }
+    const auto failed_fill = [&](Status status)
+    {
+        // The new frame is indexed but still clean. Preserve dirty siblings.
+        auto evicted = node.cache_.evict_clean();
+        return evicted ? status : io_status(evicted.status());
+    };
     if (fill)
     {
         const u32 per = page_bytes / block_size_;
@@ -121,7 +135,7 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
             auto physical = map(inode, static_cast<u32>(logical), ino);
             if (!physical)
             {
-                return physical.status();
+                return failed_fill(physical.status());
             }
             if (!physical.value())
             {
@@ -129,7 +143,7 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
             }
             if (auto status = read_block(physical.value(), block); !status.ok())
             {
-                return status;
+                return failed_fill(status);
             }
             for (usize i = 0; i < block_size_; ++i)
             {
@@ -139,7 +153,7 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
     }
     if (auto status = node.cache_.mark_uptodate(index); !status)
     {
-        return status;
+        return failed_fill(status);
     }
     return frame;
 }
@@ -193,7 +207,7 @@ Status Ext4FileSystem::cache_write(
         }
         // A commit here exposes nothing of this page yet: reserve room for
         // all of its allocations before the first one.
-        if (auto status = journal_reserve(24); !status)
+        if (auto status = journal_reserve(ext4_detail::credits::write(page_bytes / block_size_)); !status)
         {
             return status;
         }
@@ -262,12 +276,17 @@ Status Ext4FileSystem::cache_write(
         {
             *accepted = done;
         }
+        if (mapped::operations)
+        {
+            mapped::operations->written(node, position, in.subspan(done - length, length));
+        }
     }
     return Status::success();
 }
 
-Result<bool> Ext4FileSystem::allocated_in_batch(u32 block, HomeBitmap& home)
+Result<bool> Ext4FileSystem::allocated_in_batch(u32 block)
 {
+    auto& home = checkpoint_.bitmap;
     const u32 index = block - first_data_;
     const u32 group = index / blocks_per_group_, bit = index % blocks_per_group_;
     const auto bitmap = group_layout_[group].block_bitmap;
@@ -301,25 +320,28 @@ Result<bool> Ext4FileSystem::allocated_in_batch(u32 block, HomeBitmap& home)
     return home.uninitialized || !(std::to_integer<u8>(home.data[bit / 8]) & (1u << (bit % 8)));
 }
 
-Status Ext4FileSystem::data_flush()
+Status Ext4FileSystem::data_flush(SyncTicket* ticket)
 {
     if (transaction_count_)
     {
-        return journal_commit();
+        return journal_commit(ticket);
     }
-    return cache_writeback_all();
+    return start_checkpoint(ticket, Phase::overwrites, false);
 }
 
-Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, HomeBitmap* ordered)
+Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
+    Ext4Node& node,
+    u32 ino,
+    const Inode& inode,
+    bool fresh_only
+)
 {
-    if (!node.cache_dirty_)
-    {
-        return Status::success();
-    }
+    auto& cursor = checkpoint_.cursor;
     const u32 per = page_bytes / block_size_;
     const u64 size = le32(inode.data() + 4);
-    Block block{};
-    for (u64 from = 0;;)
+    auto& block = checkpoint_.data;
+    auto& from = cursor.page;
+    for (;;)
     {
         auto next = node.cache_.next_dirty(from);
         if (!next)
@@ -327,13 +349,14 @@ Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& ino
             break;
         }
         const u64 index = next.value();
+        from = index;
         auto frame = node.cache_.lookup(index);
         if (!frame)
         {
             return frame.status();
         }
-        const bool submitted = !ordered && node.cache_.submitted(index);
-        for (u32 k = 0; !submitted && k < per; ++k)
+        const bool submitted = !fresh_only && node.cache_.submitted(index);
+        for (auto& k = cursor.block; !submitted && k < per; ++k)
         {
             const u64 logical = index * per + k;
             if (logical * block_size_ >= size)
@@ -349,36 +372,35 @@ Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& ino
             {
                 continue;
             }
-            if (ordered)
+            if (fresh_only)
             {
-                auto fresh = allocated_in_batch(physical.value(), *ordered);
+                auto fresh = allocated_in_batch(physical.value());
                 if (!fresh)
                 {
                     return fresh.status();
                 }
                 if (!fresh.value())
                 {
-                    continue;
+                    ++k;
+                    return WritebackStep::skipped;
                 }
             }
             for (usize i = 0; i < block_size_; ++i)
             {
                 block[i] = bytes_of(frame.value())[k * block_size_ + i];
             }
-            if (auto status = write_data_block(physical.value(), block); !status.ok())
+            if (auto status = check_data_write(physical.value()); !status)
             {
                 return status;
             }
-            // The pre-commit flush covers a whole page here. A new dirty mark cancels submission.
-            if (ordered && per == 1)
-            {
-                if (auto status = node.cache_.mark_submitted(index); !status)
-                {
-                    return status;
-                }
-            }
+            checkpoint_.writes[0] = {
+                static_cast<u64>(physical.value()) * (block_size_ / 512),
+                {block.data(), block_size_}
+            };
+            return WritebackStep::write;
         }
-        if (ordered)
+        cursor.block = 0;
+        if (fresh_only)
         {
             from = index + 1;
             continue;
@@ -394,17 +416,19 @@ Status Ext4FileSystem::cache_writeback(Ext4Node& node, u32 ino, const Inode& ino
         ++report_.written_back_pages;
         from = index + 1;
     }
-    if (!ordered)
+    if (!fresh_only)
     {
         node.cache_dirty_ = false;
     }
-    return Status::success();
+    return WritebackStep::done;
 }
 
-Status Ext4FileSystem::cache_writeback_all(HomeBitmap* ordered)
+Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::next_writeback(bool fresh_only)
 {
-    for (auto& node : nodes_)
+    auto& cursor = checkpoint_.cursor;
+    for (; cursor.node < nodes_.size(); ++cursor.node)
     {
+        auto& node = nodes_[cursor.node];
         if (!node.cache_dirty_ || !node.ino_)
         {
             continue;
@@ -413,17 +437,25 @@ Status Ext4FileSystem::cache_writeback_all(HomeBitmap* ordered)
         {
             return Status::io_error("ext4 I/O failed; write-back is quarantined");
         }
-        auto record = inode(node.ino_);
-        if (!record)
+        if (!cursor.loaded)
         {
-            return io_status(record.status());
+            auto record = inode(node.ino_);
+            if (!record)
+            {
+                return record.status();
+            }
+            cursor.inode = record.value();
+            cursor.loaded = true;
         }
-        if (auto status = cache_writeback(node, node.ino_, record.value(), ordered); !status)
+        auto step = cache_writeback(node, node.ino_, cursor.inode, fresh_only);
+        if (!step || step.value() != WritebackStep::done)
         {
-            return io_status(status);
+            return step;
         }
+        cursor.loaded = false;
+        cursor.page = 0;
     }
-    return Status::success();
+    return WritebackStep::done;
 }
 
 Status Ext4FileSystem::cache_truncate(Ext4Node& node, u32 ino, const Inode& inode, usize size)

@@ -8,12 +8,21 @@ drivers, disk-image creation and root-selection policy.
 
 ## VFS and file semantics
 
-The mount table holds eight roots. Lookup normalizes `.` and `..` before
-selecting the longest matching mount path, so `/mount/../tmp` resolves through
-the parent namespace. Lookup, creation, directory listing, removal, metadata,
+The mount table holds eight roots. Lookup crosses a mount at the covered
+node in its parent mount, so `/mount/../tmp` resolves through the parent
+namespace. Borrowed, owned and RAM mounts reject an attached path or a
+resolved mount root with `busy`. This includes FAT case variants and 8.3
+aliases. The same provider can still be mounted at distinct points.
+
+The VFS registers a provider device number when it publishes the first
+mount of that provider. Failed attempts consume neither registry capacity
+nor numbers. Detach keeps published identities for the VFS lifetime.
+
+Lookup, creation, directory listing, removal, metadata,
 read/write, truncate, rename, hard links and sync delegate to the selected filesystem's nodes.
-Mounted nodes are not cast to `RamNode`. Unmount and user-facing mount syscalls
-are not implemented.
+Mounted nodes are not cast to `RamNode`. The kernel can detach an owned mount. Detach
+of cached ext4 flushes mapped data and returns EBUSY while a mapping
+still holds the filesystem.
 
 The kernel `DeviceFileSystem`, which ObfuscationOS mounts at `/dev`, provides
 `null`, `zero` and `full` and the terminal nodes `tty`, `console`, `ptmx` and
@@ -198,15 +207,21 @@ file size, reads beyond EOF return zero, and extension fills holes with zeros.
 `O_TRUNC` and whole-file replacement explicitly truncate. Native `readv`/`writev`
 use checked user buffers; `pread`/`pwrite` preserve the shared open-file offset.
 `fsync` and `fdatasync` reach the node's synchronization operation. RAM nodes
-have no persistent backing. Durable ext4 can [split the checkpoint](ext4-storage.md#split-checkpoints-on-a-durable-mount)
+have no persistent backing. Durable ext4 can [split automatic commits, truncate and sync](ext4-storage.md#split-checkpoints-on-a-durable-mount)
 and waits for device FLUSH. Long file transfers use [scheduler
 continuations](scheduler.md#file-syscall-continuations).
 
 ## Page cache skeleton
 
 `fs::FilePageCache` (`ok/fs/page_cache.hpp`) holds the page-sized contents of
-one file and is owned by its VFS node. Durable ext4 binds a cache when the
-mount supplies page memory. The provider performs backing-store I/O.
+one file and is owned by its VFS node. `Node::page_cache()` exposes it and
+returns null for providers without mapped-file support. Only writable
+durable ext4 with page memory supplied at mount currently opts in.
+A frozen mount stops exposing its caches. The cache
+stays under provider control. It never performs backing-store I/O itself.
+The [shared mapping contract](memory.md#ordinary-shared-files) uses a
+native frame for each mapped page and the provider's ordinary write path
+to transfer changes to its storage cache.
 
 Pages are frames of kind `page_cache` from the kernel allocator, charged to the
 cache's page account; the sorted page index grows through the kernel slab and

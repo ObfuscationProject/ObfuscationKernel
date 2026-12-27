@@ -1114,6 +1114,7 @@ void report_exit();
 Status activate_pool(Kernel* kernel);
 #ifdef OK_ENABLE_TEST_POINTS
 Status check_runtime_objects();
+Status check_mapped_dirty_queue();
 // Driver-backed user mappings through the files fixture module (module_files.cpp).
 Status check_module_user_mappings(Kernel& kernel);
 // Debug kernels: signals ending a module call's waits (module-files.md).
@@ -1212,6 +1213,25 @@ Result<uptr> native_mmap_module(
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.
 void release_address_space(sched::ProcessResources& resources);
+void drain_mapped_files();
+// After userland retired: writes what is left once more, then reports and
+// drops pages refused for lack of space or unsupported writes.
+Status shutdown_mapped_files(bool& data_lost);
+
+// Retirement only queues file work under mm. The outer call drains it.
+struct MappedRetirement
+{
+    sched::ProcessResources& owner;
+
+    ~MappedRetirement()
+    {
+        if (!owner.mm.owned_by_current_cpu())
+        {
+            drain_mapped_files();
+        }
+    }
+};
+
 const memory::PhysicalFrame* owned_frame(const Pages& pages, const hw::PageMapping& page);
 // The memory areas of a whole directory, ascending, neighbours of equal access
 // joined. Every change of a live space keeps its areas in this form.

@@ -519,8 +519,11 @@ the module keeps a frame it answered until it zapped it or the object's last
   `MAP_FIXED` of memory over an area removes the area just before the
   page tables change. If that update runs out of memory the range is
   left unmapped.
-  These operations hold the process's `mm` and batch up to sixteen calls
-  (`ModulePendingCalls`). A close deferred to a fault runs outside `mm`.
+  Changes to a live space hold the process's `mm`. A fixed module mapping
+  that replaces shared file pages drains their deferred releases after
+  dropping `mm`. Exit marks the space dead, drops `mm`, drains mapped files
+  and then detaches the module areas. Callbacks run in batches of up to
+  sixteen (`ModulePendingCalls`). A close deferred to a fault runs outside `mm`.
 - **Other mappings.** `mmap`, `munmap`, `mprotect` and `brk` elsewhere in the
   process update its space in place (`update_space`) and leave driver-backed
   translations alone. A space built from records (`create_space`: exec and

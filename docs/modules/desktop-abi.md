@@ -28,6 +28,12 @@ a profile without a call (no `epoll_wait`, `epoll_create` or `eventfd` on the
 generic-syscall profiles) has it unavailable. The native personality gains no
 syscall number and the public UAPI is unchanged.
 
+Linux `msync` is handled separately in `ok/user/linux_bootstrap.hpp`.
+On [cached durable ext4](memory.md#ordinary-shared-files) both timing
+modes wait for the filesystem sync barrier. The hosted checks cover
+syscall validation in `scripts/test_linux_desktop.py` and provider
+write-back in `scripts/test_mapped_files.py`.
+
 ## Objects and locking
 
 An epoll instance or eventfd counter is an open description whose `desktop`
@@ -118,8 +124,9 @@ uses the temporary mask of `epoll_pwait` where supported.
   `ssi_utime`, `ssi_stime`, `ssi_addr` and fault fields stay zero.
 - `MREMAP_FIXED` and `MREMAP_DONTUNMAP`; growth must keep one kind of mapping
   (anonymous private, anonymous shared, or consecutive pages of one shared
-  file) and stay within the file's pages. Mappings of named files under
-  /dev/shm cannot grow with `mremap`.
+  file) and stay within the file's pages. Named files under /dev/shm and
+  [ordinary shared files](memory.md#ordinary-shared-files) cannot grow
+  with `mremap`.
 - A memfd shrink that would drop a page some mapping or pin still holds is
   refused with `EBUSY`. Named files in /dev/shm support invalidation and
   [SIGBUS on access past EOF](memory.md#linux-file-mappings).

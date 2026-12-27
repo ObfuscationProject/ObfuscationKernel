@@ -29,8 +29,10 @@ retain their external storage contract. Raw mounted-provider root or lookup
 exposure permanently bars qualified close/seal; there is no guessed raw-alias
 release. Borrowed publication invokes the provider's exposure hook before
 commit, including a node obtained through a retained path. A failed hook or
-temporary root release prevents publication; the original operation error has
-priority over cleanup errors. An unsupported hook keeps the provider's explicit
+temporary release of either the root or covered node prevents publication.
+The original operation error has priority over cleanup errors. Provider
+registration commits with the attachment. A successful exposure hook remains
+permanent even if a later step fails. An unsupported hook keeps the provider's explicit
 external-lifetime contract. Borrowed mounts cannot be retired through owned
 detachment.
 

@@ -134,7 +134,10 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 ABI103 combines the window service with the changes to waits, shared memory,
 file calls, the name cache, program start and RCU. The layouts of
 `PageMapping`, `ThreadControlBlock`, `ProcessControlBlock`, `OpenFileDescription`,
-`SchedulerState` and `Kernel` change. UAPI 0.23.0 adds `OK_SYS_CHILD_EVENTS`
+`SchedulerState` and `Kernel` change. The same generation covers the
+ext4 checkpoint state and durable report, plus the lock ranks for
+mapped files, providers and console writes.
+UAPI 0.23.0 adds `OK_SYS_CHILD_EVENTS`
 (1036, version 1) alongside the window requests through `GET_TITLE`.
 The OS must require ABI103 and UAPI 0.23.0 and rebuild modules with the matching
 SDK. The TCP profile has 192 streams, 160 connections, 32 listeners, a

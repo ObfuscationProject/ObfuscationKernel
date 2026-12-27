@@ -45,13 +45,13 @@ def main():
   if args.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie'];ld+=['-fsanitize=address,undefined','-no-pie']
   lua=['set_project("hosted-native-shutdown-runtime")','set_languages("c++23")','set_optimize("fast")','toolchain("poll-host")','    set_kind("standalone")','    set_toolset("cxx", '+json.dumps(str(cxx))+')','    set_toolset("ld", '+json.dumps(str(cxx))+')','toolchain_end()']
   for arch in arches:
-   lua += ['target("native-shutdown-runtime-'+arch+'")','    set_kind("binary")','    set_toolchains("poll-host")','    add_includedirs("include")','    set_targetdir("bin")','    add_defines("OK_ARCH_TARGET_'+arch.upper()+'", "OK_NATIVE_SIGNAL_RUNTIME")','    add_cxxflags('+', '.join(json.dumps(s) for s in flags)+', {force=true})','    add_ldflags('+', '.join(json.dumps(s) for s in ld)+', {force=true})','    add_files('+', '.join(json.dumps(s) for s in [*sources,f'src/arch/{arch}/ops.cpp'])+')','target_end()']
+   lua += ['target("native-shutdown-runtime-'+arch+'")','    set_kind("binary")','    set_toolchains("poll-host")','    add_includedirs("include")','    set_targetdir("bin")','    add_defines("OK_ARCH_TARGET_'+arch.upper()+'", "OK_NATIVE_SIGNAL_RUNTIME", "OK_ENABLE_TEST_POINTS")','    add_cxxflags('+', '.join(json.dumps(s) for s in flags)+', {force=true})','    add_ldflags('+', '.join(json.dumps(s) for s in ld)+', {force=true})','    add_files('+', '.join(json.dumps(s) for s in [*sources,f'src/arch/{arch}/ops.cpp'])+')','target_end()']
   (source/'xmake.lua').write_text('\n'.join(lua)+'\n');record['generated_project_sha256']=sha(source/'xmake.lua');record['status']='running';save()
   run([xmake,'f','-P',source,'-c','-y','--ccache=n'],'configure')
   for arch in arches:
    run([xmake,'build','-P',source,'-j2','-v','native-shutdown-runtime-'+arch],arch+'-build')
    binary=source/'bin'/('native-shutdown-runtime-'+arch)
-   for mode in (('wire','policy','preflight','pending','periodic','periodic-failure','periodic-timeout','console','control','reservations','halt','revoked','reboot','reboot-preflight','udp-closed','udp-open','udp-inflight','tcp-owner','link-retired') if args.power else ('clean','shared','borrow','table-failure','orphan')):
+   for mode in (('wire','policy','preflight','pending','periodic','periodic-failure','periodic-timeout','console','control','reservations','halt','revoked','reboot','reboot-preflight','udp-closed','udp-open','udp-inflight','tcp-owner','link-retired') if args.power else ('clean','shared','mapped','mapped-mixed','mapped-unsupported','mapped-unsupported-mixed','mapped-leak','borrow','table-failure','orphan')):
     output=run([binary,mode],arch+'-'+mode+'-run')
     expected=('NATIVE_POWER_DISPATCH_PASS' if args.power else 'NATIVE_SHUTDOWN_RUNTIME_PASS')+' mode='+mode+' hosted=1 backend_mock=1 guest=0 isolation=0'
     if expected not in output:raise ValueError('missing exact shutdown runtime marker')

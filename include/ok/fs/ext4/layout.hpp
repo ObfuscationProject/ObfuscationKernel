@@ -265,7 +265,9 @@ struct Ext4DurableReport
     u32 dirty_pages{0};
     u32 staged_blocks{0}; // Blocks in the running, uncommitted batch.
     bool write_back{false};
-    bool frozen{false}; // freeze_clean() sealed the volume clean.
+    bool frozen{false}; // freeze_clean() ended the mount: later writes fail.
+    // Shutdown dropped mapped data. Later barriers must keep needs_recovery set.
+    bool data_lost{false};
 };
 
 struct SyncTicket;
@@ -296,6 +298,7 @@ public:
     Result<usize> write_some(usize& offset, std::span<const std::byte> data, bool at_end) override;
     Status truncate(usize size) override;
     Status sync() override;
+    FilePageCache* page_cache() override;
     // OK_SYS_SYNC_PERSISTENT: only a writable durable volume admits it. The
     // barrier is the clean-seal path (journal commit, checkpoint, empty log,
     // device FLUSH); other ext4 profiles keep the VFS refusal.
@@ -363,6 +366,10 @@ private:
     Result<DirectoryListing> list_active(DirectoryReadIntent intent, usize start = 0, bool paged = false) const;
     Status retain_locked();
     Status expose_locked();
+    // mapped::Provider (src/fs/mapped_file.hpp): only ext4 nodes are mapped.
+    static bool sole_reference(const Node& node);
+    static Result<u32> mapped_data_lost(Node& node);
+    static Status check_mapping_write(Node& node, usize offset, usize size);
     Ext4FileSystem* fs_{nullptr};
     u32 ino_{0};
     u32 references_{0};
@@ -383,10 +390,9 @@ private:
 // most four runs); symlinks use inline bytes or one block; the volume is marked
 // unclean while dirty.
 //
-// Durable (has_journal): every operation is one JBD2 transaction in ordered
-// mode. Metadata blocks are staged in a bounded in-memory transaction, data
-// blocks reach their home before the commit block, and the transaction is
-// checkpointed before the operation returns. Mount replays committed
+// Durable (has_journal): operations share a bounded JBD2 transaction.
+// Newly allocated data reaches home before the commit block. A write
+// that closes a batch waits for its checkpoint. Mount replays committed
 // transactions (checksum v3 or none, revoke, 32/64-bit tags) and reclaims the
 // orphan list. Adds metadata_csum read and write, extent tree growth, htree
 // directories, dir_index/flex_bg/resize_inode/uninit groups.
@@ -415,14 +421,16 @@ public:
     // Clean seal for shutdown: once every root reference is released (the
     // owned mount detached), commits the batch, writes every page home,
     // empties the journal, clears needs_recovery and refuses later writes.
+    // After shutdown gave up mapped data (Ext4DurableReport::data_lost) the
+    // same steps run, but needs_recovery is left set.
     Status freeze_clean();
 
 private:
     friend class Ext4Node;
+    Status prepare_mapped(const Ext4Node* node);
     Status begin_operation(const Ext4Node* node, bool mounting = false);
-    // Identity lock held and the gate free: this CPU owns it.
-    // A failed action aborts the durable transaction; success commits it.
-    Status finish_operation(bool succeeded = true);
+    // Drop the provider gate even when a ticket keeps the batch frozen.
+    Status finish_operation(bool succeeded = true, SyncTicket* ticket = nullptr);
     Status drain_detached();
     void detach(Ext4Node& node);
     [[nodiscard]] bool owns(const Node& node) const;
@@ -532,11 +540,12 @@ private:
     // Metadata: staged in the durable transaction, or written through (legacy).
     Status write_block(u32 block, const Block& data);
     // File contents: always written to the home block (ordered data).
+    Status check_data_write(u32 block);
     Status write_data_block(u32 block, const Block& data);
     Result<Inode> inode(u32 ino) const;
     Status save_inode(u32 ino, const Inode& data);
     // A nonzero owner verifies extent block checksums with its inode seed.
-    Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0) const;
+    Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0, bool writing = false) const;
     Status append(Inode& inode, u32 logical, u32 physical);
 
     // Durable profile (src/fs/ext4_journal.cpp, ext4_extent_tree.cpp, ext4_htree.cpp).
@@ -553,6 +562,7 @@ private:
     enum class Phase : u8
     {
         idle,
+        ordered,
         commit_flush,
         home,
         overwrites,
@@ -563,24 +573,57 @@ private:
         final_flush
     };
 
+    struct WritebackCursor
+    {
+        usize node{};
+        u64 page{};
+        u32 block{};
+        bool loaded{};
+        Inode inode{};
+    };
+
+    struct Submission
+    {
+        u64 generation{};
+        bool submitted{}, retired{};
+        Status status{};
+
+        bool poll(driver::BlockSubmission& device);
+    };
+
+    struct HomeBitmap
+    {
+        Block data{};
+        u32 group{~u32{0}};
+        bool uninitialized{};
+    };
+
     struct Checkpoint
     {
         Phase phase{};
-        bool quiesce{}, submitted{};
+        bool quiesce{};
+        Submission request{};
+        WritebackCursor cursor{};
+        HomeBitmap bitmap{};
+        Block data{};
         u32 head{};
+        u32 truncate_ino{};
         usize home{}, count{};
         std::array<driver::BlockWrite, driver::BlockSubmission::batch_limit> writes{};
         u64 serial{};
     } checkpoint_{};
 
     driver::BlockSubmission* submission_{};
-    Status start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce, u32 head = 0);
+    Status prepare_journal();
+    Status start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce);
+    void bind_checkpoint(SyncTicket& ticket);
+    bool poll_submission(u64 serial, u64 request);
     Status advance_checkpoint(SyncTicket* ticket);
     Status resume_checkpoint(u64 serial, SyncTicket* ticket);
     Status finish_checkpoint(SyncTicket* ticket);
     Status empty_log();
     // Ends a successful operation: commits when the batch is due.
-    Status batch_finish();
+    Status batch_finish(SyncTicket* ticket);
     [[nodiscard]] bool batch_due() const;
     void undo_begin();
     // Whether the running operation staged or checkpointed anything.
@@ -610,20 +653,18 @@ private:
         usize* accepted
     );
 
-    // fresh_only: write just the blocks allocated by the running batch and
-    // keep the pages dirty (before a commit); otherwise write and clean all.
-    struct HomeBitmap
+    // The overwrite pass retires fresh whole pages without a second write.
+    enum class WritebackStep : u8
     {
-        Block& data;
-        u32 group{~u32{0}};
-        bool uninitialized{};
+        skipped,
+        write,
+        done
     };
-
-    Status cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, HomeBitmap* ordered);
-    Status cache_writeback_all(HomeBitmap* ordered = nullptr);
-    Result<bool> allocated_in_batch(u32 block, HomeBitmap& home);
+    Result<WritebackStep> cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, bool fresh_only);
+    Result<WritebackStep> next_writeback(bool fresh_only);
+    Result<bool> allocated_in_batch(u32 block);
     // Commits a staged batch (which orders the data), else writes pages home.
-    Status data_flush();
+    Status data_flush(SyncTicket* ticket = nullptr);
     Status cache_truncate(Ext4Node& node, u32 ino, const Inode& inode, usize size);
     Status cache_zero_tail(Ext4Node& node, u32 ino, const Inode& inode);
     void cache_drop(Ext4Node& node);
@@ -652,7 +693,8 @@ private:
     void seal_extent_block(u32 ino, const Inode& owner, Block& block) const;
     Status extent_insert(u32 ino, Inode& inode, u32 logical, u32 physical);
     Status extent_insert_tree(u32 ino, Inode& inode, u32 logical, u32 physical, usize position);
-    Status extent_truncate(u32 ino, Inode& inode, u32 keep);
+    Status extent_truncate(u32 ino, Inode& inode, u32 keep, bool captured = false);
+    Status continue_truncate();
     Status orphan_add(u32 ino, Inode& record);
     Status orphan_remove(u32 ino);
     Status release_inode(u32 ino, Inode& record);
@@ -722,7 +764,7 @@ private:
     Result<u32> symlink_block(const Inode& inode) const;
     Result<FileBuffer> read_symlink(const Inode& inode, usize offset, usize count) const;
     Status zero_tail(const Inode& inode);
-    Status resize(u32 ino, Inode& inode, usize size);
+    Status resize(u32 ino, Inode& inode, usize size, SyncTicket* ticket = nullptr);
     Status destroy(u32 ino);
     Ext4Node* evict_locked();
     Ext4Node* node(u32 ino, std::string_view name);
@@ -817,6 +859,10 @@ private:
     u32 batch_operations_{1}, batch_seconds_{0}, batch_pending_{0}, batch_freed_{0};
     u64 batch_started_ns_{0}, clock_ns_{0};
     bool batch_clock_{false}, clock_known_{false};
+    // A failed scan counts the remaining blocks once undo returns its allocations.
+    bool blocks_counted_{false};
+    u32 blocks_left_{0}, undo_allocated_{0};
+    std::array<u16, 8> block_groups_{};
     memory::MemoryManager* cache_memory_{nullptr};
     memory::ChargeAccount cache_account_{};
     MountedRootRetentionDomain root_retention_{};

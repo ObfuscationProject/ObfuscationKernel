@@ -3,6 +3,7 @@
 #ifndef OK_ENABLE_TEST_POINTS
 #define OK_ENABLE_TEST_POINTS
 #endif
+#define OK_HOSTED_REMAP
 #include "native_runtime_units.hpp"
 
 #include <cstdio>
@@ -2265,7 +2266,6 @@ void check_module_mapping_protection()
     CHECK(operations.closes == 2 && operations.releases == 1);
 }
 
-#ifdef OK_NATIVE_COW_FORK
 namespace mock
 {
 usize remaps{};
@@ -2438,6 +2438,7 @@ void check_fixed_map_keeps_modules_on_refusal()
     CHECK(!areas.detach(&resources) && !areas.areas_of(&resources));
 }
 
+#ifdef OK_NATIVE_COW_FORK
 struct ForkOwner
 {
     sched::ProcessResources* value;
@@ -3091,6 +3092,9 @@ void check_large_revocation()
     std::puts("PASS hosted 65536-page named revocation and rollback");
 }
 
+#ifdef OK_HOSTED_EXT4_MAPPINGS
+#include "mapped_files_tests.hpp"
+#else
 int main(int argc, char** argv)
 {
     if (argc > 1 && std::string_view{argv[1]} == "--large-revocation")
@@ -3165,13 +3169,14 @@ int main(int argc, char** argv)
     check_mremap_anonymous();
     check_resizable_unsealed_shared_file();
     check_named_shared_file();
-#ifdef OK_NATIVE_COW_FORK
     check_exec_closes_module_mappings();
     check_mixed_ranges_change_together();
     check_fixed_map_keeps_modules_on_refusal();
+#ifdef OK_NATIVE_COW_FORK
     check_copy_on_write_fork();
     check_withheld_range_is_bounded();
     check_fault_resume_after_change();
 #endif
     std::puts("PASS: native VM transaction tests (hosted backend model)");
 }
+#endif

@@ -22,3 +22,11 @@
 #include "../../src/user/runtime/tty.cpp"
 #include "../../src/user/runtime/vm.cpp"
 #include "../../src/user/runtime/wait.cpp"
+
+#ifndef OK_HOSTED_REMAP
+// These backends use the records themselves as translations.
+ok::Status ok::arch::execution::remap(const AddressSpace&, const PageMapping&)
+{
+    return {};
+}
+#endif

@@ -3,7 +3,9 @@
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_NATIVE_SIGNAL_RUNTIME 1
 #define OK_ENABLE_TEST_POINTS 1
+#include "../../src/fs/mapped_file.hpp"
 #include "native_clock_model.hpp"
+#include "ok/fs/page_cache.hpp"
 
 #include <string_view>
 
@@ -20,6 +22,100 @@ struct SyscallOriginTestAccess
 
 namespace
 {
+// The provider can reject a mapped write after admission.
+class FullNode final : public fs::Node
+{
+public:
+    usize references{1};
+    usize lost{};
+    usize size{100};
+    usize fail_after{};
+    bool unsupported{};
+    fs::FilePageCache cache{};
+
+    std::string_view name() const override
+    {
+        return "full\n\"file";
+    }
+
+    fs::Metadata metadata() const override
+    {
+        fs::Metadata data{};
+        data.size = size;
+        return data;
+    }
+
+    Result<fs::FileBuffer> read(usize offset, usize count) const override
+    {
+        fs::FileBuffer buffer{};
+        buffer.size = count < size - offset ? count : size - offset;
+        return buffer;
+    }
+
+    Status write(usize, std::span<const std::byte>) override
+    {
+        if (fail_after && !--fail_after)
+        {
+            return Status::io_error("model metadata failure");
+        }
+        return unsupported ? Status::unsupported("model unsupported write") : Status::no_space("model volume is full");
+    }
+
+    Status sync() override
+    {
+        return fs::mapped::flush(this, fs::mapped::Flush::sync, this);
+    }
+
+    Status retain() override
+    {
+        ++references;
+        return {};
+    }
+
+    Status release() override
+    {
+        CHECK(references--);
+        return {};
+    }
+
+    const void* filesystem_identity() const override
+    {
+        return this;
+    }
+
+    fs::FilePageCache* page_cache() override
+    {
+        return &cache;
+    }
+
+    fs::Node* lookup(std::string_view) override
+    {
+        return nullptr;
+    }
+
+    Status create(std::string_view, fs::NodeType) override
+    {
+        return Status::unsupported();
+    }
+
+    Status chmod(u32) override
+    {
+        return Status::unsupported();
+    }
+
+    Status chown(u32, u32) override
+    {
+        return Status::unsupported();
+    }
+};
+
+FullNode full_node;
+constexpr fs::mapped::Provider full_provider{
+    [](const fs::Node& node) { return static_cast<const FullNode&>(node).references == 1; },
+    [](fs::Node& node) -> Result<u32> { return ++static_cast<FullNode&>(node).lost + 6; },
+    [](fs::Node&, usize, usize) { return Status{}; }
+};
+
 void setup(Kernel& kernel)
 {
     CHECK(kernel.boot({}));
@@ -155,6 +251,27 @@ void retire(Kernel& kernel, std::string_view mode)
         CHECK(kernel.posix().pwrite(fd.value(), {&byte, 1}, 0));
         CHECK(kernel.posix().activate(1));
     }
+    const bool mapped = mode.starts_with("mapped");
+    const bool mixed = mode == "mapped-mixed" || mode == "mapped-unsupported-mixed";
+    const usize pages = mixed ? 2 : 1;
+    if (mapped)
+    {
+        fs::mapped::provider = &full_provider;
+        mock::spaces_enabled = true;
+        auto& resources = kernel.scheduler().find(1)->resources();
+        full_node.unsupported = mode.starts_with("mapped-unsupported");
+        full_node.size += (pages - 1) * hw::page_size;
+        const auto address = native::
+            native_mmap(resources, 0, pages * hw::page_size, 3, posix::map_SHARED, 3, 0, &full_node, 0, {}, true);
+        CHECK(address && full_node.references == 2);
+        const auto index = native::record_at(resources.native_pages, address.value());
+        for (usize i = 0; i < pages; ++i)
+        {
+            native::disk::mark_alias(resources.native_pages[index + i].shm_slot);
+        }
+        // The descriptor goes first, the mapping holds the file.
+        CHECK(full_node.release());
+    }
     CHECK(native::shutdown_close_admission(kernel));
     const auto entries = mock::entries;
     CHECK(!native::step(kernel) && mock::entries == entries);
@@ -208,7 +325,32 @@ void retire(Kernel& kernel, std::string_view mode)
         CHECK(report.failure);
     }
     CHECK(kernel.scheduler().drain_all_resources());
+    CHECK(!native::shutdown_data_lost());
+    if (mapped)
+    {
+        CHECK(report.user_pages == pages && full_node.references == 1 && !full_node.lost);
+    }
+    if (mixed)
+    {
+        // A failure on the second page must hold the action.
+        full_node.fail_after = 2;
+        CHECK(native::shutdown_verify_drained(kernel).code() == StatusCode::io_error);
+        CHECK(native::runtime_status().code() == StatusCode::io_error);
+        CHECK(!native::shutdown_data_lost() && !full_node.lost && full_node.references == 1);
+        CHECK(native::shutdown_report(kernel).user_pages == pages);
+        return;
+    }
+    if (mode == "mapped-leak")
+    {
+        // Giving up file pages must not hide a frame nobody accounts for.
+        CHECK(native::page_pool.allocate_frame());
+        CHECK(native::shutdown_verify_drained(kernel).code() == StatusCode::busy);
+        CHECK(full_node.lost == 1 && !native::runtime_status());
+        return;
+    }
     CHECK(native::shutdown_verify_drained(kernel));
+    CHECK(native::shutdown_data_lost() == mapped && full_node.lost == usize(mapped));
+    CHECK(full_node.references == usize(!mapped));
     CHECK(!native::shutdown_retire(kernel));
     CHECK(native::shutdown_verify_drained(kernel));
 }

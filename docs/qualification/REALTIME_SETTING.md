@@ -37,7 +37,9 @@ software-set wall clock. realtime_info reports the retained physical diagnostic;
 realtime_clock_info and realtime_sample report the active source. Repeating
 boot initialization preserves the original boot outcome without changing the
 active selection. Software time setting never writes the physical RTC.
-The separate boot reader may enable the LS7A calendar.
+The boot reader may enable the LS7A calendar or select the DS1338 seconds
+register for reading. Neither action sets the date. A failed read still
+allows the same authorized software setting when monotonic time is healthy.
 
 Monotonic rollback/generation failure or epoch arithmetic exhaustion invalidates
 the active clock. There is no fallback to a stale physical anchor after software

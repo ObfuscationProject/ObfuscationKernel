@@ -107,7 +107,7 @@ struct ModelNode final : Node
         }
         for (usize index = 0; index < count; ++index)
         {
-            if (children[index]->edge == child)
+            if (children[index]->edge == child || (child == "RUN" && children[index]->edge == "run"))
             {
                 return children[index];
             }
@@ -201,7 +201,12 @@ void exact_and_read_only()
 
 void handle_and_topology_refusals()
 {
+    Provider candidate;
     Fixture f, foreign;
+    auto token = candidate.domain.issue();
+    CHECK(token);
+    CHECK(f.vfs->mount_owned("/RUN", std::move(token).value()).status().code() == StatusCode::busy);
+    CHECK(f.vfs->preflight_owned_mounts(f.expected));
     CHECK(f.vfs->preflight_owned_mounts({}).code() == StatusCode::unsupported);
     CHECK(f.vfs->preflight_owned_mounts({f.expected.data(), 1}).code() == StatusCode::unsupported);
     auto changed = f.expected;

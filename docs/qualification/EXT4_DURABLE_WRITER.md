@@ -21,7 +21,7 @@ private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
 | Slice | Content | State |
 | --- | --- | --- |
 | D1 | `metadata_csum` read and write: superblock, group descriptors, block/inode bitmaps, inodes (lo/hi), extent blocks, directory leaf tails, htree `dx_tail`; `csum_seed` | landed |
-| D2 | JBD2 ordered-mode transaction per operation, synchronous checkpoint, needs_recovery handling, journal checksum v3 (upgraded on first commit like Linux) or none | landed |
+| D2 | JBD2 ordered-mode transactions, resumable checkpoint, needs_recovery handling, journal checksum v3 (upgraded on first commit like Linux) or none | landed |
 | D3 | Mount-time recovery of any committed log: descriptor/commit/revoke records, 32/64-bit tags, escapes, checksum v3 or none, ring wrap; foreign (debugfs/Linux) journals | landed |
 | D4 | Orphan list (`s_last_orphan`/`i_dtime`): unlink of an open inode survives a crash; mount reclaims it | landed |
 | D5 | Extent tree growth to depth 3 (root grow, leaf/index split, append siblings), truncation that frees emptied tree blocks and collapses a one-child root | landed |
@@ -88,18 +88,20 @@ journalled disks to this writer. See the OS `docs/STORAGE.md`.
 ## Transaction protocol
 
 Metadata writes go to a bounded in-memory transaction (96 blocks); reads see
-it. The transaction spans operations (a batch). A failed operation is undone
-inside the batch: the first time it changes a block staged by an earlier
-operation, the block's image is saved (40 at most; past that a failure
-quarantines the mount instead), and on failure those images return and the
-blocks it added are dropped. A write keeps the pages it completed before a
-failing page (a short write). When a batch is due (see D10) it commits:
+it. The transaction spans operations (a batch). Each operation or consistent
+step reserves its [worst-case payload](../modules/ext4-storage.md#durable-journal-reservations)
+before staging. Admission accounts for descriptors, the commit record and
+the 40 undo images, checkpointing the preceding batch if necessary. Failure
+within a step restores earlier staged images and drops the blocks it added.
+A write keeps the pages it completed before a failing page (a short write).
+When a batch is due (see D10) it commits:
 
-1. write the journal superblock (`s_start` = this transaction, `s_sequence`),
-   the descriptor(s) and the payload copies; set `needs_recovery` on the home
-   superblock if it is clear; **FLUSH** (ordered data, log, superblocks);
-2. write the commit block (checksum v3 when enabled); **FLUSH**;
-3. write every staged block home; **FLUSH**.
+1. Write newly allocated data home, then write the journal superblock
+   (`s_start` = this transaction, `s_sequence`). Set and flush `needs_recovery`
+   on the home superblock if it is clear. Write the log payloads and
+   descriptors and **FLUSH**.
+2. Write the commit block (checksum v3 when enabled) and **FLUSH**.
+3. Write every staged block home, complete the overwrite pass and **FLUSH**.
 
 Because the checkpoint completes before the next transaction starts, and every
 commit first moves `s_start` to itself, at most the newest committed
@@ -117,30 +119,51 @@ This keeps the old bytes intact until commit. The checkpoint completes before
 another write can reuse the block, so an append at the new end needs no
 extra I/O. A hole at the new end needs no block.
 
+Shrinks and detached-inode cleanup reserve 56 slots initially and up to
+96 on later steps when the ring can hold two such transactions. If the
+right-to-left walk must stop, the first commit records the shorter size
+and a classic orphan link along with the tail and the first frees. Open
+unlinked files already have a link. Subsequent commits update the tree and
+allocation accounting while leaving the orphan reachable. The final step
+removes the link for a named file or retires the inode on last close.
+A captured shrink can suspend between device operations. The mount owns
+the inode number and the frozen transaction until the home flush. A
+helper can then reserve the next step from the committed inode, even if
+the initiating thread is exiting.
+
 ## File data: write-back and ordering
 
 With `page_memory`, each regular file's 4 KiB pages are cached in kernel
 frames charged to the mount (`cache_pages`, 1024 by default). A page is filled
-from disk when it enters the cache; a write allocates the blocks it covers in
-the batch and copies its bytes into the page, marking it dirty. Dirty pages
-go home at every commit: blocks the batch allocated before the log (ordered
-mode), overwrites of blocks committed earlier after the commit block, so a
-crash never pairs new data with metadata older than the write that produced
-it. A 4 KiB page submitted in full before the log stays dirty through the
-commit barrier. The overwrite pass retires it without another write unless
-it was dirtied again. Smaller blocks retain both passes. With nothing
-staged, sync and fsync write pages home directly. Page
-account exhaustion commits and evicts clean pages; a truncation commits before
+from disk when it enters the cache. A failed fill evicts the file's clean
+pages, including the incomplete frame. After an I/O failure, reads return
+EIO even with the default timestamp policy and a responsive device.
+
+A write allocates its blocks in the batch and copies its bytes into the
+page, marking it dirty. Newly allocated blocks go home before the log.
+The checkpoint retains the last group's home bitmap across waits. A fresh
+4 KiB page stays dirty after its ordered write succeeds. After the commit
+barrier and home metadata writes, the overwrite pass retires that page
+without another write. A new dirty mark cancels submission. Smaller blocks retain both
+passes because a page can mix fresh and previously committed blocks.
+[Split checkpoints](../modules/ext4-storage.md#split-checkpoints-on-a-durable-mount)
+can suspend a captured write during either pass. With nothing staged, sync
+and fsync write pages home directly. Page account exhaustion reclaims clean
+metadata first, then file pages. A truncation commits dirty pages before
 it drops pages. Without `page_memory` data is written through; an overwrite of
 a committed block then commits the batch first, for the same guarantee.
 
 Locking (smp-scaling, `docs/modules/locking.md`): every node operation of
 the durable writer, the batch, the undo record, the journal, the page caches
-and their account, runs inside the filesystem's `fs_provider` gate (rank 18,
+and their account, runs inside the filesystem's `fs_provider` gate (rank 19,
 class B, so a holder may wait for the disk). The caches' frames and slab
 entries come from the kernel allocators under their `frame` and `slab` locks
 (class A, taken after the gate). So `concurrent_io()` is true with
 write-back as well, and free file I/O reaches the writer without the BKL.
+The outer `mapped_file` gate (18) covers the transfer between native and
+storage pages. A captured writer updates mapped frames before suspending.
+The [mapping tests](../modules/ext4-storage.md#mapped-file-io) exercise
+the checkpoint and the retry of a joining file operation together.
 The storage housekeeping driver runs in CPU 0's main loop outside the BKL
 (inside it on the `smp_unlocked=n` arm) and enters the gate through
 `commit_due()`. At the committed shutdown boundary CPU 0 stops the hook
@@ -161,22 +184,28 @@ or fsync of any file (the whole batch), on `freeze_clean()`, after
 `batch_operations` mutating operations, on age or on pressure. The age
 check starts a commit once the batch reaches `batch_seconds` on the
 housekeeping clock. Without a housekeeping driver only size, pressure
-and sync commit. A crash loses at most
-the uncommitted batch, and recovery always lands on an operation boundary that
-ended a batch. `batch_operations = 1` restores one transaction per operation.
+and sync commit. A crash can lose the uncommitted batch. Recovery finishes
+an interrupted shrink at its committed target size. `batch_operations = 1`
+commits each mutation before return, including all steps of a large shrink.
 
-`sync` (and `fsync`) writes pages home, commits, writes `s_start = 0` and
-clears `needs_recovery`: the volume is clean for offline checkers until the
-next transaction. `OK_SYS_SYNC_PERSISTENT` (`Ext4Node::sync_persistent`) is
+`sync` (and `fsync`) writes pages home, commits and writes `s_start = 0`.
+It clears `needs_recovery` unless shutdown has already recorded mapped
+data loss. `OK_SYS_SYNC_PERSISTENT` (`Ext4Node::sync_persistent`) is
 that same barrier on a writable durable volume, on any regular file or
 directory node: it returns only after the checked commit, checkpoint, empty
 log and final device FLUSH, so nothing it covers is written after its last
 FLUSH. A read-only durable mount and the non-journalled writer refuse it with
 EOPNOTSUPP without a write (`fs::Node::sync_persistent`: an ordinary sync is
 never turned into persistent-storage admission). `freeze_clean()` does the same once no root reference is
-held and then refuses writes; it is the shutdown seal. Mount replays when `needs_recovery` is set (writable mounts only;
+held and then refuses writes. If shutdown gives up mapped data for lack of
+space or an unsupported write, ext4 flushes `needs_recovery` before the
+pages are dropped. The shutdown seal leaves that flag set
+([mapped file I/O](../modules/ext4-storage.md#mapped-file-io)). Mount replays when `needs_recovery` is set (writable mounts only;
 a read-only mount refuses), wipes a stale log otherwise, then reclaims the
-orphan list, each orphan in its own transaction.
+classic chain and orphan file. Each entry remains discoverable through all
+cleanup commits. Linked regular files retain their prefix through the last
+partial block. Unlinked inodes lose all mappings and their inode allocation.
+An orphan-file slot is cleared and resealed in its victim's final transaction.
 
 Assumption: like Linux ext4, the in-place update of the 1 KiB primary
 superblock (setting/clearing `needs_recovery`) is treated as atomic. Every other
@@ -213,17 +242,33 @@ Kept separate; none of them is physical power loss on hardware.
     older than the last batch that had committed, and pass `e2fsck -fn`. It
     runs batched with write-back, batched written through, and per operation;
     the workload includes syncs, an fsync, an overwrite and a truncate followed
-    by an extension past the partial block. A second batched trace fills a
-    nearly full volume with a stream of appends, an overwrite and a truncate,
+    by an extension past the partial block. The write-back lane also includes
+    a batch closed by a captured write with delayed submissions.
+    A second batched trace fills a nearly full volume with a stream of
+    appends, an overwrite and a truncate,
     exercises ENOSPC, undo and reuse, and checks every surviving image after
     replay against the reference tree and with `e2fsck -fn`. It also syncs
     an unaligned shrink and appends zeros at exactly that end. Even a cut
     between the append commit and overwrite must hide the discarded bytes.
+  - With 52 inode table blocks staged, shrink a 26 MiB file to 100 bytes
+    and a fragmented 16 MiB file to a block boundary on 256-block groups.
+    Delay submissions, finish one shrink through a joining ticket and
+    drain the other on cancellation. Recover every barrier and seeded
+    samples between them, cut recovery
+    again after a commit and check the tree, tail and `e2fsck -fn`. Check
+    last close behind another orphan, mount cleanup, 100 victims in one
+    orphan-file block, a linked orphan-file entry and short-log refusal.
+    Check linked noatime and block-mapped orphans. Shrink 9,000 scattered
+    blocks in at most two commits on the normal ring and repeat on a
+    116-block ring with smaller steps.
   - Two steady batches of 32 aligned 4 KiB appends in one initialized group
     with inline extents each issue 9 reads, 43 writes and 3 flushes. The
     recorder checks each data address and injects an ordered write failure
     in a separate transaction to check quarantine. After sync, 32 one-byte
-    appends within a cached block issue 5 reads, 7 writes and 4 flushes.
+    appends within a cached block issue 4 reads, 7 writes and 4 flushes.
+  - A captured batch of 32 fresh 4 KiB pages has 35 waits and 38 submitted
+    operations. Its trace and image match synchronous execution. A separate
+    one-page batch injects errors at every device operation.
   - ENOSPC inside a batch: the failing write is undone, the batch's earlier
     operations and completed pages stay, freed blocks become reusable after a
     forced commit; `e2fsck -fn` clean afterwards. With one free block, a

@@ -1377,8 +1377,17 @@ Result<Fd> PosixService::finish_truncate(Truncation& pending, usize size)
     {
         return status;
     }
-    if (!opening)
+    return publish_truncate(pending);
+}
+
+Result<Fd> PosixService::publish_truncate(Truncation& pending)
+{
+    if (!pending.slot)
     {
+        if (!pending.node)
+        {
+            return Status::bad_descriptor("lost truncation target");
+        }
         auto status = std::exchange(pending.node, nullptr)->release();
         return status ? Result<Fd>{0} : Result<Fd>{status};
     }
