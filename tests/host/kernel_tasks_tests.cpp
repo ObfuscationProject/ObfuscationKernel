@@ -1519,10 +1519,16 @@ struct WaitModel
     std::array<KernelTask*, client_count> clients{};
     unsigned budget{}, lives{};
     bool function_waits{};
+    // A function waits for an item whose timer will list it on an ordered queue.
+    // Its own item, queued there meanwhile, would come first and wait for the
+    // function: a circle no check at the call can see, so callers avoid it.
+    const Thing* waiting_thing{};
+    const Queue* waiting_queue{};
 
     struct Counts
     {
-        unsigned freed{}, reused{}, moved{}, refused{}, joined_freed{}, stopped_inside{}, flushed_inside{}, stops{};
+        unsigned freed{}, reused{}, moved{}, refused{}, joined_freed{}, stopped_inside{}, flushed_inside{}, stops{},
+            avoided{};
     } counts{};
 
     unsigned pick(unsigned count)
@@ -1552,6 +1558,11 @@ struct WaitModel
     {
         if (queue.work == nullptr)
         {
+            return;
+        }
+        if (&thing == waiting_thing && &queue == waiting_queue)
+        {
+            ++counts.avoided;
             return;
         }
         const u64 delay = pick(3) != 0 ? 0 : 1 + pick(3000);
@@ -1591,7 +1602,19 @@ struct WaitModel
             behind = queue->work->kind == WorkQueueKind::ordered && self != nullptr && listed(*self)
                      && submissions[self->pending].queue == queue;
         }
+        const bool circle =
+            self != nullptr && thing.work.target != nullptr && thing.work.target->kind == WorkQueueKind::ordered;
+        if (circle)
+        {
+            waiting_thing = self;
+            waiting_queue = submissions[thing.pending].queue;
+        }
         auto flushed = tasks.flush_work(thing.work.work);
+        if (circle)
+        {
+            waiting_thing = nullptr;
+            waiting_queue = nullptr;
+        }
         if (!flushed)
         {
             CHECK((refused || behind) && flushed.status().code() == StatusCode::invalid_argument);

@@ -463,8 +463,11 @@ result says whether the item was pending, also when it had to wait as well.
 A function gets `invalid_argument` when it would wait for its own return: a
 cancel or flush of its own item, a flush or destroy of its own queue or of a
 queue that lists its item for the next run, or a flush of an item an ordered
-queue holds behind that one. Two functions that wait for each other are not
-detected. A producer
+queue holds behind that one. Circles that
+close later are not detected: two functions that wait for each other, or a
+function that flushes delayed work whose timer still runs while someone queues
+the function's own item on the same ordered queue, ahead of that work.
+A producer
 whose item is refused sees the same `false` as for a pending item. Delayed
 work needs `cancel_delayed_work_sync`, which covers the timer too.
 
