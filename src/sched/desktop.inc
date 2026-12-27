@@ -92,46 +92,67 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
     return {};
 }
 
-Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output, u32* retained_revision)
+EpollSnapshot::~EpollSnapshot()
 {
+    if (epoll_ == invalid_description)
+    {
+        return;
+    }
+    const auto drop = [&](u16 id)
+    {
+        if (auto status = owner_->release_description(id); !status)
+        {
+            owner_->record_resource_failure(status, -1, id, 0, false);
+        }
+    };
+    for (usize i = 0; i < count_; ++i)
+    {
+        drop(entries_[i].description);
+    }
+    drop(epoll_);
+}
+
+Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& output)
+{
+    if (output.owner_ || shutdown_admission_closed_)
+    {
+        return Status::busy("epoll snapshot unavailable");
+    }
     const OfdGuard table(ofd_table_);
-    const auto* open = open_description(epoll);
-    const auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
+    auto* open = open_description(epoll);
+    auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
     if (!object)
     {
         return Status::invalid_argument("epoll_wait descriptor is not an epoll instance");
     }
-    usize count = 0;
-    for (usize index = 0; index < object->count && count < output.size(); ++index)
+    if (open->references == ~usize{0})
     {
-        if (!object->entries[index].disabled)
-        {
-            output[count++] = object->entries[index];
-        }
+        return Status::overflow("epoll reference limit exceeded");
     }
-    if (retained_revision)
+    output.owner_ = this;
+    output.epoll_ = epoll;
+    output.revision_ = object->snapshot();
+    ++open->references;
+    for (usize index = 0; index < object->count; ++index)
     {
-        if (shutdown_admission_closed_)
+        const auto& entry = object->entries[index];
+        if (entry.disabled)
         {
-            return Status::denied("scheduler shutdown admission is closed");
+            continue;
         }
-        // Pin the snapshot before a close can recycle any description ID.
-        for (usize i = 0; i < count; ++i)
+        auto* target = open_description(entry.description);
+        if (!target || !target->references || target->reservation)
         {
-            auto* target = open_description(output[i].description);
-            if (!target || !target->references || target->references == ~usize{0})
-            {
-                while (i)
-                {
-                    --open_description(output[--i].description)->references;
-                }
-                return Status::bad_descriptor("cannot retain epoll registration");
-            }
-            ++target->references;
+            return Status::bad_descriptor("epoll target retired");
         }
-        *retained_revision = object->snapshot();
+        if (target->references == ~usize{0})
+        {
+            return Status::overflow("epoll target reference limit exceeded");
+        }
+        ++target->references;
+        output.entries_[output.count_++] = entry;
     }
-    return count;
+    return output.count_;
 }
 
 u32 SchedulerState::epoll_revision(u16 epoll) const

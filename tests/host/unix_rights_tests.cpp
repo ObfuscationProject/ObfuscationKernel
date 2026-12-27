@@ -366,6 +366,33 @@ void descriptor_pressure_and_peer_teardown()
     );
 }
 
+void last_external_pin()
+{
+    run_case(
+        [](Fixture& f)
+        {
+            const auto pair = f.pair();
+            const auto pipe = f.posix.pipe(posix::o_NONBLOCK);
+            CHECK(pipe);
+            const auto id = f.id(pair[1]);
+            const std::array rights{pair[1], pipe.value()[1]};
+            CHECK(f.posix.send_unix_rights(pair[0], bytes("x"), rights));
+            auto pin = f.scheduler.pin_descriptor(f.resources(), pair[1], true);
+            CHECK(pin && f.posix.close(pipe.value()[1]) && f.posix.close(pair[1]));
+            CHECK(f.scheduler.collect_unix_rights() && f.scheduler.open_description(id));
+            std::array<std::byte, 1> out{};
+            CHECK(f.posix.read(pipe.value()[0], out).status().code() == StatusCode::would_block);
+            // The queue alone cannot keep its receiver reachable.
+            if (!pin.release_unless_last())
+            {
+                CHECK(pin.reset());
+            }
+            CHECK(!f.scheduler.open_description(id));
+            CHECK(f.posix.read(pipe.value()[0], out).value() == 0);
+        }
+    );
+}
+
 void self_and_cross_socket_cycles()
 {
     run_case(
@@ -577,6 +604,7 @@ int main()
     ordinary_read_and_readv_boundaries();
     pressure_and_failed_retention();
     descriptor_pressure_and_peer_teardown();
+    last_external_pin();
     self_and_cross_socket_cycles();
     process_lifetime_guards();
     partial_send_invalid_admission_and_eof();

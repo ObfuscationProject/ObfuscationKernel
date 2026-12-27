@@ -218,8 +218,7 @@ void cancel_poll(Kernel& kernel, sched::ProcessId pid)
 
 static bool tcp_installed(const sched::ProcessControlBlock& process, const PollWait& wait)
 {
-    const auto* slot = process.fd_table().entry(wait.fds[0].fd);
-    return slot && slot->used && slot->description == wait.descriptions[0] && slot->installation == wait.installation;
+    return process.resources().installed(wait.fds[0].fd, wait.descriptions[0], wait.installation);
 }
 
 // Ownership only, like the pipe and PTY prunes: drops a poll whose owner is
@@ -329,8 +328,8 @@ void add_channel(PollChannels& channels, usize& count, bool& unwatched, sched::T
 // The channels whose wakes cover every readiness source poll_ready consults
 // for the watched descriptors: pipe and UNIX stream buffers (read side,
 // write side, their peers' closes), a UNIX listener's accept queue, PTY
-// endpoints, the console input, UDP sockets (the receive-change pass, which
-// also follows transmit credit), TCP streams (their wait pass), eventfd
+// endpoints, the console input, UDP sockets and shared transmit credit,
+// TCP streams (their wait pass), eventfd
 // counters, timerfd settings (plus the timer's next expiration as a
 // deadline) and an epoll instance with the channels of what it watches.
 // Regular files, memfds and console output are always ready and need none.
@@ -350,10 +349,13 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
     {
         return;
     }
-    const bool output = (requested & (OK_POLLOUT | wait.write_normal)) != 0;
+    // Nested registrations use the epoll mask even under select or MIPS poll.
+    const auto write_normal = depth ? 0x100 : wait.write_normal;
+    const bool output = (requested & (OK_POLLOUT | write_normal)) != 0;
+    const auto read_normal = depth ? 0x40 : wait.read_normal;
     if (description->child_events)
     {
-        if (requested & (OK_POLLIN | wait.read_normal))
+        if (requested & (OK_POLLIN | read_normal))
         {
             add_channel(channels, count, unwatched, Reason::child, child_wait_key(any_exit));
         }
@@ -379,6 +381,10 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
     else if (description->native_udp_handle)
     {
         add_channel(channels, count, unwatched, Reason::udp_receive, udp_poll_channel(description->native_udp_handle));
+        if (output && description->writable)
+        {
+            add_channel(channels, count, unwatched, Reason::udp_receive, udp_credit_channel);
+        }
     }
     else if (description->pty_endpoint)
     {
@@ -406,9 +412,10 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
         else if (handle.kind == sched::DesktopKind::epoll && depth < sched::max_epoll_nesting)
         {
             add_channel(channels, count, unwatched, Reason::device_read, sched::epoll_wait_key(handle));
-            std::array<sched::EpollEntry, sched::max_epoll_entries> entries{};
+            sched::EpollSnapshot entries{};
             if (auto listed = scheduler.epoll_registrations(id, entries); listed)
             {
+                scan.remember(id, entries.revision());
                 for (usize i = 0; i < listed.value(); ++i)
                 {
                     description_channels(
@@ -420,6 +427,10 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
                         depth + 1
                     );
                 }
+            }
+            else
+            {
+                unwatched = true;
             }
         }
         else
@@ -502,14 +513,6 @@ usize poll_channels(Kernel& kernel, const PollWait& wait, ChannelScan& scan)
         if (wait.fds[i].fd < 0 || id == sched::invalid_description)
         {
             continue;
-        }
-        if (!wait.epoll)
-        {
-            const auto* open = scheduler.open_description(id);
-            if (open && open->desktop.kind == sched::DesktopKind::epoll)
-            {
-                scan.remember(id, scheduler.epoll_revision(id));
-            }
         }
         description_channels(kernel, wait, id, static_cast<u16>(wait.fds[i].events), scan, wait.nesting);
     }
@@ -707,30 +710,24 @@ namespace
 {
 Status load_epoll(Kernel& kernel, PollWait& wait)
 {
-    std::array<sched::EpollEntry, sched::max_epoll_entries> entries{};
-    auto listed = kernel.scheduler().epoll_registrations(
-        wait.epoll_description,
-        entries,
-        wait.nesting ? nullptr : &wait.epoll_revision
-    );
+    sched::EpollSnapshot entries{};
+    auto listed = kernel.scheduler().epoll_registrations(wait.epoll_description, entries);
     if (!listed)
     {
         return listed.status();
     }
-    if (!wait.nesting)
-    {
-        release_poll_targets(kernel, wait);
-    }
+    release_poll_targets(kernel, wait);
     wait.count = listed.value();
+    wait.epoll_revision = entries.revision();
     for (usize i = 0; i < wait.count; ++i)
     {
         const auto& entry = entries[i];
         wait.fds[i] = {entry.fd, static_cast<i16>(entry.events & 0x3c7u), 0};
-        wait.descriptions[i] = entry.description;
         wait.reports.epoll_data[i] = entry.data;
         wait.reports.epoll_events[i] = entry.events;
         wait.reports.epoll_edge[i] = entry.edge;
     }
+    entries.transfer_targets(wait.descriptions);
     return {};
 }
 
@@ -805,8 +802,7 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
         {
             return usize{t.write_shutdown || ready.value().writable_bytes != 0};
         }
-        // PEEK leaves the prefix queued. Only new bytes can advance WAITALL.
-        return usize{t.eof || t.receive_buffered > (io.peek ? io.done : 0)};
+        return usize{t.eof || io.peek_displaced(t.receive_consumed) || t.receive_buffered > (io.peek ? io.done : 0)};
     }
     if (wait.tcp_endpoint.generation)
     {
@@ -1119,6 +1115,7 @@ u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id, bool& timer)
         return 0;
     }
     auto ready = poll_ready(kernel, inner);
+    release_poll_targets(kernel, inner);
     outer.watch_timer(inner.timer_deadline);
     timer = inner.ready_source == sched::WakeSource::timer;
     return ready && ready.value() ? static_cast<u16>(OK_POLLIN) : u16{0};
@@ -1820,7 +1817,8 @@ static i64 begin_readiness_wait(
     bool& complete,
     const SelectSets* sets = nullptr,
     net::tcp::Handle connect = {},
-    const TcpTransfer* transfer = nullptr
+    const TcpTransfer* transfer = nullptr,
+    const TcpOriginalDescription* original = nullptr
 )
 {
     auto* process = kernel.scheduler().find(pid);
@@ -1861,13 +1859,13 @@ static i64 begin_readiness_wait(
     }
     // Child, console and display checks need the kernel lock. An epoll
     // set can acquire any of them after this scan. Retry before pinning.
-    if (smp::in_kernel_free())
+    if (!original && smp::in_kernel_free())
     {
         for (const auto& descriptor : request.descriptors)
         {
-            if (const auto* slot = process->fd_table().entry(descriptor.fd); slot && slot->used)
+            if (auto pin = kernel.scheduler().pin_descriptor(process->resources(), descriptor.fd, true); pin)
             {
-                if (const auto* open = kernel.scheduler().open_description(slot->description);
+                if (const auto* open = pin.get();
                     open
                     && (open->child_events || open->console || open->input_console
                         || open->desktop.kind == sched::DesktopKind::epoll
@@ -1963,23 +1961,19 @@ static i64 begin_readiness_wait(
     for (usize i = 0; i < request.descriptors.size(); ++i)
     {
         wait->fds[i] = request.descriptors[i];
-        u16 description = sched::invalid_description;
-        if (const auto* slot = process->fd_table().entry(wait->fds[i].fd); slot && slot->used)
+        auto pin = kernel.scheduler().pin_descriptor(
+            process->resources(),
+            wait->fds[i].fd,
+            true,
+            {},
+            connect.generation ? &wait->installation : nullptr
+        );
+        // A close and reinstall may have preserved both the fd and the stream.
+        if (original && (!pin || !original->matches(pid, wait->fds[i].fd)))
         {
-            description = slot->description;
-            if (connect.generation)
-            {
-                wait->installation = slot->installation;
-            }
+            return done(-9);
         }
-        if (description != sched::invalid_description)
-        {
-            if (auto status = kernel.scheduler().retain_description(description); !status)
-            {
-                return done(error(status));
-            }
-            wait->descriptions[i] = description;
-        }
+        wait->descriptions[i] = pin.take_reference();
     }
     // A data or accept attempt already tested the stream under the same gate.
     auto ready = transfer ? Result<usize>{usize{0}} : poll_ready(kernel, *wait);
@@ -2076,6 +2070,7 @@ Status runtime_detail::begin_tcp_wait(
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
     i32 fd,
+    const TcpOriginalDescription& original,
     net::tcp::Handle endpoint,
     u64 timeout,
     const TcpTransfer* transfer
@@ -2088,7 +2083,8 @@ Status runtime_detail::begin_tcp_wait(
     request.timed = timeout != 0;
     request.timeout = {static_cast<i64>(timeout / 1000000), static_cast<i64>((timeout % 1000000) * 1000)};
     bool complete = true;
-    const auto result = begin_readiness_wait(kernel, process.pid(), request, complete, nullptr, endpoint, transfer);
+    const auto result =
+        begin_readiness_wait(kernel, process.pid(), request, complete, nullptr, endpoint, transfer, &original);
     if (!complete)
     {
         return {};
@@ -2151,8 +2147,7 @@ i64 begin_select(Kernel& kernel, sched::ProcessId pid, const SelectRequest& requ
         {
             continue;
         }
-        const auto* slot = process->fd_table().entry(static_cast<i32>(fd));
-        if (!slot || !slot->used)
+        if (!kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(fd), true))
         {
             return finish(-9);
         }
@@ -2209,7 +2204,7 @@ std::optional<i64> resume_poll(
     if (wait.tcp_endpoint.generation)
     {
         const SignalHold signals;
-        const net::ServiceScope net;
+        const net::ServiceScope net{net::ServiceScope::Access::update};
         auto finish = [&](i64 result) -> std::optional<i64>
         {
             if (result < 0 && wait.transfer.done)
@@ -2435,7 +2430,8 @@ bool poll_wake_owed(Kernel& kernel, const PollWait& wait)
         if (channel.reason == Reason::udp_receive)
         {
             const net::ServiceScope net;
-            if (kernel.native_udp().changed_slot(static_cast<usize>(channel.key)) || udp_executor_wake_owed(kernel))
+            if (kernel.native_udp().changed_slot(static_cast<usize>(channel.key))
+                || udp_executor_wake_owed(kernel, channel.key == udp_credit_channel))
             {
                 return true;
             }

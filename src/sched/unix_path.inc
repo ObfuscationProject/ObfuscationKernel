@@ -121,6 +121,7 @@ usize SchedulerState::unix_endpoint_count() const
 
 Status SchedulerState::shutdown_endpoint_status() const
 {
+    const OfdGuard table(ofd_table_);
     if (!resource_drain_report_.first_failure)
     {
         return resource_drain_report_.first_failure;

@@ -222,10 +222,7 @@ namespace ok::detail
             static_cast<void>(ok::ok_debug_shell_tick());
             did_work = true;
         }
-        // With nothing runnable and no event left to serve, wait for a tick or
-        // a device line instead of spinning; profiles without a controller
-        // driver, or whose native runtime did not start the service, keep
-        // polling.
+        // A deadline or device line ends the wait. Without a controller we poll.
         if (did_work)
         {
             ok::smp::bkl_mark_work();
@@ -238,8 +235,10 @@ namespace ok::detail
             ok::sched::idle_window.begin();
             const auto scheduler = native_userland_started ? ok::ok_userland_deadline() : ~ok::u64{0};
             const auto module = ok::sched::kernel_timer_deadline();
-            const auto target = scheduler < module ? scheduler : module;
-            if ((!native_userland_started || ok::ok_userland_idle()) && !ok::sched::kernel_tasks_pending()
+            const auto timers = scheduler < module ? scheduler : module;
+            const auto network = ok::ok_network_deadline();
+            const auto target = timers < network ? timers : network;
+            if (target && (!native_userland_started || ok::ok_userland_idle()) && !ok::sched::kernel_tasks_pending()
                 && !ok::interrupt::events_posted() && !ok::smp::hotplug::pending() && ok::sched::idle_window.valid())
             {
                 waited = ok::interrupt::idle_until_interrupt(target);

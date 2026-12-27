@@ -1688,10 +1688,55 @@ public:
         return true;
     }
 
+    // Only the frozen trap can carry unclaimed copy authority across a pick.
+    [[nodiscard]] bool resume_deferred_socket(
+        const sched::ProcessControlBlock& process,
+        const sched::ThreadControlBlock& thread
+    )
+    {
+        auto* record = owned(thread);
+        if (!thread.syscall_deferred || !thread.syscall_pending || !thread.native_active || !record || !record->live
+            || record->bound || !record->scheduler
+            || (record->kind != Kind::tcp_immediate && record->kind != Kind::linux_udp_immediate))
+        {
+            return false;
+        }
+        const bool tcp = record->kind == Kind::tcp_immediate;
+        const auto personality =
+            tcp && !record->tcp_linux ? sched::UserPersonality::native : sched::UserPersonality::linux;
+        const auto& identity = record->identity;
+        auto& scheduler = *record->scheduler;
+        const auto epoch = pool_->inactive_epoch(identity.lease, {identity.pid, identity.tid});
+        if (!identity.image || !identity.capture || !identity.epoch || !epoch || epoch.value() != identity.epoch
+            || scheduler.find(identity.pid) != &process || scheduler.find_thread(identity.pid, identity.tid) != &thread
+            || scheduler.current_thread() != &thread || scheduler.current_pid() != identity.pid || process.departed()
+            || process.resources().personality != personality
+            || !same_space(process.resources().native_space, identity.space)
+            || !same_frame(thread.native_frame, record->frame))
+        {
+            return false;
+        }
+        const auto wait = scheduler.wait_snapshot(process, thread);
+        if (wait.state != sched::ProcessState::running || wait.active
+            || wait.ticket != (tcp ? record->tcp_wait : record->linux_udp_wait))
+        {
+            return false;
+        }
+        auto& dispatch = tcp ? record->tcp_dispatch : record->linux_udp_dispatch;
+        dispatch = thread.dispatch_count;
+        return true;
+    }
+
     [[nodiscard]] bool has_tcp_immediate(const sched::ThreadControlBlock& thread) const
     {
         const auto* record = owned(thread);
         return record && record->live && !record->bound && record->kind == Kind::tcp_immediate;
+    }
+
+    [[nodiscard]] bool has_linux_udp_immediate(const sched::ThreadControlBlock& thread) const
+    {
+        const auto* record = owned(thread);
+        return record && record->live && !record->bound && record->kind == Kind::linux_udp_immediate;
     }
 
     [[nodiscard]] Result<LinuxUdpImmediateCapture> linux_udp_immediate_capture(
@@ -2490,9 +2535,8 @@ private:
 
     [[nodiscard]] static bool pure_linux_udp(const sched::OpenFileDescription* description, u32 endpoint)
     {
-        return description && description->references && description->readable && endpoint
-               && description->native_udp_handle == endpoint && !description->native_tcp_handle
-               && !description->native_shared_file && !description->unix_endpoint
+        return description && description->readable && endpoint && description->native_udp_handle == endpoint
+               && !description->native_tcp_handle && !description->native_shared_file && !description->unix_endpoint
                && description->unix_write_pipe == sched::invalid_description && !description->node
                && description->pipe == sched::invalid_description && !description->console
                && !description->input_console;
@@ -2522,7 +2566,7 @@ private:
             || !same_space(process->resources().native_space, identity.space)
             || !same_frame(thread->native_frame, record.frame)
             || !pure_linux_udp(
-                record.scheduler->open_description(record.linux_udp_receive_binding.description),
+                record.scheduler->referenced_description(record.linux_udp_receive_binding.description),
                 record.linux_udp_receive_binding.endpoint
             ))
         {
@@ -2709,9 +2753,9 @@ private:
         NativeUdpWaitState state
     )
     {
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
-        if (!description || !description->references || !description->readable
-            || description->native_udp_handle != binding.endpoint)
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
+        if (!description || !description->readable || description->native_udp_handle != binding.endpoint)
         {
             return false;
         }
@@ -2754,7 +2798,8 @@ private:
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
         if (!thread || !thread->syscall_pending || !description || !description->readable
             || description->pipe != binding.pipe)
         {
@@ -2775,7 +2820,8 @@ private:
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
         if (!thread || !thread->syscall_pending || !description || !description->writable
             || (description->unix_write_pipe != sched::invalid_description ? description->unix_write_pipe
                                                                            : description->pipe)
@@ -2846,9 +2892,9 @@ private:
         constexpr bool writing = std::same_as<Binding, PtyWriteBinding>;
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
-        if (!thread || !thread->syscall_pending || !description || !description->references
-            || description->pty_endpoint != binding.endpoint
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
+        if (!thread || !thread->syscall_pending || !description || description->pty_endpoint != binding.endpoint
             || !(writing ? description->writable : description->readable))
         {
             return false;

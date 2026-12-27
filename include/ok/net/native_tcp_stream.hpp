@@ -123,12 +123,7 @@ public:
 
     [[nodiscard]] usize pending_closes() const
     {
-        usize count{};
-        for (const auto& entry : streams_)
-        {
-            count += entry.closing;
-        }
-        return count;
+        return closing_;
     }
 
     [[nodiscard]] bool valid(TcpStreamHandle handle) const
@@ -224,11 +219,16 @@ public:
         // endpoint release into this private record, which cannot be reused.
         entry->used = false;
         entry->closing = true;
+        ++closing_;
         return drain(*entry);
     }
 
     Status drain_closes()
     {
+        if (!closing_)
+        {
+            return {};
+        }
         Status first{};
         for (auto& entry : streams_)
         {
@@ -671,6 +671,7 @@ private:
                 return status.code() == StatusCode::busy ? Status::success() : status;
             }
         }
+        --closing_;
         const auto generation = entry.generation;
         entry = {};
         entry.generation = generation;
@@ -750,6 +751,7 @@ private:
     Table table_;
     const u64 identity_;
     const TcpStreamCapacity capacity_;
+    usize closing_{};
     std::array<Stream, stream_capacity> streams_{};
     u64 accept_operation_serial_{};
     TcpWaitObserver observer_{};

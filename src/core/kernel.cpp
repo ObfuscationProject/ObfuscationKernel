@@ -761,12 +761,15 @@ bool Kernel::flush_transmit_backlog_locked()
     {
         return transmit_backlog_.empty();
     }
-    return transmit_backlog_.flush([&](std::span<const std::byte> frame)
-                                   { return owner->network_try_transmit(*this, frame); });
+    return transmit_backlog_.flush(
+        [&](std::span<const std::byte> frame)
+        { return native_ethernet_executor_.datagram_submission(owner->network_try_transmit(*this, frame)); }
+    );
 }
 
 Status Kernel::transmit_datagram(std::span<const std::byte> frame)
 {
+    const net::ServiceScope net_service{net::ServiceScope::Access::update};
     auto* owner = extension();
     if (!owner)
     {
@@ -776,10 +779,25 @@ Status Kernel::transmit_datagram(std::span<const std::byte> frame)
         // Try-transmit under net_stack: the NIC's ring takes the frame now or
         // it waits in the backlog, behind any older one (spec 4.13).
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+        const bool full = transmit_backlog_.full();
         const auto offered = transmit_backlog_.offer(
             frame,
-            [&](std::span<const std::byte> bytes) { return owner->network_try_transmit(*this, bytes); }
+            [&](std::span<const std::byte> bytes)
+            { return native_ethernet_executor_.datagram_submission(owner->network_try_transmit(*this, bytes)); }
         );
+        // Record exhaustion even if the queue drains before the next poll.
+        if (full != transmit_backlog_.full() && native_udp_executor_.state().active)
+        {
+            const auto state = native_ethernet_executor_.state();
+            static_cast<void>(native_udp_executor_.observe_shared_link(
+                state.credit,
+                state.controls,
+                state.dropped_control,
+                state.credit_returns,
+                {},
+                !transmit_backlog_.full()
+            ));
+        }
         // Sent, refused by the NIC for good, or the backlog full: nothing waits.
         if (!offered || !transmit_backlog_.size())
         {
@@ -789,6 +807,55 @@ Status Kernel::transmit_datagram(std::span<const std::byte> frame)
     // The poller offers the backlog again on its next pass.
     interrupt::post_event(interrupt::EventSource::network);
     return {};
+}
+
+// Read inside CPU 0's idle window, after socket calls and the last link pass.
+u64 Kernel::network_deadline()
+{
+    const net::ServiceScope net_service;
+    const auto link = native_ethernet_executor_.state();
+    if (shutdown_admission_closed_ || link.retired || !native_udp_executor_.status())
+    {
+        return ~u64{0};
+    }
+    if (native_tcp_.pending_closes() || link.receive_backlog)
+    {
+        return 0;
+    }
+    const auto now = native_tcp_.now();
+    const bool attached = native_udp_.configured();
+    // A driven ring publishes credit by IRQ. An undriven link must poll RX.
+    const auto output_after = attached && !link.credit ? ~u64{0} : u64{0};
+    u64 next = native_tcp_.endpoints().next_deadline(output_after);
+    const auto take = [&](u64 due)
+    {
+        if (due < next)
+        {
+            next = due;
+        }
+    };
+    if (attached)
+    {
+        if (!native_udp_executor_.activated())
+        {
+            return 0;
+        }
+        if (!interrupt::event_driven(interrupt::EventSource::network))
+        {
+            take(now + 10);
+        }
+        if (network_interface_.control_pending())
+        {
+            take(output_after);
+        }
+        if (auto due = network_interface_.next_deadline())
+        {
+            take(*due);
+        }
+        take(network_probe_.next_deadline());
+    }
+    constexpr u64 ns_per_ms = 1'000'000;
+    return next > ~u64{0} / ns_per_ms ? ~u64{0} : next * ns_per_ms;
 }
 
 Status Kernel::poll_network()
@@ -856,7 +923,7 @@ Status Kernel::poll_network()
         }
     }
     u64 now = native_tcp_.now();
-    if (native_tcp_clock_generation_)
+    if (native_tcp_clock_generation_ || native_udp_.configured())
     {
         auto sampled = native_tcp_now();
         if (!sampled)
@@ -910,6 +977,10 @@ Status Kernel::poll_network()
         {
             return status;
         }
+        if (auto status = native_tcp_.endpoints().tick(now); !status)
+        {
+            return status;
+        }
         if (auto status = native_tcp_.endpoints().loopback(now, iss); !status)
         {
             return status;
@@ -917,28 +988,29 @@ Status Kernel::poll_network()
         return native_tcp_waits_.poll();
     }
 
-    // Once the NIC driver bound its line, its interrupt posts the network
-    // source and only those passes touch the TX ledger and RX queue; a pass
-    // that stopped at its receive budget posts it again.
+    // Acquire initial credit even if the driver bound its line before activation.
+    // A driven ring then needs a post, including a repost after a full RX batch.
     using interrupt::EventSource;
     const net::LinkPass pass{
-        interrupt::take_event(EventSource::network),
+        interrupt::take_event(EventSource::network) || !observer.active,
         interrupt::event_wake_source(EventSource::network)
     };
     const auto result =
         native_ethernet_executor_.poll(native_tcp_, native_udp_, native_tcp_waits_, transport, iss, now, pass);
-    const auto state = native_ethernet_executor_.state();
-    if (state.receive_backlog)
+    if (native_ethernet_executor_.state().receive_backlog)
     {
         interrupt::post_event(EventSource::network);
     }
+    bool backlog_space;
     {
         // The pass reaped finished transmits: the backlog gets the freed
         // ring slots now. Frames the ring still refuses wait for the next
-        // pass (a transmit completion or the idle tick), not a busy loop.
+        // pass after a transmit completion or a polled link deadline.
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
         static_cast<void>(flush_transmit_backlog_locked());
+        backlog_space = !transmit_backlog_.full();
     }
+    const auto state = native_ethernet_executor_.state();
     if (network_probe_.armed() && !state.retired)
     {
         network_probe_.step(
@@ -962,7 +1034,9 @@ Status Kernel::poll_network()
         state.credit,
         state.controls,
         state.dropped_control,
-        state.retired ? Status{state.cause, "common Ethernet link is retired"} : Status{}
+        state.credit_returns,
+        state.retired ? Status{state.cause, "common Ethernet link is retired"} : Status{},
+        backlog_space
     );
     if (!observed)
     {
@@ -994,7 +1068,8 @@ Status Kernel::retire_native_link(Status cause)
     const auto retired = existing.retired ? Status::io_error("TCP Ethernet executor is retired")
                                           : native_ethernet_executor_.retire(native_tcp_, native_tcp_waits_, cause);
     const auto state = native_ethernet_executor_.state();
-    const auto observed = native_udp_executor_.observe_shared_link(0, 0, state.dropped_control, cause);
+    const auto observed =
+        native_udp_executor_.observe_shared_link(0, 0, state.dropped_control, state.credit_returns, cause);
     return !observed ? observed : retired;
 }
 

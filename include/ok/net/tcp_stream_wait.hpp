@@ -2,7 +2,6 @@
 #include <ok/net/native_tcp_stream.hpp>
 #include <ok/net/service_gate.hpp>
 #include <ok/sched/scheduler.hpp>
-#include <ok/sched/wait_queue.hpp>
 
 namespace ok::net
 {
@@ -80,7 +79,10 @@ public:
         {
             return Status::not_found("TCP stream has no endpoint to watch");
         }
-        auto status = queue(*snapshot.value().endpoint).enlist(registration);
+        const auto ticket = registration.ticket();
+        auto status =
+            queue(*snapshot.value().endpoint)
+                .enlist(scheduler_, ticket, ticket.index == sched::invalid_thread_index ? &registration : nullptr);
         return status || status.code() == StatusCode::already_exists ? Status{} : status;
     }
 
@@ -120,12 +122,7 @@ public:
 
     [[nodiscard]] usize records() const
     {
-        usize count{};
-        for (const auto& record : waits_)
-        {
-            count += record.used;
-        }
-        return count;
+        return records_;
     }
 
     Result<sched::WaitTicket> arm(u64 pid, i32 fd, u8 interests, std::optional<u64> deadline = {})
@@ -168,9 +165,13 @@ public:
         {
             return Status::no_memory("TCP wait record pool is full");
         }
-        const auto* slot = process->fd_table().entry(fd);
-        const auto* open = slot && slot->used ? scheduler_.open_description(slot->description) : nullptr;
-        if (!open || !open->references || !open->native_tcp_handle)
+        if (scheduler_.shutdown_admission_closed())
+        {
+            return Status::denied("scheduler shutdown admission is closed");
+        }
+        auto pin = scheduler_.pin_descriptor(process->resources(), fd, true);
+        const auto* open = pin.get();
+        if (!open || !open->native_tcp_handle)
         {
             return Status::bad_descriptor("TCP wait descriptor is unavailable");
         }
@@ -191,18 +192,15 @@ public:
         {
             return Status::would_block("TCP wait condition is already ready");
         }
-        const auto id = slot->description;
         const auto stream = open->native_tcp_handle;
-        if (auto status = scheduler_.retain_description(id); !status)
-        {
-            return status;
-        }
+        const auto id = pin.take_reference();
         auto ticket = scheduler_.register_current_wait(sched::ThreadWaitReason::tcp_stream, stream.generation);
         if (!ticket)
         {
             remember(scheduler_.release_description(id));
             return ticket.status();
         }
+        ++records_;
         *record = {
             true,
             true,
@@ -225,7 +223,7 @@ public:
         else
         {
             // Without a queue slot the waiter is re-evaluated on every pass.
-            record->queued = bool(queue(record->endpoint).enlist(thread->wait_registration));
+            record->queued = bool(queue(record->endpoint).enlist(scheduler_, record->ticket));
             add(record->queued ? stats_.queued : stats_.unqueued);
             // The link pass owns completion and checks readiness before timeout.
             constexpr u64 ns_per_ms = 1'000'000;
@@ -266,6 +264,7 @@ public:
         }
         const auto detached = *record;
         *record = {};
+        --records_;
         return detached.held ? remember(scheduler_.release_description(detached.description)) : Status::success();
     }
 
@@ -301,6 +300,7 @@ public:
             {
                 scheduler_.wake_waiters(sched::ThreadWaitReason::tcp_stream, poll_channel_key(handle), source);
                 queue(handle).notify(
+                    scheduler_,
                     [&](sched::WaitTicket ticket)
                     {
                         auto* record = find(ticket);
@@ -326,23 +326,18 @@ public:
         {
             return status;
         }
+        if (!records_)
+        {
+            return status_;
+        }
         for (auto& record : waits_)
         {
             if (record.used && record.completion == sched::WaitCompletion::none)
             {
-                auto* thread = scheduler_.find_thread(record.ticket.owner, record.ticket.thread);
-                if (!thread || thread->wait_registration.ticket() != record.ticket)
+                if (!scheduler_.wait_pending(record.ticket))
                 {
-                    complete(record, sched::WaitCompletion::cancelled);
-                    continue;
-                }
-                if (!thread->wait_registration.active())
-                {
-                    auto completion = thread->wait_registration.completion();
-                    complete(
-                        record,
-                        completion == sched::WaitCompletion::none ? sched::WaitCompletion::cancelled : completion
-                    );
+                    // Observe the winner without another lookup of a reusable thread slot.
+                    complete(record, sched::WaitCompletion::none);
                     continue;
                 }
                 const auto* open = scheduler_.open_description(record.description);
@@ -448,7 +443,66 @@ private:
         }
     }
 
-    sched::WaitQueue<2>& queue(tcp::Handle handle)
+    // Only standalone watchers are serialized solely by the service gate.
+    struct Queue
+    {
+        struct Entry
+        {
+            sched::WaitTicket ticket{};
+            sched::WaitRegistration* standalone{};
+
+            bool live(sched::SchedulerState& scheduler) const
+            {
+                return standalone ? standalone->pending(ticket) : scheduler.wait_pending(ticket);
+            }
+        };
+
+        std::array<Entry, 2> entries{};
+
+        Status enlist(
+            sched::SchedulerState& scheduler,
+            sched::WaitTicket ticket,
+            sched::WaitRegistration* standalone = nullptr
+        )
+        {
+            const Entry candidate{ticket, standalone};
+            if (!candidate.live(scheduler))
+            {
+                return Status::invalid_argument("TCP wait is not armed");
+            }
+            Entry* available = nullptr;
+            for (auto& entry : entries)
+            {
+                if (entry.ticket == ticket && entry.standalone == standalone)
+                {
+                    return Status::already_exists("TCP wait already queued");
+                }
+                if (!available && (!entry.ticket.generation || !entry.live(scheduler)))
+                {
+                    available = &entry;
+                }
+            }
+            if (!available)
+            {
+                return Status::overflow("TCP wait queue full");
+            }
+            *available = candidate;
+            return {};
+        }
+
+        void notify(sched::SchedulerState& scheduler, auto&& visit)
+        {
+            for (auto& entry : entries)
+            {
+                if (entry.ticket.generation && (!entry.live(scheduler) || visit(entry.ticket)))
+                {
+                    entry = {};
+                }
+            }
+        }
+    };
+
+    Queue& queue(tcp::Handle handle)
     {
         const usize index =
             handle.kind == tcp::HandleKind::connection ? handle.slot : Table::connection_slots + handle.slot;
@@ -492,21 +546,16 @@ private:
     {
         if (record.completion == sched::WaitCompletion::none)
         {
-            auto* thread = scheduler_.find_thread(record.ticket.owner, record.ticket.thread);
-            if (completion == sched::WaitCompletion::interrupted)
+            auto winner = completion;
+            const auto claim = scheduler_.claim_wait(record.ticket, winner, source);
+            if (claim == sched::SchedulerState::WaitClaim::stale)
             {
-                if (scheduler_.signal_wait(record.ticket, completion, &completion)
-                    == sched::SchedulerState::WaitClaim::stale)
-                {
-                    remember(Status::fault("TCP interruption lost its exact scheduler ticket"));
-                }
+                completion = sched::WaitCompletion::cancelled;
             }
-            else if (thread && thread->wait_registration.pending(record.ticket))
+            else if (completion != sched::WaitCompletion::cancelled)
             {
-                if (!scheduler_.complete_wait(record.ticket, completion, source))
-                {
-                    remember(Status::fault("TCP waiter lost its exact scheduler ticket"));
-                }
+                // Close and exec discard the result even if readiness won.
+                completion = winner;
             }
         }
         record.completion = completion;
@@ -533,8 +582,9 @@ private:
 
     sched::SchedulerState& scheduler_;
     NativeTcpStreamService& service_;
+    usize records_{};
     std::array<Record, capacity> waits_{};
-    std::array<sched::WaitQueue<2>, queue_count> queues_{};
+    std::array<Queue, queue_count> queues_{};
     TcpWaitStats stats_{};
     Status status_{};
     bool bound_{true};

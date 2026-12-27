@@ -55,8 +55,9 @@ also honours the receive timeout.
   and permanent neighbour, and IPv6 autoconfiguration. The shared Ethernet
   executor passes every received frame to the interface, delivers IPv4 and
   IPv6 TCP and UDP packets to their services, and transmits control frames, released
-  packets and TCP segments in that order within its credit. A held or
-  unroutable TCP segment counts as sent; retransmission recovers it. UDP and
+  packets and TCP segments in that order within its credit. Neighbour
+  retention counts as submission. A definite local routing failure has
+  its own bounded retries and consumes no TCP sequence space. UDP and
   TCP bind/connect ask the interface for local addresses and routes, so any
   routable IPv4 peer is admitted, not only the static one.
 - Without an attached interface `NativeUdpService` keeps the static peer
@@ -65,11 +66,15 @@ also honours the receive timeout.
   bounded by the peer window and the congestion window of its static
   `Congestion` policy (`tcp_congestion.hpp`; the `CongestionControl` concept
   and `NewReno`: RFC 5681 initial window, slow start by at most one segment
-  per ACK, congestion avoidance, RFC 6582 fast recovery). The send ring keeps
-  every byte until it is acknowledged. One retransmission timer covers
-  SND.UNA to SND.MAX; a timeout resends the first segment, backs the RTO off,
-  collapses the window to one segment and resends the rest from SND.UNA as
-  the window reopens (no RTT samples from resent data, Karn). The third
+  per ACK, congestion avoidance, RFC 6582 fast recovery). Congestion control
+  and packet selection use the smallest of the local MSS, peer MSS and
+  learned path limit. Before data transmission a change recomputes the
+  initial window. A later decrease scales down the byte window without
+  restarting slow start. The send ring keeps every byte until acknowledged.
+  One retransmission timer covers SND.UNA to SND.MAX. A timeout resends
+  the first segment, backs the RTO off and collapses the window to one
+  segment. The rest follows as the window reopens (no RTT samples from
+  resent data, Karn). The third
   duplicate ACK retransmits the first segment and enters recovery; partial
   ACKs retransmit the next hole. Segments beyond RCV.NXT are kept in the
   receive ring (four ranges) and joined when the gap fills, including a kept
@@ -144,9 +149,10 @@ also honours the receive timeout.
     [SND.UNA, SND.MAX). A hard error ends a handshake with that failure. A
     soft error, or a hard error on an established connection, is remembered
     and named if the connection later times out, and acknowledged progress
-    forgets it. Fragmentation needed and packet too big lower the MSS and
-    resend from SND.UNA. The MTU is floored at 576 for IPv4 and 1280 for
-    IPv6. The path limit is kept apart from the peer's MSS option, so a
+    forgets it. Fragmentation needed and packet too big lower the path
+    limit and trigger a resend from SND.UNA if the send MSS falls.
+    The MTU is floored at 576 for IPv4 and 1280 for IPv6.
+    The path limit is kept apart from the peer's MSS option, so a
     report during the handshake survives the SYN-ACK. Failures map to
     ECONNREFUSED, EHOSTUNREACH, ENETUNREACH, EACCES and EPROTO, with per-profile
     numbers in `linux_tcp_data.hpp`.
@@ -263,7 +269,10 @@ also honours the receive timeout.
   128 streams, 128 connections and 16 listeners. Every connection charges
   the kernel allocator on demand for its control block and two 16 KiB
   buffers. The charge rounds up to whole pages and lasts through closing
-  until reclamation. TCP advertises MSS 1460 for IPv4 and 1440 for IPv6.
+  until reclamation. TCP advertises at most 1460 bytes for IPv4 and 1440
+  for IPv6. Both open paths use the interface MTU minus fixed IP and TCP
+  headers. IPv6 router MTU changes apply to live connections. IPv4
+  loopback is independent of Ethernet.
   The 64 descriptors per process include the listener, standard
   descriptors and other files.
 - The TCP table, service and wait layouts, UDP socket state
@@ -472,9 +481,10 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
 
 ## Not yet
 
-- TCP: no window scaling, timestamps, SACK or delayed ACKs. Path MTU
-  discovery only lowers the MSS on an ICMP report (segments carry DF); the
-  MSS is never raised again and there is no black-hole detection.
+- TCP has no window scaling, timestamps or SACK. Delayed ACKs and
+  receive-window reopening use the current local MSS. Path MTU discovery
+  only lowers the send limit on an ICMP report (segments carry DF).
+  The learned path limit is never raised and there is no black-hole detection.
 
 - An ICMP error is not checked against the packet's original destination
   beyond the quoted endpoints. There is no `IP_RECVERR` error queue.
@@ -511,6 +521,11 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   endpoint and stream suites (`tests/host/tcp_streams_xmake.lua`) pass; the
   out-of-order case of `tcp_transport_tests` now expects the kept segment to
   join.
+- The hosted `tcp_duplex_tests` model runs for 20 seconds by default.
+  Pass the reported seed as its only argument to replay a single run.
+  Both peers send through loss, duplication, reordering, receiver stalls
+  and route outages. It checks byte delivery, retry reasons and progress
+  after the faults stop, and bounds consecutive empty ACKs.
 - Sockets (scope=model, hosted): `linux_udp_address_tests` (sockaddr_in6
   vectors and name records on all ten profiles), `linux_udp_receive_order_tests`
   and `linux_udp_operation_body_tests` (family rules, lengths, truncation and

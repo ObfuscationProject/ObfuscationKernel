@@ -381,7 +381,9 @@ void ipv6_sources()
     ReceiveScratch scratch{};
     CHECK(service.attach_interface(nic));
     CHECK(service.configure(udp_link));
-    CHECK(nic.tick(0) && nic.tick(1000));
+    CHECK(nic.tick(0) && nic.control());
+    nic.pop_control();
+    CHECK(nic.tick(1000));
     while (nic.control())
     {
         nic.pop_control();

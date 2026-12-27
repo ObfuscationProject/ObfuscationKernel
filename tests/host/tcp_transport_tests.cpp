@@ -399,7 +399,7 @@ void active_close_and_time_wait()
     std::array<std::byte, 2> buf{};
     auto n = c.read(buf);
     check(bool(n) && n.value() == 1 && buf[0] == ch[0], "TIME_WAIT retains unread data");
-    take(c, 104);
+    none(c, 104);
     const auto previous_deadline = c.snapshot().time_wait_deadline;
     auto forged_fin = peer_packet({0, 0, 2001, 1003, tcp_ack | tcp_fin, 60000}, ch);
     input(c, forged_fin, 999);
@@ -460,7 +460,7 @@ void time_wait_reset_preserves_unread_bytes()
         bool(first) && first.value() == 3 && prefix[0] == english[0] && prefix[2] == english[2],
         "partial response read before closed peer reset"
     );
-    take(c, 104);
+    none(c, 104);
     for (u32 sequence : {2010u, 2011u, 2009u})
     {
         auto reset = peer_packet({0, 0, sequence, 0, tcp_rst, 0});
@@ -480,7 +480,7 @@ void time_wait_reset_preserves_unread_bytes()
     {
         check(suffix[i] == english[i + 3], "remaining response bytes retain order");
     }
-    take(c, 106);
+    none(c, 106);
     auto eof = c.read(suffix);
     check(bool(eof) && eof.value() == 0, "EOF remains readable after ignored TIME_WAIT reset");
     check(bool(c.tick(until - 1)) && c.snapshot().state == State::time_wait, "reset cannot shorten TIME_WAIT");

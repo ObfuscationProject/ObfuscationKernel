@@ -417,7 +417,10 @@ exit, parent notification or wait.
 No thread joins a group with a pending exit or a transition. A syscall a
 frozen thread trapped stays pending with
 `syscall_deferred` (and its MIPS delay-slot exclusion in
-`syscall_delay_slot`), and its dispatch after a thaw is that trap's. `stopped_processes()` scans the slots' stop flags.
+`syscall_delay_slot`), and its dispatch after a thaw is that trap's.
+Immediate TCP and Linux UDP captures are revalidated before their dispatch
+count changes. A stale capture completes with EBADF.
+`stopped_processes()` scans the slots' stop flags.
 
 The native step uses the queues on every profile, UP and `-smp 1` included
 (queue 0 only on one CPU), in the order above; the earlier `(pid,
@@ -445,6 +448,23 @@ The scheduler's state is split across the locks of [locking](locking.md):
 | The broken-affinity ring | `affinity_report` (86) |
 | The online mask | an atomic word with one writer, CPU 0 |
 | Descriptions, pipes, terminals | `ofd_table` (32), `pipe` (34), `tty` (36) |
+
+All providers read and change shared open-description reference counts
+under `ofd_table`. A pin keeps the description alive across slot replacement.
+It does not serialize count reads. Retained POSIX and PTY operations use
+`referenced_description` before taking the pipe or terminal lock.
+File open finishes the pending description under `ofd_table` before
+publishing the descriptor. It preserves the existing references and
+provider holds. A failed first retain discards the unused entry under
+the same lock.
+TCP open rollback checks ownership and the zero count in the same hold
+before discarding an unpublished description.
+
+Only the last reference outside UNIX queues can strand queued rights.
+That release requests collection when rights are in flight. The collector
+claims the scan under `ofd_table` and clears its active flag in the same
+hold as the final empty scan. Detached references are released outside
+the lock before a fresh scan.
 
 `pick`, `put_prev`, `complete_wait`, the probe and stop/continue take no
 kernel lock. These entry points still require it (`check_bkl`), which is why
@@ -485,8 +505,15 @@ may need to recheck after a sibling consumes the report.
 ### Empty wait indexes
 
 Housekeeping reads the live object count under each pool lock before
-walking the poll, pipe, PTY, child and UDP indexes. A walk of the shared
+walking the poll, pipe, PTY and child indexes. A walk of the shared
 pipe continuation table can skip it when both read and write pools are
-empty. A pass over a single kind checks just that pool. The two Linux UDP
-passes share a pool. Populated indexes retain their full ownership checks.
+empty. A pass over a single kind checks just that pool. UDP scans use
+per-personality receive counts under the network gate, including reservations
+across allocation callbacks. Populated indexes retain their ownership checks.
 UDP change notifications still run for poll listeners.
+
+TCP and UDP queues check scheduler tickets under the task lock. They retain
+no pointer to a scheduler registration across passes. The TCP completion
+claim returns the winner under that lock, so a signal racing a packet
+cannot replace the winner or release its description twice. A stream
+deadline requests a probe so the link pass checks readiness first.

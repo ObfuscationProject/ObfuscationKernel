@@ -13,6 +13,8 @@
 // other gate, so the holder may take mm, a provider gate or any spin lock,
 // and a kernel-lock holder may enter it; its holder never takes the kernel
 // lock or the signal gate.
+#include "ok/sched/idle_window.hpp"
+#include "ok/smp/bringup.hpp"
 #include "ok/smp/gate.hpp"
 
 namespace ok::net
@@ -23,7 +25,14 @@ inline constinit smp::ServingGate<smp::LockRank::net_service> service_gate{};
 class ServiceScope final
 {
 public:
-    ServiceScope() noexcept
+    enum class Access
+    {
+        inspect,
+        update
+    };
+
+    explicit ServiceScope(Access access = Access::inspect) noexcept
+        : access_(access)
     {
         entered_ = service_gate.enter_scope();
     }
@@ -34,12 +43,18 @@ public:
         {
             service_gate.leave();
         }
+        // An AP may have queued output after CPU 0 sampled the link.
+        if (access_ == Access::update && smp::current_cpu() != 0 && sched::idle_window.interrupt())
+        {
+            smp::send_ipi(0, smp::ipi_kick);
+        }
     }
 
     ServiceScope(const ServiceScope&) = delete;
     ServiceScope& operator=(const ServiceScope&) = delete;
 
 private:
+    Access access_;
     bool entered_{};
 };
 

@@ -949,12 +949,52 @@ private:
     bool referenced_{};
 };
 
+// Holds the instance and its enabled targets until a wait takes ownership.
+class EpollSnapshot final
+{
+public:
+    EpollSnapshot() = default;
+    EpollSnapshot(const EpollSnapshot&) = delete;
+    EpollSnapshot& operator=(const EpollSnapshot&) = delete;
+    ~EpollSnapshot();
+
+    [[nodiscard]] const EpollEntry& operator[](usize index) const
+    {
+        return entries_[index];
+    }
+
+    [[nodiscard]] u32 revision() const
+    {
+        return revision_;
+    }
+
+    void transfer_targets(std::span<u16, max_process_fds> descriptions)
+    {
+        static_assert(max_epoll_entries <= max_process_fds);
+
+        for (usize i = 0; i < count_; ++i)
+        {
+            descriptions[i] = entries_[i].description;
+        }
+        count_ = 0;
+    }
+
+private:
+    friend class SchedulerState;
+    SchedulerState* owner_{};
+    u16 epoll_{invalid_description};
+    u32 revision_{};
+    usize count_{};
+    std::array<EpollEntry, max_epoll_entries> entries_{};
+};
+
 // Nonvirtual shared storage/mechanisms keep each policy instantiation small.
 // Construction and dispatch are protected for use by BasicScheduler.
 class SchedulerState
 {
     // Records the status of a last release it runs when it goes.
     friend class PinnedDescription;
+    friend class EpollSnapshot;
 
 protected:
     SchedulerState();
@@ -1161,8 +1201,12 @@ public:
     }
 
     Result<u16> allocate_description(OpenFileDescription description);
+    // Finish an open after the pending description has acquired its node.
+    Status finish_file_description(u16 id, const OpenFileDescription& file);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
+    // A failed publication may already have released and recycled the slot.
+    [[nodiscard]] bool discard_description(u16 id, net::TcpStreamHandle expected);
     // Linux desktop ABI objects (desktop_objects.hpp, docs/modules/desktop-abi.md),
     // table state under ofd_table. A parking call registers the caller's wait
     // on the object's channel in the same hold as its check, so a producer's
@@ -1172,8 +1216,7 @@ public:
     // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
     Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
     // The enabled registrations of an epoll description, in order.
-    // A parked owner takes a reference per entry and its matching revision.
-    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output, u32* retained_revision = nullptr);
+    Result<usize> epoll_registrations(u16 epoll, EpollSnapshot& output);
     [[nodiscard]] u32 epoll_revision(u16 epoll) const;
     // The part of the revision that is an edge for the sets watching `epoll`.
     [[nodiscard]] u32 epoll_edges(u16 epoll) const;
@@ -1411,10 +1454,8 @@ public:
     // wakes follow, then the unlocked phase: provider, socket path, TCP, UDP
     // and shared-file releases, with no scheduler lock held.
     Status release_description(u16 id);
-    // Drops one reference of `id` only when it is not the last one (the
-    // locked phase alone, under ofd_table); false, keeping the reference,
-    // when a release would drop the last external root. The caller then uses
-    // the pin's reset() so queued rights can be collected.
+    // Drop a reference under ofd_table only if another external reference
+    // remains. Otherwise the caller keeps it for a full release.
     [[nodiscard]] bool release_unless_last(u16 id);
     Status install_descriptor(ProcessResources& resources, i32 fd, u16 description, bool close_on_exec = false);
     Status close_descriptor(ProcessResources& resources, i32 fd);
@@ -1427,11 +1468,13 @@ public:
     // the description before the pin goes. A single-threaded caller skips it:
     // only its own thread closes its slots. `required`: pin only that
     // description (an expectation's), taking no reference on another one.
+    // Return the installation token from the same files-lock hold if requested.
     [[nodiscard]] PinnedDescription pin_descriptor(
         ProcessResources& resources,
         i32 fd,
         bool shared,
-        std::optional<u16> required = std::nullopt
+        std::optional<u16> required = std::nullopt,
+        u64* installation = nullptr
     );
 
     // A slot reserved under the files lock between an open's path walk and its
@@ -1507,6 +1550,14 @@ public:
     // Serialized immediate pathname stream operations; credentials are snapshots
     // supplied by the checked POSIX service, never inferred from a later accept.
     Result<i32> create_unix_socket(ProcessResources& resources, bool close_on_exec = false, u32 status_flags = 0);
+    enum class SocketProvider : u8
+    {
+        other,
+        unix_socket,
+        tcp,
+        udp
+    };
+    [[nodiscard]] SocketProvider socket_provider(const ProcessResources& resources, i32 fd) const;
     [[nodiscard]] bool is_unix_socket(u16 description) const;
     Status reserve_unix_bind(u16 description, std::string_view name);
     void cancel_unix_bind(u16 description);
@@ -1665,6 +1716,16 @@ public:
         completed,
         stale
     };
+
+    // Return the winning completion under the same task lock as the claim.
+    [[nodiscard]] WaitClaim claim_wait(WaitTicket ticket, WaitCompletion& completion, WakeSource source)
+    {
+        u32 kicks{};
+        const auto claim = claim_wait(ticket, completion, source, kicks);
+        notify_cpus(kicks);
+        return claim;
+    }
+
     [[nodiscard]] WaitClaim signal_wait(
         WaitTicket ticket,
         WaitCompletion cause = WaitCompletion::interrupted,
@@ -2468,8 +2529,9 @@ private:
     friend class UnixAccept;
     friend class DescriptorReservation;
     friend class PreparedPtyPair;
+    Result<u16> claim_description_locked(OpenFileDescription description);
     Result<u64> next_descriptor_token();
-    Status validate_descriptor_reservation(const DescriptorReservation& operation) const;
+    Status validate_descriptor_reservation(const DescriptorReservation& operation);
     Status cancel_descriptor_reservation(DescriptorReservation& operation);
     i32 publish_descriptor_reservation(
         DescriptorReservation& operation,

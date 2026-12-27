@@ -21,7 +21,13 @@ struct TcpTransfer
     TcpRequest request{};
     std::array<PipeVector, 64> vectors{};
     usize count{}, total{}, index{}, offset{}, done{};
+    u64 peek_head{};
     bool send{}, peek{}, wait_all{}, dont_wait{}, no_signal{};
+
+    [[nodiscard]] bool peek_displaced(u64 consumed) const
+    {
+        return peek && done && peek_head != consumed;
+    }
 
     [[nodiscard]] bool accepting() const
     {

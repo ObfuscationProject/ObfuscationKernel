@@ -99,7 +99,8 @@ instance itself, or that would nest more than four deep, is `ELOOP`.
 ## epoll_wait
 
 `epoll_wait` pins its instance and takes references to its enabled targets
-under the description lock. Every poll links the instance change channel,
+under the description lock. Nested readiness and channel scans hold their
+own snapshots through evaluation. Every poll links the instance change channel,
 even for an empty set, and links nested instances too. A successful ADD,
 MOD or DEL wakes that channel after dropping the lock. The owner refreshes
 the snapshot when either count changes and rebuilds the links if it sleeps

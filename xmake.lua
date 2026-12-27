@@ -52,6 +52,12 @@ option("ram_directory_index")
     set_description("Use immutable RAM directory indexes for retained lookup")
 option_end()
 
+option("small_udp_pool")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Keep only the two guaranteed datagrams per UDP socket")
+option_end()
+
 option("smp_unlocked")
     set_default(true)
     set_showmenu(true)
@@ -398,6 +404,9 @@ target("okernel")
     add_ok_debug_test_points()
     add_ok_debug_lock_checks()
     add_ok_smp_unlocked()
+    if has_config("small_udp_pool") then
+        add_defines("OK_SMALL_UDP_POOL")
+    end
     if get_config("private_futex_peer_fixture") and is_mode("debug") then
         add_defines("OK_PRIVATE_FUTEX_PEER_FIXTURE")
     end
@@ -493,6 +502,9 @@ target("okernel_image")
     add_ok_debug_test_points()
     add_ok_debug_lock_checks()
     add_ok_smp_unlocked()
+    if has_config("small_udp_pool") then
+        add_defines("OK_SMALL_UDP_POOL")
+    end
     if get_config("private_futex_peer_fixture") and is_mode("debug") then
         add_defines("OK_PRIVATE_FUTEX_PEER_FIXTURE")
     end

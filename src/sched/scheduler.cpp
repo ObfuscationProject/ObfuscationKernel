@@ -2536,9 +2536,12 @@ Status SchedulerState::drain_all_resources()
 {
     // Refuse before consuming any other process or boot descriptor. A prepared
     // operation owns a PID-resolved reservation until publication/cancellation.
-    if (active_unix_receives_ || active_descriptor_reservations_)
     {
-        return Status::busy("prepared descriptor operations prevent global resource drain");
+        const OfdTableLock::Guard table(ofd_table_);
+        if (active_unix_receives_ || active_descriptor_reservations_)
+        {
+            return Status::busy("prepared descriptor operations prevent global resource drain");
+        }
     }
     if (resource_drain_report_.active)
     {
@@ -2560,6 +2563,7 @@ Status SchedulerState::drain_all_resources()
             record_resource_failure(consumed, -1, invalid_description, 0, false);
         }
     }
+    const OfdTableLock::Guard table(ofd_table_);
     resource_drain_report_.descriptions_remaining = 0;
     resource_drain_report_.reservations_remaining = 0;
     for (usize id = 0; id < descriptions_.size(); ++id)
@@ -4265,13 +4269,11 @@ bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion,
 
 SchedulerState::WaitClaim SchedulerState::signal_wait(WaitTicket ticket, WaitCompletion cause, WaitCompletion* winner)
 {
-    u32 kicks{};
-    const auto claim = claim_wait(ticket, cause, WakeSource::thread, kicks);
+    const auto claim = claim_wait(ticket, cause, WakeSource::thread);
     if (winner && claim != WaitClaim::stale)
     {
         *winner = cause;
     }
-    notify_cpus(kicks);
     return claim;
 }
 
@@ -4462,6 +4464,7 @@ usize SchedulerState::probe_poll_waiters()
 
 Status SchedulerState::close_shutdown_admission()
 {
+    const OfdTableLock::Guard table(ofd_table_);
     if (shutdown_admission_closed_)
     {
         return Status::denied("scheduler shutdown admission was already closed");

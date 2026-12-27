@@ -117,6 +117,7 @@ public:
     // online; the scheduler then places work on the online ones only.
     Status publish_cpu_topology(usize discovered, u32 online_mask);
     Status poll_network();
+    [[nodiscard]] u64 network_deadline();
     // A datagram send's frame (spec 4.13): offered to the NIC at once under
     // the net_stack lock; when the NIC would block it is queued for the
     // network poller, and a full queue refuses it (no_space, ENOBUFS).
@@ -186,6 +187,12 @@ public:
         if (!configured)
         {
             return configured;
+        }
+        if (auto status = native_tcp_.endpoints()
+                              .set_interface_mtu(network_interface_.config().mtu, network_interface_.ipv6_mtu());
+            !status)
+        {
+            return status;
         }
         // Neighbour, address and protocol timers run on the network clock from
         // the first pass on, whichever socket family brought the link up.

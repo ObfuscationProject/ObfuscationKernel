@@ -321,6 +321,8 @@ int main()
     {
         auto resolved = native::poll_objects.resolve(native::poll_waits[0].object);
         CHECK(resolved && resolved.value()->epoll && resolved.value()->count == 1);
+        CHECK(kernel.scheduler().open_description(epoll_id)->references == 2);
+        CHECK(kernel.scheduler().open_description(resolved.value()->descriptions[0])->references == 2);
     }
     CHECK(kernel.scheduler().write_pipe(kernel.scheduler().open_description(writer)->pipe, {&byte, 1}, true));
     CHECK(process->state() != sched::ProcessState::blocked);
@@ -333,8 +335,10 @@ int main()
     }
     // A closed file leaves every epoll set (Linux eventpoll_release).
     CHECK(kernel.posix().close(readfd));
-    std::array<sched::EpollEntry, sched::max_epoll_entries> entries{};
-    CHECK(kernel.scheduler().epoll_registrations(epoll_id, entries).value() == 0);
+    {
+        sched::EpollSnapshot entries{};
+        CHECK(kernel.scheduler().epoll_registrations(epoll_id, entries).value() == 0);
+    }
     {
         const auto r = linux_call(D::epoll_wait, epfd, ua(1024), 4, 0);
         if (r)

@@ -105,7 +105,15 @@ class NativeUdpService final
 {
 public:
     static constexpr usize socket_capacity = 16;
+    // Two slots per socket are guaranteed even when the burst pool is full.
     static constexpr usize queue_capacity = 2;
+#ifdef OK_SMALL_UDP_POOL
+    static constexpr usize burst_capacity = queue_capacity, shared_slots = 0, user_slots = 0;
+#else
+    static constexpr usize burst_capacity = 8;
+    static constexpr usize shared_slots = 32, user_slots = 16;
+#endif
+    static constexpr usize datagrams = socket_capacity * queue_capacity + shared_slots;
     static constexpr usize datagram_capacity = 1472;
     static constexpr usize frame_capacity = 1514;
 
@@ -145,7 +153,7 @@ public:
     [[nodiscard]] bool local_address(const IpAddress& address) const;
     // A socket's family is fixed at open; addresses of the other family are
     // refused. IPv6 sockets need the attached interface.
-    Result<u32> open(Family family = Family::ipv4);
+    Result<u32> open(Family family = Family::ipv4, u32 uid = 0);
     [[nodiscard]] Result<Family> family(u32 handle) const;
     Status close(u32 handle);
     // Ports 1-1023 are the caller's policy (Linux CAP_NET_BIND_SERVICE: the
@@ -203,12 +211,16 @@ public:
     requires requires(Visit& visit, u32 handle) { visit(handle); }
     usize take_changed(Visit&& visit)
     {
+        if (!changes_)
+        {
+            return 0;
+        }
         usize count = 0;
         for (usize i = 0; i < sockets_.size(); ++i)
         {
-            if (sockets_[i].changed)
+            if (changed_slot(i + 1))
             {
-                sockets_[i].changed = false;
+                changes_ &= ~(u32{1} << i);
                 visit((sockets_[i].generation << 8) | static_cast<u32>(i + 1));
                 ++count;
             }
@@ -216,12 +228,17 @@ public:
         return count;
     }
 
+    [[nodiscard]] bool changes_pending() const
+    {
+        return changes_ != 0;
+    }
+
     // Whether socket slot `slot` (1-based, the UDP poll channel key) has a
     // readiness move take_changed has not visited yet: a wake its channel is
     // still owed (spec 4.10).
     [[nodiscard]] bool changed_slot(usize slot) const
     {
-        return slot >= 1 && slot <= sockets_.size() && sockets_[slot - 1].changed;
+        return slot >= 1 && slot <= sockets_.size() && (changes_ & (u32{1} << (slot - 1)));
     }
 
     [[nodiscard]] u64 dropped_frames() const
@@ -246,6 +263,42 @@ public:
     }
 
 private:
+    friend class NativeTcpEthernetExecutor;
+
+    template <wire::AddressFamily Family>
+    Result<NativeUdpFrame> deliver_ip(const typename Family::Packet& ip)
+    {
+        if (auto state = status(); !state)
+        {
+            return state;
+        }
+        if constexpr (Family::version == 4)
+        {
+            if (!ip.ttl)
+            {
+                return drop();
+            }
+        }
+        else if (!ip.hop_limit)
+        {
+            return drop();
+        }
+        const auto udp = wire::udp<Family>(ip);
+        // The receive queue keeps the static profile's requirements: a checksum
+        // and no trailing bytes after the datagram.
+        if (!udp || !udp.value().checksum_present || udp.value().payload.size() > datagram_capacity
+            || wire::be16(ip.payload, 4) != ip.payload.size())
+        {
+            return drop();
+        }
+        auto queued = queue(ip.source, ip.destination, udp.value());
+        if (queued && queued.value().kind == NativeUdpFrameKind::unbound && dropped_frames_ != ~u64{0})
+        {
+            ++dropped_frames_;
+        }
+        return queued;
+    }
+
     struct Datagram
     {
         IpAddress source{};
@@ -256,7 +309,7 @@ private:
 
     struct Socket
     {
-        bool used{}, bound{}, retired{}, associated{}, port_locked{}, changed{}, refused{};
+        bool used{}, bound{}, retired{}, associated{}, port_locked{}, refused{};
         Family family{Family::ipv4};
         u32 generation{};
         u16 port{};
@@ -265,7 +318,14 @@ private:
         u16 peer_port{};
         NativeUdpOptions options{};
         usize head{}, count{};
-        std::array<Datagram, queue_capacity> queue{};
+        std::array<u8, burst_capacity> queue{};
+        usize owner{};
+    };
+
+    struct Owner
+    {
+        u32 uid{};
+        usize sockets{}, extra{};
     };
 
     [[nodiscard]] Socket* find(u32 handle);
@@ -278,7 +338,22 @@ private:
     NativeUdpFrame drop();
     Result<NativeUdpFrame> queue(const IpAddress& source, const IpAddress& destination, const wire::Udp& udp);
 
+    void mark_changed(const Socket& socket)
+    {
+        static_assert(socket_capacity <= 32);
+        changes_ |= u32{1} << (&socket - sockets_.data());
+    }
+
+    void dequeue(Socket& socket);
+
+    u32 changes_{};
+
     std::array<Socket, socket_capacity> sockets_{};
+    std::array<Owner, socket_capacity> owners_{};
+    std::array<Datagram, datagrams> messages_{};
+    static_assert(datagrams <= 256);
+    std::array<u8, datagrams> free_{};
+    usize returned_{}, next_{}, extra_{};
     NativeUdpLink link_{};
     EthernetInterface* interface_{};
     bool configured_{};

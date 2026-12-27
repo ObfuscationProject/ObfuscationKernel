@@ -302,6 +302,19 @@ void local_pairs()
 int main()
 {
     scope_nesting();
+    {
+        const smp::ScopedHostedCpu other{1};
+        sched::idle_window.begin();
+        {
+            const net::ServiceScope read;
+        }
+        CHECK(sched::idle_window.valid());
+        {
+            const net::ServiceScope write{net::ServiceScope::Access::update};
+        }
+        CHECK(!sched::idle_window.valid());
+        sched::idle_window.end();
+    }
     transmit_versus_poller();
     local_pairs();
     std::printf("OK_NET_SERVICE_GATE scope=model checks=%zu model_cpus=8 guest=0 hardware_smp=0\n", checks.load());

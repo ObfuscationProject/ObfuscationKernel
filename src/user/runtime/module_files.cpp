@@ -672,8 +672,8 @@ u64 module_file_wait_key(const sched::OpenFileDescription& description)
 
 bool module_file_poll_events(Kernel& kernel, u16 description_id, u16& events)
 {
-    const auto* description = kernel.scheduler().open_description(description_id);
-    if (!description || !description->references || !description->module_file)
+    const auto* description = kernel.scheduler().referenced_description(description_id);
+    if (!description || !description->module_file)
     {
         return false;
     }

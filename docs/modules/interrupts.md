@@ -160,7 +160,9 @@ masked as on the other chips.
 `EventSource` names what the kernel loop serves for devices: the console, the
 kernel's input devices and the network link. A driver whose line is bound
 calls `drive_events()` once; its bottom half then posts the source and the
-loop serves it only after a post. A consumer that stops before the source is
+loop serves it after a post. The network executor also samples the ring on
+its first pass to acquire initial credit. Later protocol deadlines run
+without reaping the ring or reading RX. A consumer that stops before the source is
 empty (a one-byte console step, the Ethernet receive budget) posts it again.
 An undriven source, before the service starts or without a bound line, is
 polled on every pass. The UART receive rings are one
@@ -192,8 +194,9 @@ still takes precedence over timeout. CPU 0 checks again
 before idle so a deadline crossed during selection gets another pass.
 
 CPU 0 publishes an idle window before reading the scheduler and module
-timer heads. It passes the earlier monotonic deadline to the interrupt
-wait. An earlier remote head cancels the window and sends one kick after
+timer heads and the [network deadline](network.md#idle-and-packet-work).
+It passes the earliest monotonic deadline to the interrupt wait.
+An earlier remote head cancels the window and sends one kick after
 the queue lock is released. Further arms share that wake. A clock setting
 also forces a new pass for realtime projections. A kick after the final
 check stays pending for the masked wait. UP kernels omit the remote
@@ -201,8 +204,8 @@ compare-exchange and keep local cancellation. Device waits keep their original
 watchdog and line protocol. Secondary idle ticks and user quanta are unchanged.
 
 CPU 0 rechecks kernel task and RCU work after publishing the window.
-A remote RCU kick cancels admission and sends an IPI even when neither
-timer head moved. Each halt attempt enters RCU idle, including retries
+A remote RCU kick cancels admission and sends an IPI even when no
+deadline moved. Each halt attempt enters RCU idle, including retries
 after a spurious wake. The wait resumes RCU on return even if a final
 clock or work check refused the halt. See [kernel RCU](rcu.md).
 
