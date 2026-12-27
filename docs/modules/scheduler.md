@@ -242,8 +242,9 @@ itself idle.
   (src/user/runtime/wait.cpp) first resolves the owner's poll object, then
   checks its exact ticket, reason and key together under the task lock.
   Sleep admission likewise tests a single task-locked snapshot against the
-  deadline generation. When a poll is ready while its ticket is still
-  pending, the audit distinguishes these cases.
+  deadline generation. A failed readiness probe (including lack of nested
+  epoll scratch space) leaves the ticket pending for a wake or a later probe.
+  Only a successful, nonzero result enters lost-wake accounting.
   - **A wake is still owed:** the audit defers. A producer commits a
     channel's condition under the condition's lock and wakes the channel
     after it (spec 4.3 A2). In between, readiness is visible but its wake

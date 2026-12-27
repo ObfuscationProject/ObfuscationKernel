@@ -213,6 +213,32 @@ T get(usize offset)
     return value;
 }
 
+struct PagePressure
+{
+    std::array<native::NativePagePool::Lease, native::kernel_reserve_pages> held{};
+    usize count{};
+
+    explicit PagePressure(usize spare)
+    {
+        auto& pool = native::page_pool;
+        while (pool.object_count() + spare < pool.kernel_reserve_count())
+        {
+            auto page = pool.allocate_kernel_page();
+            CHECK(page && count < held.size());
+            held[count++] = std::move(page.value());
+        }
+        CHECK(pool.object_count() + spare == pool.kernel_reserve_count());
+    }
+
+    ~PagePressure()
+    {
+        while (count)
+        {
+            CHECK(native::page_pool.release_kernel_page(held[--count]));
+        }
+    }
+};
+
 using D = lu::DesktopCodec<lu::Profile::x86_64>;
 
 // struct epoll_event on x86_64: packed, 12 bytes.
@@ -415,6 +441,31 @@ int main()
     CHECK(linux_call(0, semaphore, ua(256), 8) == 8 && get<u64>(256) == 1);
     CHECK(linux_call(0, semaphore, ua(256), 8) == 8 && get<u64>(256) == 1);
     CHECK(linux_call(0, semaphore, ua(256), 8) == -11);
+    // A failed nested probe leaves the original ticket for the real wake.
+    {
+        auto& thread = process->leader();
+        put_event(0, D::epollin, 1);
+        CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, efd, ua(0)) == 0);
+        put<ok_pollfd>(1200, {static_cast<i32>(epfd), OK_POLLIN, 0});
+        CHECK(linux_call(7, ua(1200), 1, -1) == 0 && !done);
+        const auto ticket = thread.wait_registration.ticket();
+        const auto lost = smp::check_total(smp::KernelCheck::poll_audit_ready);
+        {
+            PagePressure pressure{0};
+            native::audit_probed_poll(kernel, {pid, thread.tid});
+            CHECK(thread.wait_registration.pending(ticket));
+            CHECK(smp::check_total(smp::KernelCheck::poll_audit_ready) == lost);
+        }
+        native::audit_probed_poll(kernel, {pid, thread.tid});
+        CHECK(thread.wait_registration.pending(ticket));
+        const auto target = process->fd_table().entry(static_cast<i32>(efd))->description;
+        CHECK(kernel.scheduler().eventfd_write(target, 1, false));
+        thread.state = sched::ProcessState::running;
+        bool complete = true;
+        CHECK(native::resume_owned_wait(kernel, *process, thread, complete) == 1 && complete);
+        CHECK(linux_call(0, efd, ua(256), 8) == 8);
+        CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_del, efd) == 0);
+    }
     // Readiness through epoll: readable once written, writable throughout.
     put_event(0, D::epollin | D::epollout, 0xeeee);
     CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, efd, ua(0)) == 0);

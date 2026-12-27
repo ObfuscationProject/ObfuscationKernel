@@ -2413,7 +2413,7 @@ void audit_probed_poll(Kernel& kernel, sched::ThreadRef chosen)
         return;
     }
     const auto ready = poll_ready(kernel, wait);
-    if (ready && ready.value() == 0)
+    if (!ready || !ready.value())
     {
         return;
     }
