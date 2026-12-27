@@ -123,7 +123,9 @@ the device that began it is lost, whatever other devices hold.
   Starting a move or resize also notifies the compositor of the cursor change.
 - **The frame.** The compositor draws it and says how large its parts are
   (`SET_SCREEN`); the service knows from that what a press hits. The title bar
-  moves the window and stays within reach, an edge or corner resizes, two presses
+  moves the window. Moves and accepted size changes keep up to 48 pixels
+  of title within reach beside the three button cells. A narrow title
+  can consist entirely of buttons. An edge or corner resizes, two presses
   on the title within 400 ms maximize, and the three buttons act on the release if
   the pointer is still on them. Only complete buttons count, from the right
   in close, maximize, minimize order. While a left or top edge is dragged,

@@ -1180,6 +1180,10 @@ Status Service::present(Connection& connection, const ok_window_present& request
     }
     if (changed)
     {
+        if (old && !window->parent && !(window->state & OK_WINDOW_STATE_MAXIMIZED))
+        {
+            keep_reachable(*window);
+        }
         index_group(*window);
         settle();
     }
@@ -2368,7 +2372,8 @@ void Service::keep_reachable(Window& window) const
     }
     constexpr i64 part = 48;
     const i64 width = window.content ? window.content->width : window.width;
-    const i64 left = (width < part ? width : part) - width;
+    const i64 buttons = 3 * screen_.button;
+    const i64 left = width > part + buttons ? part + buttons - width : 0;
     const i64 top = i64{screen_.title} + screen_.border;
     const i64 last = i64{screen_.width} - (part < screen_.width ? part : screen_.width);
     window.x = bounded(window.x, left < last ? left : last, last);

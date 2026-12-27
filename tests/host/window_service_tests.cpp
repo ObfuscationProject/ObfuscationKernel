@@ -2361,6 +2361,29 @@ void random_requests(u32 seed)
         CHECK(desk.at(top).x == 90 - delta);
         desk.finish();
     }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        const auto top = desk.shown(desk.program, 100, 100, 400);
+        desk.go(325, 90);
+        desk.press(left_button);
+        desk.go(25, 90);
+        desk.release(left_button);
+        CHECK(desk.at(top).x == -200);
+        auto limits = sized<ok_window_set>();
+        limits.window = top;
+        limits.fields = OK_WINDOW_SET_LIMITS;
+        limits.maximum_width = 90 + random() % 20;
+        CHECK(state.set_window(desk.program, limits));
+        desk.draw(desk.program, top, limits.maximum_width, 100, desk.at(top).serial);
+        CHECK(desk.at(top).x == 0);
+        desk.go(5, 90);
+        desk.press(left_button);
+        desk.go(25, 90);
+        desk.release(left_button);
+        CHECK(desk.at(top).x == 20);
+        desk.finish();
+    }
     Model model;
     auto& service = model.service;
     Connection manager;
