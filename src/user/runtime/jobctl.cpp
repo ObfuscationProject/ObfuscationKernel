@@ -382,6 +382,12 @@ JobSignalOutcome jobctl_enqueue(
                : JobSignalOutcome::invalid;
 }
 
+bool holds_group(const sched::ProcessControlBlock* parent, sched::ProcessId group, sched::ProcessId session)
+{
+    return parent && parent->pid() != sched::user_init_pid && parent->process_group_id() != group
+           && parent->session_id() == session;
+}
+
 // Slot order within each group also determines signal order. Group IDs
 // can outlive their leaders, so they cannot be indexed by leader slot.
 class OrphanGroups
@@ -476,12 +482,12 @@ public:
                 break;
             }
             stopped |= member.job_control().stopped;
-            if (member.pid() == ignored || member.departed() || member.parent_pid() == sched::user_init_pid)
+            if (member.pid() == ignored || member.departed())
             {
                 continue;
             }
             const auto* parent = scheduler_.find(member.parent_pid());
-            if (parent && parent->process_group_id() != group && parent->session_id() == member.session_id())
+            if (holds_group(parent, group, member.session_id()))
             {
                 return {};
             }
@@ -519,7 +525,7 @@ void jobctl_orphan_pass(
     }
     const auto group = exited->process_group_id(), session = exited->session_id();
     const auto* parent = scheduler.find(parent_pid);
-    const bool own = parent && parent->process_group_id() != group && parent->session_id() == session;
+    const bool own = holds_group(parent, group, session);
     if (!own && adoption.live_children.empty())
     {
         return;
@@ -548,7 +554,7 @@ void jobctl_orphan_pass(
     for (const auto id : adoption.live_children)
     {
         if (const auto* child = scheduler.find(id);
-            child && !child->departed() && child->process_group_id() != group && child->session_id() == session)
+            child && !child->departed() && holds_group(exited, child->process_group_id(), child->session_id()))
         {
             consider(child->process_group_id(), 0);
         }

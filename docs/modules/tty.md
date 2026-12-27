@@ -646,6 +646,9 @@ in Linux.
 
 When a stop exists, the exit pass groups visible slots by process group
 once. It checks each affected group once, including rejected groups.
+Only the loss of a parent outside the group in the same session can
+orphan it. Init never holds a group, so an already orphaned group stays
+stopped when a member whose parent is init exits.
 A qualifying group receives HUP in slot order and then CONT in slot
 order. Continued siblings share a single check of their parent's links.
 

@@ -708,6 +708,25 @@ void own_group_orphan(Kernel& kernel, bool child_member)
     release(kernel, q);
 }
 
+void already_orphaned(Kernel& kernel, u64 init)
+{
+    auto& scheduler = kernel.scheduler();
+    const auto parent = fork(kernel, init);
+    CHECK(scheduler.set_process_group(parent, 0, 0));
+    const auto child = fork(kernel, parent);
+    handle(kernel, child, 1);
+    expect(scheduler.process_group_orphaned(parent));
+    expect(linux_kill(kernel, parent, child, 19) == 0 && job(kernel, child).stopped);
+    raw_exit(kernel, parent, parent, 0, true);
+    expect(scheduler.find(child)->parent_pid() == init);
+    expect(
+        job(kernel, child).stopped && !job(kernel, child).continue_report && !shared(child).pending_mask().contains(1)
+    );
+    CHECK(scheduler.reap_process(parent));
+    release(kernel, child);
+    drain(init);
+}
+
 void many_orphan_groups(Kernel& kernel)
 {
     auto& scheduler = kernel.scheduler();
@@ -1461,6 +1480,7 @@ int main()
     orphan_pass(kernel, false);
     own_group_orphan(kernel, true);
     own_group_orphan(kernel, false);
+    already_orphaned(kernel, init);
     many_orphan_groups(kernel);
     unpublished_indexes(kernel);
     task_locked_readers(kernel);
