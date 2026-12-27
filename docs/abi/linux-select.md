@@ -56,7 +56,8 @@ wrap without C++ overflow. Normalized zero completes without timeout copyback.
 Positive intervals retain a full end-time separate from the saturated scheduler
 deadline; timeval remainder is floored to microseconds. pselect uses legacy or
 time64 timespecs and32-bit time64 nanosecond padding rules. Errors after core
-entry (nfds, masks, descriptors, copyout) still attempt remaining-time output.
+entry, including a failed re-arm after a wake, still attempt remaining-time
+output.
 Public musl select/pselect preserve the application's timeout through their
 local raw records.
 

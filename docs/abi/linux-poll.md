@@ -43,8 +43,8 @@ Linux's safe timespec addition and TIME64_MAX saturation, preserving large
 remaining intervals instead of narrowing them to the wait clock's capacity.
 
 Raw ppoll copies the remaining interval back after readiness, timeout or errors
-from descriptor admission/copyout, except for an original zero interval. A failed
-timeout copyout is ignored and never replaces that result. Invalid initial time
+from descriptor admission, re-arming or copyout, except for an original zero
+interval. A failed timeout copyout never replaces that result. Invalid initial time
 or mask admission returns before this copyback stage. Musl uses a temporary raw
 timespec, so its public ppoll leaves the application's timeout unchanged.
 

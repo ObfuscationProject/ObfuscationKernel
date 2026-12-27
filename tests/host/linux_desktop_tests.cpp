@@ -466,6 +466,82 @@ int main()
         CHECK(linux_call(0, efd, ua(256), 8) == 8);
         CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_del, efd) == 0);
     }
+    // After a consumed wake the final nested check needs one spare page.
+    for (bool fill_links : {false, true})
+    {
+        auto& scheduler = kernel.scheduler();
+        auto& links = scheduler.wait_channels();
+        links.bind(native::page_pool);
+        auto& thread = process->leader();
+        const auto target = process->fd_table().entry(static_cast<i32>(efd))->description;
+        put_event(0, D::epollin, 1);
+        CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, efd, ua(0)) == 0);
+        std::array<i32, 8> extra{};
+        if (!fill_links)
+        {
+            for (auto& fd : extra)
+            {
+                fd = static_cast<i32>(linux_call(D::eventfd, 0));
+                CHECK(fd >= 0 && linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, fd, ua(0)) == 0);
+            }
+        }
+        put<ok_pollfd>(1200, {static_cast<i32>(epfd), OK_POLLIN, 0});
+        put<u64>(1232, 1);
+        put<u64>(1240, 0);
+        CHECK(linux_call(271 /* ppoll */, ua(1200), 1, ua(1232)) == 0 && !done);
+        CHECK(scheduler.eventfd_write(target, 1, false));
+        CHECK(scheduler.eventfd_read(target, false).value() == 1);
+        thread.state = sched::ProcessState::running;
+        scheduler.release_wait_links(*process, thread);
+        std::array<u16, 128> held{};
+        if (fill_links)
+        {
+            // A new link page will take the last frame until cancellation.
+            for (auto& id : held)
+            {
+                id = links.insert(0, 0, {});
+                CHECK(id != sched::WaitChannels::none);
+            }
+        }
+        mock::now += 250'000'000;
+        bool complete = true;
+        {
+            PagePressure pressure{1};
+            const auto result = native::resume_owned_wait(kernel, *process, thread, complete);
+            if (fill_links)
+            {
+                CHECK(result == -12 && complete);
+                CHECK(get<u64>(1232) == 0 && get<u64>(1240) == 750'000'000);
+                CHECK(!thread.wait_registration.active() && links.claimed() == held.size());
+                thread.state = sched::ProcessState::running;
+            }
+            else
+            {
+                CHECK(result == 0 && !complete && thread.wait_registration.active());
+                CHECK(links.claimed() == 9);
+            }
+        }
+        if (fill_links)
+        {
+            for (auto id : held)
+            {
+                CHECK(links.release(id));
+            }
+        }
+        else
+        {
+            CHECK(scheduler.eventfd_write(target, 1, false));
+            thread.state = sched::ProcessState::running;
+            complete = true;
+            CHECK(native::resume_owned_wait(kernel, *process, thread, complete) == 1 && complete);
+            CHECK(scheduler.eventfd_read(target, false).value() == 1);
+            for (auto fd : extra)
+            {
+                CHECK(kernel.posix().close(fd));
+            }
+        }
+        CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_del, efd) == 0);
+    }
     // Readiness through epoll: readable once written, writable throughout.
     put_event(0, D::epollin | D::epollout, 0xeeee);
     CHECK(linux_call(D::epoll_ctl, epfd, D::epoll_ctl_add, efd, ua(0)) == 0);

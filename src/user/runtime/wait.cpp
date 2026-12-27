@@ -507,6 +507,55 @@ u64 edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
 
 // How soon a poll some of whose sources have no channel re-evaluates.
 constexpr u64 poll_retry_ns = 10'000'000;
+
+// Release channel scratch before the nested readiness check.
+void link_poll_channels(Kernel& kernel, PollWait& wait)
+{
+    auto& scheduler = kernel.scheduler();
+    ChannelScan scan{};
+    const usize count = poll_channels(kernel, wait, scan);
+    const auto& channels = scan.channels;
+    const bool channel_less = scan.unwatched;
+    // A link the exhausted pool refused counts unqueued there.
+    bool linked = !channels.exhausted;
+    if (const auto cpu = smp::current_cpu(); channels.exhausted && cpu < smp::max_cpus)
+    {
+        smp::detail::owner_add(smp::evidence_cpus[cpu].unqueued);
+    }
+    for (usize i = 0; i < count; ++i)
+    {
+        if (!scheduler.watch_channel(wait.ticket, channels[i].reason, channels[i].key))
+        {
+            linked = false;
+        }
+    }
+    wait.unwatched = channel_less || !linked;
+    wait.unaudited = scan.unaudited;
+    if (wait.unwatched)
+    {
+        // No wake reaches a source without an entry: re-evaluate on a timer.
+        // A source no channel covers is no exhaustion: it counts poll_retry.
+        if (const auto cpu = smp::current_cpu(); channel_less && cpu < smp::max_cpus)
+        {
+            smp::detail::owner_add(smp::evidence_cpus[cpu].poll_retries);
+        }
+        if (auto now = arch::monotonic_nanoseconds(); now)
+        {
+            static_cast<void>(
+                scheduler.arm_wait_deadline(wait.ticket, now.value() + poll_retry_ns, sched::DeadlineAction::retry)
+            );
+        }
+    }
+    // A timerfd expires on its deadline, not on a wake: re-evaluate then.
+    if (scan.deadline)
+    {
+        static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, scan.deadline, sched::DeadlineAction::retry));
+    }
+    if (wait.timeout.armed())
+    {
+        static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, wait.timeout.deadline()));
+    }
+}
 } // namespace
 
 // Arms a poll's wait (spec 4.3 A3): registers it, links every watched
@@ -565,55 +614,8 @@ Result<usize> arm_poll(
     static_cast<void>(previous);
     static_cast<void>(rearm);
 #endif
-    ChannelScan scan{};
-    const usize count = poll_channels(kernel, wait, scan);
-    const auto& channels = scan.channels;
-    const bool channel_less = scan.unwatched;
-    // A link the exhausted pool refused counts unqueued there.
-    bool linked = !channels.exhausted;
-    if (const auto cpu = smp::current_cpu(); channels.exhausted && cpu < smp::max_cpus)
-    {
-        smp::detail::owner_add(smp::evidence_cpus[cpu].unqueued);
-    }
-    for (usize i = 0; i < count; ++i)
-    {
-        if (!scheduler.watch_channel(wait.ticket, channels[i].reason, channels[i].key))
-        {
-            linked = false;
-        }
-    }
-    wait.unwatched = channel_less || !linked;
-    wait.unaudited = scan.unaudited;
-    if (wait.unwatched)
-    {
-        // No wake reaches a source without an entry: re-evaluate on a timer.
-        // A source no channel covers is no exhaustion: it counts poll_retry.
-        if (const auto cpu = smp::current_cpu(); channel_less && cpu < smp::max_cpus)
-        {
-            smp::detail::owner_add(smp::evidence_cpus[cpu].poll_retries);
-        }
-        if (auto now = arch::monotonic_nanoseconds(); now)
-        {
-            static_cast<void>(
-                scheduler.arm_wait_deadline(wait.ticket, now.value() + poll_retry_ns, sched::DeadlineAction::retry)
-            );
-        }
-    }
-    // A timerfd expires on its deadline, not on a wake: re-evaluate then.
-    if (scan.deadline)
-    {
-        static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, scan.deadline, sched::DeadlineAction::retry));
-    }
-    if (wait.timeout.armed())
-    {
-        static_cast<void>(scheduler.arm_wait_deadline(wait.ticket, wait.timeout.deadline()));
-    }
-    auto ready = poll_ready(kernel, wait);
-    if (!ready)
-    {
-        return ready.status();
-    }
-    return ready.value();
+    link_poll_channels(kernel, wait);
+    return poll_ready(kernel, wait);
 }
 
 template <posix::ReadinessPolicy Policy>
@@ -2221,19 +2223,12 @@ std::optional<i64> resume_poll(
     const bool expired = wait.timeout.armed() && now.value() >= wait.timeout.deadline();
     if (ready && ready.value() == 0 && !expired)
     {
-        auto armed = arm_poll(kernel, thread, object, wait, true);
-        if (armed && !armed.value())
+        ready = arm_poll(kernel, thread, object, wait, true);
+        if (ready && !ready.value())
         {
             complete = false;
             return 0;
         }
-        if (!armed)
-        {
-            const auto result = error(armed.status());
-            cancel_poll(kernel, object, "error", result);
-            return result;
-        }
-        ready = armed.value();
     }
     i64 result = ready ? poll_result(wait, ready.value()) : error(ready.status());
     if (ready && !poll_output(space, wait))
@@ -2245,7 +2240,7 @@ std::optional<i64> resume_poll(
         epoll_reported(kernel, wait);
     }
     finish_poll_timeout(space, wait.timeout_output, now.value());
-    cancel_poll(kernel, object, ready && !ready.value() ? "timeout" : "ready", result);
+    cancel_poll(kernel, object, !ready ? "error" : ready.value() ? "ready" : "timeout", result);
     return result;
 }
 
