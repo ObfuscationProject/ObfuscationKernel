@@ -1056,15 +1056,16 @@ public:
         return finish_wait(pending);
     }
 
-    // Waits until the item's latest submission before the call has run or was
-    // removed. True when there was one that had not ended.
+    // Waits until the item's submissions before the call have ended: the run in
+    // progress and the pending one. Both, since a cancel may end the pending
+    // one first. True when there was one.
     Result<bool> flush_work(WorkItem& item)
     {
         if (!wait_allowed(__func__))
         {
             return Status::denied("cannot wait in this context");
         }
-        WorkWait latest{};
+        WorkWait running{}, pending{};
         {
             WorkQueueGuard guard(work_lock_);
             const auto* run = find_run(item);
@@ -1078,20 +1079,23 @@ public:
                 {
                     return Status::invalid_argument("the work item waits for the calling work function");
                 }
-                latest.serial = item.sequence;
+                pending.serial = item.sequence;
+                pending.remaining = 1;
+                begin_wait(pending);
             }
-            else if (run != nullptr)
-            {
-                latest.serial = run->serial;
-            }
-            else
+            else if (run == nullptr)
             {
                 return false;
             }
-            latest.remaining = 1;
-            begin_wait(latest);
+            if (run != nullptr)
+            {
+                running.serial = run->serial;
+                running.remaining = 1;
+                begin_wait(running);
+            }
         }
-        if (auto status = finish_wait(latest); !status)
+        // The function may free the item from here on.
+        if (auto status = finish_waits(running, pending); !status)
         {
             return status;
         }
@@ -1765,6 +1769,14 @@ private:
         return status;
     }
 
+    // Both, also after a failure: the records are on the caller's stack.
+    Status finish_waits(WorkWait& first, WorkWait& second)
+    {
+        auto status = finish_wait(first);
+        auto other = finish_wait(second);
+        return status ? other : status;
+    }
+
     template <typename Record>
     static void remove_record(Record*& head, Record& record)
     {
@@ -1830,12 +1842,9 @@ private:
         }
         // The function may free the item from here on.
         auto status = timer != nullptr ? join_timer(timer) : Status::success();
-        for (auto* waiting : std::array{&running, &armed})
+        if (auto ended = finish_waits(running, armed); !ended)
         {
-            if (auto ended = finish_wait(*waiting); !ended)
-            {
-                status = ended;
-            }
+            status = ended;
         }
         {
             WorkQueueGuard guard(work_lock_);

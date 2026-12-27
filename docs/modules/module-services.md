@@ -454,8 +454,9 @@ others flush or cancel it, or use the storage for a new one. A new item
 (`WorkItem{}`) has serial 0 and is not taken for the old one. Initialize the
 storage of a live item again only while it is idle.
 
-`flush_work` waits for the latest submission of the item before the call, not
-for one the item makes meanwhile. `flush_workqueue` waits until everything
+`flush_work` waits for what the item had when it was called: the run in
+progress and the pending submission, also when someone cancels the pending one
+meanwhile. It does not wait for a submission made later. `flush_workqueue` waits until everything
 queued before has run or was removed.
 `cancel_work_sync` removes a pending item, waits for a running one, and
 refuses to queue the item until it returns: the caller may then free it. Its
@@ -465,8 +466,8 @@ cancel or flush of its own item, a flush or destroy of its own queue or of a
 queue that lists its item for the next run, or a flush of an item an ordered
 queue holds behind that one. Circles that
 close later are not detected: two functions that wait for each other, or a
-function that flushes delayed work whose timer still runs while someone queues
-the function's own item on the same ordered queue, ahead of that work.
+function that flushes delayed work whose timer still runs, when its own item
+gets on the same ordered queue ahead of that work, by a caller or by a timer.
 A producer
 whose item is refused sees the same `false` as for a pending item. Delayed
 work needs `cancel_delayed_work_sync`, which covers the timer too.

@@ -959,6 +959,45 @@ void work_freed_under_waiters()
     destroy_queue(queue);
 }
 
+// A flush of an item that runs and is queued again waits for the run too when
+// the pending submission is cancelled meanwhile.
+void flush_outlasts_cancel()
+{
+    struct State
+    {
+        ModuleWorkQueue* queue;
+        Completion hold{};
+        DelayedWork item{};
+        bool started{}, returned{};
+    } state{make_queue(WorkQueueKind::ordered, 1)};
+
+    state.item.work.data = &state;
+    state.item.work.function = [](WorkItem* work)
+    {
+        auto& run = *static_cast<State*>(work->data);
+        CHECK(tasks.queue_work(*run.queue, *work));
+        run.started = true;
+        CHECK(tasks.wait_for(run.hold, WaitMode::uninterruptible, wait_forever));
+        run.returned = true;
+    };
+    CHECK(tasks.queue_work(*state.queue, state.item.work));
+    step([&] { return state.started; });
+    auto& flusher = spawn(
+        [](void* data)
+        {
+            auto& run = *static_cast<State*>(data);
+            return tasks.flush_work(run.item.work).value() && run.returned ? 1 : 2;
+        },
+        &state
+    );
+    CHECK(tasks.wake(flusher) && !settles(flusher));
+    CHECK(tasks.cancel_delayed(state.item));
+    CHECK(!settles(flusher));
+    tasks.complete(state.hold, false);
+    CHECK(settles(flusher) && finish(flusher) == 1);
+    destroy_queue(state.queue);
+}
+
 // A function that makes a new item in the storage of its own and waits for
 // it: the new item is not the one that runs.
 void work_storage_reused()
@@ -1520,7 +1559,7 @@ struct WaitModel
     unsigned budget{}, lives{};
     bool function_waits{};
     // A function waits for an item whose timer will list it on an ordered queue.
-    // Its own item, queued there meanwhile, would come first and wait for the
+    // Its own item, listed there meanwhile, would come first and wait for the
     // function: a circle no check at the call can see, so callers avoid it.
     const Thing* waiting_thing{};
     const Queue* waiting_queue{};
@@ -1591,7 +1630,7 @@ struct WaitModel
 
     void flush_thing(Thing& thing, const Thing* self, usize running)
     {
-        const auto target = thing.pending != 0 ? thing.pending : thing.running;
+        const auto pending = thing.pending, outstanding = thing.running;
         // Refused for the function's own item, for one that needs its worker,
         // and for one an ordered queue may hold behind its next run.
         bool refused = &thing == self, behind = false;
@@ -1604,6 +1643,11 @@ struct WaitModel
         }
         const bool circle =
             self != nullptr && thing.work.target != nullptr && thing.work.target->kind == WorkQueueKind::ordered;
+        if (circle && self->work.target == thing.work.target)
+        {
+            ++counts.avoided; // Its own timer may do the same.
+            return;
+        }
         if (circle)
         {
             waiting_thing = self;
@@ -1621,8 +1665,8 @@ struct WaitModel
             ++counts.refused;
             return;
         }
-        CHECK(!refused && flushed.value() == (target != 0));
-        CHECK(target == 0 || submissions[target].ended);
+        CHECK(!refused && flushed.value() == (pending != 0 || outstanding != 0));
+        CHECK(submissions[pending].ended && submissions[outstanding].ended); // Number 0 always is.
     }
 
     void cancel_thing(Thing& thing, const Thing* self)
@@ -2560,6 +2604,7 @@ int main()
     work_cancellation();
     work_between_queues();
     work_freed_under_waiters();
+    flush_outlasts_cancel();
     work_storage_reused();
     waits_of_functions();
     stop_with_late_item(false);

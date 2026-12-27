@@ -200,8 +200,8 @@ bool native_module_mod_delayed_work(
 // Flushes, a synchronous cancel and a destroy return invalid_argument inside a
 // work function they would wait for.
 Status native_module_flush_workqueue(ModuleWorkQueue* queue);
-// Waits for the item's latest submission before the call; true when it had
-// not ended.
+// Waits for the item's run in progress and its pending submission, not for
+// later ones; true when there was one.
 Result<bool> native_module_flush_work(WorkItem& item);
 // Removes a pending item and waits for a running one, in either order and
 // also when the running function queued the item again; nothing can queue it
