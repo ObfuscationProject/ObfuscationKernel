@@ -310,7 +310,9 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
     {
         return;
     }
-    const bool output = (requested & (OK_POLLOUT | wait.write_normal)) != 0;
+    // Nested registrations use the epoll mask even under select or MIPS poll.
+    const auto write_normal = depth ? 0x100 : wait.write_normal;
+    const bool output = (requested & (OK_POLLOUT | write_normal)) != 0;
     if (description->module_file)
     {
         // The module wakes the file's channel (native_module_file_wake).

@@ -468,6 +468,32 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
         return poll_wait(g.pid);
     };
     auto& observer = const_cast<net::NativeUdpExecutor&>(kernel.native_udp_executor());
+    auto& scheduler = kernel.scheduler();
+    const auto epoll = scheduler.create_desktop_object(sched::DesktopKind::epoll);
+    CHECK(epoll);
+    const auto fd = kernel.posix().install_desktop(epoll.value(), false, false);
+    CHECK(fd);
+    const auto& files = scheduler.find(g.pid)->fd_table();
+    const auto id = files.entry(fd.value())->description;
+    CHECK(scheduler.epoll_control(id, 1, files.entry(g.fd)->description, g.fd, 0x100, 0));
+    CHECK(observer.observe_shared_link(0, 0, 0));
+    // select and MIPS poll use different outer masks for normal writes.
+    for (u16 normal : {0, 4})
+    {
+        native::PollWait outer{};
+        outer.pid = outer.tid = g.pid;
+        outer.write_normal = normal;
+        outer.count = 1;
+        outer.fds[0] = {fd.value(), OK_POLLIN, 0};
+        outer.descriptions[0] = id;
+        native::ChannelScan channels{};
+        expect(native::poll_channels(kernel, outer, channels) == 2);
+        expect(channels.channels[1].key == native::udp_credit_channel);
+        expect(!native::nested_epoll_events(kernel, outer, id));
+        CHECK(observer.observe_shared_link(1, 0, 0));
+        expect(native::nested_epoll_events(kernel, outer, id) == OK_POLLIN);
+        CHECK(observer.observe_shared_link(0, 0, 0));
+    }
     auto* wait = arm_poll(OK_POLLIN);
     CHECK(observer.observe_shared_link(8, 0, 0));
     CHECK(native::notify_udp_receives(kernel));
