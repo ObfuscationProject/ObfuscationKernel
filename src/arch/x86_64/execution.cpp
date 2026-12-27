@@ -1,3 +1,4 @@
+#include "../x86_common/entry_pic.hpp"
 #include "cpu_local.hpp"
 #include "ioapic.hpp"
 #include "lapic.hpp"
@@ -1176,16 +1177,10 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     // Before the interrupt service starts, the 8259 delivers the tick alone, to
     // the boot CPU; secondaries take only local interrupts then.
     const bool boot = cpu.logical == 0;
-    const auto old_master = boot ? inb(0x21) : u8{};
-    const auto old_slave = boot ? inb(0xa1) : u8{};
     cpu.kernel_fs = read_msr(0xc0000100);
     cpu.executing = true;
     const bool routed = !boot || interrupt::platform_irqs_started();
-    if (!routed)
-    {
-        outb(0x21, 0xfe);
-        outb(0xa1, 0xff);
-    }
+    const arch::x86::EntryPicMasks masks{routed, inb, outb};
     write_msr(0xc0000100, frame.fs_base);
     write_msr(0xc0000102, frame.gs_base); // GS_BASE after the swapgs to user mode.
     // Untagged, each CR3 load flushes every non-global translation. With
@@ -1205,11 +1200,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     write_cr3(tagged ? old_root | cr3_keep : old_root);
     // Module code published while this CPU ran user code (SYSCALL does not serialize).
     arch::synchronize_published_code();
-    if (!routed)
-    {
-        outb(0x21, old_master);
-        outb(0xa1, old_slave);
-    }
+    masks.restore(outb);
     cpu.executing = false;
     cpu.active_frame = nullptr;
     cpu.tss.rsp[0] = old_stack_top;
