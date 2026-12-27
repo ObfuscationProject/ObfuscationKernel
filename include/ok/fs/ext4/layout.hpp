@@ -1012,21 +1012,37 @@ requires requires(DataRange range, u32 start, u32 count) {
         }
         return static_cast<u64>(sectors);
     }
-    if (flags != extents)
+    // Flags that say how a file is treated, not where its blocks are.
+    constexpr u32 policy = 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x8000 | 0x10000 | 0x20000 | 0x20000000;
+    constexpr u32 hashed = 0x1000; // A directory with a hash tree in its blocks.
+    if ((flags & ~(policy | (type == mode_directory ? hashed : 0))) != extents)
     {
         return unsupported();
+    }
+    const u32 unit = block_size / 512;
+    if (const u16 depth = r16(46); depth && depth <= 5 && r16(40) == 0xf30a && r16(44) == 4 && r16(42) && r16(42) <= 4)
+    {
+        // The tree's own blocks count too, and reading them all for a stat
+        // would cost I/O: the recorded count is the answer, as on Linux.
+        if (sectors % unit || sectors / unit < depth || sectors / unit > block_count)
+        {
+            return corrupt();
+        }
+        return static_cast<u64>(sectors);
     }
     if (auto status = inline_extents(); !status)
     {
         return status;
     }
-    const u64 logical_limit = (static_cast<u64>(size) + block_size - 1) / block_size;
     u64 previous_end = 0, allocated = 0;
     for (u16 index = 0; index < r16(42); ++index)
     {
         const usize at = 52 + index * 12;
-        const u32 logical = r32(at), physical = r32(at + 8), length = r16(at + 4);
-        if (length > 32768 || r16(at + 6))
+        // Blocks beyond the end of the file (reserved, or not yet freed by a
+        // truncate) and unwritten ones are allocated like any other.
+        const u32 logical = r32(at), physical = r32(at + 8), raw = r16(at + 4);
+        const u32 length = raw > 32768 ? raw - 32768 : raw;
+        if (r16(at + 6))
         {
             return unsupported();
         }
@@ -1039,14 +1055,11 @@ requires requires(DataRange range, u32 start, u32 count) {
         {
             return corrupt();
         }
-        if (previous_end > logical_limit)
-        {
-            return unsupported();
-        }
         for (u16 earlier = 0; earlier < index; ++earlier)
         {
             const usize other = 52 + earlier * 12;
-            const u32 begin = r32(other + 8), count = r16(other + 4);
+            const u32 begin = r32(other + 8), stored = r16(other + 4);
+            const u32 count = stored > 32768 ? stored - 32768 : stored;
             if (physical < static_cast<u64>(begin) + count && begin < static_cast<u64>(physical) + length)
             {
                 return corrupt();
@@ -1054,7 +1067,7 @@ requires requires(DataRange range, u32 start, u32 count) {
         }
         allocated += length;
     }
-    if (allocated * (block_size / 512) != sectors)
+    if (allocated * unit != sectors)
     {
         return corrupt();
     }
