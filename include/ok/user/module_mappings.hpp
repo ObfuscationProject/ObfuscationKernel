@@ -43,13 +43,13 @@ inline constexpr usize module_mapping_capacity = 4096;
 inline constexpr usize module_mapping_owner_limit = 1024;
 inline constexpr usize module_mapping_user_limit = 2048;
 inline constexpr usize module_mapping_compositor_reserve = 256;
-inline constexpr usize module_mapping_greeter_reserve = 8;
+inline constexpr usize module_mapping_service_picture_reserve = 34; // Two per shell and engine.
 inline constexpr usize module_mapping_chunk = 64;
 // Slots that only a replacement of an area takes, while a fault still keeps the
 // slot of the old one.
 inline constexpr usize module_mapping_spares = 8;
 inline constexpr usize module_mapping_pages =
-    (module_mapping_capacity + module_mapping_compositor_reserve + module_mapping_greeter_reserve
+    (module_mapping_capacity + module_mapping_compositor_reserve + module_mapping_service_picture_reserve
      + module_mapping_spares + module_mapping_chunk - 1)
     / module_mapping_chunk;
 
@@ -234,7 +234,7 @@ public:
     {
         ordinary,
         compositor_view,
-        greeter_buffer
+        service_buffer
     };
 
     struct Area
@@ -291,7 +291,7 @@ public:
         bool read_only = false,
         u32 uid = 0,
         bool compositor = false,
-        bool greeter = false
+        bool service_picture = false
     )
     {
         if (!owner || !file || !pages || (begin & (hw::page_size - 1)) || pages > (~uptr{0} - begin) / hw::page_size)
@@ -303,7 +303,7 @@ public:
         {
             return Status::already_exists("module mapping areas overlap");
         }
-        const auto slot = allocate_locked(owner, uid, pool_locked(compositor, greeter));
+        const auto slot = allocate_locked(owner, uid, pool_locked(compositor, service_picture));
         if (slot == capacity)
         {
             return Status::no_memory("module mapping table is full");
@@ -321,18 +321,18 @@ public:
         uptr end,
         u32 uid = 0,
         bool compositor = false,
-        bool greeter = false
+        bool service_picture = false
     )
     {
         const Guard guard(lock_);
-        auto reserved = pool_locked(compositor, greeter);
+        auto reserved = pool_locked(compositor, service_picture);
         bool replacing = false;
         for (usize slot = 0; next_locked(slot, owner); ++slot)
         {
             const auto& area = at(slot);
             // A replacement may borrow only against the account it will refund.
             const bool eligible = area.reserved == ordinary || (area.reserved == compositor_view && compositor)
-                                  || (area.reserved == greeter_buffer && greeter);
+                                  || (area.reserved == service_buffer && service_picture);
             if (area.used && area.uid == uid && eligible && area.begin >= begin && area.end() <= end)
             {
                 reserved = area.reserved;
@@ -919,13 +919,13 @@ private:
         ++statistics_.made;
     }
 
-    Pool pool_locked(bool compositor, bool greeter) const
+    Pool pool_locked(bool compositor, bool service_picture) const
     {
         if (compositor && reserved_ < module_mapping_compositor_reserve)
         {
             return compositor_view;
         }
-        return greeter && greeter_ < module_mapping_greeter_reserve ? greeter_buffer : ordinary;
+        return service_picture && service_picture_ < module_mapping_service_picture_reserve ? service_buffer : ordinary;
     }
 
     usize user_charges_locked(u32 uid) const
@@ -970,17 +970,19 @@ private:
         const auto remaining = [extra](usize limit, usize count)
         { return count < limit + extra ? limit + extra - count : 0; };
         usize space = remaining(module_mapping_owner_limit, local);
-        const usize regular = taken_ - reserved_ - greeter_;
+        const usize regular = taken_ - reserved_ - service_picture_;
         const usize limit = reserved == compositor_view  ? module_mapping_compositor_reserve
-                            : reserved == greeter_buffer ? module_mapping_greeter_reserve
+                            : reserved == service_buffer ? module_mapping_service_picture_reserve
                                                          : module_mapping_capacity;
-        const usize used = reserved == compositor_view ? reserved_ : reserved == greeter_buffer ? greeter_ : regular;
+        const usize used = reserved == compositor_view  ? reserved_
+                           : reserved == service_buffer ? service_picture_
+                                                        : regular;
         // Replacements in different pools share the same eight spares.
         if (replacing && used >= limit)
         {
             const auto excess = [](usize count, usize bound) { return count > bound ? count - bound : 0; };
             if (excess(regular, module_mapping_capacity) + excess(reserved_, module_mapping_compositor_reserve)
-                    + excess(greeter_, module_mapping_greeter_reserve)
+                    + excess(service_picture_, module_mapping_service_picture_reserve)
                 >= module_mapping_spares)
             {
                 return 0;
@@ -1038,7 +1040,7 @@ private:
                 selected->charge(owner, reserved == ordinary ? uid : 0);
                 ++taken_;
                 reserved_ += reserved == compositor_view;
-                greeter_ += reserved == greeter_buffer;
+                service_picture_ += reserved == service_buffer;
                 area.owner = owner;
                 area.uid = uid;
                 area.reserved = reserved;
@@ -1053,7 +1055,7 @@ private:
     {
         auto& chunk = chunks_[slot / module_mapping_chunk];
         reserved_ -= at(slot).reserved == compositor_view;
-        greeter_ -= at(slot).reserved == greeter_buffer;
+        service_picture_ -= at(slot).reserved == service_buffer;
         at(slot) = {};
         --taken_;
         if (!--chunk.charged)
@@ -1122,7 +1124,7 @@ private:
 
     mutable Lock lock_{};
     std::array<Chunk, module_mapping_pages> chunks_{};
-    usize taken_{}, reserved_{}, greeter_{};
+    usize taken_{}, reserved_{}, service_picture_{};
     u32 generation_{};
     Statistics statistics_{};
     Backend backend_{};

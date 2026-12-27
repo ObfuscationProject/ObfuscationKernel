@@ -36,7 +36,7 @@ struct PtyDesk
         join = role(OK_WINDOW_ROLE_COMPOSITOR);
         auto screen = Desk::screen(640, 480);
         CHECK(!compositor(OK_WINDOW_IOC_CONNECT, join) && !compositor(OK_WINDOW_IOC_SET_SCREEN, screen));
-        ok_window_input_method grant{sizeof(grant), desktop.desktop, engine.call.pid, 0};
+        ok_window_designate grant{sizeof(grant), desktop.desktop, engine.call.pid, 0};
         CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD, grant));
         join = role(OK_WINDOW_ROLE_INPUT_METHOD, desktop.desktop);
         CHECK(!engine(OK_WINDOW_IOC_CONNECT, join));
@@ -121,10 +121,10 @@ struct PtyDesk
         CHECK(!display::seat().service(clock += 1'000'000));
     }
 
-    static std::vector<ok_window_event_v2> drain(Program& file)
+    static std::vector<ok_window_event> drain(Program& file)
     {
-        std::vector<ok_window_event_v2> events;
-        ok_window_event_v2 event{};
+        std::vector<ok_window_event> events;
+        ok_window_event event{};
         for (;;)
         {
             const auto got = file.read(&event, sizeof(event));

@@ -2,12 +2,23 @@
 #define OK_UAPI_WINDOW_H
 
 /*
- * Window service UAPI, versions 1 and 2 (docs/modules/window-service.md): desktops,
- * windows and their buffers on /dev/windows. Fixed-width records with a size
- * prefix; no pointers, no C++ types, the same layout on every profile.
+ * Window service UAPI (docs/modules/window-service.md): desktops,
+ * windows and their buffers on /dev/windows. Native-endian, fixed-width
+ * fields have the same layout on every profile. Initialize to zero and
+ * set size to sizeof the record. Omitted fields of a known shorter prefix
+ * are zero. Larger records through OK_WINDOW_MAX_RECORD require a zero
+ * tail. Replies preserve size and write only the known portion that fits.
+ * Event and array strides are fixed for this interface.
+ *
+ * Short sizes in bytes: CONNECT 16, CREATE_WINDOW 32 or 40, SET_SCREEN 28,
+ * FRAME_DONE 12, GET_BUDGET 8, 12 or 16, GET_OUTPUT 20 or 36, GET_TOPLEVEL
+ * 24 or 280, GET_DESKTOPS 8 plus whole entries (ENOSPC if too few).
+ * All other requests require at least the declared record.
  *
  * Each open of the node is one connection. It takes one role with
- * OK_WINDOW_IOC_CONNECT until close or revocation.
+ * OK_WINDOW_IOC_CONNECT until close or revocation. Only the live opening
+ * image can use a service role (requests, reads, poll and new mappings).
+ * Ordinary program files can be passed. Private input stays with its opener.
  *
  *   manager  effective uid 0, one in the system: creates, ends and shows
  *            desktops. Desktops outlive it, for the next manager.
@@ -17,7 +28,7 @@
  *            desktop's windows and /dev/input delivers nothing. It may leave and
  *            another come: the windows stay.
  *   program  the uid of the desktop it names: owns windows on that desktop.
- *   shell  one program per desktop with layer and task rights.
+ *   shell  one manager-designated program per desktop with layer and task rights.
  *   input method  manager-designated process on an ordinary desktop.
  *
  * An unminimized window appears on its first PRESENT. The kernel allocates
@@ -37,6 +48,8 @@
  * only that connection's answer. A failed scene copy requests a new scene
  * without restoring damage. Only a complete, current answer lifts a cover.
  *
+ * Serials skip zero. For CONFIGURE, an older nonzero serial is within
+ * the preceding half of the uint32_t range. Match other tokens exactly.
  * Press serials are local to the desktop. A request that takes the
  * user's attention needs the serial of the newest one, which only the program
  * that received it may use. Switching desktops ends that permission.
@@ -44,18 +57,18 @@
  * Errors: EPERM a role or uid the caller does not have; ENXIO no such desktop,
  * window or buffer, and any request of a connection that has ended; EBUSY a role
  * that is taken or a buffer in use; EINVAL a malformed record; ENOSPC a limit
- * below; EOVERFLOW a v2 picture above the repaint limit; ENOMEM no memory;
+ * below; EOVERFLOW a picture above the repaint limit; ENOMEM no memory;
  * EACCES a writable mapping of a picture by the compositor.
  */
 
 #include <stdint.h>
 
-#define OK_WINDOW_UAPI_VERSION 1
-#define OK_WINDOW_UAPI_VERSION_2 2 /* CONNECT opts into ok_window_event_v2 */
-#define OK_WINDOW_INPUT_METHOD_VERSION 1
+/* CONNECT rejects any other version with EOPNOTSUPP. */
+#define OK_WINDOW_UAPI_VERSION 3U
 
+#define OK_WINDOW_MAX_RECORD 4096U
 #define OK_WINDOW_MAX_DESKTOPS 9U      /* the greeter's included */
-#define OK_WINDOW_MAX_CONNECTIONS 224U /* programs per desktop */
+#define OK_WINDOW_MAX_CONNECTIONS 212U /* programs per desktop */
 #define OK_WINDOW_MAX_WINDOWS 64U      /* per connection */
 #define OK_WINDOW_MAX_DESKTOP_WINDOWS 256U
 #define OK_WINDOW_MAX_BUFFERS 3U /* per window */
@@ -75,13 +88,13 @@
 struct ok_window_connect
 {
     uint32_t size;    /* sizeof(struct ok_window_connect) */
-    uint32_t version; /* in: OK_WINDOW_UAPI_VERSION or OK_WINDOW_UAPI_VERSION_2 */
+    uint32_t version; /* in: OK_WINDOW_UAPI_VERSION */
     uint32_t role;    /* OK_WINDOW_ROLE_* */
     uint32_t desktop; /* desktop roles: its number; others: 0 */
     uint32_t reserved[4];
 };
 
-/* The login screen's: at most one; a slot and some buffer memory are kept for it. */
+/* One greeter slot and a share of picture storage are reserved. */
 #define OK_WINDOW_DESKTOP_GREETER 1U
 
 struct ok_window_desktop
@@ -89,16 +102,19 @@ struct ok_window_desktop
     uint32_t size;    /* sizeof(struct ok_window_desktop) */
     uint32_t uid;     /* whose programs may connect */
     uint32_t flags;   /* OK_WINDOW_DESKTOP_* */
-    uint32_t desktop; /* out: its number, never 0 and not reused soon */
+    uint32_t desktop; /* out: nonzero number, unique until reboot */
 };
 
-/* Manager: designate a live opener before CONNECT. Zero revokes. */
-struct ok_window_input_method
+/* Manager: select a live unconnected open or reserve the child's next
+ * open after exec. Zero pid clears the grant. Retire a live shell first. */
+#define OK_WINDOW_DESIGNATE_NEXT_OPEN 1U
+
+struct ok_window_designate
 {
     uint32_t size;
     uint32_t desktop;
     uint32_t pid;
-    uint32_t reserved;
+    uint32_t flags; /* OK_WINDOW_DESIGNATE_* */
 };
 
 /* GET_DESKTOPS subscribes the manager to DESKTOPS_CHANGED. */
@@ -120,10 +136,12 @@ struct ok_window_retire_shell
 
 struct ok_window_desktop_info
 {
+    uint32_t size;
     uint32_t desktop;
     uint32_t uid;
     uint32_t flags; /* OK_WINDOW_DESKTOP_* */
     uint32_t shell_pid;
+    uint32_t reserved;
     uint64_t activity_ns; /* monotonic, 0 until input */
     uint64_t shell;       /* connection generation, zero when absent */
 };
@@ -136,8 +154,8 @@ struct ok_window_desktops
 };
 
 #define OK_WINDOW_KIND_TOPLEVEL 1U
-#define OK_WINDOW_KIND_LAYER 3U     /* shell: zero extent until SET_LAYER */
-#define OK_WINDOW_KIND_POPUP 2U     /* bound to a parent, above it, gone with it */
+#define OK_WINDOW_KIND_POPUP 2U     /* above its parent, gone with it */
+#define OK_WINDOW_KIND_LAYER 3U     /* shell only */
 #define OK_WINDOW_KIND_CANDIDATE 4U /* input method, field names the activation */
 
 #define OK_WINDOW_CREATE_UNDECORATED 1U /* toplevel with client-side decorations */
@@ -150,14 +168,19 @@ struct ok_window_reposition
     uint32_t window;
     int32_t x, y;
     uint32_t width, height;
+    uint32_t token; /* nonzero, EBUSY until CONFIGURE returns it */
 };
 
+/* CREATE_WINDOW takes a positive extent except for a layer, which takes
+ * zero until SET_LAYER. Only a popup takes parent and x,y. Its flags
+ * are zero, GRABBED or PASSIVE. Only a toplevel accepts UNDECORATED.
+ * A candidate needs the live field. Leave all unused inputs zero. */
 struct ok_window_create
 {
     uint32_t size;   /* sizeof(struct ok_window_create) */
     uint32_t kind;   /* OK_WINDOW_KIND_* */
     uint32_t parent; /* popup: a window of this connection; toplevel: 0 */
-    uint32_t width;  /* wanted, 1 .. OK_WINDOW_MAX_EDGE */
+    uint32_t width;  /* wanted, at most OK_WINDOW_MAX_EDGE */
     uint32_t height;
     int32_t x; /* popup: relative to the parent; toplevel: must be 0 */
     int32_t y;
@@ -169,7 +192,7 @@ struct ok_window_create
 
 #define OK_WINDOW_SET_TITLE 1U
 #define OK_WINDOW_SET_APPLICATION 2U
-#define OK_WINDOW_SET_LIMITS 4U
+#define OK_WINDOW_SET_LIMITS 4U /* toplevel only */
 #define OK_WINDOW_SET_STATE 8U
 #define OK_WINDOW_SET_CURSOR 16U
 
@@ -210,15 +233,20 @@ struct ok_window_set
 #define OK_WINDOW_FORMAT_ARGB8888 2U /* premultiplied */
 
 /* GET_BUDGET: four-byte pixels per picture, before edge and slot limits.
- * A snapshot, no reservation. Version 2 CREATE_BUFFER returns EOVERFLOW
- * above max_pixels. ENOSPC reports competing charges or occupied slots. */
+ * A snapshot, no reservation. CREATE_BUFFER returns EOVERFLOW
+ * above max_pixels for ordinary pictures. ENOSPC reports competing charges or occupied slots. */
 struct ok_window_budget
 {
     uint32_t size;
     uint32_t max_pixels;       /* permanent ceiling for two equal pictures */
     uint32_t available_pixels; /* one more picture now */
     uint32_t pair_pixels;      /* each of two more equal pictures now */
+    uint32_t service_pixels;   /* separate one-picture allowance, zero if unavailable */
 };
+
+/* Shell layer or input-method candidate only. One protected picture per
+ * service instance, up to the current output extent. */
+#define OK_WINDOW_BUFFER_SERVICE 1U
 
 struct ok_window_buffer
 {
@@ -227,7 +255,7 @@ struct ok_window_buffer
     uint32_t width;
     uint32_t height;
     uint32_t format; /* OK_WINDOW_FORMAT_* */
-    uint32_t source; /* reserved for GPU buffers, must be 0 */
+    uint32_t flags;  /* OK_WINDOW_BUFFER_* */
     uint32_t buffer; /* out: its number in this connection, never 0 */
     uint32_t pitch;  /* out: bytes per row */
     uint64_t length; /* out: mmap length in bytes, whole pages */
@@ -242,7 +270,7 @@ struct ok_window_rectangle
     uint32_t height;
 };
 
-/* Version 2: oversized popup or candidate with an older or zero serial:
+/* Oversized popup or candidate with an older or zero serial:
  * EAGAIN, keep the buffer and repaint for the newest CONFIGURE. */
 struct ok_window_present
 {
@@ -255,13 +283,13 @@ struct ok_window_present
     struct ok_window_rectangle damage[OK_WINDOW_MAX_DAMAGE]; /* inside the buffer */
 };
 
-/* Version 1: CONFIGURE always reports state in values[2].
- * Version 2 popup and candidate CONFIGURE: width, height, resolved x and y.
- * Popup coordinates are parent-relative, candidate coordinates are on screen. */
-#define OK_WINDOW_EVENT_CONFIGURE 1U       /* values: width, height, OK_WINDOW_STATE_* */
+/* CONFIGURE gives width and height in values[0..1]. The last two are
+ * resolved x,y for popups (parent-relative) and candidates (screen),
+ * OK_WINDOW_STATE_* and zero otherwise. */
+#define OK_WINDOW_EVENT_CONFIGURE 1U
 #define OK_WINDOW_EVENT_CLOSE 2U           /* overlay outside press: its serial, otherwise zero */
 #define OK_WINDOW_EVENT_BUFFER_RELEASED 3U /* values[0]: the buffer */
-#define OK_WINDOW_EVENT_DISMISSED 4U       /* the user closed a popup: hidden for good, destroy it */
+#define OK_WINDOW_EVENT_DISMISSED 4U       /* popup or candidate withdrawn for good, destroy it */
 #define OK_WINDOW_EVENT_DESKTOP_ENDED 5U   /* window 0; every later request is ENXIO */
 #define OK_WINDOW_EVENT_FOCUS 6U           /* values[0]: 1 keys come to this window, 0 no longer */
 #define OK_WINDOW_EVENT_KEY 7U             /* values: evdev code, 1 pressed or 0 released */
@@ -276,7 +304,8 @@ struct ok_window_present
 
 /* Draw the next picture. A scene with this window's picture was shown
  * or its turn passed. FRAME does not prove the picture was visible.
- * A scene replaced with black leaves the request for a later scene. */
+ * A scene replaced with black leaves the request for a later scene.
+ * DISMISSED or destruction cancels the wait without a final FRAME. */
 #define OK_WINDOW_EVENT_FRAME 13U
 #define OK_WINDOW_EVENT_SCENE 14U  /* compositor, window 0: GET_SCENE has something new */
 #define OK_WINDOW_EVENT_LOCKED 15U /* manager, window 0; values: the desktop, 1 when the kernel blanked the screen */
@@ -367,27 +396,13 @@ struct ok_window_event
     uint32_t size; /* sizeof(struct ok_window_event) */
     uint32_t type; /* OK_WINDOW_EVENT_* */
     uint32_t window;
-    uint32_t serial; /* CONFIGURE: its own; KEY, BUTTON: press; DISMISSED: outside press or 0 */
+    uint32_t serial; /* configure revision, press identity or zero */
     int32_t values[4];
     uint32_t modifiers;    /* OK_WINDOW_MODIFIER_* at the event, after a KEY */
-    uint32_t milliseconds; /* KEY, BUTTON, POINTER, WHEEL: when, modulo 2^32 */
+    uint32_t milliseconds; /* input or frame time modulo 2^32 */
     uint32_t flags;        /* OK_WINDOW_RELEASE_*, otherwise 0 */
-    uint32_t reserved;
-};
-
-/* Version 2 extends the complete v1 record. */
-struct ok_window_event_v2
-{
-    uint32_t size;
-    uint32_t type;
-    uint32_t window;
-    uint32_t serial;
-    int32_t values[4];
-    uint32_t modifiers;
-    uint32_t milliseconds;
-    uint32_t flags;
-    uint32_t reserved;
-    uint64_t field; /* TEXT_FIELD, engine keys, decisions and recovered offers */
+    uint32_t token;        /* CONFIGURE after REPOSITION, otherwise zero */
+    uint64_t field;        /* TEXT_FIELD, engine keys, decisions and recovered offers */
 };
 
 /* The compositor's: the screen and what it draws around a toplevel. */
@@ -437,7 +452,9 @@ struct ok_window_task
     uint32_t reserved;
 };
 
+/* Eight shell windows and one candidate are outside ordinary admission. */
 #define OK_WINDOW_MAX_LAYERS 8U
+#define OK_WINDOW_MAX_PROGRAM_WINDOWS (OK_WINDOW_MAX_DESKTOP_WINDOWS - OK_WINDOW_MAX_LAYERS - 1U)
 #define OK_WINDOW_LAYER_BACKGROUND 1U
 #define OK_WINDOW_LAYER_PANEL 2U
 #define OK_WINDOW_LAYER_OVERLAY 3U
@@ -503,11 +520,12 @@ struct ok_window_clipboard
 
 /* One window of the scene that has a picture and is not hidden. */
 #define OK_WINDOW_SCENE_FOCUSED 1U
-#define OK_WINDOW_SCENE_UNRESPONSIVE 4U
 #define OK_WINDOW_SCENE_UNDECORATED 2U /* omit the server frame */
+#define OK_WINDOW_SCENE_UNRESPONSIVE 4U
 
 struct ok_window_scene_window
 {
+    uint32_t size;
     uint32_t window;
     uint32_t kind;  /* OK_WINDOW_KIND_*: only decorated toplevels have frames */
     uint32_t state; /* OK_WINDOW_STATE_* */
@@ -520,17 +538,20 @@ struct ok_window_scene_window
     uint32_t pitch;
     uint32_t picture; /* its number, not used for another as long as it is mapped */
     uint32_t title;   /* another number whenever the title changed */
-    uint64_t length;  /* to map it, read only, at `offset` of this descriptor */
+    uint32_t reserved;
+    uint64_t length; /* to map it, read only, at `offset` of this descriptor */
     uint64_t offset;
     uint32_t damage_count; /* what changed in the picture since the scene before; 0: nothing */
-    uint32_t reserved[3];
+    uint32_t padding;
     struct ok_window_rectangle damage[OK_WINDOW_MAX_DAMAGE];
 };
 
 /* The compositor's view of the shown desktop, bottom to top. The pictures of a
- * scene stay as they are until its FRAME_DONE or the next GET_SCENE: their
- * programs get them back only then. Both the array and the header must
- * pass the initial write checks. A later copy fault loses the answer.
+ * scene stay in compositor ownership until FRAME_DONE or the next GET_SCENE.
+ * Existing mappings survive destruction. A first mapping can already fail.
+ * Present with ok_display_present.scene set to the returned serial.
+ * Both array and header must pass the initial write checks.
+ * A later copy fault loses the answer.
  * On lease loss existing read-only picture mappings, including forked
  * copies, read as zero. Scene and frame requests then return ENXIO. */
 struct ok_window_scene
@@ -547,7 +568,7 @@ struct ok_window_scene
     uint32_t reserved[2];
 };
 
-/* The newest scene was shown or its turn passed. */
+/* Report the newest scene when shown or when its turn passed. */
 struct ok_window_frame
 {
     uint32_t size;         /* sizeof(struct ok_window_frame) */
@@ -566,9 +587,9 @@ struct ok_window_title
     char title[OK_WINDOW_TEXT_CAPACITY]; /* out */
 };
 
-/* ioctl requests in the 'oW' group. END_DESKTOP, SHOW_DESKTOP (0: none), LOCK
- * and UNLOCK (a desktop), DESTROY_WINDOW and DESTROY_BUFFER take a number by value; the others take a
- * pointer to the record. */
+/* END_DESKTOP, SHOW_DESKTOP (0 for none), LOCK, UNLOCK, DESTROY_WINDOW
+ * and DESTROY_BUFFER take a number by value. Other requests take a
+ * pointer to the corresponding record. */
 #define OK_WINDOW_IOC_CONNECT 0x6f570001U
 #define OK_WINDOW_IOC_CREATE_DESKTOP 0x6f570002U
 #define OK_WINDOW_IOC_END_DESKTOP 0x6f570003U
@@ -594,7 +615,6 @@ struct ok_window_title
 #define OK_WINDOW_IOC_GET_SCENE 0x6f570011U
 #define OK_WINDOW_IOC_FRAME_DONE 0x6f570012U
 #define OK_WINDOW_IOC_GET_TITLE 0x6f570013U
-
 #define OK_WINDOW_IOC_GET_DESKTOPS 0x6f570014U
 #define OK_WINDOW_IOC_GET_OUTPUT 0x6f570015U
 #define OK_WINDOW_IOC_SET_LAYER 0x6f570016U
@@ -608,5 +628,6 @@ struct ok_window_title
 #define OK_WINDOW_IOC_GET_BUDGET 0x6f57001eU
 #define OK_WINDOW_IOC_BEGIN_PTY_FIELD 0x6f57001fU
 #define OK_WINDOW_IOC_WRITE_PTY_TEXT 0x6f570020U
+#define OK_WINDOW_IOC_DESIGNATE_SHELL 0x6f570021U
 
 #endif

@@ -34,7 +34,7 @@ void client_frame()
 
 void manager_state()
 {
-    static_assert(sizeof(ok_window_desktops) == 296 && offsetof(ok_window_desktop_info, activity_ns) == 16);
+    static_assert(sizeof(ok_window_desktops) == 368 && offsetof(ok_window_desktop_info, activity_ns) == 24);
     Desk desk;
     auto& service = desk.service;
     auto list = sized<ok_window_desktops>();
@@ -77,12 +77,18 @@ void manager_state()
 struct ShellDesk : Desk
 {
     Connection shell{};
+    Account panel_owner{.pid = 12}, login_owner{.pid = 13};
+
+    bool select_shell(u32 number, u32 pid)
+    {
+        Retired retired{};
+        return service.designate(manager, {sizeof(ok_window_designate), number, pid, 0}, retired, true).ok();
+    }
 
     ShellDesk()
-        : Desk(OK_WINDOW_UAPI_VERSION_2)
     {
         CHECK(
-            service.open(shell, 1000, nullptr)
+            service.open(shell, 1000, nullptr, &panel_owner) && select_shell(desktop_number, panel_owner.pid)
             && service.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, desktop_number))
         );
     }
@@ -126,7 +132,8 @@ void layers()
     auto& s = desk.service;
     auto& shell = desk.shell;
     Connection second{};
-    CHECK(s.open(second, 1000, nullptr));
+    Account other_shell{.pid = 42};
+    CHECK(s.open(second, 1000, nullptr, &other_shell));
     auto join = role(OK_WINDOW_ROLE_SHELL, desk.desktop_number);
     CHECK(code(s.connect(second, 11, join)) == StatusCode::permission);
     CHECK(code(s.connect(second, 1000, join)) == StatusCode::busy);
@@ -190,10 +197,14 @@ void layers()
     CHECK(!desk.window(shell, desk.surface()));
     desk.close(shell);
     CHECK(desk.output().work.height == 500 && desk.at(id).height == 462);
+    CHECK(!s.connect(second, 1000, join) && desk.select_shell(desk.desktop_number, 42));
     CHECK(s.connect(second, 1000, join));
     desk.close(second);
     Connection login{};
-    CHECK(s.open(login, 0, nullptr) && s.connect(login, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter)));
+    CHECK(
+        s.open(login, 0, nullptr, &desk.login_owner) && desk.select_shell(desk.greeter, 13)
+        && s.connect(login, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter))
+    );
     auto lock = sized<ok_window_layer>();
     lock.window = desk.window(login, desk.surface()).value();
     lock.layer = OK_WINDOW_LAYER_LOCK;
@@ -232,7 +243,10 @@ void shell_tasks()
     CHECK(!s.task(shell, task));
     task.window = id;
     Connection foreign{};
-    CHECK(s.open(foreign, 0, nullptr) && s.connect(foreign, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter)));
+    CHECK(
+        s.open(foreign, 0, nullptr, &desk.login_owner) && desk.select_shell(desk.greeter, 13)
+        && s.connect(foreign, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter))
+    );
     CHECK(!s.task(foreign, task) && !s.task(desk.program, task));
     desk.close(foreign);
     CHECK(s.task(shell, task) && desk.look().empty());
@@ -254,7 +268,7 @@ void shell_tasks()
     entry.cursor = 0;
     CHECK(s.get_toplevel(shell, entry) && (entry.flags & OK_WINDOW_SCENE_UNRESPONSIVE));
     CHECK(desk.look().front().flags & OK_WINDOW_SCENE_UNRESPONSIVE);
-    ok_window_event_v2 event{};
+    ok_window_event event{};
     CHECK(s.read(desk.program, {&event, 1}) && event.type == OK_WINDOW_EVENT_KEY);
     CHECK(!desk.program.unresponsive && s.readable(shell));
     set.fields = OK_WINDOW_SET_APPLICATION;
@@ -269,7 +283,7 @@ void shell_tasks()
 
 void menus()
 {
-    static_assert(sizeof(ok_window_reposition) == 24);
+    static_assert(sizeof(ok_window_reposition) == 28);
     ShellDesk desk;
     auto& s = desk.service;
     const auto id = desk.shown(desk.program, 690, 550, 100, 50);
@@ -296,6 +310,8 @@ void menus()
     move.x = move.y = -8192;
     move.width = 8192;
     move.height = 70;
+    CHECK(!s.reposition(desk.program, move));
+    move.token = 0xfedcba98;
     CHECK(!s.reposition(desk.other, move) && s.reposition(desk.program, move));
     CHECK(desk.at(number).width == 800 && desk.at(number).x == -690 && desk.at(number).y == -550);
     CHECK(desk.at(child).x == 100 && desk.at(child).y == 100);
@@ -307,6 +323,11 @@ void menus()
     CHECK(desk.at(number).y == -530);
     CHECK(s.set_screen(desk.compositor, Desk::screen(500, 400)));
     CHECK(desk.at(number).width == 500);
+    CHECK(code(s.reposition(desk.program, move)) == StatusCode::busy);
+    changes = desk.only(desk.program, OK_WINDOW_EVENT_CONFIGURE);
+    CHECK(changes.back().window == number && changes.back().token == move.token && changes.back().values[0] == 500);
+    CHECK(s.reposition(desk.program, move));
+    CHECK(desk.only(desk.program, OK_WINDOW_EVENT_CONFIGURE).front().token == move.token);
     desk.click(400, 350);
     CHECK(!s.reposition(desk.program, move));
     CHECK(desk.only(desk.program, OK_WINDOW_EVENT_DISMISSED).size() == 2);
@@ -332,7 +353,6 @@ struct Typing : ShellDesk
         program = {};
         CHECK(service.open(program, 1000, nullptr, &client));
         auto join = role(OK_WINDOW_ROLE_PROGRAM, desktop_number);
-        join.version = OK_WINDOW_UAPI_VERSION_2;
         CHECK(service.connect(program, 1000, join));
         field.window = shown(program, 50, 60);
         field.action = OK_WINDOW_FIELD_BEGIN;
@@ -352,7 +372,7 @@ struct Typing : ShellDesk
     Status designate(u32 pid)
     {
         Retired retired{};
-        auto status = service.designate(manager, {sizeof(ok_window_input_method), desktop_number, pid, 0}, retired);
+        auto status = service.designate(manager, {sizeof(ok_window_designate), desktop_number, pid, 0}, retired);
         collect(retired);
         return status;
     }
@@ -545,7 +565,7 @@ void engine_lifetime()
     Connection next{}, wrong{};
     Account replacement{.pid = 20}, foreign{.pid = 21};
     CHECK(service.open(next, 1000, nullptr, &replacement) && service.open(wrong, 0, nullptr, &foreign));
-    auto grant = sized<ok_window_input_method>();
+    auto grant = sized<ok_window_designate>();
     grant.desktop = desk.greeter;
     grant.pid = foreign.pid;
     CHECK(code(service.designate(desk.manager, grant, retired)) == StatusCode::permission);
@@ -559,7 +579,7 @@ void engine_lifetime()
     CHECK(desk.only(desk.program, OK_WINDOW_EVENT_KEY).size() == 2);
     CHECK(service.connect(next, 1000, role(OK_WINDOW_ROLE_INPUT_METHOD, desk.desktop_number)));
     service.retire_process(replacement.pid, retired);
-    CHECK(next.ended && !desk.program.desktop->method && !desk.program.desktop->designated);
+    CHECK(next.ended && !desk.program.desktop->method && !desk.program.desktop->method_grant.opener);
     desk.close(next);
     desk.close(wrong);
     desk.finish_typing();
@@ -684,13 +704,43 @@ void widget_boundaries()
         CHECK(
             events[0].type == OK_WINDOW_EVENT_KEY && events[0].field == offer.field && events[0].serial == offer.serial
         );
-        CHECK(events[1].type == (tab ? OK_WINDOW_EVENT_KEY : OK_WINDOW_EVENT_BUTTON) && !events[1].field);
-        CHECK(events[2].type == OK_WINDOW_EVENT_KEY && events[2].values[0] == 31 && !events[2].field);
-        CHECK(events[3].type == OK_WINDOW_EVENT_TEXT_FIELD && !events[3].field);
+        CHECK(events[1].type == OK_WINDOW_EVENT_TEXT_FIELD && !events[1].field);
+        CHECK(events[2].type == (tab ? OK_WINDOW_EVENT_KEY : OK_WINDOW_EVENT_BUTTON) && !events[2].field);
+        CHECK(events[3].type == OK_WINDOW_EVENT_KEY && events[3].values[0] == 31 && !events[3].field);
         desk.release(30);
         desk.release(tab ? 15 : left_button);
         desk.release(31);
         CHECK(desk.only(p, OK_WINDOW_EVENT_KEY).size() == (tab ? 3 : 2));
+        desk.finish_typing();
+    }
+    for (bool same : {false, true})
+    {
+        Typing desk;
+        auto& owner = desk.program;
+        desk.shown(same ? owner : desk.other, 410, 100);
+        desk.click(70, 80);
+        desk.drain();
+        desk.enable();
+        desk.press(30);
+        desk.click(430, 120);
+        const auto events = desk.events(owner);
+        CHECK(events.size() >= 2);
+        if (same)
+        {
+            CHECK(events.front().type == OK_WINDOW_EVENT_KEY && events.front().field == desk.field.field);
+            CHECK(events.front().window == desk.field.window && !events.front().values[2]);
+        }
+        CHECK(events[same].type == OK_WINDOW_EVENT_TEXT_FIELD && events[same + 1].type == OK_WINDOW_EVENT_FOCUS);
+        desk.finish_typing();
+    }
+    {
+        Typing desk;
+        desk.enable();
+        desk.press(15);
+        desk.press(31);
+        ok_window_event batch[4]{};
+        CHECK(desk.service.read(desk.program, batch).value() == 3);
+        CHECK(batch[0].type == OK_WINDOW_EVENT_TEXT_FIELD && batch[1].values[0] == 15 && batch[2].values[0] == 31);
         desk.finish_typing();
     }
     Typing next;
@@ -792,7 +842,8 @@ void field_admission()
     desk.close(shell);
     shell = {};
     CHECK(
-        s.open(shell, 1000, nullptr, &owner) && s.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, desk.desktop_number))
+        s.open(shell, 1000, nullptr, &owner) && desk.select_shell(desk.desktop_number, 18)
+        && s.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, desk.desktop_number))
     );
     request.window = desk.window(shell, toplevel()).value();
     desk.paint(shell, request.window);
@@ -945,7 +996,7 @@ void stop_repeat()
             desk.release(14);
         }
         CHECK(desk.answer(key.serial));
-        ok_window_event_v2 first{};
+        ok_window_event first{};
         CHECK(desk.service.read(desk.program, {&first, 1}) && first.type == OK_WINDOW_EVENT_KEY && first.values[1]);
         CHECK(desk.dispatched(key.serial));
         if (!early)
@@ -1033,30 +1084,6 @@ void private_retirement()
     }
 }
 
-void popup_versions()
-{
-    Desk desk;
-    auto& s = desk.service;
-    auto& p = desk.program;
-    const auto root = desk.shown(p, 40, 50);
-    auto menu = popup(root);
-    menu.x = 11;
-    const auto id = desk.window(p, menu).value();
-    const auto configured = desk.only(p, OK_WINDOW_EVENT_CONFIGURE);
-    CHECK(configured.size() == 1 && !configured[0].values[2] && !configured[0].values[3]);
-    desk.draw(p, id, 120, 80);
-    CHECK(desk.look().back().x == 51);
-    CHECK(!s.reposition(p, {sizeof(ok_window_reposition), id, 1, 2, 3, 4}));
-    desk.finish();
-
-    Typing client;
-    menu.parent = client.field.window;
-    CHECK(client.window(client.program, menu));
-    const auto placed = client.only(client.program, OK_WINDOW_EVENT_CONFIGURE);
-    CHECK(placed.size() == 1 && placed[0].values[2] == 11 && placed[0].values[3] == menu.y);
-    client.finish_typing();
-}
-
 void stale_popup()
 {
     Typing desk;
@@ -1078,6 +1105,80 @@ void stale_popup()
     desk.finish_typing();
 }
 
+void serial_wrap()
+{
+    Desk desk;
+    auto& s = desk.service;
+    auto& p = desk.program;
+    const auto id = desk.shown(p, 100, 100);
+    auto& w = *p.windows;
+    w.serial = w.title_serial = ~u32{0};
+    auto update = sized<ok_window_set>();
+    update.window = id;
+    update.fields = OK_WINDOW_SET_TITLE;
+    update.title[0] = 'X';
+    CHECK(s.set_window(p, update) && w.title_serial == 1);
+    auto present = show(id, desk.buffer(p, picture(id)).value().buffer);
+    present.serial = 1;
+    CHECK(code(s.present(p, present)) == StatusCode::invalid_argument);
+    CHECK(s.resize(id, 120, 80) && w.serial == 1);
+    present.serial = 1U + (1U << 31);
+    CHECK(!s.present(p, present));
+    present.serial = ~u32{0};
+    CHECK(s.present(p, present));
+    p.desktop->input_serial = 0;
+    desk.press(30);
+    const auto held = p.last_serial;
+    p.desktop->input_serial = ~u32{0};
+    desk.other.last_serial = 2;
+    desk.press(31);
+    CHECK(held == 1 && p.last_serial == 2 && !desk.other.last_serial);
+    desk.finish();
+}
+
+void terminal_frames()
+{
+    for (bool engine : {false, true})
+    {
+        Typing desk;
+        desk.enable();
+        auto& c = engine ? desk.engine : desk.program;
+        auto menu = popup(desk.field.window);
+        if (engine)
+        {
+            menu = toplevel(100, 60);
+            menu.kind = OK_WINDOW_KIND_CANDIDATE;
+            menu.field = desk.field.field;
+        }
+        const auto id = desk.window(c, menu).value();
+        desk.paint(c, id);
+        desk.look();
+        auto& window = *c.windows;
+        CHECK(window.frame_composed);
+        if (engine)
+        {
+            CHECK(desk.operation(desk.program, OK_WINDOW_FIELD_END));
+        }
+        else
+        {
+            CHECK(desk.service.dismiss(id));
+        }
+        CHECK(!window.frame_composed && !window.frame_wanted);
+        CHECK(desk.only(c, OK_WINDOW_EVENT_DISMISSED).size() == 1);
+        desk.look();
+        CHECK(!window.frame_wanted && desk.only(c, OK_WINDOW_EVENT_BUFFER_RELEASED).size() == 1);
+        desk.finish_typing();
+    }
+    Desk desk;
+    const auto id = desk.shown(desk.program, 50, 50);
+    desk.look();
+    Retired retired{};
+    CHECK(desk.service.destroy_window(desk.program, id, retired));
+    CHECK(retired.windows && !retired.windows->frame_composed && !retired.windows->frame_wanted);
+    desk.collect(retired);
+    desk.finish();
+}
+
 void withdraw_pictures()
 {
     for (bool captured : {false, true})
@@ -1097,7 +1198,7 @@ void withdraw_pictures()
         {
             CHECK(desk.look().size() == 3);
         }
-        CHECK(s.reposition(p, {sizeof(ok_window_reposition), parent, 700, 0, 40, 30}));
+        CHECK(s.reposition(p, {sizeof(ok_window_reposition), parent, 700, 0, 40, 30, 1}));
         CHECK(!desk.at(parent).content && !desk.at(child).shown && s.readable(desk.compositor));
         const auto events = desk.events(p);
         unsigned frames = 0, cancellations = 0;
@@ -1126,13 +1227,58 @@ void withdraw_pictures()
     desk.finish_typing();
 }
 
+void repeated_notifications()
+{
+    Typing desk;
+    auto& s = desk.service;
+    auto& p = desk.program;
+    auto& e = desk.engine;
+    const auto first = desk.field.window;
+    const auto second = desk.window(p, toplevel()).value();
+    desk.events(p);
+    CHECK(s.ask_close(first) && s.ask_close(second));
+    ok_window_event event{};
+    CHECK(s.read(p, {&event, 1}) && event.window == second);
+    CHECK(s.ask_close(second));
+    CHECK(s.read(p, {&event, 1}) && event.window == first);
+    desk.events(p);
+    desk.enable();
+    auto menu = toplevel(100, 60);
+    menu.kind = OK_WINDOW_KIND_CANDIDATE;
+    menu.field = desk.field.field;
+    desk.paint(e, desk.window(e, menu).value());
+    desk.events(e);
+    auto output = sized<ok_window_output>();
+    CHECK(s.get_output(e, output) && s.set_screen(desk.compositor, Desk::screen(600, 500)));
+    unsigned dismissed = 0, released = 0, changed = 0;
+    for (unsigned i = 0; i < 10; ++i)
+    {
+        desk.field.field = 0;
+        CHECK(s.set_text_field(p, desk.field));
+        CHECK(s.read(e, {&event, 1}));
+        dismissed += event.type == OK_WINDOW_EVENT_DISMISSED;
+        released += event.type == OK_WINDOW_EVENT_BUFFER_RELEASED;
+        changed += event.type == OK_WINDOW_EVENT_OUTPUT_CHANGED;
+    }
+    CHECK(dismissed == 1 && released == 1 && changed == 1);
+    desk.field.field = 0;
+    CHECK(s.set_text_field(p, desk.field));
+    desk.press(30);
+    const auto events = desk.events(e);
+    CHECK(
+        events.size() == 2 && events.front().type == OK_WINDOW_EVENT_TEXT_FIELD
+        && events.back().type == OK_WINDOW_EVENT_KEY
+    );
+    desk.finish_typing();
+}
+
 void short_state_reads()
 {
     Typing desk;
     auto& s = desk.service;
     auto& p = desk.program;
     auto& e = desk.engine;
-    ok_window_event_v2 event{};
+    ok_window_event event{};
     const auto read = [&](Connection& connection)
     {
         CHECK(s.read(connection, {&event, 1}).value() == 1);
@@ -1193,7 +1339,7 @@ void exclusive_retirement()
     CHECK(s.open(manager, 0, nullptr, &manager_account) && s.connect(manager, 0, role(OK_WINDOW_ROLE_MANAGER)));
     CHECK(s.open(shell, 1000, nullptr, &shell_account));
     const auto join = role(OK_WINDOW_ROLE_SHELL, desk.desktop_number);
-    CHECK(s.connect(shell, 1000, join));
+    CHECK(desk.select_shell(desk.desktop_number, 20) && s.connect(shell, 1000, join));
     auto overlay = desk.layer(OK_WINDOW_LAYER_OVERLAY, OK_WINDOW_KEYBOARD_EXCLUSIVE);
     CHECK(s.set_layer(shell, overlay));
     desk.paint(shell, overlay.window);
@@ -1211,6 +1357,31 @@ void exclusive_retirement()
     CHECK(desk.only(successor, OK_WINDOW_EVENT_LOCKED).size() == 1);
     desk.close(successor);
     desk.close(shell);
+    desk.finish();
+}
+
+void passive_chain()
+{
+    Desk desk;
+    auto& p = desk.program;
+    auto parent = desk.shown(p, 100, 100);
+    std::vector<u32> order;
+    for (u32 i = 1; i < OK_WINDOW_MAX_WINDOWS; ++i)
+    {
+        auto menu = popup(parent);
+        menu.flags = i == 32 ? 0 : OK_WINDOW_CREATE_PASSIVE;
+        parent = desk.window(p, menu).value();
+        order.push_back(parent);
+    }
+    usize count = 0;
+    p.desktop->visit_popups([&](Window& popup) { CHECK(order.at(count++) == popup.number); });
+    CHECK(count == order.size());
+    desk.click(2, 2);
+    CHECK(desk.only(p, OK_WINDOW_EVENT_DISMISSED).size() == 32);
+    for (usize i = 0; i < order.size(); ++i)
+    {
+        CHECK(desk.at(order[i]).dismissed == (i >= 31));
+    }
     desk.finish();
 }
 
@@ -1234,6 +1405,32 @@ void one_popup_fit()
     CHECK(desk.shell.windows->shown_x == 950 && desk.shell.windows->serial == 1);
     desk.close(desk.shell);
     desk.finish();
+}
+
+void protected_pictures()
+{
+    Typing desk;
+    auto& s = desk.service;
+    CHECK(s.set_screen(desk.compositor, Desk::screen(1024, 768)));
+    auto budget = sized<ok_window_budget>();
+    CHECK(s.get_budget(desk.shell, budget) && budget.service_pixels == 1024 * 768);
+    CHECK(s.get_budget(desk.program, budget) && !budget.service_pixels);
+    auto panel = desk.layer(OK_WINDOW_LAYER_PANEL);
+    CHECK(s.set_layer(desk.shell, panel));
+    auto picture1 = picture(panel.window, 1024, 768);
+    picture1.flags = OK_WINDOW_BUFFER_SERVICE;
+    auto bad = picture1;
+    bad.window = desk.field.window;
+    CHECK(code(desk.buffer(desk.program, bad).status()) == StatusCode::permission);
+    const auto before = s.pages();
+    const auto first = desk.buffer(desk.shell, picture1).value();
+    CHECK(s.pages() == before + 768 + buffer_tables(768));
+    CHECK(!desk.buffer(desk.shell, picture1) && s.get_budget(desk.shell, budget) && !budget.service_pixels);
+    CHECK(code(s.set_screen(desk.compositor, Desk::screen(8192, 8192))) == StatusCode::no_space);
+    CHECK(desk.output().width == 1024);
+    CHECK(desk.destroy_buffer(desk.shell, first.buffer));
+    CHECK(s.get_budget(desk.shell, budget) && budget.service_pixels && s.pages() == before);
+    desk.finish_typing();
 }
 
 void repaint_budget()
@@ -1282,13 +1479,17 @@ void close_during_offer()
 void shell_tests()
 {
     close_during_offer();
+    protected_pictures();
     repaint_budget();
+    passive_chain();
     one_popup_fit();
     exclusive_retirement();
+    repeated_notifications();
     short_state_reads();
+    serial_wrap();
+    terminal_frames();
     withdraw_pictures();
     stale_popup();
-    popup_versions();
     private_retirement();
     candidate_barrier();
     stop_repeat();

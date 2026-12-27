@@ -95,6 +95,7 @@ public:
     static constexpr usize directory_capacity = 4;
     static constexpr usize module_file_capacity = 128;
     static constexpr usize kernel_file_capacity = 256;
+    static constexpr usize ordinary_window_files = 220;
     static constexpr usize file_capacity = module_file_capacity + kernel_file_capacity;
     // Top-level /dev entries the table may add: nodes without a directory
     // plus directories.
@@ -896,6 +897,12 @@ inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(u16 node, u32 
         {
             ++statistics_.refused_opens;
             return Status::no_device("the module is unloading");
+        }
+        // Reject excess opens before even a temporary slot can displace a service.
+        if (region.owner == kernel_file_slot && slots_[kernel_file_slot].files >= ordinary_window_files && call.euid
+            && !(call.flags & module_call_window_service))
+        {
+            return Status::no_space("window service reserve");
         }
         record = allocate_file(region.owner);
         if (!record)

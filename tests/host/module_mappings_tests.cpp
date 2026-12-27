@@ -626,30 +626,31 @@ void mapping_allowances()
         CHECK(table.add(&compositor, base + i * page, 1, &file, &buffer, 0, 1, true, uid, true));
     }
     CHECK(!table.reserve(&compositor, base - page, base, uid, true));
-    // Both users and the compositor are full. Only direct greeter grants qualify.
-    int greeter{}, forked{};
-    for (usize i = 0; i < user::module_mapping_greeter_reserve; ++i)
+    // Both users and the compositor are full. Only direct service picture grants qualify.
+    int service_picture{}, forked{};
+    for (usize i = 0; i < user::module_mapping_service_picture_reserve; ++i)
     {
         CHECK(table.backend().reference(&file));
-        CHECK(table.add(&greeter, base + i * page, 1, &file, &buffer, 0, 1, false, uid, false, true));
+        CHECK(table.add(&service_picture, base + i * page, 1, &file, &buffer, 0, 1, false, uid, false, true));
     }
-    CHECK(!table.reserve(&greeter, base - page, base, uid, false, true));
-    CHECK(!table.reserve(&greeter, base, base + page, uid));
-    CHECK(!table.drain([&](auto& calls, usize& at) { return table.copy(&greeter, &forked, calls, at); }));
-    auto fixed = table.reserve(&greeter, base, base + page, uid, false, true);
+    CHECK(!table.reserve(&service_picture, base - page, base, uid, false, true));
+    CHECK(!table.reserve(&service_picture, base, base + page, uid));
+    CHECK(!table.drain([&](auto& calls, usize& at) { return table.copy(&service_picture, &forked, calls, at); }));
+    auto fixed = table.reserve(&service_picture, base, base + page, uid, false, true);
     CHECK(fixed);
     table.cancel(fixed.value());
-    auto held = table.prepare(&greeter, base);
+    auto held = table.prepare(&service_picture, base);
     CHECK(
         held
-        && table.drain([&](auto& calls, usize& at) { return table.remove(&greeter, base, base + page, calls, at); })
+        && table.drain([&](auto& calls, usize& at)
+                       { return table.remove(&service_picture, base, base + page, calls, at); })
     );
-    CHECK(!table.reserve(&greeter, base, base + page, uid, false, true));
+    CHECK(!table.reserve(&service_picture, base, base + page, uid, false, true));
     CHECK(table.finish(*held));
-    auto again = table.reserve(&greeter, base, base + page, uid, false, true);
+    auto again = table.reserve(&service_picture, base, base + page, uid, false, true);
     CHECK(again);
     table.cancel(again.value());
-    CHECK(table.detach(&greeter));
+    CHECK(table.detach(&service_picture));
     CHECK(table.detach(&compositor) && table.detach(&peer) && table.detach(other));
     CHECK(table.detach(parent) && table.detach(child) && !recording.references);
 }

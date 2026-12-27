@@ -8,10 +8,6 @@ Status Service::reposition(Connection& connection, const ok_window_reposition& r
     {
         return Status::no_device("the desktop has ended");
     }
-    if (!connection.extended)
-    {
-        return Status::invalid_argument("popup coordinates require version 2");
-    }
     if (!connection.desktop)
     {
         return Status::permission("no desktop");
@@ -23,11 +19,16 @@ Status Service::reposition(Connection& connection, const ok_window_reposition& r
         return Status::no_device("no such popup");
     }
     constexpr i32 far = OK_WINDOW_MAX_EDGE;
-    if (request.x < -far || request.x > far || request.y < -far || request.y > far || !request.width || !request.height
-        || request.width > OK_WINDOW_MAX_EDGE || request.height > OK_WINDOW_MAX_EDGE)
+    if (!request.token || request.x < -far || request.x > far || request.y < -far || request.y > far || !request.width
+        || !request.height || request.width > OK_WINDOW_MAX_EDGE || request.height > OK_WINDOW_MAX_EDGE)
     {
         return Status::invalid_argument("popup placement");
     }
+    if (window->token)
+    {
+        return Status::busy("reposition pending");
+    }
+    window->token = request.token;
     window->popup_x = request.x;
     window->popup_y = request.y;
     window->popup_width = request.width;
@@ -41,14 +42,6 @@ void Service::resolve_popup(Window& window, bool force)
 {
     if (window.dismissed)
     {
-        return;
-    }
-    if (!window.connection->extended)
-    {
-        if (force)
-        {
-            configure(window, window.popup_width, window.popup_height);
-        }
         return;
     }
     const auto& work = window.connection->desktop->work;
@@ -127,22 +120,12 @@ void Service::hide_popup(Window& window)
 
 void Service::fit_popups(Desktop& desktop)
 {
-    if (!desktop.popups)
-    {
-        return;
-    }
-    // The popup list is newest first. Place parents before their children.
-    std::array<u8, OK_WINDOW_MAX_DESKTOP_WINDOWS> slots;
-    usize count = 0;
-    for (auto* popup = desktop.popups; popup; popup = popup->popup_next)
-    {
-        slots[count++] = static_cast<u8>(popup->number);
-    }
-    while (count)
-    {
-        auto& window = *desktop.index->slots[slots[--count]];
-        resolve_popup(window);
-        index_window(window);
-    }
+    desktop.visit_popups(
+        [&](Window& window)
+        {
+            resolve_popup(window);
+            index_window(window);
+        }
+    );
 }
 } // namespace ok::window

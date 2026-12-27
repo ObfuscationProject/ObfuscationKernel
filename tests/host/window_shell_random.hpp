@@ -332,6 +332,7 @@ void random_shell_requests(u32 seed)
                 break;
             }
             case 8:
+                move.token = step + 1;
                 move.x = static_cast<i32>(below(16385)) - 8192;
                 move.y = static_cast<i32>(below(16385)) - 8192;
                 move.width = 1 + below(1000);
@@ -429,9 +430,13 @@ void shell_node(Machine& machine)
     auto screen = Desk::screen(640, 480);
     CHECK(!compositor(OK_WINDOW_IOC_SET_SCREEN, screen));
     join = role(OK_WINDOW_ROLE_SHELL, desktop.desktop);
+    ok_window_designate shell_grant{sizeof(shell_grant), desktop.desktop, 4, 0};
+    CHECK(shell(OK_WINDOW_IOC_CONNECT, join) == -OK_EPERM);
+    CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_SHELL, shell_grant));
     CHECK(!shell(OK_WINDOW_IOC_CONNECT, join));
+    CHECK(manager(OK_WINDOW_IOC_DESIGNATE_SHELL, shell_grant) == -OK_EBUSY);
     join.role = OK_WINDOW_ROLE_INPUT_METHOD;
-    auto grant = sized<ok_window_input_method>();
+    auto grant = sized<ok_window_designate>();
     grant.desktop = desktop.desktop;
     grant.pid = 6;
     CHECK(original(OK_WINDOW_IOC_CONNECT, join) == -OK_EPERM);
@@ -459,6 +464,24 @@ void shell_node(Machine& machine)
     CHECK(!program(OK_WINDOW_IOC_CREATE_BUFFER, buffer));
     auto present = show(root.window, buffer.buffer);
     CHECK(!program(OK_WINDOW_IOC_PRESENT, present) && shell.poll() && manager.poll());
+    for (auto* file : {&manager, &compositor, &shell, &original})
+    {
+        const auto pid = file->call.pid;
+        const auto ready = file->poll();
+        ok_window_event event{};
+        file->call.pid = pid + 100;
+        CHECK(file->poll() == module_poll_err && file->read(&event, sizeof(event)) == -OK_EPERM);
+        CHECK(file->number(OK_WINDOW_IOC_GET_DESKTOPS, 0) == -OK_EPERM);
+        CHECK(file->number(OK_WINDOW_IOC_SET_LAYER, 0) == -OK_EPERM);
+        CHECK(file->number(OK_WINDOW_IOC_SET_SCREEN, 0) == -OK_EPERM);
+        ModuleMapping denied{};
+        CHECK(file->file->operations->mmap(*file->file, file->call, {}, denied) == -OK_EPERM);
+        file->call.pid = pid;
+        CHECK(file->poll() == ready);
+    }
+    program.call.pid = 98;
+    CHECK(program.poll() && !program(OK_WINDOW_IOC_GET_OUTPUT, output));
+    program.call.pid = 5;
     auto task = sized<ok_window_toplevel>();
     CHECK(!shell(OK_WINDOW_IOC_GET_TOPLEVEL, task) && task.window == root.window && task.pid == 5);
     auto close = sized<ok_window_task>();
@@ -515,7 +538,7 @@ void shell_node(Machine& machine)
     live.action = OK_WINDOW_FIELD_END;
     live.peer_pid = 0;
     CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, live));
-    ok_window_event_v2 reset{};
+    ok_window_event reset{};
     CHECK(
         method.read(&reset, sizeof(reset)) == sizeof(reset) && reset.type == OK_WINDOW_EVENT_TEXT_FIELD && !reset.field
     );
@@ -542,7 +565,7 @@ void shell_node(Machine& machine)
     keyboard.type(30, 1);
     keyboard.type(30, 0);
     CHECK(!seat.service(120'000'000'000ULL));
-    ok_window_event_v2 events[8]{};
+    ok_window_event events[8]{};
     method.call.pid = 8;
     CHECK(method.read(events, sizeof(events)) == -OK_EPERM);
     method.call.pid = grant.pid;
@@ -563,6 +586,7 @@ void shell_node(Machine& machine)
     auto move = sized<ok_window_reposition>();
     move.window = menu.window;
     move.width = move.height = 30;
+    move.token = 42;
     CHECK(!program(OK_WINDOW_IOC_REPOSITION, move));
     CHECK(!manager(OK_WINDOW_IOC_GET_DESKTOPS, info) && (info.entries[0].flags & OK_WINDOW_DESKTOP_READY));
     CHECK(info.entries[0].activity_ns == 120'000'000'000ULL);
@@ -604,7 +628,16 @@ void shell_node(Machine& machine)
     CHECK(manager(OK_WINDOW_IOC_RETIRE_SHELL, retire) == -OK_EPERM);
     manager.call.pid = 1;
     CHECK(!manager(OK_WINDOW_IOC_RETIRE_SHELL, retire) && shell.poll() == module_poll_hup);
-    Program fresh(machine, 1000, 4);
+    shell_grant.flags = OK_WINDOW_DESIGNATE_NEXT_OPEN;
+    CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_SHELL, shell_grant));
+    retire_process(4);
+    Program stale(machine, 1000, 4);
+    CHECK(stale(OK_WINDOW_IOC_CONNECT, join = role(OK_WINDOW_ROLE_SHELL, desktop.desktop)) == -OK_EPERM);
+    stale.close();
+    CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_SHELL, shell_grant));
+    Program rival(machine, 1000, 25), fresh(machine, 1000, 4);
+    CHECK(rival(OK_WINDOW_IOC_CONNECT, join) == -OK_EPERM);
+    rival.close();
     join = role(OK_WINDOW_ROLE_SHELL, desktop.desktop);
     CHECK(!fresh(OK_WINDOW_IOC_CONNECT, join));
     CHECK(manager(OK_WINDOW_IOC_RETIRE_SHELL, retire) == -OK_ENXIO && !fresh.poll());
@@ -613,6 +646,226 @@ void shell_node(Machine& machine)
     CHECK(shell(OK_WINDOW_IOC_GET_TOPLEVEL, task) == -OK_ENXIO && method(OK_WINDOW_IOC_RETURN_KEY, key) == -OK_ENXIO);
     CHECK(seat.release(7));
     for (auto* file : {&shell, &program, &method, &compositor, &manager})
+    {
+        file->close();
+    }
+}
+
+// Keep the old files and direct mappings alive until their replacements have drawn.
+void random_recovery(Machine& machine, u32 seed)
+{
+    std::mt19937 random(seed);
+    auto& seat = display::seat();
+    CHECK(seat.acquire(7, [](display::SeatPid) { return true; }));
+    std::vector<std::unique_ptr<Program>> files;
+    auto open = [&](u32 uid, u32 pid, u32 kind = 0, u32 number = 0) -> Program&
+    {
+        auto& file = *files.emplace_back(std::make_unique<Program>(machine, uid, pid));
+        auto join = role(kind, number);
+        CHECK(!kind || !file(OK_WINDOW_IOC_CONNECT, join));
+        return file;
+    };
+    auto inherited = [&](Program& file)
+    {
+        const auto opener = file.call.pid, ready = file.poll();
+        file.call.pid = 500 + random() % 100;
+        ok_window_event event{};
+        CHECK(file.poll() == module_poll_err && file.read(&event, sizeof(event)) == -OK_EPERM);
+        CHECK(file.number(OK_WINDOW_IOC_GET_OUTPUT, 0) == -OK_EPERM);
+        file.call.pid = opener;
+        CHECK(file.poll() == ready);
+    };
+    auto* manager = &open(0, 2, OK_WINDOW_ROLE_MANAGER);
+    auto& compositor = open(71, 7, OK_WINDOW_ROLE_COMPOSITOR);
+    auto screen = Desk::screen(1024, 510);
+    CHECK(!compositor(OK_WINDOW_IOC_SET_SCREEN, screen));
+    auto desk = sized<ok_window_desktop>(), lock = desk;
+    desk.uid = 1000;
+    lock.uid = 1200;
+    lock.flags = OK_WINDOW_DESKTOP_GREETER;
+    CHECK(!(*manager)(OK_WINDOW_IOC_CREATE_DESKTOP, desk) && !(*manager)(OK_WINDOW_IOC_CREATE_DESKTOP, lock));
+    CHECK(!manager->number(OK_WINDOW_IOC_SHOW_DESKTOP, desk.desktop));
+
+    std::vector<Program*> clients;
+    for (u32 i = 0; i < OK_WINDOW_MAX_CONNECTIONS; ++i)
+    {
+        clients.push_back(&open(desk.uid, 100 + i / 64, OK_WINDOW_ROLE_PROGRAM, desk.desktop));
+    }
+    auto& greeter = open(lock.uid, 200, OK_WINDOW_ROLE_PROGRAM, lock.desktop);
+    while (files.size() < ordinary_connections)
+    {
+        open(1500, 201);
+    }
+    CHECK(code(machine.table.open_node(machine.node, 2, greeter.call).status()) == StatusCode::no_space);
+    std::vector<u32> ids;
+    for (u32 i = 0; i < OK_WINDOW_MAX_PROGRAM_WINDOWS; ++i)
+    {
+        auto window = toplevel();
+        CHECK(!(*clients[(i < 128 ? 0 : 64) + i % 2])(OK_WINDOW_IOC_CREATE_WINDOW, window));
+        ids.push_back(window.window);
+    }
+    auto window = toplevel();
+    CHECK((*clients.back())(OK_WINDOW_IOC_CREATE_WINDOW, window) == -OK_ENOSPC);
+    CHECK(!greeter(OK_WINDOW_IOC_CREATE_WINDOW, window));
+    auto add = [&](Program& client, u32 id, u32 rows)
+    {
+        auto pixels = picture(id, 1024, rows);
+        CHECK(!client(OK_WINDOW_IOC_CREATE_BUFFER, pixels));
+        return pixels.buffer;
+    };
+    // Six slots of 511 pages leave 4,096 for the desktop and 1,029 for the greeter.
+    auto& owner = *clients.front();
+    auto fill = [&]
+    {
+        const auto root = add(owner, ids[0], 1022);
+        add(owner, ids[0], 510);
+        add(owner, ids[0], 510);
+        auto extra = picture(ids[0], 1, 1);
+        CHECK(owner(OK_WINDOW_IOC_CREATE_BUFFER, extra) == -OK_ENOSPC);
+        add(*clients[1], ids[1], 1);
+        extra.window = ids[2];
+        CHECK(owner(OK_WINDOW_IOC_CREATE_BUFFER, extra) == -OK_ENOSPC);
+        auto present = show(ids[0], root);
+        CHECK(!owner(OK_WINDOW_IOC_PRESENT, present));
+        for (u32 i = 0; i < 2; ++i)
+        {
+            add(*clients[64 + i], ids[128 + i], 1022);
+        }
+    };
+    auto fill_lock = [&]
+    {
+        add(greeter, window.window, 1022);
+        add(greeter, window.window, 4);
+    };
+    if (random() & 1U)
+    {
+        fill();
+        fill_lock();
+    }
+    else
+    {
+        fill_lock();
+        fill();
+    }
+    auto extra = picture(window.window, 1, 1);
+    CHECK(greeter(OK_WINDOW_IOC_CREATE_BUFFER, extra) == -OK_ENOSPC);
+    auto larger = Desk::screen(1024, 511);
+    CHECK(compositor(OK_WINDOW_IOC_SET_SCREEN, larger) == -OK_ENOSPC);
+    auto next = sized<ok_window_desktop>();
+    next.uid = 1500;
+    CHECK((*manager)(OK_WINDOW_IOC_CREATE_DESKTOP, next) == -OK_ENOSPC);
+    std::vector<u32> tickets;
+    for (u32 i = 0; i < user::module_mapping_capacity; ++i)
+    {
+        auto slot = areas.reserve(clients[i % 4], 4096, 8192, desk.uid + i / 2048);
+        CHECK(slot);
+        tickets.push_back(slot.value());
+    }
+    CHECK(!areas.reserve(&greeter, 4096, 8192, lock.uid));
+    std::vector<std::pair<Program*, void*>> mappings;
+    Program* previous[3]{};
+    for (u32 generation = 0; generation < 2; ++generation)
+    {
+        if (generation)
+        {
+            retire_process(manager->call.pid);
+            CHECK(manager->poll() == module_poll_hup);
+            manager = &open(0, 3, OK_WINDOW_ROLE_MANAGER);
+        }
+        inherited(*manager);
+        inherited(compositor);
+        std::array<unsigned, 3> order{0, 1, 2};
+        std::shuffle(order.begin(), order.end(), random);
+        for (auto index : order)
+        {
+            const bool engine = index == 2;
+            auto& target = index == 1 ? lock : desk;
+            if (generation && !engine)
+            {
+                auto list = sized<ok_window_desktops>();
+                CHECK(!(*manager)(OK_WINDOW_IOC_GET_DESKTOPS, list) && list.count == 2);
+                const auto& entry = list.entries[list.entries[0].desktop == target.desktop ? 0 : 1];
+                ok_window_retire_shell retire{sizeof(retire), target.desktop, entry.shell};
+                CHECK(!(*manager)(OK_WINDOW_IOC_RETIRE_SHELL, retire));
+            }
+            const u32 pid = generation ? 300 + index : (index == 1 ? 200 : engine ? 101 : 100);
+            ok_window_designate grant{sizeof(grant), target.desktop, pid, OK_WINDOW_DESIGNATE_NEXT_OPEN};
+            CHECK(!(*manager)(engine ? OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD : OK_WINDOW_IOC_DESIGNATE_SHELL, grant));
+            if (generation)
+            {
+                CHECK(previous[index]->poll() == module_poll_hup);
+            }
+            auto& service =
+                open(target.uid, pid, engine ? OK_WINDOW_ROLE_INPUT_METHOD : OK_WINDOW_ROLE_SHELL, target.desktop);
+            previous[index] = &service;
+            auto surface = ShellDesk::surface();
+            if (engine)
+            {
+                auto field = sized<ok_window_text_field>();
+                field.action = OK_WINDOW_FIELD_BEGIN;
+                field.window = ids[0];
+                CHECK(!owner(OK_WINDOW_IOC_SET_TEXT_FIELD, field));
+                surface = toplevel(screen.width, screen.height);
+                surface.kind = OK_WINDOW_KIND_CANDIDATE;
+                surface.field = field.field;
+            }
+            CHECK(!service(OK_WINDOW_IOC_CREATE_WINDOW, surface));
+            if (!engine)
+            {
+                auto layer = sized<ok_window_layer>();
+                layer.window = surface.window;
+                layer.layer = index ? OK_WINDOW_LAYER_LOCK : OK_WINDOW_LAYER_PANEL;
+                layer.anchors = 15;
+                CHECK(!service(OK_WINDOW_IOC_SET_LAYER, layer));
+            }
+            inherited(service);
+            auto& passed = *clients[1 + random() % (clients.size() - 1)];
+            const auto pid_before = passed.call.pid;
+            passed.call.pid = pid;
+            auto output = sized<ok_window_output>();
+            CHECK(!passed(OK_WINDOW_IOC_GET_OUTPUT, output) && output.height == screen.height);
+            passed.call.pid = pid_before;
+            auto budget = sized<ok_window_budget>();
+            CHECK(
+                !service(OK_WINDOW_IOC_GET_BUDGET, budget) && !budget.available_pixels
+                && budget.service_pixels == screen.width * screen.height
+            );
+            auto pixels = picture(surface.window, screen.width, screen.height);
+            CHECK(service(OK_WINDOW_IOC_CREATE_BUFFER, pixels) == -OK_ENOSPC);
+            pixels.flags = OK_WINDOW_BUFFER_SERVICE;
+            if (random() & 1U)
+            {
+                stores_until_fault = 0;
+                CHECK(service(OK_WINDOW_IOC_CREATE_BUFFER, pixels) == -OK_EFAULT);
+            }
+            CHECK(!service(OK_WINDOW_IOC_CREATE_BUFFER, pixels));
+            CHECK(service(OK_WINDOW_IOC_CREATE_BUFFER, pixels) == -OK_ENOSPC);
+            ModuleMapping mapping{};
+            CHECK(!service.file->operations
+                       ->mmap(*service.file, service.call, {pixels.offset, pixels.length, 3, 1}, mapping));
+            auto slot = areas.reserve(&service, 4096, 4096 + pixels.length, target.uid, false, mapping.service_picture);
+            CHECK(slot && mapping.service_picture);
+            tickets.push_back(slot.value());
+            mappings.emplace_back(&service, mapping.object);
+            auto present = show(surface.window, pixels.buffer);
+            CHECK(!service(OK_WINDOW_IOC_PRESENT, present));
+        }
+    }
+    CHECK(!manager->number(OK_WINDOW_IOC_END_DESKTOP, desk.desktop));
+    CHECK(!manager->number(OK_WINDOW_IOC_END_DESKTOP, lock.desktop));
+    std::shuffle(tickets.begin(), tickets.end(), random);
+    for (auto slot : tickets)
+    {
+        areas.cancel(slot);
+    }
+    std::shuffle(mappings.begin(), mappings.end(), random);
+    for (auto [file, object] : mappings)
+    {
+        file->file->operations->map_close(*file->file, object);
+    }
+    CHECK(seat.release(7));
+    std::shuffle(files.begin(), files.end(), random);
+    for (auto& file : files)
     {
         file->close();
     }

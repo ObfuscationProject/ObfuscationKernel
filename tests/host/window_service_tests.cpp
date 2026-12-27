@@ -237,8 +237,7 @@ Record sized()
 ok_window_connect role(u32 role, u32 desktop = 0)
 {
     auto record = sized<ok_window_connect>();
-    record.version = role == OK_WINDOW_ROLE_INPUT_METHOD || role == OK_WINDOW_ROLE_SHELL ? OK_WINDOW_UAPI_VERSION_2
-                                                                                         : OK_WINDOW_UAPI_VERSION;
+    record.version = OK_WINDOW_UAPI_VERSION;
     record.role = role;
     record.desktop = desktop;
     return record;
@@ -392,10 +391,10 @@ struct Model
     }
 
     // Every event the connection has, in the order a reader gets them.
-    std::vector<ok_window_event_v2> events(Connection& connection)
+    std::vector<ok_window_event> events(Connection& connection)
     {
-        std::vector<ok_window_event_v2> all;
-        ok_window_event_v2 event{};
+        std::vector<ok_window_event> all;
+        ok_window_event event{};
         while (true)
         {
             auto count = service.read(connection, {&event, 1});
@@ -443,8 +442,8 @@ void roles_and_desktops()
     CHECK(code(service.connect(alice, 1000, role(OK_WINDOW_ROLE_MANAGER))) == StatusCode::permission);
     CHECK(code(service.connect(manager, 0, role(OK_WINDOW_ROLE_MANAGER, 1))) == StatusCode::invalid_argument);
     auto wrong = role(OK_WINDOW_ROLE_MANAGER);
-    wrong.version = 3;
-    CHECK(code(service.connect(manager, 0, wrong)) == StatusCode::invalid_argument);
+    wrong.version = 2;
+    CHECK(code(service.connect(manager, 0, wrong)) == StatusCode::unsupported);
     wrong = role(OK_WINDOW_ROLE_MANAGER);
     wrong.reserved[3] = 1;
     CHECK(code(service.connect(manager, 0, wrong)) == StatusCode::invalid_argument);
@@ -532,13 +531,12 @@ struct Session : Model
     Connection manager{}, program{}, other{};
     u32 desktop_number{};
 
-    explicit Session(u32 version = OK_WINDOW_UAPI_VERSION)
+    Session()
     {
         CHECK(service.open(manager, 0, nullptr) && service.open(program, 1000, nullptr));
         CHECK(service.open(other, 1000, nullptr) && service.connect(manager, 0, role(OK_WINDOW_ROLE_MANAGER)));
         desktop_number = desktop(manager, 1000);
         auto join = role(OK_WINDOW_ROLE_PROGRAM, desktop_number);
-        join.version = version;
         CHECK(service.connect(program, 1000, join));
         CHECK(service.connect(other, 1000, join));
     }
@@ -647,16 +645,16 @@ void windows()
     // Per connection and per desktop.
     std::vector<std::unique_ptr<Connection>> programs;
     usize made = 1;
-    while (made < OK_WINDOW_MAX_DESKTOP_WINDOWS)
+    while (made < OK_WINDOW_MAX_PROGRAM_WINDOWS)
     {
         programs.push_back(std::make_unique<Connection>());
         CHECK(service.open(*programs.back(), 1000, nullptr));
         CHECK(service.connect(*programs.back(), 1000, role(OK_WINDOW_ROLE_PROGRAM, model.desktop_number)));
-        for (u32 i = 0; i < OK_WINDOW_MAX_WINDOWS && made < OK_WINDOW_MAX_DESKTOP_WINDOWS; ++i, ++made)
+        for (u32 i = 0; i < OK_WINDOW_MAX_WINDOWS && made < OK_WINDOW_MAX_PROGRAM_WINDOWS; ++i, ++made)
         {
             CHECK(model.window(*programs.back(), toplevel()));
         }
-        if (made < OK_WINDOW_MAX_DESKTOP_WINDOWS)
+        if (made < OK_WINDOW_MAX_PROGRAM_WINDOWS)
         {
             CHECK(code(model.window(*programs.back(), toplevel()).status()) == StatusCode::no_space);
         }
@@ -693,7 +691,7 @@ void buffers()
         CHECK(code(model.buffer(program, wrong).status()) == StatusCode::invalid_argument);
     }
     auto wrong = picture(window);
-    wrong.source = 1;
+    wrong.flags = 2;
     CHECK(code(model.buffer(program, wrong).status()) == StatusCode::invalid_argument);
     wrong = picture(window);
     wrong.format = 3;
@@ -755,6 +753,7 @@ void buffers()
     CHECK(service.pages() == 0 && model.records == 0);
 
     // Memory: one desktop's share, and what is kept for the login screen.
+    service.limit({1000, 1600, 100});
     Connection users[3], greeter;
     for (u32 i = 0; i < 3; ++i)
     {
@@ -765,7 +764,7 @@ void buffers()
     }
     const auto pages = [&](Connection& connection, u32 count)
     { return model.buffer(connection, picture(connection.windows->number, 1024, count)).status(); };
-    CHECK(code(pages(users[0], 400)) == StatusCode::no_space && pages(users[0], 399) && pages(users[1], 399));
+    CHECK(code(pages(users[0], 400)) == StatusCode::overflow && pages(users[0], 399) && pages(users[1], 399));
     CHECK(code(pages(users[2], 100)) == StatusCode::no_space && pages(users[2], 99));
     CHECK(code(pages(users[2], 1)) == StatusCode::no_space && service.pages() == 900);
     // Another CPU may try to spend the charge before the node frees the pages.
@@ -840,9 +839,9 @@ struct Desk : Session
     u32 now{1000};
     std::vector<u32> buffers_of{};
 
-    explicit Desk(u32 version = OK_WINDOW_UAPI_VERSION)
-        : Session(version)
+    Desk()
     {
+        service.limit({8191, 4096, 2048});
         CHECK(service.open(compositor, 71, nullptr));
         CHECK(code(service.connect(compositor, 71, role(OK_WINDOW_ROLE_COMPOSITOR))) == StatusCode::permission);
         CHECK(
@@ -972,7 +971,7 @@ struct Desk : Session
     }
 
     // The events of one kind, without the others.
-    std::vector<ok_window_event_v2> only(Connection& connection, u32 type)
+    std::vector<ok_window_event> only(Connection& connection, u32 type)
     {
         auto all = events(connection);
         std::erase_if(all, [&](const auto& event) { return event.type != type; });
@@ -1546,7 +1545,7 @@ void lock_and_seat()
     service.wheel(1, 1, desk.now);
     CHECK(desk.events(desk.program).empty());
     CHECK(code(service.set_screen(desk.compositor, Desk::screen(800, 600))) == StatusCode::no_device);
-    ok_window_event_v2 event{};
+    ok_window_event event{};
     CHECK(desk.compositor.ended && code(service.read(desk.compositor, {&event, 1}).status()) == StatusCode::no_device);
     Connection next;
     CHECK(service.open(next, 71, nullptr) && service.connect(next, 71, role(OK_WINDOW_ROLE_COMPOSITOR), true));
@@ -2006,6 +2005,7 @@ void clipboard()
         auto record = sized<ok_window_clipboard>();
         const auto pages = service.read_clipboard(connection, record);
         CHECK(pages && (record.length != 0) == (pages.value() != nullptr));
+        service.obtained_clipboard(connection, record.item);
         return std::pair{record, pages.value()};
     };
 
@@ -2057,6 +2057,8 @@ void clipboard()
     desk.press(30);
     const u32 next = desk.events(desk.program).back().serial;
     CHECK(set(desk.program, item(1, next)) && service.pages() == before + 5);
+    service.obtained_clipboard(desk.program, first.item);
+    CHECK(desk.program.clipboard_item == 2);
     desk.unmap(*pages);
     CHECK(service.pages() == before + 2);
     CHECK(code(set(desk.program, item(401 * 4096, next))) == StatusCode::invalid_argument);
@@ -2455,7 +2457,14 @@ void known_orders(u32 seed)
         }
         desk.click(110, 110);
         auto got = sized<ok_window_clipboard>();
+        auto* copying = state.read_clipboard(desk.program, got).value();
+        CHECK(desk.program.clipboard_unread && desk.program.clipboard_item != got.item);
+        desk.unmap(*copying); // Failed copyout.
+        desk.click(410, 110);
+        desk.click(110, 110);
+        CHECK(desk.program.clipboard_unread);
         desk.unmap(*state.read_clipboard(desk.program, got).value());
+        state.obtained_clipboard(desk.program, got.item);
         CHECK(desk.only(desk.program, OK_WINDOW_EVENT_CLIPBOARD).empty());
         desk.click(410, 110);
         desk.click(110, 110);
@@ -2478,7 +2487,7 @@ void known_orders(u32 seed)
         {
             CHECK(state.resize(second, 180 + random() % 30, 100));
             desk.go(420 + i, 120);
-            ok_window_event_v2 event{};
+            ok_window_event event{};
             CHECK(state.read(desk.program, {&event, 1}).value() == 1);
             key |= event.type == OK_WINDOW_EVENT_KEY;
             wheel |= event.type == OK_WINDOW_EVENT_WHEEL;
@@ -2490,7 +2499,7 @@ void known_orders(u32 seed)
         // The reader stops between the queue and the pointer; a click comes, then a movement.
         desk.press(30);
         desk.go(430, 120);
-        ok_window_event_v2 event{};
+        ok_window_event event{};
         CHECK(state.read(desk.program, {&event, 1}).value() == 1 && event.type == OK_WINDOW_EVENT_KEY);
         desk.press(left_button);
         desk.go(440, 120);
@@ -2515,12 +2524,14 @@ void known_orders(u32 seed)
     {
         Desk desk;
         auto& state = desk.service;
-        state.limit({12, 8, 4});
+        const usize spare = 6 * (469 + buffer_tables(469));
+        state.limit({12 + spare, 16, 4 + spare / 3});
         Connection login{};
         CHECK(state.open(login, 0, nullptr) && state.connect(login, 0, role(OK_WINDOW_ROLE_PROGRAM, desk.greeter)));
         const auto form = desk.window(login, toplevel()).value();
         const auto top = desk.window(desk.program, toplevel()).value();
-        const auto ordinary = [&] { CHECK(desk.buffer(desk.program, picture(top, 32, 224))); };
+        const auto ordinary = [&]
+        { CHECK(desk.buffer(desk.program, picture(top, 32, 96)) && desk.buffer(desk.program, picture(top, 32, 96))); };
         if (seed % 2)
         {
             ordinary();
@@ -2738,7 +2749,7 @@ void known_orders(u32 seed)
         auto title = sized<ok_window_title>();
         auto view = sized<ok_window_scene>();
         u64 generation{};
-        ok_window_event_v2 event{};
+        ok_window_event event{};
         for (const auto& answer :
              {state.connect(gone, 0, role(1 + random() % 4)),
               state.create_desktop(gone, desktop, index),
@@ -2787,6 +2798,7 @@ void random_requests(u32 seed)
     Connection compositor;
     CHECK(service.open(compositor, 71, nullptr));
     CHECK(service.connect(compositor, 71, role(OK_WINDOW_ROLE_COMPOSITOR), true));
+    service.limit({20000, 400, 1000});
     auto screen = Desk::screen(400, 300);
     CHECK(service.set_screen(compositor, screen));
     static_cast<void>(model.desktop(manager, 0, OK_WINDOW_DESKTOP_GREETER));
@@ -2911,6 +2923,7 @@ void random_requests(u32 seed)
             for (u32 i = 0; i < record.count; ++i)
             {
                 const auto& window = scene[i];
+                CHECK(window.size == sizeof(window));
                 CHECK(window.window == seen.windows[i][0] && window.x == seen.windows[i][1]);
                 CHECK(window.y == seen.windows[i][2] && window.picture == seen.windows[i][3]);
                 CHECK(pictures.insert(window.picture).second && window.damage_count <= OK_WINDOW_MAX_DAMAGE);
@@ -3038,7 +3051,7 @@ void random_requests(u32 seed)
         {
             now.focus = 0;
         }
-        std::array<ok_window_event_v2, 3> events{};
+        std::array<ok_window_event, 3> events{};
         while (wanted)
         {
             const auto count = service.read(connection, {events.data(), 1 + below(events.size())});
@@ -3603,7 +3616,7 @@ void random_requests(u32 seed)
         {
             pages += buffer->pages + buffer_tables(buffer->pages);
         }
-        CHECK(pages == service.pages() && pages <= 900);
+        CHECK(pages == service.pages() && pages <= 19000);
         check_places();
         // Whoever has something new to read is woken.
         everybody([&](const Connection& connection)
@@ -3689,7 +3702,12 @@ struct Program
     {
         call.pid = pid;
         call.euid = uid;
-        auto handle = machine.table.open_node(machine.node, 2, call);
+        auto opening = call;
+        if (reserved_open(pid, uid))
+        {
+            opening.flags |= module_call_window_service;
+        }
+        auto handle = machine.table.open_node(machine.node, 2, opening);
         CHECK(handle);
         file = machine.table.acquire(handle.value()).value();
         CHECK(machine.table.put(handle.value()));
@@ -3719,7 +3737,7 @@ struct Program
 
     u32 poll()
     {
-        return file->operations->poll(*file, nullptr);
+        return file->operations->poll(*file, &call);
     }
 };
 
@@ -3728,6 +3746,15 @@ void through_the_node(Machine& machine)
     const usize free_before = machine.free();
     Program manager(machine, 0), program(machine, 1000);
     auto connect = role(OK_WINDOW_ROLE_MANAGER);
+    for (auto draft : {1U, 2U})
+    {
+        for (auto role_id : {OK_WINDOW_ROLE_PROGRAM, OK_WINDOW_ROLE_COMPOSITOR})
+        {
+            auto old = role(role_id);
+            old.version = draft;
+            CHECK(program(OK_WINDOW_IOC_CONNECT, old) == -OK_EOPNOTSUPP);
+        }
+    }
     connect.size = 8;
     CHECK(manager(OK_WINDOW_IOC_CONNECT, connect) == -OK_EINVAL);
     CHECK(manager.number(OK_WINDOW_IOC_CONNECT, 0) == -OK_EFAULT && manager.number(1, 0) == -OK_ENOTTY);
@@ -3736,16 +3763,51 @@ void through_the_node(Machine& machine)
     auto desktop = sized<ok_window_desktop>();
     desktop.uid = 1000;
     // An answer that cannot be stored leaves nothing behind.
-    stores_until_fault = 0;
-    CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == -OK_EFAULT);
+    during_copy = [&]
+    {
+        auto list = sized<ok_window_desktops>();
+        CHECK(!manager(OK_WINDOW_IOC_GET_DESKTOPS, list) && !list.count);
+        CHECK(manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, 1) == -OK_ENXIO);
+        stores_until_fault = 0;
+    };
+    CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == -OK_EFAULT && !manager.poll());
     CHECK(manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, 1) == -OK_ENXIO);
     CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == 0);
     CHECK(manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, desktop.desktop) == 0);
     connect = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
+    connect.size = 16;
+    connect.reserved[0] = 42;
     CHECK(program(OK_WINDOW_IOC_CONNECT, connect) == 0 && program.poll() == 0);
+    auto budget = sized<ok_window_budget>();
+    budget.size = 8;
+    budget.available_pixels = 123;
+    CHECK(
+        !program(OK_WINDOW_IOC_GET_BUDGET, budget) && budget.size == 8 && budget.max_pixels
+        && budget.available_pixels == 123
+    );
+    budget.size = 9;
+    CHECK(program(OK_WINDOW_IOC_GET_BUDGET, budget) == -OK_EINVAL);
+
+    struct Extended
+    {
+        ok_window_desktops list;
+        u8 tail[128];
+    } extended{};
+
+    extended.list.size = sizeof(extended);
+    extended.tail[127] = 1;
+    CHECK(manager(OK_WINDOW_IOC_GET_DESKTOPS, extended) == -OK_EINVAL);
+    extended.tail[127] = 0;
+    CHECK(!manager(OK_WINDOW_IOC_GET_DESKTOPS, extended) && extended.list.size == sizeof(extended));
+    CHECK(extended.list.count == 1 && extended.list.entries[0].size == sizeof(ok_window_desktop_info));
+    extended.list.size = 8;
+    CHECK(manager(OK_WINDOW_IOC_GET_DESKTOPS, extended) == -OK_ENOSPC);
+    extended.list.size = 48;
+    extended.list.entries[1].size = 123;
+    CHECK(!manager(OK_WINDOW_IOC_GET_DESKTOPS, extended) && extended.list.entries[1].size == 123);
 
     ok_window_event events[4]{};
-    CHECK(program.read(events, sizeof(events)) == -OK_EAGAIN && program.read(events, 47) == -OK_EINVAL);
+    CHECK(program.read(events, sizeof(events)) == -OK_EAGAIN && program.read(events, 55) == -OK_EINVAL);
     auto window = toplevel();
     std::mt19937 orders(13);
     for (unsigned i = 0; i < 12; ++i)
@@ -3795,7 +3857,7 @@ void through_the_node(Machine& machine)
     CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, lost) == -OK_ENXIO && !connection.account->pages);
     CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0 && buffer.length == 1280 * 800 * 4);
     auto big = picture(window.window, 1280, 840);
-    CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, big) == -OK_ENOSPC); // The process limit.
+    CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, big) == -OK_EOVERFLOW);
 
     ModuleMapping mapping{};
     auto& operations = *program.file->operations;
@@ -3887,8 +3949,10 @@ void greeter_reserve(Machine& machine)
         connect = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
         auto window = toplevel();
         CHECK(client(OK_WINDOW_IOC_CONNECT, connect) == 0 && client(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
-        // 2,044 data pages and four tables. The revocation page takes the last ordinary slot.
-        auto buffer = picture(window.window, 1024, 2044);
+        // Two pictures charge 2,044 data pages and four tables.
+        auto buffer = picture(window.window, 1024, 1022);
+        CHECK(client(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0);
+        pages += buffer.height;
         if (i == 2)
         {
             CHECK(client(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == -OK_ENOSPC);
@@ -3902,7 +3966,7 @@ void greeter_reserve(Machine& machine)
         ModuleMapping mapping{};
         auto& operations = *client.file->operations;
         CHECK(operations.mmap(*client.file, client.call, {buffer.offset, buffer.length, 3, 1}, mapping) == 0);
-        CHECK(mapping.greeter == (i == 3) && !mapping.read_only);
+        CHECK(!mapping.service_picture && !mapping.read_only);
         operations.map_close(*client.file, mapping.object);
     }
     for (auto& client : clients)
@@ -4009,7 +4073,7 @@ void through_the_seat(Machine& machine)
     CHECK(seat.add_input(second_keyboard, "second keyboard").value() == 1);
     const auto alive = [](display::SeatPid) { return true; };
     CHECK(seat.acquire(7, alive) && seat.recent_holder() == 7);
-    Program manager(machine, 0), program(machine, 1000), compositor(machine, 71), intruder(machine, 0);
+    Program manager(machine, 0), program(machine, 1000), compositor(machine, 71, 7), intruder(machine, 0, 8);
     auto connect = role(OK_WINDOW_ROLE_MANAGER);
     auto desktop = sized<ok_window_desktop>();
     desktop.uid = 1000;
@@ -4052,8 +4116,6 @@ void through_the_seat(Machine& machine)
     keyboard.type(32, 1);
     keyboard.type(32, 0);
     CHECK(!seat.service(300'000) && seat.input_readable(7, index));
-    intruder.call.pid = 8;
-    compositor.call.pid = 7;
     connect = role(OK_WINDOW_ROLE_COMPOSITOR);
     CHECK(intruder(OK_WINDOW_IOC_CONNECT, connect) == -OK_EPERM && compositor(OK_WINDOW_IOC_CONNECT, connect) == 0);
     auto screen = Desk::screen(800, 600);
@@ -4134,6 +4196,30 @@ void through_the_seat(Machine& machine)
     CHECK(program(OK_WINDOW_IOC_SET_CLIPBOARD, copied) == -OK_EPERM && machine.free() == before);
     copied.serial = events[0].serial;
     CHECK(program(OK_WINDOW_IOC_SET_CLIPBOARD, copied) == 0 && copied.item == 1);
+    {
+        Program reader(machine, 1000, 37);
+        auto join = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
+        auto target = toplevel();
+        CHECK(!reader(OK_WINDOW_IOC_CONNECT, join) && !reader(OK_WINDOW_IOC_CREATE_WINDOW, target));
+        auto pixels = picture(target.window);
+        CHECK(!reader(OK_WINDOW_IOC_CREATE_BUFFER, pixels));
+        auto draw = show(target.window, pixels.buffer);
+        CHECK(!reader(OK_WINDOW_IOC_PRESENT, draw));
+        const auto& recipient = *static_cast<Connection*>(reader.file->private_data);
+        auto get = sized<ok_window_clipboard>();
+        get.data = reinterpret_cast<uptr>(back.data());
+        get.length = 5;
+        for (int store : {0, 1})
+        {
+            stores_until_fault = store; // Data first, then the reply.
+            CHECK(reader(OK_WINDOW_IOC_GET_CLIPBOARD, get) == -OK_EFAULT);
+            CHECK(recipient.clipboard_unread && !recipient.clipboard_item);
+        }
+        CHECK(
+            !reader(OK_WINDOW_IOC_GET_CLIPBOARD, get) && recipient.clipboard_item == 1 && !recipient.clipboard_unread
+        );
+        reader.close();
+    }
     const usize with_item = machine.free();
     for (const u32 length : {0U, 7U})
     {
@@ -4153,7 +4239,6 @@ void through_the_seat(Machine& machine)
     pasted.data = reinterpret_cast<uptr>(twice.data());
     CHECK(program(OK_WINDOW_IOC_GET_CLIPBOARD, pasted) == 0 && pasted.item == 1);
     CHECK(!std::memcmp(twice.data(), text.data(), text.size()));
-    pasted = sized<ok_window_clipboard>();
     pasted = sized<ok_window_clipboard>();
     pasted.length = 5;
     CHECK(program(OK_WINDOW_IOC_GET_CLIPBOARD, pasted) == -OK_EFAULT);
@@ -4455,8 +4540,7 @@ void through_the_seat(Machine& machine)
     CHECK(seat.acquire(7, alive));
     for (const bool lock_first : {true, false})
     {
-        Program next(machine, 71);
-        next.call.pid = 7;
+        Program next(machine, 71, 7);
         CHECK(next(OK_WINDOW_IOC_CONNECT, connect) == 0 && next(OK_WINDOW_IOC_GET_SCENE, scene) == 0);
         CHECK(!seat.service(second) && flip(second) && fake_screen.host == picture_of_desktop);
         if (lock_first)
@@ -4479,8 +4563,7 @@ void through_the_seat(Machine& machine)
         CHECK(flip(second) && fake_screen.host == (std::array<u32, 8>{}));
         CHECK(manager.number(OK_WINDOW_IOC_UNLOCK, user) == 0 && manager.number(OK_WINDOW_IOC_SHOW_DESKTOP, user) == 0);
     }
-    Program exiting(machine, 71);
-    exiting.call.pid = 7;
+    Program exiting(machine, 71, 7);
     CHECK(exiting(OK_WINDOW_IOC_CONNECT, connect) == 0 && exiting(OK_WINDOW_IOC_GET_SCENE, scene) == 0);
     CHECK(flip(second) && manager.number(OK_WINDOW_IOC_LOCK, user) == 0);
     fake_screen.fail = true;
@@ -4558,8 +4641,7 @@ void through_the_seat(Machine& machine)
     static_cast<void>(seat.service(4));
     CHECK(seat.input_readable(8, index) && seat.read_input(8, index, 4, raw).value() == 2);
     // Another program gets the seat between two passes.
-    Program last(machine, 71);
-    last.call.pid = 8;
+    Program last(machine, 71, 8);
     CHECK(last(OK_WINDOW_IOC_CONNECT, connect) == 0);
     CHECK(seat.release(8) && seat.acquire(9, alive) && seat.service(5) == 0 && last.poll() == module_poll_hup);
     last.close();
@@ -4588,11 +4670,9 @@ void full_desktop(Machine& machine)
     CHECK(compositor(OK_WINDOW_IOC_SET_SCREEN, screen) == 0);
     connect = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
     std::vector<std::unique_ptr<Program>> clients;
-    constexpr usize count = OK_WINDOW_MAX_DESKTOP_WINDOWS;
+    constexpr usize count = OK_WINDOW_MAX_PROGRAM_WINDOWS;
     std::array<int, 8> owners{};
-    static_assert(
-        count >= 256 && OK_WINDOW_MAX_CONNECTIONS == 224 && desktop_connection_capacity == OK_WINDOW_MAX_CONNECTIONS
-    );
+    static_assert(count == 247 && desktop_connection_capacity == OK_WINDOW_MAX_CONNECTIONS);
     for (usize i = 0; i < desktop_connection_capacity; ++i)
     {
         clients.push_back(std::make_unique<Program>(machine, desktop.uid, 100 + i % owners.size()));
@@ -4655,18 +4735,49 @@ void full_desktop(Machine& machine)
         CHECK(entries[i].window == numbers[i] && entries[i].damage_count);
         CHECK(map(compositor, &compositor, i, entries[i].offset) == frames[i]);
     }
+    // No ordinary file, desktop connection or window slot remains for this UID.
+    ok_window_designate grant{sizeof(grant), desktop.desktop, 400, OK_WINDOW_DESIGNATE_NEXT_OPEN};
+    CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_SHELL, grant));
+    Program support(machine, desktop.uid, 400);
+    CHECK(support(OK_WINDOW_IOC_CONNECT, connect) == -OK_EPERM);
+    auto as_shell = role(OK_WINDOW_ROLE_SHELL, desktop.desktop);
+    CHECK(!support(OK_WINDOW_IOC_CONNECT, as_shell));
+    for (u32 i = 0; i < OK_WINDOW_MAX_LAYERS; ++i)
+    {
+        auto layer = toplevel(0, 0);
+        layer.kind = OK_WINDOW_KIND_LAYER;
+        CHECK(!support(OK_WINDOW_IOC_CREATE_WINDOW, layer));
+    }
+    CHECK(support(OK_WINDOW_IOC_CREATE_WINDOW, full) == -OK_ENOSPC);
+    auto* panel = static_cast<Connection*>(support.file->private_data)->windows;
+    auto protected_buffer = picture(panel->number, 800, 40);
+    protected_buffer.flags = OK_WINDOW_BUFFER_SERVICE;
+    CHECK(!support(OK_WINDOW_IOC_CREATE_BUFFER, protected_buffer));
+    ModuleMapping direct{}, duplicate{};
+    auto& ops = *support.file->operations;
+    CHECK(
+        !ops.mmap(*support.file, support.call, {protected_buffer.offset, 4096, 3, 1}, direct) && direct.service_picture
+    );
+    CHECK(
+        !ops.mmap(*support.file, support.call, {protected_buffer.offset, 4096, 3, 1}, duplicate)
+        && !duplicate.service_picture
+    );
+    ops.map_close(*support.file, direct.object);
+    ops.map_close(*support.file, duplicate.object);
+    support.close();
+
     // Invisible windows keep their pictures but do not join the delivered frame.
     auto hidden = sized<ok_window_desktop>();
     hidden.uid = 1001;
     CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, hidden) == 0);
     connect = role(OK_WINDOW_ROLE_PROGRAM, hidden.desktop);
     std::vector<std::unique_ptr<Program>> others;
-    for (usize i = 0; i < count / OK_WINDOW_MAX_WINDOWS; ++i)
+    for (usize i = 0; i * OK_WINDOW_MAX_WINDOWS < count; ++i)
     {
         others.push_back(std::make_unique<Program>(machine, hidden.uid, 200 + i));
         auto& client = *others.back();
         CHECK(client(OK_WINDOW_IOC_CONNECT, connect) == 0);
-        for (usize j = 0; j < OK_WINDOW_MAX_WINDOWS; ++j)
+        for (usize j = 0; j < OK_WINDOW_MAX_WINDOWS && i * OK_WINDOW_MAX_WINDOWS + j < count; ++j)
         {
             auto window = toplevel(32, 32);
             CHECK(client(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
@@ -4680,7 +4791,7 @@ void full_desktop(Machine& machine)
     CHECK(areas.statistics().areas == count * 5);
     auto* desk = static_cast<Connection*>(clients.front()->file->private_data)->desktop;
     CHECK(desk->index->highest(799, 599, false) == nullptr);
-    CHECK(desk->index->highest(32, 34, false)->number == numbers[count - 8]);
+    CHECK(desk->index->highest(32, 34, false)->number == numbers[(count - 1) / 8 * 8]);
     CHECK(desk->index->highest(0, 0, true)->number == numbers.back());
     // Compare the index to the scene, including frame edges and misses.
     for (i32 y = 0; y < 600; y += 7)
@@ -4766,7 +4877,8 @@ void process_limits(Machine& machine)
     clients.pop_back();
     Program reopened(machine, 1000, 17);
     CHECK(reopened(OK_WINDOW_IOC_CONNECT, connect) == 0 && reopened(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
-    auto big = picture(window.window, 1024, 2044);
+    auto big = picture(window.window, 1024, 1022);
+    CHECK(reopened(OK_WINDOW_IOC_CREATE_BUFFER, big) == 0);
     CHECK(reopened(OK_WINDOW_IOC_CREATE_BUFFER, big) == 0);
     ModuleMapping mapping{};
     CHECK(reopened.file->operations->mmap(*reopened.file, reopened.call, {big.offset, 4096, 3, 1}, mapping) == 0);
@@ -4872,11 +4984,13 @@ void release_orders(Machine& machine)
 
 void picture_exhaustion()
 {
-    Session model;
+    Desk model;
     model.service.limit({200000, 200000, 0});
+    static_assert(service_pictures == user::module_mapping_service_picture_reserve);
+    constexpr auto ordinary = last_buffer_number - service_pictures;
     const u32 window = model.window(model.program, toplevel()).value();
     std::vector<Buffer*> held;
-    for (u32 i = 0; i < last_buffer_number; ++i)
+    for (u32 i = 0; i < ordinary; ++i)
     {
         auto record = model.buffer(model.program, picture(window, 1, 1)).value();
         auto mapped = model.service.map_buffer(model.program, record.offset, record.length, false);
@@ -4887,11 +5001,23 @@ void picture_exhaustion()
     CHECK(code(model.buffer(model.program, picture(window, 1, 1)).status()) == StatusCode::no_space);
     CHECK(model.service.pages() == 2 * held.size());
     Retired retired{};
+    Connection shell{};
+    Account opener{.pid = 42};
+    auto& service = model.service;
+    ok_window_designate grant{sizeof(grant), model.desktop_number, opener.pid, 0};
+    CHECK(service.open(shell, 1000, nullptr, &opener) && service.designate(model.manager, grant, retired, true));
+    CHECK(service.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, model.desktop_number)));
+    auto layer = toplevel(0, 0);
+    layer.kind = OK_WINDOW_KIND_LAYER;
+    auto panel = picture(model.window(shell, layer).value(), 800, 40);
+    panel.flags = OK_WINDOW_BUFFER_SERVICE;
+    CHECK(model.buffer(shell, panel));
+    model.close(shell);
     model.service.unmap_buffer(*held.back(), retired);
     held.pop_back();
     model.collect(retired);
     CHECK(model.buffer(model.program, picture(window, 1, 1)));
-    CHECK(model.program.windows->buffers[0]->picture == last_buffer_number);
+    CHECK(model.program.windows->buffers[0]->picture == ordinary + 2);
     model.close(model.program);
     for (auto* buffer : held)
     {
@@ -4905,8 +5031,7 @@ void fragmented_scene(Machine& machine)
 {
     auto& seat = display::seat();
     CHECK(seat.acquire(7, [](display::SeatPid) { return true; }));
-    Program manager(machine, 0), compositor(machine, 71), program(machine, 5);
-    compositor.call.pid = 7;
+    Program manager(machine, 0), compositor(machine, 71, 7), program(machine, 5);
     auto desktop = sized<ok_window_desktop>();
     desktop.uid = 5;
     auto connect = role(OK_WINDOW_ROLE_MANAGER);
@@ -5002,8 +5127,7 @@ void race(Machine& machine)
     CHECK(manager(OK_WINDOW_IOC_CONNECT, connect) == 0);
     auto& seat = display::seat();
     CHECK(seat.acquire(7, [](display::SeatPid) { return true; }));
-    Program compositor(machine, 71);
-    compositor.call.pid = 7;
+    Program compositor(machine, 71, 7);
     connect = role(OK_WINDOW_ROLE_COMPOSITOR);
     auto screen = Desk::screen(800, 600);
     CHECK(compositor(OK_WINDOW_IOC_CONNECT, connect) == 0 && compositor(OK_WINDOW_IOC_SET_SCREEN, screen) == 0);
@@ -5134,13 +5258,13 @@ int main()
     static_assert(sizeof(ok_window_connect) == 32 && sizeof(ok_window_desktop) == 16 && sizeof(ok_window_create) == 48);
     static_assert(sizeof(ok_window_set) == 560 && sizeof(ok_window_buffer) == 48 && sizeof(ok_window_present) == 288);
     static_assert(
-        sizeof(ok_window_event) == 48 && sizeof(ok_window_screen) == 32 && sizeof(ok_window_action) == 32
+        sizeof(ok_window_event) == 56 && sizeof(ok_window_screen) == 32 && sizeof(ok_window_action) == 32
         && sizeof(ok_window_clipboard) == 96 && offsetof(ok_window_buffer, length) == 32
     );
     static_assert(
         sizeof(ok_window_scene) == 48 && sizeof(ok_window_scene_window) == 336 && sizeof(ok_window_frame) == 16
         && sizeof(ok_window_title) == 272 && offsetof(ok_window_scene, windows) == 8
-        && offsetof(ok_window_scene_window, length) == 48
+        && offsetof(ok_window_scene_window, length) == 56
     );
     shell_tests();
     roles_and_desktops();
@@ -5181,6 +5305,10 @@ int main()
     release_orders(*machine);
     process_limits(*machine);
     full_desktop(*machine);
+    for (u32 seed = 1; seed <= 4; ++seed)
+    {
+        random_recovery(*machine, seed);
+    }
 #if defined(OK_HOSTED_LOCK_MODEL)
     race(*machine);
 #endif

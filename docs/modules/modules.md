@@ -113,6 +113,16 @@ relocatable objects placed, relocated and initialized at run time, with
 dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
+## Pending window service changes
+
+The window UAPI has one version, 3, with 56-byte events. Rebuild every
+endpoint, including the compositor. The service, desktop and window
+layouts change. Kernel window opens use `module_call_window_service`
+and `SchedulerState::allocate_description` gains a service argument.
+`ModuleMapping::service_picture` identifies the protected mapping.
+Include these exported header changes in the batch's single ABI bump
+at merge and export a fresh SDK per profile and mode.
+
 ## Window service changes in ABI103
 
 - `ok/display/device.hpp` adds protected nonvirtual `InputDevice::report_loss()`
@@ -126,8 +136,7 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
   `retirement_pending()` replaces `blank_pending()`.
 - `ok/window/service.hpp` changes the service and desktop state and splits
   scene capture from copy completion. Each serial tracks delivery, completion
-  and black substitutes. These changes keep the ABI102 window records
-  and ioctl numbers.
+  and black substitutes.
 
 ## ABI history
 

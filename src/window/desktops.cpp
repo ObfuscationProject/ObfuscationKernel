@@ -15,6 +15,7 @@ Status Service::get_desktops(Connection& manager, ok_window_desktops& request)
         if (desktop.number)
         {
             auto& entry = request.entries[request.count++];
+            entry.size = sizeof(entry);
             entry.desktop = desktop.number;
             entry.uid = desktop.uid;
             entry.flags = (desktop.greeter ? OK_WINDOW_DESKTOP_GREETER : 0U)

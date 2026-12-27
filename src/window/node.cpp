@@ -23,6 +23,7 @@
 #include "ok/window/service.hpp"
 
 #include <new>
+#include <type_traits>
 #include <utility>
 
 namespace ok::window
@@ -50,9 +51,18 @@ bool revoking{};
 constinit std::array<InputDecoder, OK_INPUT_MAX_DEVICES> decoders{};
 
 constexpr usize read_chunk = 16;
+static_assert(ordinary_connections == fs::ModuleFileTable::ordinary_window_files);
+static_assert(
+    ordinary_connections + 2 * (1 + OK_WINDOW_MAX_DESKTOPS + OK_WINDOW_MAX_DESKTOPS - 1)
+    == fs::ModuleFileTable::kernel_file_capacity
+);
 
 i64 result(const Status& status)
 {
+    if (status.code() == StatusCode::unsupported)
+    {
+        return -OK_EOPNOTSUPP;
+    }
     return status ? 0 : -static_cast<i64>(syscall::ErrnoMapper::errno_for(status));
 }
 
@@ -230,6 +240,26 @@ Status run(Request&& request)
 }
 
 template <typename Record>
+constexpr bool known_size(u32 size)
+{
+    if (size >= sizeof(Record))
+    {
+        return size <= OK_WINDOW_MAX_RECORD;
+    }
+    if constexpr (std::is_same_v<Record, ok_window_desktops>)
+    {
+        return size >= 8 && (size - 8) % sizeof(ok_window_desktop_info) == 0;
+    }
+    return (std::is_same_v<Record, ok_window_connect> && size == 16)
+           || (std::is_same_v<Record, ok_window_create> && (size == 32 || size == 40))
+           || (std::is_same_v<Record, ok_window_screen> && size == 28)
+           || (std::is_same_v<Record, ok_window_frame> && size == 12)
+           || (std::is_same_v<Record, ok_window_output> && (size == 20 || size == 36))
+           || (std::is_same_v<Record, ok_window_budget> && (size == 8 || size == 12 || size == 16))
+           || (std::is_same_v<Record, ok_window_toplevel> && (size == 24 || size == 280));
+}
+
+template <typename Record>
 Status load(const ModuleCall& call, uptr address, Record& record)
 {
     u32 size{};
@@ -237,22 +267,48 @@ Status load(const ModuleCall& call, uptr address, Record& record)
     {
         return status;
     }
-    if (size != sizeof(record))
+    if (!known_size<Record>(size) || address > ~uptr{0} - (size - 1))
     {
         return Status::invalid_argument("record size");
     }
-    if (auto status = native_module_copy_from_user(call, &record, address, sizeof(record)); !status)
+    const usize bytes = size < sizeof(record) ? size : sizeof(record);
+    if (auto status = native_module_copy_from_user(call, &record, address, bytes); !status)
     {
         return status;
     }
-    // Another thread may have changed it between the copies.
-    return record.size == sizeof(record) ? Status::success() : Status::invalid_argument("record size");
+    if (record.size != size)
+    {
+        return Status::invalid_argument("record size changed");
+    }
+    for (usize at = bytes; at < size;)
+    {
+        u8 tail[64];
+        const usize count = size - at < sizeof(tail) ? size - at : sizeof(tail);
+        if (auto status = native_module_copy_from_user(call, tail, address + at, count); !status)
+        {
+            return status;
+        }
+        for (usize i = 0; i < count; ++i)
+        {
+            if (tail[i])
+            {
+                return Status::invalid_argument("unknown window fields");
+            }
+        }
+        at += count;
+    }
+    return Status::success();
 }
 
 template <typename Record>
 Status store(const ModuleCall& call, uptr address, const Record& record)
 {
-    return native_module_copy_to_user(call, address, &record, sizeof(record));
+    return native_module_copy_to_user(
+        call,
+        address,
+        &record,
+        record.size < sizeof(record) ? record.size : sizeof(record)
+    );
 }
 
 Status create_desktop(Connection& connection, const ModuleCall& call, uptr argument)
@@ -268,18 +324,19 @@ Status create_desktop(Connection& connection, const ModuleCall& call, uptr argum
     {
         return Status::no_memory("desktop index");
     }
-    if (auto status = run([&](Retired&) { return service.create_desktop(connection, record, *index); }); !status)
+    if (auto status = run([&](Retired&) { return service.reserve_desktop(connection, record); }); !status)
     {
         discard(index);
         return status;
     }
     const auto stored = store(call, argument, record);
-    if (!stored)
+    const auto finished =
+        run([&](Retired&) { return service.finish_desktop(connection, record.desktop, *index, stored.ok()); });
+    if (!finished)
     {
-        static_cast<void>(run([&](Retired& retired)
-                              { return service.end_desktop(connection, record.desktop, retired); }));
+        discard(index);
     }
-    return stored;
+    return stored ? finished : stored;
 }
 
 Status create_window(Connection& connection, const ModuleCall& call, uptr argument)
@@ -458,12 +515,13 @@ Status get_clipboard(Connection& connection, const ModuleCall& call, uptr argume
             return read.status();
         }
     );
-    if (!item)
+    if (!status)
     {
-        return status ? store(call, argument, record) : status;
+        return status;
     }
     const usize bytes = record.length < room ? record.length : room;
-    status = names_memory(call, record, bytes, true)
+    status = !item ? Status::success()
+             : names_memory(call, record, bytes, true)
                  ? copy_item(
                        *item,
                        static_cast<uptr>(record.data),
@@ -472,14 +530,24 @@ Status get_clipboard(Connection& connection, const ModuleCall& call, uptr argume
                        { return native_module_copy_to_user(call, address, from, size); }
                    )
                  : Status::fault("clipboard bytes");
-    static_cast<void>(run(
+    if (status)
+    {
+        status = store(call, argument, record);
+    }
+    return run(
         [&](Retired& retired)
         {
-            service.unmap_buffer(*item, retired);
-            return Status::success();
+            if (status)
+            {
+                service.obtained_clipboard(connection, record.item);
+            }
+            if (item)
+            {
+                service.unmap_buffer(*item, retired);
+            }
+            return status;
         }
-    ));
-    return status ? store(call, argument, record) : status;
+    );
 }
 
 Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
@@ -735,7 +803,16 @@ i64 answer(const ModuleCall& call, uptr argument, Record record, Query&& query)
     auto status = load(call, argument, record);
     if (status)
     {
+        const auto size = record.size;
         status = run([&](Retired&) { return query(record); });
+        record.size = size;
+        if constexpr (std::is_same_v<Record, ok_window_desktops>)
+        {
+            if (status && size < 8 + record.count * sizeof(ok_window_desktop_info))
+            {
+                return -OK_ENOSPC;
+            }
+        }
     }
     return result(status ? store(call, argument, record) : status);
 }
@@ -789,7 +866,16 @@ public:
             return Status::no_memory("window account");
         }
         candidate->pid = call.pid;
-        const auto status = run([&](Retired&) { return service.open(*connection, call.euid, &file, candidate); });
+        const auto status = run(
+            [&](Retired&)
+            {
+                if ((call.flags & module_call_window_service) && !service.pending_open(call.pid, call.euid))
+                {
+                    return Status::permission("expired service grant");
+                }
+                return service.open(*connection, call.euid, &file, candidate);
+            }
+        );
         if (connection->account != candidate)
         {
             discard(candidate);
@@ -834,10 +920,10 @@ public:
             {
                 return -OK_ENXIO;
             }
-            if (command != OK_WINDOW_IOC_CONNECT && (!connection.role || connection.role == OK_WINDOW_ROLE_INPUT_METHOD)
+            if ((connection.service_role() || (!connection.role && command != OK_WINDOW_IOC_CONNECT))
                 && !connection.opened_by(call.pid, call.euid))
             {
-                return connection.ended ? -OK_ENXIO : -OK_EPERM;
+                return -OK_EPERM;
             }
         }
         // A request that only reads its record.
@@ -853,9 +939,7 @@ public:
                     ok_window_connect{},
                     [&](const auto& record)
                     {
-                        if ((record.role == OK_WINDOW_ROLE_INPUT_METHOD || record.role == OK_WINDOW_ROLE_MANAGER
-                             || record.role == OK_WINDOW_ROLE_SHELL)
-                            && !connection.opened_by(call.pid, call.euid))
+                        if (record.role != OK_WINDOW_ROLE_PROGRAM && !connection.opened_by(call.pid, call.euid))
                         {
                             return Status::permission("not the role opener");
                         }
@@ -870,33 +954,19 @@ public:
                 {
                     return result(status);
                 }
-                return result(run(
-                    [&](Retired& retired)
-                    {
-                        if (!connection.ended && (call.euid || !connection.opened_by(call.pid, call.euid)))
-                        {
-                            return Status::permission("not the manager process");
-                        }
-                        return service.retire_shell(connection, record, retired);
-                    }
-                ));
+                return result(run([&](Retired& retired) { return service.retire_shell(connection, record, retired); }));
             }
+            case OK_WINDOW_IOC_DESIGNATE_SHELL:
             case OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD:
             {
-                ok_window_input_method record{};
+                ok_window_designate record{};
                 if (auto status = load(call, argument, record); !status)
                 {
                     return result(status);
                 }
                 return result(run(
                     [&](Retired& retired)
-                    {
-                        if (!connection.ended && (call.euid || !connection.opened_by(call.pid, call.euid)))
-                        {
-                            return Status::permission("not the manager process");
-                        }
-                        return service.designate(connection, record, retired);
-                    }
+                    { return service.designate(connection, record, retired, command == OK_WINDOW_IOC_DESIGNATE_SHELL); }
                 ));
             }
             case OK_WINDOW_IOC_WRITE_PTY_TEXT:
@@ -1022,13 +1092,9 @@ public:
 
     i64 read(ModuleFile& file, const ModuleCall& call, uptr address, usize size, u64&) override
     {
-        std::array<ok_window_event_v2, read_chunk> events{};
+        std::array<ok_window_event, read_chunk> events{};
         auto& connection = *static_cast<Connection*>(file.private_data);
-        const auto stride = [&]
-        {
-            const Guard guard(lock);
-            return connection.extended ? sizeof(ok_window_event_v2) : sizeof(ok_window_event);
-        }();
+        constexpr usize stride = sizeof(ok_window_event);
         const usize room = size / stride;
         if (!room)
         {
@@ -1043,11 +1109,8 @@ public:
         const auto count = [&]
         {
             const Guard guard(lock);
-            if (connection.extended != (stride == sizeof(ok_window_event_v2)))
-            {
-                return Result<usize>{Status::would_block("connection changed")};
-            }
-            if (!connection.ended && service.private_input(connection) && !connection.opened_by(call.pid, call.euid))
+            if ((connection.service_role() || (!connection.ended && service.private_input(connection)))
+                && !connection.opened_by(call.pid, call.euid))
             {
                 return Result<usize>{Status::permission("not the input endpoint")};
             }
@@ -1059,27 +1122,19 @@ public:
         }
         wake(); // A reader may have caught up with its input.
         const usize bytes = count.value() * stride;
-        if (stride == sizeof(ok_window_event))
-        {
-            // Pack the v1 prefixes forward in the same staging area.
-            auto data = std::as_writable_bytes(std::span{events});
-            for (usize i = 0; i < count.value(); ++i)
-            {
-                events[i].size = stride;
-                for (usize j = 0; j < stride; ++j)
-                {
-                    data[i * stride + j] = data[i * sizeof(ok_window_event_v2) + j];
-                }
-            }
-        }
         const auto copied = native_module_copy_to_user(call, address, events.data(), bytes);
         return copied ? static_cast<i64>(bytes) : result(copied);
     }
 
-    u32 poll(ModuleFile& file, const ModuleCall*) override
+    u32 poll(ModuleFile& file, const ModuleCall* call) override
     {
         const auto& connection = *static_cast<const Connection*>(file.private_data);
         const Guard guard(lock);
+        if ((connection.service_role() || (!connection.ended && service.private_input(connection)))
+            && (!call || !connection.opened_by(call->pid, call->euid)))
+        {
+            return connection.ended || connection.opener_retired ? module_poll_hup : module_poll_err;
+        }
         return (service.readable(connection) ? module_poll_in : 0U) | (connection.ended ? module_poll_hup : 0U);
     }
 
@@ -1089,19 +1144,21 @@ public:
         const bool write = request.protection & OK_PROT_WRITE;
         {
             const Guard guard(lock);
+            if (connection.service_role() && !connection.ended && !connection.opened_by(call.pid, call.euid))
+            {
+                return -OK_EPERM;
+            }
             if (!compositor_file(file))
             {
-                if (connection.role == OK_WINDOW_ROLE_INPUT_METHOD && !connection.ended
-                    && !connection.opened_by(call.pid, call.euid))
-                {
-                    return -OK_EPERM;
-                }
                 auto buffer = service.map_buffer(connection, request.offset, request.length, write);
                 if (!buffer)
                 {
                     return result(buffer.status());
                 }
-                mapping = {buffer.value(), 0, false, connection.desktop->greeter};
+                auto& picture = *buffer.value();
+                const bool reserved = picture.service_instance && !picture.mappings;
+                ++picture.mappings;
+                mapping = {&picture, 0, false, reserved};
                 return 0;
             }
         }
@@ -1117,7 +1174,7 @@ public:
         i64 error = -OK_ENXIO;
         {
             const Guard guard(lock);
-            if (!revoking)
+            if (!revoking && connection.opened_by(call.pid, call.euid))
             {
                 auto buffer = service.map_buffer(connection, request.offset, request.length, write);
                 if (buffer)
@@ -1170,7 +1227,9 @@ public:
             ++static_cast<PictureView*>(object)->references;
             return;
         }
-        Service::duplicate_mapping(*static_cast<Buffer*>(object));
+        auto& picture = *static_cast<Buffer*>(object);
+        ++picture.mappings;
+        Service::duplicate_mapping(picture);
     }
 
     void map_close(ModuleFile& file, void* object) override
@@ -1183,7 +1242,9 @@ public:
         static_cast<void>(run(
             [&](Retired& retired)
             {
-                service.unmap_buffer(*static_cast<Buffer*>(object), retired);
+                auto& picture = *static_cast<Buffer*>(object);
+                --picture.mappings;
+                service.unmap_buffer(picture, retired);
                 return Status::success();
             }
         ));
@@ -1318,6 +1379,12 @@ private:
 
 constinit SeatInput seat_input{};
 } // namespace
+
+bool reserved_open(u32 pid, u32 uid)
+{
+    const Guard guard(lock);
+    return service.pending_open(pid, uid);
+}
 
 void retire_process(u64 pid)
 {

@@ -3,27 +3,35 @@
 
 namespace ok::window
 {
-Status Service::designate(const Connection& manager, const ok_window_input_method& request, Retired& retired)
+Status Service::designate(const Connection& manager, const ok_window_designate& request, Retired& retired, bool shell)
 {
     if (auto status = check_manager(manager); !status)
     {
         return status;
     }
-    if (request.reserved)
+    if (request.flags & ~OK_WINDOW_DESIGNATE_NEXT_OPEN || (!request.pid && request.flags))
     {
-        return Status::invalid_argument("input method record");
+        return Status::invalid_argument("designation flags");
     }
     auto* desktop = find_desktop(request.desktop);
     if (!desktop)
     {
         return Status::no_device("no such desktop");
     }
-    if (desktop->greeter)
+    if (shell && desktop->shell)
+    {
+        return Status::busy("retire the shell first");
+    }
+    if (!shell && desktop->greeter)
     {
         return Status::permission("no input method on the greeter");
     }
-    Account* next{};
-    if (request.pid)
+    Designation grant{};
+    if (request.flags)
+    {
+        grant.next_pid = request.pid;
+    }
+    else if (request.pid)
     {
         for (auto* at = connections_; at; at = at->next)
         {
@@ -31,25 +39,28 @@ Status Service::designate(const Connection& manager, const ok_window_input_metho
             {
                 if (at->owner != desktop->uid)
                 {
-                    return Status::permission("another user's engine");
+                    return Status::permission("another user's opener");
                 }
-                next = at->account;
+                grant.opener = at;
                 break;
             }
         }
-        if (!next)
+        if (!grant.opener)
         {
-            return Status::no_device("no live engine opener");
+            return Status::no_device("no live service opener");
         }
     }
-    revoke_method(*desktop, retired);
-    desktop->designated = next;
+    if (!shell)
+    {
+        revoke_method(*desktop, retired);
+    }
+    (shell ? desktop->shell_grant : desktop->method_grant) = grant;
     return Status::success();
 }
 
 void Service::revoke_method(Desktop& desktop, Retired& retired)
 {
-    desktop.designated = nullptr;
+    desktop.method_grant = {};
     auto* method = desktop.method;
     if (!method)
     {
@@ -88,7 +99,7 @@ Status Service::set_text_field(Connection& connection, ok_window_text_field& req
         return Status::invalid_argument("field record");
     }
     auto* desktop = connection.desktop;
-    if (!connection.extended || !desktop || desktop->greeter || !connection.account || connection.opener_retired
+    if (!desktop || desktop->greeter || !connection.account || connection.opener_retired
         || connection.owner != desktop->uid
         || (connection.role != OK_WINDOW_ROLE_PROGRAM && !(check && desktop->method == &connection)))
     {
@@ -437,13 +448,7 @@ void Service::revoke_pty(u64 generation)
 {
     if (pty_ && generation == generation_)
     {
-        auto* owner = field_ ? field_->connection : nullptr;
         end_field(true);
-        if (owner)
-        {
-            // Finish the recovered batch and reset before new direct input.
-            owner->pass = {owner->windows, owner->queue_count, 0, true, false};
-        }
     }
 }
 
@@ -484,7 +489,7 @@ void Service::end_field(bool recover)
     if (auto* method = owner.desktop->method)
     {
         // All ordered engine events belong to the retired field.
-        method->pass = {};
+        method->pass.queued = 0;
         method->queue_count = 0;
         watch_queue(*method);
         field_changed(*method);
@@ -553,6 +558,7 @@ void Service::dismiss_candidate()
     {
         scene_changed();
     }
+    window.cancel_frame();
     window.dismissed = true;
     window.dismissed_unread = true;
     window.dismissed_serial = 0;

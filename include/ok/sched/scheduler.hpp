@@ -1181,7 +1181,7 @@ public:
         return description_use_.refused + endpoint_use_.refused + pipe_use_.refused;
     }
 
-    Result<u16> allocate_description(OpenFileDescription description);
+    Result<u16> allocate_description(OpenFileDescription description, bool window_service = false);
     // Frees an allocated description that never got a reference.
     void discard_description(u16 id);
     // Linux desktop ABI objects (desktop_objects.hpp, docs/modules/desktop-abi.md),

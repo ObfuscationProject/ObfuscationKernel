@@ -48,8 +48,10 @@ constexpr usize buffer_tables(usize pages)
 // Opaque page offsets fit even a 32-bit byte offset.
 inline constexpr u32 buffer_offset_shift = 12;
 inline constexpr u32 last_buffer_number = 0xffff;
-// Connections one user other than root may hold open, in all roles.
-inline constexpr u32 user_connection_capacity = 224;
+// Two generations per shell and per ordinary desktop's engine.
+inline constexpr u32 service_pictures = 2 * (2 * OK_WINDOW_MAX_DESKTOPS - 1);
+inline constexpr u32 user_connection_capacity = OK_WINDOW_MAX_CONNECTIONS;
+inline constexpr u32 ordinary_connections = 256 - service_pictures - 2;
 inline constexpr u32 desktop_connection_capacity = OK_WINDOW_MAX_CONNECTIONS;
 inline constexpr u32 process_connection_capacity = 64;
 inline constexpr u32 process_window_capacity = OK_WINDOW_MAX_DESKTOP_WINDOWS / 2;
@@ -96,6 +98,7 @@ struct Account
 struct Buffer
 {
     Account* account{};
+    u64 service_instance{};
     Buffer* next{}; // Held picture bucket or Retired list.
     u32 number{};
     u32 width{};
@@ -110,6 +113,7 @@ struct Buffer
     bool release_unread{};
     u32 picture{};    // Its number for the compositor; 0 for a clipboard item.
     u32 references{}; // Window, pending reply and mappings.
+    u32 mappings{};   // Direct program views and their copies.
     u32 desktop{};    // The number of the desktop it is charged to.
 };
 
@@ -178,6 +182,13 @@ struct Window
     bool close_unread{};
     bool dismissed_unread{};
     bool frame_unread{};
+    u32 token{};
+
+    void cancel_frame()
+    {
+        frame_wanted = frame_composed = frame_unread = false;
+    }
+
     u32 dismissed_serial{}; // DISMISSED for popups, outside CLOSE for overlays.
     bool pointer_unread{};
     bool pointer_inside{};
@@ -227,9 +238,16 @@ struct Layer
 
 using WindowMask = std::array<u32, OK_WINDOW_MAX_DESKTOP_WINDOWS / 32>;
 
+struct Designation
+{
+    Connection* opener{};
+    u32 next_pid{};
+};
+
 struct Desktop
 {
-    u32 number{}; // 0: a free slot.
+    u32 number{}; // Zero until publication.
+    u32 reserved{};
     u32 uid{};
     u32 input_serial{};
     bool caps_lock{};
@@ -246,9 +264,27 @@ struct Desktop
     u32 windows{};
     WindowIndex* index{};
     Window* popups{};
+
+    template <typename Visit>
+    void visit_popups(Visit&& visit)
+    {
+        // Snapshot newest first. A visit may unlink its popup.
+        std::array<u8, OK_WINDOW_MAX_DESKTOP_WINDOWS> slots;
+        usize count = 0;
+        for (auto* popup = popups; popup; popup = popup->popup_next)
+        {
+            slots[count++] = static_cast<u8>(popup->number);
+        }
+        while (count)
+        {
+            visit(*index->slots[slots[--count]]);
+        }
+    }
+
     Connection* shell{};
     u64 shell_generation{};
-    Account* designated{};
+    Designation shell_grant{}, method_grant{};
+    std::array<Buffer*, 4> protected_pictures{}; // Two shells, then two engines.
     Connection* method{};
     Connection* observers{};
     std::array<Layer, OK_WINDOW_MAX_LAYERS> layers{};
@@ -309,13 +345,20 @@ struct Connection
     Window* reservations{};
     u32 window_count{};
     u32 last_buffer{};
+    u32 reserved_role{};
+    u32 reserved_desktop{};
+    u64 service_instance{};
 
     [[nodiscard]] bool opened_by(u32 pid, u32 uid) const
     {
         return pid && account && !opener_retired && account->pid == pid && owner == uid;
     }
 
-    bool extended{};
+    [[nodiscard]] bool service_role() const
+    {
+        return role && role != OK_WINDOW_ROLE_PROGRAM;
+    }
+
     bool opener_retired{};
     bool ended{}; // Its desktop is gone.
     bool ended_unread{};
@@ -348,6 +391,7 @@ struct Connection
         bool active{};
         bool motion{};
         u8 state{};
+        Window* close{};
     } pass{};
 
     u32 queue_head{};
@@ -393,12 +437,18 @@ public:
     // caller holds the seat lease.
     // The node lends a fresh account. Only the first open retains it.
     Status open(Connection& connection, u32 uid, void* file, Account* candidate = nullptr);
+    Designation* pending_open(u32 pid, u32 uid, Connection* connection = nullptr);
     void retire_process(u32 pid, Retired& retired);
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
     Status retire_shell(const Connection& manager, const ok_window_retire_shell& request, Retired& retired);
-    Status designate(const Connection& manager, const ok_window_input_method& request, Retired& retired);
+    Status designate(
+        const Connection& manager,
+        const ok_window_designate& request,
+        Retired& retired,
+        bool shell = false
+    );
     Status set_text_field(Connection& connection, ok_window_text_field& request, bool defer = false);
 
     void bind_pty(sched::PtyField& field)
@@ -424,6 +474,8 @@ public:
     Status get_desktops(Connection& manager, ok_window_desktops& request);
     void activity(u64 nanoseconds);
     Status create_desktop(const Connection& manager, ok_window_desktop& request, WindowIndex& index);
+    Status reserve_desktop(const Connection& manager, ok_window_desktop& request);
+    Status finish_desktop(const Connection& manager, u32 number, WindowIndex& index, bool copied);
     Status end_desktop(const Connection& manager, uptr number, Retired& retired);
     Status show_desktop(const Connection& manager, uptr number);
     Status lock_desktop(const Connection& manager, uptr number, u64 nanoseconds);
@@ -470,6 +522,7 @@ public:
     // Describes the item in `request` and refers to its pages until unmap_buffer;
     // null when it is empty.
     Result<Buffer*> read_clipboard(Connection& connection, ok_window_clipboard& request);
+    void obtained_clipboard(Connection& connection, u32 item);
 
     // The compositor's screen, and the input of the seat while it is connected.
     [[nodiscard]] Status check_compositor(const Connection& connection) const;
@@ -519,7 +572,7 @@ public:
     Status dismiss(u32 popup);
 
     // Whole events, as many as fit; would_block when none is due.
-    Result<usize> read(Connection& connection, std::span<ok_window_event_v2> out);
+    Result<usize> read(Connection& connection, std::span<ok_window_event> out);
     [[nodiscard]] bool readable(const Connection& connection) const;
     [[nodiscard]] bool private_input(const Connection& connection) const;
 
@@ -732,6 +785,15 @@ private:
     void hang_up(Connection& connection, Retired& retired);
     void drop_buffer(Buffer& buffer, Retired& retired);
     void release_account(Account& account, Retired& retired);
+
+    struct Space
+    {
+        usize total{};
+        usize ordinary{};
+        bool fits{};
+    };
+
+    Space space(const ok_window_screen& screen) const;
     Status charge(Desktop& desktop, usize pages, Buffer& record);
     [[nodiscard]] bool newest_press(const Connection& connection, u32 serial) const;
     // Tells the program with the focus about an item it does not know.
@@ -770,6 +832,7 @@ private:
     Connection* wakes_{}; // Each once, newest first.
     usize pages_{};
     usize ordinary_pages_{};
+    u64 last_instance_{};
     PageLimits limits_{};
 
     enum class ScenePhase : u8
@@ -802,6 +865,7 @@ private:
     u32 exposed_{};   // Displays that may still show a desktop.
     u32 uncovered_{}; // Those still awaiting a full post-lock present.
     u32 last_picture_{};
+    u32 ordinary_pictures_{};
     std::array<u64, (last_buffer_number + 1) / 64> pictures_{}; // The numbers in use.
 
     ok_window_screen screen_{};

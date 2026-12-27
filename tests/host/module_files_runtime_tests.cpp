@@ -367,7 +367,7 @@ void check_mapping_fork(Kernel& kernel, sched::ProcessControlBlock& process)
     // The reserve follows the node's grant, even for MAP_FIXED.
     static sched::ProcessResources view;
     ModuleFile window{&operations, nullptr, nullptr, fs::window_major, fs::window_minor, 0, 0};
-    const auto place = [&](ModuleFile* source, bool read_only, bool fixed, bool greeter = false)
+    const auto place = [&](ModuleFile* source, bool read_only, bool fixed, bool service_picture = false)
     {
         return native::native_mmap_module(
             view,
@@ -380,7 +380,7 @@ void check_mapping_fork(Kernel& kernel, sched::ProcessControlBlock& process)
             hw::page_read,
             read_only,
             uid,
-            greeter
+            service_picture
         );
     };
     CHECK(!place(file.value(), true, false) && !place(&window, false, true));
@@ -716,6 +716,7 @@ void window_waits(Kernel& kernel)
     put(0, ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_MANAGER, 0, {}});
     CHECK(native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
     auto& process = *scheduler.find(client.value());
+    process.set_credentials(user::default_user_credentials());
     auto& thread = process.leader();
     CHECK(process.process_slot() != 0);
     thread.native_active = true;
@@ -724,11 +725,47 @@ void window_waits(Kernel& kernel)
         put(0, ok_window_desktop{sizeof(ok_window_desktop), process.credentials().euid, 0, 0});
         CHECK(native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_CREATE_DESKTOP, ua(0)) == 0);
         const auto number = get<ok_window_desktop>(0).desktop;
+        put(0,
+            ok_window_designate{
+                sizeof(ok_window_designate),
+                number,
+                static_cast<u32>(client.value()),
+                OK_WINDOW_DESIGNATE_NEXT_OPEN
+            });
+        CHECK(!native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_DESIGNATE_SHELL, ua(0)));
         pid = client.value();
         CHECK(posix.activate(pid));
+        std::array<u16, sched::max_open_descriptions> occupied{};
+        usize held = 0;
+        while (auto slot = scheduler.allocate_description({}))
+        {
+            CHECK(scheduler.retain_description(slot.value()));
+            occupied[held++] = slot.value();
+        }
+        auto panel = posix.open("/dev/windows", posix::o_RDWR);
+        CHECK(panel);
+        put(0, ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_SHELL, number, {}});
+        CHECK(!native_call(syscall::Number::ioctl, panel.value(), OK_WINDOW_IOC_CONNECT, ua(0)));
+        CHECK(!posix.open("/dev/windows", posix::o_RDWR));
+        put(128, ok_pollfd{panel.value(), OK_POLLIN, 0});
+        CHECK(!native_call(syscall::Number::poll, ua(128), 1, 0));
+        CHECK(posix.close(panel.value()));
+        while (held)
+        {
+            CHECK(scheduler.release_description(occupied[--held]));
+        }
         auto window = posix.open("/dev/windows", posix::o_RDWR);
         CHECK(window);
         const auto fd = window.value();
+        // The same open description is a manager only for its live opener.
+        constexpr i32 inherited = 61;
+        const auto id = scheduler.find(manager.value())->fd_table().entry(control.value())->description;
+        CHECK(scheduler.install_descriptor(process.resources(), inherited, id));
+        put(128, ok_pollfd{inherited, OK_POLLIN, 0});
+        CHECK(native_call(syscall::Number::poll, ua(128), 1, 0) == 1 && get<ok_pollfd>(128).revents == OK_POLLERR);
+        CHECK(native_call(syscall::Number::read, inherited, ua(128), sizeof(ok_window_event)) == -OK_EPERM);
+        CHECK(native_call(syscall::Number::ioctl, inherited, OK_WINDOW_IOC_END_DESKTOP, number) == -OK_EPERM);
+        CHECK(posix.close(inherited));
         put(0,
             ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_PROGRAM, number, {}});
         CHECK(native_call(syscall::Number::ioctl, fd, OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
@@ -742,8 +779,9 @@ void window_waits(Kernel& kernel)
             {
                 CHECK(posix.close(original.value()));
             }
+            put(256, std::array<native::PipeVector, 2>{{{}, {ua(128), sizeof(ok_window_event)}}});
             const auto result = epoll ? linux_call(O::read, fd, ua(128), sizeof(ok_window_event))
-                                      : native_call(syscall::Number::read, fd, ua(128), sizeof(ok_window_event));
+                                      : native_call(syscall::Number::readv, fd, ua(256), 2);
             CHECK(result == -OK_EAGAIN && !done && thread.wait_registration.active());
             if (replace)
             {

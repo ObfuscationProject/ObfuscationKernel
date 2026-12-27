@@ -39,8 +39,11 @@ keeps the file and buffer alive until the fault finishes (`module-files.md`).
 Mode 0666: anyone may open it. What a connection may do depends on the role it
 takes, and the kernel decides that from the caller's effective uid.
 
-For input-method authorization each open identifies one live process
-image. Both the original one-argument `ok_start_userland(archive)` SDK
+Manager, shell, compositor and input method belong to the opening
+process image. A different process cannot take a role on that open,
+issue its requests, read its events or create mappings (EPERM). Poll
+and epoll use the waiting process and return POLLERR without disclosing
+readiness. Revoked roles hang up. Duplicates in the opener still work. Both the original one-argument `ok_start_userland(archive)` SDK
 entry and the standard kernel startup install window identity retirement.
 Exit, successful exec and a change of effective UID retire that identity
 under the window lock. Passed files and mappings retain charges against
@@ -56,8 +59,8 @@ Ordinary program files without private input retain their usual lifetime.
   a program operates on its own windows and buffers.
 - **Stacking.** A new toplevel goes on top. A popup goes above its toplevel's
   other popups and leaves with its parent.
-- **Client decorations.** Set `OK_WINDOW_CREATE_UNDECORATED` in the first former
-  reserved word of `ok_window_create` for a toplevel. The compositor must omit
+- **Client decorations.** Set `OK_WINDOW_CREATE_UNDECORATED` in
+  `ok_window_create.flags` for a toplevel. The compositor must omit
   its frame when the scene carries `OK_WINDOW_SCENE_UNDECORATED`. Hit testing
   stops at the content edge. Maximization reserves no frame space. A client
   can still use `ACT` with a content press for move and resize.
@@ -78,11 +81,15 @@ Ordinary program files without private input retain their usual lifetime.
   A toplevel CLOSE follows the input and confirmed edits already queued
   at its first request, even with a full queue. If presses for that window
   are still undecided, the request ends interception and recovers them
-  before CLOSE. Repeated requests coalesce.
+  before CLOSE. Repeated requests coalesce. Short reads resume the close
+  scan at each input boundary. Replacing a field drops obsolete engine
+  history without restarting output, release or dismissal delivery.
   An overlay outside CLOSE still precedes its click.
   Each pass first visits the engine field, output and task list once.
   A program reset waits for all earlier decisions, even if they joined
-  a previous pass late. New input cannot defer it beyond that pass.
+  a previous pass late. It precedes later direct input in the same
+  read. At a shared boundary CLOSE comes first. A terminal SYNC_LOST
+  precedes the reset after a lost queue.
   Manager reads rotate through lock slots and desktop notifications.
   A refilled field waits for the next pass. Each pass preserves focus before
   press, dismissal before its click and queued history before `SYNC_LOST`.
@@ -102,11 +109,45 @@ Ordinary program files without private input retain their usual lifetime.
   destinations before taking anything. It then takes the events or scene once.
   If a thread removes write access during the copy, the call can return
   `EFAULT` and lose only that connection's answer. The node does not restore the
-  records. A lost scene answer requests a fresh scene. A failed desktop
-  reply requests destruction. A failed window reply cancels publication.
+  records. A lost scene answer requests a fresh scene. Desktop creation reserves a
+  slot and number privately, including the greeter limit. Publication
+  requires successful copyout and the same live manager. Failed desktop
+  and window replies cancel their reservations without notification.
   A new buffer stays private until the reply succeeds. A failed reply
   cancels the slot and charge.
 - **No log line** carries a title or an application id.
+
+Record sizes include the size word. Supply sizeof the zero-initialized
+record. The header lists complete shorter prefixes. Missing input fields
+are zero, partial fields and unknown short lengths fail with EINVAL.
+Extensions through 4,096 bytes must be all zero beyond the known end.
+A reply writes only the common prefix and retains the caller's size.
+GET_DESKTOPS accepts room for whole 40-byte entries after its 8-byte
+header and returns ENOSPC if they do not fit. Scene entries are 336
+bytes. Events and array elements have fixed strides within version 3.
+
+## Names and lifetimes
+
+Use complete native-endian identifiers. Zero means absent unless specified.
+Never infer order from the magnitude of an identifier. Serials advance
+modulo 2^32, skipping zero. For PRESENT, serial zero answers no configure.
+A nonzero answer is current or older when unsigned current minus answer
+is below 2^31. Discard old state before that half-range expires. Other
+matches use equality within the lifetimes below.
+
+| Name | Scope and retirement |
+| --- | --- |
+| Open file, PID, UID | One connection per open until final release. A descriptor number can be reused on close. PID and UID describe the opening process and user, never proof of a live role. Exec, exit or effective UID change retires authority. |
+| Desktop | System number through END_DESKTOP. Numbers are never recycled before reboot. The greeter is a separate desktop. |
+| Shell generation | Nonzero 64-bit counter per desktop, valid for one shell connection. Never wraps. Use the desktop and generation together. |
+| Window, task cursor | System window number valid from publication to destruction, including destruction by an ancestor or teardown. Numbers can recur after wrap. The low byte is a slot, never a handle. Enumeration cursors belong to one walk, restart at zero after changes. |
+| Field | Nonzero system-wide 64-bit generation for one activation, never reused. Bind to the window and authenticated peers. A reset ends it, earlier ordered decisions retain their original tag. |
+| Press | Desktop serial for one physical press through release or cancellation, shared with its offer, decision, repeat stop, dispatch and associated outside dismissal. Only the latest delivered press grants attention, until another press, sync loss or desktop switch. Match the field as well for composition. |
+| Configure, token | Per window. CONFIGURE supersedes the previous geometry. The caller's nonzero reposition token belongs to one outstanding popup request until its reply or termination. |
+| Title, clipboard item | Title revision per window, zero until first change. Clipboard revision per desktop, including clear. Requery on change. Neither a serial nor a timestamp is a permanent cache key. |
+| Buffer, picture, offset | Buffer number local to a connection until detachment. System picture number held through the final buffer reference, including mappings. Map only the exact offset in the corresponding descriptor. Existing mappings keep the old object alive, but a delayed first compositor map can fail after destruction. |
+| Scene | System serial for the compositor's latest capture. Use a successfully delivered scene for display PRESENT and its FRAME_DONE. A new capture, completion or lease loss ends that use. Display flip sequences belong to the display interface. |
+| Output, time | Single output zero, scale one. Input device codes are not press identities. Milliseconds wrap modulo 2^32, including zero. Compare elapsed intervals by unsigned subtraction. Activity uses monotonic nanoseconds. |
 
 ## Input
 
@@ -171,14 +212,15 @@ the device that began it is lost, whatever other devices hold.
   the opposite edge stays in place until the resize configure is answered
   or another size supersedes it. Release alone leaves an outstanding answer anchored.
   Each further resize motion that changes the size sets a new anchor.
-- **Popups.** Version 1 keeps the requested position and size, permits a
-  different picture size and reports state and zero in CONFIGURE words
-  2 and 3. For fitted popups, GRABBED, PASSIVE and REPOSITION negotiate
-  version 2. Ask for a parent-relative rectangle at creation or with
+- **Popups.** Ask for a parent-relative rectangle at creation or with
   `REPOSITION`. `CONFIGURE` values are width, height, resolved x and y. The
   service slides each axis into the work area, reducing an oversized extent.
   A move, new work area or screen can change that answer. The original
-  preference survives. Serialize REPOSITION requests. Wait for CONFIGURE
+  preference survives. Supply a nonzero token to REPOSITION. Until read,
+  its CONFIGURE retains that token through refits, even for unchanged
+  geometry. Another request gets EBUSY. Unsolicited configurations use
+  zero. Dismissal or destruction ends outstanding placement and frame
+  waits without requiring a final FRAME. Wait for CONFIGURE
   before drawing, including the first picture. A picture exceeding the
   current extent returns EAGAIN on an older or zero serial and EINVAL
   on the current serial. The client keeps the buffer on failure.
@@ -187,7 +229,9 @@ the device that began it is lost, whatever other devices hold.
   still holds the buffer. Wait separately for BUFFER_RELEASED.
   Use GRABBED with the newest press serial received for this root to reject
   delayed openings. A press outside dismisses a grabbed or flagless popup.
-  PASSIVE skips this grab. Only GRABBED takes a serial. Ancestor dismissal
+  PASSIVE inherits survival from its parent. Outside presses mark the
+  target ancestry once, then visit each popup once, parent first.
+  Only GRABBED takes a serial. Ancestor dismissal
   and root focus loss still close descendants. The toolkit handles keyboard
   navigation at the root.
   `DISMISSED` carries the outside press serial, or zero when no
@@ -198,7 +242,9 @@ the device that began it is lost, whatever other devices hold.
   `ACT` does; `GET_CLIPBOARD` is for the program with the focus, which `CLIPBOARD`
   tells of an item it does not know. The offer ends with the focus, read or
   not. Regaining focus offers the current item again until the program has
-  got it with `GET_CLIPBOARD`, unless it set the item itself. The node copies out the proposed number
+  got it with `GET_CLIPBOARD`, unless it set the item itself. A GET counts only
+  after copying both the requested bytes and the reply, and only for the
+  observed item. The node copies out the proposed number
   before replacing or clearing the item. It rechecks the press and the item
   number under the lock. A concurrent replacement wins and the stale writer
   gets `EBUSY`. Content is never written to a log.
@@ -211,8 +257,8 @@ program's (`lib/gui`).
 
 ## Shell and output
 
-One connection with the desktop UID may take `ROLE_SHELL`. It counts as a
-program and has ordinary program operations. Only it can create `KIND_LAYER`
+One manager-designated opener with the desktop UID may take `ROLE_SHELL`.
+It can also perform ordinary window operations. Only it can create `KIND_LAYER`
 (zero width and height), at most eight. Call `SET_LAYER` before presenting
 and wait for `CONFIGURE`. Repeat to change options. Output and scale inputs
 are reserved and must be zero. Extents, margins and zones are at most 8192.
@@ -253,15 +299,11 @@ to the kernel for conditional delivery. No client-side key offer,
 
 ### Selecting the interface
 
-Use `<ok/uapi/window.h>`. These names omit the `OK_WINDOW_` prefix. Require
-`OK_WINDOW_INPUT_METHOD_VERSION == 1` at build time for this complete
-interface. The engine and composing programs must request
-`OK_WINDOW_UAPI_VERSION_2` (2) at CONNECT. EINVAL means an unsupported
-version for an otherwise valid request. Use version 1 for direct input.
-A header with only the earlier SET_TEXT_FIELD definition is insufficient.
-With an older SDK such as ABI 102, or an unsupported ioctl at runtime,
-type directly and leave the engine disabled. Use matching SDK and kernel
-builds on every profile.
+Use `<ok/uapi/window.h>` with `OK_WINDOW_UAPI_VERSION == 3` for every
+role. CONNECT rejects any other version with EOPNOTSUPP before taking
+the role. Rebuild all endpoints with the matching SDK. A failed CONNECT
+is terminal for that startup attempt. Never wait for events or presentation
+after a version error.
 
 Open `/dev/windows` with `O_RDWR | O_NONBLOCK | O_CLOEXEC`. Initialize
 each record to zero and set `size = sizeof(record)`. Pass a pointer to
@@ -271,16 +313,15 @@ Keep all 64 bits, including in socket messages.
 
 | ioctl | Record | Bytes | Use |
 | --- | --- | ---: | --- |
-| `IOC_DESIGNATE_INPUT_METHOD` | `ok_window_input_method` | 16 | Manager sets desktop and pid. Reserved zero. |
+| `IOC_DESIGNATE_SHELL`, `IOC_DESIGNATE_INPUT_METHOD` | `ok_window_designate` | 16 | Manager sets desktop, pid and flags for either designation. |
 | `IOC_SET_TEXT_FIELD` | `ok_window_text_field` | 40 | Window, field, action, peer_pid, caret rectangle. Only BEGIN writes a reply. |
 | `IOC_BEGIN_PTY_FIELD` | `ok_window_pty_field` | 40 | Program begins a field bound to a writable PTY master. Returns the generation. |
 | `IOC_WRITE_PTY_TEXT` | `ok_window_pty_text` | 280 | Program submits one conversion for that generation and master. |
 | `IOC_RETURN_KEY` | `ok_window_return_key` | 24 | Serial, field, action. Reserved zero. |
 | `IOC_CREATE_WINDOW` | `ok_window_create` | 48 | A candidate carries field at offset 40. All other kinds leave it zero. |
 
-Version 1 keeps the 48-byte `ok_window_event`. Version 2 reads whole
-56-byte `ok_window_event_v2` records with the same prefix. Both carry
-release flags at offset 40. Only version 2 carries `field` at offset 48.
+Read up to 16 whole 56-byte `ok_window_event` records per call.
+Release flags occupy offset 40 and the field generation starts at 48.
 Poll the window fd alongside the socket. POLLIN is normal,
 including on the engine fd. Drain reads through EAGAIN and dispatch the
 records in order. POLLHUP ends the role even without a readable event.
@@ -288,6 +329,9 @@ DESKTOP_ENDED ends the connection. Stop work, unmap pictures and close
 the descriptors. A later ioctl cannot reclaim the role on this open.
 
 ### Admission and revocation
+
+For guaranteed admission use the [next-open handshake](#protected-service-pictures)
+below. With flags zero the manager can also select an existing open.
 
 1. After exec, as the desktop UID, the engine opens the node and signals
    readiness to the session manager. Keep that open unconnected. The
@@ -360,7 +404,7 @@ Use nonblocking I/O. Never transfer these streams between processes.
 ### PTY fields
 
 A terminal that uses transparent composition needs both PTY requests.
-Check for `OK_WINDOW_PTY_FIELD_VERSION == 1`, connect with v2 and set
+Check for `OK_WINDOW_PTY_FIELD_VERSION == 1` and set
 `version` in both records to that constant. Fall back to direct typing
 if the extension is missing, the terminal is private or activation fails.
 Never substitute ordinary FIELD_BEGIN or decide eligibility by polling
@@ -458,7 +502,9 @@ unless a successful new activation already superseded it.
 
 - Tab, including Shift+Tab, resolves older keys first and is itself direct.
   A button delivered to the owner also resolves older keys before the
-  button. Wheel input to the owner ends interception. In all three cases
+  button, even if another toplevel of that same connection takes focus.
+  A focus transfer to another connection still cancels unanswered offers.
+  Wheel input to the owner ends interception. In all three cases
   the old field ends immediately. Following input stays direct. Finish
   the entire read batch and update widget focus before trying BEGIN again.
   Ignore a reset belonging to a batch already superseded by a new binding.
@@ -591,13 +637,22 @@ last goes away. It makes no claim about scanout or application startup.
 A manager and each shell connect on their own opens. Retirement of the
 opening image hangs up either role even if a file or mapping survives.
 A new manager inherits pending locks. Desktop lifetime is independent.
-Each 32-byte desktop entry reports the shell opener PID and a 64-bit
+Each 40-byte desktop entry reports the shell opener PID and a 64-bit
 shell generation (zero if absent). SHELL_UNRESPONSIVE tracks its ordered
 queue. INPUT_METHOD indicates an attached engine. Use a separate service
 handshake to establish readiness. A live root manager opener can send
 RETIRE_SHELL with desktop number and observed generation to withdraw a
 stalled shell including exclusive layers. A stale generation gets ENXIO.
-Existing mappings retain their charges. Reopen for the replacement.
+Existing mappings retain their charges. Use DESIGNATE_SHELL for the
+initial and replacement shell. Until designation no shell may connect.
+Both designations use the 16-byte ok_window_designate. With flags zero,
+name the child after it opens an unconnected file (the newest eligible
+open wins). With OK_WINDOW_DESIGNATE_NEXT_OPEN name a supervised child
+after exec and UID setup but before it opens the node. Use this order
+under pressure. Wait for a private ready signal, designate, then allow
+exactly one open and CONNECT. Exec, exit or UID change cancels either
+grant. Successful connection consumes it. Zero PID and flags clear a
+pending grant. DESIGNATE_SHELL returns EBUSY for an active shell.
 
 The first query subscribes that manager to coalesced `DESKTOPS_CHANGED`
 on membership, visibility, lock, role, shell responsiveness and readiness
@@ -663,8 +718,8 @@ A title is read apart (`GET_TITLE`), when its number in the scene changes.
 
 `LOCK` hides the desktop immediately. The first lock waiting for the current
 lease sets a one-second deadline. Overlapping locks keep that deadline.
-The compositor passes the `GET_SCENE` serial in the former reserved word
-of display `PRESENT`. The service rejects a missing or superseded serial
+The compositor passes the `GET_SCENE` serial in `ok_display_present.scene`
+on every display `PRESENT`. The service rejects a missing or superseded serial
 with `EAGAIN` before copying pixels. While covered it substitutes black.
 A fresh scene and `FRAME_DONE` can satisfy the lock once every exposed
 display has had a full successful present of that same scene. A partial update or failed flush
@@ -715,11 +770,7 @@ identify which resource ran out. Check the failed operation and errno.
 A program opening one descriptor per window can still hit its file limit.
 Starting a new process per window can still fill the process table.
 
-Base v1 record sizes and request numbers are unchanged. The new input
-method extension supersedes the draft field and key layouts. Recompile
-both endpoints. The final eight bytes of CREATE_WINDOW and v2 event records
-now hold a field number where applicable.
-`OK_WINDOW_MAX_CONNECTIONS` now gives the service's limit of 224 programs
+`OK_WINDOW_MAX_CONNECTIONS` now gives the service's limit of 212 programs
 per desktop. That constant sizes no wire array. The compositor uses
 `OK_WINDOW_MAX_DESKTOP_WINDOWS` for its scene, picture and title arrays.
 A desktop still has at most 256 windows, including popups and hidden windows.
@@ -729,15 +780,15 @@ whole number and the connection. Picture and buffer numbers use values
 
 | Admission | Bound | Charge and release |
 | --- | --- | --- |
-| Connections | 64 per opening PID, 224 per non-root opening UID (formerly 128), 224 programs per desktop (formerly 64) | All roles count on open. A desktop counts a program on connection. The 256 kernel files include the manager and compositor. |
-| Windows | 64 per connection, 128 per opening PID, 256 per desktop | One record on creation, returned on destruction, parent removal, desktop end or final file release. |
+| Connections | 64 per opening PID, 212 per non-root opening UID, 212 programs per desktop | 220 ordinary opens system-wide including the compositor. The 256 kernel files leave two each for the manager, nine shells and eight engines. A protected open can only connect as its intended role. |
+| Windows | 64 per connection, 128 per opening PID, 247 ordinary per desktop plus eight for its shell and one for its engine | One record on creation, returned on destruction, parent removal, desktop end or final file release. |
 | Buffer storage | Half of managed RAM less the shared revocation page globally, a quarter per desktop, an eighth reserved within the global allowance for the greeter | Data and table pages count together at every level. One opening PID can hold half a desktop allowance across all its connections. Clipboard storage counts against the desktop and global limits. Mapping lengths cover data only. |
-| Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views, eight greeter mappings and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
+| Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views, 34 service picture mappings and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
 
-GET_BUDGET returns a 16-byte snapshot. Compare width times height to
+GET_BUDGET returns a 20-byte snapshot. Compare width times height to
 max_pixels, the permanent limit per picture for two equal pictures with
-empty accounts. Version 2 refuses larger buffers with EOVERFLOW before
-charging. Version 1 retains single-picture admission. available_pixels
+empty accounts. CREATE_BUFFER refuses larger buffers with EOVERFLOW before
+charging. available_pixels
 and pair_pixels give the current maximum for one additional picture or
 each of two additional equal pictures within that safe limit. The counts
 include rounding and table charges, available PID, desktop, ordinary and
@@ -745,6 +796,39 @@ global quotas. They reserve nothing. Edge and slot limits still apply.
 On ENOSPC release idle buffers and check the budget before retrying.
 Budget all surfaces of one PID together. For a mode requiring a full
 background, leave room for the panel, overlay and other desktop clients.
+
+### Protected service pictures
+
+CREATE_DESKTOP (including an unpublished reservation) and SET_SCREEN
+must leave space for two shell pictures per desktop and two engine
+pictures per ordinary desktop. One covers the running service and one
+its replacement. Managers own no windows. Each picture can cover the
+whole current output, so a panel of any depth and the greeter lock
+fit. An unaffordable creation or mode change returns ENOSPC without
+publishing it. Before SET_SCREEN the picture allowance is zero.
+
+Set ok_window_buffer.flags to OK_WINDOW_BUFFER_SERVICE on a shell layer
+or a candidate to claim one picture per connection. Use service_pixels
+and the current output dimensions. A second protected picture for that
+connection fails with ENOSPC. Use flags zero for ordinary double
+buffering. Protected charges are separate from ordinary PID and desktop
+allowances. Both consume global storage. Each protected slot accounts
+for the larger of its held storage and the current output requirement.
+Mappings survive retirement and stay charged. Reclaim the first generation
+before depending on a second replacement. Temporary allocations and
+copy failures return their slots on rollback.
+
+At 1024 × 768, a protected slot needs 768 data pages plus two tables
+on a 64-bit profile, one on a 32-bit profile. For a greeter and one
+ordinary desktop the six slots require 4,620 or 4,614 pages. Of 8,191
+global storage pages that leaves 3,571 or 3,577. Four ordinary-desktop
+slots count against 6,143, leaving 3,063 or 3,067 ordinary pages.
+At 800 × 600 a slot costs 469 + 1 = 470 pages on either word size.
+Three ordinary desktops and a greeter require 14 × 470 = 6,580,
+including 5,640 ordinary pages. With no other charges a fourth ordinary
+desktop would exceed both limits. For other modes multiply
+ceil(width × height / 1024) plus its table count by two per shell
+and two per eligible engine. Count retained old slots after teardown too.
 
 At 16,384 managed pages a single PID has 2,048 pages. A 1280 × 1024
 pair is too large. Each of two pictures may use 1,022 data pages on
@@ -759,14 +843,22 @@ ceiling, in either order. Each charge keeps its original class until refund,
 even after desktop destruction. A 64 × 48 picture
 uses three data pages and one table page. The reserve protects quota.
 Physical allocation, record allocation and the other admission limits
-can still prevent creation. Even when users fill all ordinary mapping slots,
-programs on the greeter desktop share eight slots for direct mappings of
-their own buffers. The node checks the desktop at mmap time, so this also
-works for a non-root greeter. Old mappings occupy their slots until released.
+can still prevent creation. The first direct mapping
+of a protected picture has a service slot even if ordinary mappings are
+full. Other mappings, including fork copies, use ordinary capacity.
+Two slots per shell and engine give 2 × (9 + 8) = 34 direct mappings
+and 34 picture numbers. Adding two manager files leaves 256 − 36 = 220
+ordinary opens. Per desktop 256 − 8 − 1 = 247 windows are available to
+ordinary users. Withdrawal frees the role's windows before its successor
+connects. It need not wait for a surviving mapping to release the old file.
 
-The two 224 limits leave 32 of the kernel's 256 file slots outside
-any one desktop or non-root UID. Several users together can still fill
-the kernel file table. The opener's account follows the file through
+For NEXT_OPEN, have the supervised child report readiness after exec and
+UID setup. Designate its PID, then signal it to open and connect. This
+protects a service file even at the ordinary PID and UID limits. At saturation a root open is restricted to the manager. Use the
+canonical /dev/windows path without O_CREAT. A designated open can
+use the scheduler's system description reserve. POSIX verifies the
+resolved device and the node rechecks the grant before consuming it.
+The opener's account follows the file through
 duplication, passing and fork. A process using connections from two
 opening PIDs can therefore hold more than 128 windows.
 A mapping charges its own address space for the area. A compositor mapping
@@ -774,7 +866,7 @@ can keep the opener's buffer charge even after the program file is gone.
 The last buffer reference releases the opener and desktop charges. The
 system charge stays until the node frees the pages. Failed buffer reservations,
 allocations and buffer reply copies leave no new charge. Old compositor
-views occupy their slots until the last pin drops. Apart from the v2
+views occupy their slots until the last pin drops. Apart from the
 repaint limit, a service limit or quota gives `ENOSPC`.
 A failed allocation or mapping gives `ENOMEM`,
 and full process or global file tables give `EMFILE` or `ENFILE`. A short
@@ -785,19 +877,19 @@ scene array gives `ENOSPC` without taking the previous scene.
 Bytes below are hosted x86_64 C++23 `sizeof` values, excluding allocator
 headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
-page size is 4,096 bytes on all ten. Both wire layouts use fixed widths.
-Together, the service and empty mapping table occupy 24,560 B in this model.
+page size is 4,096 bytes on all ten. The wire layout uses fixed widths.
+Together, the service and empty mapping table occupy 25,072 B in this model.
 The desktop index and mapping pages are extra only while allocated.
 
 | Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
 | --- | --- |
-| Service | 22,776 B resident, formerly 12,712. Includes nine 808 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. Two shared rings of 64 × 32 B each for intercepted keys and waiting candidate actions. |
+| Service | 23,288 B resident. Includes nine 864 B desktop slots with eight 64 B layers each and two 32 B slot masks per desktop. Two shared rings of 64 × 32 B each for intercepted keys and waiting candidate actions. |
 | Desktop index | One 4,032 B object per created desktop, freed on desktop end. 256 pointers (2,048 B) and eight 248 B blocks for geometry, visibility, focus and stacking rank. |
-| Connection and account | One 7,592 B record per open (formerly 7,496 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
+| Connection and account | One 7,608 B record per open, charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
 | Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, decisions, repeat stops, buttons, candidate wheels and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 56 B = 896 B. A wake batch holds 256 file pointers (2,048 B). |
 | Input | 32 simultaneous press records × 24 B = 768 B. Eight device decoders × 36 B = 288 B. |
-| Native windows and surfaces | One 1,016 B record per window in a 1,024 B allocation, including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
-| Buffer records and pictures | Each buffer is 72 B (formerly 64 B), a 128 B slab charge. A compositor view is 16 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. A full bitmap refuses attachment. The current scene uses 256 picture bucket heads (2,048 B). |
+| Native windows and surfaces | One 1,024 B record per window in a 1,024 B allocation, including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
+| Buffer records and pictures | Each buffer is 88 B, a 128 B slab charge. A compositor view is 16 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. Ordinary pictures may occupy 65,501 numbers, leaving 34 for services. The current scene uses 256 picture bucket heads (2,048 B). |
 | Buffer pages | At most 8,192 × 8,192 × 4 B = 256 MiB each. For P data pages and W bytes per pointer, allocate T = ceil(P / (4,096 / W)) table pages and T × W bytes for their pointers. At maximum, 128 tables and 1,024 B on 64-bit, 64 tables and 256 B on 32-bit. One shared zero page for revoked views. |
 | Clipboard | One item per desktop, at most 1 MiB of data and a 64 B media type. Same page layout as buffers. |
 | Scene snapshot | 256 × 336 B = 86,016 B payload. Each connection has 22 page pointers (176 B). The compositor grows its snapshot by one page of 12 records at a time, at most 90,112 B cached. Concurrent copies borrow separate pages. |
@@ -870,7 +962,9 @@ outside the terminal and window locks.
 
 - `scripts/test_module_files.py` parks a window client on a mixed poll
   with child events and on epoll. It checks descriptor close during a wait,
-  the desktop end wake and removal of both sets of wait links.
+  the desktop end wake and removal of both sets of wait links. It also
+  checks an inherited manager file, a leading empty readv segment and a
+  designated shell open with the ordinary description table full.
 
 - The hosted model in `scripts/test_window_service.py` runs 20 random
   request sequences, each step checked against the counts, charges and links, and
@@ -884,19 +978,23 @@ outside the terminal and window locks.
   attempting to use the buffer, and a window closed during copyout. On 64 MiB
   of modeled RAM it fills the ordinary allowance and allocates the full
   greeter reserve. The model checks that retired and cancelled buffers
-  still count before disposal and that only greeter programs get the
-  mapping grant. It also checks seat input handoff, two fake screens with
+  still count before disposal and only the first direct mapping of a
+  service picture gets the mapping grant. It also checks seat input handoff, two fake screens with
   failed flushes, late copy faults and a mapping table with a recording
   backend for fork and revocation. Scene tests fragment free memory,
   take another scene, present black and attempt completion during copy.
   Five threads use the real lock while desktops end under their programs
   and the compositor.
-  The large node model fills two desktops with 512 windows, 224 program
-  opens on the shown desktop and 1,280 mappings. It checks quota isolation,
+  The large node model fills two desktops with 494 program windows, 212 program
+  opens on the shown desktop and 1,235 mappings. It checks quota isolation,
   stale numbers, short snapshots and reclamation. A separate
   run tries all 120 orders of closing the client, unmapping the two views,
   ending the desktop and completing the frame. The state model holds all
-  65,535 picture numbers through retirement, frees one and reuses it.
+  65,501 ordinary picture numbers through retirement and still paints a panel.
+  Four randomized runs fill ordinary files, mappings, windows, PID and
+  desktop storage and the global page allowance. They vary service order,
+  copy faults, inherited callers and teardown, replacing the manager,
+  panel, lock screen and engine with old mappings and files still held.
   `--sanitize` adds the address, undefined behaviour and thread sanitizers.
 - The same runner compiles `tests/native/window_wire_compile.c` as C11.
   `tests/host/window_shell_tests.hpp` exercises the shell, menus, desktop

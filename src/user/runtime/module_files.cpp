@@ -497,7 +497,7 @@ i64 module_file_vector_io(
             continue;
         }
         i64 moved = transfer(vectors[index]);
-        if (index == 0 && park && moved == eagain)
+        if (!total && park && moved == eagain)
         {
             // Link the wait, then ask again: a wake between the module's first
             // -EAGAIN and the link is seen by the second read (spec 4.3 A3).
@@ -648,7 +648,7 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
         flags,
         mapping.read_only,
         call.euid,
-        mapping.greeter
+        mapping.service_picture
     );
     if (!placed)
     {
@@ -666,7 +666,7 @@ u64 module_file_wait_key(const sched::OpenFileDescription& description)
     return description.module_file ? fs::module_file_wait_key(description.module_file) : 0;
 }
 
-bool module_file_poll_events(Kernel& kernel, u16 description_id, u16& events)
+bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description_id, u16& events)
 {
     const auto* description = kernel.scheduler().referenced_description(description_id);
     if (!description || !description->module_file)
@@ -679,7 +679,17 @@ bool module_file_poll_events(Kernel& kernel, u16 description_id, u16& events)
         events = OK_POLLERR | OK_POLLHUP;
         return true;
     }
-    const u32 mask = file.value()->operations->poll(*file.value(), nullptr);
+    // A rescan can run on behalf of a different task.
+    ModuleCall identity{};
+    if (file.value()->major == fs::window_major && file.value()->minor == fs::window_minor)
+    {
+        if (const auto* owner = kernel.scheduler().find(pid))
+        {
+            identity.pid = static_cast<u32>(pid);
+            identity.euid = owner->credentials().euid;
+        }
+    }
+    const u32 mask = file.value()->operations->poll(*file.value(), identity.pid ? &identity : nullptr);
     static_cast<void>(fs::kernel_module_files.put(file.value()));
     events = static_cast<u16>(mask & (OK_POLLIN | OK_POLLOUT | OK_POLLERR | OK_POLLHUP | module_poll_pri));
     return true;

@@ -2,6 +2,12 @@
 #include "ok/posix/posix.hpp"
 #include "ok/user/native_shared_files.hpp"
 
+namespace ok::window
+{
+// Hosted POSIX models can omit the window node.
+bool reserved_open(u32 pid, u32 uid) __attribute__((weak));
+} // namespace ok::window
+
 namespace ok::posix
 {
 namespace
@@ -164,7 +170,9 @@ Result<Fd> PosixService::openat_limited(
     {
         return status;
     }
-    auto description = scheduler_->allocate_description({});
+    const bool service_open = path == "/dev/windows" && !(flags & o_CREAT) && window::reserved_open
+                              && window::reserved_open(static_cast<u32>(getpid()), euid());
+    auto description = scheduler_->allocate_description({}, service_open);
     if (!description)
     {
         return description.status();
@@ -230,6 +238,14 @@ Result<Fd> PosixService::openat_limited(
         return resolved.status();
     }
     auto* node = resolved.value().node();
+    if (service_open)
+    {
+        const auto device = node->module_device();
+        if (!device || device.major != fs::window_major || device.minor != fs::window_minor)
+        {
+            return Status::no_device("window service node");
+        }
+    }
     const auto mount_id = resolved.value().handle().mount_id;
     auto queried = node->query_metadata();
     if (!queried)
@@ -331,7 +347,8 @@ Result<Fd> PosixService::openat_limited(
             identity.euid,
             identity.egid,
             (resources().personality == sched::UserPersonality::linux ? u32{module_call_linux} : 0U)
-                | ((flags & o_NONBLOCK) ? u32{module_call_nonblock} : 0U),
+                | ((flags & o_NONBLOCK) ? u32{module_call_nonblock} : 0U)
+                | (service_open ? u32{module_call_window_service} : 0U),
             0
         };
         auto opened = fs::kernel_module_files.open_node(device.node, flags & (3U | o_NONBLOCK), call);
