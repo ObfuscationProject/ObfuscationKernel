@@ -561,6 +561,17 @@ Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
     return status;
 }
 
+template <typename Record, typename Query>
+i64 answer(const ModuleCall& call, uptr argument, Record record, Query&& query)
+{
+    auto status = load(call, argument, record);
+    if (status)
+    {
+        status = run([&](Retired&) { return query(record); });
+    }
+    return result(status ? store(call, argument, record) : status);
+}
+
 Status get_title(Connection& connection, const ModuleCall& call, uptr argument)
 {
     ok_window_title record{};
@@ -670,6 +681,13 @@ public:
                         const bool seat = !revoking && call.pid && display::seat().recent_holder() == call.pid;
                         return service.connect(connection, call.euid, record, seat);
                     }
+                );
+            case OK_WINDOW_IOC_GET_DESKTOPS:
+                return answer(
+                    call,
+                    argument,
+                    ok_window_desktops{},
+                    [&](auto& record) { return service.get_desktops(connection, record); }
                 );
             case OK_WINDOW_IOC_CREATE_DESKTOP:
                 return result(create_desktop(connection, call, argument));

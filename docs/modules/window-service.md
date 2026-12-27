@@ -145,6 +145,22 @@ the device that began it is lost, whatever other devices hold.
 Key codes are evdev's; turning them into text and repeating them is the
 program's (`lib/gui`).
 
+## Session manager
+
+`GET_DESKTOPS` returns up to nine numbered desktops, their UIDs and flags.
+A replacement manager can distinguish the greeter, the shown desktop,
+locked desktops and locks still awaiting a frame or blank. BLANKED reports
+a kernel blank during this lock. READY means at least one unminimized
+root has presented a picture, even on a hidden desktop. It clears when the
+last goes away. It makes no claim about scanout or application startup.
+
+The first query subscribes that manager to coalesced `DESKTOPS_CHANGED`
+on membership, visibility, lock and readiness changes. Read the event
+and query again. `LOCKED` stays separate. Key, button and pointer reports
+advance only the shown desktop's `activity_ns` on the monotonic seat clock,
+without a wake on each input. Zero means no recorded input. Session policy
+chooses when to sample it and how to handle idle time or a new session.
+
 ## The scene
 
 The compositor keeps nothing that a window needs. It asks for the scene,

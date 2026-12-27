@@ -654,6 +654,7 @@ Status Service::create_desktop(const Connection& manager, ok_window_desktop& req
     slot->uid = request.uid;
     slot->greeter = greeter;
     request.desktop = last_desktop_;
+    desktops_changed();
     return Status::success();
 }
 
@@ -692,6 +693,7 @@ Status Service::end_desktop(const Connection& manager, uptr number, Retired& ret
     }
     retired.index = desktop->index;
     *desktop = {};
+    desktops_changed();
     return Status::success();
 }
 
@@ -737,6 +739,7 @@ Status Service::lock_desktop(const Connection& manager, uptr number, u64 nanosec
     ++cover_generation_;
     uncovered_ = exposed_;
     desktop->locked = true;
+    desktops_changed();
     if (shown_ == desktop->number)
     {
         show(greeter);
@@ -779,6 +782,7 @@ Status Service::unlock_desktop(const Connection& manager, uptr number)
     }
     ++cover_generation_;
     desktop->locked = false;
+    desktops_changed();
     desktop->cover_wanted = false;
     desktop->retiring = 0;
     desktop->locked_unread = false;
@@ -1175,6 +1179,10 @@ Status Service::present(Connection& connection, const ok_window_present& request
     picture_changed(*window, request, changed);
     if (!old && !window->parent)
     {
+        if (!(window->state & OK_WINDOW_STATE_MINIMIZED))
+        {
+            ready_changed(*connection.desktop, true);
+        }
         appear(*window);
     }
     if (changed)
@@ -1577,6 +1585,7 @@ void Service::publish_lock(Desktop& desktop)
     if (!desktop.cover_wanted && !desktop.retiring)
     {
         desktop.locked_unread = true;
+        desktops_changed();
         if (manager_)
         {
             notify(*manager_);
@@ -2584,6 +2593,10 @@ void Service::set_state(Window& toplevel, u32 state)
 {
     const u32 changed = toplevel.state ^ state;
     toplevel.state = state;
+    if ((changed & OK_WINDOW_STATE_MINIMIZED) && toplevel.content)
+    {
+        ready_changed(*toplevel.connection->desktop, !(state & OK_WINDOW_STATE_MINIMIZED));
+    }
     if (!(changed & OK_WINDOW_STATE_MAXIMIZED))
     {
         configure(toplevel, toplevel.width, toplevel.height);
@@ -2644,6 +2657,7 @@ void Service::show(Desktop* desktop)
             connection->last_serial = 0;
         }
         shown_ = number;
+        desktops_changed();
         grab_ = {};
         title_window_ = nullptr;
     }
@@ -2776,6 +2790,7 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
             locked.values[1] = desktop.blanked;
             put(desktop.locked_unread, locked);
         }
+        put(connection.desktops_unread, event_of(OK_WINDOW_EVENT_DESKTOPS_CHANGED, 0));
         return count ? Result<usize>{count} : Status::would_block("no event");
     }
     if (auto status = usable(connection); !status)
@@ -2879,8 +2894,8 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
 
 bool Service::readable(const Connection& connection) const
 {
-    if (connection.ended_unread || connection.queue_count || connection.queue_lost || connection.clipboard_unread
-        || connection.scene_unread)
+    if (connection.ended_unread || connection.desktops_unread || connection.queue_count || connection.queue_lost
+        || connection.clipboard_unread || connection.scene_unread)
     {
         return true;
     }
@@ -2976,6 +2991,10 @@ void Service::remove_window(Window& target, Retired& retired)
         if (window.parent && !window.dismissed)
         {
             unlink_popup(window);
+        }
+        if (!window.parent && visible(window))
+        {
+            ready_changed(*connection.desktop, false);
         }
         unstack(*connection.desktop, window);
         forget(window);

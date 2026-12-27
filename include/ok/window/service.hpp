@@ -211,6 +211,8 @@ struct Desktop
     bool caps_lock{};
     bool num_lock{};
     bool greeter{};
+    u32 ready{}; // Roots with a usable picture.
+    u64 activity_ns{};
     bool locked{};
     bool cover_wanted{};  // The current lease still owes a frame or blank.
     bool locked_unread{}; // What the manager has not read, with:
@@ -272,6 +274,8 @@ struct Connection
     u32 last_buffer{};
     bool ended{}; // Its desktop is gone.
     bool ended_unread{};
+    bool watch_desktops{};
+    bool desktops_unread{};
     bool wake{};          // Something became readable since the node last looked.
     u32 last_serial{};    // The newest press it was sent.
     u32 clipboard_item{}; // The newest item it set or was told of.
@@ -323,6 +327,8 @@ public:
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
+    Status get_desktops(Connection& manager, ok_window_desktops& request);
+    void activity(u64 nanoseconds);
     Status create_desktop(const Connection& manager, ok_window_desktop& request, WindowIndex& index);
     Status end_desktop(const Connection& manager, uptr number, Retired& retired);
     Status show_desktop(const Connection& manager, uptr number);
@@ -577,6 +583,8 @@ private:
     void compositor_gone();
     [[nodiscard]] bool lock_waits() const;
     void complete_lock(bool blanked);
+    void desktops_changed();
+    void ready_changed(Desktop& desktop, bool added);
     void publish_lock(Desktop& desktop);
     [[nodiscard]] u32 next_picture();
 

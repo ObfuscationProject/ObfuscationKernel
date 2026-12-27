@@ -85,6 +85,29 @@ struct ok_window_desktop
     uint32_t desktop; /* out: its number, never 0 and not reused soon */
 };
 
+/* GET_DESKTOPS subscribes the manager to DESKTOPS_CHANGED. */
+#define OK_WINDOW_DESKTOP_SHOWN 2U
+#define OK_WINDOW_DESKTOP_LOCKED 4U
+#define OK_WINDOW_DESKTOP_LOCK_PENDING 8U
+#define OK_WINDOW_DESKTOP_READY 16U
+#define OK_WINDOW_DESKTOP_BLANKED 32U
+
+struct ok_window_desktop_info
+{
+    uint32_t desktop;
+    uint32_t uid;
+    uint32_t flags; /* OK_WINDOW_DESKTOP_* */
+    uint32_t reserved;
+    uint64_t activity_ns; /* monotonic, 0 until input */
+};
+
+struct ok_window_desktops
+{
+    uint32_t size;
+    uint32_t count;
+    struct ok_window_desktop_info entries[OK_WINDOW_MAX_DESKTOPS];
+};
+
 #define OK_WINDOW_KIND_TOPLEVEL 1U
 #define OK_WINDOW_KIND_POPUP 2U /* bound to a parent, above it, gone with it */
 
@@ -200,6 +223,8 @@ struct ok_window_present
 #define OK_WINDOW_EVENT_FRAME 13U
 #define OK_WINDOW_EVENT_SCENE 14U  /* compositor, window 0: GET_SCENE has something new */
 #define OK_WINDOW_EVENT_LOCKED 15U /* manager, window 0; values: the desktop, 1 when the kernel blanked the screen */
+
+#define OK_WINDOW_EVENT_DESKTOPS_CHANGED 16U /* query again, coalesced */
 
 #define OK_WINDOW_MODIFIER_SHIFT 1U
 #define OK_WINDOW_MODIFIER_CONTROL 2U
@@ -359,5 +384,7 @@ struct ok_window_title
 #define OK_WINDOW_IOC_GET_SCENE 0x6f570011U
 #define OK_WINDOW_IOC_FRAME_DONE 0x6f570012U
 #define OK_WINDOW_IOC_GET_TITLE 0x6f570013U
+
+#define OK_WINDOW_IOC_GET_DESKTOPS 0x6f570014U
 
 #endif

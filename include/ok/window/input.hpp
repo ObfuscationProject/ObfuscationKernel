@@ -17,6 +17,11 @@ public:
     void feed(Service& service, const ok_input_event& event, const std::array<display::InputAxis, 2>& axes, u32 device)
     {
         const auto milliseconds = static_cast<u32>(event.timestamp_ns / 1'000'000);
+        if (event.type == OK_INPUT_TYPE_KEY || event.type == OK_INPUT_TYPE_ABS
+            || (event.type == OK_INPUT_TYPE_REL && event.value))
+        {
+            service.activity(event.timestamp_ns);
+        }
         switch (event.type)
         {
             case OK_INPUT_TYPE_REL:

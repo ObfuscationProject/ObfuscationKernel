@@ -17,7 +17,8 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-SOURCES = ("tests/host/window_service_tests.cpp", "src/window/service.cpp", "src/window/node.cpp",
+ROOT = Path(__file__).resolve().parents[1]
+SOURCES = ("tests/host/window_service_tests.cpp", *sorted((ROOT / "src/window").glob("*.cpp")),
            "src/memory/module_memory.cpp", "src/memory/slab.cpp", "src/memory/memory.cpp", "src/syscall/linux.cpp")
 
 
