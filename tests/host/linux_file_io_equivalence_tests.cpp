@@ -1020,6 +1020,52 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
             CHECK(kernel.posix().duplicate_to(dup.value(), a.value()));
         }
         CHECK(smp::lock_violation_count(0) + smp::lock_violation_count(1) == violations);
+        // A sibling replaces an eventfd or a socket while the call waits for the
+        // kernel lock: the call reads the new file, never end of file or EINVAL.
+        for (const bool socket : {false, true})
+        {
+            const auto event = native::desktop_eventfd(kernel, pid, 7, false, false, false);
+            CHECK(event >= 0);
+            auto* open = description(static_cast<posix::Fd>(event));
+            const auto desktop = open->desktop;
+            if (socket)
+            {
+                open->desktop = {};
+                open->native_tcp_handle = {1, 1, 0};
+            }
+            const auto frame = model.frame(O::read, {static_cast<u64>(event), output, 8});
+            auto waiting = model.route(frame);
+            CHECK(!waiting.free && waiting.pinned && waiting.pinned->get() == open);
+            CHECK(waiting.family == (socket ? smp::KernelFamily::net : smp::KernelFamily::fd));
+            open->desktop = desktop;
+            open->native_tcp_handle = {};
+            nb.size = 8;
+            other->offset = 0;
+            {
+                const smp::ScopedHostedCpu cpu(1);
+                auto& scheduler = kernel.scheduler();
+                const auto id = process.fd_table().entry(b.value())->description;
+                CHECK(scheduler.close_descriptor(process.resources(), static_cast<i32>(event)));
+                CHECK(scheduler.install_descriptor(process.resources(), static_cast<i32>(event), id));
+            }
+            if (socket)
+            {
+                open->desktop = {};
+                open->native_tcp_handle = {1, 1, 0};
+            }
+            {
+                std::optional<posix::PosixService::FileBinding> binding;
+                if (native::binds_route_pin(waiting))
+                {
+                    binding.emplace(kernel.posix(), waiting.fd, &*waiting.pinned);
+                }
+                CHECK(model.locked(frame) == 8 && other->offset == 8);
+            }
+            open->desktop = desktop;
+            open->native_tcp_handle = {};
+            native::drop_route_pin(waiting);
+            CHECK(kernel.posix().close(static_cast<posix::Fd>(event)));
+        }
         // The sibling retires between pinning and the final routing decision.
         na.inspect = [&]
         {

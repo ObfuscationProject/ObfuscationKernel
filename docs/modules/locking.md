@@ -342,6 +342,8 @@ So does every syscall whose `bkl_required` row is `unlocked`
    - scalar or vectored I/O through a node without `concurrent_io()`.
      Both routes sample the live thread count once under `task`, release it
      before pinning the descriptor and inspect the pinned description.
+     A desktop, seat or socket transfer reads its slot again under the
+     lock, because a sibling may have replaced it while the call waited.
      Module transfers call the module directly and skip the node check.
    - a caller with sibling threads for the I/O families and for mm changes;
    - a file mapping;

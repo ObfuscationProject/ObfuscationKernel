@@ -2286,6 +2286,20 @@ void route_descriptor(
     route.bail_out = !route.free;
 }
 
+// Whether the ordinary handler works on the route's pin. The desktop, seat and
+// socket handlers read the caller's slot themselves: under the kernel lock it is
+// pinned again, since a sibling may have replaced it before the lock was taken.
+bool binds_route_pin(const SyscallRoute& route)
+{
+    if (!route.pinned || route.free)
+    {
+        return route.pinned && route.family != smp::KernelFamily::file_io;
+    }
+    const auto* open = route.pinned->get();
+    return open && !open->desktop && !open->native_udp_handle && !open->native_tcp_handle
+           && !(open->node && open->node->display_node().kind != fs::DisplayNodeKind::none);
+}
+
 // Drops a route's pin (spec 3.6) with or without the kernel lock. A last
 // reference (a sibling closed the slot during the call) releases the
 // description's node, terminal, socket path or socket here: since WP7a each
@@ -3553,7 +3567,7 @@ bool step(Kernel& kernel)
             );
         }
         std::optional<posix::PosixService::FileBinding> file_binding;
-        if (route.pinned && (!route.free || route.family != smp::KernelFamily::file_io))
+        if (binds_route_pin(route))
         {
             file_binding.emplace(kernel.posix(), route.fd, &*route.pinned);
         }
