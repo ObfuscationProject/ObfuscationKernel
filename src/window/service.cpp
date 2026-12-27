@@ -2661,6 +2661,7 @@ void Service::show(Desktop* desktop)
                 down.desktop = 0;
             }
         }
+        ++input_generation_;
         shown_ = number;
         grab_ = {};
         title_window_ = nullptr;

@@ -92,7 +92,9 @@ its unread records as dropped. At the loss timestamp the service resets
 the decoder and releases the device's held codes before processing later
 input.
 A shared key or button stays down until the last device releases it or
-reports loss. Losing the last button cancels the grab without clicking a
+reports loss. A desktop change discards unfinished relative movement and
+wheel reports through the next SYN, including a switch away and back. Key and
+button releases and absolute places still go through. Losing the last button cancels the grab without clicking a
 frame button. A move, a resize or a press on a frame button also ends when
 the device that began it is lost, whatever other devices hold.
 
@@ -307,7 +309,7 @@ only while allocated.
 | Desktop index | One 4,032 B object per created desktop, freed on desktop end. 256 pointers (2,048 B) and eight 248 B blocks for geometry, visibility, focus and stacking rank. |
 | Connection and account | One 7,496 B record per open (formerly 7,424 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
 | Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, buttons and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 48 B = 768 B. A wake batch holds 256 file pointers (2,048 B). |
-| Input | 32 simultaneous press records × 24 B = 768 B. Eight device decoders × 32 B = 256 B. |
+| Input | 32 simultaneous press records × 24 B = 768 B. Eight device decoders × 36 B = 288 B. |
 | Native windows and surfaces | One 1,024 B record per window (formerly 1,000 B), including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
 | Buffer records and pictures | Each buffer is 72 B (formerly 64 B), a 128 B slab charge. A compositor view is 32 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. A full bitmap refuses attachment. The current scene uses 256 picture bucket heads (2,048 B). |
 | Buffer pages | At most 8,192 × 8,192 × 4 B = 256 MiB each. For P data pages and W bytes per pointer, allocate T = ceil(P / (4,096 / W)) table pages and T × W bytes for their pointers. At maximum, 128 tables and 1,024 B on 64-bit, 64 tables and 256 B on 32-bit. One shared zero page for revoked views. |

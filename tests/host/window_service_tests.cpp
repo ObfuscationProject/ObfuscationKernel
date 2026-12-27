@@ -2285,6 +2285,40 @@ void random_requests(u32 seed)
         CHECK(dismissed.size() == 1 && dismissed[0].window == menu && !dismissed[0].serial);
         desk.finish();
     }
+    {
+        Desk desk;
+        auto& state = desk.service;
+        static_cast<void>(desk.shown(desk.program, 100, 100));
+        desk.go(120, 120);
+        InputDecoder decoder;
+        const auto feed = [&](u16 type, u16 code, i32 value) { decoder.feed(state, {0, type, code, value}, {}, 0); };
+        feed(OK_INPUT_TYPE_KEY, left_button, 1);
+        feed(OK_INPUT_TYPE_REL, OK_INPUT_REL_WHEEL, 1 + random() % 4);
+        CHECK(state.show_desktop(desk.manager, desk.greeter));
+        CHECK(state.show_desktop(desk.manager, desk.desktop_number));
+        desk.drain();
+        feed(OK_INPUT_TYPE_REL, OK_INPUT_REL_X, 10);
+        feed(OK_INPUT_TYPE_KEY, left_button, 0);
+        feed(OK_INPUT_TYPE_SYN, OK_INPUT_SYN_REPORT, 0);
+        const auto events = desk.events(desk.program);
+        CHECK(state.pointer_x() == 120 && events.size() == 1 && events[0].type == OK_WINDOW_EVENT_BUTTON);
+        feed(OK_INPUT_TYPE_REL, OK_INPUT_REL_X, 10);
+        feed(OK_INPUT_TYPE_SYN, OK_INPUT_SYN_REPORT, 0);
+        CHECK(state.pointer_x() == 130);
+        // An absolute device reports only the axis that changed.
+        InputDecoder tablet;
+        std::array<display::InputAxis, 2> axes{};
+        axes[0].maximum = axes[1].maximum = 65535;
+        const auto place = [&](u16 type, u16 code, i32 value) { tablet.feed(state, {0, type, code, value}, axes, 1); };
+        place(OK_INPUT_TYPE_ABS, OK_INPUT_ABS_X, 65535);
+        place(OK_INPUT_TYPE_ABS, OK_INPUT_ABS_Y, 65535);
+        place(OK_INPUT_TYPE_SYN, OK_INPUT_SYN_REPORT, 0);
+        place(OK_INPUT_TYPE_ABS, OK_INPUT_ABS_Y, 0);
+        CHECK(state.show_desktop(desk.manager, desk.greeter));
+        place(OK_INPUT_TYPE_SYN, OK_INPUT_SYN_REPORT, 0);
+        CHECK(state.pointer_x() == 799 && state.pointer_y() == 0);
+        desk.finish();
+    }
     Model model;
     auto& service = model.service;
     Connection manager;

@@ -433,6 +433,11 @@ public:
 
     [[nodiscard]] const Desktop* desktop(uptr number) const;
 
+    [[nodiscard]] u32 input_generation() const
+    {
+        return input_generation_;
+    }
+
     [[nodiscard]] u32 shown() const
     {
         return shown_;
@@ -580,6 +585,7 @@ private:
     Connection* manager_{};
     Connection* compositor_{};
     u32 shown_{};
+    u32 input_generation_{};
     u32 last_desktop_{};
     u32 last_window_{};
     bool wake_{};
