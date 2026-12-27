@@ -701,6 +701,28 @@ int main()
     display::lend_rescue_input(true, framing);
     CHECK(framing.packet_size == 4 && !rescue_post);
     CHECK(display::rescue_input_lent());
+    for (usize size : {3u, 4u})
+    {
+        for (usize index = 1; index < size; ++index)
+        {
+            display::Ps2Framing tail{size};
+            tail.leave(index, true);
+            CHECK(tail.discard_key(0x48) && !tail.discard_key(0x1e));
+            for (usize i = index; i < size; ++i)
+            {
+                tail.leave(0, false);
+                CHECK(tail.discard_mouse());
+            }
+            CHECK(!tail.discard_mouse());
+        }
+    }
+    CHECK(framing.discard_key(0xe1));
+    framing.leave(0, false);
+    for (usize i = 0; i < 5; ++i)
+    {
+        CHECK(framing.discard_key(0xe1));
+    }
+    CHECK(!framing.discard_key(0x1e));
     display::lend_rescue_input(false, framing);
     CHECK(rescue_post && !display::rescue_input_lent());
     display::Seat seat;

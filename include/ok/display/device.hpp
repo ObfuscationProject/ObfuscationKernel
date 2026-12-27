@@ -133,6 +133,50 @@ protected:
 struct Ps2Framing
 {
     usize packet_size{};
+    usize mouse_tail{}, key_tail{};
+
+    // A second loan may precede the end of the first owner's packet.
+    void leave(usize mouse_index, bool extended)
+    {
+        if (mouse_index && mouse_index < packet_size)
+        {
+            mouse_tail = packet_size - mouse_index;
+        }
+        if (extended)
+        {
+            key_tail = 1;
+        }
+    }
+
+    bool discard_mouse()
+    {
+        return consume(mouse_tail);
+    }
+
+    bool discard_key(u8 byte)
+    {
+        if (consume(key_tail))
+        {
+            return true;
+        }
+        if (byte == 0xe1)
+        {
+            key_tail = 5; // Set 1 Pause.
+            return true;
+        }
+        return false;
+    }
+
+private:
+    static bool consume(usize& remaining)
+    {
+        if (!remaining)
+        {
+            return false;
+        }
+        --remaining;
+        return true;
+    }
 };
 
 void lend_rescue_input(bool lent, Ps2Framing& framing);

@@ -47,6 +47,7 @@ char pending_input[3]{};
 ok::usize pending_input_size = 0;
 ok::usize pending_input_cursor = 0;
 bool ps2_extended_scancode = false;
+ok::display::Ps2Framing ps2_framing{};
 
 void outb(ok::u16 port, ok::u8 value)
 {
@@ -373,6 +374,10 @@ void ps2_mouse_init()
 
 void handle_ps2_mouse_byte(ok::u8 value)
 {
+    if (ps2_framing.discard_mouse())
+    {
+        return;
+    }
     if (ps2_mouse_packet_index == 0 && (value & 0x08u) == 0)
     {
         return;
@@ -604,15 +609,21 @@ extern "C" int ok_platform_console_poll()
 // Preserve the boot protocol. A command reply or a flush could eat a new key.
 extern "C" void ok_platform_ps2_handoff(bool lent, ok::display::Ps2Framing& framing)
 {
-    if (!lent)
+    if (lent)
     {
-        ps2_extended_scancode = false;
-        left_shift = right_shift = left_control = right_control = false;
-        ps2_mouse_packet_index = 0;
-        pending_input_cursor = pending_input_size = 0;
+        ps2_framing.packet_size = ps2_mouse_packet_size;
+        ps2_framing.leave(ps2_mouse_packet_index, ps2_extended_scancode);
+        framing = ps2_framing;
+    }
+    else
+    {
+        ps2_framing = framing;
         ok::interrupt::post_event(ok::interrupt::EventSource::input);
     }
-    framing.packet_size = ps2_mouse_packet_size;
+    ps2_extended_scancode = false;
+    left_shift = right_shift = left_control = right_control = false;
+    ps2_mouse_packet_index = 0;
+    pending_input_cursor = pending_input_size = 0;
 }
 
 // Runs when the loop serves the input source; posts it again until the
@@ -642,6 +653,10 @@ extern "C" int ok_platform_input_poll()
         return -1;
     }
 
+    if (ps2_framing.discard_key(scancode))
+    {
+        return -1;
+    }
     const bool released = (scancode & 0x80u) != 0;
     const auto key = static_cast<ok::u8>(scancode & 0x7fu);
     if (scancode == 0xe0)

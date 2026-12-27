@@ -114,7 +114,11 @@ include drops when full. Drivers without an IRQ continue to use periodic service
 The PC loan and return run under the BKL with the module pump excluded.
 `lend_rescue_input(true, framing)` writes the boot mouse packet length. The driver
 must preserve the controller settings and consume that length. On return
-the platform resets decoder state and posts rescue work synchronously,
+the platform resets modifiers and posts rescue work synchronously.
+Each outgoing decoder calls `framing.leave(mouse_index, extended)`.
+Before decoding, consume `discard_mouse()` or `discard_key(byte)` on
+the corresponding port. This discards exactly the old packet tail,
+including an E0 suffix or remaining Pause sequence across short loans,
 even for a quiet loan. No reinitialization reads or flushes pending bytes.
 
 The first remote post sends CPU 0 a device IPI. CPU 0 checks the mask
