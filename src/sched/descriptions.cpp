@@ -70,6 +70,10 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
     {
         return Status::invalid_argument("new description cannot import UNIX queue ownership");
     }
+    if (description.process_job)
+    {
+        return Status::invalid_argument("only job creation binds a job description");
+    }
     // Each bound PTY description owns one endpoint open, so only the prepared
     // raw pair and the PTY bind calls create them.
     if (description.pty_endpoint)
@@ -278,6 +282,20 @@ const OpenFileDescription* SchedulerState::referenced_description(u16 id) const
     return open && open->references ? open : nullptr;
 }
 
+// Under files, a job can only be duplicated from another installed name.
+// A poll or syscall pin cannot recreate a closed controller.
+static bool has_job_alias(const FileDescriptorTable& files, u16 id)
+{
+    for (auto fd : files.occupied())
+    {
+        if (const auto* entry = files.entry(fd); entry->used && entry->description == id)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u16 description, bool close_on_exec)
 {
     // The slot under files, the description under ofd_table.
@@ -315,10 +333,13 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
         return status;
     }
     FileDescriptor previous{};
+    bool installed{};
     {
         const FilesGuard files(resources.files_lock.lock());
-        if (!slot->reservation)
+        if (!slot->reservation
+            && (!open_description(description)->process_job || has_job_alias(resources.files, description)))
         {
+            installed = true;
             previous = *slot;
             resources.files.replace(
                 fd,
@@ -330,15 +351,11 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
                 }
             );
         }
-        else
-        {
-            previous.reservation = slot->reservation;
-        }
     }
-    if (previous.reservation)
+    if (!installed)
     {
         record_resource_failure(release_description(description), fd, description, 0, false);
-        return Status::busy("descriptor belongs to a prepared operation");
+        return Status::busy("descriptor binding changed during installation");
     }
     if (previous.used)
     {
@@ -488,6 +505,10 @@ Status SchedulerState::release_description(u16 id)
     Status result = Status::success();
     if (last)
     {
+        if (retired.process_job)
+        {
+            release_job_control(retired.process_job);
+        }
         const auto node = retired.node;
         const auto endpoint = retired.native_udp_handle;
         const auto stream = retired.native_tcp_handle;
@@ -701,17 +722,27 @@ Status SchedulerState::record_lock(
 Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u16 description)
 {
     OwedWakeBatch owed{owed_wakes_};
+    JobId job{};
     u64 released{};
     {
         const OfdGuard table(ofd_table_);
         if (const auto* open = open_description(description))
         {
+            job = open->process_job;
             const auto key = lock_file_key(description, *open);
             owed.owe(static_cast<u8>(ThreadWaitReason::device_read), record_wait_key(key));
             if (record_locks_.close(resources, key))
             {
                 released = record_wait_key(key);
             }
+        }
+    }
+    if (job)
+    {
+        const FilesGuard files(resources.files_lock.lock());
+        if (!has_job_alias(resources.files, description))
+        {
+            close_job_control(job);
         }
     }
     if (released)
@@ -817,7 +848,7 @@ Status SchedulerState::close_on_exec_descriptors(ProcessResources& resources)
         {
             // Process-local watches also close after dup or F_SETFD.
             const auto* open = open_description(slot.description);
-            return slot.close_on_exec || (open && open->child_events);
+            return slot.close_on_exec || (open && open->process_local());
         }
     );
 }
@@ -913,7 +944,8 @@ Status SchedulerState::install_reserved_descriptor(
     }
     {
         const FilesGuard files(resources.files_lock.lock());
-        if (!slot->used && slot->reservation == reserved.token)
+        if (!slot->used && slot->reservation == reserved.token
+            && (!open_description(description)->process_job || has_job_alias(resources.files, description)))
         {
             resources.files.replace(
                 reserved.fd,

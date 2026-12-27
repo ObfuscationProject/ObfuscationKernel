@@ -260,9 +260,9 @@ Result<usize> SchedulerState::send_unix_rights(
             {
                 return Status::bad_descriptor("UNIX right has no live description");
             }
-            if (open->child_events)
+            if (open->process_local())
             {
-                return Status::invalid_argument("child events belong to the calling process");
+                return Status::invalid_argument("process-local descriptors cannot be transferred");
             }
             // A description passed n times takes n references in this hold.
             usize taken{};

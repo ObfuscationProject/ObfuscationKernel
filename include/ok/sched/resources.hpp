@@ -174,6 +174,7 @@ struct OpenFileDescription
     bool input_console{false};
     bool large_file{false};   // Size policy admitted when opening the description.
     bool child_events{false}; // Process-local poll of waitable exits.
+    u16 process_job{};
     DescriptionFlags flags{};
     usize offset{0};
     usize references{0};
@@ -201,6 +202,11 @@ struct OpenFileDescription
     fs::Node* node{nullptr};
     usize mount_id{0};
     FixedString<96> path{};
+
+    [[nodiscard]] bool process_local() const
+    {
+        return child_events || process_job;
+    }
 };
 
 // The file a flock names (Linux locks the inode): the node, the shared file,
@@ -767,7 +773,8 @@ enum class ThreadWaitReason : u8
     // A blocking read on a display or input descriptor, linked on the
     // channel keyed by its node (docs/modules/display-input.md); it
     // re-dispatches when the wait completes.
-    device_read = 17
+    device_read = 17,
+    job_empty = 18
 };
 
 struct ThreadLocalState
