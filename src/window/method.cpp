@@ -450,6 +450,16 @@ void Service::place_candidate()
             height);
     if (x != window.x || y != window.y || width != window.width || height != window.height)
     {
+        // A smaller work area must also constrain the picture already on screen.
+        if (window.content && (window.content->width > width || window.content->height > height))
+        {
+            give_back(window, *window.content);
+            window.content = nullptr;
+            if (grab_.window == &window)
+            {
+                grab_ = {};
+            }
+        }
         window.x = x;
         window.y = y;
         configure(window, width, height);

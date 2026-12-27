@@ -245,7 +245,10 @@ operations. Keymaps, repetition and engine selection stay in user space.
 
 Only the engine can create a `KIND_CANDIDATE`, with the active generation
 in `field`, no parent or offsets and the desired extent. One can be live.
-It uses the ordinary buffer protocol. It follows the caret below or above,
+It uses the ordinary buffer protocol. Wait for candidate
+CONFIGURE (width, height, screen x and y) and draw within that size.
+The service retires an oversized picture on a shrink. Repaint on the
+new configuration. Wait for BUFFER_RELEASED before reuse. It follows the caret below or above,
 fits the work rectangle, stacks above overlays and below lock, takes
 pointer input and never takes focus. The engine cannot create application
 windows or use candidate presses to set the clipboard. The field ending

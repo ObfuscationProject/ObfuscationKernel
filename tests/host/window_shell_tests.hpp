@@ -704,8 +704,66 @@ void shortcut_transition()
     desk.finish_typing();
 }
 
+void candidate_fit()
+{
+    Typing desk;
+    auto& s = desk.service;
+    auto& e = desk.engine;
+    CHECK(s.set_screen(desk.compositor, Desk::screen(120, 100)));
+    desk.enable();
+    auto menu = toplevel(180, 120);
+    menu.kind = OK_WINDOW_KIND_CANDIDATE;
+    menu.field = desk.field.field + (u64{1} << 32);
+    CHECK(!desk.window(e, menu));
+    menu.field = desk.field.field;
+    const auto id = desk.window(e, menu).value();
+    const auto configured = [&](i32 width, i32 height, i32 y)
+    {
+        const auto sizes = desk.only(e, OK_WINDOW_EVENT_CONFIGURE);
+        CHECK(sizes.size() == 1 && sizes[0].window == id);
+        const auto& v = sizes[0].values;
+        CHECK(v[0] == width && v[1] == height && v[2] == 0 && v[3] == y);
+        return sizes[0].serial;
+    };
+    auto serial = configured(120, 100, 0);
+    auto pixels = desk.buffer(e, picture(id, 180, 120)).value();
+    auto present = show(id, pixels.buffer);
+    present.serial = serial;
+    CHECK(!s.present(e, present));
+    CHECK(desk.destroy_buffer(e, pixels.buffer));
+    pixels = desk.buffer(e, picture(id, 120, 100)).value();
+    present.buffer = pixels.buffer;
+    CHECK(s.present(e, present));
+    CHECK(desk.look().back().window == id);
+    auto panel = desk.layer(OK_WINDOW_LAYER_PANEL);
+    panel.anchors = OK_WINDOW_EDGE_TOP | OK_WINDOW_EDGE_LEFT | OK_WINDOW_EDGE_RIGHT;
+    panel.height = panel.exclusive = 20;
+    CHECK(s.set_layer(desk.shell, panel));
+    desk.paint(desk.shell, panel.window);
+    serial = configured(120, 80, 20);
+    CHECK(!e.windows->content && !desk.destroy_buffer(e, pixels.buffer));
+    CHECK(desk.look().size() == 2);
+    const auto releases = desk.only(e, OK_WINDOW_EVENT_BUFFER_RELEASED);
+    CHECK(releases.size() == 1 && releases[0].values[0] == static_cast<i32>(pixels.buffer));
+    CHECK(desk.destroy_buffer(e, pixels.buffer));
+    pixels = desk.buffer(e, picture(id, 120, 80)).value();
+    present.serial = serial;
+    present.buffer = pixels.buffer;
+    CHECK(s.present(e, present));
+    auto view = desk.look();
+    CHECK(view.back().window == id && view.back().height == 80 && view.back().y == 20);
+    CHECK(s.set_screen(desk.compositor, Desk::screen(110, 90)));
+    configured(110, 70, 20);
+    CHECK(!e.windows->content && desk.look().size() == 2);
+    desk.paint(e, id);
+    CHECK(desk.look().back().window == id);
+    CHECK(desk.designate(0) && !e.windows && desk.look().size() == 2);
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    candidate_fit();
     shortcut_transition();
     widget_boundaries();
     lost_field();

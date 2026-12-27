@@ -3127,8 +3127,9 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
         size.serial = window->serial;
         size.values[0] = static_cast<i32>(window->width);
         size.values[1] = static_cast<i32>(window->height);
-        size.values[2] = window->parent ? window->x : static_cast<i32>(window->state);
-        size.values[3] = window->parent ? window->y : 0;
+        const bool positioned = window->parent || window->kind == OK_WINDOW_KIND_CANDIDATE;
+        size.values[2] = positioned ? window->x : static_cast<i32>(window->state);
+        size.values[3] = positioned ? window->y : 0;
         put(window->configure_unread, size);
         for (auto* buffer : window->buffers)
         {
