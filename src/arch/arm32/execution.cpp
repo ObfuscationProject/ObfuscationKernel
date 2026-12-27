@@ -420,6 +420,18 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     return Status::success();
 }
 
+static uptr coarse_page(const RootTable& root, usize group)
+{
+    for (usize index = group; index < group + leaves_per_page; ++index)
+    {
+        if ((root.entries[index] & 3u) == 1u)
+        {
+            return root.entries[index] & ~uptr{page_size - 1};
+        }
+    }
+    return 0;
+}
+
 // The leaf entry of a user page in `root`, allocating its coarse table (as
 // create_space groups them) when `allocate`; nullptr if it has none.
 static u32* leaf_slot(RootTable& root, uptr address, usize* leaf_pages)
@@ -433,14 +445,7 @@ static u32* leaf_slot(RootTable& root, uptr address, usize* leaf_pages)
             return nullptr;
         }
         const usize group = section & ~(leaves_per_page - 1);
-        uptr leaf_page = 0;
-        for (usize index = group; index < group + leaves_per_page; ++index)
-        {
-            if ((root.entries[index] & 3u) == 1u)
-            {
-                leaf_page = root.entries[index] & ~uptr{page_size - 1};
-            }
-        }
+        uptr leaf_page = coarse_page(root, group);
         if (!leaf_page)
         {
             auto allocated = allocate_table(1, page_size);
@@ -477,6 +482,16 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     struct Tables
     {
         Space& value;
+        StagedTables<LeafTable> staged{};
+
+        void install(usize group, LeafTable* page)
+        {
+            for (usize index = 0; index < leaves_per_page; ++index)
+            {
+                value.root->entries[group + index] = reinterpret_cast<uptr>(page + index) | 1u;
+            }
+            ++value.leaf_pages;
+        }
 
         Status prepare(const PageMapping& page, bool described)
         {
@@ -488,10 +503,31 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return {}; // PROT_NONE has no user translation.
             }
-            const auto* leaf = leaf_slot(*value.root, page.virtual_address, &value.leaf_pages);
-            if (leaf == nullptr)
+            const usize section = page.virtual_address >> 20;
+            if (!value.root->entries[section])
             {
-                return Status::no_memory("user page has no leaf table");
+                const usize group = section & ~(leaves_per_page - 1);
+                if (coarse_page(*value.root, group))
+                {
+                    return {};
+                }
+                return staged.stage(
+                    group,
+                    []() -> Result<LeafTable*>
+                    {
+                        auto run = allocate_table(1, page_size);
+                        if (!run)
+                        {
+                            return run.status();
+                        }
+                        return reinterpret_cast<LeafTable*>(run.value());
+                    }
+                );
+            }
+            const auto* leaf = leaf_slot(*value.root, page.virtual_address, nullptr);
+            if (!leaf)
+            {
+                return Status::invalid_argument("user mapping overlaps privileged platform section");
             }
             return !described && *leaf ? Status::already_exists("user page has a translation no record describes")
                                        : Status{};
@@ -499,6 +535,14 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
 
         void write(const PageMapping& page)
         {
+            // A partially populated group already owns this coarse table.
+            const usize section = page.virtual_address >> 20;
+            if (!value.root->entries[section])
+            {
+                const usize group = section & ~(leaves_per_page - 1);
+                const uptr base = coarse_page(*value.root, group);
+                value.root->entries[section] = (base + (section - group) * sizeof(LeafTable)) | 1u;
+            }
             *leaf_slot(*value.root, page.virtual_address, nullptr) = leaf_entry(page);
         }
 

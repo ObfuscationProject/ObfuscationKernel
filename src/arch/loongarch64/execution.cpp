@@ -13,8 +13,7 @@ static_assert(offsetof(UserFrame, sp) == 264);
 static_assert(offsetof(UserFrame, fp_state) == 304);
 
 // Refill reads the runtime-owned records directly; a space needs no tables.
-// Its records may move (update_space), so the root that names it is `key`, the
-// slot's generation: no two live spaces share one.
+// The slot key stays valid when the records or the slot table move.
 struct Space
 {
     MappingView pages{};
@@ -193,7 +192,7 @@ Result<AddressSpace> create_space(MappingView mappings)
         return entry.status();
     }
     auto& created = *entry.value();
-    created.space = {mappings, created.generation};
+    created.space = {mappings, spaces.slot_key(created)};
     created.root = created.space.key;
     return spaces.handle(created);
 }

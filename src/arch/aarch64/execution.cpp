@@ -209,6 +209,17 @@ Space* storage(const AddressSpace& space)
     return spaces.find(space);
 }
 
+// The leaf word of a user page whose directory entry exists, else nullptr.
+u64* leaf_word(const Space& value, uptr address)
+{
+    const auto directory_entry = load_directory_entry(value.directory->entries[(address >> 21) & 511]);
+    if ((directory_entry & table_or_page) != table_or_page)
+    {
+        return nullptr;
+    }
+    return &reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(address >> 12) & 511];
+}
+
 u64 lookup(const AddressSpace& space, uptr address)
 {
     if (address < user_begin || address >= user_end)
@@ -220,14 +231,8 @@ u64 lookup(const AddressSpace& space, uptr address)
     {
         return 0;
     }
-    const auto directory_entry = value->directory->entries[(address >> 21) & 511];
-    if ((directory_entry & table_or_page) != table_or_page)
-    {
-        return 0;
-    }
-    const auto* table = reinterpret_cast<const Table*>(directory_entry & address_mask);
-    // A translation writer may store this word meanwhile (see rewrite()).
-    return __atomic_load_n(&table->entries[(address >> 12) & 511], __ATOMIC_ACQUIRE);
+    auto* entry = leaf_word(*value, address);
+    return entry ? std::atomic_ref<u64>{*entry}.load(std::memory_order_acquire) : 0;
 }
 
 bool permits(u64 entry, bool write)
@@ -515,29 +520,26 @@ Result<AddressSpace> create_space(MappingView mappings)
     return spaces.handle(*entry.value());
 }
 
-// The leaf word of a user page whose directory entry exists, else nullptr.
-static u64* leaf_word(const Space& value, uptr address)
+// A sibling can fetch as soon as it sees the valid leaf.
+static void prepare_live_code(const PageMapping& page)
 {
-    const auto directory_entry = value.directory->entries[(address >> 21) & 511];
-    if ((directory_entry & table_or_page) != table_or_page)
+    if (page.flags & page_execute)
     {
-        return nullptr;
+        clean_code(page.physical_address);
+        asm volatile("dsb ish; ic ialluis; dsb ish; isb" : : : "memory");
     }
-    return &reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(address >> 12) & 511];
 }
 
-// New stores visible to every walker and instruction fetch, then the
-// generation moves.
 static void publish_leaves(Space& value)
 {
-    asm volatile("dsb ish; ic ialluis; dsb ish; isb" : : : "memory");
+    asm volatile("dsb ish; isb" : : : "memory");
     const SpacesGuard guard(spaces_lock);
     value.tlb.changed();
 }
 
 // Writer order (the owning process's mm held) for the present leaves of
-// `mappings`. A leaf that keeps its output address is written in place, then
-// the generation moves and quiesce_root returns. A new output address needs
+// `mappings`. Ordinary permission changes are written in place, then the
+// generation moves and quiesce_root returns. A frame or W^X switch needs
 // break before make, and more: the leaf goes invalid, every CPU drops this
 // address in every ASID (TLBI VAAE1IS), the generation moves and
 // quiesce_root waits for every window that may still use the old frame; only
@@ -564,18 +566,17 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
             break;
         }
         auto* entry = leaf_word(value, mapping.virtual_address);
-        if (entry == nullptr || (*entry & valid) == 0)
+        const auto old = entry ? std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) : 0;
+        if ((old & valid) == 0)
         {
             result = Status::not_found("native user page has no translation");
             break;
         }
-        if ((mapping.flags & page_execute) != 0)
-        {
-            clean_code(mapping.physical_address);
-        }
         const std::atomic_ref<u64> word{*entry};
         const auto replacement = leaf_entry(mapping);
-        if ((word.load(std::memory_order_relaxed) & address_mask) != (replacement & address_mask))
+        if ((old & address_mask) != (replacement & address_mask)
+            || (!(old & read_only) && (mapping.flags & page_execute))
+            || (!(old & user_xn) && (mapping.flags & page_write)))
         {
             word.store(0, std::memory_order_relaxed);
             asm volatile("dsb ishst; tlbi vaae1is, %0; dsb ish" : : "r"(mapping.virtual_address >> 12) : "memory");
@@ -583,6 +584,10 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
         }
         else
         {
+            if (old & user_xn)
+            {
+                prepare_live_code(mapping);
+            }
             word.store(replacement, std::memory_order_relaxed);
         }
         ++changed;
@@ -607,6 +612,7 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
         const std::atomic_ref<u64> word{*leaf_word(value, mapping.virtual_address)};
         if (word.load(std::memory_order_relaxed) == 0)
         {
+            prepare_live_code(mapping);
             word.store(leaf_entry(mapping), std::memory_order_relaxed);
         }
     }
@@ -632,8 +638,7 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     return rewrite(space, *value, MappingView{&mapping, 1});
 }
 
-// remap() for a run of records, with one generation bump and one quiesce
-// while every frame stays.
+// remap() for a run of records, with one quiesce.
 Status protect(const AddressSpace& space, MappingView mappings)
 {
     auto* value = storage(space);
@@ -646,6 +651,18 @@ Status protect(const AddressSpace& space, MappingView mappings)
         return Status::busy("cannot protect an address space during native execution");
     }
     return rewrite(space, *value, mappings);
+}
+
+// Publish only fully zeroed tables to concurrent walkers.
+static void install_table(Space& value, usize index, Table* table)
+{
+    asm volatile("dsb ishst" : : : "memory");
+    const SpacesGuard guard(spaces_lock);
+    std::atomic_ref<u64>{value.directory->entries[index]}.store(
+        reinterpret_cast<uptr>(table) | table_or_page,
+        std::memory_order_release
+    );
+    ++value.tables;
 }
 
 // Pages that appear, go or change (execution.hpp), in update_tables' order.
@@ -665,6 +682,12 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     {
         const AddressSpace& space;
         Space& value;
+        StagedTables<Table> staged{};
+
+        void install(usize index, Table* table)
+        {
+            install_table(value, index, table);
+        }
 
         Status prepare(const PageMapping& page, bool described)
         {
@@ -676,34 +699,19 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return {}; // PROT_NONE owns backing without a PTE.
             }
-            auto& directory_entry = value.directory->entries[(page.virtual_address >> 21) & 511];
-            if ((directory_entry & valid) == 0)
+            auto* entry = leaf_word(value, page.virtual_address);
+            if (!entry)
             {
-                auto table = allocate_table();
-                if (!table)
-                {
-                    return table.status();
-                }
-                // The zeroed table is complete before a lock-free walker can see it.
-                asm volatile("dsb ishst" : : : "memory");
-                std::atomic_ref<u64>{directory_entry}.store(
-                    reinterpret_cast<uptr>(table.value()) | table_or_page,
-                    std::memory_order_release
-                );
-                const SpacesGuard guard(spaces_lock);
-                ++value.tables;
+                return staged.stage((page.virtual_address >> 21) & 511, allocate_table);
             }
-            return !described && (*leaf_word(value, page.virtual_address) & valid)
+            return !described && (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & valid)
                        ? Status::already_exists("user page has a translation no record describes")
                        : Status{};
         }
 
         void write(const PageMapping& page)
         {
-            if ((page.flags & page_execute) != 0)
-            {
-                clean_code(page.physical_address);
-            }
+            prepare_live_code(page);
             std::atomic_ref<u64>{*leaf_word(value, page.virtual_address)}.store(
                 leaf_entry(page),
                 std::memory_order_relaxed
@@ -761,31 +769,21 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::invalid_argument("invalid driver-backed user page");
     }
-    auto& directory_entry = value->directory->entries[(page.virtual_address >> 21) & 511];
-    if ((directory_entry & valid) == 0)
+    if (!leaf_word(*value, page.virtual_address))
     {
         auto table = allocate_table();
         if (!table)
         {
             return table.status();
         }
-        asm volatile("dsb ishst" : : : "memory");
-        std::atomic_ref<u64>{directory_entry}.store(
-            reinterpret_cast<uptr>(table.value()) | table_or_page,
-            std::memory_order_release
-        );
-        const SpacesGuard guard(spaces_lock);
-        ++value->tables;
+        install_table(*value, (page.virtual_address >> 21) & 511, table.value());
     }
     const std::atomic_ref<u64> word{*leaf_word(*value, page.virtual_address)};
     if (word.load(std::memory_order_relaxed) & valid)
     {
         return Status::already_exists("driver-backed user page already has a translation");
     }
-    if ((page.flags & page_execute) != 0)
-    {
-        clean_code(page.physical_address);
-    }
+    prepare_live_code(page);
     // Invalid to valid needs no break before make.
     word.store(device_leaf(page), std::memory_order_relaxed);
     publish_leaves(*value);
@@ -805,7 +803,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     {
         const uptr page = address + index * page_size;
         auto* entry = leaf_word(*value, page);
-        if (entry == nullptr || (*entry & valid) == 0)
+        if (entry == nullptr || (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & valid) == 0)
         {
             continue;
         }
@@ -1020,8 +1018,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     const auto tlb = value->tlb.current();
     // Like Linux, the stack need not be mapped; only an access to it faults (a
     // detached musl thread unmaps its own stack before its exit syscall).
-    if (!permits(code, false) || (code & user_xn) != 0 || (frame.pc & 3) != 0 || frame.sp <= user_begin
-        || frame.sp > user_end || (frame.sp & 15) != 0)
+    if ((frame.pc & 3) != 0 || frame.sp <= user_begin || frame.sp > user_end || (frame.sp & 15) != 0)
     {
         return Status::fault("native user entry or stack pointer is invalid");
     }
@@ -1029,6 +1026,10 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
         || (frame.gs_base != 0 && (frame.gs_base < user_begin || frame.gs_base >= user_end)))
     {
         return Status::fault("user TLS base lies outside the native user window");
+    }
+    if (!permits(code, false) || (code & user_xn) != 0)
+    {
+        return Status::not_found("native entry has no executable translation");
     }
     frame.flags &= 0xf0000000; // Preserve NZCV only; always EL0t with IRQs enabled.
     u64 saved_mask;

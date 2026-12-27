@@ -45,10 +45,13 @@ Executable protection (shared-loader-support): a Linux-personality process
 may map or protect pages `PROT_EXEC` or `PROT_READ | PROT_EXEC`, which musl's
 dynamic loader needs to map shared objects; they become read/execute pages.
 `PROT_WRITE | PROT_EXEC` fails with `EACCES` (W^X). Native processes keep
-`EINVAL`, as the native UAPI defines no executable protection. Each
-architecture's space rebuild already publishes executable pages to
-instruction fetch (data-cache clean and instruction-cache invalidate where the
-architecture needs them).
+`EINVAL`, as the native UAPI defines no executable protection.
+
+On x86_64, aarch64 and rv64, switching between write and execute clears the
+old leaf even when the frame stays. The backend waits for old user
+translations and kernel copies to finish before granting the new permission.
+AArch64 cleans the code and invalidates the instruction cache after the last
+writer and before installing the executable leaf.
 
 Past EOF: a private file mapping must start inside the file (`ENOTSUP`
 otherwise), but its pages wholly beyond EOF are staged inaccessible instead
@@ -87,14 +90,16 @@ canonical handle for diagnostics. Explicit `clear()` failure leaves the lease in
 its mapping owner for correction or retry before that final teardown.
 
 Each VM operation stages its new pages, builds a candidate page list in address
-order and hands both lists to `execution::update_space`. The backend first
-allocates every leaf table the change needs, then clears the translations that
-go away or change frame, waits until no CPU or kernel window uses them, and only
-then writes the new ones. Pages whose record is unchanged keep their
-translation. The handle stays valid. A refusal comes before the first write:
-the original mappings stay and staged pages return to the pool. Afterwards the
-runtime swaps the page lists, updates the `MemoryMap` areas and releases what
-only the old list reached.
+order and hands both lists to `execution::update_space`. The backend stages
+missing leaf tables privately, one page per directory region. A refusal returns
+every staged table and user page to its pool and leaves the directory and table
+counts unchanged. After validation and allocation succeed, the backend links
+the tables and updates their counts. It clears leaves for removals, frame
+changes and switches between write and execute, drains old accesses and
+installs the new leaves.
+Unchanged records keep their translations and the handle stays valid.
+The runtime then swaps the page lists, updates the `MemoryMap` areas and
+releases what only the old list reached.
 
 The cost follows the size of the change plus a plain copy and comparison of the
 page list. Unchanged records are copied without a lookup each
@@ -105,8 +110,12 @@ whole list is checked when the space retires. On a debug x86_64 kernel in QEMU,
 mapping and unmapping 8 KiB in a process that holds 5120 pages takes about
 1.5 ms.
 
-While a page changes its frame it has no translation for a moment; a sibling
-thread that faults on it then repeats the access (`translation_sequence`).
+A sibling may fault in the gap between clearing and installing a leaf.
+It retries an accessible page if `translation_sequence` changed during entry.
+A backend can also reject the saved PC before any instruction runs. After the
+user window closes, capture takes `mm` and retries a missing translation on
+the same handle only if the sequence changed and the PC is executable again.
+Invalid frames still fail.
 
 Fixed replacement keeps the old pages until then, so it can fail for lack of
 temporary backing even when its final page count fits the process limit. `fork`
@@ -117,10 +126,9 @@ advertised slot limit. Exhausting that final record, duplicating a retained
 space owner or failing to pin referenced backing stops execution immediately;
 returning would allow a borrowed mapping view or frame to be freed.
 
-All operations run serially on the boot CPU after `enter()` has returned to the
-kernel address space. Existing architecture entry/return code performs its
-required table activation and local TLB invalidation before another user task
-runs. There is no remote TLB protocol or SMP lifetime proof here.
+The process's `mm` gate serializes VM updates. On the three SMP profiles,
+[translation windows and TLB generations](../modules/smp.md) cover concurrent
+entries and user copies. The other profiles run on one CPU.
 
 ## Bounds and remaining work
 
@@ -134,8 +142,9 @@ user window bounds the record count (`user_window_pages`, 262,144 pages, or
 the same reserve through `execution::allocate_table_pages`: each space's fixed
 root tables plus one leaf page per populated 2 MiB (4 MiB on rv32 and ARM32,
 whose page holds four 1 KiB coarse tables), released when the space retires.
-LoongArch, MIPS and PPC refill from the records and need no tables. Every
-backend's slot table doubles as needed and is released with its last space. The object
+LoongArch, MIPS and PPC refill from the records and need no tables. The
+single-CPU backends grow their slot tables on demand and release them with
+the last space. SMP backends keep fixed slots until shutdown. The object
 reserve is the runtime objects' pages plus a sixteenth of the frames free at
 activation, at least 256; user pages never take reserved frames, and
 activation rejects RAM that cannot hold the reserve.
@@ -151,20 +160,25 @@ This is a bounded native VM slice, not completion of M1 or M5.
 Runtime-sized allocators and copy-on-write fork (the default; see
 [NATIVE_COW_FORK](NATIVE_COW_FORK.md)) arrived with `feat/mm-general`. Demand
 paging, coherent shared file mappings, file-fault `SIGBUS`, cross-process shared-frame futex keys, unbounded
-heap growth, reclaim/OOM policy and SMP shootdown remain separate work.
+heap growth and reclaim/OOM policy remain separate work.
 
 ## Verification
 
 ```sh
+python3 scripts/test_space_table.py
+python3 scripts/test_shared_backend_capture.py
 python3 scripts/test_native_vm.py
 python3 scripts/test_native_vm.py --sanitize
 python3 scripts/test_native_mapping_pages.py
 python3 scripts/test_native_mapping_pages.py --sanitize
 ```
 
-The hosted test compiles the actual transaction helpers with a fault-injectable
-backend. It checks zeroing, protection metadata and filtering, partial unmap,
-holes, validation, allocation pressure, table/area capacity and failure rollback.
+The table model checks publication order, table accounting on refusal and
+device cache ownership across matching generations. The capture model covers
+entry retries and invalid frames. The VM test compiles the actual transaction
+helpers with a fault-injectable backend. It checks zeroing, protection metadata
+and filtering, partial unmap, holes, validation, allocation pressure, table and
+area capacity and failure rollback.
 It does not prove user privilege or hardware isolation. Sanitizer mode enables
 ASan/UBSan except unrelated virtual-device vptr instrumentation.
 

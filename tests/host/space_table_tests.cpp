@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <random>
 #include <set>
@@ -16,7 +17,7 @@
 namespace
 {
 long live_pages = 0;
-std::vector<void*> runs;
+
 } // namespace
 
 namespace ok::arch::execution
@@ -28,6 +29,7 @@ Result<uptr> allocate_table_pages(usize pages, usize)
     {
         return Status::no_memory("mock table pages");
     }
+    std::memset(run, 0, pages * page_size);
     live_pages += static_cast<long>(pages);
     return reinterpret_cast<uptr>(run);
 }
@@ -85,6 +87,59 @@ using ok::arch::execution::page_size;
 using ok::arch::execution::PageMapping;
 using ok::arch::execution::user_begin;
 
+namespace hw = ok::arch::execution;
+
+int device_keys()
+{
+    hw::SpaceTable<Space> table;
+    hw::DevicePageCache<2> cache;
+    auto first = table.acquire();
+    auto second = table.acquire();
+    CHECK(first && second);
+    // Model the generation sequence wrapping while the first slot stays live.
+    second.value()->generation = first.value()->generation;
+    const auto a = table.slot_key(*first.value()), b = table.slot_key(*second.value());
+    CHECK(a && b && a != b);
+    table.publish(*first.value(), a);
+    table.publish(*second.value(), b);
+    const auto original = table.handle(*first.value());
+    const auto other = table.handle(*second.value());
+    cache.insert(a, {user_begin, page_size});
+    cache.insert(b, {user_begin, 2 * page_size});
+    CHECK(cache.find(a, user_begin)->physical_address == page_size);
+    CHECK(cache.clear(a, 0, 0, [](const auto&) {}) == 1);
+    CHECK(cache.find(b, user_begin)->physical_address == 2 * page_size);
+    CHECK(table.release(first.value()->space));
+    auto reused = table.acquire();
+    CHECK(reused && table.slot_key(*reused.value()) == a && !cache.find(a, user_begin));
+    table.publish(*reused.value(), a);
+    CHECK(!table.find(original) && table.find(other));
+    CHECK(table.release(reused.value()->space));
+    // Growth moves every entry but keeps its slot and the cached page.
+    const auto capacity = table.capacity();
+    std::vector<hw::AddressSpace> extra;
+    while (table.capacity() == capacity)
+    {
+        auto entry = table.acquire();
+        CHECK(entry);
+        table.publish(*entry.value(), table.slot_key(*entry.value()));
+        extra.push_back(table.handle(*entry.value()));
+    }
+    CHECK(table.find(other) && cache.find(other.root, user_begin)->physical_address == 2 * page_size);
+    for (const auto& handle : extra)
+    {
+        CHECK(table.release(*table.find(handle)));
+    }
+    CHECK(cache.clear(b, 0, 0, [](const auto&) {}) == 1);
+    CHECK(table.release(*table.find(other)) && !live_pages);
+    return 0;
+}
+
+struct LeafTable
+{
+    uptr entries[page_size / sizeof(uptr)];
+};
+
 // Leaves in tables of eight pages; a translation some CPU may still hold stays
 // in `cached` until settle().
 struct Tables
@@ -92,24 +147,56 @@ struct Tables
     std::map<uptr, PageMapping>& leaves;
     std::set<uptr>& tables;
     usize budget;
-    std::map<uptr, uptr> cached{};
-    usize writes{}, clears{}, settles{}, publishes{};
+    hw::StagedTables<LeafTable> staged{};
+    std::vector<LeafTable*> installed{};
+    std::map<uptr, PageMapping> cached{};
+    usize prepares{}, writes{}, clears{}, settles{}, publishes{}, settles_at_write{};
     bool broken{};
+
+    ~Tables()
+    {
+        for (auto* table : installed)
+        {
+            hw::release_table_pages(reinterpret_cast<uptr>(table), 1);
+        }
+    }
+
+    void install(usize index, LeafTable* table)
+    {
+        broken |= !tables.insert(index).second;
+        for (auto entry : table->entries)
+        {
+            broken |= entry != 0;
+        }
+        installed.push_back(table);
+    }
 
     Status prepare(const PageMapping& page, bool described)
     {
+        ++prepares;
         if (page.flags == 0)
         {
             return {};
         }
-        if (!tables.contains(page.virtual_address / (8 * page_size)))
+        const auto index = page.virtual_address / (8 * page_size);
+        if (!tables.contains(index))
         {
-            if (!budget)
-            {
-                return Status::no_memory("model leaf table");
-            }
-            --budget;
-            tables.insert(page.virtual_address / (8 * page_size));
+            return staged.stage(
+                index,
+                [&]() -> ok::Result<LeafTable*>
+                {
+                    if (static_cast<usize>(live_pages) >= budget)
+                    {
+                        return Status::no_memory("model leaf table");
+                    }
+                    auto run = hw::allocate_table_pages(1);
+                    if (!run)
+                    {
+                        return run.status();
+                    }
+                    return reinterpret_cast<LeafTable*>(run.value());
+                }
+            );
         }
         return !described && leaves.contains(page.virtual_address) ? Status::already_exists("model leaf") : Status{};
     }
@@ -120,9 +207,15 @@ struct Tables
         const auto held = cached.find(page.virtual_address);
         broken |= page.flags == 0 || !tables.contains(page.virtual_address / (8 * page_size));
         broken |= live != leaves.end() && live->second.physical_address != page.physical_address;
-        broken |= held != cached.end() && held->second != page.physical_address;
+        if (held != cached.end())
+        {
+            broken |= held->second.physical_address != page.physical_address;
+            broken |= (held->second.flags & hw::page_write) && (page.flags & hw::page_execute);
+            broken |= (held->second.flags & hw::page_execute) && (page.flags & hw::page_write);
+        }
         leaves[page.virtual_address] = page;
-        cached[page.virtual_address] = page.physical_address;
+        cached[page.virtual_address] = page;
+        settles_at_write = settles;
         ++writes;
     }
 
@@ -132,7 +225,7 @@ struct Tables
         broken |= live == leaves.end();
         if (live != leaves.end())
         {
-            cached[address] = live->second.physical_address;
+            cached[address] = live->second;
             leaves.erase(live);
         }
         ++clears;
@@ -230,12 +323,16 @@ int updates()
                 {
                     const bool was = old && old->flags, is = next && next->flags;
                     touched += was || is;
-                    changed += was && is && old->physical_address != next->physical_address;
+                    changed += was && is
+                               && (old->physical_address != next->physical_address
+                                   || (old->flags == 3 && next->flags == 5) || (old->flags == 5 && next->flags == 3));
                     return Status{};
                 }
             )
         );
         Tables model{leaves, tables, random() % 8 ? usize{40} : random() % 3};
+        model.cached = leaves;
+        const auto original = tables;
         const auto status = ok::arch::execution::update_tables(MappingView{before}, MappingView{after}, model);
         CHECK(!model.broken);
         if (after.empty())
@@ -247,11 +344,12 @@ int updates()
         {
             CHECK(status.code() == ok::StatusCode::no_memory && !model.writes && !model.clears);
             CHECK(described(leaves, before));
+            CHECK(tables == original && !live_pages && !model.settles && !model.publishes);
             ++refused;
             continue;
         }
         CHECK(described(leaves, after));
-        CHECK(model.writes + model.clears == touched + changed); // A moved page is cleared, then written.
+        CHECK(model.writes + model.clears == touched + changed); // Includes W^X switches.
         CHECK(model.settles <= 1 && model.publishes <= 1 && (touched || (!model.settles && !model.publishes)));
         CHECK(!model.clears || model.settles == 1);
         moved += changed;
@@ -298,6 +396,99 @@ int updates()
     return 0;
 }
 
+int publication()
+{
+    constexpr u8 read = hw::page_read, write = read | hw::page_write, code = read | hw::page_execute;
+    for (const u8 old : {u8{0}, read, write, code})
+    {
+        const PageMapping before[]{{user_begin, page_size, old}};
+        const PageMapping after[]{{user_begin, page_size, old == code ? write : code}};
+        std::map<uptr, PageMapping> leaves;
+        std::set<uptr> tables;
+        if (old)
+        {
+            leaves[user_begin] = before[0];
+            tables.insert(user_begin / (8 * page_size));
+        }
+        Tables model{leaves, tables, 1};
+        model.cached = leaves;
+        CHECK(hw::update_tables<true>(before, after, model));
+        CHECK(!model.broken && model.clears == (old != 0));
+        CHECK(model.settles_at_write == (old == write ? 2u : 1u));
+        CHECK(model.writes == 1 && model.publishes == 1);
+    }
+    // A hart already running in the space must leave before fresh code appears.
+    const PageMapping before[]{{user_begin, page_size, read}};
+    PageMapping after[]{before[0], {user_begin + 8 * page_size, 2 * page_size, code}};
+    for (const u8 flags : {code, write})
+    {
+        after[1].flags = flags;
+        std::map<uptr, PageMapping> leaves{{user_begin, before[0]}};
+        std::set<uptr> tables{user_begin / (8 * page_size)};
+        Tables model{leaves, tables, 1};
+        CHECK(hw::update_tables<true>(before, after, model));
+        CHECK(!model.broken && !model.clears && model.writes == 1 && model.publishes == 1);
+        CHECK(model.settles == (flags == code) && model.settles_at_write == model.settles);
+    }
+    return 0;
+}
+
+// Count work on the two new pages independently of guest timing.
+int data_addition()
+{
+    std::vector<PageMapping> pages;
+    std::map<uptr, PageMapping> leaves;
+    std::set<uptr> tables;
+    for (usize i = 0; i < 5122; ++i)
+    {
+        pages.push_back({user_begin + i * page_size, (i + 1) * page_size, 3});
+        if (i < 5120)
+        {
+            leaves[pages.back().virtual_address] = pages.back();
+            tables.insert(pages.back().virtual_address / (8 * page_size));
+        }
+    }
+    Tables model{leaves, tables, 1};
+    CHECK(hw::update_tables<true>({pages.data(), 5120}, MappingView{pages}, model));
+    CHECK(!model.broken && model.prepares == 2 && model.writes == 2 && model.publishes == 1);
+    CHECK(!model.settles && !model.clears && model.installed.size() == 1);
+    return 0;
+}
+
+int refusal()
+{
+    const PageMapping before[]{{user_begin, page_size, 3}};
+    const PageMapping after[]{
+        before[0],
+        {user_begin + 8 * page_size, 2 * page_size, 3},
+        {user_begin + 9 * page_size, 3 * page_size, 3},
+        {user_begin + 16 * page_size, 4 * page_size, 3}
+    };
+    for (const bool conflict : {false, true})
+    {
+        std::map<uptr, PageMapping> leaves{{user_begin, before[0]}};
+        std::set<uptr> tables{user_begin / (8 * page_size)};
+        if (conflict)
+        {
+            leaves[after[3].virtual_address] = after[3];
+            tables.insert(after[3].virtual_address / (8 * page_size));
+        }
+        const auto original = tables;
+        Tables model{leaves, tables, 1};
+        const auto status = hw::update_tables(before, after, model);
+        CHECK(status.code() == (conflict ? ok::StatusCode::already_exists : ok::StatusCode::no_memory));
+        CHECK(!live_pages && tables == original && !model.writes && !model.clears && !model.settles);
+        CHECK(model.installed.empty() && leaves.size() == original.size());
+        if (!conflict)
+        {
+            model.budget = 2;
+            CHECK(hw::update_tables(before, after, model));
+            CHECK(!model.broken && live_pages == 2 && tables.size() == 3 && leaves.size() == 4);
+        }
+    }
+    return 0;
+}
+
 int main()
 {
     if (exercise<ok::arch::execution::SpaceTable<Space>>(false))
@@ -308,7 +499,7 @@ int main()
     {
         return 1;
     }
-    if (updates())
+    if (device_keys() || publication() || data_addition() || refusal() || updates() || live_pages)
     {
         return 1;
     }

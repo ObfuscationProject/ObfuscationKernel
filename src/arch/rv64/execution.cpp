@@ -50,6 +50,17 @@ Space* lookup(const AddressSpace& space)
     return spaces.find(space);
 }
 
+// The leaf word of a user page whose middle entry exists, else nullptr.
+u64* leaf_word(const Space& space, uptr address)
+{
+    const auto middle = load_directory_entry(space.middle->entries[(address >> 21) & 511u]);
+    if ((middle & pte_valid) == 0)
+    {
+        return nullptr;
+    }
+    return &reinterpret_cast<Table*>((middle >> 10) << 12)->entries[(address >> 12) & 511u];
+}
+
 // The leaf entry of a user address, read as the hardware walks it; 0 when
 // unmapped (PROT_NONE has no entry). User accesses go through the tables, not
 // the runtime's records, which it edits in place before a remap.
@@ -59,14 +70,8 @@ u64 leaf(const Space& space, uptr address)
     {
         return 0;
     }
-    const auto middle =
-        std::atomic_ref<u64>{space.middle->entries[(address >> 21) & 511u]}.load(std::memory_order_acquire);
-    if ((middle & pte_valid) == 0)
-    {
-        return 0;
-    }
-    auto& entry = reinterpret_cast<Table*>((middle >> 10) << 12)->entries[(address >> 12) & 511u];
-    return std::atomic_ref<u64>{entry}.load(std::memory_order_acquire);
+    auto* entry = leaf_word(space, address);
+    return entry ? std::atomic_ref<u64>{*entry}.load(std::memory_order_acquire) : 0;
 }
 
 [[nodiscard]] bool permits(u64 entry, u64 access)
@@ -390,17 +395,6 @@ Result<AddressSpace> create_space(MappingView mappings)
     return spaces.handle(*entry.value());
 }
 
-// The leaf word of a user page whose middle entry exists, else nullptr.
-static u64* leaf_word(const Space& space, uptr address)
-{
-    const auto middle = space.middle->entries[(address >> 21) & 511u];
-    if ((middle & pte_valid) == 0)
-    {
-        return nullptr;
-    }
-    return &reinterpret_cast<Table*>((middle >> 10) << 12)->entries[(address >> 12) & 511u];
-}
-
 // New stores visible to every walker and this hart's instruction fetch, then
 // the generation moves.
 static void publish_leaves(Space& stored)
@@ -410,10 +404,16 @@ static void publish_leaves(Space& stored)
     stored.tlb.changed();
 }
 
+// Order code stores before sending active harts through the entry fence.i.
+static void settle_leaves(const AddressSpace& space, Space& stored)
+{
+    publish_leaves(stored);
+    static_cast<void>(smp::quiesce_root(space.root));
+}
+
 // Writer order (the owning process's mm held) for the present leaves of
-// `mappings`. A leaf that keeps its frame is rewritten in place (Sv39 allows
-// it), then the generation moves and quiesce_root returns. A leaf whose frame
-// changes is cleared first and written only after quiesce_root, then the
+// `mappings`. A frame change, new code or switch from execute to write
+// clears the leaf first. It is written only after quiesce_root, then the
 // generation moves again (a hart may have cached the invalid entry in the
 // gap): no hart reaches the old and the new frame at the same time. A user
 // access in the gap faults (the runtime resumes it once the page is mapped)
@@ -425,6 +425,7 @@ static Status rewrite(const AddressSpace& space, Space& stored, MappingView mapp
 {
     Status result{};
     usize changed = 0, moved = 0, done = 0;
+    bool drain_writers = false;
     for (; done < mappings.size(); ++done)
     {
         const auto& mapping = mappings[done];
@@ -438,13 +439,17 @@ static Status rewrite(const AddressSpace& space, Space& stored, MappingView mapp
             break;
         }
         auto* entry = leaf_word(stored, mapping.virtual_address);
-        if (entry == nullptr || (*entry & pte_valid) == 0)
+        const auto old = entry ? std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) : 0;
+        if ((old & pte_valid) == 0)
         {
             result = Status::not_found("native user page has no translation");
             break;
         }
         const auto replacement = leaf_entry(mapping);
-        const bool move = frame_of(*entry) != frame_of(replacement);
+        const bool move = frame_of(old) != frame_of(replacement)
+                          || (!(old & pte_execute) && (mapping.flags & page_execute))
+                          || ((old & pte_execute) && (mapping.flags & page_write));
+        drain_writers |= (old & pte_write) && (mapping.flags & page_execute) && frame_of(old) == frame_of(replacement);
         std::atomic_ref<u64>{*entry}.store(move ? 0 : replacement, std::memory_order_release);
         moved += move ? 1 : 0;
         ++changed;
@@ -453,8 +458,11 @@ static Status rewrite(const AddressSpace& space, Space& stored, MappingView mapp
     {
         return result;
     }
-    publish_leaves(stored);
-    static_cast<void>(smp::quiesce_root(space.root));
+    if (drain_writers)
+    {
+        settle_leaves(space, stored);
+    }
+    settle_leaves(space, stored);
     if (moved == 0)
     {
         return result;
@@ -467,7 +475,7 @@ static Status rewrite(const AddressSpace& space, Space& stored, MappingView mapp
             continue;
         }
         auto* entry = leaf_word(stored, mapping.virtual_address);
-        if (*entry == 0)
+        if (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) == 0)
         {
             std::atomic_ref<u64>{*entry}.store(leaf_entry(mapping), std::memory_order_release);
         }
@@ -490,8 +498,7 @@ Status remap(const AddressSpace& space, const PageMapping& mapping)
     return rewrite(space, *stored, MappingView{&mapping, 1});
 }
 
-// remap() for a run of records, with one generation bump and one quiesce
-// while every frame stays.
+// A run of records shares the same quiescence.
 Status protect(const AddressSpace& space, MappingView mappings)
 {
     auto* stored = lookup(space);
@@ -500,6 +507,15 @@ Status protect(const AddressSpace& space, MappingView mappings)
         return Status::invalid_argument("stale native address space");
     }
     return rewrite(space, *stored, mappings);
+}
+
+// Publish only fully zeroed tables to concurrent walkers.
+static void install_table(Space& value, usize index, Table* table)
+{
+    asm volatile("fence rw,rw" ::: "memory");
+    const SpacesGuard guard(spaces_lock);
+    std::atomic_ref<u64>{value.middle->entries[index]}.store(table_entry(*table), std::memory_order_release);
+    ++value.leaves;
 }
 
 // Pages that appear, go or change (execution.hpp), in update_tables' order.
@@ -515,6 +531,12 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     {
         const AddressSpace& space;
         Space& value;
+        StagedTables<Table> staged{};
+
+        void install(usize index, Table* table)
+        {
+            install_table(value, index, table);
+        }
 
         Status prepare(const PageMapping& page, bool described)
         {
@@ -526,21 +548,12 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return {}; // PROT_NONE owns backing without a PTE.
             }
-            auto& directory_entry = value.middle->entries[(page.virtual_address >> 21) & 511];
-            if ((directory_entry & pte_valid) == 0)
+            auto* entry = leaf_word(value, page.virtual_address);
+            if (!entry)
             {
-                auto table = allocate_table();
-                if (!table)
-                {
-                    return table.status();
-                }
-                // The zeroed table is complete before a lock-free walker can see it.
-                asm volatile("fence rw,rw" ::: "memory");
-                std::atomic_ref<u64>{directory_entry}.store(table_entry(*table.value()), std::memory_order_release);
-                const SpacesGuard guard(spaces_lock);
-                ++value.leaves;
+                return staged.stage((page.virtual_address >> 21) & 511, allocate_table);
             }
-            return !described && (*leaf_word(value, page.virtual_address) & pte_valid)
+            return !described && (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & pte_valid)
                        ? Status::already_exists("user page has a translation no record describes")
                        : Status{};
         }
@@ -560,8 +573,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
 
         void settle()
         {
-            publish_leaves(value);
-            static_cast<void>(smp::quiesce_root(space.root));
+            settle_leaves(space, value);
         }
 
         void publish()
@@ -570,12 +582,20 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         }
     };
 
-    auto status = update_tables(previous, next, Tables{space, *stored});
+    auto status = update_tables<true>(previous, next, Tables{space, *stored});
     if (status)
     {
         stored->mappings = next;
     }
     return status;
+}
+
+void prepare_device_code(const AddressSpace& space)
+{
+    if (auto* stored = lookup(space))
+    {
+        settle_leaves(space, *stored);
+    }
 }
 
 // Driver-backed pages (execution.hpp). Sv39 without Svpbmt has no page
@@ -591,21 +611,17 @@ Status insert_device_page(const AddressSpace& space, const PageMapping& page)
     {
         return Status::invalid_argument("invalid driver-backed user page");
     }
-    auto& middle = stored->middle->entries[(page.virtual_address >> 21) & 511u];
-    if ((middle & pte_valid) == 0)
+    if (!leaf_word(*stored, page.virtual_address))
     {
         auto table = allocate_table();
         if (!table)
         {
             return table.status();
         }
-        asm volatile("fence rw,rw" ::: "memory");
-        std::atomic_ref<u64>{middle}.store(table_entry(*table.value()), std::memory_order_release);
-        const SpacesGuard guard(spaces_lock);
-        ++stored->leaves;
+        install_table(*stored, (page.virtual_address >> 21) & 511, table.value());
     }
     auto* entry = leaf_word(*stored, page.virtual_address);
-    if (*entry & pte_valid)
+    if (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & pte_valid)
     {
         return Status::already_exists("driver-backed user page already has a translation");
     }
@@ -628,7 +644,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     for (usize index = 0; index < pages; ++index)
     {
         auto* entry = leaf_word(*stored, address + index * page_size);
-        if (entry == nullptr || (*entry & pte_valid) == 0)
+        if (entry == nullptr || (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & pte_valid) == 0)
         {
             continue;
         }
@@ -744,10 +760,13 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     const auto tlb = stored->tlb.current();
     // Like Linux, the stack need not be mapped; only an access to it faults (a
     // detached musl thread unmaps its own stack before its exit syscall).
-    if (!permits(leaf(*stored, frame.pc), pte_execute) || (frame.pc & 1) != 0 || frame.sp <= user_begin
-        || frame.sp > user_end)
+    if ((frame.pc & 1) != 0 || frame.sp <= user_begin || frame.sp > user_end)
     {
         return Status::invalid_argument("invalid user entry frame");
+    }
+    if (!permits(leaf(*stored, frame.pc), pte_execute))
+    {
+        return Status::not_found("native entry has no executable translation");
     }
     uptr saved_status;
     asm volatile("csrrc %0, mstatus, %1" : "=r"(saved_status) : "r"(uptr{8}) : "memory");

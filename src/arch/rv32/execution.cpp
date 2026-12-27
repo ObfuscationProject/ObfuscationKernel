@@ -347,6 +347,13 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     struct Tables
     {
         Space& value;
+        StagedTables<Table> staged{};
+
+        void install(usize index, Table* table)
+        {
+            value.root->entries[index] = table_entry(*table);
+            ++value.leaves;
+        }
 
         Status prepare(const PageMapping& page, bool described)
         {
@@ -358,13 +365,13 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return {}; // PROT_NONE has no user translation.
             }
-            const auto* leaf = leaf_slot(*value.root, page.virtual_address, &value.leaves);
-            if (leaf == nullptr)
+            const auto* entry = leaf_slot(*value.root, page.virtual_address, nullptr);
+            if (!entry)
             {
-                return Status::no_memory("user page has no leaf table");
+                return staged.stage(page.virtual_address >> 22, allocate_table);
             }
-            return !described && *leaf ? Status::already_exists("user page has a translation no record describes")
-                                       : Status{};
+            return !described && *entry ? Status::already_exists("user page has a translation no record describes")
+                                        : Status{};
         }
 
         void write(const PageMapping& page)

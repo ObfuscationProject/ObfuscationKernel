@@ -40,6 +40,39 @@ constexpr usize words = 64;
 constexpr usize leaves = 8;
 constexpr unsigned readers = 3;
 
+// A walker can arrive during the first insertion in a directory region.
+// Only the directory word orders the initialized table against the walk.
+void directory_publication()
+{
+    constexpr usize regions = 512;
+    std::array<u64, regions> directory{};
+    std::array<u64, regions> contents{};
+    ok::test::race(
+        3,
+        [&](unsigned cpu)
+        {
+            for (usize index = 0; index < regions; ++index)
+            {
+                if (cpu == 1)
+                {
+                    contents[index] = index + 1;
+                    std::atomic_ref<u64>{directory[index]}.store(
+                        reinterpret_cast<uptr>(&contents[index]),
+                        std::memory_order_release
+                    );
+                    continue;
+                }
+                u64 entry;
+                while (!(entry = hw::load_directory_entry(directory[index])))
+                {
+                    std::this_thread::yield();
+                }
+                CHECK(*reinterpret_cast<const u64*>(entry) == index + 1);
+            }
+        }
+    );
+}
+
 // A frame of user data: every word holds its tag while it is live.
 struct Frame
 {
@@ -481,6 +514,7 @@ int main()
     // CPUs 0 .. readers + 1 are online; kicks go to the model's flags.
     smp::detail::online.store((u32{1} << (readers + 2)) - 1);
     smp::detail::ipi_sender = kick;
+    directory_publication();
     check_kernel_window_wait();
     CHECK(window_across_remap(Order::clear_first) == 0);
     // Negative control: freeing before quiesce_root is caught by the poison.

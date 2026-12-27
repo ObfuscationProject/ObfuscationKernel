@@ -157,21 +157,22 @@ the memory layer is safe for callers that do not hold the big kernel lock
 
 Each process's address space has a class B gate, `ProcessResources::mm` (rank
 `mm`): VM records, the program break, the memory limits and the publication of
-`native_space` (a seqcount) change under it, and translation writers (remap,
-protect, destroy) of a published space run holding it. mmap stages its frames,
-shared-file aliases and file bytes before taking mm and then builds its
-candidate from the records as they are, so a sibling's change meanwhile is
-kept.
+`native_space` (a seqcount) change under it. Writers hold the gate during
+`remap`, `protect`, `update_space` and `destroy_space`. mmap stages its frames,
+shared-file aliases and file bytes before taking mm, then builds its candidate
+from the current records so it keeps any changes a sibling made meanwhile.
 
 User translations are reached through windows (`ok/smp/bringup.hpp`). A user
 entry opens a user window, and every kernel user access (`copy_*_user`,
 `user_range`, `user_word`) a kernel window, before it validates its space in
-the slot table; the writer publishes the new entry (or marks the slot
-retiring), bumps the TLB generation, fences and calls `quiesce_root`, which
-kicks user windows and waits for kernel windows, before anything the old entry
-reached is freed. Backends never call back into the runtime: a page whose write
-access is withheld (copy-on-write) is refused, and `ok/user/uaccess.hpp`
-resolves it under mm and retries, with a final attempt holding mm.
+the slot table. On x86_64, aarch64 and rv64 the writer publishes initialized
+leaf tables with release stores. Software walks, including driver invalidation,
+load the directory entries with acquire ordering. To revoke access the writer
+updates or clears the leaf, advances the TLB generation and calls
+`quiesce_root`. This kicks user windows and waits for kernel windows before a
+frame can be freed or a conflicting permission granted. Backends refuse writes
+to a copy-on-write page. `ok/user/uaccess.hpp` resolves the page under mm and
+retries, with a final attempt holding mm.
 
 ## Verification
 

@@ -196,7 +196,7 @@ void capability_guards()
 // A sibling that replaces the address space while an entry is between its
 // window and the backend's lookup marks the entered space retiring, and the
 // backend refuses it (spec 4.11). The capture reports would_block, so the step
-// retries in the new space; a refusal with the space unchanged stays fatal.
+// retries in the new space; an unrelated refusal stays fatal.
 static sched::ProcessResources* replaced_resources{};
 static usize replaced_spaces{};
 static bool entry_succeeds{};
@@ -260,6 +260,60 @@ void replaced_space_retries()
     }
 }
 
+// The backend missed the leaf before a sibling finished replacing it.
+void replaced_code_retries()
+{
+    alignas(hw::page_size) static std::array<std::byte, hw::page_size> bytes{};
+    static memory::FrameAllocator frames;
+    static memory::FrameMetadataStorage<2048> metadata;
+    static native::NativePagePool pool;
+    const memory::MemoryRegion region{reinterpret_cast<uptr>(bytes.data()), bytes.size(), memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, hw::page_size, metadata.bytes));
+    CHECK(pool.activate(frames, native::NativePagePool::Source::linker_reserved, 1));
+
+    static sched::ProcessResources* resources;
+    static bool changed;
+    static Status refusal;
+    auto miss =
+        [](hw::AddressSpace&, hw::UserFrame&, const hw::KernelEntryStackView&, memory::KernelEntryStackHandle, u64, u64)
+        -> Result<hw::Trap>
+    {
+        if (changed)
+        {
+            const sched::AddressSpaceGate::Hold hold(resources->mm);
+            resources->mm.translations_changed();
+        }
+        return refusal;
+    };
+    for (const auto error : {Status::not_found(), Status::fault(), Status::invalid_argument()})
+    {
+        for (const bool executable : {true, false})
+        {
+            Fixture<lu::Profile::x86_64> f;
+            auto& process = *f.scheduler->find(f.pid);
+            resources = &process.resources();
+            CHECK(resources->native_pages.bind(pool));
+            const u8 flags = executable ? hw::page_read | hw::page_execute : hw::page_read;
+            CHECK(resources->native_pages.push_back({hw::user_begin, 0x2000, flags}));
+            f.thread().native_frame.pc = hw::user_begin + 32;
+            native::BackendCapture backend(f.pool, miss);
+            refusal = error;
+            for (const bool update : {true, false})
+            {
+                changed = update;
+                auto view = f.pool.activate_entry(f.thread().entry_stack, {f.pid, f.pid}, 0);
+                CHECK(view);
+                auto result = backend.enter(*f.scheduler, process, f.thread(), view.value());
+                const bool retry = update && executable && error.code() == StatusCode::not_found;
+                CHECK(!result && result.status().code() == (retry ? StatusCode::would_block : error.code()));
+                CHECK(f.thread().native_frame.pc == hw::user_begin + 32);
+                CHECK(f.pool.deactivate_entry(f.thread().entry_stack, {f.pid, f.pid}, 0));
+            }
+            CHECK(resources->native_pages.clear());
+        }
+    }
+}
+
 int main()
 {
     shared_statx<lu::Profile::i386>();
@@ -274,6 +328,7 @@ int main()
     shared_statx<lu::Profile::ppc>();
     capability_guards();
     replaced_space_retries();
+    replaced_code_retries();
     std::printf(
         "PASS shared owned capture checks=%zu profiles=%zu capability_guards=%zu replaced_spaces=%zu "
         "hosted_backend_entries=%zu duplicate_backend_calls=0 guest=0 signal_statx_restart=0\n",

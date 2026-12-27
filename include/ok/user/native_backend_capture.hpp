@@ -184,6 +184,7 @@ public:
         // Consume the epoch even on backend failure; replay requires a new entry.
         entry = {lease, epoch.value(), sequence, 0};
         Frame frame = thread->native_frame;
+        const auto translations = process->resources().mm.translation_sequence.load(std::memory_order_acquire);
         auto trap =
             entry_ ? entry_(space, frame, view, lease, pid, tid) : arch::execution::enter_owned(space, frame, view);
         if (space_hold && process->live_count() > 1)
@@ -224,6 +225,21 @@ public:
         }
         if (!trap)
         {
+            // A missing PC translation can be the gap between two executable leaves.
+            // The backend checks the rest of the frame before reporting not_found.
+            if (trap.status().code() == StatusCode::not_found)
+            {
+                auto& resources = process->resources();
+                const sched::AddressSpaceGate::Hold hold(resources.mm);
+                if (resources.mm.translation_sequence.load(std::memory_order_relaxed) != translations)
+                {
+                    const auto* page = resources.native_pages.view().find(frame.pc);
+                    if (page && (page->flags & arch::execution::page_execute))
+                    {
+                        return Status::would_block("native entry translation changed during the entry");
+                    }
+                }
+            }
             return trap.status();
         }
         const auto stack = trap.value().kernel_stack_pointer;

@@ -609,6 +609,13 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
     struct Tables
     {
         Space& value;
+        StagedTables<Table> staged{};
+
+        void install(usize index, Table* table)
+        {
+            value.directory->entries[index] = reinterpret_cast<uptr>(table) | present | writable | user;
+            ++value.tables;
+        }
 
         u64& leaf(uptr address)
         {
@@ -626,16 +633,10 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return {}; // PROT_NONE owns backing without a PTE.
             }
-            auto& directory_entry = value.directory->entries[(page.virtual_address >> 21) & 511];
-            if ((directory_entry & present) == 0)
+            const usize index = (page.virtual_address >> 21) & 511;
+            if ((value.directory->entries[index] & present) == 0)
             {
-                auto table = allocate_table();
-                if (!table)
-                {
-                    return table.status();
-                }
-                directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
-                ++value.tables;
+                return staged.stage(index, allocate_table);
             }
             return !described && (leaf(page.virtual_address) & present)
                        ? Status::already_exists("user page has a translation no record describes")

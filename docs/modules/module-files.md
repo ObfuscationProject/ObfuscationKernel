@@ -439,9 +439,11 @@ the module keeps a frame it answered until it zapped it or the object's last
   profile grants (`hw::device_page_attribute`: PAT on x86_64, MAIR on
   aarch64, WIMGE on ppc, MAT on loongarch64, cached or uncached on MIPS,
   cached elsewhere); otherwise it asks the module again (eight times, then
-  the access repeats). A refusal by the module is `SIGBUS`; an access the
-  mapping does not permit (a write to a read-only one, `PROT_NONE`) is
-  `SIGSEGV`; a page another thread installed meanwhile resumes.
+  the access repeats). For executable pages on rv64 the runtime quiesces
+  active harts before taking `module_maps` for commit. Commit still checks
+  the ticket for a concurrent zap. A refusal by the module raises `SIGBUS`.
+  An access the mapping does not permit raises `SIGSEGV`. A thread resumes
+  if another thread installed the page meanwhile.
 - **Kernel copies.** A copy that fails on a page of an area (a `read` into a
   mapped buffer) asks the module for the untouched pages of its range
   (`populate_module_pages`, from uaccess's recovery) and retries. A copy that
@@ -472,7 +474,10 @@ the module keeps a frame it answered until it zapped it or the object's last
   space: x86_64, aarch64, rv64 and i386 write their leaf tables; arm32 and
   rv32 write their leaves and keep the page in a cache their user copies
   read; loongarch64, mips, mips64 and ppc refill from the records and then
-  the cache. The cache (`DevicePageCache`, `ok/arch/execution_spaces.hpp`,
+  the cache. These four refill profiles key cached pages by slot index plus
+  one, which survives table growth. They clear the key before slot reuse.
+  Generations still validate handles and may coincide across live slots.
+  The cache (`DevicePageCache`, `ok/arch/execution_spaces.hpp`,
   256 pages per backend, shared by all spaces) evicts its oldest page when
   full; the page faults again when touched. No profile refuses `mmap` of a
   module file, so `ENODEV` from `mmap` only means the module has no `mmap`.

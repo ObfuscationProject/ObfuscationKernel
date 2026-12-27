@@ -5,6 +5,7 @@
 // on the file and calls the module with no kernel lock held; the module
 // serializes itself. A call's waits end when its thread must take a signal or
 // exit ("Signals").
+#include "ok/arch/execution_spaces.hpp"
 #include "ok/core/module_services.hpp"
 #include "ok/fs/module_file_table.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
@@ -293,6 +294,10 @@ PageFault module_page_fault(sched::ProcessResources& resources, uptr address)
             const sched::AddressSpaceGate::Hold hold(resources.mm);
             if (!resources.mm.dead)
             {
+                if (ticket->flags & hw::page_execute)
+                {
+                    hw::prepare_device_code(resources.native_space);
+                }
                 committed = module_mappings.commit(
                     *ticket,
                     {0, answer.frame.address, 0, 0, hw::device_page_attribute(static_cast<u8>(answer.attribute))}
