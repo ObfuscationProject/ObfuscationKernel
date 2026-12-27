@@ -620,13 +620,11 @@ Result<usize> arm_poll(
         before_poll_links(kernel);
     }
 #endif
-    // A link the exhausted pool refused counts unqueued there.
-    bool linked = true;
     for (usize i = 0; i < count; ++i)
     {
         if (!scheduler.watch_channel(wait.ticket, channels[i].reason, channels[i].key))
         {
-            linked = false;
+            return Status::no_memory("poll channel storage exhausted");
         }
     }
     // A control wake before the links can leave a quiet new target unlinked.
@@ -639,7 +637,7 @@ Result<usize> arm_poll(
             break;
         }
     }
-    wait.unwatched = channel_less || !linked;
+    wait.unwatched = channel_less;
     wait.unaudited = scan.unaudited;
     if (wait.unwatched)
     {

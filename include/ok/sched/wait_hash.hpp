@@ -3,7 +3,7 @@
 // Wait channels (smp-scaling WP4b, spec 4.3). A wait names the channels that
 // can make it ready, each a (reason, key) pair such as (pipe_read, pipe); a
 // waker making a channel's condition true completes the waits linked there.
-// Entries live in a fixed pool and hash into a fixed number of buckets, each
+// Entries live with the owner or in a shared pool and hash into buckets, each
 // with its own lock, so a wake visits one short list instead of every thread.
 //
 // An entry belongs to the wait that inserted it until that wait's owner
@@ -35,6 +35,17 @@ struct WaitHashTicket
     u32 owner{};
 
     [[nodiscard]] constexpr bool operator==(const WaitHashTicket&) const = default;
+};
+
+// A bucket never retains the address after detach. Detached batches
+// carry only the copied ticket, even if the owner immediately exits.
+struct WaitHashEntry
+{
+    u64 key{}, sequence{};
+    WaitHashTicket ticket{};
+    WaitHashEntry *previous{}, *next{};
+    u8 reason{};
+    bool linked{};
 };
 
 // `Lock` is the bucket lock: the ranked wait_hash spin lock in the kernel, a
@@ -78,9 +89,45 @@ public:
         return static_cast<usize>(mixed % Buckets);
     }
 
-    // Links `ticket` on the channel (reason, key), chained before
-    // `owner_next` in its owner's list; the entry's index, or none when the
-    // pool is exhausted (the caller then makes its wait re-evaluate on a timer).
+    bool link(WaitHashEntry& entry, u8 reason, u64 key, WaitHashTicket ticket)
+    {
+        auto& list = buckets_[bucket_of(reason, key)];
+        list.lock.lock();
+        if (list.sequence == ~u64{0})
+        {
+            list.lock.unlock();
+            return false;
+        }
+        entry = {key, ++list.sequence, ticket, list.tail, nullptr, reason, true};
+        if (list.tail)
+        {
+            list.tail->next = &entry;
+        }
+        else
+        {
+            list.head = &entry;
+        }
+        list.tail = &entry;
+        ++list.claims;
+        list.lock.unlock();
+        return true;
+    }
+
+    bool unlink(WaitHashEntry& entry)
+    {
+        auto& list = buckets_[bucket_of(entry.reason, entry.key)];
+        list.lock.lock();
+        const bool linked = entry.linked;
+        if (linked)
+        {
+            detach(list, entry);
+        }
+        --list.claims;
+        list.lock.unlock();
+        return linked;
+    }
+
+    // Additional watches may borrow a shared slot.
     [[nodiscard]] u16 insert(u8 reason, u64 key, WaitHashTicket ticket, u16 owner_next = none)
     {
         const u16 index = claim();
@@ -90,41 +137,15 @@ public:
             return none;
         }
         auto& entry = entries_[index];
-        const auto bucket = static_cast<u8>(bucket_of(reason, key));
-        entry.reason = reason;
-        entry.key = key;
-        entry.thread = ticket.thread;
-        entry.generation = ticket.generation;
-        entry.index = ticket.index;
-        entry.owner = ticket.owner;
         entry.owner_next = owner_next;
-        entry.next = none;
-        auto& list = buckets_[bucket];
-        list.lock.lock();
-        if (list.sequence == ~u64{0})
+        if (!link(entry.channel, reason, key, ticket))
         {
-            list.lock.unlock();
             recycle(index);
-            return none; // Use the same timed retry as pool exhaustion.
+            return none;
         }
-        if (list.tail == none)
-        {
-            list.head = index;
-        }
-        else
-        {
-            entries_[list.tail].next = index;
-        }
-        entry.sequence = ++list.sequence;
-        list.tail = index;
-        entry.linked = true;
-        list.lock.unlock();
         return index;
     }
 
-    // The owner lets an entry go: detached if a waker did not take it, then
-    // freed. Returns whether it was still linked; `owner_next` is the next
-    // entry of the owner's chain.
     bool release(u16 index, u16& owner_next)
     {
         owner_next = none;
@@ -134,24 +155,7 @@ public:
         }
         auto& entry = entries_[index];
         owner_next = entry.owner_next;
-        auto& list = buckets_[bucket_of(entry.reason, entry.key)];
-        list.lock.lock();
-        const bool linked = entry.linked;
-        if (linked)
-        {
-            u16 previous = none;
-            u16 at = list.head;
-            while (at != none && at != index)
-            {
-                previous = at;
-                at = entries_[at].next;
-            }
-            if (at == index)
-            {
-                detach(list, previous, index);
-            }
-        }
-        list.lock.unlock();
+        const bool linked = unlink(entry.channel);
         recycle(index);
         return linked;
     }
@@ -172,20 +176,18 @@ public:
         Taken taken{};
         list.lock.lock();
         taken.cutoff = cutoff ? cutoff : list.sequence;
-        u16 previous = none;
-        u16 at = list.head;
-        while (at != none)
+        auto* at = list.head;
+        while (at)
         {
-            auto& entry = entries_[at];
+            auto& entry = *at;
             // Insertions append. Rearms and reused slots belong to a later wake.
             if (entry.sequence > taken.cutoff)
             {
                 break;
             }
-            const u16 next = entry.next;
+            auto* next = entry.next;
             if (entry.reason != reason || entry.key != key)
             {
-                previous = at;
                 at = next;
                 continue;
             }
@@ -194,8 +196,8 @@ public:
                 taken.more = true;
                 break;
             }
-            out[taken.count++] = {entry.thread, entry.generation, entry.index, entry.owner};
-            detach(list, previous, at);
+            out[taken.count++] = entry.ticket;
+            detach(list, entry);
             at = next;
         }
         list.lock.unlock();
@@ -208,22 +210,24 @@ public:
         auto& list = buckets_[bucket_of(reason, key)];
         usize count = 0;
         list.lock.lock();
-        for (u16 at = list.head; at != none; at = entries_[at].next)
+        for (auto* at = list.head; at; at = at->next)
         {
-            count += entries_[at].reason == reason && entries_[at].key == key;
+            count += at->reason == reason && at->key == key;
         }
         list.lock.unlock();
         return count;
     }
 
-    // Pool slots claimed now: linked entries plus detached ones whose owners
+    // Entries claimed now: linked entries plus detached ones whose owners
     // have not released them yet.
     [[nodiscard]] usize claimed() const
     {
         usize count = 0;
-        for (const auto& entry : entries_)
+        for (auto& list : buckets_)
         {
-            count += entry.claimed.load(std::memory_order_relaxed) != 0;
+            list.lock.lock();
+            count += list.claims;
+            list.lock.unlock();
         }
         return count;
     }
@@ -235,28 +239,19 @@ public:
     }
 
 private:
-    // The pool sits in every scheduler instance.
     struct Entry
     {
-        u64 key{};
-        u64 sequence{};
-        u32 thread{}, generation{}, owner{};
-        u32 index{};
-        u16 next{none};       // Bucket list, under the bucket lock.
-        u16 owner_next{none}; // The owner's chain, the owner's alone.
-        u8 reason{};
+        WaitHashEntry channel{};
+        u16 owner_next{none};
         std::atomic<u8> claimed{};
-        bool linked{}; // Under the bucket lock.
     };
-
-    static_assert(sizeof(Entry) <= 40);
 
     struct Bucket
     {
-        Lock lock{};
+        mutable Lock lock{};
         u64 sequence{};
-        u16 head{none};
-        u16 tail{none};
+        WaitHashEntry *head{}, *tail{};
+        usize claims{};
     };
 
     u16 claim()
@@ -288,22 +283,25 @@ private:
     }
 
     // Caller holds the bucket lock.
-    void detach(Bucket& list, u16 previous, u16 index)
+    static void detach(Bucket& list, WaitHashEntry& entry)
     {
-        auto& entry = entries_[index];
-        if (previous == none)
+        if (entry.previous)
         {
-            list.head = entry.next;
+            entry.previous->next = entry.next;
         }
         else
         {
-            entries_[previous].next = entry.next;
+            list.head = entry.next;
         }
-        if (list.tail == index)
+        if (entry.next)
         {
-            list.tail = previous;
+            entry.next->previous = entry.previous;
         }
-        entry.next = none;
+        else
+        {
+            list.tail = entry.previous;
+        }
+        entry.next = entry.previous = nullptr;
         entry.linked = false;
     }
 

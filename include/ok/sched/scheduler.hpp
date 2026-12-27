@@ -140,10 +140,20 @@ struct CpuUsage
     }
 };
 
-// A thread slot's channel entries: the head of its chain through them
-// (WaitHash keeps the links) and how many there are. The owner's alone.
+// Two channels cover a read/write pair. Larger polls borrow spare
+// entries and grow a private list of pages if those are busy.
+struct WaitLinkPage
+{
+    WaitLinkPage* next{};
+    usize used{};
+    std::array<WaitHashEntry, (4096 - 2 * sizeof(usize)) / sizeof(WaitHashEntry)> entries{};
+};
+
+static_assert(sizeof(WaitLinkPage) <= 4096);
+
 struct WaitLinks
 {
+    WaitLinkPage* pages{};
     u16 head{0xffff};
     u8 count{};
 };
@@ -177,6 +187,7 @@ struct ThreadControlBlock
 {
     RunTree::Node queue_node{};
     WaitLinks wait_links{};
+    std::array<WaitHashEntry, 2> channels{};
     DeadlineTree::Node wait_deadline{};
 
     ThreadId tid{0};
@@ -820,16 +831,10 @@ using SchedulerQueueLock = smp::RankedSpinLock<smp::LockRank::run_queue>;
 using SchedulerRunQueue = ActiveRunQueue<max_thread_slots, SchedulerQueueLock>;
 static_assert(RunQueue<SchedulerRunQueue>);
 
-// Wait channels (wait_hash.hpp; spec 4.3): 64 buckets under the wait_hash
-// rank, 1024 entries on the SMP-capable profiles and 256 on the others. A
-// spin lock on every profile for the reason the task locks are.
+// The shared slots are a cache for additional poll channels.
 using WaitHashLock = smp::RankedSpinLock<smp::LockRank::wait_hash>;
 inline constexpr usize wait_hash_buckets = 64;
-#if defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
-inline constexpr usize wait_hash_entries = 1024;
-#else
 inline constexpr usize wait_hash_entries = 256;
-#endif
 using WaitChannels = WaitHash<wait_hash_buckets, wait_hash_entries, WaitHashLock>;
 // The channel entries one wait may hold: a poll links at most two channels
 // (read and write side) per descriptor, so no poll runs out of them.
@@ -1675,8 +1680,7 @@ public:
 
     // Links the caller's pending wait on one more channel (spec 4.3 A3: a
     // poll links every watched channel, then checks readiness). False when
-    // the entry pool or the wait's link slots are exhausted; the wait then
-    // re-evaluates within a tick (counted as unqueued). A wait that completed
+    // the caller exceeds its limit or cannot grow its poll. A wait that completed
     // meanwhile needs no entry (true); a ticket that is not the caller's is
     // refused (false).
     bool watch_channel(WaitTicket ticket, ThreadWaitReason reason, u64 key);
@@ -1718,7 +1722,7 @@ public:
         return wait_channels_;
     }
 
-    // Waits linked on no channel for want of an entry (re-evaluated on a timer).
+    // Refused channel registrations.
     [[nodiscard]] u64 unqueued_waits() const
     {
         return unqueued_waits_.load(std::memory_order_relaxed);
@@ -2479,8 +2483,10 @@ private:
     // deadline lock nests above the task lock).
     void forget_wait_deadline_locked(u32 index);
     // Links a pending wait of thread slot `index` on (reason, key) and records
-    // the handle; on exhaustion the wait retries within a tick.
+    // the handle for unlink by the owner or its quiescer.
     bool link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 key);
+    WaitLinkPage* grow_links(WaitLinks& links);
+    void release_link_pages(WaitLinkPage* pages);
     void release_wait_links(u32 index);
     void publish_earliest_locked();
     [[nodiscard]] static ThreadControlBlock* pending_wait_locked(ProcessSlot& slot, WaitTicket ticket);
@@ -2785,11 +2791,6 @@ private:
     }
 
     DeadlineWord earliest_{~u64{0}};
-    // The latest `now` an expiry pass saw (under the deadline lock): the base
-    // of a retry deadline, so the scheduler reads no clock itself.
-    u64 deadline_clock_{};
-    // How soon a wait without a channel entry re-evaluates.
-    static constexpr u64 wait_retry_ns = 10'000'000;
 };
 
 template <SchedulerPolicy Policy = RoundRobinPolicy>

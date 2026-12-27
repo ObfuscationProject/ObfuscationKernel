@@ -88,7 +88,7 @@ has them all.
 | 47 | `file_io::lock` | A | 1 | Sleeping position and writer owners, wait registration and removal |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Kernel and module [RCU](rcu.md) membership, grace periods and callback lists |
-| 50 | `wait_hash` | A | 64 buckets and one lock per entry stack slot | Pipe continuation publication (separate from the buckets), wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
+| 50 | `wait_hash` | A | 64 buckets and one lock per entry stack slot | Pipe continuation publication (separate from the buckets), wait channel links and wake cutoffs. The per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
 | 52 | `task` | A | per process slot | The PCB's dynamic state and its eight TCBs: run state, `on_cpu`, `queued_cpu`, probe, frozen, pending exit, affinity, CPU residency, user time and reaped child totals |
 | 53 | `module_wait` | A (word lock) | per object | A module wait queue, completion or mutex |
@@ -385,6 +385,7 @@ can read it during a device wait without entering the gate.
 - The leaf locks that call nothing out: `RamNode::lock_`,
   `VirtualFileSystem::lock_`, `ram_pool_`, ext4 `identity_lock_`, the
   journalled filesystem's locks and `BlockSessions::lock_`.
+- The spare channel list lock never nests with a channel bucket lock.
 
 ## What still takes the big kernel lock
 

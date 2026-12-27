@@ -509,8 +509,11 @@ Each queued thread supplies its own AVL node. The tree preserves insertion
 order and tracks the minimum virtual position in each subtree. Local picks
 take the oldest thread within the fairness granule in logarithmic time.
 Steals consider only queued work and apply the destination's affinity rules.
-Wait link heads and deadline nodes belong to their TCB. Channel entries use
-a free list and retain the bounded pool's timed retry on exhaustion.
+Each thread owns two channel entries in its control block. Additional
+poll watches borrow shared slots, then charged pages returned on owner
+unlink. Exhausting memory fails the wide poll with ENOMEM. A channel
+wake never needs a retry timer. Poll sources without a channel retain
+their periodic readiness check.
 
 Deadline service detaches up to 32 keys per lock hold and 256 per pass.
 It alternates due threads and timers, taking the oldest due entry in each
@@ -545,7 +548,7 @@ These charges are independent of descriptor and mapping limits.
 Each pipe direction, child wait, PTY, native and Linux UDP receive, poll
 and futex pool admits 8,192 objects, subject to physical memory. Futex
 requeue chains candidates under the bucket locks, so the exported 1,024
-waiter guarantee does not cap the number of live waits or transfers. The bounded wait hash still sends excess links to timed retry.
+waiter guarantee does not cap the number of live waits or transfers.
 The hosted `test_native_wait_ownership.py --storage` model supplies 64 MiB
 of frame storage and exercises admission, refusal, cleanup and reuse.
 Firmware reservations and other consumers reduce the space available

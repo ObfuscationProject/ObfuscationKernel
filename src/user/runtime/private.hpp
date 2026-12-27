@@ -788,7 +788,7 @@ struct PollWait
     // Set by poll_ready(): the device source of a ready console or socket.
     sched::WakeSource ready_source{sched::WakeSource::thread};
     // Set by its last arm: a watched source has no channel entry (no channel
-    // covers it, or the pool was exhausted) and a timer re-evaluates it.
+    // covers it) and a timer re-evaluates it.
     bool unwatched{};
     // Set by its last arm: a module file is watched, whose producer (module
     // code) owes no wake marks, so the exact poll audit skips this wait

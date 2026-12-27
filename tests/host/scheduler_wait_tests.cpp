@@ -672,20 +672,10 @@ void test_finite_wait_capacity()
     CHECK(count == capacity && f.scheduler.process_count() == max_processes);
     CHECK(!f.scheduler.create_process("overflow", f.context));
     CHECK(!f.scheduler.schedule_next());
-    // Every wait is linked on the channel while the entry pool lasts (256
-    // entries on the UP profiles); the rest count as unqueued and retry on a
-    // deadline, so each wait still completes.
-    const usize linked = f.scheduler.wait_channels().linked(static_cast<u8>(ThreadWaitReason::pipe_read), 101);
-    CHECK(linked == (capacity < wait_hash_entries ? capacity : wait_hash_entries));
-    CHECK(f.scheduler.unqueued_waits() == capacity - linked);
+    CHECK(f.scheduler.wait_channels().linked(static_cast<u8>(ThreadWaitReason::pipe_read), 101) == capacity);
+    CHECK(!f.scheduler.unqueued_waits() && f.scheduler.earliest_deadline() == DeadlineHeap<deadline_keys>::never);
     f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, 101);
     CHECK(f.scheduler.wait_channels().linked(static_cast<u8>(ThreadWaitReason::pipe_read), 101) == 0);
-    for (usize pass = 0; pass < capacity && f.scheduler.earliest_deadline() != DeadlineHeap<deadline_keys>::never;
-         ++pass)
-    {
-        std::array<u16, max_processes> due{};
-        CHECK(f.scheduler.expire_deadlines(1'000'000'000, due) == 0);
-    }
     CHECK(f.scheduler.earliest_deadline() == DeadlineHeap<deadline_keys>::never);
     for (const auto& ticket : tickets)
     {

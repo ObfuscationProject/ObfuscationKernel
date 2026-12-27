@@ -138,10 +138,10 @@ rearms against the original monotonic deadline. Zero milliseconds probes
 once, a negative timeout waits indefinitely, and expiry returns zero if
 nothing is ready.
 
-If the wait-channel pool is full, poll keeps any links it made and retries
-all entries on a 10 ms timer, subject to the original deadline. This also
-covers the any-child channel. Exhausting the separate poll object pool can
-still return ENOMEM. No status is consumed on failure.
+The any-child channel uses the caller's own links. Wide polls can also
+use shared entries and charged overflow pages. Failure to allocate a
+poll object or an overflow page returns ENOMEM without consuming a child
+status. Only sources without a channel need periodic readiness checks.
 Use [procfs](procfs.md#native-shutdown-enumeration) for live shutdown targets.
 
 ## Hosted coverage

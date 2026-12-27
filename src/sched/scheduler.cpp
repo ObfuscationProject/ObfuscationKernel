@@ -2519,6 +2519,13 @@ SchedulerState::~SchedulerState()
 {
     for (auto& slot : slots_)
     {
+        if (slot.visible())
+        {
+            for (const auto& thread : slot.block().thread_records())
+            {
+                release_wait_links(slot.block(), thread);
+            }
+        }
         slot.reclaim();
     }
 }
@@ -3937,9 +3944,67 @@ Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason
     // releases the lock of the condition it checked.
     if (channel_reason(reason))
     {
-        static_cast<void>(link_wait(armed, reason, key));
+        if (!link_wait(armed, reason, key))
+        {
+            cancel_current_wait(armed);
+            return Status::overflow("wait channel sequence exhausted");
+        }
     }
     return armed;
+}
+
+WaitLinkPage* SchedulerState::grow_links(WaitLinks& links)
+{
+    if (links.pages && links.pages->used < links.pages->entries.size())
+    {
+        return links.pages;
+    }
+    uptr base{};
+#if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
+    if (!frame_backed_)
+    {
+        base = reinterpret_cast<uptr>(std::aligned_alloc(4096, 4096));
+    }
+    else
+#endif
+    {
+        auto run = process_runs_.allocate_object_run(1, 4096, false);
+        if (!run)
+        {
+            return nullptr;
+        }
+        base = run.value();
+    }
+    if (!base)
+    {
+        return nullptr;
+    }
+    links.pages = ::new (reinterpret_cast<void*>(base)) WaitLinkPage{links.pages};
+    return links.pages;
+}
+
+void SchedulerState::release_link_pages(WaitLinkPage* pages)
+{
+    while (pages)
+    {
+        auto* page = pages;
+        pages = page->next;
+        for (usize i = 0; i < page->used; ++i)
+        {
+            wait_channels_.unlink(page->entries[i]);
+        }
+#if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
+        if (!frame_backed_)
+        {
+            std::free(page);
+            continue;
+        }
+#endif
+        if (!process_runs_.release_object_run(reinterpret_cast<uptr>(page), 1))
+        {
+            smp::count_check(smp::KernelCheck::pin, "wait channel page release failed");
+        }
+    }
 }
 
 bool SchedulerState::link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 key)
@@ -3956,58 +4021,73 @@ bool SchedulerState::link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 k
     {
         return false;
     }
-    auto& links = indexed_thread(ticket.index).wait_links;
+    auto& thread = indexed_thread(ticket.index);
+    auto& links = thread.wait_links;
+    const WaitHashTicket identity{
+        static_cast<u32>(ticket.thread),
+        static_cast<u32>(ticket.generation),
+        ticket.index,
+        static_cast<u32>(ticket.owner)
+    };
+    const auto channel = static_cast<u8>(reason);
     u16 entry = WaitChannels::none;
-    if (links.count < max_wait_links)
+    WaitHashEntry* local = nullptr;
+    if (links.count < thread.channels.size())
     {
-        entry = wait_channels_.insert(
-            static_cast<u8>(reason),
-            key,
-            {static_cast<u32>(ticket.thread),
-             static_cast<u32>(ticket.generation),
-             ticket.index,
-             static_cast<u32>(ticket.owner)},
-            links.head
-        );
+        local = &thread.channels[links.count];
     }
-    if (entry != WaitChannels::none)
+    else if (links.count < max_wait_links)
+    {
+        entry = wait_channels_.insert(channel, key, identity, links.head);
+        if (entry == WaitChannels::none)
+        {
+            if (auto* page = grow_links(links))
+            {
+                local = &page->entries[page->used];
+            }
+        }
+    }
+    if (entry != WaitChannels::none || (local && wait_channels_.link(*local, channel, key, identity)))
     {
         auto& slot = slots_[ticket.index / max_threads_per_process];
-        TaskHold hold{slot};
-        if (pending_wait_locked(slot, ticket) && links.count < max_wait_links)
         {
-            // The entry chains to the previous head (the owner's alone).
-            links.head = entry;
-            ++links.count;
-            return true;
+            TaskHold hold{slot};
+            if (pending_wait_locked(slot, ticket))
+            {
+                if (entry != WaitChannels::none)
+                {
+                    links.head = entry;
+                }
+                else if (links.count >= thread.channels.size())
+                {
+                    ++links.pages->used;
+                }
+                ++links.count;
+                return true;
+            }
         }
+        // A wake won during publication.
+        if (local)
+        {
+            wait_channels_.unlink(*local);
+        }
+        else
+        {
+            static_cast<void>(wait_channels_.release(entry));
+        }
+        return true;
     }
-    else
+    if (!wait_pending(ticket))
     {
-        // No entry: the wait cannot be woken through its channel. It
-        // completes ready within a tick and its owner re-evaluates it. A wait
-        // that is no longer pending needs nothing.
-        u64 now{};
-        {
-            const DeadlineLock::Guard guard{deadline_lock_};
-            now = deadline_clock_;
-        }
-        if (!arm_wait_deadline(ticket, now + wait_retry_ns, DeadlineAction::retry))
-        {
-            return true;
-        }
-        unqueued_waits_.store(unqueued_waits_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
-        const auto cpu = smp::current_cpu();
-        if (cpu < smp::max_cpus)
-        {
-            smp::detail::owner_add(smp::evidence_cpus[cpu].unqueued);
-        }
-        return false;
+        return true;
     }
-    // The wait completed meanwhile (a waker may have taken the entry
-    // already): nothing is left to watch, so the entry goes now.
-    static_cast<void>(wait_channels_.release(entry));
-    return true;
+    unqueued_waits_.store(unqueued_waits_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    const auto cpu = smp::current_cpu();
+    if (cpu < smp::max_cpus)
+    {
+        smp::detail::owner_add(smp::evidence_cpus[cpu].unqueued);
+    }
+    return false;
 }
 
 bool SchedulerState::watch_channel(WaitTicket ticket, ThreadWaitReason reason, u64 key)
@@ -4041,6 +4121,12 @@ void SchedulerState::release_wait_links(u32 index)
         links = {};
     }
     // Each entry is detached if no waker took it, then freed.
+    auto& local = indexed_thread(index).channels;
+    for (usize i = 0; i < taken.count && i < local.size(); ++i)
+    {
+        wait_channels_.unlink(local[i]);
+    }
+    release_link_pages(taken.pages);
     u16 next = taken.head;
     for (usize i = 0; i < taken.count && next != WaitChannels::none; ++i)
     {
@@ -4234,10 +4320,6 @@ usize SchedulerState::expire_batch(u64 now, std::span<u16> processes)
         if (budget > expiry_budget)
         {
             budget = expiry_budget;
-        }
-        if (now > deadline_clock_)
-        {
-            deadline_clock_ = now;
         }
     }
     while (budget)

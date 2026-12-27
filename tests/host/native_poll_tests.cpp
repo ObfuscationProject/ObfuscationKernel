@@ -684,19 +684,16 @@ void child_events(Kernel& kernel)
         entry = channels.insert(0, 0, {});
         CHECK(entry != sched::WaitChannels::none);
     }
-    // A short timeout wins over the retry timer.
-    poll(1, 0, true, true);
+    // Even with no spare link, the child channel wakes the poll.
+    poll(1, 0, true);
     mock::now += 1'000'000;
     scheduler.expire_deadlines(mock::now, expired);
     CHECK(thread.wait_registration.completion() == sched::WaitCompletion::timeout);
     resume(0);
-
-    poll(-1, 0, true, true);
-    CHECK(scheduler.earliest_deadline() == mock::now + 10'000'000);
-    CHECK(scheduler.exit_process(delayed, 0) && thread.wait_registration.active());
-    mock::now += 10'000'000;
-    scheduler.expire_deadlines(mock::now, expired);
-    CHECK(thread.wait_registration.source() == sched::WakeSource::timer);
+    poll(-1, 0, true);
+    CHECK(scheduler.earliest_deadline() == ~u64{});
+    CHECK(scheduler.exit_process(delayed, 0) && !thread.wait_registration.active());
+    CHECK(thread.wait_registration.source() != sched::WakeSource::timer);
     resume(2);
     CHECK(fds[0].revents == OK_POLLIN && fds[1].revents == OK_POLLIN);
     CHECK(collect() == static_cast<i64>(delayed));

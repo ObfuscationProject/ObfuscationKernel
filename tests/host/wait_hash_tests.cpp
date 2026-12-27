@@ -1,8 +1,8 @@
 // Wait channels (smp-scaling WP4b, spec 4.3) on the real spin locks
 // (OK_HOSTED_LOCK_MODEL) with the lock-order checks on (OK_LOCK_DEBUG): the
 // hash itself (FIFO wakes, batches, owner release, exhaustion), the
-// scheduler's use of it (A1 links, A2 wakes, owner unlink, exhaustion
-// retry, teardown), and host-thread races: the A3 insert-then-check of a
+// scheduler's use of it (A1 links, A2 wakes, owner unlink, spill pages,
+// teardown), and host-thread races: the A3 insert-then-check of a
 // poll against a waker, and wakes against owner releases. Host threads stand
 // in for CPUs; no AP starts, no IPI is sent and no guest runs (scope=model).
 #include "ok/sched/scheduler.hpp"
@@ -364,9 +364,7 @@ void scheduler_owner_unlink()
     expect_clean_checks();
 }
 
-// Exhaustion: with no entry left an arm still succeeds; the wait counts as
-// unqueued and retries on a deadline a tick out, whose expiry completes it
-// ready so that its owner re-evaluates. A wake of its channel cannot reach it.
+// The shared slots can all be in use before a thread arms its first link.
 void scheduler_exhaustion()
 {
     Fixture f;
@@ -384,19 +382,25 @@ void scheduler_exhaustion()
     const auto unqueued = smp::evidence_total(&smp::EvidenceCpu::unqueued);
     f.run(pid);
     auto wait = f.scheduler.register_current_wait(ThreadWaitReason::pipe_read, 21);
-    CHECK(wait && f.linked(21) == 0);
-    CHECK(f.scheduler.unqueued_waits() == 1 && smp::evidence_total(&smp::EvidenceCpu::unqueued) == unqueued + 1);
-    const auto retry = f.scheduler.deadline_of(f.index(pid));
-    CHECK(retry != never && f.scheduler.earliest_deadline() == retry);
-    f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, 21);
-    CHECK(f.thread(pid).wait_registration.pending(wait.value()));
-    f.scheduler.put_prev(0);
-    std::array<u16, max_processes> due{};
-    CHECK(f.scheduler.expire_deadlines(retry - 1, due) == 0 && f.thread(pid).wait_registration.pending(wait.value()));
-    CHECK(f.scheduler.expire_deadlines(retry, due) == 0);
-    CHECK(f.thread(pid).wait_registration.completion() == WaitCompletion::ready);
-    CHECK(f.thread(pid).state == ProcessState::runnable && f.thread(pid).queued_cpu != no_cpu);
+    CHECK(wait && f.linked(21) == 1);
+    CHECK(!f.scheduler.unqueued_waits() && smp::evidence_total(&smp::EvidenceCpu::unqueued) == unqueued);
     CHECK(f.scheduler.earliest_deadline() == never);
+    f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, 21);
+    CHECK(!f.thread(pid).wait_registration.pending(wait.value()));
+    f.scheduler.put_prev(0);
+    f.run(pid);
+    auto poll = f.scheduler.register_current_wait(ThreadWaitReason::poll, 0);
+    CHECK(poll);
+    for (usize i = 0; i < max_wait_links; ++i)
+    {
+        CHECK(f.scheduler.watch_channel(poll.value(), ThreadWaitReason::pipe_read, 100 + i));
+        CHECK(f.linked(100 + i) == 1);
+    }
+    CHECK(channels.claimed() == wait_hash_entries + max_wait_links && f.scheduler.earliest_deadline() == never);
+    f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, 99 + max_wait_links);
+    CHECK(!f.thread(pid).wait_registration.pending(poll.value()));
+    f.scheduler.settle_wait_links(0);
+    f.scheduler.put_prev(0);
     for (const auto entry : fillers)
     {
         CHECK(channels.release(entry));
@@ -405,7 +409,7 @@ void scheduler_exhaustion()
     // Entries are back: the next arm links again.
     f.run(pid);
     auto linked = f.scheduler.register_current_wait(ThreadWaitReason::pipe_read, 21);
-    CHECK(linked && f.linked(21) == 1 && f.scheduler.unqueued_waits() == 1);
+    CHECK(linked && f.linked(21) == 1 && !f.scheduler.unqueued_waits());
     f.scheduler.wake_waiters(ThreadWaitReason::pipe_read, 21);
     CHECK(!f.thread(pid).wait_registration.pending(linked.value()));
     f.scheduler.put_prev(0);
