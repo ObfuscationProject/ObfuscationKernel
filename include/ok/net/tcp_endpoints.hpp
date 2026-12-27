@@ -1228,7 +1228,9 @@ private:
         std::optional<bool> local,
         bool advance_timers,
         std::optional<usize> reply = {},
-        std::span<const bool> skipped = {}
+        std::span<const bool> skipped = {},
+        u16 mtu = 1500,
+        u16 ipv6_mtu = 0
     )
     {
         if (auto s = command_time(now); !s)
@@ -1270,7 +1272,8 @@ private:
                 continue;
             }
             const auto before = slot.core->snapshot();
-            auto prepared = slot.core->prepare(output, now);
+            const auto limit = ipv6_mtu && slot.core->peer().address.v6() ? ipv6_mtu : mtu;
+            auto prepared = slot.core->prepare(output, now, 1, limit);
             if (!prepared)
             {
                 return prepared.status();

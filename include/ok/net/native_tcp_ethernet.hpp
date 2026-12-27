@@ -153,8 +153,16 @@ public:
         std::array<bool, NativeTcpStreamService::Table::connection_slots> skipped{};
         const auto transmit = [&](std::optional<usize> reply) -> Result<bool>
         {
-            auto prepared =
-                tcp.endpoints().prepare_packet(std::span{outgoing_}.subspan(14), now, false, false, reply, skipped);
+            auto prepared = tcp.endpoints().prepare_packet(
+                std::span{outgoing_}.subspan(14),
+                now,
+                false,
+                false,
+                reply,
+                skipped,
+                nic->config().mtu,
+                nic->ipv6_mtu()
+            );
             if (!prepared)
             {
                 return retire(tcp, waits, prepared.status());
@@ -176,7 +184,7 @@ public:
                     skipped[packet.ticket.slot] = true;
                     const auto code = framed.status().code();
                     route_failed = code != StatusCode::would_block && code != StatusCode::no_memory
-                                   && code != StatusCode::no_space;
+                                   && code != StatusCode::no_space && code != StatusCode::overflow;
                 }
                 if (auto committed = tcp.endpoints().complete(packet.ticket, bool(framed), now, route_failed);
                     !committed)

@@ -660,6 +660,16 @@ void zero_window_probe()
 // families and refuses mixed endpoints.
 void ipv6_endpoints()
 {
+    Connection<4096, 4096, 1460> small;
+    CHECK(small.active_open(left6, right6, 100, 0));
+    Packet request;
+    auto plan = small.prepare(request.bytes, 0, 1, 1280);
+    CHECK(plan && plan.value());
+    request.length = plan.value()->length;
+    auto offer = tcp<Ipv6Family>(ipv6(request.view()).value());
+    CHECK(offer && offer.value().options.size() == 4 && be16(offer.value().options, 2) == 1220);
+    CHECK(small.complete_transmit(plan.value()->token, true, 0));
+
     Connection<> mixed;
     CHECK(!mixed.active_open(left6, right, 1, 0) && !mixed.active_open(left, right6, 1, 0));
     Connection<> client;

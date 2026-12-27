@@ -3,6 +3,7 @@
 #include "../../src/user/tcp_immediate_operation.hpp"
 #include "tcp_test_storage.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -48,7 +49,15 @@ struct Packet
     }
 };
 
-Packet packet(tcp::Endpoint from, tcp::Endpoint to, u32 seq, u32 ack, u8 flags, wire::Bytes payload = {})
+Packet packet(
+    tcp::Endpoint from,
+    tcp::Endpoint to,
+    u32 seq,
+    u32 ack,
+    u8 flags,
+    wire::Bytes payload = {},
+    wire::Bytes options = {}
+)
 {
     Packet out;
     auto built = wire::build_tcp(
@@ -58,7 +67,7 @@ Packet packet(tcp::Endpoint from, tcp::Endpoint to, u32 seq, u32 ack, u8 flags, 
         23,
         64,
         {from.port, to.port, seq, ack, flags, 4096},
-        {},
+        options,
         payload
     );
     CHECK(built);
@@ -172,14 +181,14 @@ struct Fixture
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(4096, 32768)};
     u64 pid{};
 
-    explicit Fixture(bool ipv6 = false)
+    explicit Fixture(bool ipv6 = false, u16 mtu = 1500)
     {
         CHECK(scheduler.set_native_tcp_service(service));
         CHECK(waits.status());
         CHECK(udp.attach_interface(nic));
         // Keep autoconfiguration frames out of IPv4 tests.
         CHECK(nic.configure(
-            {link.local_mac, 1500, Ipv4Configuration{link.local_ip, 24, link.peer_ip, link.peer_mac}, ipv6}
+            {link.local_mac, mtu, Ipv4Configuration{link.local_ip, 24, link.peer_ip, link.peer_mac}, ipv6}
         ));
         CHECK(udp.configure(link));
         auto created = scheduler.create_process("tcp-owner", context);
@@ -1011,6 +1020,91 @@ void ethernet_missing_route()
     }
 }
 
+// Compare the wire with a byte counter and one FIN in each direction.
+void ethernet_small_mtu()
+{
+    u32 seed = 913;
+    const auto draw = [&] { return (seed = seed * 1664525u + 1013904223u) >> 8; };
+    for (unsigned run = 0; run < 64; ++run)
+    {
+        const u16 mtu = run == 0 ? 1280 : run == 1 ? 576 : 576 + draw() % 924;
+        auto owner = std::make_unique<Fixture>(false, mtu);
+        auto& f = *owner;
+        Device device;
+        const auto poll = [&](u64 now)
+        {
+            device.sent = 0;
+            CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, now));
+        };
+        const auto segment = [&](usize i)
+        {
+            CHECK(i < device.sent);
+            auto ip = wire::ipv4(device.outgoing[i].view().subspan(14));
+            CHECK(ip && device.outgoing[i].length <= mtu + 14u);
+            return wire::tcp(ip.value()).value();
+        };
+        auto fd = f.operations.open(f.pid);
+        CHECK(fd && f.operations.bind(f.pid, fd.value(), local));
+        CHECK(f.operations.connect(f.pid, fd.value(), peer, 100, 0));
+        poll(0);
+        CHECK(segment(0).options.size() == 4 && wire::be16(segment(0).options, 2) == mtu - 40u);
+        const std::array mss{std::byte{2}, std::byte{4}, std::byte{5}, std::byte{180}};
+        device.push(ethernet(packet(peer, local, 200, 101, tcp_syn | tcp_ack, {}, mss)));
+        poll(1);
+        const auto handle = f.stream(fd.value());
+        const auto endpoint = *f.service.snapshot(handle).value().endpoint;
+        const u32 size = 1460 + draw() % 1500;
+        std::array<std::byte, 3000> data{};
+        CHECK(f.service.write(handle, wire::Bytes{data}.first(size)).value() == size);
+        device.push(ethernet(packet(peer, local, 201, 101, tcp_ack, wire::Bytes{data}.first(1))));
+        poll(2);
+        u32 sent{};
+        for (usize i = 0; i < device.sent; ++i)
+        {
+            auto s = segment(i);
+            CHECK(s.fields.sequence == 101 + sent && s.fields.acknowledgment == 202);
+            CHECK(s.payload.size() == std::min(size - sent, mtu - 40u));
+            sent += s.payload.size();
+        }
+        CHECK(sent == size);
+        // Lose the ACK. A retry must fit even after a temporary route loss.
+        const bool down = draw() & 1;
+        if (down)
+        {
+            CHECK(f.nic.set_up(false));
+            poll(1002);
+            CHECK(!device.sent && f.nic.set_up(true));
+        }
+        poll(1003);
+        CHECK(segment(0).fields.sequence == 101 && segment(0).payload.size() == mtu - 40u);
+        const u64 late = 1004 + draw() % 900;
+        const bool peer_first = draw() & 1;
+        if (!peer_first)
+        {
+            CHECK(f.service.shutdown_write(handle));
+            device.push(ethernet(packet(peer, local, 202, 101 + sent, tcp_ack)));
+            poll(late);
+            CHECK(segment(0).fields.flags & wire::tcp_fin);
+            CHECK(segment(0).fields.sequence == 101 + sent);
+        }
+        device.push(ethernet(packet(peer, local, 202, 101 + sent, tcp_ack | wire::tcp_fin)));
+        poll(late + 1);
+        CHECK(segment(0).fields.acknowledgment == 203);
+        if (peer_first)
+        {
+            CHECK(f.service.shutdown_write(handle));
+            poll(late + 1);
+            CHECK(segment(0).fields.flags & wire::tcp_fin);
+            CHECK(segment(0).fields.sequence == 101 + sent);
+        }
+        device.push(ethernet(packet(peer, local, 203, 102 + sent, tcp_ack)));
+        poll(late + 2);
+        const auto state = f.service.endpoints().state(endpoint).value().transport;
+        CHECK(state.failure == tcp::Failure::none && !state.send_buffered && state.eof);
+        CHECK(state.state == (peer_first ? tcp::State::closed : tcp::State::time_wait));
+    }
+}
+
 void ethernet_unsent_ack()
 {
     auto owner = fixture();
@@ -1425,6 +1519,7 @@ int main()
     socket_state_and_options();
     ethernet_reply_fairness();
     ethernet_missing_route();
+    ethernet_small_mtu();
     ethernet_unsent_ack();
     solicitation_under_load();
     dad_receive_backlog();

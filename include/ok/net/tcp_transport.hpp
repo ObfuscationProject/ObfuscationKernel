@@ -939,7 +939,12 @@ public:
         return Status::success();
     }
 
-    Result<std::optional<PreparedPacket>> prepare(std::span<std::byte> output, u64 now, u16 identification = 1)
+    Result<std::optional<PreparedPacket>> prepare(
+        std::span<std::byte> output,
+        u64 now,
+        u16 identification = 1,
+        u16 mtu = 1500
+    )
     {
         if (plan_.active)
         {
@@ -965,6 +970,14 @@ public:
         {
             return std::optional<PreparedPacket>{};
         }
+        // The link MTU can change between a submission and its retry.
+        const usize headers = local_.address.v6() ? 60 : 40;
+        if (mtu < headers + 4)
+        {
+            return Status::overflow("TCP interface MTU cannot fit a SYN");
+        }
+        const auto advertised = min(local_mss(), mtu - headers);
+        next.payload = min(next.payload, advertised);
         next.fields.source_port = local_.port;
         next.fields.destination_port = next.destination.port;
         next.fields.acknowledgment = (next.fields.flags & tcp_ack) ? rcv_nxt_ : 0;
@@ -973,7 +986,6 @@ public:
         const usize first = min(next.payload, SendCapacity - start);
         const Bytes ring{tx_};
         const auto data = ring.subspan(start, first), tail = ring.first(next.payload - first);
-        const auto advertised = local_mss();
         const std::array<std::byte, 4> mss{
             std::byte{2},
             std::byte{4},
