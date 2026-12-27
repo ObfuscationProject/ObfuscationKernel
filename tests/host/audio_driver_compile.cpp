@@ -1,6 +1,8 @@
 // SDK consumer syntax only. The hosted compiler still has its own word size.
+#include "ok/arch/pci_config.hpp"
 #include "ok/audio/device.hpp"
 #include "ok/core/module_abi.hpp"
+#include "ok/interrupt/platform.hpp"
 #include "ok/uapi/audio.h"
 
 using namespace ok;
@@ -24,4 +26,27 @@ static_assert(
 Status publish_playback(NativeModuleContext& context, PlaybackDevice& device)
 {
     return native_module_publish_device(context, ModuleDeviceClass::audio, "virtio-snd0", playback_interface, &device);
+}
+
+// Check the driver-facing declarations with the native module definitions.
+Status playback_imports(
+    NativeModuleContext& context,
+    ModuleShutdown shutdown,
+    interrupt::DeviceIrq<interrupt::DeviceWait::audio>& binding,
+    interrupt::PlatformLine line,
+    arch::PciFunction function
+)
+{
+    if (auto status = native_module_register_shutdown(context, shutdown); !status)
+    {
+        return status;
+    }
+    const auto command = arch::pci_config_read(function, 4);
+    arch::pci_config_update(function, 4, 0, 1U << 10);
+    arch::pci_config_write(function, 4, command & 0xffff);
+    if (auto status = interrupt::bind_device_irq(binding, line.line, line.trigger); !status)
+    {
+        return status;
+    }
+    return interrupt::unbind_device_irq(binding);
 }

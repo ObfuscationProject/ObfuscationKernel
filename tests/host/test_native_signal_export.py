@@ -711,9 +711,15 @@ class NativeSignalProfile(unittest.TestCase):
                 with self.subTest(old=old), self.assertRaises(ValueError):
                     validate(headers)
                 path.write_text(original)
-            (headers / 'ok/audio/node.hpp').unlink()
-            with self.assertRaises(ValueError):
-                validate(headers)
+            for name in ('ok/audio/node.hpp', 'ok/arch/pci_config.hpp', 'ok/interrupt/platform.hpp',
+                         'ok/interrupt/irq_chip.hpp'):
+                path = headers / name
+                self.assertTrue(path.is_file(), name)
+                data = path.read_bytes()
+                path.unlink()
+                with self.subTest(missing=name), self.assertRaises(ValueError):
+                    validate(headers)
+                path.write_bytes(data)
 
     def test_emitted_manifest_capability_and_artifact_hashes(self):
         with tempfile.TemporaryDirectory() as directory:

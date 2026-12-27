@@ -472,7 +472,8 @@ def require_uapi_records(code: str, records: dict[str, str], label: str) -> None
 NATIVE_AUDIO_PROFILE = "ok.audio.playback.v1"
 NATIVE_AUDIO_HEADERS = (
     "ok/audio/device.hpp", "ok/audio/service.hpp", "ok/audio/node.hpp",
-    "ok/core/module_abi.hpp", "ok/uapi/audio.h",
+    "ok/core/module_abi.hpp", "ok/uapi/audio.h", "ok/arch/pci_config.hpp",
+    "ok/interrupt/platform.hpp", "ok/interrupt/irq_chip.hpp",
 )
 NATIVE_AUDIO_DEFINES = {
     "OK_AUDIO_UAPI_VERSION": "1U", "OK_AUDIO_S16LE": "1U", "OK_AUDIO_RATE": "48000U",

@@ -216,7 +216,7 @@ the storage seal and clean action. Shutdown does not unload modules.
   objects;
 - libgcc helpers on the 32-bit profiles;
 - the clock and the CPU index (inline on AArch64);
-- the platform interrupt service that drivers use. Debug builds add the
+- serialized PCI configuration access and typed device IRQ binding. Debug builds add the
 in-guest check's callback. Adding an export widens the module ABI; the SDK
 exporter reads the table back from the shipped `kernel.elf` into
 `module/exports.txt`.

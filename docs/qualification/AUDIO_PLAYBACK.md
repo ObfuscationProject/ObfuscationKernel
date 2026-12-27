@@ -8,8 +8,10 @@ stops at the kernel SDK. It supplies no hardware driver or user program.
 
 - `python3 -B scripts/test_audio.py` checks C layout, hosted module client
   declarations under ten profile selections, counted attachment, fake
-  completions, file lifetime, copy faults, poll races and randomized
-  stream and file histories. Profile selection alone uses the host ABI.
+  completions (including withheld publication), stop flags, idle loss,
+  typed shared IRQ retirement, memory pressure, copy faults, poll races
+  and randomized stream and file histories. It limits individual hosted
+  node frames to 1 KiB. Profile selection alone uses the host ABI.
   `scripts/test_run_queues.py` checks the one-turn refill preference and
   its fairness bound.
 - `scripts/test_devfs_terminals.py` covers checked device ownership.
@@ -18,7 +20,12 @@ stops at the kernel SDK. It supplies no hardware driver or user program.
   last owner close with a parked poll, exec retirement, inherited and passed
   files, exit, desktop transitions and shutdown.
   `scripts/test_irq_wait_time.py` models concurrent event accounting, pending
-  events and the consumer IPI.
+  events, coalesced return work and the consumer IPI.
+- `scripts/test_pci_config.py` checks serialized configuration and probe
+  rollback. The `--power` arm of `scripts/test_native_shutdown_runtime.py`
+  exercises the native loader inventory with model module records, real
+  page charges and a mock reset. It covers missing callbacks, failed probe,
+  attached and unattached shutdown and missing reset acknowledgement.
 - `python3 -B tests/host/test_native_signal_export.py` checks SDK rejection
   and the emitted manifest with fixture inputs. The archive model is
   `python3 -B tests/host/sdk_boot_archive_receipt_tests.py --exporter tools/export_sdk.py`.
@@ -27,7 +34,10 @@ stops at the kernel SDK. It supplies no hardware driver or user program.
 
 Raise the native module ABI once for the combined exported header changes.
 The starting value here is 103. Keep audio version 1 distinct from the
-global UAPI and manifest schema. Update these together.
+global UAPI and manifest schema. At a baseline of 103 the next combined
+value is 104. Do not mix a pre-merge driver with a new kernel. The final
+position grew, although the v1 status record kept its size. Update the
+following together.
 
 1. Change `kernel_module_abi_version` in `include/ok/core/module.hpp` and
    the matching `*_module_abi` values in these headers under `include/ok/`.
@@ -42,15 +52,31 @@ global UAPI and manifest schema. Update these together.
    matching declarations. Require `native_audio_profile=ok.audio.playback.v1`
    and validate header hashes. Reject stale and mismatched exports. Rebuild
    consumers and modules with the matched architecture, mode and compiler.
-   Consume the SDK without embedding kernel sources.
+   Consume the SDK without embedding kernel sources. Check hashes for the
+   playback, module ABI, PCI configuration, IRQ router and platform headers.
+   Compare the rebuilt module's imports with the SDK export table, including
+   typed IRQ bind and unbind, PCI read, write and update, and shutdown
+   registration. Keep the legacy IRQ imports for existing consumers here
+   until their coordinated replacement.
 
 Keep all four event sources when integrating the scheduler. Preserve
 per-CPU accounting and the pending-bit exchange before the driven check.
 Keep the scheduler's return-work publication before the remote wake and
-the audio busy-gate retry in CPU 0's work decision. Preserve the local
-fairness bound on refill preference. Polled playback relies on bounded
-idle maintenance wakes. Add a playback deadline if that bound increases
-or goes away.
+the audio busy-gate retry in CPU 0's work decision. Keep one owner for
+`return_work.begin()` before inspecting work. Retain the incoming minimum
+of scheduler, module-timer and network deadlines and the bounded maintenance
+wake for polled playback. This branch still uses its periodic maintenance
+tick. Preserve normal charging and the same-CPU 2 ms refill preference.
+Keep retirement on last owner close and committed exec.
+
+Carry the native inventory into the merged producer sequence exactly once.
+Every live module must register, even without an attached consumer. Run
+playback shutdown before the module callbacks. Keep source-specific IRQ
+masking, bounded removal, the locked bound-line query and the audio gate.
+Preserve the PCI service's shared lock and both halves of saved BARs.
+The paired transport must retain checked four-queue setup and notification,
+DMA bus addresses, bounded stalled-clock handling, checked activation and
+reset acknowledgement before rollback or DMA reuse.
 
 ## Target and guest checks
 
@@ -61,15 +87,26 @@ C++ layouts, absence of new 64-bit atomic helpers, stack use, native-endian
 control records and unchanged S16LE bytes on big-endian guests. Export each
 SDK and separately boot its OS consumer.
 
-For a later optional module, budget one of 16 module slots and one of 32
-device publications. Attach before the module code synchronization check.
+For the optional module, budget one of 16 module slots and one of 32
+device publications. Check actual coherent storage and rounded page charges
+at probe and after reset. Check a networked desktop without the module
+and a genuine hardware discovery miss with the module present. Attach
+before the module code synchronization check.
 Check node permissions, service ownership and silence before admission.
-Check consumption racing refill, DRAIN and STOP, including devices without
-XRUN events. Exercise edge-triggered status, mixer close with a parked
-poll, exec with a retained descriptor, exit, lock at the beginning of
+Exercise PCI, MMIO and forced polling. Delay publication across refill,
+DRAIN, STOP and RELEASE, including devices without XRUN events. Inject
+XRUN between queue snapshots and through stop. Verify the lower bound,
+fresh exact PREPARE, lost interrupts, duplicate responses and shared-line
+retirement. Test committed guest shutdown with active playback, an
+unattached device, failed probe and unacknowledged reset. Verify the
+retained DMA charge and refusal of a clean action on failed quiescence.
+Exercise edge-triggered status, mixer close with a parked poll, exec with
+a retained descriptor, exit, lock at the beginning of
 SS_LOCKING, user switch, logout, rescue while inactive, loss and shutdown.
 Verify fresh generations and empty buffers on re-entry.
-Check the optional audio field of `OK_IRQ_EVENTS` against actual line
-delivery and polling. Measure latency and residual sound separately.
+Use lock diagnostics for SMP close, exec, revocation and drain races.
+Check function-specific queue acknowledgements independently of watchdog
+recovery. Shared-line counts and `OK_IRQ_EVENTS` alone cannot attribute
+delivery to sound. Measure latency and residual sound separately.
 Hosted models cannot qualify DMA, hardware interrupts or audible output.
 Store qualification receipts only in ObfuscationEvidence.
