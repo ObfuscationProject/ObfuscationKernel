@@ -2043,12 +2043,24 @@ InterruptedWait resume_interrupted_wait(
     bool probed
 )
 {
+#ifdef OK_PRIVATE_POLL_MASK
+    const auto& current = kernel.scheduler().cpu_slot(smp::current_cpu());
+    if (current.thread && (probed || current.thread->syscall_pending))
+    {
+        const auto* wait = signal_waits.find(*current.thread);
+        const bool timed = wait && wait->timeout.armed();
+        if (auto status = private_timer_service_wait(kernel, *current.process, timed, now); !status)
+        {
+            fail_runtime(status);
+            return InterruptedWait::failed;
+        }
+    }
+#endif
     if (probed)
     {
         const auto cpu = smp::current_cpu();
 #ifdef OK_PRIVATE_POLL_MASK
         // A disposition may have changed since housekeeping. Keep the probe across a stop.
-        const auto& current = kernel.scheduler().cpu_slot(cpu);
         if (private_jobctl_stop_wait(kernel, *current.process, *current.thread))
         {
             return InterruptedWait::stay;
@@ -2083,17 +2095,6 @@ InterruptedWait resume_interrupted_wait(
         const auto* wait = signal_waits.find(*selected); wait && wait->phase == PrivateSignalWaitState::Phase::waiting
     )
     {
-        // Another CPU may have expired the key since this step began.
-        if (wait->timeout.armed())
-        {
-            const auto sample = arch::monotonic_nanoseconds();
-            if (!sample)
-            {
-                fail_runtime(sample.status());
-                return InterruptedWait::failed;
-            }
-            now = sample.value();
-        }
         if (!private_signal_wait_complete(kernel, *owner, *selected, now))
         {
             return InterruptedWait::stay;
@@ -2340,7 +2341,7 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     now = expiry.value();
     kernel.posix().set_monotonic_time(now, arch::clock_resolution_ns());
 #if defined(OK_STEP_SIGNALS)
-    // Expired timers queue their signals before interruptible waits are chosen.
+    // A picked waiter also checks its own timer key if this pass leaves a backlog.
     private_timer_service_due(kernel, now, {due_timers.data(), due_timer_count});
     // Terminal signals queued by scheduler paths, then kernel signals owed to
     // waits that could not take them, retry here.
@@ -3390,6 +3391,21 @@ bool resume_needs_lock(
     {
         return true;
     }
+#if defined(OK_STEP_SIGNALS)
+    // A free continuation would bypass the timer and signal checks at resume.
+    if (thread.syscall_pending && kernel.scheduler().earliest_deadline() != ~u64{0})
+    {
+        const auto key = sched::deadline_thread_keys + process.process_slot();
+        if (const auto deadline = kernel.scheduler().deadline_of(key); deadline != ~u64{0})
+        {
+            const auto sample = arch::monotonic_nanoseconds();
+            if (!sample || deadline <= sample.value())
+            {
+                return true;
+            }
+        }
+    }
+#endif
     if (thread.syscall_pending && pipe_continuation(thread).object.pool)
     {
         return dispatch_policy::bkl_dispatch_forced || !kernel.scheduler().single_threaded(process);

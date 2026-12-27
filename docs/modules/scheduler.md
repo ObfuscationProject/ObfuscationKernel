@@ -649,7 +649,11 @@ It alternates due threads and timers, taking the oldest due entry in each
 tree. Reinserted timers join the tail even at deadline zero. Both minima
 contribute to the published deadline. The pre-lock pass expires only thread
 tickets, leaving all timer slots for the locked pass. The signal gate
-serializes timer reviews, indexed by nonempty words.
+serializes timer reviews, indexed by nonempty words. Before resolving a
+picked wait, the owner checks its process timer key under the signal gate.
+A due key runs just that process’s interval and POSIX timers. A timed signal
+wait uses the same sample, so a matching signal wins at the deadline even
+when earlier insertions used up the housekeeping budget.
 
 Orphan reaping visits only departed parentless slots other than init.
 Exit, reparenting and autoreap detach update the bitmap. A failed reap

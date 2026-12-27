@@ -979,6 +979,33 @@ void private_timer_service_due(Kernel& kernel, u64 now, std::span<const u16> slo
     }
 }
 
+// The signal gate protects the owner and its single aggregate deadline.
+Status private_timer_service_wait(Kernel& kernel, const sched::ProcessControlBlock& owner, bool timed, u64& now)
+{
+    const auto slot = owner.process_slot();
+    auto& timers = process_timers[slot];
+    constexpr u64 never = sched::DeadlineHeap<sched::deadline_keys>::never;
+    const auto deadline =
+        timers.pid == owner.pid() ? kernel.scheduler().deadline_of(sched::deadline_thread_keys + slot) : never;
+    if (!timed && deadline == never)
+    {
+        return {};
+    }
+    // A remote expiry can be newer than the step's first clock sample.
+    const auto sample = arch::monotonic_nanoseconds();
+    if (!sample)
+    {
+        return sample.status();
+    }
+    now = sample.value();
+    if (deadline != never && deadline <= now)
+    {
+        static_cast<void>(service_timers(kernel, timers, now));
+        return runtime_status();
+    }
+    return {};
+}
+
 void private_timer_exec(sched::ProcessId pid)
 {
     if (auto* timers = find_timers(pid))

@@ -2198,6 +2198,7 @@ void discard_signals(
 // The timers of the process slots whose deadline key expired (spec 4.6);
 // each one's key is set to its next expiry again.
 void private_timer_service_due(Kernel& kernel, u64 now, std::span<const u16> slots);
+Status private_timer_service_wait(Kernel& kernel, const sched::ProcessControlBlock& owner, bool timed, u64& now);
 void private_timer_exec(sched::ProcessId pid);
 void private_timer_discard(Kernel& kernel, sched::ProcessId pid, u32 signal);
 // A CONT or stop discarded `signal`: an expiry still owed to its timer goes

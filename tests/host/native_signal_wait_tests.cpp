@@ -928,6 +928,43 @@ void fallback_and_realtime(Kernel& kernel)
     retire(kernel, g);
 }
 
+void backlogged_alarm(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    auto& t = thread(kernel, g.pid, g.peer);
+    only_waiter(kernel, g);
+    t.native_signal_mask = mask({14});
+    auto& scheduler = kernel.scheduler();
+    const auto slot = scheduler.find(g.pid)->process_slot();
+    constexpr usize others = 1000;
+    const auto deadline = mock::now + 1000000000;
+    for (usize i = 1; i <= others; ++i)
+    {
+        scheduler.set_process_deadline((slot + i) % sched::max_processes, deadline);
+    }
+    activate(kernel, g, g.peer);
+    expect(call(kernel, g, g.peer, lu::Operation::alarm, {1}) == 0);
+    input(mask({14}), 1);
+    expect(!begin(kernel, g, g.peer, false, true).complete);
+    CHECK(native::signal_waits.find(t)->timeout.deadline() == deadline);
+    CHECK(scheduler.deadline_of(sched::deadline_thread_keys + slot) == deadline);
+    mock::entry_trap = {hw::TrapKind::timer};
+    expect(native::step(kernel));
+    mock::now = deadline;
+    expect(native::step(kernel));
+    expect(!t.syscall_pending && mock::last_frame.registers[14] == 14);
+    expect(scheduler.deadline_of(sched::deadline_thread_keys + slot) == ~u64{0});
+    usize remaining = 0;
+    for (usize i = 1; i <= others; ++i)
+    {
+        const auto other = (slot + i) % sched::max_processes;
+        remaining += scheduler.deadline_of(sched::deadline_thread_keys + other) == deadline;
+        scheduler.set_process_deadline(other, ~u64{0});
+    }
+    expect(remaining >= others - 256);
+    retire(kernel, g);
+}
+
 void remote_timeout(Kernel& kernel)
 {
     const auto g = create(kernel);
@@ -1733,6 +1770,7 @@ int main()
         }
     }
     cancellation_and_wake(kernel, false, false, true);
+    backlogged_alarm(kernel);
     remote_timeout(kernel);
     scheduler_steps(kernel, false);
     scheduler_steps(kernel, true);
