@@ -10,10 +10,8 @@
 
 #if defined(OK_KERNEL_FREESTANDING) && defined(__x86_64__)
 #include "../arch/x86_64/ioapic.hpp"
-#include "../arch/x86_common/pit.hpp"
 #define OK_PLATFORM_IRQ_WAIT 1
 #elif defined(OK_KERNEL_FREESTANDING) && defined(__i386__)
-#include "../arch/x86_common/pit.hpp"
 #include "pic8259.hpp"
 #define OK_PLATFORM_IRQ_WAIT 1
 #elif defined(OK_KERNEL_FREESTANDING) && (defined(__arm__) || defined(__aarch64__))
@@ -323,28 +321,11 @@ using arch::riscv::mie_meie, arch::riscv::mie_msie, arch::riscv::mie_mtie;
 bool halt_until_interrupt([[maybe_unused]] IdleDeadline* idle)
 {
 #if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__x86_64__) || defined(__i386__))
-    using arch::x86::Pit;
-    const auto halt = [] { asm volatile("sti; hlt; cli" : : : "memory"); };
-    if (!idle || idle->target == IdleDeadline::never)
-    {
-        halt();
-        return true;
-    }
-    const auto drain = [] { asm volatile("sti; nop; cli" : : : "memory"); };
-    drain();
     if (!admit_halt(idle))
     {
         return false;
     }
-    return Pit::wait(
-        *idle,
-        arch::monotonic_nanoseconds,
-        X86PortIo::in,
-        X86PortIo::out,
-        [&] { return admit_halt(idle); },
-        halt,
-        drain
-    );
+    asm volatile("sti; hlt; cli" : : : "memory");
 #elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__arm__) || defined(__aarch64__))
     // WFI wakes on a pending IRQ even with the IRQ mask set, so the kernel
     // waits masked and claims the interrupt from the GIC instead of taking it.

@@ -220,15 +220,9 @@ erased by the status clear. User entry and driver waits still retry missed
 writes until the full watchdog is live. Without a clock and without a
 deadline, idle retains the profile's original timer setting.
 
-On i386 and x86_64, CPU 0 normally leaves PIT channel 0 in mode 2 with
-divisor 11,932. For a shorter deadline it first admits pending interrupts,
-then latches the count and recalculates the remaining time. If the periodic
-edge would be later, it borrows channel 0 in mode 0. On every exit, including
-failed admission, CPU 0 admits pending interrupts before and after restoring
-mode 2. The PIC masks and I/O APIC routes stay unchanged. An edge during
-restoration or before the first possible periodic tick receives EOI without
-a latency sample or a user CPU tick. A mode 0 read-back latches status and
-count together. OUT distinguishes a prior periodic edge from an expired
-one-shot, whose lateness is measured modulo 65,536 PIT ticks. Timeout
-completion still checks monotonic time. Secondary local APIC timers keep
-their periodic setting.
+On i386 and x86_64, PIT channel 0 stays in mode 2 with divisor 11,932.
+CPU 0 checks the deadline before halting. A shorter wait can last until
+the next periodic tick (about 10 ms) unless another interrupt wakes the
+CPU. Every IRQ0 counts as a tick and contributes a latency sample in the
+interrupted context. The PIC and I/O APIC acknowledgement paths and
+secondary local APIC timers are unchanged.

@@ -71,15 +71,11 @@ struct IdleDeadline
         return target != never && now >= target;
     }
 
-    u32 ticks(u64 now, IdleTimer timer)
-    {
-        return ticks(now, timer.hz, timer.maximum, timer.quantum);
-    }
-
     // Keep the maintenance limit across spurious wakes. The supported
     // counters fit a 32-bit interval, including the Malta Count wrap.
-    u32 ticks(u64 now, u64 hz, u32 maximum, u32 quantum = 1)
+    u32 ticks(u64 now, IdleTimer timer)
     {
+        auto [hz, maximum, quantum] = timer;
         if (!hz || !quantum || maximum < quantum || due(now))
         {
             return 0;
