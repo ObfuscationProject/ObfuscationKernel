@@ -47,7 +47,9 @@ returns denied before touching the router. For delayed attachment embed
 `DeviceIrq<Kind>` with the owner and handler. Call `bind_device_irq` and
 `unbind_device_irq` under the network service gate for transmit and under
 the handle's own `request_gate()` for block and entropy. Use that same
-gate for requests. Leave attachment retryable after a gate refusal. Keep the device and binding alive through removal.
+gate for requests. Leave attachment retryable after a gate refusal. The router matches the binding identity as well as handler and device.
+Removal refuses local snapshots and waits for remote ones. Keep the device
+and binding alive through removal.
 A nested entropy call gets the same checks as a direct one. The boot loop, a secondary runtime pass
 and a driver waiting inside a syscall can drain bottom halves without the
 kernel lock. The boot CPU alone consumes the event sources;

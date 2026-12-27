@@ -222,7 +222,8 @@ public:
         IrqHandler handler,
         void* context,
         smp::CpuId target = 0,
-        uptr callback = 0
+        uptr callback = 0,
+        const void* binding = nullptr
     )
     {
         if (line >= chip_.line_count() || line >= max_irq_lines || handler == nullptr)
@@ -267,7 +268,7 @@ public:
                 }
             }
         }
-        entry.handlers[entry.count++] = {handler, context, callback};
+        entry.handlers[entry.count++] = {handler, context, callback, binding};
         if (entry.count == 1)
         {
             if (auto unmasked = chip_.unmask(line); !unmasked.ok())
@@ -280,7 +281,7 @@ public:
     }
 
     // Removes one handler; the line is masked when its last handler goes.
-    Status unbind(IrqLine line, IrqHandler handler, void* context)
+    Status unbind(IrqLine line, IrqHandler handler, void* context, const void* binding = nullptr)
     {
         if (line >= max_irq_lines)
         {
@@ -292,9 +293,21 @@ public:
             Guard guard(lock_);
             for (usize i = 0; i < entry.count; ++i)
             {
-                if (entry.handlers[i].handler != handler || entry.handlers[i].context != context)
+                if (entry.handlers[i].handler != handler || entry.handlers[i].context != context
+                    || entry.handlers[i].binding != binding)
                 {
                     continue;
+                }
+                if (binding && running_here(line))
+                {
+                    return Status::busy("local drain still owns device callback");
+                }
+                if (entry.count == 1)
+                {
+                    if (auto status = chip_.mask(line); !status)
+                    {
+                        return status;
+                    }
                 }
                 for (usize j = i + 1; j < entry.count; ++j)
                 {
@@ -305,7 +318,6 @@ public:
                 if (entry.count == 0)
                 {
                     reset(entry);
-                    result = chip_.mask(line);
                 }
                 break;
             }
@@ -429,7 +441,9 @@ public:
                 const auto handler = reinterpret_cast<uptr>(entry.handlers[i].handler);
                 const auto context = reinterpret_cast<uptr>(entry.handlers[i].context);
                 const auto callback = entry.handlers[i].callback;
+                const auto binding = reinterpret_cast<uptr>(entry.handlers[i].binding);
                 if ((handler >= begin && handler - begin < size) || (context >= begin && context - begin < size)
+                    || (binding && binding >= begin && binding - begin < size)
                     || (callback && callback >= begin && callback - begin < size))
                 {
                     ++found;
@@ -619,6 +633,7 @@ private:
         IrqHandler handler{nullptr};
         void* context{nullptr};
         uptr callback{}; // A module callback behind a kernel wrapper.
+        const void* binding{};
     };
 
     struct Line

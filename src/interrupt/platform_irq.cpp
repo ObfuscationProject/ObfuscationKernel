@@ -515,13 +515,20 @@ bool platform_irqs_supported()
 
 namespace
 {
-Status bind_line(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context, uptr callback = 0)
+Status bind_line(
+    IrqLine line,
+    IrqTrigger trigger,
+    IrqHandler handler,
+    void* context,
+    uptr callback = 0,
+    const void* binding = nullptr
+)
 {
     if (!platform_irqs_started())
     {
         return Status::not_initialized("platform interrupts are not started");
     }
-    return router.bind(line, trigger, handler, context, spread_target(line, ~u32{0}), callback);
+    return router.bind(line, trigger, handler, context, spread_target(line, ~u32{0}), callback, binding);
 }
 
 } // namespace
@@ -548,7 +555,7 @@ Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger)
         return Status::already_exists("device already has an IRQ");
     }
     binding.line_ = line;
-    auto status = bind_line(line, trigger, binding.handler_, binding.device_);
+    auto status = bind_line(line, trigger, binding.handler_, binding.device_, 0, &binding);
     binding.bound_ = status.ok();
     return status;
 }
@@ -565,7 +572,7 @@ Status unbind_device_irq(DeviceBinding& binding)
     {
         return Status::not_found("device has no IRQ");
     }
-    auto status = router.unbind(binding.line_, binding.handler_, binding.device_);
+    auto status = router.unbind(binding.line_, binding.handler_, binding.device_, &binding);
     if (status)
     {
         binding.bound_ = false;

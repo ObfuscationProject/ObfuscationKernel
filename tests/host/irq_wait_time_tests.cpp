@@ -1339,6 +1339,25 @@ static void check_latency_histogram()
     );
 }
 
+static void check_device_removal()
+{
+    using namespace interrupt;
+    CHECK(start_platform_irqs());
+    int calls{};
+    DeviceIrq<DeviceWait::entropy> target(calls, +[](void* p, IrqLine) { ++*static_cast<int*>(p); });
+    const auto earlier =
+        +[](void* p, IrqLine) { CHECK(unbind_device_irq(*static_cast<DeviceBinding*>(p)).code() == StatusCode::busy); };
+    CHECK(bind_platform_irq(10, IrqTrigger::level, earlier, static_cast<DeviceBinding*>(&target)));
+    CHECK(target.request_gate().enter());
+    CHECK(bind_device_irq(target, 10, IrqTrigger::level));
+    ok_interrupt_top_half(10);
+    CHECK(drain_platform_irqs() == 1 && calls == 1 && target.bound());
+    CHECK(unbind_device_irq(target));
+    CHECK(bind_device_irq(target, 10, IrqTrigger::level) && unbind_device_irq(target));
+    target.request_gate().leave();
+    CHECK(unbind_platform_irq(10, earlier, static_cast<DeviceBinding*>(&target)));
+}
+
 static void check_network_binding()
 {
     CHECK(interrupt::start_platform_irqs());
@@ -1362,6 +1381,7 @@ static void check_network_binding()
         block.request_gate().leave();
         CHECK(entropy.request_gate().enter());
         CHECK(bind_device_irq(entropy, 8, IrqTrigger::level));
+        CHECK(!unbind_platform_irq(8, handler, &rng) && entropy.bound() && platform_irq_bound(8));
         CHECK(!bind_device_irq(entropy, 9, IrqTrigger::level));
         ok_interrupt_top_half(8);
         CHECK(drain_platform_irqs() == 1 && rng == 1 && !disk && !nic);
@@ -1519,6 +1539,7 @@ int main()
     check_timer_codec();
     check_timer_records();
     check_latency_histogram();
+    check_device_removal();
     check_network_binding();
     check_concurrent_events();
     check_final_flush();
