@@ -3523,7 +3523,7 @@ Result<Metadata> Ext4Node::query_metadata_active() const
     {
         return fs_->io_status(allocation.status());
     }
-    if (!fs_->writable_)
+    if (!fs_->writable_ && !fs_->maintained())
     {
         if (auto status = fs_->validate_times(data.value(), &metadata.attributes); !status)
         {

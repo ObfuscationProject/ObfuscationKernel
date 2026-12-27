@@ -2399,6 +2399,16 @@ int main(int argc, char** argv)
         const auto pressed = filesystem.durable_report().commits - start;
         CHECK(mode_name() == "per-op" || (count == 8 ? pressed == 0 : pressed > 0 && pressed <= count / 100));
         CHECK_OK(filesystem.sync());
+        const auto prior = big->query_metadata();
+        CHECK(prior);
+        CHECK_OK(filesystem.freeze_clean());
+        const auto frozen = big->query_metadata();
+        CHECK(frozen);
+        const auto& attributes = frozen.value().attributes;
+        CHECK(attributes.access.source == fs::TimestampSource::maintained_ext4);
+        CHECK(attributes.modification.source == fs::TimestampSource::maintained_ext4);
+        CHECK(attributes.change.source == fs::TimestampSource::maintained_ext4);
+        CHECK(attributes.inode == prior.value().attributes.inode && attributes.valid == prior.value().attributes.valid);
         std::printf(
             "PASS durable reads: 1000 reads and 1000 listings of a maintained volume, %llu commits; "
             "%zu files read, %llu commits\n",

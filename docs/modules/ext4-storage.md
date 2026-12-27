@@ -25,6 +25,8 @@ without a journal keeps the **legacy** profile described below.
 
 Maintained mounts decode timestamps while validating the inode. Metadata
 queries and directory listings reuse those values for the same record.
+After a clean seal, metadata still identifies those timestamps as
+`maintained_ext4`. Unqualified read-only queries use `readonly_ext4`.
 
 A writable durable mount with a working 4 KiB page allocator uses the
 permanent root directory's otherwise unused `FilePageCache`. Page zero holds
