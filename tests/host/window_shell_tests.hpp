@@ -77,11 +77,18 @@ void manager_state()
 struct ShellDesk : Desk
 {
     Connection shell{};
+    Account panel_owner{.pid = 12}, login_owner{.pid = 13};
+
+    bool select_shell(u32 number, u32 pid)
+    {
+        Retired retired{};
+        return service.designate(manager, {sizeof(ok_window_designate), number, pid, 0}, retired, true).ok();
+    }
 
     ShellDesk()
     {
         CHECK(
-            service.open(shell, 1000, nullptr)
+            service.open(shell, 1000, nullptr, &panel_owner) && select_shell(desktop_number, panel_owner.pid)
             && service.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, desktop_number))
         );
     }
@@ -125,7 +132,8 @@ void layers()
     auto& s = desk.service;
     auto& shell = desk.shell;
     Connection second{};
-    CHECK(s.open(second, 1000, nullptr));
+    Account other_shell{.pid = 42};
+    CHECK(s.open(second, 1000, nullptr, &other_shell));
     auto join = role(OK_WINDOW_ROLE_SHELL, desk.desktop_number);
     CHECK(code(s.connect(second, 11, join)) == StatusCode::permission);
     CHECK(code(s.connect(second, 1000, join)) == StatusCode::busy);
@@ -189,10 +197,14 @@ void layers()
     CHECK(!desk.window(shell, desk.surface()));
     desk.close(shell);
     CHECK(desk.output().work.height == 500 && desk.at(id).height == 462);
+    CHECK(!s.connect(second, 1000, join) && desk.select_shell(desk.desktop_number, 42));
     CHECK(s.connect(second, 1000, join));
     desk.close(second);
     Connection login{};
-    CHECK(s.open(login, 0, nullptr) && s.connect(login, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter)));
+    CHECK(
+        s.open(login, 0, nullptr, &desk.login_owner) && desk.select_shell(desk.greeter, 13)
+        && s.connect(login, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter))
+    );
     auto lock = sized<ok_window_layer>();
     lock.window = desk.window(login, desk.surface()).value();
     lock.layer = OK_WINDOW_LAYER_LOCK;
@@ -231,7 +243,10 @@ void shell_tasks()
     CHECK(!s.task(shell, task));
     task.window = id;
     Connection foreign{};
-    CHECK(s.open(foreign, 0, nullptr) && s.connect(foreign, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter)));
+    CHECK(
+        s.open(foreign, 0, nullptr, &desk.login_owner) && desk.select_shell(desk.greeter, 13)
+        && s.connect(foreign, 0, role(OK_WINDOW_ROLE_SHELL, desk.greeter))
+    );
     CHECK(!s.task(foreign, task) && !s.task(desk.program, task));
     desk.close(foreign);
     CHECK(s.task(shell, task) && desk.look().empty());
@@ -357,7 +372,7 @@ struct Typing : ShellDesk
     Status designate(u32 pid)
     {
         Retired retired{};
-        auto status = service.designate(manager, {sizeof(ok_window_input_method), desktop_number, pid, 0}, retired);
+        auto status = service.designate(manager, {sizeof(ok_window_designate), desktop_number, pid, 0}, retired);
         collect(retired);
         return status;
     }
@@ -550,7 +565,7 @@ void engine_lifetime()
     Connection next{}, wrong{};
     Account replacement{.pid = 20}, foreign{.pid = 21};
     CHECK(service.open(next, 1000, nullptr, &replacement) && service.open(wrong, 0, nullptr, &foreign));
-    auto grant = sized<ok_window_input_method>();
+    auto grant = sized<ok_window_designate>();
     grant.desktop = desk.greeter;
     grant.pid = foreign.pid;
     CHECK(code(service.designate(desk.manager, grant, retired)) == StatusCode::permission);
@@ -564,7 +579,7 @@ void engine_lifetime()
     CHECK(desk.only(desk.program, OK_WINDOW_EVENT_KEY).size() == 2);
     CHECK(service.connect(next, 1000, role(OK_WINDOW_ROLE_INPUT_METHOD, desk.desktop_number)));
     service.retire_process(replacement.pid, retired);
-    CHECK(next.ended && !desk.program.desktop->method && !desk.program.desktop->designated);
+    CHECK(next.ended && !desk.program.desktop->method && !desk.program.desktop->method_grant.opener);
     desk.close(next);
     desk.close(wrong);
     desk.finish_typing();
@@ -827,7 +842,8 @@ void field_admission()
     desk.close(shell);
     shell = {};
     CHECK(
-        s.open(shell, 1000, nullptr, &owner) && s.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, desk.desktop_number))
+        s.open(shell, 1000, nullptr, &owner) && desk.select_shell(desk.desktop_number, 18)
+        && s.connect(shell, 1000, role(OK_WINDOW_ROLE_SHELL, desk.desktop_number))
     );
     request.window = desk.window(shell, toplevel()).value();
     desk.paint(shell, request.window);
@@ -1323,7 +1339,7 @@ void exclusive_retirement()
     CHECK(s.open(manager, 0, nullptr, &manager_account) && s.connect(manager, 0, role(OK_WINDOW_ROLE_MANAGER)));
     CHECK(s.open(shell, 1000, nullptr, &shell_account));
     const auto join = role(OK_WINDOW_ROLE_SHELL, desk.desktop_number);
-    CHECK(s.connect(shell, 1000, join));
+    CHECK(desk.select_shell(desk.desktop_number, 20) && s.connect(shell, 1000, join));
     auto overlay = desk.layer(OK_WINDOW_LAYER_OVERLAY, OK_WINDOW_KEYBOARD_EXCLUSIVE);
     CHECK(s.set_layer(shell, overlay));
     desk.paint(shell, overlay.window);

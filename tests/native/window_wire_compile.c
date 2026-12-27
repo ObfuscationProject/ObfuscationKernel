@@ -13,7 +13,7 @@ WINDOW_RECORD(desktop_info, 40);
 WINDOW_RECORD(scene_window, 336);
 WINDOW_RECORD(retire_shell, 16);
 _Static_assert(offsetof(struct ok_window_desktop_info, shell) == 32, "shell generation");
-WINDOW_RECORD(input_method, 16);
+WINDOW_RECORD(designate, 16);
 WINDOW_RECORD(reposition, 28);
 _Static_assert(offsetof(struct ok_window_event, token) == 44, "reposition token");
 WINDOW_RECORD(output, 40);

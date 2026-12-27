@@ -805,14 +805,18 @@ public:
                 }
                 return result(run([&](Retired& retired) { return service.retire_shell(connection, record, retired); }));
             }
+            case OK_WINDOW_IOC_DESIGNATE_SHELL:
             case OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD:
             {
-                ok_window_input_method record{};
+                ok_window_designate record{};
                 if (auto status = load(call, argument, record); !status)
                 {
                     return result(status);
                 }
-                return result(run([&](Retired& retired) { return service.designate(connection, record, retired); }));
+                return result(run(
+                    [&](Retired& retired)
+                    { return service.designate(connection, record, retired, command == OK_WINDOW_IOC_DESIGNATE_SHELL); }
+                ));
             }
             case OK_WINDOW_IOC_SET_TEXT_FIELD:
                 return result(text_field(connection, call, argument));

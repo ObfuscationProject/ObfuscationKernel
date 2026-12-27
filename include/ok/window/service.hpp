@@ -229,6 +229,12 @@ struct Layer
 
 using WindowMask = std::array<u32, OK_WINDOW_MAX_DESKTOP_WINDOWS / 32>;
 
+struct Designation
+{
+    Connection* opener{};
+    u32 next_pid{};
+};
+
 struct Desktop
 {
     u32 number{}; // Zero until publication.
@@ -268,7 +274,7 @@ struct Desktop
 
     Connection* shell{};
     u64 shell_generation{};
-    Account* designated{};
+    Designation shell_grant{}, method_grant{};
     Connection* method{};
     Connection* observers{};
     std::array<Layer, OK_WINDOW_MAX_LAYERS> layers{};
@@ -423,7 +429,12 @@ public:
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 
     Status retire_shell(const Connection& manager, const ok_window_retire_shell& request, Retired& retired);
-    Status designate(const Connection& manager, const ok_window_input_method& request, Retired& retired);
+    Status designate(
+        const Connection& manager,
+        const ok_window_designate& request,
+        Retired& retired,
+        bool shell = false
+    );
     Status set_text_field(Connection& connection, ok_window_text_field& request, bool defer = false);
     Status finish_field(Connection& connection, const ok_window_text_field& request, bool copied);
     Status return_key(Connection& connection, const ok_window_return_key& request);

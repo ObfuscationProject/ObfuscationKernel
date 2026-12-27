@@ -256,7 +256,7 @@ program's (`lib/gui`).
 
 ## Shell and output
 
-One connection with the desktop UID may take `ROLE_SHELL`. It counts as a
+One manager-designated opener with the desktop UID may take `ROLE_SHELL`. It counts as a
 program and has ordinary program operations. Only it can create `KIND_LAYER`
 (zero width and height), at most eight. Call `SET_LAYER` before presenting
 and wait for `CONFIGURE`. Repeat to change options. Output and scale inputs
@@ -311,7 +311,7 @@ Keep all 64 bits, including in socket messages.
 
 | ioctl | Record | Bytes | Use |
 | --- | --- | ---: | --- |
-| `IOC_DESIGNATE_INPUT_METHOD` | `ok_window_input_method` | 16 | Manager sets desktop and pid. Reserved zero. |
+| `IOC_DESIGNATE_INPUT_METHOD` | `ok_window_designate` | 16 | Manager sets desktop, pid and flags for either designation. |
 | `IOC_SET_TEXT_FIELD` | `ok_window_text_field` | 40 | Window, field, action, peer_pid, caret rectangle. Only BEGIN writes a reply. |
 | `IOC_RETURN_KEY` | `ok_window_return_key` | 24 | Serial, field, action. Reserved zero. |
 | `IOC_CREATE_WINDOW` | `ok_window_create` | 48 | A candidate carries field at offset 40. All other kinds leave it zero. |
@@ -580,13 +580,22 @@ last goes away. It makes no claim about scanout or application startup.
 A manager and each shell connect on their own opens. Retirement of the
 opening image hangs up either role even if a file or mapping survives.
 A new manager inherits pending locks. Desktop lifetime is independent.
-Each 32-byte desktop entry reports the shell opener PID and a 64-bit
+Each 40-byte desktop entry reports the shell opener PID and a 64-bit
 shell generation (zero if absent). SHELL_UNRESPONSIVE tracks its ordered
 queue. INPUT_METHOD indicates an attached engine. Use a separate service
 handshake to establish readiness. A live root manager opener can send
 RETIRE_SHELL with desktop number and observed generation to withdraw a
 stalled shell including exclusive layers. A stale generation gets ENXIO.
-Existing mappings retain their charges. Reopen for the replacement.
+Existing mappings retain their charges. Use DESIGNATE_SHELL for the
+initial and replacement shell. Until designation no shell may connect.
+Both designations use the 16-byte ok_window_designate. With flags zero,
+name the child after it opens an unconnected file (the newest eligible
+open wins). With OK_WINDOW_DESIGNATE_NEXT_OPEN name a supervised child
+after exec and UID setup but before it opens the node. Use this order
+under pressure. Wait for a private ready signal, designate, then allow
+exactly one open and CONNECT. Exec, exit or UID change cancels either
+grant. Successful connection consumes it. Zero PID and flags clear a
+pending grant. DESIGNATE_SHELL returns EBUSY for an active shell.
 
 The first query subscribes that manager to coalesced `DESKTOPS_CHANGED`
 on membership, visibility, lock, role, shell responsiveness and readiness

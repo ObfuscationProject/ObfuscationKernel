@@ -501,6 +501,26 @@ void Service::index_group(Window& window, bool force)
 
 Status Service::open(Connection& connection, u32 uid, void* file, Account* candidate)
 {
+    Designation* grant{};
+    if (candidate && candidate->pid)
+    {
+        for (auto& desktop : desktops_)
+        {
+            if (desktop.number && desktop.uid == uid)
+            {
+                if (desktop.shell_grant.next_pid == candidate->pid)
+                {
+                    grant = &desktop.shell_grant;
+                    break;
+                }
+                if (desktop.method_grant.next_pid == candidate->pid)
+                {
+                    grant = &desktop.method_grant;
+                    break;
+                }
+            }
+        }
+    }
     u32 open = 0;
     for (const auto* other = connections_; other; other = other->next)
     {
@@ -529,6 +549,10 @@ Status Service::open(Connection& connection, u32 uid, void* file, Account* candi
         }
         ++account->connections;
         connection.account = account;
+    }
+    if (grant)
+    {
+        *grant = {&connection, 0};
     }
     connection.owner = uid;
     connection.file = file;
@@ -568,9 +592,16 @@ void Service::retire_process(u32 pid, Retired& retired)
     }
     for (auto& desktop : desktops_)
     {
-        if (desktop.designated && desktop.designated->pid == pid)
+        if (desktop.method && desktop.method->opener_retired)
         {
             revoke_method(desktop, retired);
+        }
+        for (auto* grant : {&desktop.method_grant, &desktop.shell_grant})
+        {
+            if (grant->next_pid == pid || (grant->opener && grant->opener->opener_retired))
+            {
+                *grant = {};
+            }
         }
     }
 }
@@ -653,13 +684,13 @@ void Service::close(Connection& connection, Retired& retired)
     if (connection.account)
     {
         --connection.account->connections;
-        if (!connection.account->connections)
+        for (auto& desktop : desktops_)
         {
-            for (auto& desktop : desktops_)
+            for (auto* grant : {&desktop.method_grant, &desktop.shell_grant})
             {
-                if (desktop.designated == connection.account)
+                if (grant->opener == &connection)
                 {
-                    desktop.designated = nullptr;
+                    *grant = {};
                 }
             }
         }
@@ -771,10 +802,15 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         {
             return Status::busy("the desktop has a shell");
         }
+        if (desktop->shell_grant.opener != &connection || connection.owner != uid)
+        {
+            return Status::permission("not the designated shell");
+        }
         if (desktop->shell_generation == ~u64{0})
         {
             return Status::no_space("shell generations");
         }
+        desktop->shell_grant = {};
         ++desktop->shell_generation;
         desktop->shell = &connection;
         desktops_changed();
@@ -785,11 +821,12 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         {
             return Status::busy("the desktop has an input method");
         }
-        if (desktop->greeter || !desktop->designated || desktop->designated != connection.account
-            || connection.owner != uid || connection.opener_retired)
+        if (desktop->greeter || desktop->method_grant.opener != &connection || connection.owner != uid
+            || connection.opener_retired)
         {
             return Status::permission("not the designated engine");
         }
+        desktop->method_grant = {};
         desktop->method = &connection;
         desktops_changed();
     }

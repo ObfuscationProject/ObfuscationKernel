@@ -28,7 +28,7 @@
  *            desktop's windows and /dev/input delivers nothing. It may leave and
  *            another come: the windows stay.
  *   program  the uid of the desktop it names: owns windows on that desktop.
- *   shell  one program per desktop with layer and task rights.
+ *   shell  one manager-designated program per desktop with layer and task rights.
  *   input method  manager-designated process on an ordinary desktop.
  *
  * An unminimized window appears on its first PRESENT. The kernel allocates
@@ -105,13 +105,16 @@ struct ok_window_desktop
     uint32_t desktop; /* out: its number, never 0 and not reused soon */
 };
 
-/* Manager: designate a live opener before CONNECT. Zero revokes. */
-struct ok_window_input_method
+/* Manager: select a live unconnected open or reserve the child's next
+ * open after exec. Zero pid clears the grant. Retire a live shell first. */
+#define OK_WINDOW_DESIGNATE_NEXT_OPEN 1U
+
+struct ok_window_designate
 {
     uint32_t size;
     uint32_t desktop;
     uint32_t pid;
-    uint32_t reserved;
+    uint32_t flags; /* OK_WINDOW_DESIGNATE_* */
 };
 
 /* GET_DESKTOPS subscribes the manager to DESKTOPS_CHANGED. */
@@ -584,5 +587,6 @@ struct ok_window_title
 #define OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD 0x6f57001cU
 #define OK_WINDOW_IOC_RETIRE_SHELL 0x6f57001dU
 #define OK_WINDOW_IOC_GET_BUDGET 0x6f57001eU
+#define OK_WINDOW_IOC_DESIGNATE_SHELL 0x6f57001fU
 
 #endif

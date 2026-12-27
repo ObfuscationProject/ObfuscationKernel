@@ -2,27 +2,35 @@
 
 namespace ok::window
 {
-Status Service::designate(const Connection& manager, const ok_window_input_method& request, Retired& retired)
+Status Service::designate(const Connection& manager, const ok_window_designate& request, Retired& retired, bool shell)
 {
     if (auto status = check_manager(manager); !status)
     {
         return status;
     }
-    if (request.reserved)
+    if (request.flags & ~OK_WINDOW_DESIGNATE_NEXT_OPEN || (!request.pid && request.flags))
     {
-        return Status::invalid_argument("input method record");
+        return Status::invalid_argument("designation flags");
     }
     auto* desktop = find_desktop(request.desktop);
     if (!desktop)
     {
         return Status::no_device("no such desktop");
     }
-    if (desktop->greeter)
+    if (shell && desktop->shell)
+    {
+        return Status::busy("retire the shell first");
+    }
+    if (!shell && desktop->greeter)
     {
         return Status::permission("no input method on the greeter");
     }
-    Account* next{};
-    if (request.pid)
+    Designation grant{};
+    if (request.flags)
+    {
+        grant.next_pid = request.pid;
+    }
+    else if (request.pid)
     {
         for (auto* at = connections_; at; at = at->next)
         {
@@ -30,25 +38,28 @@ Status Service::designate(const Connection& manager, const ok_window_input_metho
             {
                 if (at->owner != desktop->uid)
                 {
-                    return Status::permission("another user's engine");
+                    return Status::permission("another user's opener");
                 }
-                next = at->account;
+                grant.opener = at;
                 break;
             }
         }
-        if (!next)
+        if (!grant.opener)
         {
-            return Status::no_device("no live engine opener");
+            return Status::no_device("no live service opener");
         }
     }
-    revoke_method(*desktop, retired);
-    desktop->designated = next;
+    if (!shell)
+    {
+        revoke_method(*desktop, retired);
+    }
+    (shell ? desktop->shell_grant : desktop->method_grant) = grant;
     return Status::success();
 }
 
 void Service::revoke_method(Desktop& desktop, Retired& retired)
 {
-    desktop.designated = nullptr;
+    desktop.method_grant = {};
     auto* method = desktop.method;
     if (!method)
     {
