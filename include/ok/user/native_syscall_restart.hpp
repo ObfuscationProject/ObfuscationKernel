@@ -33,6 +33,7 @@ struct RestartAdapter
         child_wait,
         pipe_write,
         linux_udp_receive,
+        tcp_connect,
         terminal_control,
         module_call
     };

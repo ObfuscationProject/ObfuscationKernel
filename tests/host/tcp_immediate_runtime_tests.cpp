@@ -43,8 +43,14 @@ public:
 class Link final : public KernelExtension
 {
 public:
+    bool offline{};
+
     Result<net::NativeUdpLink> network_link(Kernel&) override
     {
+        if (offline)
+        {
+            return Status::unsupported();
+        }
         ++queries;
         return link;
     }
@@ -187,12 +193,22 @@ void retire(Kernel& kernel, Group group)
     expect(native::runtime_status().ok() && native::entry_stacks.accounting().leased_slots == 0);
 }
 
-i64 invoke(Kernel& kernel, Group group, u32 number, std::array<uptr, 6> arguments)
+Group server_owner{}, client_owner{};
+
+i64 invoke(Kernel& kernel, Group group, u32 number, std::array<uptr, 6> arguments, bool park = false)
 {
     auto* process = kernel.scheduler().find(group.pid);
     CHECK(process);
     auto* caller = kernel.scheduler().find_thread(group.pid, group.pid);
     CHECK(caller);
+    if (client_owner.pid)
+    {
+        const auto other = group.pid == client_owner.pid ? server_owner.pid : client_owner.pid;
+        auto* sibling = kernel.scheduler().find_thread(other, other);
+        // Keep a parked peer active so housekeeping can wake its wait.
+        sibling->native_active = sibling->syscall_pending;
+        caller->native_active = true;
+    }
     CHECK(kernel.scheduler().activate_thread(group.pid, group.pid));
     CHECK(kernel.posix().activate(group.pid));
     hw::UserFrame frame{};
@@ -210,7 +226,7 @@ i64 invoke(Kernel& kernel, Group group, u32 number, std::array<uptr, 6> argument
     const auto entries = mock::entries;
     expect(native::step(kernel));
     expect(mock::entries == entries + 1);
-    expect(native::runtime_status().ok() && !caller->syscall_pending);
+    expect(native::runtime_status().ok() && caller->syscall_pending == park);
     expect(!native::TcpImmediateAccess<lu::Profile::x86_64>::acquire(native::syscall_origins, *process, *caller));
     return static_cast<i64>(caller->native_frame.registers[14]);
 }
@@ -1342,6 +1358,356 @@ void original_guard_closes(Kernel& kernel)
     expect(!kernel.native_tcp().valid(handle) && !kernel.scheduler().open_description(description));
     retire(kernel, group);
 }
+
+void server_capacity(Kernel& kernel)
+{
+    // Real kernel slabs over model frames. Only the first eight TCP cores
+    // are resident in the service before a connection is created.
+    constexpr usize pages = 128;
+    alignas(4096) static std::array<std::byte, pages * 4096> ram{};
+    static memory::FrameMetadataStorage<pages> metadata;
+    static memory::FrameAllocator frames;
+    static memory::SlabAllocator slab;
+    const memory::MemoryRegion region{reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    CHECK(slab.initialize(frames, pages, 0));
+    auto& service = kernel.native_tcp();
+    CHECK(service.endpoints().attach_storage(slab));
+    CHECK(kernel.activate_native_tcp());
+    const auto server = create(kernel, true);
+    auto& operations = kernel.native_tcp_operations();
+    auto listener = operations.open(server.pid);
+    CHECK(listener);
+    const net::tcp::Endpoint local{{127, 2, 3, 4}, 8877};
+    CHECK(operations.bind(server.pid, listener.value(), local));
+    CHECK(operations.listen(server.pid, listener.value(), 64));
+    std::array<net::TcpStreamHandle, 48> clients{};
+    std::array<i32, 48> children{};
+    for (usize i = 0; i < clients.size(); ++i)
+    {
+        auto opened = service.open();
+        CHECK(opened);
+        clients[i] = opened.value();
+        CHECK(service.bind(clients[i], {{127, 0, 0, 1}, static_cast<u16>(50000 + i)}));
+        CHECK(service.connect(clients[i], local, 100 + i, service.now()));
+    }
+    CHECK(kernel.poll_network());
+    expect(service.endpoints().pools().unaccepted < clients.size());
+    for (usize pass = 0; pass < 6; ++pass)
+    {
+        CHECK(kernel.poll_network());
+    }
+    expect(service.endpoints().pools().unaccepted == clients.size());
+    expect(slab.accounting().large_pages == clients.size() * 2 - 8);
+    for (auto& fd : children)
+    {
+        auto accepted = operations.prepare_accept(server.pid, listener.value());
+        CHECK(accepted);
+        auto result = accepted.value().commit();
+        CHECK(result);
+        fd = result.value();
+    }
+    expect(children.back() >= 50 && service.endpoints().pools().unaccepted == 0);
+    CHECK(kernel.posix().close(listener.value()));
+    for (usize i = 0; i < clients.size(); ++i)
+    {
+        // Alternate the first close. Some pairs queue both FINs before a pass.
+        if (i % 2)
+        {
+            CHECK(kernel.posix().close(children[i]));
+        }
+        else
+        {
+            CHECK(service.close(clients[i]));
+        }
+        if (i % 3)
+        {
+            CHECK(kernel.poll_network());
+        }
+        if (i % 2)
+        {
+            CHECK(service.close(clients[i]));
+        }
+        else
+        {
+            CHECK(kernel.posix().close(children[i]));
+        }
+    }
+    for (usize pass = 0; pass < 8; ++pass)
+    {
+        CHECK(kernel.poll_network());
+    }
+    expect(service.endpoints().pools().connections == 0 && slab.accounting().pages == 0);
+    retire(kernel, server);
+
+    std::array<net::TcpStreamHandle, 128> owners{};
+    for (usize i = 0; i < owners.size(); ++i)
+    {
+        auto opened = service.open(net::Family::ipv4, 42);
+        CHECK(opened);
+        owners[i] = opened.value();
+        if (i <= 16)
+        {
+            CHECK(service.bind(owners[i], {{127, 0, 1, 2}, static_cast<u16>(4900 + i)}));
+            expect(service.listen(owners[i], 64).ok() == (i < 16));
+        }
+    }
+    expect(!service.open(net::Family::ipv4, 42));
+    auto other = service.open(net::Family::ipv4, 43);
+    CHECK(other);
+    CHECK(service.bind(other.value(), {{127, 0, 1, 2}, 4999}));
+    CHECK(service.listen(other.value(), 64));
+    CHECK(service.close(other.value()));
+    for (auto handle : owners)
+    {
+        CHECK(service.close(handle));
+    }
+    expect(!service.active_streams());
+
+    auto& table = service.endpoints();
+    auto start = [&](usize i, u32 uid)
+    { return table.connect({{127, 0, 0, 1}, static_cast<u16>(51000 + i)}, local, 100 + i, service.now(), uid); };
+    // The UID quota leaves room for another user. Once all the model
+    // frames are charged, an allocation failure must leave the slot free.
+    std::array<net::tcp::Handle, pages + 8> pending{};
+    for (usize i = 0; i < pending.size(); ++i)
+    {
+        if (i == 128)
+        {
+            expect(start(i, 42).status().code() == StatusCode::no_memory);
+        }
+        auto connection = start(i, i < 128 ? 42 : 43);
+        CHECK(connection);
+        pending[i] = connection.value();
+    }
+    expect(slab.accounting().large_pages == pages);
+    expect(start(pending.size(), 43).status().code() == StatusCode::no_memory);
+    expect(table.pools().connections == pending.size());
+    CHECK(table.release(pending.back(), service.now()));
+    auto replacement = start(pending.size(), 43);
+    CHECK(replacement);
+    pending.back() = replacement.value();
+    for (auto connection : pending)
+    {
+        CHECK(table.release(connection, service.now()));
+    }
+    expect(!table.pools().connections && !slab.accounting().pages);
+}
+
+void local_sockets(Kernel& kernel, bool separate)
+{
+    const auto server = create(kernel, true);
+    const auto client = separate ? create(kernel, true) : server;
+    if (separate)
+    {
+        server_owner = server;
+        client_owner = client;
+    }
+    const net::wire::Ipv4 alias{127, 19, 2, 4};
+    auto open = [&](Group g, uptr type)
+    {
+        auto result = invoke(kernel, g, 41, {2, type, 0});
+        expect(result >= 3);
+        return static_cast<uptr>(result);
+    };
+    auto close = [&](Group g, uptr fd) { expect(invoke(kernel, g, 3, {fd}) == 0); };
+    auto park_server = [&](uptr fd)
+    {
+        ok_pollfd watch{static_cast<i32>(fd), OK_POLLIN, 0};
+        std::memcpy(mock::memory.data() + 896, &watch, sizeof(watch));
+        invoke(kernel, server, 7, {hw::user_begin + 896, 1, ~uptr{0}}, true);
+        expect(poll_wait(server.pid));
+    };
+    auto resume_server = [&]
+    {
+        auto* thread = kernel.scheduler().find_thread(server.pid, server.pid);
+        kernel.scheduler().find_thread(client.pid, client.pid)->native_active = false;
+        CHECK(kernel.poll_network());
+        mock::entry_trap = {hw::TrapKind::timer};
+        for (usize i = 0; i < 4 && thread->syscall_pending; ++i)
+        {
+            static_cast<void>(native::step(kernel));
+        }
+        expect(!thread->syscall_pending && !poll_wait(server.pid) && thread->native_frame.registers[14] == 1);
+        ok_pollfd watch{};
+        std::memcpy(&watch, mock::memory.data() + 896, sizeof(watch));
+        expect(watch.revents == OK_POLLIN);
+    };
+    auto check_epoll = [&](uptr fd, u32 expected)
+    {
+        const auto ep = static_cast<uptr>(invoke(kernel, client, 291, {0}));
+        expect(ep >= 3 && ep < 64);
+        const u32 event[3]{OK_POLLOUT, 123, 0};
+        std::memcpy(mock::memory.data() + 128, event, 12);
+        expect(invoke(kernel, client, 233, {ep, 1, fd, payload_pointer}) == 0);
+        expect(invoke(kernel, client, 232, {ep, payload_pointer, 1, 0}) == 1);
+        expect((std::to_integer<u8>(mock::memory[128]) & (OK_POLLOUT | OK_POLLERR)) == expected);
+        close(client, ep);
+    };
+    for (bool udp : {false, true})
+    {
+        auto type = udp ? OK_SOCK_DGRAM : OK_SOCK_STREAM;
+        const auto listener = open(server, type);
+        address(separate ? net::wire::Ipv4{} : alias, 0);
+        expect(invoke(kernel, server, 49, {listener, address_pointer, 16}) == 0);
+        auto name = name_call(kernel, server, 51, listener, 16);
+        const auto port = static_cast<u16>(name.record[2] * 256 + name.record[3]);
+        expect(name.result == 0 && port >= 49152);
+        if (!udp)
+        {
+            expect(invoke(kernel, server, 50, {listener, 4096}) == 0);
+        }
+        const bool nonblocking = separate && !udp;
+        const auto fd = open(client, type | (nonblocking ? OK_SOCK_NONBLOCK : 0));
+        if (separate && !udp)
+        {
+            park_server(listener);
+        }
+        address(alias, port);
+        expect(invoke(kernel, client, 42, {fd, address_pointer, 16}) == (nonblocking ? -115 : 0));
+        if (nonblocking)
+        {
+            resume_server();
+            check_epoll(fd, OK_POLLOUT);
+        }
+        expect(poll_now(kernel, client, fd, OK_POLLOUT) == OK_POLLOUT);
+        expect(option_call(kernel, client, fd, 1, 4).value == 0);
+        auto source = name_call(kernel, client, 51, fd, 16);
+        expect(source.result == 0 && source.record[2] >= 192 && source.record[4] == 127 && source.record[7] == 1);
+        auto peer = name_call(kernel, client, 52, fd, 16);
+        expect(peer.result == 0 && std::equal(alias.begin(), alias.end(), peer.record.begin() + 4));
+        const auto child = udp ? listener : static_cast<uptr>(invoke(kernel, server, 43, {listener, 0, 0}));
+        expect(child >= 3 && child < 64);
+        if (!udp)
+        {
+            expect(name_call(kernel, server, 51, child, 16).record == peer.record);
+            expect(name_call(kernel, server, 52, child, 16).record == source.record);
+        }
+        if (separate)
+        {
+            park_server(child);
+        }
+        mock::memory[128] = std::byte{77};
+        expect(invoke(kernel, client, 44, {fd, payload_pointer, 1, 0, 0, 0}) == 1);
+        if (separate)
+        {
+            resume_server();
+        }
+        expect(poll_now(kernel, server, child, OK_POLLIN) == OK_POLLIN);
+        mock::memory[128] = {};
+        expect(
+            invoke(kernel, server, 45, {child, payload_pointer, 1, 0, 0, 0}) == 1 && mock::memory[128] == std::byte{77}
+        );
+        if (!udp)
+        {
+            close(server, listener);
+            const auto first = separate ? server : client, second = separate ? client : server;
+            const auto writer = separate ? child : fd, reader = separate ? fd : child;
+            expect(invoke(kernel, first, 48, {writer, 1}) == 0);
+            expect(invoke(kernel, second, 0, {reader, payload_pointer, 4}) == 0);
+            expect(invoke(kernel, second, 1, {reader, payload_pointer, 1}) == 1);
+            expect(invoke(kernel, first, 0, {writer, payload_pointer, 1}) == 1);
+            expect(invoke(kernel, second, 48, {reader, 0}) == 0);
+            expect(invoke(kernel, second, 48, {reader, 2}) == 0);
+            expect(invoke(kernel, first, 0, {writer, payload_pointer, 4}) == 0);
+        }
+        close(server, child);
+        if (udp)
+        {
+            expect(invoke(kernel, client, 44, {fd, payload_pointer, 1, 0, 0, 0}) == 1);
+            expect(option_call(kernel, client, fd, 1, 4).value == 111);
+        }
+        close(client, fd);
+        CHECK(kernel.poll_network());
+        if (!udp)
+        {
+            expect(!kernel.native_tcp().endpoints().pools().connections);
+            for (bool async : {false, true})
+            {
+                const auto refused = open(client, type | (async ? OK_SOCK_NONBLOCK : 0));
+                address(alias, port);
+                expect(invoke(kernel, client, 42, {refused, address_pointer, 16}) == (async ? -115 : -111));
+                if (async)
+                {
+                    check_epoll(refused, OK_POLLOUT | OK_POLLERR);
+                    expect(
+                        (poll_now(kernel, client, refused, OK_POLLOUT) & (OK_POLLERR | OK_POLLOUT))
+                        == (OK_POLLERR | OK_POLLOUT)
+                    );
+                    expect(option_call(kernel, client, refused, 1, 4).value == 111);
+                }
+                expect(option_call(kernel, client, refused, 1, 4).value == 0);
+                close(client, refused);
+            }
+        }
+    }
+    if (separate)
+    {
+        client_owner = {};
+        kernel.scheduler().find_thread(server.pid, server.pid)->native_active = true;
+        kernel.scheduler().find_thread(client.pid, client.pid)->native_active = true;
+        native::release_process(kernel, client.pid);
+        CHECK(kernel.scheduler().exit_process(client.pid, 0));
+        CHECK(kernel.scheduler().reap_orphans());
+    }
+    retire(kernel, server);
+}
+
+void blocking_connect(Kernel& kernel)
+{
+    for (bool timed : {true, false})
+    {
+        const auto group = create(kernel, true);
+        const auto fd = static_cast<uptr>(invoke(kernel, group, 41, {2, 1, 0}));
+        expect(fd >= 3 && fd < 64);
+        if (timed)
+        {
+            const u64 invalid[2]{0, 1000000};
+            std::memcpy(mock::memory.data() + 128, invalid, sizeof(invalid));
+            expect(invoke(kernel, group, 54, {fd, 1, 21, payload_pointer, 16}) == -33);
+            expect(invoke(kernel, group, 54, {fd, 1, 67, payload_pointer, 8}) == -22);
+            const u64 tv[2]{0, 12500};
+            std::memcpy(mock::memory.data() + 128, tv, sizeof(tv));
+            expect(invoke(kernel, group, 54, {fd, 1, 21, payload_pointer, 16}) == 0);
+            u32 length = 16;
+            std::memcpy(mock::memory.data() + 1000, &length, sizeof(length));
+            expect(invoke(kernel, group, 55, {fd, 1, 67, address_pointer, name_length_pointer}) == 0);
+            expect(!std::memcmp(mock::memory.data() + 768, tv, 16));
+        }
+        address(link.peer_ip, 7001);
+        invoke(kernel, group, 42, {fd, address_pointer, 16}, true);
+        auto* wait = poll_wait(group.pid);
+        expect(wait && wait->connect.generation && tcp_poll_links(kernel, group, fd) == 1);
+        mock::entry_trap = {hw::TrapKind::timer};
+        if (timed)
+        {
+            expect(wait->timeout.deadline() == mock::now + 12500000);
+            mock::now += 12500001;
+        }
+        else
+        {
+            Peer peer;
+            CHECK(peer.passive_open({link.peer_ip, 7001}, 1234, mock::now / 1000000));
+            CHECK(kernel.poll_network());
+            extension.receive_peer(peer);
+            extension.send_peer(peer);
+            CHECK(kernel.poll_network());
+            extension.receive_peer(peer);
+        }
+        for (usize i = 0; i < 4 && poll_wait(group.pid); ++i)
+        {
+            static_cast<void>(native::step(kernel));
+        }
+        auto* thread = kernel.scheduler().find_thread(group.pid, group.pid);
+        expect(!poll_wait(group.pid) && !thread->syscall_pending);
+        expect(static_cast<i64>(thread->native_frame.registers[14]) == (timed ? -115 : 0));
+        expect(
+            kernel.native_tcp().snapshot(stream(kernel, group, fd)).value().state
+            == (timed ? net::TcpSocketState::connecting : net::TcpSocketState::connected)
+        );
+        retire(kernel, group);
+    }
+}
 } // namespace
 
 int main()
@@ -1351,8 +1717,16 @@ int main()
     config.extension = &extension;
     CHECK(kernel.boot(config));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
+    extension.offline = true;
+    server_capacity(kernel);
+    local_sockets(kernel, false);
+    local_sockets(kernel, true);
+    expect(!kernel.native_udp().configured() && !extension.submissions);
+    extension.offline = false;
     kernel.posix().set_entropy_source(&entropy);
     original_guard_closes(kernel);
+    CHECK(kernel.activate_network());
+    local_sockets(kernel, false);
     ipv6_exercise(kernel, false, 56001);
     ipv6_exercise(kernel, true, 56011);
     icmp6_refusal(kernel, 56021);
@@ -1374,6 +1748,7 @@ int main()
     autobind_connect(kernel, false);
     autobind_connect(kernel, true);
     udp_configuration(kernel);
+    blocking_connect(kernel);
     const auto before = kernel.native_udp_executor().state();
     expect(before.active && !before.failed);
     extension.failed = true;

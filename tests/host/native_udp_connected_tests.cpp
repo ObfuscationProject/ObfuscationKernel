@@ -130,6 +130,28 @@ void bindings()
     CHECK(service.active_sockets() == 0);
 }
 
+void local_datagrams()
+{
+    NativeUdpService service;
+    const IpAddress a{127, 23, 0, 2}, b{127, 23, 0, 3};
+    const auto server = service.open(), other = service.open(), client = service.open();
+    CHECK(server && other && client);
+    CHECK(service.bind(server.value(), a, 8000));
+    CHECK(service.bind(other.value(), b, 8000));
+    CHECK(service.connect(client.value(), b, 8000));
+    CHECK(service.readiness(client.value()).value().local_writable);
+    const auto sent = service.build_datagram(client.value(), b, 8000, payload, {});
+    CHECK(sent && !sent.value());
+    CHECK(!service.peek(server.value()));
+    const auto datagram = service.peek(other.value());
+    CHECK(datagram && datagram.value().source == (IpAddress{127, 0, 0, 1}));
+    CHECK(datagram.value().source_port >= 49152);
+    CHECK(service.build_datagram(other.value(), datagram.value().source, datagram.value().source_port, payload, {}));
+    CHECK(service.peek(client.value()).value().source == b);
+    CHECK(service.disconnect(client.value()));
+    CHECK(!service.binding(client.value()).value().bound);
+}
+
 void queue_and_wire()
 {
     NativeUdpService service;
@@ -237,6 +259,7 @@ void terminal()
 int main()
 {
     bindings();
+    local_datagrams();
     queue_and_wire();
     terminal();
     std::printf("NATIVE_UDP_CONNECTED_MODEL_PASS checks=%zu hosted=1 guest=0 nic=0\n", checks);

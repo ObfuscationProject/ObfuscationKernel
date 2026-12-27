@@ -44,6 +44,7 @@ struct NativeUdpReadiness
     bool terminal{};
     // An ICMP error is pending; the next receive or send reports it.
     bool error{};
+    bool local_writable{};
 
     [[nodiscard]] bool readable() const
     {
@@ -156,8 +157,8 @@ public:
     // A broadcast peer needs the broadcast option (denied otherwise).
     Status connect(u32 handle, IpAddress address, u16 port);
     Status disconnect(u32 handle);
-    // Returns the frame length to transmit, or 0 when the attached interface
-    // holds the packet for neighbour resolution (it is sent from there). An
+    // Returns the frame length, or 0 for local delivery or a packet held
+    // by the interface for neighbour resolution. An
     // IPv4 source is the socket's address, else the interface's current one,
     // else 0.0.0.0; a bound address the interface no longer holds is
     // invalid_argument (Linux EINVAL). Broadcast needs the option (denied).

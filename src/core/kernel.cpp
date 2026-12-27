@@ -272,6 +272,13 @@ Status Kernel::boot(KernelConfig config)
     {
         return status;
     }
+    if (memory_.objects().initialized())
+    {
+        if (auto status = native_tcp_.endpoints().attach_storage(memory_.objects()); !status)
+        {
+            return status;
+        }
+    }
     native_module_loader().bind(memory_.frames(), &vfs_, &memory_.objects(), config_.direct_map_offset);
     bind_module_files(posix_, scheduler_);
 
@@ -847,11 +854,6 @@ Status Kernel::poll_network()
             network_probe_.arm(plan.value());
         }
     }
-    if (!native_udp_.configured())
-    {
-        drop_post();
-        return Status::success();
-    }
     u64 now = native_tcp_.now();
     if (native_tcp_clock_generation_)
     {
@@ -895,6 +897,24 @@ Status Kernel::poll_network()
             return kernel.native_tcp_iss(local, peer);
         }
     } iss{*this};
+
+    if (!native_udp_.configured())
+    {
+        drop_post();
+        if (!native_tcp_clock_generation_)
+        {
+            return {};
+        }
+        if (auto status = native_tcp_.drain_closes(); !status)
+        {
+            return status;
+        }
+        if (auto status = native_tcp_.endpoints().loopback(now, iss); !status)
+        {
+            return status;
+        }
+        return native_tcp_waits_.poll();
+    }
 
     // Once the NIC driver bound its line, its interrupt posts the network
     // source and only those passes touch the TX ledger and RX queue; a pass
@@ -1010,7 +1030,8 @@ Status Kernel::activate_native_tcp()
     {
         return status;
     }
-    if (auto status = activate_network(); !status)
+    // IPv4 loopback is available before a distribution attaches a link.
+    if (auto status = activate_network(); !status && native_udp_.configured())
     {
         return status;
     }
@@ -1060,8 +1081,13 @@ Status Kernel::activate_network()
 
 Result<u32> Kernel::native_tcp_iss(net::tcp::Endpoint local, net::tcp::Endpoint peer)
 {
-    static_cast<void>(local);
-    static_cast<void>(peer);
+    if (local.address.loopback() && peer.address.loopback())
+    {
+        // Local tuples never leave this serialized stack, even without an RNG.
+        static u32 local_sequence{};
+        local_sequence += 65537;
+        return local_sequence;
+    }
     std::array<std::byte, 4> bytes{};
     auto acquired = posix_.getrandom(bytes);
     if (!acquired)

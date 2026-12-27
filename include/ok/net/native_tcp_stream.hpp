@@ -12,7 +12,7 @@ namespace ok::net
 struct TcpStreamCapacity
 {
     u64 generation_max{~u64{0}};
-    usize owners{16};
+    usize owners{192};
     u64 operation_max{~u64{0}};
 };
 
@@ -37,6 +37,7 @@ enum class TcpSocketState : u8
 struct TcpSocketOptions
 {
     bool reuse_address{}, keep_alive{}, no_delay{};
+    u64 send_timeout_us{};
     friend constexpr bool operator==(const TcpSocketOptions&, const TcpSocketOptions&) = default;
 };
 
@@ -66,8 +67,8 @@ struct TcpWaitObserver
 class NativeTcpStreamService final
 {
 public:
-    using Table = tcp::EndpointTable<>;
-    static constexpr usize stream_capacity = 16;
+    using Table = tcp::EndpointTable<160, 32, 64, 1024, 1024, 536, 8>;
+    static constexpr usize stream_capacity = 192, user_streams = 128;
 
     explicit NativeTcpStreamService(
         tcp::TableIdentity identity,
@@ -97,7 +98,7 @@ public:
 
     [[nodiscard]] u64 now() const
     {
-        return table_.pools().monotonic_ms;
+        return table_.now();
     }
 
     [[nodiscard]] usize active_streams() const
@@ -197,17 +198,18 @@ public:
         }
     }
 
-    Result<TcpStreamHandle> open(Family family = Family::ipv4)
+    Result<TcpStreamHandle> open(Family family = Family::ipv4, u32 uid = 0)
     {
         if (auto status = table_.status(); !status)
         {
             return status;
         }
-        auto selected = vacant();
+        auto selected = vacant(uid);
         if (!selected)
         {
             return selected.status();
         }
+        streams_[selected.value()].uid = uid;
         return allocate(selected.value(), {family == Family::ipv6 ? IpAddress{wire::Ipv6{}} : IpAddress{}, 0}, {});
     }
 
@@ -242,7 +244,7 @@ public:
         return first;
     }
 
-    Status bind(TcpStreamHandle handle, tcp::Endpoint local, bool automatic = false)
+    Status bind(TcpStreamHandle handle, tcp::Endpoint local, bool automatic = false, bool wildcard = false)
     {
         auto* entry = find(handle);
         if (!entry)
@@ -257,7 +259,8 @@ public:
         {
             return Status::invalid_argument("TCP endpoint family differs from the stream");
         }
-        if (!local.port || !local.address.unicast())
+        if (!local.port
+            || (!local.address.unicast() && !(wildcard && local.address.v4() && local.address.unspecified())))
         {
             return Status::invalid_argument("TCP bind requires a specified unicast endpoint");
         }
@@ -272,7 +275,7 @@ public:
         }
         for (const auto& other : streams_)
         {
-            if ((other.used || other.closing) && other.local == local)
+            if ((other.used || other.closing) && other.local.overlaps(local))
             {
                 return Status::already_exists("TCP local endpoint is reserved by a stream owner");
             }
@@ -293,7 +296,7 @@ public:
         {
             return Status::invalid_argument("TCP stream has already started");
         }
-        auto endpoint = table_.listen(entry->local, backlog);
+        auto endpoint = table_.listen(entry->local, backlog, entry->uid);
         if (!endpoint)
         {
             return endpoint.status();
@@ -302,7 +305,7 @@ public:
         return {};
     }
 
-    Status connect(TcpStreamHandle handle, tcp::Endpoint peer, u32 iss, u64 now)
+    Status connect(TcpStreamHandle handle, tcp::Endpoint peer, u32 iss, u64 now, IpAddress source = {})
     {
         auto* entry = find(handle);
         if (!entry)
@@ -317,7 +320,12 @@ public:
         {
             return Status::invalid_argument("TCP endpoint family differs from the stream");
         }
-        auto endpoint = table_.connect(entry->local, peer, iss, now);
+        auto local = entry->local;
+        if (local.address.unspecified() && source.family == entry->family)
+        {
+            local.address = source;
+        }
+        auto endpoint = table_.connect(local, peer, iss, now, entry->uid);
         if (!endpoint)
         {
             return endpoint.status();
@@ -389,7 +397,7 @@ public:
         {
             return endpoint.status();
         }
-        auto selected = vacant();
+        auto selected = vacant(find(listener)->uid);
         if (!selected)
         {
             return selected.status();
@@ -406,6 +414,7 @@ public:
             return state.status();
         }
         const auto options = find(listener)->options;
+        streams_[selected.value()].uid = find(listener)->uid;
         const auto stream = allocate(selected.value(), state.value().local, accepted.value());
         streams_[stream.slot].state = TcpSocketState::connected;
         streams_[stream.slot].options = options;
@@ -427,7 +436,7 @@ public:
         {
             return Status::overflow("TCP stream accept operation serial is exhausted");
         }
-        auto selected = vacant();
+        auto selected = vacant(find(listener)->uid);
         if (!selected)
         {
             return selected.status();
@@ -435,6 +444,7 @@ public:
         auto& entry = streams_[selected.value()];
         const auto operation = ++accept_operation_serial_;
         ++entry.generation;
+        entry.uid = find(listener)->uid;
         entry.reservation = operation;
         auto prepared = table_.prepare_accept(endpoint.value());
         if (!prepared)
@@ -611,6 +621,7 @@ private:
     struct Stream
     {
         bool used{}, closing{};
+        u32 uid{};
         u64 generation{}, reservation{};
         tcp::Endpoint local{};
         std::optional<tcp::Handle> endpoint{};
@@ -690,11 +701,20 @@ private:
                    : Result<tcp::Handle>{Status::invalid_argument("TCP stream is not connected or listening")};
     }
 
-    Result<usize> vacant() const
+    Result<usize> vacant(u32 uid) const
     {
         if (!identity_ || !capacity_.generation_max || !capacity_.owners || capacity_.owners > streams_.size())
         {
             return Status::invalid_argument("invalid TCP stream owner capacity");
+        }
+        usize owned{};
+        for (const auto& entry : streams_)
+        {
+            owned += (entry.used || entry.reservation || entry.closing) && entry.uid == uid;
+        }
+        if (owned >= user_streams)
+        {
+            return Status::no_memory("TCP stream quota reached");
         }
         for (usize i = 0; i < capacity_.owners; ++i)
         {

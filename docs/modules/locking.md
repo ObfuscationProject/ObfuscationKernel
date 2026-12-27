@@ -113,6 +113,16 @@ A signal gate holder may tear down socket state, and no network gate holder
 takes the signal gate: a free call's SIGPIPE is owed to a per-CPU word and
 raised after the call released its gates.
 
+Loopback delivery stays inside `net_service`. UDP copies into the destination
+queue directly. TCP completes the transmit ticket before processing the
+segment at its peer. Each reply waits for another iteration, with at most
+32 sends per pass. Socket calls can advance both ends on one CPU and the
+network poller continues any remaining work. There is no second socket
+lock or recursive dispatch. Overflow TCP buffers use the object allocator
+under the service gate. A blocking connect follows the signal then network
+gate order, retains the open description, links its poll wait and rechecks
+readiness. Dispatch drops both gates before the thread sleeps.
+
 **File writes.** The descriptor lookup releases `files` and `ofd_table`
 before taking any serving lock. Ordinary writes take `ofd_position` and
 then one writer gate. Linux positioned writes hold `ofd_position` only

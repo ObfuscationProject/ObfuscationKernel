@@ -1,8 +1,9 @@
 # Network
 
-The kernel network stack is freestanding and fixed-capacity: no heap
-allocation, no hosted sockets and no libc. The OS owns the NIC driver and
-passes whole Ethernet frames across the extension's network calls.
+The kernel network stack is freestanding and bounded. It uses the kernel
+object allocator for TCP connections beyond the first eight. The OS owns
+the NIC driver and passes Ethernet frames across the extension's network
+calls. IPv4 loopback works before any link is configured.
 
 Layers:
 
@@ -37,6 +38,19 @@ Layers:
   address.
   Poll and select over TCP streams follow `tcp_poll`, and a poll over
   sockets only sleeps on their wait queues.
+- IPv4 loopback routes all of `127.0.0.0/8` locally. A wildcard listener
+  accepts on the addressed alias. An unbound client uses `127.0.0.1` and
+  a free ephemeral port. UDP copies a datagram into the receive queue.
+  TCP runs the ordinary handshake, data, reset and FIN state machines
+  through a bounded delivery loop. Neither path needs NIC credit.
+- Linux blocking TCP connect waits on the retained socket. A nonzero
+  `SO_SNDTIMEO` limits this wait. Expiry returns `EINPROGRESS` and leaves
+  the attempt observable with poll or epoll and `SO_ERROR`. A caught signal
+  interrupts the wait. Only untimed connects can restart with `SA_RESTART`.
+- TCP has 192 stream slots, 160 connection slots, 32 listeners and up to
+  64 queued children per listener. An effective UID can hold 128 streams,
+  128 connections and 16 listeners. The process descriptor limit remains
+  64 including standard I/O, the listener and any other open files.
 - `NetworkStack`/`SocketTable` (`net.hpp`) remain the loopback debug stack of
   the rescue shell and task manager.
 - Shutdown (`Kernel::shutdown_preflight_producers`): a configured link, an

@@ -1577,6 +1577,15 @@ using JobControlSignalFamily = TerminalSignalFamily<JobControlAccess>;
 using ModuleCallSignalFamily = TerminalSignalFamily<ModuleCallAccess>;
 } // namespace
 
+bool publish_connect_restart(
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    const SyscallOrigins::ConnectBinding& binding
+)
+{
+    return jobctl_publish_restart(process, thread, syscall_origins.identity(process, thread), binding);
+}
+
 bool private_terminal_signal_owned(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,

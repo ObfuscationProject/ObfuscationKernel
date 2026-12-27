@@ -93,6 +93,11 @@ ready registrations as `epoll_event` records in registration order, at most
 reported until `EPOLL_CTL_MOD`. The timeout is milliseconds (negative:
 forever).
 
+A caught, unmasked signal interrupts a pending Linux `epoll_wait` or
+`epoll_pwait` with `EINTR`, even with `SA_RESTART`. No event records are
+written on interruption. The wait checks readiness and timeout first and
+uses the temporary mask of `epoll_pwait` where supported.
+
 ## Not implemented
 
 - Linux `stat`/`fstat` of boot-archive (RAM) nodes is `EOPNOTSUPP`: they

@@ -64,6 +64,11 @@ struct IpAddress
         return bytes[index];
     }
 
+    [[nodiscard]] constexpr bool loopback() const
+    {
+        return v4() && bytes[0] == 127;
+    }
+
     [[nodiscard]] constexpr bool unspecified() const
     {
         return v4() ? wire::unspecified(ipv4()) : wire::unspecified(ipv6());

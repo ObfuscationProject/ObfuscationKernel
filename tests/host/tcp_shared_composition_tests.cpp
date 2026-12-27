@@ -88,7 +88,8 @@ struct Fixture
             memory::RegionType::usable
         };
         CHECK(frames.initialize({&region, 1}, 4096, frames_metadata.bytes));
-        CHECK(pages.activate(frames, native::NativePagePool::Source::linker_reserved, 2));
+        // The file table, retirement ledger and page index each need a page.
+        CHECK(pages.activate(frames, native::NativePagePool::Source::linker_reserved, 3));
         CHECK(store.bind(pages));
         CHECK(scheduler->set_shared_memory_files(store));
         CHECK(scheduler->set_native_tcp_service(tcp));

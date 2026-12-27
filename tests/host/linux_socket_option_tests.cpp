@@ -6,6 +6,7 @@
 // bits/errno.h. Value model only; no guest executes here.
 #include <ok/abi/linux_tcp_data.hpp>
 #include <ok/uapi/syscall.h>
+#include "../../src/user/tcp_timeout.hpp"
 
 #include <array>
 #include <cstdio>
@@ -44,6 +45,21 @@ void profile(usize& mips_profiles)
     const bool renumbered = P == lu::Profile::mips || P == lu::Profile::mips64;
     mips_profiles += renumbered;
     const Names& want = renumbered ? mips : generic;
+    using Timeout = user::native::TcpTimeout<P>;
+    const auto old = Timeout::size(want.sol_socket, renumbered ? 0x1005 : P == lu::Profile::ppc ? 19 : 21);
+    CHECK(old == lu::Codec<P>::profile.word_bytes * 2);
+    CHECK(Timeout::size(want.sol_socket, 67) == 16);
+    for (usize size : {old, usize{16}})
+    {
+        std::array<std::byte, 16> bytes{};
+        auto view = std::span{bytes}.first(size);
+        Timeout::encode(view, 2000003);
+        const auto offset = lu::Codec<P>::profile.big_endian ? size / 2 - 1 : 0;
+        CHECK(view[offset] == std::byte{2} && view[offset + size / 2] == std::byte{3});
+        CHECK(Timeout::decode(view).value() == 2000003);
+        bytes.fill(std::byte{0xff});
+        CHECK(!Timeout::decode(view));
+    }
     const Names got{
         lu::tcp_sol_socket[at],
         lu::tcp_so_type[at],

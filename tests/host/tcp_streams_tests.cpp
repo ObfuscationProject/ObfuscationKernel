@@ -387,7 +387,7 @@ void waiter_copy_and_close()
     CHECK(f.waits.stats().queued >= 1 && f.waits.poll() && f.waits.poll());
     const auto evaluated = f.waits.stats().evaluated;
     CHECK(f.waits.poll() && f.waits.stats().evaluated == evaluated);
-    CHECK(f.waits.observe(ticket).value().completion == sched::WaitCompletion::none);
+    CHECK(f.waits.observe(ticket).status().code() == StatusCode::would_block);
     f.ingress(packet(peer, local, 201, 101, tcp_ack, payload), 2);
     CHECK(f.waits.poll());
     CHECK(f.waits.stats().evaluated == evaluated + 1);
@@ -978,7 +978,7 @@ void ethernet_link_passes()
     device.push(ethernet(packet(peer, local, 200, 101, tcp_syn | tcp_ack)));
     CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 1, idle));
     CHECK(device.reaps == 1 && device.receives == 1 && device.count == 1);
-    CHECK(f.waits.observe(ticket).value().completion == sched::WaitCompletion::none);
+    CHECK(f.waits.observe(ticket).status().code() == StatusCode::would_block);
     const auto interrupt_wakes = f.scheduler.wakes(sched::WakeSource::interrupt);
     CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 2, irq));
     CHECK(device.count == 0);
@@ -1093,7 +1093,7 @@ void ethernet_icmp_errors()
     device.push(icmp_unreachable(ethernet(packet(local, peer, 5000, 0, tcp_syn)), wire::icmpv4::port_unreachable));
     CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 1));
     CHECK(f.executor.state().icmp_errors == 0 && f.executor.state().dropped == 1);
-    CHECK(f.waits.observe(ticket).value().completion == sched::WaitCompletion::none);
+    CHECK(f.waits.observe(ticket).status().code() == StatusCode::would_block);
     // Sent to the subnet broadcast address, the same error is ignored (Linux icmp_rcv).
     {
         Packet ip;
@@ -1113,7 +1113,7 @@ void ethernet_icmp_errors()
     }
     CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 2));
     CHECK(f.executor.state().icmp_errors == 0 && f.executor.state().dropped == 2);
-    CHECK(f.waits.observe(ticket).value().completion == sched::WaitCompletion::none);
+    CHECK(f.waits.observe(ticket).status().code() == StatusCode::would_block);
     device.push(icmp_unreachable(device.outgoing[0], wire::icmpv4::port_unreachable));
     CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 2));
     CHECK(f.executor.state().icmp_errors == 1 && f.executor.state().dropped == 2);

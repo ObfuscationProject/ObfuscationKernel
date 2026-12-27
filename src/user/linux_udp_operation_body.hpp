@@ -557,13 +557,16 @@ private:
                 {
                     return error<Target>(Error::e_io);
                 }
-                if (!link)
+                if (link)
+                {
+                    if (auto status = backend.service().configure(link.value()); !status)
+                    {
+                        return status_error<Target>(status);
+                    }
+                }
+                else if (!backend.service().interface() || request.domain != static_cast<i32>(C::af_inet))
                 {
                     return status_error<Target>(link.status());
-                }
-                if (auto status = backend.service().configure(link.value()); !status)
-                {
-                    return status_error<Target>(status);
                 }
             }
             const auto endpoint = backend.service().open(
@@ -965,7 +968,7 @@ private:
             {
                 return error<Target>(Error::e_io);
             }
-            // Held for neighbour resolution: the interface transmits it later.
+            // Already delivered locally or held for neighbour resolution.
             if (!built.value())
             {
                 return static_cast<i64>(count);

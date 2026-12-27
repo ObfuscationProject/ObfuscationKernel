@@ -1830,17 +1830,7 @@ i64 native_udp_call(
         }
         if (!kernel.native_udp().configured())
         {
-            auto* extension = kernel.extension();
-            if (!extension)
-            {
-                return -38;
-            }
-            auto link = extension->network_link(kernel);
-            if (!link)
-            {
-                return error(link.status());
-            }
-            if (auto status = kernel.native_udp().configure(link.value()); !status)
+            if (auto status = kernel.activate_network(); !status && a[0] != OK_AF_INET)
             {
                 return error(status);
             }
@@ -1902,15 +1892,13 @@ i64 native_udp_call(
         {
             return -OK_EACCES;
         }
-        return error(kernel.native_udp().bind(handle.value(), local, port));
+        return error(
+            port ? kernel.native_udp().bind(handle.value(), local, port)
+                 : kernel.native_udp().bind_ephemeral(handle.value(), local)
+        );
     }
     if (number == N::sendto)
     {
-        auto* extension = kernel.extension();
-        if (!extension)
-        {
-            return -38;
-        }
         if (a[3])
         {
             return -22;
@@ -1963,7 +1951,7 @@ i64 native_udp_call(
         {
             return error(length.status());
         }
-        // Held for neighbour resolution: the interface transmits it later.
+        // Already delivered locally or held for neighbour resolution.
         if (!length.value())
         {
             return static_cast<i64>(a[2]);

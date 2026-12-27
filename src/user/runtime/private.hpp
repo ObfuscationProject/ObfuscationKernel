@@ -96,6 +96,7 @@
 #include "../linux_udp_receive_owner_store.hpp"
 #include "../tcp_captured_accept.hpp"
 #include "../tcp_immediate_access.hpp"
+#include "../tcp_timeout.hpp"
 #include "ok/abi/linux_dynamic_exec.hpp"
 #include "ok/abi/linux_exec.hpp"
 #include "ok/arch/clock.hpp"
@@ -579,6 +580,7 @@ struct PollWait
     u16 read_normal{}, write_normal{};
     bool linux_events{};
     bool select_sets{};
+    net::tcp::Handle connect{};
     // epoll_wait: records to `output`, at most epoll_capacity (EpollOutput).
     bool epoll{};
     u16 epoll_description{};
@@ -934,7 +936,20 @@ Status cancel_futex(Kernel& kernel, sched::ProcessId pid);
 Status prepare_cancel_futex(sched::ProcessId pid);
 
 [[maybe_unused]] memory::ObjectHandle poll_object(sched::ProcessId pid, sched::ThreadId tid);
-u64 poll_syscall_number(const hw::UserFrame& frame, bool select_sets);
+u64 poll_syscall_number(const hw::UserFrame& frame, const PollWait& wait);
+Status begin_tcp_connect(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    i32 fd,
+    net::tcp::Handle endpoint,
+    u64 timeout
+);
+bool publish_connect_restart(
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    const SyscallOrigins::ConnectBinding& binding
+);
 void cancel_poll(Kernel& kernel, memory::ObjectHandle object, std::string_view reason = "cancelled", i64 result = -4);
 
 void cancel_poll(Kernel& kernel, sched::ProcessId pid);
@@ -2018,6 +2033,7 @@ Status dispatch_linux_udp(Kernel& kernel, sched::ProcessControlBlock& process, s
 
 class TcpImmediateRuntime final
 {
+    using Timeout = TcpTimeout<lu::configured_native_profile()>;
     using Access = TcpImmediateAccess<lu::configured_native_profile()>;
     using Call = lu::TcpCall;
     using Constants = lu::UdpConstants<lu::configured_native_profile()>;
@@ -2196,6 +2212,33 @@ public:
                 return publish(kernel, access, {0, mapped_error(access, request.status())});
             }
             auto result = execute(kernel, pid, access, original, request.value());
+            if (result && request.value().operation == Call::connect
+                && !(original.flags() & net::TcpStreamOperations::nonblock)
+                && result.value().error == tcp_error(request.value(), lu::tcp_errno_einprogress, 115))
+            {
+                auto stream = kernel.native_tcp().snapshot(original.handle());
+                if (!stream || !stream.value().endpoint || !access.live())
+                {
+                    return Status::denied("TCP connect lost its stream");
+                }
+                if (stream.value().options.send_timeout_us == Timeout::immediate)
+                {
+                    return publish(kernel, access, result.value());
+                }
+                if (!stream.value().options.send_timeout_us)
+                {
+                    syscall_origins.defer_connect(thread);
+                }
+                access.reset();
+                return begin_tcp_connect(
+                    kernel,
+                    process,
+                    thread,
+                    original_fd,
+                    *stream.value().endpoint,
+                    stream.value().options.send_timeout_us
+                );
+            }
             const bool raises =
                 request.value().operation == Call::write
                 || (request.value().operation == Call::sendto
@@ -2460,6 +2503,10 @@ private:
     // The source address the interface selects for a peer.
     static Result<net::IpAddress> connect_source(Kernel& kernel, const net::IpAddress& peer)
     {
+        if (peer.loopback())
+        {
+            return net::IpAddress{127, 0, 0, 1};
+        }
         if (peer.v4())
         {
             auto source = kernel.network_interface().source(peer.ipv4());
@@ -2481,15 +2528,21 @@ private:
     static Result<net::tcp::Endpoint> autobind(
         net::NativeTcpStreamService& service,
         net::TcpStreamHandle handle,
-        net::IpAddress address
+        net::IpAddress address,
+        bool automatic = true,
+        u16 avoid = 0
     )
     {
         for (u32 attempt = 0; attempt < 16384; ++attempt)
         {
             const u16 port = next_ephemeral_;
             next_ephemeral_ = port == 65535 ? u16{49152} : static_cast<u16>(port + 1);
+            if (port == avoid)
+            {
+                continue;
+            }
             const net::tcp::Endpoint local{address, port};
-            const auto status = service.bind(handle, local, true);
+            const auto status = service.bind(handle, local, automatic, true);
             if (status)
             {
                 return local;
@@ -2504,6 +2557,51 @@ private:
 
     static inline constinit u16 next_ephemeral_ = 49152;
 
+public:
+    static i64 complete_connect(Kernel& kernel, const PollWait& wait, bool ready, bool linux)
+    {
+        const net::ServiceScope net;
+        auto& service = kernel.native_tcp();
+        const auto* description = kernel.scheduler().open_description(wait.descriptions[0]);
+        if (!description)
+        {
+            return -9;
+        }
+        const auto handle = description->native_tcp_handle;
+        auto stream = service.snapshot(handle);
+        const Request request{Call::connect, linux};
+        if (!stream || stream.value().endpoint != wait.connect)
+        {
+            return -static_cast<i64>(tcp_error(request, lu::tcp_errno_econnaborted, 103));
+        }
+        if (!ready)
+        {
+            return -static_cast<i64>(tcp_error(request, lu::tcp_errno_einprogress, 115));
+        }
+        auto protocol = service.endpoints().state(wait.connect);
+        if (!protocol || protocol.value().terminal)
+        {
+            return -5;
+        }
+        const auto state = protocol.value().transport.state;
+        if (state != net::tcp::State::closed && state != net::tcp::State::time_wait)
+        {
+            if (stream.value().state == net::TcpSocketState::connecting && !service.mark_connected(handle))
+            {
+                return -5;
+            }
+            return 0;
+        }
+        auto taken = service.take_error(handle);
+        if (!taken || !service.disconnect(handle))
+        {
+            return -5;
+        }
+        const auto failure = tcp_failure_errno(request, taken.value());
+        return -static_cast<i64>(failure ? failure : tcp_error(request, lu::tcp_errno_econnaborted, 103));
+    }
+
+private:
     // The errno a failed connection reports (Linux tcp_v4_err, tcp_reset,
     // tcp_write_err); `none` is 0.
     static u32 tcp_failure_errno(const Request& request, net::tcp::Failure failure)
@@ -3265,6 +3363,17 @@ private:
         {
             const auto handle = original.handle();
             auto& service = kernel.native_tcp();
+            auto local_pass = [&]() -> Status
+            {
+                auto iss = [&](net::tcp::Endpoint local, net::tcp::Endpoint peer)
+                { return kernel.native_tcp_iss(local, peer); };
+                return service.endpoints().loopback(service.now(), iss);
+            };
+            // A descriptor close may have queued the peer's FIN between calls.
+            if (auto status = local_pass(); !status)
+            {
+                return status;
+            }
             if (request.operation == Call::accept || request.operation == Call::accept4)
             {
                 if (prepared_accept_)
@@ -3306,19 +3415,43 @@ private:
                 {
                     return local.status();
                 }
-                if (!kernel.native_udp().local_address(local.value().address))
+                if (!kernel.native_udp().local_address(local.value().address)
+                    && !(local.value().address.v4() && local.value().address.unspecified()))
                 {
                     semantic_error = error(request, lu::UdpErrno::e_addrnotavail, 99);
                     return Status::fault();
                 }
-                const auto status = service.bind(handle, local.value());
+                if (!local.value().port)
+                {
+                    auto bound = autobind(service, handle, local.value().address, false);
+                    return bound ? Result<usize>{0} : Result<usize>{bound.status()};
+                }
+                if (local.value().port < 1024 && kernel.scheduler().find(pid)->credentials().euid)
+                {
+                    return Status::denied("TCP privileged port");
+                }
+                const auto status = service.bind(handle, local.value(), false, true);
                 return status ? Result<usize>{0} : Result<usize>{status};
             }
             if (request.operation == Call::listen)
             {
                 const i32 requested = static_cast<i32>(static_cast<u32>(a[1]));
                 const usize backlog = requested <= 0 ? 1 : static_cast<usize>(requested);
-                const auto status = service.listen(handle, backlog);
+                auto current = service.snapshot(handle);
+                if (!current)
+                {
+                    return current.status();
+                }
+                if (!current.value().local.port && current.value().family == net::Family::ipv4)
+                {
+                    auto bound = autobind(service, handle, {}, false);
+                    if (!bound)
+                    {
+                        return bound.status();
+                    }
+                }
+                constexpr auto maximum = net::NativeTcpStreamService::Table::backlog_limit;
+                const auto status = service.listen(handle, backlog > maximum ? maximum : backlog);
                 return status ? Result<usize>{0} : Result<usize>{status};
             }
             if (request.operation == Call::connect)
@@ -3350,11 +3483,8 @@ private:
                     const auto current = protocol.value().transport.state;
                     if (current == net::tcp::State::syn_sent || current == net::tcp::State::syn_received)
                     {
-                        if (!nonblocking)
-                        {
-                            return Status::unsupported("blocking TCP connect requires its captured continuation");
-                        }
-                        semantic_error = tcp_error(request, lu::tcp_errno_ealready, 114);
+                        semantic_error = nonblocking ? tcp_error(request, lu::tcp_errno_ealready, 114)
+                                                     : tcp_error(request, lu::tcp_errno_einprogress, 115);
                         return Status::fault();
                     }
                     if (current != net::tcp::State::closed && current != net::tcp::State::time_wait)
@@ -3378,10 +3508,6 @@ private:
                     semantic_error = failure ? failure : tcp_error(request, lu::tcp_errno_econnaborted, 103);
                     return Status::fault();
                 }
-                if (!nonblocking)
-                {
-                    return Status::unsupported("blocking TCP connect requires its captured continuation");
-                }
                 auto peer = address(
                     access,
                     request,
@@ -3401,7 +3527,7 @@ private:
                 // An unbound stream binds first (inet_autobind, inet_hash_connect):
                 // the source address the route selects and a free ephemeral port.
                 net::tcp::Endpoint local = state.value().local;
-                if (!local.port)
+                if (local.address.unspecified())
                 {
                     auto source = connect_source(kernel, peer.value().address);
                     if (!source)
@@ -3409,7 +3535,16 @@ private:
                         semantic_error = error(request, lu::UdpErrno::e_netunreach, 101);
                         return Status::fault();
                     }
-                    auto bound = autobind(service, handle, source.value());
+                    local.address = source.value();
+                }
+                if (local.address.loopback() != peer.value().address.loopback())
+                {
+                    semantic_error = error(request, lu::UdpErrno::e_netunreach, 101);
+                    return Status::fault();
+                }
+                if (!local.port)
+                {
+                    auto bound = autobind(service, handle, local.address, true, peer.value().port);
                     if (!bound && bound.status().code() == StatusCode::no_space)
                     {
                         semantic_error = error(request, lu::UdpErrno::e_addrnotavail, 99);
@@ -3439,9 +3574,16 @@ private:
                 {
                     return Status::denied("TCP connect lost image during entropy acquisition");
                 }
-                const auto status = service.connect(handle, peer.value(), iss.value(), now.value());
+                const auto status = service.connect(handle, peer.value(), iss.value(), now.value(), local.address);
                 if (status)
                 {
+                    if (peer.value().address.loopback())
+                    {
+                        if (auto pumped = local_pass(); !pumped)
+                        {
+                            return pumped;
+                        }
+                    }
                     semantic_error = tcp_error(request, lu::tcp_errno_einprogress, 115);
                 }
                 return status ? Result<usize>{0} : Result<usize>{status};
@@ -3510,6 +3652,37 @@ private:
                     return stream.status();
                 }
                 const auto& current = stream.value();
+                if (const auto size = request.linux ? Timeout::size(a[1], a[2]) : 0)
+                {
+                    auto length = socket_option_length(access, request, semantic_error);
+                    if (!length)
+                    {
+                        return length.status();
+                    }
+                    std::array<std::byte, 16> bytes{};
+                    Timeout::encode(std::span{bytes}.first(size), current.options.send_timeout_us);
+                    const auto copied =
+                        static_cast<usize>(length.value()) < size ? static_cast<usize>(length.value()) : size;
+                    if (copied)
+                    {
+                        if (auto status = access.write(a[3], std::span{bytes}.first(copied)); !status)
+                        {
+                            return status;
+                        }
+                    }
+                    std::array<u8, 4> raw{};
+                    if (auto status =
+                            lu::UdpWire<lu::configured_native_profile()>::encode_socklen(raw, static_cast<u32>(copied));
+                        !status)
+                    {
+                        return status;
+                    }
+                    if (auto status = access.write(a[4], std::as_bytes(std::span{raw})); !status)
+                    {
+                        return status;
+                    }
+                    return usize{0};
+                }
                 return get_option(
                     access,
                     request,
@@ -3572,6 +3745,32 @@ private:
                     return stream.status();
                 }
                 const u32 level = static_cast<u32>(a[1]);
+                if (const auto size = request.linux ? Timeout::size(level, a[2]) : 0)
+                {
+                    if (static_cast<i32>(a[4]) < static_cast<i32>(size))
+                    {
+                        return Status::invalid_argument("TCP timeout length");
+                    }
+                    std::array<std::byte, 16> bytes{};
+                    auto view = std::span{bytes}.first(size);
+                    if (auto status = access.read(a[3], view); !status)
+                    {
+                        return status;
+                    }
+                    auto micros = Timeout::decode(view);
+                    if (!micros)
+                    {
+                        semantic_error = 33; // EDOM
+                        return micros.status();
+                    }
+                    auto options = stream.value().options;
+                    options.send_timeout_us = micros.value();
+                    if (auto status = service.set_options(handle, options); !status)
+                    {
+                        return status;
+                    }
+                    return usize{0};
+                }
                 const auto name = option_name(request, OK_IPPROTO_TCP, stream.value().family);
                 if (name.level == OptionLevel::foreign || level == sol_ip || level == sol_ipv6)
                 {
@@ -3703,12 +3902,33 @@ private:
             }
             if (request.operation == Call::shutdown)
             {
-                if (static_cast<i32>(static_cast<u32>(a[1])) != OK_SHUT_WR)
+                const u32 how = static_cast<u32>(a[1]);
+                if (how > 2)
                 {
-                    return Status::unsupported("only TCP write shutdown is supported");
+                    return Status::invalid_argument("invalid TCP shutdown direction");
                 }
-                const auto status = service.shutdown_write(handle);
-                return status ? Result<usize>{0} : Result<usize>{status};
+                if (how != OK_SHUT_WR)
+                {
+                    if (auto status = service.endpoints().shutdown(*stream.value().endpoint, true); !status)
+                    {
+                        return status;
+                    }
+                }
+                if (how && !state.write_shutdown)
+                {
+                    if (auto status = service.shutdown_write(handle); !status)
+                    {
+                        return status;
+                    }
+                }
+                if (protocol.value().local.address.loopback())
+                {
+                    if (auto status = local_pass(); !status)
+                    {
+                        return status;
+                    }
+                }
+                return usize{0};
             }
             const u64 ssize_max =
                 request.linux ? (lu::Codec<lu::configured_native_profile()>::word_mask >> 1) : (~uptr{0} >> 1);
@@ -3802,7 +4022,15 @@ private:
             {
                 return status;
             }
-            return service.write(handle, {payload_.data(), size});
+            auto sent = service.write(handle, {payload_.data(), size});
+            if (sent && protocol.value().local.address.loopback())
+            {
+                if (auto status = local_pass(); !status)
+                {
+                    return status;
+                }
+            }
+            return sent;
         }();
         if (!access.live())
         {

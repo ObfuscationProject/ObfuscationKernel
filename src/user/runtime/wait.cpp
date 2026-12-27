@@ -1,4 +1,5 @@
 // poll/select readiness waits and wait4 child waits.
+#include <ok/abi/linux_desktop.hpp>
 #include <ok/net/tcp_stream_poll.hpp>
 #include "ok/smp/hotplug.hpp"
 #include "private.hpp"
@@ -30,7 +31,7 @@ std::array<PollWaitIndex, child_wait_capacity> child_waits{};
     return {};
 }
 
-u64 poll_syscall_number(const hw::UserFrame& frame, bool select_sets)
+u64 poll_syscall_number(const hw::UserFrame& frame, const PollWait& wait)
 {
     using Bridge = lu::NativeBridge<lu::configured_native_profile()>;
     using Codec = lu::Codec<lu::configured_native_profile()>;
@@ -44,7 +45,25 @@ u64 poll_syscall_number(const hw::UserFrame& frame, bool select_sets)
         const auto number = Codec::syscall_number(operation);
         return number && *number == call.value().number;
     };
-    const bool matches = select_sets
+    if (wait.epoll)
+    {
+        using Desktop = lu::DesktopCodec<lu::configured_native_profile()>;
+        const auto number = call.value().number;
+        return number != lu::unavailable_number && (number == Desktop::epoll_wait || number == Desktop::epoll_pwait)
+                   ? number
+                   : 0;
+    }
+    if (wait.connect.generation)
+    {
+        using Socketcall = TcpSocketcall<lu::configured_native_profile()>;
+        const auto route = Socketcall::route(Bridge::snapshot(frame));
+        return route.call == lu::TcpCall::connect
+                       || call.value().number
+                              == lu::tcp_connect_numbers[static_cast<usize>(lu::configured_native_profile())]
+                   ? call.value().number
+                   : 0;
+    }
+    const bool matches = wait.select_sets
                              ? is(lu::Operation::select) || is(lu::Operation::_newselect) || is(lu::Operation::pselect6)
                                    || is(lu::Operation::pselect6_time64)
                              : is(lu::Operation::poll) || is(lu::Operation::ppoll) || is(lu::Operation::ppoll_time64);
@@ -465,6 +484,28 @@ Result<usize> arm_poll(
     }
     const auto previous = wait.ticket;
     wait.ticket = registration.value();
+    if (wait.connect.generation && !wait.timeout.armed())
+    {
+        const auto* process = scheduler.find(wait.pid);
+        const auto origin = syscall_origins.identity(*process, thread);
+        if (origin.capture)
+        {
+            const SyscallOrigins::ConnectBinding binding{object, wait.ticket, wait.connect};
+            if (rearm)
+            {
+                static_cast<void>(syscall_origins.rearm(
+                    origin,
+                    thread.native_frame,
+                    SyscallOrigins::ConnectBinding{object, previous, wait.connect},
+                    binding
+                ));
+            }
+            else
+            {
+                static_cast<void>(syscall_origins.bind(origin, thread.native_frame, binding));
+            }
+        }
+    }
 #ifdef OK_PRIVATE_POLL_MASK
     if (!rearm && !poll_signal_masks.bind(thread, object, wait.ticket))
     {
@@ -1530,7 +1571,8 @@ static i64 begin_readiness_wait(
     sched::ProcessId pid,
     const PollRequest& request,
     bool& complete,
-    const SelectSets* sets = nullptr
+    const SelectSets* sets = nullptr,
+    net::tcp::Handle connect = {}
 )
 {
     auto* process = kernel.scheduler().find(pid);
@@ -1637,6 +1679,7 @@ static i64 begin_readiness_wait(
     wait->write_normal = request.write_normal;
     wait->linux_events = request.linux_events;
     wait->select_sets = sets != nullptr;
+    wait->connect = connect;
     if (sets)
     {
         wait->sets = *sets;
@@ -1686,6 +1729,15 @@ static i64 begin_readiness_wait(
     }
     auto output = [&](i64 failure_free)
     {
+        if (connect.generation)
+        {
+            return TcpImmediateRuntime::complete_connect(
+                kernel,
+                *wait,
+                failure_free != 0,
+                process->resources().personality == Personality::linux
+            );
+        }
         if (!poll_output(space, *wait))
         {
             return i64{-14};
@@ -1727,7 +1779,7 @@ static i64 begin_readiness_wait(
     }
     if (process->resources().personality == Personality::linux && (wait->select_sets || wait->linux_events))
     {
-        wait->syscall = poll_syscall_number(current->native_frame, wait->select_sets);
+        wait->syscall = poll_syscall_number(current->native_frame, *wait);
         wait->resume = current->native_frame.pc;
     }
     // Published only once armed, as the pipe, PTY and child waits are: since
@@ -1740,6 +1792,33 @@ static i64 begin_readiness_wait(
     emit_poll_arm(*wait);
     complete = false;
     return 0;
+}
+
+Status runtime_detail::begin_tcp_connect(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    i32 fd,
+    net::tcp::Handle endpoint,
+    u64 timeout
+)
+{
+    const ok_pollfd entry{fd, OK_POLLOUT, 0};
+    PollRequest request{};
+    request.descriptors = {&entry, 1};
+    request.linux_events = true;
+    request.timed = timeout != 0;
+    request.timeout = {static_cast<i64>(timeout / 1000000), static_cast<i64>((timeout % 1000000) * 1000)};
+    bool complete = true;
+    const auto result = begin_readiness_wait(kernel, process.pid(), request, complete, nullptr, endpoint);
+    if (!complete)
+    {
+        return {};
+    }
+    thread.syscall_pending = false;
+    return process.resources().personality == Personality::linux
+               ? set_linux_udp_result(process, thread.native_frame, result)
+               : set_result(process, thread.native_frame, result);
 }
 
 i64 begin_child_wait(Kernel& kernel, sched::ProcessId pid, const ChildWaitRequest& request, bool& complete)
@@ -1870,7 +1949,16 @@ std::optional<i64> resume_poll(
         ready = armed.value();
     }
     i64 result = ready ? poll_result(wait, ready.value()) : error(ready.status());
-    if (ready && !poll_output(space, wait))
+    if (ready && wait.connect.generation)
+    {
+        result = TcpImmediateRuntime::complete_connect(
+            kernel,
+            wait,
+            ready.value() != 0,
+            process.resources().personality == Personality::linux
+        );
+    }
+    else if (ready && !poll_output(space, wait))
     {
         result = -14;
     }

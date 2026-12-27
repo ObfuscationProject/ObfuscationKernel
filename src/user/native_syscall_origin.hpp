@@ -454,6 +454,14 @@ public:
         [[nodiscard]] constexpr bool operator==(const FutexBinding&) const = default;
     };
 
+    struct ConnectBinding
+    {
+        memory::ObjectHandle object{};
+        sched::WaitTicket ticket{};
+        net::tcp::Handle endpoint{};
+        bool operator==(const ConnectBinding&) const = default;
+    };
+
     struct ChildBinding
     {
         memory::ObjectHandle object{};
@@ -541,7 +549,8 @@ public:
     static constexpr bool supported_binding =
         std::same_as<Binding, PipeBinding> || std::same_as<Binding, PipeWriteBinding>
         || std::same_as<Binding, FutexBinding> || std::same_as<Binding, ChildBinding>
-        || std::same_as<Binding, LinuxUdpReceiveBinding> || terminal_binding<Binding>;
+        || std::same_as<Binding, ConnectBinding> || std::same_as<Binding, LinuxUdpReceiveBinding>
+        || terminal_binding<Binding>;
 
     template <typename Binding>
     requires supported_binding<Binding>
@@ -940,6 +949,20 @@ public:
         }
         if (raw_call && tcp_operation != abi::linux_user::TcpCall::none && Adapter::syscall_trap(observation.trap()))
         {
+            record->site = {};
+            if (tcp_operation == abi::linux_user::TcpCall::connect)
+            {
+                capture_restart(
+                    *record,
+                    stage.epoch_,
+                    sequence,
+                    observation,
+                    process,
+                    view,
+                    scheduler,
+                    Adapter::Family::tcp_connect
+                );
+            }
             record->identity.capture = sequence;
             record->identity.epoch = stage.epoch_;
             record->identity.space = observation.space();
@@ -1176,6 +1199,13 @@ public:
                 return false;
             }
         }
+        else if constexpr (std::same_as<Binding, ConnectBinding>)
+        {
+            if (!record->tcp_linux || record->tcp_operation != abi::linux_user::TcpCall::connect)
+            {
+                return false;
+            }
+        }
         else
         {
             const auto& operation = binding.operation;
@@ -1236,7 +1266,7 @@ public:
     template <typename Binding>
     requires(
         std::same_as<Binding, PipeBinding> || std::same_as<Binding, PipeWriteBinding>
-        || std::same_as<Binding, ChildBinding> || terminal_binding<Binding>
+        || std::same_as<Binding, ChildBinding> || std::same_as<Binding, ConnectBinding> || terminal_binding<Binding>
     )
     bool rearm(const Identity& identity, const Frame& frame, const Binding& before, const Binding& after)
     {
@@ -1552,6 +1582,21 @@ public:
             return Status::denied("TCP immediate capture has no current image");
         }
         return capture;
+    }
+
+    // Only a live immediate connect may transfer its original instruction
+    // to the poll wait. The immediate capture then has no publication rights.
+    void defer_connect(const sched::ThreadControlBlock& thread)
+    {
+        auto* record = owned(thread);
+        if (record && record->kind == Kind::tcp_immediate && record->bound && record->live && record->tcp_linux
+            && record->tcp_operation == abi::linux_user::TcpCall::connect && record->site.bytes)
+        {
+            record->kind = Kind::linux_restart;
+            record->family = Adapter::Family::tcp_connect;
+            record->terminal = Terminal::none;
+            record->bound = false;
+        }
     }
 
     [[nodiscard]] bool has_tcp_immediate(const sched::ThreadControlBlock& thread) const
@@ -1877,6 +1922,7 @@ private:
         PipeWriteBinding write_binding{};
         FutexBinding futex_binding{};
         ChildBinding child_binding{};
+        ConnectBinding connect_binding{};
         NativeUdpReceiveBinding native_udp_binding{};
         LinuxUdpReceiveBinding linux_udp_receive_binding{};
         PtyReadBinding pty_read_binding{};
@@ -2045,6 +2091,10 @@ private:
         }
         else
         {
+            if constexpr (std::same_as<Binding, ConnectBinding>)
+            {
+                return Adapter::Family::tcp_connect;
+            }
             return Adapter::Family::child_wait;
         }
     }
@@ -2088,6 +2138,10 @@ private:
         else if constexpr (std::same_as<Binding, LinuxUdpReceiveBinding>)
         {
             return record.linux_udp_receive_binding;
+        }
+        else if constexpr (std::same_as<Binding, ConnectBinding>)
+        {
+            return record.connect_binding;
         }
         else
         {
@@ -2163,6 +2217,8 @@ private:
                                                               : current_wait(record, record.write_binding);
             case Adapter::Family::futex_wait:
                 return current_wait(record, record.futex_binding);
+            case Adapter::Family::tcp_connect:
+                return current_wait(record, record.connect_binding);
             case Adapter::Family::child_wait:
                 return current_wait(record, record.child_binding);
             default:
@@ -2825,6 +2881,21 @@ private:
         }
         const auto raw = static_cast<usize>(call.value().arguments[2]);
         return (raw < limit ? raw : limit) == count;
+    }
+
+    static bool valid_binding(const Identity& identity, const ConnectBinding& binding)
+    {
+        return binding.object.pool && binding.ticket.generation && binding.ticket.owner == identity.pid
+               && binding.ticket.thread == identity.tid && binding.endpoint.generation;
+    }
+
+    static bool current_wait(const Record& record, const ConnectBinding& binding)
+    {
+        const auto* thread = record.scheduler->find_thread(record.identity.pid, record.identity.tid);
+        return thread && thread->syscall_pending && thread->wait_registration.ticket() == binding.ticket
+               && (thread->wait_registration.active()
+                       ? thread->wait_reason == sched::ThreadWaitReason::poll
+                       : thread->wait_registration.completion() == sched::WaitCompletion::interrupted);
     }
 
     [[nodiscard]] static bool current_wait(const Record& record, const ChildBinding& binding)

@@ -94,7 +94,7 @@ void leader(Kernel& kernel, Group group)
 
 void arm(Kernel& kernel, Group group, i32 fd, unsigned kind, bool timed)
 {
-    constexpr std::array<u64, 4> numbers{7, 271, 23, 270}; // poll, ppoll, select, pselect6
+    constexpr std::array<u64, 7> numbers{7, 271, 23, 270, 232, 281, 42};
     auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
     auto& f = thread->native_frame;
     f = {};
@@ -107,7 +107,23 @@ void arm(Kernel& kernel, Group group, i32 fd, unsigned kind, bool timed)
         f.fp_state[i] = static_cast<u8>(fp[i]);
     }
     f.registers[14] = numbers[kind];
-    if (kind < 2)
+    if (kind == 6)
+    {
+        put(output, 2, 2);
+        put(output + 2, 0x2823, 2);
+        put(output + 4, 0x0100007f, 4);
+        f.registers[9] = fd;
+        f.registers[10] = output;
+        f.registers[11] = 16;
+    }
+    else if (kind >= 4)
+    {
+        f.registers[9] = fd;
+        f.registers[10] = output;
+        f.registers[11] = 1;
+        f.registers[5] = timed ? 3000 : ~u64{0};
+    }
+    else if (kind < 2)
     {
         put(output, static_cast<u32>(fd), 4);
         put(output + 4, OK_POLLIN, 2);
@@ -178,7 +194,14 @@ void publication(Kernel& kernel, unsigned kind, bool timed, bool restart, unsign
     auto group = create(kernel);
     auto pipes = kernel.posix().pipe(0);
     CHECK(pipes);
-    arm(kernel, group, pipes.value()[0], kind, timed);
+    auto fd = pipes.value()[0];
+    if (kind >= 4)
+    {
+        fd = native::desktop_epoll_create(kernel, group.pid, false);
+        CHECK(fd >= 0);
+        expect(native::desktop_epoll_control(kernel, group.pid, fd, 1, pipes.value()[0], OK_POLLIN, 42) == 0);
+    }
+    arm(kernel, group, fd, kind, timed);
     caught(kernel, group, !restart);
     enqueue(kernel, group);
     caught(kernel, group, restart);
@@ -216,6 +239,49 @@ void publication(Kernel& kernel, unsigned kind, bool timed, bool restart, unsign
     expect(native::private_signal_deliver(kernel, *p, *thread));
     expect(thread->native_frame.pc == handler && thread->native_frame.registers[9] == 10);
     retire(kernel, group);
+}
+
+void connect_signal(Kernel& kernel, bool timed, bool restart)
+{
+    auto group = create(kernel);
+    CHECK(kernel.activate_native_tcp());
+    auto& service = kernel.native_tcp();
+    auto listener = service.open();
+    auto first = service.open();
+    CHECK(listener && first);
+    const net::tcp::Endpoint local{{127, 0, 0, 1}, 9000};
+    CHECK(service.bind(listener.value(), local));
+    CHECK(service.listen(listener.value(), 1));
+    CHECK(service.bind(first.value(), {{127, 0, 0, 1}, 9001}));
+    CHECK(service.connect(first.value(), local, 50, service.now()));
+    CHECK(kernel.poll_network());
+    expect(service.readiness(listener.value()).value().accept_count == 1);
+    const auto fd = kernel.native_tcp_operations().open(group.pid);
+    CHECK(fd);
+    auto* p = kernel.scheduler().find(group.pid);
+    const auto id = p->fd_table().entry(fd.value())->description;
+    const auto handle = kernel.scheduler().open_description(id)->native_tcp_handle;
+    if (timed)
+    {
+        CHECK(service.set_options(handle, {.send_timeout_us = 1000000}));
+    }
+    // A full backlog keeps this SYN pending until a retransmission.
+    arm(kernel, group, fd.value(), 6, timed);
+    caught(kernel, group, restart);
+    enqueue(kernel, group);
+    auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
+    expect(native::private_poll_signal_ready(kernel, *p, *thread));
+    expect(native::private_poll_signal_complete(kernel, *p, *thread));
+    expect(kernel.scheduler().open_description(id)->references == 1);
+    expect(!thread->syscall_pending && !thread->wait_registration.active());
+    const bool retry = restart && !timed;
+    expect(thread->native_frame.pc == (retry ? site : site + 2));
+    expect(thread->native_frame.registers[14] == (retry ? 42 : static_cast<u64>(-4)));
+    expect(service.snapshot(handle).value().state == net::TcpSocketState::connecting);
+    CHECK(service.close(listener.value()));
+    CHECK(service.close(first.value()));
+    retire(kernel, group);
+    CHECK(kernel.poll_network());
 }
 
 void timeout_output(Kernel& kernel, unsigned kind)
@@ -381,7 +447,7 @@ int main()
     static Kernel kernel;
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
-    for (unsigned kind = 0; kind < 4; ++kind)
+    for (unsigned kind = 0; kind < 6; ++kind)
     {
         for (bool timed : {false, true})
         {
@@ -406,6 +472,13 @@ int main()
     for (unsigned mode = 0; mode < 5; ++mode)
     {
         recipient_step(kernel, mode);
+    }
+    for (bool timed : {false, true})
+    {
+        for (bool restart : {false, true})
+        {
+            connect_signal(kernel, timed, restart);
+        }
     }
     expect(native::entry_stacks.accounting().leased_slots == 0);
     expect(native::poll_objects.accounting().live_objects == 0);

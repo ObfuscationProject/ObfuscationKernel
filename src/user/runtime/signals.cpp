@@ -2599,8 +2599,7 @@ bool private_poll_signal_owned(
     auto& wait = *found.value();
     if (wait.pid != process.pid() || wait.tid != thread.tid || wait.ticket.owner != process.pid()
         || wait.ticket.thread != thread.tid || !thread.wait_registration.pending(wait.ticket) || !wait.syscall
-        || thread.native_frame.pc != wait.resume
-        || poll_syscall_number(thread.native_frame, wait.select_sets) != wait.syscall)
+        || thread.native_frame.pc != wait.resume || poll_syscall_number(thread.native_frame, wait) != wait.syscall)
     {
         return false;
     }
@@ -2711,9 +2710,13 @@ bool private_poll_signal_complete(
     }
     // Poll writes only revents on EINTR; select leaves the supplied sets intact.
     // Neither family restarts for a caught handler, even with SA_RESTART.
-    const i64 result = !select_sets && !poll_output(process.resources().native_space, wait) ? -14 : -4;
+    const bool connect = wait.connect.generation != 0;
+    const bool restart = connect && !wait.timeout.armed() && (selected.action.flags & 0x10000000)
+                         && publish_connect_restart(process, thread, {selected.object, ticket, wait.connect});
+    const i64 result =
+        !connect && !select_sets && !wait.epoll && !poll_output(process.resources().native_space, wait) ? -14 : -4;
     finish_poll_timeout(process.resources().native_space, wait.timeout_output, selected.now);
-    const auto published = set_result(process, thread.native_frame, result);
+    const auto published = restart ? Status{} : set_result(process, thread.native_frame, result);
     thread.syscall_pending = false;
     // EFAULT is an ordinary result and restores before subsequent selection.
     // EINTR leaves the temporary delivery mask live until a frame commits.

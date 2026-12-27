@@ -33,7 +33,8 @@ namespace ok::net
     {
         ready.events |= posix::ReadyEvents::error;
     }
-    if (writable && !terminal && snapshot.executor.active && snapshot.executor.transmit_credit)
+    if (writable && !terminal
+        && (snapshot.receive.local_writable || (snapshot.executor.active && snapshot.executor.transmit_credit)))
     {
         ready.events |= requested & posix::ReadyEvents::writable;
     }

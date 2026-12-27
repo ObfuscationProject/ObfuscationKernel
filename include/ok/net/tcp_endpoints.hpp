@@ -1,7 +1,9 @@
 #pragma once
+#include <ok/memory/charges.hpp>
 #include <ok/net/tcp_transport.hpp>
 
 #include <concepts>
+#include <new>
 
 namespace ok::net::tcp
 {
@@ -120,7 +122,8 @@ template <
     usize Backlog = 4,
     usize SendBytes = 1024,
     usize ReceiveBytes = 1024,
-    usize SegmentBytes = 536>
+    usize SegmentBytes = 536,
+    usize Inline = Connections>
 class EndpointTable final
 {
     static_assert(Connections > 0 && Connections <= 65535 && Listeners > 0 && Listeners <= 65535);
@@ -128,6 +131,10 @@ class EndpointTable final
     using Core = Connection<SendBytes, ReceiveBytes, SegmentBytes>;
 
 public:
+    static_assert(Inline <= Connections);
+    static constexpr usize backlog_limit = Backlog;
+    static constexpr usize user_connections = Connections > 128 ? 128 : Connections;
+    static constexpr usize user_listeners = Listeners > 16 ? 16 : Listeners;
     static constexpr u64 retirement_ms = 240000;
     static constexpr usize connection_slots = Connections, listener_slots = Listeners;
     // Each connection's fixed send and receive buffers (SO_SNDBUF, SO_RCVBUF).
@@ -146,10 +153,43 @@ public:
         }
     }
 
+    // Small tables need no allocator. Bind the kernel object allocator at boot
+    // for overflow. The allocator must outlive the table.
+    template <class Allocator>
+    Status attach_storage(Allocator& allocator)
+    {
+        if (storage_)
+        {
+            return Status::busy("TCP storage already bound");
+        }
+        storage_ = &allocator;
+        acquire_ = [](void* context, memory::ChargeAccount& account)
+        { return static_cast<Allocator*>(context)->allocate(sizeof(Core), account); };
+        release_ = [](void* context, Core* core, memory::ChargeAccount& account)
+        { return static_cast<Allocator*>(context)->release(core, sizeof(Core), account); };
+        return {};
+    }
+
     EndpointTable(const EndpointTable&) = delete;
     EndpointTable& operator=(const EndpointTable&) = delete;
     EndpointTable(EndpointTable&&) = delete;
     EndpointTable& operator=(EndpointTable&&) = delete;
+
+    ~EndpointTable()
+    {
+        for (usize i = Inline; i < Connections; ++i)
+        {
+            if (connections_[i].core)
+            {
+                release_core(connections_[i]);
+            }
+        }
+    }
+
+    [[nodiscard]] u64 now() const
+    {
+        return now_;
+    }
 
     [[nodiscard]] PoolState pools() const
     {
@@ -200,14 +240,14 @@ public:
         // selected packets, unaccepted children and full TIME_WAIT.
         for (const auto& slot : connections_)
         {
-            if (slot.used && slot.core.local() == local)
+            if (slot.used && slot.core->local().overlaps(local))
             {
                 return true;
             }
         }
         for (const auto& slot : listeners_)
         {
-            if (slot.used && slot.local == local)
+            if (slot.used && slot.local.overlaps(local))
             {
                 return true;
             }
@@ -215,22 +255,29 @@ public:
         return false;
     }
 
-    Result<Handle> listen(Endpoint local, usize backlog)
+    Result<Handle> listen(Endpoint local, usize backlog, u32 uid = 0)
     {
         if (auto s = command(); !s)
         {
             return s;
         }
-        if (!valid(local) || !backlog || backlog > Backlog)
+        if ((!valid(local) && !(local.port && local.address.v4() && local.address.unspecified())) || !backlog
+            || backlog > Backlog)
         {
             return Status::invalid_argument("invalid TCP listen endpoint/backlog");
         }
+        usize owned{};
         for (const auto& slot : listeners_)
         {
-            if (slot.used && slot.local == local)
+            owned += (slot.used || slot.accept_holds) && slot.uid == uid;
+            if (slot.used && slot.local.overlaps(local))
             {
                 return Status::already_exists("TCP listener endpoint is reserved");
             }
+        }
+        if (owned >= user_listeners)
+        {
+            return Status::no_memory("TCP listener quota reached");
         }
         for (usize i = 0; i < Listeners; ++i)
         {
@@ -247,6 +294,7 @@ public:
             ++slot.generation;
             slot.local = local;
             slot.backlog = backlog;
+            slot.uid = uid;
             slot.references = 1;
             slot.sequence = 1;
             slot.terminal = false;
@@ -256,13 +304,13 @@ public:
         return Status::no_memory("TCP listener pool is exhausted");
     }
 
-    Result<Handle> connect(Endpoint local, Endpoint peer, u32 iss, u64 now)
+    Result<Handle> connect(Endpoint local, Endpoint peer, u32 iss, u64 now, u32 uid = 0)
     {
         if (auto s = command_time(now); !s)
         {
             return s;
         }
-        if (!valid(local) || !valid(peer))
+        if (!valid(local) || !valid(peer) || local.address.loopback() != peer.address.loopback())
         {
             return Status::invalid_argument("invalid TCP connection endpoints");
         }
@@ -270,16 +318,21 @@ public:
         {
             return Status::already_exists("TCP four-tuple is reserved");
         }
-        auto selected = vacant();
+        auto selected = vacant(uid);
         if (!selected)
         {
             return selected.status();
         }
         const usize i = selected.value();
         auto& slot = connections_[i];
-        auto opened = slot.core.active_open(local, peer, iss, now);
+        if (auto status = acquire_core(i, uid); !status)
+        {
+            return status;
+        }
+        auto opened = slot.core->active_open(local, peer, iss, now);
         if (!opened)
         {
+            release_core(slot);
             return opened;
         }
         allocate(slot);
@@ -408,8 +461,8 @@ public:
             if (slot.used && slot.parent && slot.parent_slot == handle.slot
                 && slot.parent_generation == handle.generation && slot.queue_order && slot.queue_order <= order
                 && !slot.terminal && !slot.accept_operation
-                && (slot.core.snapshot().state == State::established
-                    || slot.core.snapshot().state == State::close_wait))
+                && (slot.core->snapshot().state == State::established
+                    || slot.core->snapshot().state == State::close_wait))
             {
                 chosen = i;
                 order = slot.queue_order;
@@ -476,8 +529,8 @@ public:
         ++owner->sequence;
         return AcceptPreview{
             {handle, connection_handle(chosen), operation, order},
-            child.core.local(),
-            child.core.peer()
+            child.core->local(),
+            child.core->peer()
         };
     }
 
@@ -627,7 +680,7 @@ public:
             {
                 return stale();
             }
-            const auto s = slot->core.snapshot();
+            const auto s = slot->core->snapshot();
             out.sequence = slot->sequence;
             out.readable_bytes = s.receive_buffered;
             out.eof = s.eof;
@@ -652,9 +705,9 @@ public:
         }
         return EndpointState{
             handle,
-            slot->core.local(),
-            slot->core.peer(),
-            slot->core.snapshot(),
+            slot->core->local(),
+            slot->core->peer(),
+            slot->core->snapshot(),
             slot->references,
             slot->terminal || retired_
         };
@@ -679,9 +732,9 @@ public:
         {
             return Status::io_error("TCP endpoint readiness is terminal");
         }
-        const auto before = slot->core.snapshot();
-        auto result = slot->core.write(bytes);
-        if (result && changed(before, slot->core.snapshot()))
+        const auto before = slot->core->snapshot();
+        auto result = slot->core->write(bytes);
+        if (result && changed(before, slot->core->snapshot()))
         {
             bump(*slot);
         }
@@ -711,7 +764,7 @@ public:
         {
             return Status::io_error("TCP endpoint readiness is terminal");
         }
-        return slot->core.peek(bytes);
+        return slot->core->peek(bytes);
     }
 
     Result<usize> read(Handle handle, std::span<std::byte> bytes)
@@ -733,9 +786,9 @@ public:
         {
             return Status::io_error("TCP endpoint readiness is terminal");
         }
-        const auto before = slot->core.snapshot();
-        auto result = slot->core.read(bytes);
-        if (result && changed(before, slot->core.snapshot()))
+        const auto before = slot->core->snapshot();
+        auto result = slot->core->read(bytes);
+        if (result && changed(before, slot->core->snapshot()))
         {
             bump(*slot);
         }
@@ -743,6 +796,11 @@ public:
     }
 
     Status shutdown_write(Handle handle)
+    {
+        return shutdown(handle, false);
+    }
+
+    Status shutdown(Handle handle, bool read)
     {
         if (auto s = command(); !s)
         {
@@ -757,9 +815,9 @@ public:
         {
             return Status::io_error("TCP endpoint readiness is terminal");
         }
-        const auto before = slot->core.snapshot();
-        auto result = slot->core.shutdown_write();
-        if (result && changed(before, slot->core.snapshot()))
+        const auto before = slot->core->snapshot();
+        auto result = read ? slot->core->shutdown_read() : slot->core->shutdown_write();
+        if (result && changed(before, slot->core->snapshot()))
         {
             bump(*slot);
         }
@@ -783,13 +841,13 @@ public:
         {
             return stale();
         }
-        if (slot->core.snapshot().prepared)
+        if (slot->core->snapshot().prepared)
         {
             return Status::busy("complete prepared TCP packet before taking its error");
         }
-        const auto before = slot->core.snapshot();
-        const Failure taken = slot->core.take_error(soft);
-        if (changed(before, slot->core.snapshot()))
+        const auto before = slot->core->snapshot();
+        const Failure taken = slot->core->take_error(soft);
+        if (changed(before, slot->core->snapshot()))
         {
             bump(*slot);
         }
@@ -810,14 +868,14 @@ public:
             return false;
         }
         const usize i = static_cast<usize>(slot - connections_.data());
-        const auto before = slot->core.snapshot();
+        const auto before = slot->core->snapshot();
         now_ = now;
-        auto taken = slot->core.icmp_error(error, quoted_sequence, now);
+        auto taken = slot->core->icmp_error(error, quoted_sequence, now);
         if (!taken)
         {
             return taken.status();
         }
-        if (changed(before, slot->core.snapshot()))
+        if (changed(before, slot->core->snapshot()))
         {
             bump(*slot);
         }
@@ -871,7 +929,7 @@ public:
             fields = parsed.value().fields;
         }
         const Endpoint local{to, fields.destination_port}, peer{from, fields.source_port};
-        if (!valid(local) || !valid(peer))
+        if (!valid(local) || !valid(peer) || local.address.loopback() != peer.address.loopback())
         {
             return IngressResult{false, false, true};
         }
@@ -882,14 +940,14 @@ public:
             {
                 return IngressResult{true, false, true};
             }
-            const auto before = slot->core.snapshot();
+            const auto before = slot->core->snapshot();
             now_ = now;
-            auto received = slot->core.receive(packet, now);
+            auto received = slot->core->receive(packet, now);
             if (!received)
             {
                 return received.status();
             }
-            if (changed(before, slot->core.snapshot()))
+            if (changed(before, slot->core->snapshot()))
             {
                 bump(*slot);
             }
@@ -900,7 +958,7 @@ public:
         for (usize i = 0; i < Listeners; ++i)
         {
             if (listeners_[i].used && listeners_[i].references && !listeners_[i].terminal
-                && listeners_[i].local == local)
+                && listeners_[i].local.overlaps(local))
             {
                 owner = i;
                 break;
@@ -919,7 +977,7 @@ public:
         {
             return IngressResult{true, false, true};
         }
-        auto available = vacant();
+        auto available = vacant(listener_slot.uid);
         if (!available)
         {
             return IngressResult{true, false, true};
@@ -933,15 +991,21 @@ public:
         }
         now_ = now;
         auto& slot = connections_[available.value()];
-        auto opened = slot.core.passive_open(local, iss.value(), now);
+        if (auto status = acquire_core(available.value(), listener_slot.uid); !status)
+        {
+            return IngressResult{true, false, true};
+        }
+        auto opened = slot.core->passive_open(local, iss.value(), now);
         if (!opened)
         {
+            release_core(slot);
             return opened;
         }
-        auto received = slot.core.receive(packet, now);
-        if (!received || slot.core.snapshot().state != State::syn_received)
+        auto received = slot.core->receive(packet, now);
+        if (!received || slot.core->snapshot().state != State::syn_received)
         {
-            static_cast<void>(slot.core.abort());
+            static_cast<void>(slot.core->abort());
+            release_core(slot);
             return received ? Result<IngressResult>{IngressResult{true, false, true}}
                             : Result<IngressResult>{received.status()};
         }
@@ -969,16 +1033,16 @@ public:
             {
                 continue;
             }
-            const auto before = slot.core.snapshot();
+            const auto before = slot.core->snapshot();
             if (slot.closing && now >= slot.retire_deadline && before.state != State::time_wait)
             {
                 slot.abort_pending = true;
             }
             if (!slot.terminal)
             {
-                static_cast<void>(slot.core.tick(now));
+                static_cast<void>(slot.core->tick(now));
             }
-            if (changed(before, slot.core.snapshot()))
+            if (changed(before, slot.core->snapshot()))
             {
                 bump(slot);
             }
@@ -987,7 +1051,77 @@ public:
         return Status::success();
     }
 
-    Result<std::optional<EndpointPacket>> prepare(std::span<std::byte> output, u64 now)
+    // Commit the sender before entering the receiver. A reply is another
+    // iteration, never a nested call. A full pass leaves work for the poller.
+    template <IssSource Source>
+    Status loopback(u64 now, Source& iss)
+    {
+        if (!local_count_)
+        {
+            return {};
+        }
+        std::array<std::byte, packet_capacity> packet{};
+        for (usize n = 0; n < 32; ++n)
+        {
+            auto next = prepare(packet, now, true);
+            if (!next)
+            {
+                return next.status();
+            }
+            if (!next.value())
+            {
+                break;
+            }
+            const auto sent = *next.value();
+            if (auto status = complete(sent.ticket, true, now); !status)
+            {
+                return status;
+            }
+            const auto bytes = Bytes{packet.data(), sent.length};
+            auto delivered = ingest(bytes, now, iss);
+            if (!delivered)
+            {
+                return delivered.status();
+            }
+            if (delivered.value().matched)
+            {
+                continue;
+            }
+
+            // A closed port answers SYN with RST+ACK. A full backlog
+            // matched its listener and follows ordinary retransmission.
+            auto ip = wire::ipv4(bytes);
+            if (!ip)
+            {
+                return ip.status();
+            }
+            auto segment = wire::tcp(ip.value());
+            if (!segment)
+            {
+                return segment.status();
+            }
+            const auto fields = segment.value().fields;
+            if (!(fields.flags & tcp_syn) || (fields.flags & (tcp_rst | tcp_ack)))
+            {
+                continue;
+            }
+            const TcpFields
+                reset{fields.destination_port, fields.source_port, 0, fields.sequence + 1, tcp_rst | tcp_ack};
+            auto reply = wire::build_tcp(packet, ip.value().destination, ip.value().source, 0, 64, reset, {}, {});
+            if (!reply)
+            {
+                return reply.status();
+            }
+            auto received = ingest(Bytes{packet.data(), reply.value()}, now, iss);
+            if (!received)
+            {
+                return received.status();
+            }
+        }
+        return {};
+    }
+
+    Result<std::optional<EndpointPacket>> prepare(std::span<std::byte> output, u64 now, std::optional<bool> local = {})
     {
         if (auto s = command_time(now); !s)
         {
@@ -1015,12 +1149,13 @@ public:
         {
             const usize i = (round_robin_ + checked) % Connections;
             auto& slot = connections_[i];
-            if (!slot.used || slot.terminal || !ensure_connection(i))
+            if (!slot.used || slot.terminal || (local && slot.core->peer().address.loopback() != *local)
+                || !ensure_connection(i))
             {
                 continue;
             }
-            const auto before = slot.core.snapshot();
-            auto prepared = slot.core.prepare(output, now);
+            const auto before = slot.core->snapshot();
+            auto prepared = slot.core->prepare(output, now);
             if (!prepared)
             {
                 return prepared.status();
@@ -1032,7 +1167,7 @@ public:
             ticket_ = {identity_, slot.generation, ++transmit_serial_, prepared.value()->token, static_cast<u32>(i)};
             pending_ = true;
             round_robin_ = (i + 1) % Connections;
-            if (changed(before, slot.core.snapshot()))
+            if (changed(before, slot.core->snapshot()))
             {
                 bump(slot);
             }
@@ -1056,8 +1191,8 @@ public:
             return Status::invalid_argument("TCP endpoint clock moved backward");
         }
         auto& slot = connections_[ticket.slot];
-        const auto before = slot.core.snapshot();
-        auto result = slot.core.complete_transmit(ticket.core_token, accepted, now);
+        const auto before = slot.core->snapshot();
+        auto result = slot.core->complete_transmit(ticket.core_token, accepted, now);
         if (!result)
         {
             return result;
@@ -1065,7 +1200,7 @@ public:
         pending_ = false;
         ticket_ = {};
         now_ = now;
-        if (changed(before, slot.core.snapshot()))
+        if (changed(before, slot.core->snapshot()))
         {
             bump(slot);
         }
@@ -1082,7 +1217,7 @@ public:
         if (pending_)
         {
             auto& slot = connections_[ticket_.slot];
-            auto result = slot.core.complete_transmit(ticket_.core_token, false, now_);
+            auto result = slot.core->complete_transmit(ticket_.core_token, false, now_);
             if (!result)
             {
                 return result;
@@ -1105,7 +1240,7 @@ public:
                 slot.parent = false;
                 slot.queue_order = 0;
                 slot.changed = true;
-                static_cast<void>(slot.core.abort());
+                static_cast<void>(slot.core->abort());
                 if (!slot.references)
                 {
                     reclaim(slot);
@@ -1118,7 +1253,8 @@ public:
 private:
     struct ConnectionSlot
     {
-        Core core{};
+        Core* core{};
+        u32 uid{};
         u64 generation{}, sequence{}, parent_generation{}, queue_order{}, retire_deadline{};
         u64 accept_operation{}, accept_queue_order{};
         u32 references{};
@@ -1131,7 +1267,7 @@ private:
         Endpoint local{};
         u64 generation{}, sequence{};
         usize backlog{}, accept_holds{};
-        u32 references{};
+        u32 references{}, uid{};
         bool used{}, exhausted{}, terminal{}, changed{};
     };
 
@@ -1216,7 +1352,11 @@ private:
 
     static bool acceptable(const ConnectionSlot& slot, Handle parent)
     {
-        const auto state = slot.core.snapshot().state;
+        if (!slot.used)
+        {
+            return false;
+        }
+        const auto state = slot.core->snapshot().state;
         return slot.used && slot.parent && slot.parent_slot == parent.slot
                && slot.parent_generation == parent.generation && slot.queue_order && !slot.terminal
                && (state == State::established || state == State::close_wait);
@@ -1245,7 +1385,7 @@ private:
     {
         for (auto& slot : connections_)
         {
-            if (slot.used && slot.core.local() == local && slot.core.peer() == peer)
+            if (slot.used && slot.core->local() == local && slot.core->peer() == peer)
             {
                 return &slot;
             }
@@ -1253,8 +1393,57 @@ private:
         return nullptr;
     }
 
-    Result<usize> vacant()
+    Status acquire_core(usize index, u32 uid)
     {
+        if (index >= Connections)
+        {
+            return Status::invalid_argument("invalid TCP slot");
+        }
+        auto& slot = connections_[index];
+        slot.uid = uid;
+        if (index < Inline)
+        {
+            slot.core = &inline_cores_[index];
+            return {};
+        }
+        if (!storage_)
+        {
+            return Status::no_memory("TCP overflow storage unavailable");
+        }
+        auto memory = acquire_(storage_, charge_);
+        if (!memory)
+        {
+            return memory.status();
+        }
+        slot.core = ::new (memory.value()) Core{};
+        return {};
+    }
+
+    void release_core(ConnectionSlot& slot)
+    {
+        if (static_cast<usize>(&slot - connections_.data()) >= Inline)
+        {
+            slot.core->~Core();
+            if (!release_(storage_, slot.core, charge_))
+            {
+                slot.exhausted = true;
+                retired_ = true;
+            }
+        }
+        slot.core = nullptr;
+    }
+
+    Result<usize> vacant(u32 uid)
+    {
+        usize owned{};
+        for (const auto& slot : connections_)
+        {
+            owned += slot.used && slot.uid == uid;
+        }
+        if (owned >= user_connections)
+        {
+            return Status::no_memory("TCP connection quota reached");
+        }
         for (usize i = 0; i < Connections; ++i)
         {
             auto& slot = connections_[i];
@@ -1275,6 +1464,10 @@ private:
     void allocate(ConnectionSlot& slot)
     {
         ++slot.generation;
+        if (slot.core->local().address.loopback())
+        {
+            ++local_count_;
+        }
         slot.sequence = 1;
         slot.references = 1;
         slot.used = true;
@@ -1378,7 +1571,7 @@ private:
         // still owns its exact generation. Only cancellation retires that hold.
         if (slot.accept_operation)
         {
-            static_cast<void>(slot.core.abort());
+            static_cast<void>(slot.core->abort());
             slot.references = 0;
             slot.parent = false;
             slot.queue_order = 0;
@@ -1387,7 +1580,12 @@ private:
             slot.abort_pending = false;
             return;
         }
-        static_cast<void>(slot.core.abort());
+        static_cast<void>(slot.core->abort());
+        if (slot.core->local().address.loopback())
+        {
+            --local_count_;
+        }
+        release_core(slot);
         slot.used = false;
         slot.references = 0;
         slot.parent = false;
@@ -1409,6 +1607,20 @@ private:
             {
                 continue;
             }
+            // A queued local child has no application to finish the close.
+            // Its client must see the reset even if it never sends again.
+            if (child.core->local().address.loopback())
+            {
+                if (auto* client = tuple(child.core->peer(), child.core->local()); client && client != &child)
+                {
+                    const auto state = client->core->snapshot().state;
+                    if (client->core->abort(state == State::syn_sent ? Failure::refused : Failure::reset))
+                    {
+                        bump(*client);
+                        settle(static_cast<usize>(client - connections_.data()), now);
+                    }
+                }
+            }
             child.parent = false;
             child.queue_order = 0;
             child.closing = true;
@@ -1425,7 +1637,7 @@ private:
         {
             return;
         }
-        auto snapshot = slot.core.snapshot();
+        auto snapshot = slot.core->snapshot();
         if (slot.parent)
         {
             auto& owner = listeners_[slot.parent_slot];
@@ -1450,9 +1662,9 @@ private:
         }
         if (slot.abort_pending)
         {
-            static_cast<void>(slot.core.abort());
+            static_cast<void>(slot.core->abort());
             slot.abort_pending = false;
-            snapshot = slot.core.snapshot();
+            snapshot = slot.core->snapshot();
         }
         if (!slot.closing)
         {
@@ -1465,26 +1677,43 @@ private:
             reclaim(slot);
             return;
         }
+        // Local delivery holds no delayed packets. Keep TIME_WAIT until
+        // the other end has taken the last ACK, including crossed FINs.
+        if (snapshot.state == State::time_wait && slot.core->local().address.loopback())
+        {
+            auto* peer = tuple(slot.core->peer(), slot.core->local());
+            if (!peer || peer->core->snapshot().state == State::closed
+                || peer->core->snapshot().state == State::time_wait)
+            {
+                reclaim(slot);
+                return;
+            }
+        }
         if (!snapshot.write_shutdown && (snapshot.state == State::established || snapshot.state == State::close_wait))
         {
-            static_cast<void>(slot.core.shutdown_write());
+            static_cast<void>(slot.core->shutdown_write());
         }
         // Discard application-unowned receive bytes to avoid flow-control
         // deadlock while the peer completes its orderly close.
-        if (slot.core.snapshot().receive_buffered)
+        if (slot.core->snapshot().receive_buffered)
         {
-            static_cast<void>(slot.core.read(discarded_));
+            static_cast<void>(slot.core->read(discarded_));
         }
     }
 
     const u64 identity_{};
     const EndpointLimits limits_{};
+    std::array<Core, Inline> inline_cores_{};
+    void* storage_{};
+    Result<void*> (*acquire_)(void*, memory::ChargeAccount&){};
+    Status (*release_)(void*, Core*, memory::ChargeAccount&){};
+    memory::ChargeAccount charge_{Connections * 4096};
     std::array<ConnectionSlot, Connections> connections_{};
     std::array<ListenerSlot, Listeners> listeners_{};
     // Executor-owned scratch scales with configured storage, never call stack.
     std::array<std::byte, ReceiveBytes> discarded_{};
     u64 now_{}, transmit_serial_{}, accept_serial_{}, accept_operation_serial_{};
-    usize round_robin_{};
+    usize round_robin_{}, local_count_{};
     TransmitTicket ticket_{};
     bool pending_{}, retired_{}, callback_{};
 };

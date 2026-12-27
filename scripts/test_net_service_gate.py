@@ -3,7 +3,8 @@
 
 Host threads stand in for CPUs on the real locks (OK_HOSTED_LOCK_MODEL) with the lock-order checks
 (OK_LOCK_DEBUG): two senders offer datagrams as Kernel::transmit_datagram does and a third CPU polls as
-Kernel::poll_network does. Model coverage only: no NIC, driver, AP, IPI or guest executes.
+Kernel::poll_network does. Eight threads exchange loopback data and close four TCP pairs.
+Model coverage only: no NIC, driver, AP, IPI or guest executes.
 """
 import argparse
 import os

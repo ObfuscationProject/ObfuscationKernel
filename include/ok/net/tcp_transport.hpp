@@ -35,6 +35,12 @@ struct Endpoint
     IpAddress address{};
     u16 port{};
     bool operator==(const Endpoint&) const = default;
+
+    [[nodiscard]] bool overlaps(Endpoint other) const
+    {
+        return port == other.port && address.family == other.address.family
+               && (address == other.address || address.unspecified() || other.address.unspecified());
+    }
 };
 enum class State : u8
 {
@@ -144,7 +150,7 @@ public:
             rto_,
             rtx_.retries,
             rtx_.active,
-            eof_,
+            eof_ || read_shutdown_,
             write_shutdown_,
             plan_.active,
             listener_armed_,
@@ -256,13 +262,13 @@ public:
         return Status::success();
     }
 
-    Status abort()
+    Status abort(Failure reason = Failure::aborted)
     {
         if (plan_.active)
         {
             return Status::busy("complete prepared TCP packet before abort");
         }
-        terminate(Failure::aborted);
+        terminate(reason);
         return Status::success();
     }
 
@@ -318,7 +324,8 @@ public:
         }
         if (!rx_size_)
         {
-            return eof_ ? Result<usize>{usize{0}} : Result<usize>{Status::would_block("TCP receive buffer is empty")};
+            return (eof_ || read_shutdown_) ? Result<usize>{usize{0}}
+                                            : Result<usize>{Status::would_block("TCP receive buffer is empty")};
         }
         const usize count = min(output.size(), rx_size_);
         for (usize i = 0; i < count; ++i)
@@ -348,7 +355,8 @@ public:
         }
         if (!rx_size_)
         {
-            return eof_ ? Result<usize>{usize{0}} : Result<usize>{Status::would_block("TCP receive buffer is empty")};
+            return (eof_ || read_shutdown_) ? Result<usize>{usize{0}}
+                                            : Result<usize>{Status::would_block("TCP receive buffer is empty")};
         }
         const usize count = min(output.size(), rx_size_);
         for (usize i = 0; i < count; ++i)
@@ -362,6 +370,16 @@ public:
             pending_ack_ = true;
         }
         return count;
+    }
+
+    Status shutdown_read()
+    {
+        if (plan_.active)
+        {
+            return Status::busy("complete prepared TCP packet before shutdown");
+        }
+        read_shutdown_ = true;
+        return {};
     }
 
     Status shutdown_write()
@@ -1528,6 +1546,7 @@ private:
 
     void reset_fields()
     {
+        read_shutdown_ = false;
         state_ = State::closed;
         failure_ = Failure::none;
         peer_ = {};
@@ -1570,6 +1589,7 @@ private:
     u64 rto_{1000}, srtt8_{}, variance4_{}, last_now_{}, next_token_{}, time_wait_deadline_{}, fin_wait_deadline_{},
         challenge_deadline_{};
     u64 persist_deadline_{}, rtt_sent_at_{};
+    bool read_shutdown_{};
     bool passive_{}, pending_syn_{}, pending_ack_{}, reset_pending_{}, eof_{}, write_shutdown_{}, rtt_known_{},
         syn_retried_{}, challenge_seen_{}, listener_armed_{};
     bool rtt_timing_{}, recovery_{}, retransmit_head_{}, fin_acknowledged_{};

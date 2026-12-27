@@ -291,6 +291,7 @@ void provider_mapping_and_lifetime()
     CHECK(!native::page_pool.owns(address) && !native::page_pool.handle(address));
     CHECK(!native::page_pool.pin(address) && !native::page_pool.release(address));
     native::Pages pages;
+    CHECK(pages.bind(native::page_pool));
     CHECK(pages.push_back({hw::user_begin, address, hw::page_read}));
     const auto calls = mock::create_space_calls;
     auto denied = native::create_page_space(pages);
@@ -300,11 +301,14 @@ void provider_mapping_and_lifetime()
     CHECK(!denied && denied.status().code() == StatusCode::fault && mock::create_space_calls == calls);
     auto user = native::page_pool.allocate();
     CHECK(user);
-    pages.clear();
-    CHECK(pages.push_back({hw::user_begin, user.value(), hw::page_read}));
+    CHECK(pages.clear());
+    CHECK(pages.reserve(native::page_pool, 1, true));
+    const auto frame = native::page_pool.handle(user.value());
+    CHECK(frame && pages.push_back({hw::user_begin, user.value(), hw::page_read}, frame.value()));
     auto admitted = native::create_page_space(pages);
     CHECK(admitted && mock::create_space_calls == calls + 1 && mock::mapped_pages == 1);
     CHECK(hw::destroy_space(admitted.value()));
+    CHECK(pages.clear());
     CHECK(native::page_pool.release(user.value()));
     CHECK(native::page_pool.release_kernel_page(lease.value()));
     CHECK(!native::page_pool.release_kernel_page(lease.value()));
@@ -386,6 +390,7 @@ ObjectHandle wait(Kernel& kernel, const Owner& owner, usize thread_index)
     CHECK(native::begin_poll(kernel, owner.pid, request, complete) == 0 && !complete);
     auto* thread = kernel.scheduler().find_thread(owner.pid, owner.tids[thread_index]);
     CHECK(thread && thread->state == sched::ProcessState::blocked);
+    thread->syscall_pending = true;
     CHECK(thread->wait_registration.active());
     for (const auto& entry : native::poll_waits)
     {
@@ -436,7 +441,7 @@ void pressure_and_cleanup(Kernel& kernel)
     CHECK(native::poll_objects.accounting().backing_pages == native::poll_object_pages);
     CHECK(
         native::page_pool.object_count() == native::poll_object_pages
-        && native::page_pool.free_count() == native::futex_object_pages + native::pipe_read_object_pages
+        && native::page_pool.free_count() == native::kernel_reserve_pages - native::poll_object_pages
     );
     CHECK(native::page_pool.user_count() == quota && !native::page_pool.allocate());
 
@@ -494,7 +499,12 @@ void pressure_and_cleanup(Kernel& kernel)
     const auto ready_outputs = mock::outputs;
     CHECK(kernel.scheduler().close_descriptor(kernel.scheduler().find(owners[1].pid)->resources(), owners[1].write_fd));
     native::started = true;
-    CHECK(native::step(kernel));
+    native::runtime_kernel = &kernel;
+    // Each resumed owner publishes its own result on dispatch.
+    for (usize i = 0; i < 64 && mock::outputs < ready_outputs + 8; ++i)
+    {
+        CHECK(native::step(kernel));
+    }
     CHECK(mock::outputs == ready_outputs + 8);
     CHECK(native::poll_objects.accounting().live_objects == 49);
     CHECK(kernel.scheduler().open_description(owners[1].read_description)->references == 1);
@@ -528,6 +538,7 @@ void pressure_and_cleanup(Kernel& kernel)
             [&] { return kernel.scheduler().replace_image(owners[3].pid, exec_owner->leader().context, memory); }
         )
     );
+    native::cancel_poll(kernel, owners[3].pid); // As loader.cpp does after commit.
     CHECK(native::step(kernel));
     CHECK(mock::outputs == exec_outputs);
     CHECK(native::poll_objects.accounting().live_objects == 33);

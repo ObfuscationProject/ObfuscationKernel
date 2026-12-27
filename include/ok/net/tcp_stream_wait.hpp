@@ -431,7 +431,7 @@ private:
         }
     }
 
-    sched::WaitQueue<capacity>& queue(tcp::Handle handle)
+    sched::WaitQueue<2>& queue(tcp::Handle handle)
     {
         const usize index =
             handle.kind == tcp::HandleKind::connection ? handle.slot : Table::connection_slots + handle.slot;
@@ -509,7 +509,7 @@ private:
     sched::SchedulerState& scheduler_;
     NativeTcpStreamService& service_;
     std::array<Record, capacity> waits_{};
-    std::array<sched::WaitQueue<capacity>, queue_count> queues_{};
+    std::array<sched::WaitQueue<2>, queue_count> queues_{};
     TcpWaitStats stats_{};
     Status status_{};
     bool bound_{true};

@@ -55,7 +55,7 @@ public:
         {
             return slot.status();
         }
-        auto stream = service_.open(family);
+        auto stream = service_.open(family, process->credentials().euid);
         if (!stream)
         {
             scheduler_.cancel_descriptor_slot(process->resources(), slot.value());

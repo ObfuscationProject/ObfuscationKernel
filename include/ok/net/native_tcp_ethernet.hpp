@@ -111,6 +111,10 @@ public:
         {
             return timed;
         }
+        if (auto status = tcp.endpoints().loopback(now, iss); !status)
+        {
+            return status;
+        }
         if (auto timed = nic->tick(now); !timed)
         {
             return retire(tcp, waits, timed);
@@ -154,6 +158,13 @@ public:
                 continue;
             }
             if (packet.family != Delivery::ipv4 && packet.family != Delivery::ipv6)
+            {
+                add(dropped_);
+                continue;
+            }
+            // The local route has no Ethernet peer.
+            if (packet.family == Delivery::ipv4
+                && (wire::byte(packet.packet, 12) == 127 || wire::byte(packet.packet, 16) == 127))
             {
                 add(dropped_);
                 continue;
@@ -267,7 +278,7 @@ public:
         }
         for (usize i = 0; i < budget && credit_; ++i)
         {
-            auto prepared = tcp.endpoints().prepare(std::span{outgoing_}.subspan(14), now);
+            auto prepared = tcp.endpoints().prepare(std::span{outgoing_}.subspan(14), now, false);
             if (!prepared)
             {
                 return retire(tcp, waits, prepared.status());
@@ -341,6 +352,10 @@ private:
             return false;
         }
         const auto& q = quote.value();
+        if (IpAddress{q.source}.loopback() || IpAddress{q.destination}.loopback())
+        {
+            return false;
+        }
         if (q.protocol == wire::protocol_tcp)
         {
             auto taken =
