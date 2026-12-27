@@ -1,5 +1,6 @@
 // Native runtime service state, its reports, thread retirement, result encoding,
 // process completion and shutdown. The units are mapped in src/user/README.md.
+#include "ok/display/seat.hpp"
 #include "runtime/private.hpp"
 
 namespace ok::user::native
@@ -498,15 +499,7 @@ Status shutdown_runtime_owner(Kernel& kernel)
     {
         return Status::not_initialized("native shutdown has no original runtime owner");
     }
-    if (!shutdown_failure)
-    {
-        return shutdown_failure;
-    }
-    if (!runtime_failure)
-    {
-        return runtime_failure;
-    }
-    return {};
+    return shutdown_failure ? runtime_failure.snapshot() : shutdown_failure;
 }
 
 Status original_init_state(Kernel& kernel)
@@ -602,6 +595,10 @@ Result<ShutdownOwner> shutdown_owner(Kernel& kernel)
 
 Result<ShutdownCaller> shutdown_caller(Kernel& kernel)
 {
+    if (!smp::require_bkl("shutdown_caller"))
+    {
+        return Status::denied("power validation requires the kernel lock");
+    }
     if (auto status = shutdown_runtime_owner(kernel); !status)
     {
         return status;
@@ -610,15 +607,18 @@ Result<ShutdownCaller> shutdown_caller(Kernel& kernel)
     {
         return Status::busy("native shutdown caller admission is closed");
     }
+    const auto* thread = kernel.scheduler().current_thread();
+    const auto* process = kernel.scheduler().find(kernel.scheduler().current_pid());
+    if (!process || !thread || process->pid() != original_shutdown_owner.process
+        || thread != kernel.scheduler().find_thread(process->pid(), original_shutdown_owner.leader))
+    {
+        return Status::denied("shutdown caller is not the original init leader");
+    }
     if (auto status = original_init_state(kernel); !status)
     {
         return status;
     }
-    const auto* thread = kernel.scheduler().current_thread();
-    const auto* process = kernel.scheduler().find(kernel.scheduler().current_pid());
-    if (!process || !thread || process->pid() != original_shutdown_owner.process
-        || thread != kernel.scheduler().find_thread(process->pid(), original_shutdown_owner.leader)
-        || thread->state != sched::ProcessState::running || process->state() != sched::ProcessState::running)
+    if (thread->state != sched::ProcessState::running || process->state() != sched::ProcessState::running)
     {
         return Status::denied("shutdown caller is not the canonical running original init leader");
     }
@@ -654,7 +654,26 @@ Status shutdown_preflight(Kernel& kernel, ShutdownOwner owner)
     {
         return Status::busy("native shutdown reservation has an active entry");
     }
-    // Service children remain admissible until the OS has quiesced them.
+    return {};
+}
+
+Status shutdown_check_commit(Kernel& kernel, ShutdownOwner owner)
+{
+    if (auto status = shutdown_preflight(kernel, owner); !status)
+    {
+        return status;
+    }
+    if (auto status = shutdown_quiesced_groups(kernel, owner); !status)
+    {
+        return status;
+    }
+    // Releasing a lease during native retirement could restart scanout DMA.
+    if (display::seat().holder())
+    {
+        return Status::busy("native shutdown requires release of the display seat");
+    }
+    // Only the single init leader remains. A live service could be changing
+    // its backend frame or wait records without the kernel lock.
     const auto report = shutdown_report(kernel);
     if (!report.failure)
     {
@@ -673,19 +692,6 @@ Status shutdown_preflight(Kernel& kernel, ShutdownOwner owner)
     {
         return Status::busy("native shutdown has borrowed or deferred origin retirement");
     }
-    return {};
-}
-
-Status shutdown_check_commit(Kernel& kernel, ShutdownOwner owner)
-{
-    if (auto status = shutdown_preflight(kernel, owner); !status)
-    {
-        return status;
-    }
-    if (auto status = shutdown_quiesced_groups(kernel, owner); !status)
-    {
-        return status;
-    }
     if (auto status = kernel.scheduler().shutdown_console_status(); !status)
     {
         return status;
@@ -700,6 +706,10 @@ Status shutdown_check_commit(Kernel& kernel, ShutdownOwner owner)
 
 Status shutdown_outer_boundary(Kernel& kernel)
 {
+    if (smp::current_cpu() != 0)
+    {
+        return Status::denied("only the boot CPU advances shutdown");
+    }
     if (auto status = shutdown_runtime_owner(kernel); !status)
     {
         return status;
@@ -710,11 +720,13 @@ Status shutdown_outer_boundary(Kernel& kernel)
         return status;
     }
 #endif
-    // Steps run without the kernel lock: other CPUs leave theirs, and their
-    // CPU slots, before anything is retired (spec 1.4).
+    // The BKL alone cannot exclude unlocked steps (spec 1.4).
     if (native_shutdown_pending() || shutdown_admission_closed)
     {
-        wait_other_steps(kernel);
+        if (auto status = wait_other_steps(kernel); !status)
+        {
+            return status;
+        }
     }
     if (any_step_active() || entry_stacks.accounting().active_slots)
     {
@@ -1053,7 +1065,7 @@ Status shutdown_verify_drained(Kernel& kernel)
 
 Status runtime_status()
 {
-    return shutdown_failure ? runtime_failure : shutdown_failure;
+    return shutdown_failure ? runtime_failure.snapshot() : shutdown_failure;
 }
 
 Status terminate_native_process(Kernel& kernel, u64 pid, u8 signal)

@@ -27,8 +27,7 @@ enum class WaitCompletion : u8
 };
 
 // What made a wait ready: another thread's state change, a deadline, a device
-// event the kernel served after its interrupt, or one it found by polling a
-// source that has no bound interrupt line.
+// event served after a post, or progress found by polling.
 enum class WakeSource : u8
 {
     thread,

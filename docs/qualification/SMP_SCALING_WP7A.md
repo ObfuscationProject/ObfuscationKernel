@@ -80,8 +80,8 @@ every OS object is rebuilt against this SDK.
   interruptions, the housekeeping UDP prunes and scans, process exit and exec
   teardown of socket state, a last release of a socket description, socket
   readiness and poll channels, and `Kernel::poll_network` enter it
-  (re-entrant per CPU: `ServiceScope`). `runtime_failure.bkl_sink()` becomes
-  `net_sink()`, checked against the gate. The transmit backlog stays under
+  (re-entrant per CPU: `ServiceScope`). Operation-local failure sinks publish under
+  `runtime_status_lock` after the final description release. The transmit backlog stays under
   `net_stack`, taken inside the gate (`TransmitBacklog::offer` is the one
   try-transmit both the kernel and the model run).
 - **Bottom halves and the poller**: `drain_platform_irqs` drops

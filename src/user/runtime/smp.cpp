@@ -80,6 +80,9 @@ struct RuntimeQuiesceHost
 
 static_assert(sched::QuiesceHost<RuntimeQuiesceHost>);
 
+// The shutdown coordinator owns the successful scan. Admission never reopens.
+smp::CpuId steps_drained_by{sched::no_cpu};
+
 void kick(u32 cpus)
 {
     const auto self = smp::current_cpu();
@@ -116,6 +119,12 @@ Status require_cpu_service_stack()
 
 bool any_step_active()
 {
+    // A remote guard published after the scan cannot pass admission.
+    const auto self = smp::current_cpu();
+    if (steps_drained_by == self)
+    {
+        return runtime_step_active[self].load(std::memory_order_acquire);
+    }
     for (const auto& active : runtime_step_active)
     {
         if (active.load(std::memory_order_acquire))
@@ -135,6 +144,9 @@ Result<hw::Trap> enter_unlocked(
     u64
 )
 {
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(backend);
+#endif
     if (!smp::rcu_check(smp::RcuCheck::transition, __func__))
     {
         return Status::denied("user entry inside an RCU reader");
@@ -150,10 +162,22 @@ Result<hw::Trap> enter_unlocked(
     {
         smp::bkl_unlock();
     }
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(account);
+#endif
     runtime_kernel->scheduler().account_user_mode(Entry::begin);
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(space);
+#endif
     smp::begin_user(space.root);
     // Trap handlers can resume earlier. Always close failed entries here.
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(rcu);
+#endif
     const bool entered = smp::rcu_enter(smp::RcuMode::user);
+#ifdef OK_RETURN_POINT
+    OK_RETURN_POINT(enter);
+#endif
     auto trap = entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
     if (entered)
     {
@@ -243,7 +267,7 @@ bool quiesce_for_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest& 
     return result != sched::QuiesceResult::lost;
 }
 
-void wait_other_steps(Kernel& kernel)
+Status wait_other_steps(Kernel& kernel)
 {
     // Since WP6 a step runs without the kernel lock, so the lock no longer
     // keeps other CPUs out of their steps. Once shutdown is pending no step
@@ -254,7 +278,12 @@ void wait_other_steps(Kernel& kernel)
     // before its check (both sequentially consistent): a step either sees
     // the close and leaves, or is seen active here and waited for.
     steps_closed.store(true, std::memory_order_seq_cst);
+    smp::return_work[0].post();
     const auto self = smp::current_cpu();
+    if (steps_drained_by == self)
+    {
+        return {};
+    }
     auto busy = [&]
     {
         for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
@@ -270,7 +299,8 @@ void wait_other_steps(Kernel& kernel)
     };
     if (!busy())
     {
-        return;
+        steps_drained_by = self;
+        return {};
     }
     smp::require_class_wait("shutdown CPU-slot wait under a spin lock");
     RuntimeQuiesceHost host;
@@ -279,8 +309,10 @@ void wait_other_steps(Kernel& kernel)
     {
         host.release_kernel_lock();
     }
-    auto mark = host.now_ns();
+    const auto start = arch::monotonic_nanoseconds();
+    Status result{};
     u32 kicked = 0;
+    usize rounds = 1000000;
     while (busy())
     {
         smp::rcu_checkpoint();
@@ -299,16 +331,23 @@ void wait_other_steps(Kernel& kernel)
             host.serve();
             arch::ArchOperations{}.spin_pause();
         }
-        if (const auto now = host.now_ns(); now - mark >= sched::quiesce_report_ns)
+        const auto now = arch::monotonic_nanoseconds();
+        if (busy() && (!--rounds || !start || !now || now.value() - start.value() >= sched::quiesce_report_ns))
         {
-            smp::count_check(smp::KernelCheck::quiesce_timeouts, "shutdown waited 2 s for a CPU's step");
-            mark = now;
+            smp::count_check(smp::KernelCheck::quiesce_timeouts, "shutdown step wait expired");
+            result = Status::busy("shutdown could not quiesce runtime steps");
+            break;
         }
     }
     if (held)
     {
         host.retake_kernel_lock();
     }
+    if (result)
+    {
+        steps_drained_by = self;
+    }
+    return result;
 }
 
 Status validate_quiesced_leases(std::span<const sched::ThreadControlBlock> threads)
@@ -417,20 +456,21 @@ extern "C" bool ok_smp_cpu_leaving(ok::smp::CpuId cpu)
     return clean;
 }
 
-// A secondary CPU's share of the native runtime: the device bottom halves
-// pending on any CPU (under the kernel lock, which their handlers still need),
+// A secondary CPU's share of the native runtime: pending device bottom halves,
 // then one step, which runs without the lock since WP6 (the smp_unlocked=n
 // arm runs it under the lock). False when it found nothing to run, so the CPU
 // idles until its local timer, an IPI or a device line routed to it.
 extern "C" bool ok_smp_secondary_step(ok::smp::CpuId cpu)
 {
     using namespace ok::user::native;
+    if (ok::native_shutdown_pending())
+    {
+        return false;
+    }
     if (!secondary_admission.load(std::memory_order_acquire))
     {
         // Not serving threads yet: drain a line this CPU took only while the
-        // kernel lock is free (the boot CPU idles), since that idle wait does
-        // not end for top halves taken here; boot still attaches drivers
-        // under the lock.
+        // kernel lock is free. Boot still attaches drivers under the lock.
         if (ok::interrupt::platform_irq_pending() && ok::smp::bkl_try_lock())
         {
             static_cast<void>(ok::interrupt::drain_platform_irqs());
@@ -475,7 +515,7 @@ bool step_from_kernel_loop(Kernel& kernel)
     {
         smp::bkl_unlock();
     }
-    const bool stepped = step(kernel);
+    const bool stepped = run_step(kernel, true);
     if (held)
     {
         interrupt::lock_kernel_serving_interrupts();

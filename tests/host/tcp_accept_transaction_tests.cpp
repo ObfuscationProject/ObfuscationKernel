@@ -164,6 +164,7 @@ struct Fixture
     {
         CHECK(service.endpoints().pools().unaccepted == 1 && service.endpoints().pools().accept_holds == 0);
         CHECK(service.prepared_accepts() == 0 && service.active_streams() == 1);
+        CHECK(!service.endpoints().prepared());
         CHECK(process().resources().prepared_descriptor_operations == 0 && process().fd_table().open_count() == 4);
     }
 };
@@ -280,6 +281,7 @@ void successful_publication_and_lifecycle()
     TcpAcceptCopied<host_profile> adapter{f.operations};
     auto prepared = adapter.prepare(f.pid, f.fd, 4608, 4352, 0, false, true, copy, original);
     CHECK(prepared);
+    CHECK(f.service.endpoints().prepared());
     CHECK(copy.calls == 6 && f.service.prepared_accepts() == 1 && f.service.endpoints().pools().unaccepted == 1);
     CHECK(f.scheduler.open_description(f.id)->references == 3);
     const auto reserved = prepared.value().descriptor();

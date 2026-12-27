@@ -194,6 +194,7 @@ inline bool prepare_stop(sched::SchedulerState& scheduler, sched::ProcessControl
     {
         const Lock::Guard guard(lock);
         stops[process.process_slot()].store(signal, std::memory_order_release);
+        smp::return_work[0].post();
         for (auto* item = owners; item;)
         {
             auto* next = item->next;

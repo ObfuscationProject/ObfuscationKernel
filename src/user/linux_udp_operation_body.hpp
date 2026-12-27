@@ -565,7 +565,8 @@ private:
                 }
             }
             const auto endpoint = backend.service().open(
-                request.domain == static_cast<i32>(C::af_inet6) ? net::Family::ipv6 : net::Family::ipv4
+                request.domain == static_cast<i32>(C::af_inet6) ? net::Family::ipv6 : net::Family::ipv4,
+                process.credentials().euid
             );
             if (!endpoint)
             {

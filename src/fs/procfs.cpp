@@ -135,35 +135,37 @@ private:
     return text;
 }
 
-[[nodiscard]] u64 online_total(u32 online, const std::array<u64, smp::max_cpus>& times)
+ProcSystem::Times combined(const ProcSystem& system)
 {
-    u64 total = 0;
+    ProcSystem::Times sum{};
     for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
-        if (online & (u32{1} << cpu))
+        if (system.online_cpus & (u32{1} << cpu))
         {
-            total += times[cpu];
+            const auto& times = system.times[cpu];
+            sum.user += times.user;
+            sum.system += times.system;
+            sum.idle += times.idle;
         }
     }
-    return total;
+    return sum;
 }
 
 void system_stat(Text& text, const ProcSystem& system)
 {
-    // Procfs reports all CPU residency in the user column.
-    const auto line = [&](u64 busy, u64 idle)
+    const auto line = [&](ProcSystem::Times times)
     {
-        text.put(' ').number(busy / tick_ns).put(" 0 0 ").number(idle / tick_ns);
-        text.put(" 0 0 0 0 0 0\n");
+        text.put(' ').number(times.user / tick_ns).put(" 0 ").number(times.system / tick_ns);
+        text.put(' ').number(times.idle / tick_ns).put(" 0 0 0 0 0 0\n");
     };
     text.put("cpu ");
-    line(online_total(system.online_cpus, system.cpu_busy_ns), online_total(system.online_cpus, system.cpu_idle_ns));
+    line(combined(system));
     for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
         if (system.online_cpus & (u32{1} << cpu))
         {
             text.put("cpu").number(cpu);
-            line(system.cpu_busy_ns[cpu], system.cpu_idle_ns[cpu]);
+            line(system.times[cpu]);
         }
     }
     text.put("ctxt ").number(system.switches).put("\nbtime ").number(system.boot_epoch_seconds);
@@ -653,7 +655,7 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
         case Kind::uptime:
         {
             // Uptime, then the CPUs' idle time together, in seconds.
-            const u64 idle = online_total(system.online_cpus, system.cpu_idle_ns);
+            const auto idle = combined(system).idle;
             const auto seconds = [&](u64 value, char end)
             { text.number(value / 1000000000).put('.').number(value / 10000000 % 100, 2, '0').put(end); };
             seconds(system.uptime_ns, ' ');

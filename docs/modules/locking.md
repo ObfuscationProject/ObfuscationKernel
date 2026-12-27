@@ -63,7 +63,7 @@ has them all.
 | --- | --- | --- | --- | --- |
 | 10 | `big_kernel` | B | 1 | The BKL paths listed below |
 | 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
-| 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
+| 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller, delayed NIC IRQ binding and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
 | 16 | `ofd_position` | B | per description | Offset and append mode during one file slice or seek |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | Chunks within a file write slice across open descriptions |
@@ -73,8 +73,8 @@ has them all.
 | 21 | `shm_gate` | B (gate) | 1 | Named mapping owners, mapping publication, fork, teardown and truncate invalidation |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
 | 30 | `files` | A | per process | Descriptor table, reservations, cwd, umask |
-| 32 | `ofd_table` | A | 1 | Description allocation and references, per-UID pipe capacity, POSIX record locks and their wait graph, AF_UNIX endpoints, rights records and their garbage collection marks; the desktop objects (epoll registrations, eventfd counters, timerfd timers, signalfd masks, flock locks, `desktop-abi.md`), whose parking calls register their wait (task, wait_hash) inside the hold; a timerfd reader arms its wait deadline (deadline) after the hold |
-| 34 | `pipe` | A | per pipe | Ring, sender ranges, shutdown, reader and writer counts, revision and on-demand pages (inner lock `page_pool`) |
+| 32 | `ofd_table` | A | 1 | Description allocation and references, per-UID pipe capacity, POSIX record locks and their wait graph, AF_UNIX endpoints, rights records and their garbage collection marks (shutdown checks live endpoints and reservations under one hold); the desktop objects (epoll registrations, eventfd counters, timerfd timers, signalfd masks, flock locks, `desktop-abi.md`), whose parking calls register their wait (task, wait_hash) inside the hold; a timerfd reader arms its wait deadline (deadline) after the hold |
+| 34 | `pipe` | A | per pipe | Ring, sender ranges, shutdown, reader and writer counts, prefix revision and on-demand pages (inner lock `page_pool`) |
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
 | 39 | `ram_topology` | A | per VFS | RAM entry changes, parent links, hard link pool, index construction and locked lookup fallback |
@@ -86,7 +86,7 @@ has them all.
 | 45 | `module_files` | A, leaf | 1 | Native modules' character regions, device nodes and module files: slots, generations, reference counts (`module-files.md`) |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
 | 47 | `file_io::lock` | A | 1 | Sleeping position and writer owners, wait registration and removal |
-| 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
+| 48 | `device` | A | per driver | Driver rings and UART FIFO access, the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Kernel and module [RCU](rcu.md) membership, grace periods and callback lists |
 | 50 | `wait_hash` | A | 64 buckets and one lock per entry stack slot | Pipe continuation publication (separate from the buckets), wait channel links and wake cutoffs. The per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
 | 51 | `module_workqueue` | A (word lock) | per work queue | A module work queue's items, running slots and workers |
@@ -108,14 +108,15 @@ has them all.
 | 71 | `module_pages` | A | 1 | Native modules' page-run reference counts (`module-services.md`) |
 | 72 | `slab` | A | 1 | Slab allocator |
 | 74 | `frame` | A | 1 | Frame bitmap, counts, generation |
-| 80 | `irq_router` | A | 1 | Platform interrupt router; the lowest rank a top half takes |
+| 80 | `irq_router` | A | 3 | Separate locks for routing, timer histograms and seat posts, the lowest rank a top half takes |
 | 82 | `realtime_clock` | A | 1 | Realtime anchors |
 | 84 | `monotonic_clock` | A | 1 | Clock initialization; every sample on the UP profiles |
 | 86 | `affinity_report` | A, leaf | 1 | The scheduler's broken-affinity ring (WP7b) |
 | 88 | `hotplug_request` | A, leaf | 1 | The CPU hotplug request records |
 | 90 | `console` | A | 1 | The runtime's console writer |
-| 92 | `runtime_status` | A, leaf | 1 | The runtime's first failure |
+| 92 | `runtime_status` | A, leaf | 1 | Runtime failure snapshots and publication, including network release errors; whether the runtime failed is an atomic flag |
 | 94 | `driver_abi` | A, leaf | 1 | Driver ABI wait queue and slab internals |
+| 96 | `pci_config` | A, leaf | 1 | The PCI configuration address and data registers, taken with interrupts masked (`ok/arch/pci_config.hpp`) |
 
 Two deviations from the specification's table are in force. The signal state
 is under one global class B gate (`signal`, 12) instead of each process's
@@ -132,7 +133,8 @@ When a signal interrupts a wait, the owner keeps the signal gate from
 the interruption decision through handler delivery. Before committing an
 interruption the owner checks queue order again under that gate. A preceding
 default stop preserves the sleep or poll, its original timeout and the probe
-that continue will requeue. A sibling performing
+that continue will requeue. This protection starts when the stop is decided,
+even while a sibling still holds a file claim. A sibling performing
 `rt_sigtimedwait` cannot take the shared occurrence after the owner commits
 `EINTR`. The gate is released before user entry and before resuming a
 still-pending syscall that may poll a module.
@@ -211,6 +213,11 @@ EINTR or restart state finishes retiring its continuation. A path that
 claims first leaves a competing result to the waiter. User copies and
 signal frame publication stay outside the task lock.
 
+**AF_UNIX receive.** Preview and commit take `files`, `ofd_table` and
+`pipe` in order, dropping all three for copyout. The pipe revision advances
+on consumption or removal of a queued rights record. Tail writes leave the
+prefix intact. Commit still checks the revision and each reserved slot.
+
 **File locks.** A record grant checks the pinned description under `files`
 and holds it through the `ofd_table` update. The runtime keeps the pin
 across waits. When a relative lock parks on a range, free and locked
@@ -267,6 +274,9 @@ recovery can therefore take `mm` (22) and must release it before the
 next provider operation (18). A copy fault ends the request and releases
 the gate with only the completed prefix written.
 
+The extension shutdown preflight reads link ownership under `net_service`
+so a concurrent first link activation cannot change it during the callback.
+
 Interface configuration (net-config's `EthernetInterface::set_ipv4`,
 `clear_ipv4`, `add_route4`, `remove_route4` and `set_up`, reached through
 the Linux interface and routing ioctls on a socket) is network service state.
@@ -295,14 +305,18 @@ writes window entries and invalidates TLBs outside it, and a shootdown's
 wait for other CPUs holds no lock.
 
 **Blocking contexts (GPU plan K1 rows 8 to 11).** The objects a module
-embeds (wait queues, completions, mutexes, work queues) carry a word lock
+embeds (wait queues, completions, mutexes) carry a word lock
 that `WordLock<rank>` takes with an atomic exchange and records under its
 rank in lock-debug builds, so their layout does not depend on the build.
-A wake takes `module_wait` (53) and inside it `module_tasks` (55); a work
-queue's `module_workqueue` (51) and the timer list's `module_timers` (57)
-are never held across a wake; timer and RCU callbacks run with no lock held;
-IPIs to the task CPU are sent after every lock is dropped; no lock is held
-across a task switch.
+A wake takes `module_wait` (53) and inside it `module_tasks` (55). One
+`module_workqueue` word lock (51) covers the items, runs and cancels of every
+work queue, because an item can go from one queue to another. It is held
+while a new item wakes a worker, and around `module_timers` (57) while
+delayed work is armed, disarmed or handed over by its timer, so an item is
+always with its timer or on a queue. `module_timers` is not held across a
+wake; timer, work and RCU callbacks run with no lock held; no lock is held
+across a task switch. The IPI to the task CPU is sent after `module_tasks` is
+dropped.
 
 **Module files (GPU plan K2).** `ModuleFileTable` (`module-files.md`) takes
 `module_files` (45) alone, a `RankedSpinLock` on every profile (its layout
@@ -377,6 +391,12 @@ under `identity_lock_` before releasing the gate. `durable_report()` takes
 only that leaf lock and returns the last published snapshot. A diagnostic
 can read it during a device wait without entering the gate.
 
+**Seat wake.** The BKL holder publishes leased input device pointers.
+A bottom half on its own line can report newly staged records for one
+of those devices. It exchanges the pending flag and sends CPU 0 a device
+IPI without touching the seat or taking the BKL. CPU 0 consumes the mark by exchange before
+polling the devices under the BKL. A rescue input poll cannot clear it.
+
 **Unranked.** These are outside the order and the lock-debug record:
 
 - The try-only tokens `hotplug_turn` and `housekeeping` (an atomic flag and an
@@ -399,8 +419,10 @@ So does every syscall whose `bkl_required` row is `unlocked`
 1. **Boot and CPU configuration.** Boot until `secondary_admission` is set,
    `configure_cpus` and `start_secondary_cpus`.
 2. **Modules and extensions.** Module load and unload, driver attach,
-   `bind_platform_irq`, and rebinding of the UDP, TCP and shared-memory
-   services. The native module loader (`NativeModuleLoader`: load, load by
+   and rebinding of the UDP, TCP and shared-memory services.
+   Delayed NIC IRQ binding takes `net_service`. Delayed block and RNG
+   binding take the device's `block_request` gate.
+   The native module loader (`NativeModuleLoader`: load, load by
    VFS path, unload, device publication, acquisition and release) checks it
    at every entry (`check_bkl("module.*")`); its code publication reaches
    the CPUs that run without the lock through the code generation
@@ -408,8 +430,21 @@ So does every syscall whose `bkl_required` row is `unlocked`
 3. **Mount topology.** Mount, detach, archive import and read-only file
    creation, which also take `vfs_namespace` exclusive.
 4. **Power and shutdown.** Shutdown admission, the native shutdown coordinator
-   and reboot or poweroff. The shutdown boundary closes the steps and waits,
-   with the BKL released, until every other CPU's slot is empty.
+   and reboot or poweroff. PID 1 validates PREPARE and COMMIT under the
+   BKL on its current CPU. PREPARE checks the caller and producer capabilities
+   while other CPUs can still issue requests under their own gates.
+   COMMIT checks child quiescence before the native ownership report, since
+   a running service updates its backend frame outside the BKL.
+   Finish validation and queue the ticket under the BKL before taking
+   `net_service` (13). The report may take `signal` (12), and signal
+   teardown can enter the network gate. Never take them in reverse order.
+   COMMIT then holds `net_service` across the release store of the one-way
+   pending flag and the TX drain. The poller tests it inside the same gate.
+   Unlocked steps read it with acquire ordering before dispatch or secondary IRQ
+   draining. CPU 0 closes steps and waits for empty slots, then stops the
+   secondaries through hotplug. Both waits drop the BKL. Park acknowledges
+   completion of any bottom half that passed the flag check. Only then
+   does CPU 0 close local IRQ drains and device waits before producer reset.
 5. **CPU 0 rescue and the kernel GUI.** `Kernel::tick` (once native userland
    started it dispatches only `kernel_thread` records), the debug shell, the
    task manager, and GUI key events before native userland starts.
@@ -475,7 +510,9 @@ just before it admits secondary CPUs (`arm_bkl_checks`):
   above, the syscall origin and VFS stat continuation tables, and
   `syscall::Table::dispatch`.
 - `require_bkl(site)` is the same check in every build. `bind_platform_irq`
-  calls it.
+  returns denied on failure, even inside network service. `bind_device_irq`
+  checks `net_service` for transmit and the binding's own request gate
+  for block or entropy. All paths take `irq_router` to publish the handler.
 - `check_owner_or_bkl(pid, tid, site)` marks a thread's lease-indexed
   records. The CPU that runs the thread may touch them without the lock;
   any other CPU needs it.

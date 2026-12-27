@@ -1,3 +1,4 @@
+#include "../../src/smp/cpu_time.hpp"
 #include "unavailable_realtime.hpp"
 // Actual Linux adapter/common native copy boundary with hosted mappings only.
 #include "native_runtime_units.hpp"
@@ -40,7 +41,10 @@ Status initialize_clock()
 
 Result<u64> monotonic_nanoseconds()
 {
-    return mock::uptime;
+    const auto now = mock::uptime;
+    mock::uptime += mock::delay;
+    mock::delay = 0;
+    return now;
 }
 
 u64 clock_resolution_ns()
@@ -569,15 +573,17 @@ void procfs_idle(Kernel& kernel)
         const std::string_view text{reinterpret_cast<const char*>(read.value().data.data()), read.value().size};
         CHECK(text.starts_with(prefix));
     };
+    auto& cpu = smp::cpu_time[0];
+    cpu.transition(smp::CpuTime::Mode::idle, [] { return u64{0}; });
+    cpu.end_idle_wait();
     mock::uptime = 100'000'000;
-    check("stat", "cpu  5 0 0 5 0 0 0 0 0 0\ncpu0 5 0 0 5 ");
+    check("stat", "cpu  0 0 5 5 0 0 0 0 0 0\ncpu0 0 0 5 5 ");
     check("uptime", "0.10 0.05\n");
     // Collection stalls for 15 ms after reading uptime, with CPU 0 busy.
     mock::uptime += 10'000'000;
     mock::delay = 15'000'000;
-    check("stat", "cpu  7 0 0 5 0 0 0 0 0 0\ncpu0 7 0 0 5 ");
-    check("uptime", "0.11 0.05\n");
-    mock::delay = 0;
+    check("stat", "cpu  0 0 7 5 0 0 0 0 0 0\ncpu0 0 0 7 5 ");
+    check("uptime", "0.12 0.05\n");
     mock::uptime = 3000000042;
     kernel.scheduler().set_accounting_clock(nullptr);
 }
@@ -594,7 +600,7 @@ int main()
     auto made = kernel.scheduler().create_user_process("process-adapter", context);
     CHECK(kernel.posix().activate(0));
     mock::uptime = 50'000'000;
-    kernel.scheduler().set_accounting_clock([]() noexcept { return mock::uptime + mock::delay; });
+    kernel.scheduler().set_accounting_clock([]() noexcept { return mock::uptime; });
     CHECK(made && kernel.posix().activate(made.value()));
     procfs_idle(kernel);
     CHECK(kernel.posix().set_identity(0x12345678, 0x76543210));

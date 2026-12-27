@@ -1,6 +1,7 @@
 // Actual x86_64 runtime dispatch, captured access and canonical POSIX/OFD code.
 // Trap, mappings and link frames are explicit hosted models; no guest/NIC runs.
 #define OK_SYSCALL_ORIGIN_MODEL 1
+#include "hosted_extension.hpp"
 #include "native_udp_receive_model.hpp"
 
 #include <source_location>
@@ -63,7 +64,7 @@ u32 sender{};
 
 // Boot-installed extension models only the actual runtime device boundary.
 // It never replaces enter_owned or changes capture counters/history.
-class LinkExtension final : public KernelExtension
+class LinkExtension final : public HostedExtension
 {
 public:
     Result<net::NativeUdpLink> network_link(Kernel&) override

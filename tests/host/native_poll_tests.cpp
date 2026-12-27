@@ -179,27 +179,101 @@ Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
 }
 } // namespace ok::arch::execution
 
+void vblank_wait(Kernel& kernel, sched::ProcessControlBlock& process)
+{
+    struct Scanout final : display::ScanoutDevice
+    {
+        u32 pixel{};
+
+        display::ScanoutMode mode() const override
+        {
+            return {1, 1, 4, 60000, false};
+        }
+
+        u32* framebuffer() override
+        {
+            return &pixel;
+        }
+
+        Status activate() override
+        {
+            return {};
+        }
+
+        Status flush(u32, u32, u32, u32) override
+        {
+            return {};
+        }
+
+        Status deactivate() override
+        {
+            return {};
+        }
+    };
+
+    static Scanout scanout;
+    const auto index = display::seat().add_scanout(scanout, "model");
+    CHECK(index && index.value() == 1);
+    const auto fd = kernel.posix().open("/dev/display1", OK_O_RDWR);
+    CHECK(fd);
+    const auto wait = [&](u64 sequence, i64 expected, u64 timestamp)
+    {
+        ok_display_vblank request{sizeof(request), 0, sequence, 42};
+        std::memcpy(mock::memory.data(), &request, sizeof(request));
+        bool complete = true;
+        i64 result{};
+        CHECK(
+            native::display_ioctl(
+                kernel,
+                process,
+                {static_cast<uptr>(fd.value()), OK_DISPLAY_IOC_WAIT_VBLANK, hw::user_begin},
+                complete,
+                result
+            )
+        );
+        CHECK(complete && result == expected && !process.leader().wait_registration.active());
+        std::memcpy(&request, mock::memory.data(), sizeof(request));
+        CHECK(request.sequence == sequence && request.timestamp_ns == timestamp);
+    };
+    wait(u64{1} << 63, -OK_EOVERFLOW, 42);
+    wait(1'106'804'644'423, -OK_EOVERFLOW, 42);
+    wait(180, 0, 3'000'000'000);
+    CHECK(kernel.posix().close(fd.value()));
+}
+
 void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
 {
     struct Keyboard final : display::InputDevice
     {
         bool rescue{};
         u64 delay{};
-        bool key{};
+        bool key_ready{};
+        bool incoming{}, via_irq{}, race{};
 
         u32 capabilities() const override
         {
             return 1u << OK_INPUT_TYPE_KEY;
         }
 
-        usize poll(std::span<display::InputRecord> events) override
+        usize poll(std::span<display::InputSample> events) override
         {
             mock::now += delay;
             delay = 0;
-            if (key)
+            if (race)
             {
-                key = false;
-                events[0] = {OK_INPUT_TYPE_KEY, 30, 1};
+                race = false;
+                const smp::ScopedHostedCpu secondary{1};
+                ok_interrupt_top_half(5);
+                CHECK(interrupt::drain_platform_irqs() == 1);
+            }
+            if (key_ready)
+            {
+                key_ready = false;
+                events[0] = {
+                    {OK_INPUT_TYPE_KEY, 30, 1},
+                    via_irq ? display::InputOrigin::interrupt : display::InputOrigin::poll
+                };
+                via_irq = false;
                 return 1;
             }
             if (!rescue)
@@ -207,9 +281,9 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
                 return 0;
             }
             rescue = false;
-            events[0] = {OK_INPUT_TYPE_KEY, display::chord_left_ctrl, 1};
-            events[1] = {OK_INPUT_TYPE_KEY, display::chord_left_alt, 1};
-            events[2] = {OK_INPUT_TYPE_KEY, display::chord_key, 1};
+            events[0] = {{OK_INPUT_TYPE_KEY, display::chord_left_ctrl, 1}, display::InputOrigin::poll};
+            events[1] = {{OK_INPUT_TYPE_KEY, display::chord_left_alt, 1}, display::InputOrigin::poll};
+            events[2] = {{OK_INPUT_TYPE_KEY, display::chord_key, 1}, display::InputOrigin::poll};
             return 3;
         }
     };
@@ -246,9 +320,10 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
 
     static Screen screen;
     CHECK(display::seat().add_scanout(screen, "test"));
-    static Keyboard keyboard;
+    static Keyboard keyboard, other;
     static fs::DeviceFileSystem devfs;
     CHECK(display::seat().add_input(keyboard, "keyboard"));
+    CHECK(display::seat().add_input(other, "other"));
     CHECK(kernel.vfs().mount("/dev", devfs.root()));
     const auto seat = kernel.posix().open("/dev/seat0", OK_O_RDWR);
     const auto input = kernel.posix().open("/dev/input/event0", OK_O_RDONLY);
@@ -286,6 +361,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     };
     CHECK(!service() && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
+    vblank_wait(kernel, process);
     // A repeated acquire that cannot store its answer keeps the lease it had.
     {
         const ok_seat_lease lease{sizeof(ok_seat_lease), OK_SEAT_UAPI_VERSION, 0, 0, 0};
@@ -379,22 +455,237 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
         CHECK(kernel.posix().close(timer) && kernel.posix().close(epoll));
         CHECK(device.destroy_buffer(process.pid(), 0, handle, [](auto) { return Status{}; }));
         CHECK(kernel.posix().close(fd.value()));
+        // A key is waiting at the device when housekeeping finds the poll overdue.
+        ok_pollfd keys{input.value(), OK_POLLIN, 0};
+        std::memcpy(mock::memory.data(), &keys, sizeof(keys));
+        complete = true;
+        CHECK(
+            native::dispatch(kernel, process.pid(), {OK_SYS_POLL, {hw::user_begin, 1, 11}}, complete) == 0 && !complete
+        );
+        keyboard.key_ready = true;
+        mock::now += 12'000'000;
+        {
+            native::StepLock lock;
+            CHECK(!lock.held() && native::display_service_due());
+            CHECK(native::housekeeping(kernel, lock, 0, mock::now));
+        }
+        CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
+        CHECK(kernel.posix().activate(process.pid()));
+        complete = true;
+        CHECK(native::resume_owned_wait(kernel, process, process.leader(), complete) == 1 && complete);
+        std::memcpy(&keys, mock::memory.data(), sizeof(keys));
+        CHECK(keys.revents == OK_POLLIN && sequence() == ++wakes);
+        read_input();
+        CHECK(complete && result == sizeof(ok_input_event));
+
         const auto latest = mock::now;
         mock::now -= 12000000;
-        keyboard.key = true;
+        keyboard.key_ready = true;
         const auto sample = native::display_service(kernel);
         CHECK(sample && sample.value() == mock::now && native::serviced_ns == latest && sequence() == ++wakes);
         std::array<ok_input_event, 1> events{};
         const auto read = device.read_input(process.pid(), 0, mock::now, events);
         CHECK(read && read.value() == 1 && events[0].timestamp_ns == latest);
     }
+    mock::now = native::serviced_ns;
+    CHECK(service() && sequence() == wakes);
+    {
+        const auto epfd = static_cast<i32>(native::desktop_epoll_create(kernel, process.pid(), false));
+        CHECK(
+            epfd >= 0 && native::desktop_epoll_control(kernel, process.pid(), epfd, 1, input.value(), OK_POLLIN, 1) == 0
+        );
+        const ok_pollfd probe{epfd, OK_POLLIN, 0};
+        native::PollRequest request{};
+        request.output = hw::user_begin;
+        request.descriptors = {&probe, 1};
+        request.immediate = true;
+        {
+            smp::FreeSyscallScope free;
+            CHECK(native::begin_poll(kernel, process.pid(), request, complete) == 0);
+            CHECK(smp::take_locked_retry() && !process.leader().wait_registration.active());
+            free.retried();
+        }
+        CHECK(native::begin_poll(kernel, process.pid(), request, complete) == 0 && complete);
+        CHECK(kernel.posix().close(epfd));
+    }
+    CHECK(interrupt::start_platform_irqs());
+    static Keyboard foreign;
+    static interrupt::InputIrq binding(
+        keyboard,
+        +[](interrupt::InputIrq& self)
+        {
+            auto& device = static_cast<Keyboard&>(self.device());
+            if (device.incoming)
+            {
+                device.via_irq = device.key_ready = true;
+                ok_interrupt_top_half(6);
+                CHECK(interrupt::drain_platform_irqs() == 1);
+                // A turn can start after both top halves but before the seat post.
+                const smp::ScopedHostedCpu boot{0};
+                smp::return_work[0].begin();
+            }
+            return interrupt::InputCount{device.incoming ? 1u : 0u};
+        }
+    );
+    static_assert(!std::is_constructible_v<interrupt::InputIrq, Keyboard&, void (*)(interrupt::InputIrq&)>);
+    static interrupt::InputIrq unrelated(foreign, +[](interrupt::InputIrq&) { return interrupt::InputCount{1}; });
+    const auto peer = +[](interrupt::InputIrq&) { return interrupt::InputCount{1}; };
+    static interrupt::InputIrq shared(foreign, peer);
+    const auto nic = +[](void*, interrupt::IrqLine) { interrupt::post_event(interrupt::EventSource::network); };
+    static interrupt::InputArm::Lock queue_lock;
+    static usize used{}, recycled{};
+    const interrupt::InputArm arm{
+        queue_lock,
+        *+[](interrupt::InputIrq&)
+         {
+             CHECK(queue_lock.owned_by_current_cpu());
+             used = 64;
+         },
+        *+[](interrupt::InputIrq&)
+         {
+             CHECK(queue_lock.owned_by_current_cpu() && used == 64);
+             recycled += used;
+             used = 0;
+         }
+    };
+    CHECK(interrupt::bind_input_irq(unrelated, 6, interrupt::IrqTrigger::level, arm));
+    CHECK(interrupt::bind_input_irq(shared, 5, interrupt::IrqTrigger::level, arm));
+    CHECK(interrupt::platform_irq_handlers_within(reinterpret_cast<uptr>(peer), 1) == 1);
+    CHECK(interrupt::bind_input_irq(binding, 5, interrupt::IrqTrigger::level, arm));
+    CHECK(!interrupt::bind_input_irq(binding, 6, interrupt::IrqTrigger::level, arm));
+    CHECK(recycled == 3 * 64 && !used);
+    CHECK(interrupt::bind_platform_irq(7, interrupt::IrqTrigger::level, nic, nullptr));
+    static usize kicks{};
+    smp::detail::online.store(3);
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+    {
+        CHECK(cpu == 0);
+        ++kicks;
+    };
+    const auto deliver = [](interrupt::IrqLine line = 5)
+    {
+        const smp::ScopedHostedCpu secondary{1};
+        ok_interrupt_top_half(line);
+        CHECK(interrupt::drain_platform_irqs() == 1);
+    };
+    read_input();
+    CHECK(!complete && process.leader().wait_registration.active());
+    CHECK(!interrupt::events_posted());
+    deliver(6);
+    CHECK(!kicks && !interrupt::events_posted());
+    deliver(); // A shared line with no records for the keyboard.
+    CHECK(!kicks && !interrupt::events_posted());
+    keyboard.incoming = true;
+    deliver();
+    CHECK(smp::return_work[0].pending());
+    deliver();
+    CHECK(kicks == 1 && interrupt::events_posted());
+    CHECK(smp::cpu_record(0).ipi_pending.exchange(0) & smp::ipi_device);
+    CHECK(service() && sequence() == ++wakes);
+    CHECK(!interrupt::events_posted() && !keyboard.key_ready);
+    CHECK(process.leader().wait_registration.source() == sched::WakeSource::interrupt);
+    CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
+    CHECK(kernel.posix().activate(process.pid()));
+    read_input();
+    CHECK(complete && result == sizeof(ok_input_event));
+    ok_input_event event{};
+    std::memcpy(&event, mock::memory.data(), sizeof(event));
+    CHECK(event.code == 30 && event.timestamp_ns == mock::now);
+    deliver();
+    CHECK(kicks == 2 && interrupt::events_posted());
+    CHECK(service() && sequence() == ++wakes);
+    CHECK(!interrupt::events_posted());
+    // Servicing the seat between NIC completions must not add an IPI.
+    for (usize n = 1; n <= 2; ++n)
+    {
+        deliver(7);
+        CHECK(kicks == 2 + n && interrupt::take_event(interrupt::EventSource::network));
+        CHECK(!interrupt::events_posted());
+        CHECK(service() && sequence() == ++wakes);
+    }
+#if defined(__x86_64__) || defined(__i386__)
+    static usize keys{}, mouse{};
+    static interrupt::Ps2Irqs ps2(
+        foreign,
+        keyboard,
+        +[](interrupt::InputIrq&)
+        {
+            CHECK(interrupt::unbind_ps2_irqs(ps2).code() == StatusCode::busy);
+            CHECK(interrupt::platform_irq_bound(1) && interrupt::platform_irq_bound(12));
+            return interrupt::InputCount{keys, mouse};
+        }
+    );
+    CHECK(interrupt::bind_platform_irq(12, interrupt::IrqTrigger::level, nic, nullptr));
+    CHECK(!interrupt::bind_ps2_irqs(ps2) && !interrupt::platform_irq_bound(1));
+    CHECK(interrupt::unbind_platform_irq(12, nic, nullptr));
+    CHECK(interrupt::bind_ps2_irqs(ps2));
+    deliver(1);
+    keys = 1;
+    deliver(12);
+    CHECK(!interrupt::events_posted() && kicks == 4);
+    mouse = 1;
+    deliver(1);
+    deliver(12);
+    CHECK(interrupt::events_posted() && kicks == 5);
+    CHECK(service() && sequence() == ++wakes);
+    CHECK(interrupt::unbind_ps2_irqs(ps2));
+#endif
+    read_input();
+    CHECK(complete && result == sizeof(ok_input_event));
+    read_input();
+    CHECK(!complete);
+    interrupt::drive_events(interrupt::EventSource::input);
+    interrupt::InputIrq second(
+        other,
+        +[](interrupt::InputIrq&)
+        {
+            other.via_irq = other.key_ready = true;
+            return interrupt::InputCount{1};
+        }
+    );
+    CHECK(interrupt::bind_input_irq(second, 8, interrupt::IrqTrigger::level, arm));
+    deliver(8);
+    keyboard.key_ready = true;
+    CHECK(service() && sequence() == ++wakes);
+    CHECK(process.leader().wait_registration.source() == sched::WakeSource::poll);
+    CHECK(kernel.posix().activate(process.pid()));
+    CHECK(interrupt::unbind_input_irq(second));
+    read_input();
+    CHECK(complete);
+    read_input();
+    CHECK(!complete);
+    // The IRQ arrives inside poll(), after the pass cleared its marks.
+    keyboard.race = true;
+    CHECK(service() && sequence() == ++wakes);
+    CHECK(process.leader().wait_registration.source() == sched::WakeSource::interrupt);
+    CHECK(kernel.posix().activate(process.pid()));
+    read_input();
+    CHECK(complete);
+    read_input();
+    CHECK(!complete);
+    keyboard.key_ready = true;
+    CHECK(service() && sequence() == ++wakes);
+    CHECK(process.leader().wait_registration.source() == sched::WakeSource::poll);
+    CHECK(kernel.posix().activate(process.pid()));
+    const auto before_release = kicks;
     control(OK_SEAT_IOC_RELEASE);
+    deliver();
+    CHECK(kicks == before_release && !interrupt::events_posted());
+    smp::detail::ipi_sender = nullptr;
+    smp::detail::online.store(1);
+    smp::cpu_record(0).ipi_pending.store(0);
+    CHECK(interrupt::unbind_input_irq(binding));
+    CHECK(interrupt::unbind_input_irq(shared));
+    CHECK(!interrupt::platform_irq_handlers_within(reinterpret_cast<uptr>(peer), 1));
+    CHECK(interrupt::unbind_input_irq(unrelated));
+    CHECK(interrupt::unbind_platform_irq(7, nic, nullptr));
     CHECK(!service() && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);
     read_input();
     CHECK(!complete && process.leader().wait_registration.active());
     CHECK(native::retire_display_owner(process.pid()));
     CHECK(!service() && sequence() == ++wakes);
+    CHECK(process.leader().wait_registration.source() == sched::WakeSource::thread);
     CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
     CHECK(kernel.posix().activate(process.pid()));
     CHECK(!service() && sequence() == wakes);
@@ -596,8 +887,9 @@ void child_events(Kernel& kernel)
     CHECK(pipe);
     fds[2] = {pipe.value()[0], OK_POLLIN, 0};
     sched::idle_window.begin();
+    smp::return_work[0].begin();
     poll(200, 0, true);
-    CHECK(!sched::idle_window.valid());
+    CHECK(!sched::idle_window.valid() && smp::return_work[0].pending());
     sched::idle_window.end();
     const auto deadline = mock::now + 200'000'000;
     CHECK(scheduler.earliest_deadline() == deadline);

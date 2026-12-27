@@ -4,6 +4,7 @@
 #include "ok/sched/idle_window.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/lock.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/time/rtc.hpp"
 
 #if defined(OK_ARCH_TARGET_PPC)
@@ -226,6 +227,7 @@ Status notify_setting(Status status)
     if (status)
     {
         sched::idle_window.clock_changed();
+        smp::return_work[0].post_before_wake();
         if (smp::current_cpu() != 0 && sched::idle_window.interrupt())
         {
             smp::send_ipi(0, smp::ipi_kick);

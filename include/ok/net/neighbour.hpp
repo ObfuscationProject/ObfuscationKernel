@@ -110,22 +110,12 @@ public:
 
     [[nodiscard]] usize size() const
     {
-        usize n{};
-        for (const auto& e : entries_)
-        {
-            n += e.used;
-        }
-        return n;
+        return count_;
     }
 
     [[nodiscard]] usize pending() const
     {
-        usize n{};
-        for (const auto& p : pending_)
-        {
-            n += p.used;
-        }
-        return n;
+        return held_;
     }
 
     [[nodiscard]] std::optional<NeighbourSnapshot<Address>> find(const Address& address) const
@@ -232,6 +222,10 @@ public:
         if (slot->used)
         {
             add(stats_.pending_dropped);
+        }
+        else
+        {
+            ++held_;
         }
         slot->used = true;
         slot->address = address;
@@ -388,6 +382,10 @@ public:
     // whose probes are exhausted is deleted with its held packets.
     Result<usize> tick(u64 now, std::span<Solicitation<Address>> out)
     {
+        if (!count_)
+        {
+            return usize{0};
+        }
         usize count = 0;
         for (auto& entry : entries_)
         {
@@ -437,11 +435,18 @@ public:
     }
 
     // Earliest timer of any entry, for the interface's wake deadline.
-    [[nodiscard]] std::optional<u64> next_deadline() const
+    [[nodiscard]] std::optional<u64> next_deadline(bool can_solicit = true) const
     {
         std::optional<u64> next;
         for (const auto& e : entries_)
         {
+            // Credit wakes a blocked probe. Exhaustion still expires on time.
+            if (!can_solicit
+                && ((e.state == NeighbourState::incomplete && e.probes < timing_.multicast_probes)
+                    || (e.state == NeighbourState::probe && e.probes < timing_.unicast_probes)))
+            {
+                continue;
+            }
             if (e.used && e.state != NeighbourState::permanent && e.state != NeighbourState::stale
                 && (!next || e.deadline < *next))
             {
@@ -449,6 +454,27 @@ public:
             }
         }
         return next;
+    }
+
+    // No held packet, even one awaiting driver credit, survives link down.
+    void discard_pending()
+    {
+        for (auto& entry : entries_)
+        {
+            if (entry.used && entry.state == NeighbourState::incomplete)
+            {
+                drop(entry);
+            }
+        }
+        for (auto& packet : pending_)
+        {
+            if (packet.used)
+            {
+                packet.used = false;
+                --held_;
+                add(stats_.pending_dropped);
+            }
+        }
     }
 
     // Offers held packets of resolved neighbours in arrival order. The sink
@@ -460,7 +486,7 @@ public:
     usize flush(Sink&& sink)
     {
         usize sent = 0;
-        for (;;)
+        while (held_)
         {
             Packet* next = nullptr;
             for (auto& p : pending_)
@@ -489,8 +515,10 @@ public:
                 return sent;
             }
             next->used = false;
+            --held_;
             ++sent;
         }
+        return sent;
     }
 
 private:
@@ -587,10 +615,12 @@ private:
             if (p.used && p.address == entry.address)
             {
                 p.used = false;
+                --held_;
                 add(stats_.pending_dropped);
             }
         }
         entry = {};
+        --count_;
     }
 
     // Replaces the least recently used dynamic entry that holds no packets.
@@ -626,6 +656,7 @@ private:
             drop(*slot);
         }
         slot->used = true;
+        ++count_;
         slot->address = address;
         slot->used_at = now;
         return slot;
@@ -634,6 +665,7 @@ private:
     NeighbourTiming timing_{};
     std::array<Entry, Capacity> entries_{};
     std::array<Packet, Pending> pending_{};
+    usize count_{}, held_{};
     u64 order_{};
     NeighbourStats stats_{};
 };

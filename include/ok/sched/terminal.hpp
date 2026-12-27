@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/core/types.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/tty/n_tty.hpp"
 
 #include <array>
@@ -9,8 +10,7 @@
 // PTY slaves follow as 1 + slot. A terminal owns its termios, window, N_TTY
 // line discipline, session association and a signal outbox. Scheduler code
 // cannot call the runtime's signal senders, so it queues terminal signals in
-// the outbox and the runtime drains it at the top of every step, after every
-// terminal path and in the exit commit.
+// the outbox. Unlocked calls leave the drain to housekeeping.
 namespace ok::sched
 {
 using ProcessId = u64;
@@ -123,6 +123,10 @@ struct BasicTerminal
             return false;
         }
         outbox[outbox_count++] = entry;
+        if !consteval
+        {
+            smp::return_work[0].post();
+        }
         return true;
     }
 

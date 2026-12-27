@@ -176,6 +176,8 @@ finisher drains it.
 The identity lock protects both the number of detached nodes and the number
 ready for destruction. An empty ready set skips the node walk. The holder
 rechecks readiness under that lock before opening the gate.
+`durable_report()` reads the last published snapshot under the identity
+lock. It never takes the provider gate or inherits orphan cleanup.
 
 Maintained timestamps follow the [strict provider policy](../qualification/MAINTAINED_EXT4_TIMESTAMPS.md).
 Each nonzero regular read, including EOF, needs its own access event. A

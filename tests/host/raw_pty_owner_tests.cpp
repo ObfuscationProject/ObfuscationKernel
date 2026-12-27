@@ -1,4 +1,5 @@
 #include "ok/sched/raw_pty_transport.hpp"
+#include "ok/smp/return_work.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -962,8 +963,10 @@ void multiplexed_terminal_semantics()
     terminal->session = 7;
     terminal->foreground = 9;
     CHECK(table.write(slave, text("out")) && table.write(master, text("in")));
+    smp::return_work[0].begin();
     written = table.write(master, text("\x03"));
     CHECK(written && written.value().change.wakes & wake_slave_write);
+    CHECK(smp::return_work[0].pending());
     CHECK(
         terminal->outbox_count == 1
         && terminal->outbox[0] == (sched::TerminalOutboxEntry{9, tty::TerminalSignal::interrupt, true})

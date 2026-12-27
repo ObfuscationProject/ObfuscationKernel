@@ -1,7 +1,6 @@
 #include "ok/interrupt/platform.hpp"
 
 #include "../../interrupt/console_ring.hpp"
-#include "../../interrupt/isa_irq.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/types.hpp"
 #include "ok/display/device.hpp"
@@ -48,6 +47,7 @@ char pending_input[3]{};
 ok::usize pending_input_size = 0;
 ok::usize pending_input_cursor = 0;
 bool ps2_extended_scancode = false;
+ok::display::Ps2Framing ps2_framing{};
 
 void outb(ok::u16 port, ok::u8 value)
 {
@@ -374,6 +374,10 @@ void ps2_mouse_init()
 
 void handle_ps2_mouse_byte(ok::u8 value)
 {
+    if (ps2_framing.discard_mouse())
+    {
+        return;
+    }
     if (ps2_mouse_packet_index == 0 && (value & 0x08u) == 0)
     {
         return;
@@ -448,9 +452,14 @@ extern "C" void ok_platform_console_write_char(char value)
 
 // The seat lease ended: the rescue console's framebuffer becomes the
 // firmware scanout again (an OS ramfb module may have replaced it).
-extern "C" void ok_platform_display_reclaim()
+extern "C" ok::Status ok_platform_display_reclaim()
 {
-    RamFb::reclaim();
+    return RamFb::reclaim();
+}
+
+extern "C" ok::Status ok_platform_display_settle(bool finish)
+{
+    return RamFb::settle(finish);
 }
 
 extern "C" void ok_platform_display_clear()
@@ -559,6 +568,10 @@ void com1_interrupt(void*, ok::interrupt::IrqLine)
 // only after one of them interrupted, until its output buffer is empty.
 void ps2_interrupt(void*, ok::interrupt::IrqLine)
 {
+    if (ok::display::rescue_input_lent())
+    {
+        return;
+    }
     ok::interrupt::post_event(ok::interrupt::EventSource::input);
 }
 
@@ -598,31 +611,33 @@ extern "C" int ok_platform_console_poll()
     return com1_ring.take(read_com1);
 }
 
+// Preserve the boot protocol. A command reply or a flush could eat a new key.
+extern "C" void ok_platform_ps2_handoff(bool lent, ok::display::Ps2Framing& framing)
+{
+    if (lent)
+    {
+        ps2_framing.packet_size = ps2_mouse_packet_size;
+        ps2_framing.leave(ps2_mouse_packet_index, ps2_extended_scancode);
+        framing = ps2_framing;
+    }
+    else
+    {
+        ps2_framing = framing;
+        ok::interrupt::post_event(ok::interrupt::EventSource::input);
+    }
+    ps2_extended_scancode = false;
+    left_shift = right_shift = left_control = right_control = false;
+    ps2_mouse_packet_index = 0;
+    pending_input_cursor = pending_input_size = 0;
+}
+
 // Runs when the loop serves the input source; posts it again until the
 // pending sequence and the 8042 output buffer are empty.
 extern "C" int ok_platform_input_poll()
 {
-    // A seat lease holder reads the 8042 through a driver module meanwhile.
-    // The module may reprogram the mouse (standard packets): set it up again
-    // once the controller comes back.
-    static bool lent_before = false;
     if (ok::display::rescue_input_lent())
     {
-        lent_before = true;
         return -1;
-    }
-    if (lent_before)
-    {
-        lent_before = false;
-        ps2_extended_scancode = false;
-        ps2_mouse_init();
-        // ps2_mouse_init masks the auxiliary line; ok_platform_bind_irqs had both on.
-        if (ok::u8 config = 0; ps2_read_config(config))
-        {
-            static_cast<void>(
-                ps2_write_config(static_cast<ok::u8>(config | ps2_config_keyboard_irq | ps2_config_aux_irq))
-            );
-        }
     }
     if (const int pending = pop_pending_input(); pending >= 0)
     {
@@ -643,6 +658,10 @@ extern "C" int ok_platform_input_poll()
         return -1;
     }
 
+    if (ps2_framing.discard_key(scancode))
+    {
+        return -1;
+    }
     const bool released = (scancode & 0x80u) != 0;
     const auto key = static_cast<ok::u8>(scancode & 0x7fu);
     if (scancode == 0xe0)

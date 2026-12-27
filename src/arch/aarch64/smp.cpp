@@ -237,6 +237,7 @@ void wait_local() noexcept
     asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
     asm volatile("msr cntp_tval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(frequency / 100), "r"(u64{1}) : "memory");
     asm volatile("dsb sy; wfi" : : : "memory");
+    ok::smp::local_interrupt_wake();
     ok::smp::rcu_resume();
     const u32 acknowledge = GicV2::claim();
     const u32 id = acknowledge & 0x3ff;

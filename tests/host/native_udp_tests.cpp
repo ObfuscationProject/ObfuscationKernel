@@ -90,11 +90,16 @@ void run()
         received.value().payload.size() == 3 && received.value().payload[0] == std::byte{0}
         && received.value().payload[1] == std::byte{1} && received.value().payload[2] == std::byte{0x11}
     );
-    CHECK(engine.ingest(view(request), reply).ok());
+    for (usize i = 1; i < NativeUdpService::burst_capacity; ++i)
+    {
+        CHECK(engine.ingest(view(request), reply).value().kind == NativeUdpFrameKind::udp_queued);
+    }
     CHECK(engine.ingest(view(request), reply).value().kind == NativeUdpFrameKind::dropped);
     CHECK(engine.dropped_frames() == 1);
-    CHECK(engine.consume(first.value()).ok());
-    CHECK(engine.consume(first.value()).ok());
+    for (usize i = 0; i < NativeUdpService::burst_capacity; ++i)
+    {
+        CHECK(engine.consume(first.value()).ok());
+    }
     CHECK(engine.consume(first.value()).code() == StatusCode::would_block);
 
     auto invalid = request;
@@ -183,12 +188,18 @@ void run_readiness()
     CHECK(built.ok());
     ingress = engine.ingest({frame.data(), built.value()}, reply);
     CHECK(ingress.ok() && ingress.value().queued_handle == first.value());
-    CHECK(engine.readiness(first.value()).value().queued_datagrams == 2);
+    for (usize i = 2; i < NativeUdpService::burst_capacity; ++i)
+    {
+        CHECK(engine.ingest({frame.data(), built.value()}, reply).value().queued_handle == first.value());
+    }
     ingress = engine.ingest({frame.data(), built.value()}, reply);
     CHECK(ingress.ok() && ingress.value().kind == NativeUdpFrameKind::dropped);
     CHECK(ingress.value().queued_handle == 0);
-    CHECK(engine.readiness(first.value()).value().queued_datagrams == 2);
-    CHECK(engine.consume(first.value()).ok());
+    CHECK(engine.readiness(first.value()).value().queued_datagrams == NativeUdpService::burst_capacity);
+    for (usize i = 1; i < NativeUdpService::burst_capacity; ++i)
+    {
+        CHECK(engine.consume(first.value()).ok());
+    }
     CHECK(engine.readiness(first.value()).value().queued_datagrams == 1);
     auto data = engine.peek(first.value());
     CHECK(data.ok() && data.value().payload.size() == maximum.size());

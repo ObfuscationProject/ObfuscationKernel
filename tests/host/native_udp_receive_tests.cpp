@@ -262,12 +262,18 @@ void zero_length_and_completion_causes(Kernel& kernel)
         }
         else
         {
+            // Model an overflow pass followed by the last owner's departure.
+            native::udp_receive_rescan = true;
+            CHECK(native::notify_udp_receives(kernel));
+            expect(native::udp_receive_rescan);
             CHECK(kernel.scheduler().complete_wait(
                 saved.value()->ticket,
                 mode == 1 ? sched::WaitCompletion::cancelled : sched::WaitCompletion::interrupted
             ));
         }
         resume(kernel, g, mode == 0 ? 0 : mode == 1 ? -125 : -4);
+        CHECK(native::notify_udp_receives(kernel));
+        expect(!native::udp_receive_rescan);
         if (mode == 0)
         {
             expect(kernel.native_udp().peek(g.endpoint).status().code() == StatusCode::would_block);
@@ -417,8 +423,7 @@ void icmp_refusal_wakes_receiver(Kernel& kernel)
 
 // A blocking poll over UDP sockets sleeps on its socket's wait channel
 // (spec 4.3): an idle pass does not complete it, and a datagram wakes the
-// channel so the next pass completes it. Asking for POLLOUT watches the same
-// channel, which the executor's readiness moves (transmit credit) also wake.
+// channel so the next pass completes it. POLLOUT additionally watches shared credit.
 usize udp_poll_links(Kernel& kernel, u32 endpoint)
 {
     return kernel.scheduler().wait_channels().linked(
@@ -468,7 +473,48 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
         mock::entry_trap = {hw::TrapKind::timer};
         return poll_wait(g.pid);
     };
+    auto& observer = const_cast<net::NativeUdpExecutor&>(kernel.native_udp_executor());
+    auto& scheduler = kernel.scheduler();
+    const auto epoll = scheduler.create_desktop_object(sched::DesktopKind::epoll);
+    CHECK(epoll);
+    const auto fd = kernel.posix().install_desktop(epoll.value(), false, false);
+    CHECK(fd);
+    const auto& files = scheduler.find(g.pid)->fd_table();
+    const auto id = files.entry(fd.value())->description;
+    {
+        const auto target = native::desktop_target(kernel, *scheduler.find(g.pid), g.fd);
+        CHECK(target.description && target.description->references == 2);
+    }
+    CHECK(scheduler.epoll_control(id, 1, files.entry(g.fd)->description, g.fd, 0x100, 0));
+    u64 returns = observer.state().credit_sequence;
+    CHECK(observer.observe_shared_link(0, 0, 0, returns));
+    // select and MIPS poll use different outer masks for normal writes.
+    for (u16 normal : {0, 4})
+    {
+        native::PollWait outer{};
+        outer.pid = outer.tid = g.pid;
+        outer.write_normal = normal;
+        outer.count = 1;
+        outer.fds[0] = {fd.value(), OK_POLLIN, 0};
+        outer.descriptions[0] = id;
+        native::ChannelScan channels{};
+        expect(native::poll_channels(kernel, outer, channels) == 3);
+        expect(channels.instance_count == 1 && channels.instances[0].revision == scheduler.epoll_revision(id));
+        expect(channels.channels[0].key == sched::epoll_wait_key(epoll.value()));
+        expect(channels.channels[1].key == native::udp_poll_channel(g.endpoint));
+        bool timer{};
+        expect(channels.channels[2].key == native::udp_credit_channel);
+        expect(!native::nested_epoll_events(kernel, outer, id, timer));
+        CHECK(observer.observe_shared_link(1, 0, 0, ++returns));
+        expect(native::nested_epoll_events(kernel, outer, id, timer) == OK_POLLIN && !timer);
+        CHECK(observer.observe_shared_link(0, 0, 0, returns));
+    }
     auto* wait = arm_poll(OK_POLLIN);
+    CHECK(observer.observe_shared_link(8, 0, 0, ++returns));
+    CHECK(native::notify_udp_receives(kernel));
+    expect(caller.wait_registration.active());
+    CHECK(observer.observe_shared_link(0, 0, 0, returns));
+    CHECK(native::notify_udp_receives(kernel));
     expect(wait && udp_poll_links(kernel, g.endpoint) == 1);
     for (usize pass = 0; pass < 3; ++pass)
     {
@@ -477,7 +523,9 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
         expect(caller.syscall_pending && poll_wait(g.pid) == wait);
         expect(udp_poll_links(kernel, g.endpoint) == 1);
     }
+    expect(native::idle());
     packet(kernel, g.port, payload);
+    expect(!native::idle());
     expect(native::step(kernel));
     expect(!caller.syscall_pending && result(kernel, g) == 1 && !poll_wait(g.pid));
     expect(udp_poll_links(kernel, g.endpoint) == 0);
@@ -493,6 +541,47 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
     expect(native::step(kernel));
     expect(!caller.syscall_pending && result(kernel, g) == 1);
     CHECK(kernel.native_udp().consume(g.endpoint));
+    wait = arm_poll(OK_POLLOUT);
+    CHECK(wait);
+    CHECK(observer.observe_shared_link(1, 0, 0, ++returns));
+    expect(native::udp_executor_wake_owed(kernel, true) && !native::udp_executor_wake_owed(kernel));
+    expect(native::step(kernel));
+    expect(!caller.syscall_pending && result(kernel, g) == 1);
+    std::memcpy(&entry, mock::memory.data() + 896, sizeof(entry));
+    expect(entry.revents == OK_POLLOUT);
+    CHECK(native::notify_udp_receives(kernel));
+    const auto stamp = [&]
+    { return kernel.scheduler().wake_sequence(sched::ThreadWaitReason::udp_receive, native::udp_credit_channel); };
+    const auto writable = stamp();
+    for (usize credit : {8, 7, 1})
+    {
+        CHECK(observer.observe_shared_link(credit, 0, 0, returns));
+        expect(!native::udp_executor_wake_owed(kernel, true));
+        CHECK(native::notify_udp_receives(kernel));
+        expect(stamp() == writable);
+    }
+    CHECK(observer.observe_shared_link(0, 0, 0, returns));
+    CHECK(observer.observe_shared_link(8, 0, 0, ++returns));
+    CHECK(observer.observe_shared_link(7, 0, 0, returns));
+    expect(native::udp_executor_wake_owed(kernel, true));
+    CHECK(native::notify_udp_receives(kernel));
+    expect(stamp() != writable && !native::udp_executor_wake_owed(kernel, true));
+    CHECK(observer.observe_shared_link(0, 0, 0, returns));
+    CHECK(native::notify_udp_receives(kernel));
+    const auto owner = arm(kernel, g);
+    const auto before = native::network_report().udp;
+    for (usize left = 65536; left;)
+    {
+        CHECK(observer.observe_shared_link(1, 0, 0, ++returns));
+        CHECK(native::notify_udp_receives(kernel));
+        CHECK(observer.observe_shared_link(0, 0, 0, returns));
+        CHECK(native::notify_udp_receives(kernel));
+        left -= left < 1460 ? left : 1460;
+    }
+    expect(native::network_report().udp.evaluated == before.evaluated);
+    expect(caller.wait_registration.active() && native::native_udp_receive_objects.resolve(owner));
+    packet(kernel, g.port, payload);
+    resume(kernel, g, 3);
     // The poll audit (spec 4.10): a datagram whose wake is lost (its change
     // taken without waking the channel, as a missing wake site would) leaves
     // the poll parked until an audit probes it. The probed pick evaluates it
@@ -682,6 +771,12 @@ int main()
     const auto opened = peer.open();
     CHECK(opened);
     sender = opened.value();
+    for (usize pass = 0; pass < 45; ++pass)
+    {
+        CHECK(native::prune_departed_linux_udp_receives(kernel));
+        CHECK(native::scan_native_udp_receives(kernel));
+        CHECK(native::scan_linux_udp_receives(kernel));
+    }
     copied_capacity_and_double_cleanup(kernel);
     preflight_fault_preserves_packet(kernel);
     rearm_after_other_consumer(kernel);
@@ -693,6 +788,7 @@ int main()
     icmp_refusal_wakes_receiver(kernel);
     poll_sleeps_on_socket_queue(kernel);
     poll_links_every_descriptor(kernel);
+    expect(!native::native_receivers && !native::linux_receivers);
     expect(kernel.native_udp().active_sockets() == 0);
     expect(native::entry_stacks.accounting().leased_slots == 0);
     const auto owners = native::native_udp_receive_objects.accounting();

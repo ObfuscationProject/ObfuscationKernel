@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/net/native_udp.hpp"
+#include "ok/sched/wait_registration.hpp"
 
 namespace ok::net
 {
@@ -24,7 +25,13 @@ struct NativeUdpExecutorState
     usize transmit_credit{}, pending_control{};
     u64 dropped_control{};
     StatusCode failure_cause{StatusCode::ok};
-    u64 readiness_sequence{};
+    u64 readiness_sequence{}, credit_sequence{};
+    bool backlog_space{};
+
+    [[nodiscard]] bool can_transmit() const
+    {
+        return active && !failed && (transmit_credit || backlog_space);
+    }
 };
 
 struct NativeUdpReceiveReadiness
@@ -32,10 +39,14 @@ struct NativeUdpReceiveReadiness
     NativeUdpReadiness receive{};
     NativeUdpExecutorState executor{};
 
+    [[nodiscard]] bool may_receive_wait(u64 observed_receive) const
+    {
+        return receive.may_wait(observed_receive) && !executor.failed;
+    }
+
     [[nodiscard]] bool may_wait(u64 observed_receive, u64 observed_executor) const
     {
-        return receive.may_wait(observed_receive) && !executor.failed
-               && executor.readiness_sequence == observed_executor;
+        return may_receive_wait(observed_receive) && executor.readiness_sequence == observed_executor;
     }
 };
 
@@ -75,6 +86,11 @@ public:
         return failure_;
     }
 
+    [[nodiscard]] sched::WakeSource readiness_source() const
+    {
+        return readiness_source_;
+    }
+
     [[nodiscard]] NativeUdpExecutorState state() const
     {
         return {
@@ -84,7 +100,9 @@ public:
             count_,
             dropped_control_,
             failure_cause_,
-            readiness_sequence_.value()
+            readiness_sequence_.value(),
+            credit_sequence_,
+            backlog_space_
         };
     }
 
@@ -114,7 +132,15 @@ public:
         return {};
     }
 
-    Status observe_shared_link(usize credit, usize controls, u64 dropped, Status outcome = {})
+    Status observe_shared_link(
+        usize credit,
+        usize controls,
+        u64 dropped,
+        u64 credit_returns,
+        Status outcome = {},
+        bool backlog_space = false,
+        sched::WakeSource source = sched::WakeSource::thread
+    )
     {
         if (!shared_link_)
         {
@@ -126,20 +152,31 @@ public:
         }
         const auto before = state();
         active_ = true;
-        if (credit > transmit_capacity || controls > control_capacity)
+        if (credit > transmit_capacity || controls > EthernetInterface::control_capacity)
         {
             outcome = Status::io_error("shared Ethernet ledger exceeds its contract");
         }
         credit_ = credit;
+        backlog_space_ = backlog_space;
+        // A full queue can reopen even when the flush spends the last NIC credit.
+        const bool returned = credit_returns != credit_returns_ && !before.backlog_space;
+        credit_returns_ = credit_returns;
+        if (outcome && state().can_transmit() && (!before.can_transmit() || returned))
+        {
+            ++credit_sequence_;
+        }
         count_ = controls;
         dropped_control_ = dropped;
         if (!outcome)
         {
             static_cast<void>(retire(outcome));
         }
-        if (before.active != active_ || before.failed != !failure_.ok() || before.transmit_credit != credit_
-            || before.failure_cause != failure_cause_)
+        // Filling the last place revokes writability without waking a waiter.
+        if (before.active != active_ || before.failed != !failure_.ok() || before.failure_cause != failure_cause_
+            || before.credit_sequence != credit_sequence_)
         {
+            // Notification can follow another pass with no readiness change.
+            readiness_source_ = source;
             if (!readiness_sequence_.advance())
             {
                 return failure_.ok() ? retire(Status::overflow("shared UDP readiness is exhausted")) : failure_;
@@ -274,6 +311,7 @@ private:
         failure_cause_ = failure.code();
         failure_ = Status::io_error("native UDP link is retired");
         active_ = false;
+        backlog_space_ = false;
         credit_ = 0;
         return failure_;
     }
@@ -283,8 +321,10 @@ private:
     Status failure_{};
     StatusCode failure_cause_{StatusCode::ok};
     usize head_{}, count_{}, credit_{};
-    u64 dropped_control_{};
+    u64 dropped_control_{}, credit_sequence_{}, credit_returns_{};
+    bool backlog_space_{};
     bool active_{}, shared_link_{};
+    sched::WakeSource readiness_source_{sched::WakeSource::poll};
     NativeUdpReadinessSequence<> readiness_sequence_{};
 };
 

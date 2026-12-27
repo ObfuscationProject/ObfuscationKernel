@@ -1,6 +1,7 @@
 #include "ok/smp/bringup.hpp"
 
 #include "../arch/tlb_tags.hpp"
+#include "cpu_time.hpp"
 #include "ok/arch/arch.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution.hpp"
@@ -14,6 +15,7 @@
 #include "ok/smp/hotplug.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/smp/rcu.hpp"
+#include "ok/smp/return_work.hpp"
 #if defined(OK_ARCH_SMP_START)
 #include "rcu_lifecycle.hpp"
 #if defined(OK_ENABLE_TEST_POINTS) && defined(OK_LOCK_DEBUG)
@@ -121,7 +123,9 @@ bool wait_for(Done done, u64 timeout_ns)
     {
         return done();
     }
-    for (;;)
+    // A stopped clock must not block the committed action.
+    const bool shutdown = native_shutdown_pending();
+    for (usize left = 100000000; !shutdown || left; --left)
     {
         rcu_checkpoint();
         if (done())
@@ -135,6 +139,7 @@ bool wait_for(Done done, u64 timeout_ns)
         }
         arch::ArchOperations::spin_pause();
     }
+    return done();
 }
 
 void set_state(CpuId cpu, CpuState state)
@@ -267,6 +272,7 @@ bool start_answered(CpuId cpu)
     // follow() can place a line here once the lines move away below. A
     // follow() that routed one here before still ran under that lock, ahead
     // of the move.
+    cpu_time[cpu].transition(CpuTime::Mode::offline);
     detail::online.fetch_and(~(u32{1} << cpu), std::memory_order_seq_cst);
     static_cast<void>(interrupt::retarget_platform_irqs_away(cpu));
     // What reached it before the others saw it leave, then nothing more.
@@ -780,8 +786,14 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
         rcu_checkpoint();
         ok::arch::ArchOperations::spin_pause();
     }
+    cpu_time[cpu].transition(CpuTime::Mode::system);
     for (;;)
     {
+        if (ok::native_shutdown_abandoned())
+        {
+            ok::arch::smp::park_self(cpu);
+        }
+        return_work[cpu].begin();
         // Hotplug: between steps, so outside user code and holding nothing.
         if (record.state.load(std::memory_order_acquire) == static_cast<ok::u8>(CpuState::stopping))
         {
@@ -804,9 +816,11 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
         {
             continue;
         }
-        if (rcu_enter(RcuMode::idle))
+        if (return_work[cpu].try_idle() && rcu_enter(RcuMode::idle))
         {
+            cpu_time[cpu].begin_idle_wait();
             ok::arch::smp::wait_local();
+            cpu_time[cpu].end_idle_wait();
             rcu_resume();
         }
     }

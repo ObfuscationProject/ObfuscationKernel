@@ -31,6 +31,11 @@ public:
         return count_;
     }
 
+    [[nodiscard]] usize available() const
+    {
+        return Frames - count_;
+    }
+
     [[nodiscard]] u64 queued() const
     {
         return queued_;

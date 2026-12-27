@@ -19,8 +19,10 @@ Each module exposes a `ModuleManifest` with:
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 100 with public UAPI 0.21.0 and SDK manifest
-schema 1. The exporter writes the same generation into every SDK manifest, and
+This worktree declares module ABI 100, public UAPI 0.21.0 and SDK manifest
+schema 1. Exported layouts have changed since the released ABI 100.
+See the [batch SDK checklist](../qualification/NEXT_BATCH_SDK.md) before
+building the distribution. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
 cannot be reused. The native C++ ABI generation, the public user-space UAPI
@@ -134,8 +136,7 @@ changed exported layouts, among them `PageMapping`, `ThreadControlBlock`,
 module built against the released ABI100 SDK does not fit this kernel. The new
 ABI number follows at the release.
 
-The markers, validators and contract tests move to 100 and refuse 84 to 99 and
-101. The OS requires 100 and 0.20.0.
+The ABI 100 release paired with an OS requiring 100 and 0.20.0.
 
 ABI99 (`feat/native-windows`) adds the window service (`window-service.md`)
 against ABI98. Public UAPI 0.20.0.
@@ -447,7 +448,7 @@ storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87
 - Display and input mechanism. New `ok/display/device.hpp`
   (`ScanoutDevice`, `InputDevice` with `activate`/`deactivate`,
   `InputRecord`, `ScanoutMode`, the interface names `ok.display.scanout.v1`
-  and `ok.input.device.v1` as internal-linkage constants, so a module keeps
+  and `ok.input.device.v2` as internal-linkage constants, so a module keeps
   no vague-linkage copy of them, `lend_rescue_input`, `rescue_input_lent`) and
   `ok/display/seat.hpp` (`Seat`, `BufferRecord`, `BufferStorage`,
   `PresentResult`, `seat()`, `attach_module_scanout`,

@@ -12,6 +12,7 @@
 #if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
 #include <cstdlib>
 #endif
+#include "../smp/cpu_time.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
 #include "../user/signals/private_signal_scheduler_relocation.hpp"
 #endif
@@ -540,6 +541,7 @@ Status SchedulerState::set_cpu_affinity(ProcessId pid, u16 cpu_affinity_mask)
     TaskHold hold{slot};
     process->set_cpu_affinity_mask(effective_mask);
     slot.affinity.store(effective_mask, std::memory_order_release);
+    smp::return_work[0].post();
     return Status::success();
 }
 
@@ -834,6 +836,10 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock&
         if (run_queues_.get(cpu).push(thread.queue_node, handle, thread.fair_lag_ns))
         {
             set_queued_locked(slot, thread, cpu);
+            if (cpu != 0 && (allowed & 1) && thread.on_cpu == no_cpu)
+            {
+                smp::return_work[0].post();
+            }
             return cpu;
         }
         // A closed queue (its CPU went offline meanwhile) or a full one.
@@ -852,6 +858,7 @@ void SchedulerState::notify_cpu(smp::CpuId cpu)
     {
         return;
     }
+    smp::return_work[cpu].post_before_wake();
     const auto self = smp::current_cpu();
     if (cpu != self && self < smp::max_cpus)
     {
@@ -1368,12 +1375,15 @@ void SchedulerState::account_user_mode(UserEntry entry)
         return;
     }
     // Leave task-lock contention outside the measured stretch.
-    const auto now = entry == UserEntry::trapped ? accounting_now() : 0;
+    using Mode = smp::CpuTime::Mode;
+    auto& cpu = smp::cpu_time[smp::current_cpu()];
+    const auto clock = [this] { return accounting_now(); };
+    const auto now = entry == UserEntry::begin ? 0 : cpu.transition(Mode::system, clock);
     TaskHold hold{task_slot(*current.process)};
     auto& thread = *current.thread;
     if (entry == UserEntry::begin)
     {
-        thread.user_since_ns = accounting_now();
+        thread.user_since_ns = cpu.transition(Mode::user, clock);
         return;
     }
     if (entry == UserEntry::trapped && thread.user_since_ns && now > thread.user_since_ns)
@@ -1796,8 +1806,13 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
             {
                 thread->fair_slept_ns = now;
             }
-            // The last write to the thread: another CPU may pick it now.
+            const bool peer = placed != no_cpu && placed != 0 && thread_admits(*process, *thread, 0);
+            // A steal requires both the queue entry and the off-CPU mirror.
             set_on_cpu_locked(slot, *thread, no_cpu);
+            if (peer)
+            {
+                smp::return_work[0].post();
+            }
         }
         // The CPU-slot pin taken by occupy; the last one of a reaped slot frees it.
         if (slot.pins == 0)
@@ -2308,6 +2323,7 @@ void SchedulerState::store_thread_affinity(
     slot.thread_affinity[index % max_threads_per_process].store(mask, std::memory_order_relaxed);
     // The process mask's mirror follows too: exec sets the PCB mask directly.
     slot.affinity.store(process.cpu_affinity_mask(), std::memory_order_release);
+    smp::return_work[0].post();
 }
 
 ThreadControlBlock* SchedulerState::thread_at(ThreadHandle handle)
@@ -2678,9 +2694,12 @@ Status SchedulerState::drain_all_resources()
 {
     // Refuse before consuming any other process or boot descriptor. A prepared
     // operation owns a PID-resolved reservation until publication/cancellation.
-    if (active_unix_receives_ || active_descriptor_reservations_)
     {
-        return Status::busy("prepared descriptor operations prevent global resource drain");
+        const OfdTableLock::Guard table(ofd_table_);
+        if (active_unix_receives_ || active_descriptor_reservations_)
+        {
+            return Status::busy("prepared descriptor operations prevent global resource drain");
+        }
     }
     if (resource_drain_report_.active)
     {
@@ -2702,6 +2721,7 @@ Status SchedulerState::drain_all_resources()
             record_resource_failure(consumed, -1, invalid_description, 0, false);
         }
     }
+    const OfdTableLock::Guard table(ofd_table_);
     resource_drain_report_.descriptions_remaining = 0;
     resource_drain_report_.reservations_remaining = 0;
     for (usize id = 0; id < descriptions_.size(); ++id)
@@ -3939,6 +3959,7 @@ Result<WaitTicket> SchedulerState::register_current_wait(ThreadWaitReason reason
         current->wait_key = key;
         current->probe = false;
         current->wait_class = initial;
+        smp::return_work[cpu].post();
     }
     // Spec 4.3 A1: linked on its channel after the arm, before the caller
     // releases the lock of the condition it checked.
@@ -4193,7 +4214,13 @@ void SchedulerState::settle_wait_links(smp::CpuId cpu)
 
 void SchedulerState::publish_earliest_locked()
 {
-    earliest_.store(first_deadline(), std::memory_order_release);
+    const auto next = first_deadline();
+    const bool earlier = next < earliest_.load(std::memory_order_relaxed);
+    earliest_.store(next, std::memory_order_release);
+    if (earlier)
+    {
+        smp::return_work[0].post_before_wake();
+    }
 }
 
 void SchedulerState::forget_wait_deadline_locked(u32 index)
@@ -4513,13 +4540,11 @@ bool SchedulerState::complete_wait(WaitTicket ticket, WaitCompletion completion,
 
 SchedulerState::WaitClaim SchedulerState::signal_wait(WaitTicket ticket, WaitCompletion cause, WaitCompletion* winner)
 {
-    u32 kicks{};
-    const auto claim = claim_wait(ticket, cause, WakeSource::thread, kicks);
+    const auto claim = claim_wait(ticket, cause, WakeSource::thread);
     if (winner && claim != WaitClaim::stale)
     {
         *winner = cause;
     }
-    notify_cpus(kicks);
     return claim;
 }
 
@@ -4712,6 +4737,7 @@ usize SchedulerState::probe_poll_waiters()
 
 Status SchedulerState::close_shutdown_admission()
 {
+    const OfdTableLock::Guard table(ofd_table_);
     if (shutdown_admission_closed_)
     {
         return Status::denied("scheduler shutdown admission was already closed");

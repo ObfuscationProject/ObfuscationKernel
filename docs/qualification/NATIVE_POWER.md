@@ -106,9 +106,11 @@ Zero from COMMIT only means queued. The actual native step publishes its return
 frame and exits all step locals. Its pending guard prevents another ordinary
 user entry. Only the actual desktop outer boundary can advance the coordinator,
 close admission, stop producers, retire native owners, drain references, seal
-the original storage owner and consume the terminal action. No cleanup or
-privileged terminal instruction runs on the committing syscall stack. Failure
-after queuing enters permanent diagnostic hold; no cleanup stage is retried.
+the original storage owner and consume the terminal action. The committing CPU drains only accepted TX under the network service
+gate. Cleanup runs once on CPU 0. After a failure the coordinator counts
+abandoned stages, skips dependent operations and dispatches the committed
+action with clean=0. An unacknowledged reset or failed seal cannot certify
+a clean disk. A refused COMMIT has no terminal action.
 
 The SDK exporter and OS consumer require the current UAPI0.12.0 header, ABI70, canonical
 `ok/user/native_power_profile.hpp` and hashed artifact manifest capability. This

@@ -44,12 +44,15 @@ void proc_boot_time(Kernel& kernel)
             const auto sample = clock.read({uptime, 1});
             CHECK(sample);
             mock::paired = sample.value();
-            mock::now = uptime;
+            // CPU 0 samples its own time after the paired boot-time read.
+            mock::now = uptime + 7'000'000;
             mock::epoch = sample.value().value;
             const auto reads = mock::clock_reads, wall_reads = mock::realtime_reads, pairs = mock::paired_reads;
             const auto system = source.system(source.context);
             CHECK(system.boot_epoch_seconds == expected && system.uptime_ns == uptime);
-            CHECK(mock::paired_reads == pairs + 1 && mock::clock_reads == reads && mock::realtime_reads == wall_reads);
+            CHECK(mock::paired_reads == pairs + 1 && mock::realtime_reads == wall_reads);
+            CHECK(system.online_cpus == 1 && mock::clock_reads == reads + 1);
+            CHECK(system.times[0].system == mock::now);
         };
         // Uptime and realtime cross their next second at different instants.
         for (const u64 uptime : {900'000'000, 1'050'000'000, 1'250'000'000})

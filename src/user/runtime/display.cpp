@@ -1,6 +1,7 @@
 // Display, input and seat descriptors (docs/modules/display-input.md): ioctl,
 // read and mmap on /dev/displayN, /dev/input/eventN and /dev/seat0 for native
 // programs, dumb buffer storage and the seat0 retirement of an exiting process.
+#include "../../interrupt/seat_wake.hpp"
 #include "ok/display/seat.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/sched/owed_wakes.hpp"
@@ -120,6 +121,22 @@ bool store_display(const hw::AddressSpace& space, uptr address, const T& value)
     return static_cast<bool>(uaccess::copy_to_user(space, address, &value, sizeof(value)));
 }
 
+constinit std::atomic<bool> service_due{};
+
+void publish_seat_inputs(bool active)
+{
+    const interrupt::SeatPostLock::Guard guard(interrupt::seat_post_lock);
+    if (!active)
+    {
+        interrupt::seat_work_pending.store(0, std::memory_order_release);
+    }
+    for (u32 index = 0; index < display::max_inputs; ++index)
+    {
+        const auto* device = active ? display::seat().input_device(index) : nullptr;
+        interrupt::seat_inputs[index] = device;
+    }
+}
+
 i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr request, uptr argument)
 {
     auto& space = process.resources().native_space;
@@ -144,6 +161,8 @@ i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr reque
         return -OK_EINVAL;
     }
     const bool held = seat.holds(process.pid());
+    // Arm before the first poll can bind the input line.
+    publish_seat_inputs(true);
     auto generation = seat.acquire(process.pid(), [&](display::SeatPid pid) { return alive(kernel, pid); });
     display::reclaim_rescue_console(); // A dead holder's displays, if any.
     if (!generation)
@@ -159,6 +178,12 @@ i64 seat_control(Kernel& kernel, sched::ProcessControlBlock& process, uptr reque
             static_cast<void>(seat.release(process.pid()));
         }
         return -OK_EFAULT;
+    }
+    if (!held)
+    {
+        // Event-only presents rely on the service pass for poll readiness.
+        service_due.store(true, std::memory_order_release);
+        smp::return_work[0].post();
     }
     return 0;
 }
@@ -309,12 +334,16 @@ i64 display_control(
             {
                 return error(now.status());
             }
-            const auto current = seat.sequence_at(display, now.value());
             if (!wait.sequence)
             {
-                wait.sequence = current + 1;
+                wait.sequence = seat.sequence_at(display, now.value()) + 1;
             }
-            wait.timestamp_ns = seat.deadline_of(display, wait.sequence);
+            const auto deadline = seat.deadline_of(display, wait.sequence);
+            if (!deadline)
+            {
+                return error(deadline.status());
+            }
+            wait.timestamp_ns = deadline.value();
             if (!store_display(space, argument, wait))
             {
                 return -OK_EFAULT;
@@ -349,7 +378,6 @@ i64 display_control(
 // serviced_ns. Time alone never makes a parked wait ready without a wake.
 // The owed mark distinguishes an in-flight wake from a lost one.
 constinit u64 serviced_ns{};
-constinit std::atomic<bool> service_due{};
 
 u64 node_key(fs::DisplayNode node)
 {
@@ -365,7 +393,7 @@ bool node_readable(display::SeatPid pid, fs::DisplayNode node, u64 now)
 
 // Wakes the readers and polls of one node. `all`: every node with a device
 // (a lease change), otherwise only the readable ones.
-void wake_node(Kernel& kernel, fs::DisplayNode node, bool all)
+void wake_node(Kernel& kernel, fs::DisplayNode node, bool all, sched::WakeSource source)
 {
     const auto& seat = display::seat();
     const bool present =
@@ -379,9 +407,6 @@ void wake_node(Kernel& kernel, fs::DisplayNode node, bool all)
         return;
     }
     auto& scheduler = kernel.scheduler();
-    const auto source = node.kind == fs::DisplayNodeKind::input
-                            ? interrupt::event_wake_source(interrupt::EventSource::input)
-                            : sched::WakeSource::timer;
     sched::OwedWakeBatch owed{scheduler.owed_wakes()};
     owed.owe(static_cast<u8>(sched::ThreadWaitReason::device_read), node_key(node));
     scheduler.wake_waiters(sched::ThreadWaitReason::device_read, node_key(node), source);
@@ -398,15 +423,27 @@ void wake_nodes(Kernel& kernel)
     {
         return;
     }
+    if (all)
+    {
+        publish_seat_inputs(seat.holder() != 0);
+    }
     last_holder = seat.holder();
     last_generation = seat.generation();
     for (u32 index = 0; index < display::max_scanouts; ++index)
     {
-        wake_node(kernel, {fs::DisplayNodeKind::display, index}, all);
+        wake_node(
+            kernel,
+            {fs::DisplayNodeKind::display, index},
+            all,
+            all ? sched::WakeSource::thread : sched::WakeSource::timer
+        );
     }
     for (u32 index = 0; index < display::max_inputs; ++index)
     {
-        wake_node(kernel, {fs::DisplayNodeKind::input, index}, all);
+        const auto source = all                                ? sched::WakeSource::thread
+                            : seat.input_from_interrupt(index) ? sched::WakeSource::interrupt
+                                                               : sched::WakeSource::poll;
+        wake_node(kernel, {fs::DisplayNodeKind::input, index}, all, source);
     }
 }
 
@@ -441,6 +478,11 @@ Result<u64> display_service(Kernel& kernel)
 {
     smp::check_bkl("display.service");
     auto& seat = display::seat();
+    // The CPU servicing the seat takes the marks. Racing posts survive for the next pass.
+    {
+        const interrupt::SeatPostLock::Guard guard(interrupt::seat_post_lock);
+        interrupt::seat_work_pending.store(0, std::memory_order_release);
+    }
     if (seat.holder())
     {
         const auto start = arch::monotonic_nanoseconds();
@@ -466,11 +508,9 @@ Result<u64> display_service(Kernel& kernel)
         serviced_ns = end.value();
     }
     wake_nodes(kernel);
-    // A lease holder's readers wait for input from polled controllers
-    // (xHCI, PS/2 without a line) and for vblank deadlines: the step keeps
-    // its pass going while one is held.
+    // Polled controllers and vblank still need periodic service.
     const bool due = seat.holder() != 0;
-    service_due.store(due, std::memory_order_relaxed);
+    service_due.store(due, std::memory_order_release);
     return end;
 }
 
@@ -490,14 +530,14 @@ void display_poll_timeout(Kernel& kernel, u64 now)
         const fs::DisplayNode node{fs::DisplayNodeKind::display, index};
         if (!node_readable(seat.holder(), node, previous))
         {
-            wake_node(kernel, node, false);
+            wake_node(kernel, node, false, sched::WakeSource::timer);
         }
     }
 }
 
 bool display_service_due()
 {
-    return service_due.load(std::memory_order_relaxed);
+    return service_due.load(std::memory_order_acquire);
 }
 
 u64 display_node_wait_key(fs::DisplayNode node)
@@ -562,6 +602,10 @@ bool display_ioctl(
         case fs::DisplayNodeKind::seat:
             // A lease change makes every node of the former holder ready (POLLERR).
             result = seat_control(kernel, process, a[1], a[2]);
+            if (!display::seat().holder())
+            {
+                publish_seat_inputs(false);
+            }
             wake_nodes(kernel);
             return true;
         case fs::DisplayNodeKind::display:
@@ -786,6 +830,10 @@ Status retire_display_owner(sched::ProcessId pid)
 {
     smp::check_bkl("display.retire");
     const auto status = display::seat().retire(pid, release_storage);
+    if (!display::seat().holder())
+    {
+        publish_seat_inputs(false);
+    }
     display::reclaim_rescue_console();
     return status;
 }

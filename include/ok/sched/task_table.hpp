@@ -10,6 +10,7 @@
 #include "ok/sched/run_queue.hpp"
 #include "ok/sched/task_index.hpp"
 #include "ok/smp/lock.hpp"
+#include "ok/smp/return_work.hpp"
 
 #include <array>
 #include <atomic>
@@ -206,6 +207,17 @@ struct BasicProcessSlot
             set ? flags | static_cast<u32>(flag) : flags & ~static_cast<u32>(flag),
             std::memory_order_release
         );
+        if (set)
+        {
+            // A racing pick takes this lock and sees the flag itself.
+            for (const auto& owner : on_cpu)
+            {
+                if (const auto cpu = owner.load(std::memory_order_relaxed); cpu < smp::max_cpus)
+                {
+                    smp::return_work[cpu].post();
+                }
+            }
+        }
     }
 
     // Whether the slot names `id` and is visible; a lock-free first test that

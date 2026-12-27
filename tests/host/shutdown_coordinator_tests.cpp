@@ -223,7 +223,11 @@ void authority()
         check(!coordinator.commit(invalid, ticket), "commit reauthenticates every root ID");
     }
     check(service.count == 1, "invalid commits cause no callbacks");
-    check(!coordinator.advance() && !coordinator.consume_action(), "no advance before commit");
+    check(
+        !coordinator.advance() && !coordinator.consume_action()
+            && coordinator.consume_failed_action() == ok::SystemPowerAction::none,
+        "no advance before commit"
+    );
     check(coordinator.commit(caller, ticket).ok(), "valid commit");
     check(coordinator.commit(caller, ticket).ok() && service.count == 2, "queued commit idempotent");
     check(
@@ -357,6 +361,12 @@ void failures()
                 && coordinator.prepare(caller, ok::SystemPowerAction::halt).status().code() == ok::StatusCode::io_error
                 && coordinator.consume_action().status().code() == ok::StatusCode::io_error && service.count == count,
             "first owner failure sticky and never retried"
+        );
+        check(coordinator.abandoned_stages() == 11 - fail, "failed and dependent stages counted");
+        check(
+            coordinator.consume_failed_action() == ticket.action
+                && coordinator.consume_failed_action() == ok::SystemPowerAction::none,
+            "unclean dispatch once"
         );
     }
     for (unsigned fail : {1u, 2u})

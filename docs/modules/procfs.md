@@ -102,31 +102,37 @@ scanning up to the highest PID ever issued.
 
 ## CPU time
 
-The scheduler charges time, not ticks: a thread's stretch on a CPU starts
-when the CPU slot is occupied and is added to its process and to the CPU when
-it leaves (`SchedulerState::occupy_locked`, `vacate_cpu_slot`), read from the
-clock the runtime sets once monotonic time works
-(`set_accounting_clock`). Other CPUs read the occupant, times and dispatch
-counts under one seqcount of 32-bit words (`CpuTimes`), since half of the
-profiles lack 64-bit atomics.
-A read adds the running stretch and derives idle time from the same clock
-sample inside the validated sequence. Both ends of a slice take their
-timestamps inside the write sequence. A reader overlapping either update
-retries with the new state. A slice with no start timestamp contributes
-no busy time when folded, just as while it is open.
-The runtime also samples the clock
-around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting).
+The scheduler charges an occupied slot to its process from
+`SchedulerState::occupy_locked` to `vacate_cpu_slot`. The runtime installs
+the monotonic clock with `set_accounting_clock`. The occupant, slot times
+and dispatch count share a sequence over 32-bit words (`CpuTimes`).
+Both endpoints take their timestamps inside the write sequence. A reader
+samples the running stretch inside that sequence and retries on change.
+A slice without a start timestamp contributes no time.
 
-- All of it is reported as user time (`utime`, the first `cpu` column); procfs
-  keeps the combined total even though getrusage separates system time. The tick is 1/100 s.
-- Each CPU's idle time is its sample time minus busy time, including time
-  spent offline. The aggregate in `stat` and the second field of `uptime`
-  sum the online CPUs' idle samples before rounding. The first field of
-  `uptime` has its own clock sample taken before collecting process data.
-- `ctxt` includes dispatches on every configured CPU, even while it is
-  offline. Only online CPUs contribute to the `cpu` and `cpuN` lines.
-- An ended process's time stays in its CPU's total. `cutime` and `cstime`
-  are 0.
+- `ctxt` includes dispatches on every configured CPU, even while offline.
+- `PID/stat` still reports the combined slot time in `utime`. The process
+  counters exclude the intervals between slots. `cutime` and `cstime` are zero.
+- `/proc/stat` uses separate CPU counters in 1/100 s ticks. User time spans
+  the entry attempt through trap return or refusal. Only a trapped
+  interval also contributes user time to the process and thread in
+  [Linux CPU accounting](process-resources.md#cpu-accounting).
+  Idle spans only the CPU 0 scheduler halt or
+  the secondary loop's local wait, including an ongoing wait. The interrupt
+  entry or the first code after a masked wait closes idle before timer,
+  device or IPI service, including mapping synchronization. The wait
+  return covers spurious wakes. The scheduler idle flag merely advertises
+  availability. Polling, device waits inside syscalls, bottom halves,
+  module work and all remaining online time count
+  as system. The scheduler's fair clock still measures slot time alone.
+- CPU 0 starts at boot. Secondaries accumulate online intervals across
+  restarts. Each CPU has one mode (offline, system, user or idle), one
+  timestamp and three totals. The owner opens a single sequence before
+  sampling time and charges the old mode. A reader samples its own clock
+  inside that sequence and retries on change, including across carries
+  between 32-bit words. No CPU total depends on the earlier uptime sample.
+  The aggregate adds the online CPUs before rounding and `/proc/uptime`
+  sums the same idle intervals. Ending a process preserves CPU history.
 
 ## Tests
 

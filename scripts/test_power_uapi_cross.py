@@ -66,6 +66,7 @@ def main():
     save()
     try:
         files = {root / p for p in paths} | {Path(__file__).resolve(), root / 'scripts/test_ext4_owned.py'}
+        files.add(root / 'src/core/shutdown_commit.hpp')
         files.update(p for p in (root / 'include').rglob('*') if p.is_file())
         for path in sorted(files):
             name = str(path.relative_to(root)); target = source / name

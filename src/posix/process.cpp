@@ -74,8 +74,10 @@ ResourceLimit PosixService::resource_limit(u32 resource) const
 
 SystemInfo PosixService::system_info() const
 {
+    // The runtime may return to user mode between housekeeping samples.
+    const auto now = scheduler_ ? scheduler_->accounting_now() : 0;
     return SystemInfo{
-        .uptime = clock_gettime().seconds,
+        .uptime = now ? static_cast<i64>(now / 1'000'000'000) : clock_gettime().seconds,
         .total_ram = 64 * 1024 * 1024,
         .free_ram = 32 * 1024 * 1024,
         .process_count = static_cast<u16>(scheduler_ == nullptr ? 0 : scheduler_->process_count()),

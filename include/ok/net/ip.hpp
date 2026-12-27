@@ -540,7 +540,8 @@ inline Result<usize> build_tcp(
     u8 ttl,
     TcpFields fields,
     Bytes options,
-    Bytes payload
+    Bytes payload,
+    Bytes tail = {}
 )
 {
     constexpr usize ip = Family::header_size;
@@ -553,17 +554,19 @@ inline Result<usize> build_tcp(
         return status;
     }
     const usize header = 20 + ((options.size() + 3) & ~usize{3});
-    if (payload.size() > Family::max_packet - ip - header)
+    const usize limit = Family::max_packet - ip - header;
+    if (payload.size() > limit || tail.size() > limit - payload.size())
     {
         return Status::overflow("TCP payload exceeds packet limit");
     }
-    const usize length = ip + header + payload.size();
+    const usize length = ip + header + payload.size() + tail.size();
     if (output.size() < length)
     {
         return Status::overflow("TCP packet exceeds output capacity");
     }
     const auto emitted = output.first(length);
-    if (tcp_detail::overlaps(options, emitted) || tcp_detail::overlaps(payload, emitted))
+    if (tcp_detail::overlaps(options, emitted) || tcp_detail::overlaps(payload, emitted)
+        || tcp_detail::overlaps(tail, emitted))
     {
         return Status::invalid_argument("TCP input aliases output");
     }
@@ -582,6 +585,7 @@ inline Result<usize> build_tcp(
     be16(output, ip + 18, fields.urgent_pointer);
     ip_detail::copy(output, ip + 20, options);
     ip_detail::copy(output, ip + header, payload);
+    ip_detail::copy(output, ip + header + payload.size(), tail);
     be16(
         output,
         ip + 16,

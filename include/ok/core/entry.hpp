@@ -66,6 +66,7 @@ class NativeShutdownBoundary;
 Result<SystemPowerAction> ok_advance_native_shutdown(const NativeShutdownBoundary&);
 bool ok_step_userland();
 Status ok_poll_network();
+[[nodiscard]] u64 ok_network_deadline();
 Status ok_userland_status();
 bool ok_userland_idle();
 [[nodiscard]] u64 ok_userland_deadline();
