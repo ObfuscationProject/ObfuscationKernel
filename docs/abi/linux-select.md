@@ -1,4 +1,4 @@
-# Bounded Linux select and null-mask pselect
+# Bounded Linux select and pselect
 
 The Linux personality admits select, _newselect, pselect6 and pselect6_time64
 only on their actual syscall profiles. All ten architecture profiles remain
@@ -46,9 +46,11 @@ success, exit and teardown cancel registrations before releasing native memory.
 
 A nonnull pselect argument container is copied before timeout input. Null inner
 signal pointers ignore the supplied size; nonnull pointers require the target's
-signal size (MIPS16, others8), a readable mask, then return ENOSYS. No signal mask
-is installed, including an all-zero one. The unsupported-mask path does not copy
-time remaining or register a wait.
+signal size (MIPS16, others8) and a readable mask, which is installed for the
+call, an all-zero one included, as [ppoll](linux-poll.md) does. A caught signal it
+lets through ends a parked select with EINTR and leaves the supplied sets as they
+were. Only a build without `OK_NATIVE_SIGNAL_RUNTIME` returns ENOSYS for a valid
+mask; it copies no remaining time and registers no wait.
 
 Raw select normalizes signed timeval microseconds using target-long arithmetic
 before validating the interval. Unsigned addition explicitly models target-word

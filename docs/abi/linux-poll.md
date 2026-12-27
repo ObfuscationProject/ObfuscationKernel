@@ -1,4 +1,4 @@
-# Bounded Linux poll and null-mask ppoll
+# Bounded Linux poll and ppoll
 
 This slice adapts Linux `poll`, `ppoll` and `ppoll_time64` to the existing
 serialized boot-CPU descriptor wait mechanism. All ten architecture profiles
@@ -48,11 +48,16 @@ interval. A failed timeout copyout never replaces that result. Invalid initial t
 or mask admission returns before this copyback stage. Musl uses a temporary raw
 timespec, so its public ppoll leaves the application's timeout unchanged.
 
-Only null signal masks are admitted. A null mask ignores sigsetsize. For a
-non-null mask, size validation (16 bytes for MIPS, 8 elsewhere) precedes checked
-mask input; valid readable masks then return ENOSYS without a wait or timeout
-copyback. This deliberate boundary does not emulate atomic mask installation,
-signal interruption, EINTR/restart, libc cancellation, pthreads or signal delivery.
+A null signal mask leaves the thread's mask alone and ignores sigsetsize. For a
+non-null mask, size validation (16 bytes for MIPS, 8 elsewhere; EINVAL) precedes
+checked mask input (EFAULT). KILL and STOP are taken out of it. The mask then
+replaces the thread's own for the call, before descriptor input, and the old one
+comes back when the call ends. A caught signal the mask lets through ends a parked
+call with EINTR, also with SA_RESTART. Its handler starts under the temporary mask,
+and the saved frame restores the old one. Readiness and an expired timeout win over
+a pending signal. A build without `OK_NATIVE_SIGNAL_RUNTIME`, which some hosted
+models use, has no mask to install and returns ENOSYS for a valid one, without a
+wait or timeout copyback. The kernel targets always define it.
 
 The new generated Operation entries change exported ProfileData arrays. The new
 typed poll request/completion metadata and readiness policy API also require
