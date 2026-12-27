@@ -793,7 +793,7 @@ void prune_pipes(Kernel& kernel, std::optional<bool> writing)
             auto* thread = process ? &process->thread_slot(ticket.index % sched::max_threads_per_process) : nullptr;
             const auto snapshot =
                 thread ? scheduler.wait_snapshot(*process, *thread) : sched::SchedulerState::WaitSnapshot{};
-            if (!snapshot.live())
+            if (!snapshot.live() || snapshot.tid != ticket.thread)
             {
                 departed = true;
                 return detach_pipe(slot);

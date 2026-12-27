@@ -128,6 +128,9 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   ticket under the task lock. See [locking](locking.md).
 - A pipe or UNIX stream waiter links its ticket before checking the ring
   under the pipe lock. It drops that lock before completing a ready ticket.
+  A wake records the bucket's last insertion sequence with its first
+  batch. Later batches stop at that cutoff, leaving new and rearmed
+  waiters for another wake. Completion runs outside the bucket lock.
   Exit and exec retire a waiter's queue membership and reset its wait under
   the task lock, so a racing completion cannot leave a retired slot queued.
 - A step with due deadlines can expire thread tickets under the signal
@@ -187,7 +190,12 @@ stealing. A write without the task lock counts `queue_asserts`.
 
 A process stores only its lifecycle (created, live, zombie, exited);
 `state()` is `derived_state()`: running, runnable or blocked as its live
-threads are. No thread transition rewrites a process state.
+threads are. No thread transition rewrites a process state. Both derived
+state and the live thread count use the process slot's `task` lock,
+including singleton checks at syscall entry, continuation dispatch and
+credential changes. Teardown uses that group's thread placements to vacate
+its CPU slots. Other CPUs can change their caller records while the kernel
+lock is held.
 
 Transitions queue a `user_process` thread whenever it may run and is neither
 on a CPU nor queued (`enqueue_locked`, spec 4.2): completion of a parked wait

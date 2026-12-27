@@ -55,6 +55,7 @@ public:
     {
         usize count{};
         bool more{}; // The bucket still holds a match: take again.
+        u64 cutoff{};
     };
 
     constexpr WaitHash() = default;
@@ -99,6 +100,12 @@ public:
         entry.next = none;
         auto& list = buckets_[bucket];
         list.lock.lock();
+        if (list.sequence == ~u64{0})
+        {
+            list.lock.unlock();
+            entry.claimed.store(0, std::memory_order_release);
+            return none; // Use the same timed retry as pool exhaustion.
+        }
         if (list.tail == none)
         {
             list.head = index;
@@ -107,6 +114,7 @@ public:
         {
             entries_[list.tail].next = index;
         }
+        entry.sequence = ++list.sequence;
         list.tail = index;
         entry.linked = true;
         list.lock.unlock();
@@ -155,18 +163,24 @@ public:
 
     // A2: detaches up to wake_batch entries of the channel and copies their
     // tickets to `out`, oldest first. The caller completes them after this
-    // returns, holding no bucket lock, and takes again while `more` is set.
+    // returns and passes the same cutoff back while `more` is set.
     // The entries stay claimed until their owners release them.
-    Taken take(u8 reason, u64 key, std::span<WaitHashTicket, wake_batch> out)
+    Taken take(u8 reason, u64 key, std::span<WaitHashTicket, wake_batch> out, u64 cutoff = 0)
     {
         auto& list = buckets_[bucket_of(reason, key)];
         Taken taken{};
         list.lock.lock();
+        taken.cutoff = cutoff ? cutoff : list.sequence;
         u16 previous = none;
         u16 at = list.head;
         while (at != none)
         {
             auto& entry = entries_[at];
+            // Insertions append. Rearms and reused slots belong to a later wake.
+            if (entry.sequence > taken.cutoff)
+            {
+                break;
+            }
             const u16 next = entry.next;
             if (entry.reason != reason || entry.key != key)
             {
@@ -220,12 +234,13 @@ public:
     }
 
 private:
-    // 32 bytes: the pool sits in every scheduler instance.
+    // The pool sits in every scheduler instance.
     struct Entry
     {
         std::atomic<u32> claimed{};
         WaitHashTicket ticket{};
         u64 key{};
+        u64 sequence{};
         u16 next{none};       // Bucket list, under the bucket lock.
         u16 owner_next{none}; // The owner's chain, the owner's alone.
         u8 reason{};
@@ -233,11 +248,12 @@ private:
         bool linked{}; // Under the bucket lock.
     };
 
-    static_assert(sizeof(Entry) <= 32);
+    static_assert(sizeof(Entry) <= 40);
 
     struct Bucket
     {
         Lock lock{};
+        u64 sequence{};
         u16 head{none};
         u16 tail{none};
     };

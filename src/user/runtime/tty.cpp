@@ -8,6 +8,7 @@
 #include "ok/fs/terminal_node.hpp"
 #include "ok/sched/child_exit.hpp"
 #include "ok/sched/console_input_profile.hpp"
+#include "ok/smp/gate.hpp"
 #include "ok/user/native_job_control_profile.hpp"
 #include "ok/user/native_pty_profile.hpp"
 #include "ok/user/native_tty_profile.hpp"
@@ -96,6 +97,8 @@ constexpr usize tty_chunk = 256;
 constexpr usize tty_console_write_limit = 64 * 1024;
 constexpr usize tty_console_read_limit = sched::TerminalLdisc::read_capacity;
 static_assert(native_tty_console_write_limit == tty_console_write_limit);
+
+constinit smp::ServingGate<smp::LockRank::console_writer> console_writer{};
 
 struct TtyEmitSink
 {
@@ -192,16 +195,8 @@ TtyGate tty_check(
             syscall_origins.release_terminal(origin, thread.native_frame, true);
         }
     }
-    {
-        const sched::TtyLock::Guard hold(scheduler.tty_lock());
-        const auto* terminal = scheduler.terminal(ref);
-        if (!terminal || (access == TtyAccess::write && !(terminal->termios.lflag & tty::lflag::tostop)))
-        {
-            return TtyGate::go;
-        }
-    }
     const auto facts = scheduler.terminal_job_facts(process.pid(), ref);
-    if (!facts.is_ctty || !facts.has_foreground || facts.in_foreground)
+    if ((access == TtyAccess::write && !facts.tostop) || !facts.is_ctty || !facts.has_foreground || facts.in_foreground)
     {
         return TtyGate::go;
     }
@@ -361,8 +356,14 @@ bool tty_drain_outbox(Kernel& kernel)
 
 void tty_console_input(Kernel& kernel, char value, sched::WakeSource source)
 {
-    static_cast<void>(kernel.scheduler().console_input(value, source));
-    tty_emit_echo(kernel.scheduler(), kernel.scheduler().console_terminal());
+    {
+        const decltype(console_writer)::Guard writer(console_writer);
+        static_cast<void>(kernel.scheduler().console_input(value, source));
+        if (writer.status())
+        {
+            tty_emit_echo(kernel.scheduler(), kernel.scheduler().console_terminal());
+        }
+    }
     tty_drain_outbox(kernel);
 }
 
@@ -398,6 +399,12 @@ i64 tty_console_write(
     }
     auto& scheduler = kernel.scheduler();
     auto& terminal = scheduler.console_terminal();
+    // Keep vector and copy boundaries invisible to other writers.
+    const decltype(console_writer)::Guard writer(console_writer);
+    if (!writer.status())
+    {
+        return error(writer.status());
+    }
     // n_tty_write: pending echo goes out before program output.
     tty_emit_echo(scheduler, terminal);
     std::array<std::byte, tty_chunk> input{};

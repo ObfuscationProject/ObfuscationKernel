@@ -58,6 +58,7 @@ has them all.
 | 16 | `ofd_position` | B | per description | Offset and append mode across one offset-dependent I/O with its provider call |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | All chunks of a file write across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
+| 19 | `console_writer` | B (gate) | console | A whole write or writev through its last flush, and console echo |
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
 | 30 | `files` | A | per process | Descriptor table, reservations, cwd, umask |
@@ -132,10 +133,12 @@ ticket before continuing. Accept holds no child reservation across a sleep.
 A losing waiter links a new ticket under the same gates.
 
 **Wait observation.** `wait_snapshot` takes the task lock once for thread
-state, placement, class, ticket, channel and result. A completed ticket
-retains its channel for descriptor binding. Pruning uses the stored process
-lifecycle and the owner's slot and state. UDP scans keep `net_service` for
-socket ownership and take this snapshot for scheduler state.
+identity, state, placement, class, ticket, channel and result. A completed
+ticket retains its channel for descriptor binding. Console revocation
+completes only the sampled ticket. Thread timers check the sampled TID and
+liveness. Pruning checks the stored process lifecycle and the owner's slot,
+TID and state. UDP scans keep `net_service` for socket ownership and take
+this snapshot for scheduler state.
 
 Signal admission treats an armed wait of unknown class as provisionally
 interruptible, even under the BKL. Only the owner inspects the continuation
@@ -152,11 +155,12 @@ audit uses the recorded class. The owner checks readiness and the origin
 under the signal gate before interrupting a call.
 
 CPU 0 prunes before taking the BKL. It takes `task_table`, the publication
-lock and one `task` snapshot in that order. A different live owner may be
-rearming and keeps its record. Exit and exec detach quiesced owners by
-identity. The publication lock never nests with a wait bucket. Detach
-precedes ticket completion, dropping the pin and freeing the object, all
-outside the scan locks.
+lock and one `task` snapshot in that order. A live owner on another CPU may
+be rearming and keeps its record. A replacement thread in the same slot
+cannot keep a departed owner's pin alive. Exit and exec detach quiesced
+owners by identity. The publication lock never nests with a wait bucket.
+Detach precedes ticket completion, dropping the pin and freeing the object,
+all outside the scan locks.
 
 **Signal interruption.** Under the waiter's `task` lock, `signal_wait`
 checks the ticket and either wins, observes a completed matching ticket,
@@ -394,6 +398,7 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | `scripts/test_ext4_gate_concurrency.py` | Provider gates under host-thread races |
 | `scripts/test_linux_file_io_equivalence.py` | Free and BKL file paths on ten profiles, plus hosted races over offsets, descriptor replacement, append and status flags |
 | `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |
-| `scripts/test_native_pipe_signal.py` | Pipe and UNIX stream owner, waker, signal, timeout, teardown and prune races, plus ordinary console output |
-| `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls |
+| `scripts/test_native_pipe_signal.py` | Pipe and UNIX stream owner, waker, signal, timeout, teardown and prune races, singleton checks against a held task lock, and two writers on the console |
+| `scripts/test_wait_hash.py` | Wait channels: insert against wake, owner release, and the cutoff of a wake |
+| `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls, pipe retirement during a wake, and the rights collector against the last pin |
 | `scripts/test_static_dispatch.py` | The `bkl_required` rows on all ten profiles |

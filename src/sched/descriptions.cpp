@@ -255,6 +255,13 @@ void SchedulerState::count_pipe_endpoints(const OpenFileDescription& description
     }
 }
 
+const OpenFileDescription* SchedulerState::referenced_description(u16 id) const
+{
+    const OfdGuard table(ofd_table_);
+    const auto* open = open_description(id);
+    return open && open->references ? open : nullptr;
+}
+
 Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u16 description, bool close_on_exec)
 {
     // The slot under files, the description under ofd_table.
@@ -382,11 +389,10 @@ Status SchedulerState::retain_description(u16 id)
 
 bool SchedulerState::release_unless_last(u16 id)
 {
-    // The non-last branch of release_description: only the count changes
-    // (endpoint counts move with a description's first and last reference).
+    // A queue reference cannot keep the description externally reachable.
     const OfdGuard table(ofd_table_);
     auto* open = open_description(id);
-    if (!open || open->references <= 1)
+    if (!open || open->references <= 1 || open->references - 1 == open->unix_queue_references)
     {
         return false;
     }
@@ -424,11 +430,15 @@ Status SchedulerState::release_description(u16 id)
         if (!open->references)
         {
             pipe = open->pipe;
-            unix_write_pipe = open->unix_write_pipe;
+            if (open->unix_write_pipe != pipe)
+            {
+                unix_write_pipe = open->unix_write_pipe;
+            }
             for (const auto index : {pipe, unix_write_pipe})
             {
                 if (index < pipes_.size())
                 {
+                    ++pipes_[index].closing;
                     owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), index);
                     owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), index);
                 }
@@ -571,25 +581,16 @@ Status SchedulerState::release_description(u16 id)
         }
         wake_waiters(ThreadWaitReason::pipe_read, index);
         wake_waiters(ThreadWaitReason::pipe_write, index);
-        if (!pipe_has_endpoint(index, false) && !pipe_has_endpoint(index, true))
+        const auto released = finish_pipe_close(index);
+        if (result && !released)
         {
-            const auto released = retire_pipe(index);
-            if (result && !released)
-            {
-                result = released;
-            }
+            result = released;
         }
     };
-    if (pipe < pipes_.size())
-    {
-        wake_and_retire(pipe);
-        if (unix_write_pipe != pipe)
-        {
-            wake_and_retire(unix_write_pipe);
-        }
-    }
+    wake_and_retire(pipe);
+    wake_and_retire(unix_write_pipe);
     // The rights collection runs only while rights are in flight (spec 4.13).
-    if (!collecting_unix_rights_ && rights_in_flight())
+    if (rights_in_flight())
     {
         const auto collected = collect_unix_rights();
         if (result && !collected)
@@ -1028,7 +1029,7 @@ bool SchedulerState::pipe_endpoint_audit(u16 pipe, bool writable) const
     return false;
 }
 
-// The caller holds the pipe lock, or reads under the kernel lock.
+// The caller holds the pipe lock.
 bool SchedulerState::pipe_has_endpoint(u16 pipe, bool writable) const
 {
     if (pipe >= pipes_.size())
@@ -1036,12 +1037,8 @@ bool SchedulerState::pipe_has_endpoint(u16 pipe, bool writable) const
         return false;
     }
     const bool counted = (writable ? pipes_[pipe].writers : pipes_[pipe].readers) != 0;
-    // The scan reads the description table, which is valid only under
-    // ofd_table (debug kernels only; before the runtime armed its checks
-    // nothing else runs). Free calls change the table without the kernel lock
-    // since WP7a, so a caller holding just the pipe lock (ofd_table is a lower
-    // rank) skips it rather than compare against a moving table.
-    const bool scan_valid = ofd_table_.owned_by_current_cpu() || !smp::bkl_checks_armed.load(std::memory_order_relaxed);
+    // Even locked teardown can run beside changes to the description table.
+    const bool scan_valid = ofd_table_.owned_by_current_cpu();
     if constexpr (smp::lock_debug_enabled)
     {
         if (scan_valid && pipes_[pipe].used && pipe_endpoint_audit(pipe, writable) != counted)
@@ -1109,7 +1106,7 @@ void SchedulerState::unclaim_pipe(u16 pipe)
     }
     const OfdGuard table(ofd_table_);
     const PipeGuard guard(pipe_locks_[pipe]);
-    if (!pipes_[pipe].readers && !pipes_[pipe].writers && !pipes_[pipe].rights_count)
+    if (!pipes_[pipe].closing && !pipes_[pipe].readers && !pipes_[pipe].writers && !pipes_[pipe].rights_count)
     {
         pipes_[pipe] = {};
     }
@@ -1244,6 +1241,49 @@ void SchedulerState::trim_pipe_pages(PipeBuffer& buffer)
     }
 }
 
+// Neither end may close while the other is still an uncounted reservation.
+Status SchedulerState::install_endpoints(
+    ProcessResources& resources,
+    std::span<DescriptorSlot> slots,
+    std::span<const u16> descriptions,
+    bool close_on_exec
+)
+{
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("scheduler shutdown admission is closed");
+    }
+    if (slots.size() != descriptions.size())
+    {
+        return Status::invalid_argument("endpoint reservation count mismatch");
+    }
+    const FilesGuard files(resources.files_lock.lock());
+    const OfdGuard table(ofd_table_);
+    for (const auto& slot : slots)
+    {
+        const auto* target = resources.files.entry(slot.fd);
+        if (!slot || !target || target->used || target->reservation != slot.token)
+        {
+            return Status::busy("endpoint descriptor reservation was lost");
+        }
+    }
+    for (usize i = 0; i < slots.size(); ++i)
+    {
+        auto& open = descriptions_[descriptions[i]];
+        open.references = 1;
+        count_pipe_endpoints(open, +1);
+        auto& slot = slots[i];
+        *resources.files.entry(slot.fd) = FileDescriptor{
+            .used = true,
+            .close_on_exec = close_on_exec,
+            .description = descriptions[i],
+            .installation = slot.token
+        };
+        slot = {};
+    }
+    return {};
+}
+
 Result<std::array<i32, 2>> SchedulerState::create_pipe(
     ProcessResources& resources,
     bool close_on_exec,
@@ -1334,8 +1374,18 @@ Result<std::array<i32, 2>> SchedulerState::create_pipe(
         unclaim_pipe(pipe[0]);
         return !reader ? reader.status() : writer.status();
     }
-    static_cast<void>(install_reserved_descriptor(resources, slots[0], reader.value(), close_on_exec));
-    static_cast<void>(install_reserved_descriptor(resources, slots[1], writer.value(), close_on_exec));
+    if (auto status = install_endpoints(resources, slots, std::array{reader.value(), writer.value()}, close_on_exec);
+        !status)
+    {
+        discard_description(reader.value());
+        discard_description(writer.value());
+        for (auto& taken : slots)
+        {
+            cancel_descriptor_slot(resources, taken);
+        }
+        unclaim_pipe(pipe[0]);
+        return status;
+    }
     return fds;
 }
 
@@ -1433,7 +1483,8 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
         unclaim();
         return !first ? first.status() : second.status();
     }
-    if (auto status = install_reserved_descriptor(resources, slots[0], first.value(), close_on_exec); !status)
+    if (auto status = install_endpoints(resources, slots, std::array{first.value(), second.value()}, close_on_exec);
+        !status)
     {
         discard_description(first.value());
         discard_description(second.value());
@@ -1441,14 +1492,6 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
         {
             cancel_descriptor_slot(resources, taken);
         }
-        unclaim();
-        return status;
-    }
-    if (auto status = install_reserved_descriptor(resources, slots[1], second.value(), close_on_exec); !status)
-    {
-        cancel_descriptor_slot(resources, slots[1]);
-        static_cast<void>(close_descriptor(resources, fds[0]));
-        discard_description(second.value());
         unclaim();
         return status;
     }

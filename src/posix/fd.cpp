@@ -758,8 +758,8 @@ Result<DescriptorReadiness> PosixService::poll_description(u16 id, ReadyEvents r
     {
         return Status::not_initialized("POSIX service not initialized");
     }
-    const auto* entry = scheduler_->open_description(id);
-    if (!entry || !entry->references)
+    const auto* entry = scheduler_->referenced_description(id);
+    if (!entry)
     {
         return DescriptorReadiness{.events = ReadyEvents::invalid};
     }

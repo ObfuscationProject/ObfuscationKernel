@@ -229,7 +229,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     auto blocked_caller = [&]
     {
         const auto* thread = kernel.scheduler().find_thread(pid, calling_tid);
-        return thread && thread->state == sched::ProcessState::blocked;
+        return thread && kernel.scheduler().wait_snapshot(*process, *thread).state == sched::ProcessState::blocked;
     };
     auto& space = process->resources().native_space;
     const auto number = static_cast<N>(call.number);
@@ -844,8 +844,7 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                     cancel_child_wait(kernel, entry.object);
                 }
             }
-            usize live = 0;
-            live += process->live_count();
+            const auto live = process->live_count();
             static_cast<void>(retire_robust(kernel, *process, thread->tls, thread->tid));
             clear_child_tid(kernel, *process, thread->tls, live > 1);
             if (!runtime_failure)
@@ -2222,7 +2221,7 @@ void route_descriptor(Kernel& kernel, sched::ProcessControlBlock& process, i32 f
     // its reference may be the description's last (a sibling closed the
     // slot); that release needs no kernel lock (drop_route_pin).
     auto& pinned =
-        route.pinned.emplace(kernel.scheduler().pin_descriptor(process.resources(), fd, process.live_count() > 1));
+        route.pinned.emplace(kernel.scheduler().pin_descriptor(process.resources(), fd, process.live_count() != 1));
     const auto* description = pinned.get();
     if (!description || !description->used)
     {
@@ -2301,23 +2300,17 @@ bool route_module_file(Kernel& kernel, sched::ProcessControlBlock& process, i32 
     {
         return false;
     }
-    const auto* slot = process.fd_table().entry(fd);
-    const auto* open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-    if (!open || !open->module_file)
+    // The ioctl probe also runs beside a sibling's close.
+    auto pin = kernel.scheduler().pin_descriptor(process.resources(), fd, process.live_count() != 1);
+    if (!pin || !pin->module_file)
     {
         return false;
     }
-    route_descriptor(kernel, process, fd, route);
-    if (route.free && route.pinned && route.pinned->get() && route.pinned->get()->module_file)
-    {
-        return true;
-    }
-    // Closed or replaced meanwhile: the ordinary rule decides.
-    route.pinned.reset();
-    route.fd = -1;
-    route.free = route.bail_out = false;
+    route.fd = fd;
+    route.pinned.emplace(std::move(pin));
+    route.free = true;
     route.family = smp::KernelFamily::fd;
-    return false;
+    return true;
 }
 
 // Drops a route's pin (spec 3.6) with or without the kernel lock. A last
@@ -2461,7 +2454,12 @@ void route_fd(
     SyscallRoute& route
 )
 {
-    if (process.live_count() != 1 || fd < 0 || fd >= static_cast<i32>(sched::max_process_fds))
+    if (process.live_count() != 1)
+    {
+        route.bail_out = true;
+        return;
+    }
+    if (fd < 0 || fd >= static_cast<i32>(sched::max_process_fds))
     {
         return;
     }
@@ -2485,7 +2483,7 @@ void route_fd(
 
 void route_io(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread, SyscallRoute& route)
 {
-    route.free = process.live_count() == 1 && !owns_call_state(process, thread) && !route.console;
+    route.free = !route.bail_out && process.live_count() == 1 && !owns_call_state(process, thread) && !route.console;
     route.bail_out = !route.free;
 }
 
@@ -2858,7 +2856,7 @@ i64 free_file_call(
         }
         bool would_block{};
         const auto result = linux_file_io::regular_rw(access, writing, route.fd, address, size, would_block);
-        if (would_block && thread.state == sched::ProcessState::blocked)
+        if (would_block && kernel.scheduler().wait_snapshot(process, thread).state == sched::ProcessState::blocked)
         {
             complete = false;
         }
@@ -3622,7 +3620,7 @@ bool step(Kernel& kernel)
                 return linux ? route_linux<profile>(kernel, *process, *running)
                              : route_native(kernel, *process, *running);
             }
-            if (!lock.held() && !deferred_trap && !dispatch_policy::bkl_dispatch_forced)
+            if (!lock.held() && !deferred_trap && !dispatch_policy::bkl_dispatch_forced && process->live_count() == 1)
             {
                 if (const auto call = pipe_continuation(*running); call.object.pool)
                 {

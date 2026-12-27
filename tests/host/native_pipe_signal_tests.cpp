@@ -6,6 +6,25 @@
 
 #include <barrier>
 #include <source_location>
+#include <string>
+
+#ifdef OK_HOSTED_LOCK_MODEL
+namespace
+{
+std::string console_bytes;
+bool recording{};
+std::atomic<bool> between_copies{}, peer_finished{};
+uptr boundary{};
+} // namespace
+
+extern "C" void ok_platform_console_write_char(char value)
+{
+    if (recording)
+    {
+        console_bytes += value;
+    }
+}
+#endif
 
 namespace
 {
@@ -600,6 +619,191 @@ void retire_race(Kernel& kernel, bool exec)
     retire(kernel, group);
 }
 
+void console_writes(Kernel& kernel, bool vectored)
+{
+    auto a = create(kernel, true);
+    auto b = create(kernel, true);
+    auto& s = kernel.scheduler();
+    auto& first = *s.find(a.pid);
+    auto& second = *s.find(b.pid);
+    sched::OpenFileDescription console{.writable = true};
+    console.terminal_origin = fs::TerminalNodeKind::console;
+    const usize prefix = vectored ? 2 : 256;
+    const std::string request = vectored ? "\x1b[31mred\x1b[0m" : std::string(500, 'x');
+    std::memcpy(mock::memory.data() + output - hw::user_begin, request.data(), request.size());
+    mock::memory[output - hw::user_begin + 600] = std::byte{'!'};
+    boundary = output + prefix;
+    const native::PipeVector parts[]{{output, vectored ? prefix : request.size()}, {boundary, request.size() - prefix}};
+    const native::PipeVector other{output + 600, 1};
+    between_copies = false;
+    peer_finished = false;
+    native::flush_emit();
+    console_bytes.clear();
+    recording = true;
+    // Give the peer the whole gap. Only the writer gate can keep it out.
+    mock::before_input = [](uptr address)
+    {
+        CHECK(!native::runtime_kernel->scheduler().tty_lock().owned_by_current_cpu());
+        if (address == boundary)
+        {
+            between_copies.store(true);
+            while (!peer_finished.load() && !(smp::cpu_mode(0) & smp::cpu_mode_spinning))
+            {
+                std::this_thread::yield();
+            }
+        }
+    };
+    race(
+        [&]
+        {
+            bool complete = true;
+            CHECK(
+                native::tty_console_write(
+                    kernel,
+                    first,
+                    first.leader(),
+                    console,
+                    {parts, vectored ? 2u : 1u},
+                    1,
+                    complete
+                )
+                == static_cast<i64>(request.size())
+            );
+            CHECK(complete);
+        },
+        [&]
+        {
+            while (!between_copies.load())
+            {
+                std::this_thread::yield();
+            }
+            bool complete = true;
+            CHECK(native::tty_console_write(kernel, second, second.leader(), console, {&other, 1}, 1, complete) == 1);
+            CHECK(complete);
+            peer_finished.store(true);
+        }
+    );
+    recording = false;
+    mock::before_input = nullptr;
+    CHECK(console_bytes == request + "!");
+    retire(kernel, b);
+    retire(kernel, a);
+}
+
+void task_observation(Kernel& kernel)
+{
+    auto group = create(kernel, true);
+    auto& s = kernel.scheduler();
+    auto& p = *s.find(group.pid);
+    auto& thread = p.leader();
+    auto pin = s.pin(group.pid);
+    // Force each observer against a task transition on the other CPU.
+    const auto serialized = [&](auto observe)
+    {
+        std::atomic<bool> done{};
+        std::thread reader;
+        {
+            sched::TaskGuard guard{*pin.slot()};
+            reader = std::thread(
+                [&]
+                {
+                    const smp::ScopedHostedCpu cpu{0};
+                    observe();
+                    done.store(true);
+                }
+            );
+            while (!done.load() && !(smp::cpu_mode(0) & smp::cpu_mode_spinning))
+            {
+                std::this_thread::yield();
+            }
+            CHECK(!done.load());
+        }
+        reader.join();
+    };
+    frame(kernel, group, 1);
+    for (const auto syscall : {1, 20, 11})
+    {
+        thread.native_frame.registers[14] = syscall;
+        serialized([&] { CHECK(native::route_linux<lu::Profile::x86_64>(kernel, p, thread).free); });
+    }
+    serialized([&] { CHECK(p.state() == sched::ProcessState::running); });
+    // The sibling check precedes the refusal to change kernel credentials.
+    const auto keep = [](auto, std::span<const u8>) { return Status::success(); };
+    const auto linux_ids = user::linux_credentials::select<lu::Profile::x86_64>(117);
+    const auto native_ids = user::native_credentials::select(syscall::Number::setresuid);
+    CHECK(linux_ids && native_ids);
+    std::array<u64, 6> unchanged{};
+    unchanged.fill(~u64{0});
+    serialized(
+        [&] { CHECK(user::linux_credentials::dispatch<lu::Profile::x86_64>(p, *linux_ids, unchanged, keep) == -1); }
+    );
+    serialized([&] { CHECK(user::native_credentials::dispatch(p, *native_ids, unchanged, keep) == -1); });
+    const auto observes = [](smp::LockStat stat, auto work)
+    {
+        const auto before = smp::lock_stat_total(stat, false);
+        work();
+        CHECK(smp::lock_stat_total(stat, false) > before);
+    };
+    observes(
+        smp::LockStat::files,
+        [&]
+        {
+            native::SyscallRoute route;
+            CHECK(!native::route_module_file(kernel, p, 1, route));
+        }
+    );
+    observes(smp::LockStat::task, [&] { native::audit_probed_poll(kernel, {group.pid, group.reader}); });
+    observes(smp::LockStat::ofd_table, [&] { CHECK(kernel.posix().ready_events(1, posix::ReadyEvents::writable)); });
+    observes(smp::LockStat::ofd_table, [&] { CHECK(native::desktop_target(kernel, p, 1).description); });
+    native::PosixTimer timer{.thread = group.reader};
+    serialized([&] { CHECK(!native::target_gone(kernel, group.pid, timer)); });
+    serialized([&] { static_cast<void>(native::record_queued(kernel, group.pid, timer)); });
+    auto* timers = native::acquire_timers(group.pid);
+    CHECK(timers);
+    const auto before = smp::lock_stat_total(smp::LockStat::task, false);
+    CHECK(native::service_timers(kernel, *timers, mock::now));
+    CHECK(smp::lock_stat_total(smp::LockStat::task, false) == before);
+    *timers = {};
+    const auto pair = kernel.posix().pipe(0);
+    CHECK(pair);
+    arm(kernel, group, pair.value()[0]);
+    serialized([&] { CHECK(!native::resume_needs_lock(kernel, {}, p, thread)); });
+    const auto sibling = s.create_thread(group.pid, thread.context);
+    CHECK(sibling && native::resume_needs_lock(kernel, {}, p, thread));
+    CHECK(s.exit_thread(group.pid, sibling.value()));
+    pin.release();
+    retire(kernel, group);
+}
+
+void reuse_before_prune(Kernel& kernel)
+{
+    auto group = create(kernel);
+    auto& s = kernel.scheduler();
+    auto& p = *s.find(group.pid);
+    const auto pair = kernel.posix().pipe(0);
+    CHECK(pair);
+    arm(kernel, group, pair.value()[0]);
+    auto* old = s.find_thread(group.pid, group.reader);
+    const auto lease = old->entry_stack;
+    const auto call = native::pipe_continuation(*old);
+    leader(kernel, group);
+    CHECK(kernel.posix().close(pair.value()[0]));
+    CHECK(native::retire_native_thread(*old));
+    CHECK(s.exit_thread(group.pid, group.reader));
+    const auto next = s.create_thread_prepared(group.pid, p.leader().context, native::prepare_native_thread);
+    CHECK(next && next.value() != group.reader);
+    auto* worker = s.find_thread(group.pid, next.value());
+    CHECK(worker == old && worker->entry_stack.slot == lease.slot && worker->entry_stack != lease);
+    CHECK(!native::vacant_pipe_slot(*worker));
+    native::prune_pipe_waits(kernel);
+    CHECK(native::vacant_pipe_slot(*worker));
+    CHECK(!native::pipe_read_objects.resolve(call.object));
+    CHECK(!s.pipe_readiness(call.pipe).value().readers);
+    CHECK(native::retire_native_thread(*worker));
+    CHECK(s.exit_thread(group.pid, next.value()));
+    retire(kernel, group);
+}
+
 void free_pipe_races(Kernel& kernel)
 {
     CHECK(kernel.scheduler().configure_cpus(2));
@@ -610,8 +814,11 @@ void free_pipe_races(Kernel& kernel)
         const auto& slot = native::runtime_kernel->scheduler().cpu_slot(smp::current_cpu());
         return slot.pid == pid && slot.tid == tid;
     };
+    task_observation(kernel);
+    reuse_before_prune(kernel);
     for (bool vector : {false, true})
     {
+        console_writes(kernel, vector);
         auto group = create(kernel, true);
         frame(kernel, group, 1);
         auto& thread = kernel.scheduler().find(group.pid)->leader();

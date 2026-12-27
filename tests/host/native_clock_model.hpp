@@ -30,6 +30,9 @@ alignas(16) std::array<std::byte, OK_NATIVE_MODEL_MEMORY_BYTES> memory{};
 uptr forbidden{};
 uptr write_forbidden{};
 usize copies{};
+#ifdef OK_HOSTED_LOCK_MODEL
+void (*before_input)(uptr){};
+#endif
 u64 copy_clock_step{};
 usize outputs{};
 usize partial_output{};
@@ -287,6 +290,12 @@ bool user_range(const AddressSpace&, uptr address, usize size, bool write)
 
 Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size)
 {
+#ifdef OK_HOSTED_LOCK_MODEL
+    if (mock::before_input)
+    {
+        mock::before_input(address);
+    }
+#endif
     ++mock::copies;
     mock::now += mock::copy_clock_step;
     mock::last_input = address;

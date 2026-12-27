@@ -145,14 +145,27 @@ Result<u64> base_now(const PosixTimer& timer, u64 monotonic)
     return timer.realtime ? realtime_now() : Result<u64>(monotonic);
 }
 
+sched::ThreadControlBlock* timer_target(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid)
+{
+    auto& scheduler = kernel.scheduler();
+    auto* process = scheduler.find(pid);
+    auto* thread = process ? scheduler.find_thread(pid, tid) : nullptr;
+    if (!thread)
+    {
+        return nullptr;
+    }
+    const auto target = scheduler.wait_snapshot(*process, *thread);
+    return target.tid == tid && target.live() ? thread : nullptr;
+}
+
 // The queue that holds a POSIX timer's record: its target thread or the process.
 template <typename Visit>
 bool with_queue(Kernel& kernel, sched::ProcessId pid, const PosixTimer& timer, Visit&& visit)
 {
     if (timer.thread)
     {
-        auto* thread = kernel.scheduler().find_thread(pid, timer.thread);
-        auto* queue = thread && thread->state != sched::ProcessState::exited ? private_signal_queue(*thread) : nullptr;
+        auto* thread = timer_target(kernel, pid, timer.thread);
+        auto* queue = thread ? private_signal_queue(*thread) : nullptr;
         return queue && visit(*queue);
     }
     auto* state = private_signal_find(pid);
@@ -185,8 +198,7 @@ bool target_gone(Kernel& kernel, sched::ProcessId pid, const PosixTimer& timer)
     {
         return false;
     }
-    const auto* thread = kernel.scheduler().find_thread(pid, timer.thread);
-    return !thread || thread->state == sched::ProcessState::exited;
+    return !timer_target(kernel, pid, timer.thread);
 }
 
 // A signalled interval timer whose record left its queue was dequeued at the
@@ -396,7 +408,7 @@ void schedule_timers(sched::ProcessId pid)
 bool service_timers(Kernel& kernel, ProcessTimers& timers, u64 now)
 {
     auto* process = kernel.scheduler().find(timers.pid);
-    if (!process || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited)
+    if (!process || process->departed())
     {
         timers = {};
         schedule_timers(timers);
@@ -495,8 +507,8 @@ i64 create_timer(Kernel& kernel, sched::ProcessControlBlock& process, const std:
     if (event.notify == lu::sigev_thread_id)
     {
         const auto* thread =
-            event.thread > 0 ? kernel.scheduler().find_thread(process.pid(), static_cast<u32>(event.thread)) : nullptr;
-        if (!thread || thread->state == sched::ProcessState::exited)
+            event.thread > 0 ? timer_target(kernel, process.pid(), static_cast<u32>(event.thread)) : nullptr;
+        if (!thread)
         {
             return -22;
         }

@@ -42,9 +42,11 @@ Current behaviour:
 Scope. Terminal state (the PTY transport, every terminal, console input and
 the terminal namespace) is under the `tty` lock ([locking](locking.md)).
 Ordinary console write and writev by single-threaded callers run without
-the kernel lock. The writer samples TOSTOP under `tty` before the job check
-and copies user bytes outside the lock. Echo and output processing use
-`tty`, and the console lock serializes emission. A background job-control
+the kernel lock. The job check samples TOSTOP, terminal association,
+foreground group and caller group together under `tty` then `task_table`.
+The console writer gate keeps one call together across vectors, copy
+chunks and the final flush. Echo takes the same gate. Output processing
+uses `tty` and user copies run outside that spin lock. A background job-control
 signal retries under the kernel lock before output. Console input and
 control, another process's terminal association, PTY wait resumes, setsid
 and setpgid still use the kernel lock.

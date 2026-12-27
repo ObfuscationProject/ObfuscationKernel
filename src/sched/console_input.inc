@@ -22,14 +22,15 @@ Result<u32> SchedulerState::claim_console(ProcessId target)
     if (!caller || !console_input_.manager(caller->pid()))
         return Status::denied("console claim requires the running boot init");
     auto *child = find(target);
-    if (!child || child->parent_pid() != caller->pid() || child->console_epoch_ ||
-        child->execution() != ProcessExecution::user_process ||
-        child->state() == ProcessState::zombie || child->state() == ProcessState::exited ||
-        !child->children().empty())
+    if (!child || child->parent_pid() != caller->pid() || child->console_epoch_
+        || child->execution() != ProcessExecution::user_process || child->departed() || !child->children().empty())
+    {
         return Status::denied("console claim requires a new direct user child");
-    usize live = 0;
-    live += child->live_count();
-    if (live != 1) return Status::denied("console claim requires one live child thread");
+    }
+    if (child->live_count() != 1)
+    {
+        return Status::denied("console claim requires one live child thread");
+    }
     const TtyLock::Guard tty(tty_lock_);
     auto issued = console_input_.claim(caller->pid(), target);
     if (issued)
@@ -74,13 +75,10 @@ Status SchedulerState::flush_console(u32 expected_epoch)
 
 bool SchedulerState::console_authorized(ProcessId pid, u32 expected_epoch) const
 {
-    const auto live = [](const ProcessControlBlock *process) {
-        if (!process || process->execution() != ProcessExecution::user_process ||
-            process->state() == ProcessState::zombie || process->state() == ProcessState::exited)
-            return false;
-        for (const auto &thread : process->thread_records())
-            if (thread.state != ProcessState::exited) return true;
-        return false;
+    const auto live = [](const ProcessControlBlock* process)
+    {
+        return process && process->execution() == ProcessExecution::user_process && !process->departed()
+               && process->live_count();
     };
     const auto *process = find(pid);
     return live(process) && live(find(console_input_.leader())) &&
@@ -175,14 +173,15 @@ std::optional<TerminalRef> SchedulerState::controlling_terminal(const ProcessCon
 
 TerminalJobFacts SchedulerState::terminal_job_facts(ProcessId pid, TerminalRef ref) const
 {
-    const auto *process = find(pid);
-    // The terminal's association and foreground under tty (WP7a: a free
-    // terminal call checks them without the kernel lock).
+    // setpgid changes the caller's group under the task table.
     const TtyLock::Guard tty(tty_lock_);
+    const TableHold table{task_table_};
+    const auto* process = find(pid);
     const auto *target = terminal(ref);
     if (!process || !target) return {};
     const auto ctty = controlling_terminal(*process);
     TerminalJobFacts facts{};
+    facts.tostop = (target->termios.lflag & tty::lflag::tostop) != 0;
     facts.is_ctty = ctty && *ctty == ref;
     facts.has_foreground = target->foreground != 0;
     facts.pgrp = process->process_group_id();
@@ -597,9 +596,14 @@ void SchedulerState::cancel_console_epoch(u32 epoch)
 {
     for (auto &process : process_range())
         for (auto &thread : process.thread_records())
-            if (thread.state == ProcessState::blocked && thread.wait_reason == ThreadWaitReason::console_read &&
-                thread.wait_key == epoch)
-                static_cast<void>(complete_wait(thread.wait_registration.ticket(), WaitCompletion::cancelled));
+        {
+            const auto wait = wait_snapshot(process, thread);
+            if (wait.active && wait.state == ProcessState::blocked && wait.reason == ThreadWaitReason::console_read
+                && wait.key == epoch)
+            {
+                static_cast<void>(complete_wait(wait.ticket, WaitCompletion::cancelled));
+            }
+        }
     // Polls watching the console channel see the lost authority (POLLHUP).
     wake_waiters(ThreadWaitReason::console_read, epoch);
 }

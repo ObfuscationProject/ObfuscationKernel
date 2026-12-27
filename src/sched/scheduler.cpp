@@ -253,6 +253,7 @@ Result<ProcessId> SchedulerState::create_process_with_pid(
     // Built in place: the slot is an embryo, so nothing else reaches its PCB.
     auto& process = slot->pcb;
     process = ProcessControlBlock{pid, validated_name.view()};
+    process.task_lock_ = &slot->task;
     process.process_slot_ = static_cast<u16>(slot - slots_.data());
     process.start_ns_ = accounting_now();
     ++created_processes_;
@@ -1042,8 +1043,8 @@ bool SchedulerState::eligible_on(ThreadHandle handle, smp::CpuId queue, smp::Cpu
     }
     const auto& slot = slots_[handle.index / max_threads_per_process];
     const auto& process = slot.pcb;
-    if (!slot.visible() || process.state() == ProcessState::zombie || process.state() == ProcessState::exited
-        || process.job_.stopped || slot.flagged(RunFlag::frozen))
+    // The victim's queue lock is held, so no task lock may be taken here.
+    if (!slot.visible() || process.departed() || process.job_.stopped || slot.flagged(RunFlag::frozen))
     {
         return false;
     }
@@ -1454,7 +1455,8 @@ SchedulerState::WaitSnapshot SchedulerState::wait_snapshot(
         registration.active() ? thread.wait_key : thread.completed_key,
         registration.completion(),
         registration.active(),
-        thread.probe || thread.queued_cpu != no_cpu
+        thread.probe || thread.queued_cpu != no_cpu,
+        thread.tid
     };
 }
 
@@ -1956,13 +1958,7 @@ Status SchedulerState::block_process(ProcessId pid)
             forget_queued_locked(slot, thread);
         }
     }
-    for (usize i = 0; i < cpu_slots_.size(); ++i)
-    {
-        if (cpu_slots_[i].pid == pid)
-        {
-            vacate_cpu_slot(i);
-        }
-    }
+    clear_current(*process);
     return Status::success();
 }
 
@@ -2534,6 +2530,7 @@ Status SchedulerState::drain_all_resources()
 
 usize SchedulerState::open_description_count() const
 {
+    const OfdTableLock::Guard table(ofd_table_);
     usize count = 0;
     for (const auto& open : descriptions_)
     {
@@ -2545,13 +2542,15 @@ usize SchedulerState::open_description_count() const
     return count;
 }
 
-void SchedulerState::clear_current(ProcessId pid)
+void SchedulerState::clear_current(ProcessControlBlock& process)
 {
-    for (usize cpu = 0; cpu < cpu_slots_.size(); ++cpu)
+    // Only this group is quiesced. Other CPUs change their slots without the BKL.
+    TaskHold hold{task_slot(process)};
+    for (const auto& thread : process.thread_records())
     {
-        if (cpu_slots_[cpu].pid == pid)
+        if (thread.on_cpu < cpu_slots_.size())
         {
-            vacate_cpu_slot(cpu);
+            vacate_cpu_slot(thread.on_cpu);
         }
     }
 }
@@ -2633,24 +2632,28 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     {
         return Status::would_block("fork process or child table capacity exceeded");
     }
-    // Preflight every duplicated OFD edge before publishing or retaining child state.
-    for (const auto& slot : source->fd_table().entries())
+    // A different process can drop a pin even during locked fork.
     {
-        if (slot.used)
+        const FilesLock::Lock::Guard files(source->resources().files_lock.lock());
+        const OfdTableLock::Guard table(ofd_table_);
+        for (const auto& slot : source->fd_table().entries())
         {
-            const auto* open = open_description(slot.description);
-            if (!open || !open->references)
+            if (slot.used)
             {
-                return Status::bad_descriptor("fork found a stale open description");
-            }
-            usize increment{};
-            for (const auto& other : source->fd_table().entries())
-            {
-                increment += other.used && other.description == slot.description;
-            }
-            if (open->references > ~usize{0} - increment)
-            {
-                return Status::overflow("fork open description references would overflow");
+                const auto* open = open_description(slot.description);
+                if (!open || !open->references)
+                {
+                    return Status::bad_descriptor("fork found a stale open description");
+                }
+                usize increment{};
+                for (const auto& other : source->fd_table().entries())
+                {
+                    increment += other.used && other.description == slot.description;
+                }
+                if (open->references > ~usize{0} - increment)
+                {
+                    return Status::overflow("fork open description references would overflow");
+                }
             }
         }
     }
@@ -3004,6 +3007,10 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         current.tid = thread.tid;
         current.thread = &thread;
     }
+    if (!on_this_cpu)
+    {
+        clear_current(*process);
+    }
     // Siblings hold nothing any more (their leases are escrowed): their
     // slots are cleared in place and the leader's slot carries the image.
     for (usize index = 1; index < max_threads_per_process; ++index)
@@ -3063,10 +3070,6 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         reset_wait();
     }
     notify_cpu(placed);
-    if (!on_this_cpu || !in_table(*process))
-    {
-        clear_current(pid);
-    }
     return Status::success();
 }
 
@@ -3156,7 +3159,7 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
         set_process_deadline(index, DeadlineHeap<deadline_keys>::never);
     }
     release_resources(process->resources());
-    clear_current(pid);
+    clear_current(*process);
     wake_waiters(ThreadWaitReason::child, pid);
     wake_waiters(ThreadWaitReason::child, 0);
     wake_waiters(ThreadWaitReason::child, child_group_wait_key(process->process_group_id()));
@@ -3342,7 +3345,7 @@ Status SchedulerState::reap_process(ProcessId pid)
     }
     static_cast<void>(reparent_children(pid, 0));
     release_resources(process->resources());
-    clear_current(pid);
+    clear_current(*process);
     for (auto& thread : process->thread_records())
     {
         forget_queued(*process, thread);
@@ -3408,20 +3411,20 @@ Status SchedulerState::detach_completed_child_to_reaper(ProcessId parent, Proces
     {
         return Status::busy("completed child descendants must be reparented first");
     }
-    for (const auto& thread : process->thread_records())
     {
-        if (thread.state != ProcessState::exited || thread.entry_stack.pool || thread.kernel_stack_top
-            || thread.native_active || thread.syscall_pending || thread.native_deadline.armed()
-            || thread.wait_registration.active() || thread.wait_reason != ThreadWaitReason::none || thread.wait_key)
+        TaskHold hold{task_slot(*process)};
+        for (const auto& thread : process->thread_records())
         {
-            return Status::busy("completed child threads must be retired first");
-        }
-    }
-    for (smp::CpuId cpu = 0; cpu < cpu_count_; ++cpu)
-    {
-        if (cpu_slots_[cpu].pid == child)
-        {
-            return Status::busy("completed child is still selected on a CPU");
+            if (thread.state != ProcessState::exited || thread.entry_stack.pool || thread.kernel_stack_top
+                || thread.native_active || thread.syscall_pending || thread.native_deadline.armed()
+                || thread.wait_registration.active() || thread.wait_reason != ThreadWaitReason::none || thread.wait_key)
+            {
+                return Status::busy("completed child threads must be retired first");
+            }
+            if (thread.on_cpu != no_cpu)
+            {
+                return Status::busy("completed child is still selected on a CPU");
+            }
         }
     }
     const auto& resources = process->resources();
@@ -4111,12 +4114,14 @@ void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource s
     // Channel buckets and task locks only (spec 4.3 A2).
     wake_sequences_[wake_sequence_bucket(reason, key)].fetch_add(1, std::memory_order_acq_rel);
     std::array<WaitHashTicket, WaitChannels::wake_batch> batch{};
+    u64 cutoff{};
     for (;;)
     {
         // Detached under the bucket lock, completed after releasing it
         // (bucket -> task never nests). A wait that completed or re-armed
         // since it linked the entry does not match.
-        const auto taken = wait_channels_.take(static_cast<u8>(reason), key, batch);
+        const auto taken = wait_channels_.take(static_cast<u8>(reason), key, batch, cutoff);
+        cutoff = taken.cutoff;
         for (usize i = 0; i < taken.count; ++i)
         {
             if (const auto ticket = pending_ticket(batch[i].index, batch[i].thread, batch[i].generation))

@@ -153,6 +153,20 @@ private:
     std::atomic<usize> generation_{0};
 };
 
+// dequeue_thread checks another queue's entries with that queue locked, so
+// the check may take no task lock.
+void dequeue_from_other_queue()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    const usize from = f.thread(pid).queued_cpu;
+    CHECK(from < cpus);
+    const auto taken = f.scheduler.dequeue_thread(from ? 0 : 1);
+    CHECK(taken && taken->pid == pid);
+    expect_clean_checks();
+}
+
 // Park against complete: CPU 0 arms a wait and parks the thread (put_prev)
 // while CPU 1 completes the ticket. Whichever runs first, the thread ends
 // runnable and queued exactly once (spec 4.2 lost-wakeup proof). Rounds
@@ -622,6 +636,7 @@ void offline_versus_affinity()
 
 int main()
 {
+    dequeue_from_other_queue();
     park_versus_complete();
     steal_versus_requeue();
     idle_versus_push();

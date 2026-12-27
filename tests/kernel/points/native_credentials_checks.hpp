@@ -69,6 +69,7 @@ inline Status check_native_credentials_model()
             return Status::fault("native credential live thread gate failed");
         }
         process.thread_slot(1).state = sched::ProcessState::exited;
+        process.thread_slot(1).slot_state = sched::ThreadSlotState::exited;
         if (call(N::setgid, {1000}) || call(N::setreuid, {1000, 1000}) || call(N::setuid, {1000})
             || call(N::setuid, {0}) != -1 || call(N::setgid, {0}) != -1 || process.credentials().suid != 1000
             || process.credentials().sgid != 1000)

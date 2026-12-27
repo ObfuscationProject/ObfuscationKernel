@@ -35,6 +35,19 @@ lock (`docs/modules/scheduler.md`). `scripts/test_descriptor_races.py` races
 the pipe, AF_UNIX rights and PTY commit paths on host threads with the real
 locks (scope=model).
 
+A pipe or socket pair publishes both descriptor slots together under
+`files` and `ofd_table`. Each closing description holds its buffers through
+both channel wakes. The last close to finish checks the endpoint counts
+under the pipe lock and retires an empty allocation under `ofd_table`.
+Only then can its index be reused. Detached rights are released outside
+both locks.
+
+Sending rights keeps `files` through acquisition of the queue references.
+A continuation pin is an external root until its final release. The UNIX
+rights collector checks for remaining work and marks itself idle in the
+same `ofd_table` hold. A concurrent release is visible to that scan or
+can start another collection.
+
 A blocked pipe or UNIX stream transfer retains the open description and
 copied vector layout in the owner's entry stack slot. A wake retries the
 same request, even if another reader took the data or another writer used

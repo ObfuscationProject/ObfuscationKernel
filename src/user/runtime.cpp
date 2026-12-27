@@ -495,10 +495,10 @@ Status original_init_state(Kernel& kernel)
         kernel.scheduler().find_thread(original_shutdown_owner.process, original_shutdown_owner.leader);
     if (!process || !leader || process->pid() != 1 || process->parent_pid()
         || process->execution() != sched::ProcessExecution::user_process
-        || process->resources().personality != Personality::native || process->state() == sched::ProcessState::created
-        || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-        || leader->state == sched::ProcessState::exited || leader->owner != process->pid() || !leader->native_active
-        || !process->resources().native_space.root || process->resources().native_pages.empty())
+        || process->resources().personality != Personality::native || process->created() || process->departed()
+        || !kernel.scheduler().wait_snapshot(*process, *leader).live() || leader->owner != process->pid()
+        || !leader->native_active || !process->resources().native_space.root
+        || process->resources().native_pages.empty())
     {
         return Status::denied("shutdown original init is not a live native process");
     }
@@ -507,12 +507,7 @@ Status original_init_state(Kernel& kernel)
     {
         return Status::denied("shutdown original init requires all six root identities");
     }
-    usize live{};
-    for (const auto& thread : process->thread_records())
-    {
-        live += thread.state != sched::ProcessState::exited;
-    }
-    if (live != 1 || !leader->entry_stack.pool || !leader->kernel_stack_top)
+    if (process->live_count() != 1 || !leader->entry_stack.pool || !leader->kernel_stack_top)
     {
         return Status::denied("shutdown original init must retain its single leader");
     }
@@ -1069,7 +1064,7 @@ Status terminate_native_process(Kernel& kernel, u64 pid, u8 signal)
     usize live{};
     for (const auto& thread : process->thread_records())
     {
-        if (thread.state != sched::ProcessState::exited)
+        if (kernel.scheduler().wait_snapshot(*process, thread).live())
         {
             if (!thread.native_active || !thread.entry_stack.pool || !thread.kernel_stack_top)
             {

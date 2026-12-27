@@ -124,19 +124,15 @@ Status SchedulerState::release_unix_record(UnixRightsRecord record)
     return result;
 }
 
-// Retires a buffer no description reads or writes any more; its rights
-// records are released after the locks are dropped.
-Status SchedulerState::retire_pipe(u16 pipe)
+// The final close to finish its wakes owns retirement. No old waker can
+// still name the buffer when a callback reuses it.
+Status SchedulerState::finish_pipe_close(u16 pipe)
 {
-    if (pipe >= pipes_.size())
-    {
-        return {};
-    }
     std::array<UnixRightsRecord, max_unix_records> records{};
     {
         const OfdGuard table(ofd_table_);
         const PipeGuard guard(pipe_locks_[pipe]);
-        if (!pipes_[pipe].used || pipe_has_endpoint(pipe, false) || pipe_has_endpoint(pipe, true))
+        if (--pipes_[pipe].closing || pipe_has_endpoint(pipe, false) || pipe_has_endpoint(pipe, true))
         {
             return {};
         }
@@ -236,6 +232,9 @@ Result<usize> SchedulerState::send_unix_rights(
     }
     u16 description = invalid_description;
     std::array<u16, max_unix_rights> ids{};
+    u16 pipe = invalid_description;
+    usize count{};
+    OwedWakeBatch owed{owed_wakes_};
     {
         const FilesGuard files(resources.files_lock.lock());
         const auto* slot = resources.files.entry(fd);
@@ -249,11 +248,6 @@ Result<usize> SchedulerState::send_unix_rights(
             const auto* passed = resources.files.entry(descriptors[index]);
             ids[index] = passed && passed->used ? passed->description : invalid_description;
         }
-    }
-    u16 pipe = invalid_description;
-    usize count{};
-    OwedWakeBatch owed{owed_wakes_};
-    {
         const OfdGuard table(ofd_table_);
         if (!canonical_unix_description(description))
         {
@@ -697,6 +691,12 @@ Status SchedulerState::collect_unix_rights()
                     }
                 }
             }
+            // A later release must see an idle collector or be in this scan.
+            if (pending_child == invalid_description && !detached.used)
+            {
+                collecting_unix_rights_ = false;
+                return result;
+            }
         }
         if (pending_child != invalid_description)
         {
@@ -707,10 +707,6 @@ Status SchedulerState::collect_unix_rights()
             }
             continue;
         }
-        if (!detached.used)
-        {
-            break;
-        }
         const auto released = release_unix_record(detached);
         if (result && !released)
         {
@@ -718,9 +714,4 @@ Status SchedulerState::collect_unix_rights()
         }
         // Callback-driven reuse requires a fresh graph, never a borrowed pointer.
     }
-    {
-        const OfdGuard table(ofd_table_);
-        collecting_unix_rights_ = false;
-    }
-    return result;
 }
