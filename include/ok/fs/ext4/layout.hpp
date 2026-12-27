@@ -771,6 +771,11 @@ private:
     bool frozen_{false};
     Ext4DurableReport report_{};
     std::array<Ext4Node, 128> nodes_{};
+    // Under identity_lock_: unlinked identities and the subset with no references.
+    usize detached_{}, ready_detached_{};
+#ifdef OK_EXT4_GATE_MODEL
+    usize detached_visits_{};
+#endif
     mutable smp::SpinLock identity_lock_{};
     // The operation gate (rank fs_provider): one operation at a time across
     // CPUs. Opened by its holder with identity_lock_ held, after it drained

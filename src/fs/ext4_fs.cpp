@@ -144,8 +144,15 @@ Status Ext4FileSystem::drain_detached()
             {
                 return Status::fault("ext4 cleanup lacks operation admission");
             }
+            if (!ready_detached_)
+            {
+                return {};
+            }
             for (const auto& node : nodes_)
             {
+#ifdef OK_EXT4_GATE_MODEL
+                ++detached_visits_;
+#endif
                 if (node.phase_ == Ext4Node::Phase::detached && !node.references_)
                 {
                     number = node.ino_;
@@ -155,7 +162,7 @@ Status Ext4FileSystem::drain_detached()
         }
         if (!number)
         {
-            return {};
+            return Status::fault("ext4 detached count lost its ready node");
         }
         if (failed_)
         {
@@ -220,15 +227,7 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
             open_gate();
             return status;
         }
-        bool ready{};
-        for (const auto& node : nodes_)
-        {
-            if (node.phase_ == Ext4Node::Phase::detached && !node.references_)
-            {
-                ready = true;
-            }
-        }
-        if (ready)
+        if (ready_detached_)
         {
             continue;
         }
@@ -242,6 +241,8 @@ void Ext4FileSystem::detach(Ext4Node& node)
 {
     smp::ScopedSpinLock guard(identity_lock_);
     node.phase_ = Ext4Node::Phase::detached;
+    ++detached_;
+    ready_detached_ += !node.references_;
 }
 
 bool Ext4FileSystem::owns(const Node& target) const
@@ -1374,12 +1375,9 @@ Status Ext4FileSystem::sync_active()
     // its last description closes, so an interrupted session requires fsck.
     {
         smp::ScopedSpinLock guard(identity_lock_);
-        for (const auto& node : nodes_)
+        if (detached_)
         {
-            if (node.phase_ == Ext4Node::Phase::detached)
-            {
-                return Status::success();
-            }
+            return Status::success();
         }
     }
     std::array<std::byte, 1024> super{};
@@ -2775,6 +2773,8 @@ Status Ext4FileSystem::destroy(u32 ino)
             return Status::busy("ext4 detached inode remains held");
         }
         victim->phase_ = Ext4Node::Phase::retiring;
+        --ready_detached_;
+        --detached_;
     }
     auto data = inode(ino);
     if (!data)
@@ -3470,7 +3470,12 @@ Status Ext4Node::release()
         // An active gate, here or on another CPU, drains this node when it
         // finishes: its holder checks for detached nodes under this lock
         // before it opens the gate.
-        if (references_ || phase_ != Phase::detached || !fs_->gate_.try_enter())
+        if (references_ || phase_ != Phase::detached)
+        {
+            return {};
+        }
+        ++fs_->ready_detached_;
+        if (!fs_->gate_.try_enter())
         {
             return {};
         }

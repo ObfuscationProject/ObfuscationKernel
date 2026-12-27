@@ -85,7 +85,16 @@ reentry from that CPU (a provider callback) returns `busy`, while another CPU
 waits for the gate, marked SPINNING, and then makes its identity checks. The
 hold is recorded at lock rank `fs_provider`, below the description position
 lock. A last release of an unlinked inode runs the drain inline only when the
-gate is free; otherwise the current owner drains it when it finishes.
+gate is free. Otherwise the current owner drains it when it finishes.
+The identity lock protects both the number of detached nodes and the number
+ready for destruction. An empty ready set skips the node walk. The holder
+rechecks readiness under that lock before opening the gate.
+
+Maintained timestamps follow the [strict provider policy](../qualification/MAINTAINED_EXT4_TIMESTAMPS.md).
+Each nonzero regular read, including EOF, needs its own access event. A
+successful executable scatter read is one provider operation with one inode
+fetch and one access event across its spans. Separate reads on the same
+open description still sample the clock independently.
 `Ext4Node::concurrent_io()` reports this self-serialization; journalled mounted
 metadata, RAM, devfs, simplefs and FAT nodes do not claim it.
 

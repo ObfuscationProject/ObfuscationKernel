@@ -168,6 +168,10 @@ void image_read(const Bytes& image)
     const auto before = clock::calls();
     CHECK(file->read(1, a.size()) && file->read(4096, b.size()));
     CHECK(clock::calls() == before + 2);
+#ifdef OK_EXT4_GATE_MODEL
+    std::printf("2 reads, %zu detached visits\n", fs->detached_visits_);
+    CHECK(!fs->detached_visits_);
+#endif
     CHECK(file->read_image(1, parts));
     CHECK(clock::calls() == before + 3);
     CHECK(!std::memcmp(a.data(), data.data() + 1, a.size()) && !std::memcmp(b.data(), data.data() + 4096, b.size()));
@@ -334,6 +338,11 @@ void deferred_release(const Bytes& image)
     auto* other = child(*root, "other");
     CHECK(root->remove("victim", false));
     CHECK(victim->phase_ == Ext4Node::Phase::detached && victim->references_ == 1);
+    CHECK(fs->detached_ == 1 && !fs->ready_detached_);
+    CHECK(victim->query_metadata());
+#ifdef OK_EXT4_GATE_MODEL
+    CHECK(!fs->detached_visits_);
+#endif
     disk.inside_hook = nullptr;
     disk.hold_cpu = 5 + 1;
     std::thread owner(
@@ -350,6 +359,7 @@ void deferred_release(const Bytes& image)
         CHECK(victim->release());
         CHECK(smp::lock_debug_depth(6) == 0);
     }
+    CHECK(fs->ready_detached_ == 1);
     // Deferred: no I/O and no retirement while CPU 5 still owns the gate.
     CHECK(
         disk.writes.load() == writes && victim->references_ == 0 && victim->phase_ == Ext4Node::Phase::detached
@@ -359,6 +369,10 @@ void deferred_release(const Bytes& image)
     owner.join();
     CHECK(victim->phase_ == Ext4Node::Phase::vacant || victim->phase_ == Ext4Node::Phase::tombstone);
     CHECK(disk.writes.load() > writes && gate_open(*fs) && !fs->failed_);
+    CHECK(!fs->ready_detached_ && !fs->detached_);
+#ifdef OK_EXT4_GATE_MODEL
+    CHECK(fs->detached_visits_);
+#endif
     CHECK(other->release());
 }
 
