@@ -548,6 +548,11 @@ template on `ucontext` stacks behind `TaskSwitch` and the host clock behind
   module that unloads: one call at a time against a prediction of every item,
   then from three threads while items and timers run on CPU 0 (`--tsan` runs
   this under the thread sanitizer);
+- 1500 short random runs in which tasks and the work functions themselves
+  flush, cancel and destroy, on two queues with one to three workers, while
+  functions free their item or make a new one in its place. Every wait is
+  compared with the submissions it had to cover, and at the end of each run
+  nothing but an idle worker may be asleep;
 - RCU callbacks after a period, barriers, synchronize in and outside a task,
   a second online CPU that holds a period open until it reports or idles, a
   read-side section that refuses to block.

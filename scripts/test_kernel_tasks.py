@@ -14,7 +14,9 @@ what a task waits for, contend for its mutex and read an RCU-protected object
 the task replaces and poisons after each grace period. That build also runs
 work items at random, first one call at a time against a prediction, then
 from three threads at once: queue, queue again from the function, on two
-queues, delayed work, cancel, flush, destroy and a module that unloads.
+queues, delayed work, cancel, flush, destroy and a module that unloads. More
+random runs wait from tasks and from work functions for items that free
+themselves or give their storage to a new item, and end with nobody asleep.
 --tsan runs the race build under the thread sanitizer. scope=model: no kernel
 stack switch, timer interrupt or IPI runs; the in-guest module-tasks test
 point is the execution check.

@@ -1476,6 +1476,525 @@ struct WorkModel
     }
 };
 
+// Callers that wait. Client tasks and the work functions themselves queue,
+// flush, cancel and destroy at random, on two queues. A function may end its
+// item: it frees the storage, or makes another item there and queues that one
+// at once. Each run is short, and at its end nothing may be asleep but idle
+// workers. One function waits at a time: two that wait for each other are a
+// module's own deadlock.
+struct WaitModel
+{
+    struct Thing;
+
+    struct Queue
+    {
+        ModuleWorkQueue* work{};
+        bool closing{};
+    };
+
+    // One submission, as the model sees it; never reused within a run.
+    struct Submission
+    {
+        Queue* queue{};
+        const Thing* thing{};
+        bool ended{};
+    };
+
+    struct Thing
+    {
+        DelayedWork work{};
+        WaitModel* model{};
+        usize slot{};
+        usize pending{}; // Submission numbers, 0 for none.
+        usize running{};
+        unsigned life{};       // Differs between two things in the same storage.
+        unsigned cancelling{}; // Synchronous cancels in progress.
+    };
+
+    static constexpr usize thing_count = 5, client_count = 4;
+    test::Sequence random{};
+    std::array<Queue, 2> queues{};
+    std::array<Thing*, thing_count> things{};
+    std::vector<Submission> submissions{1};
+    std::array<KernelTask*, client_count> clients{};
+    unsigned budget{}, lives{};
+    bool function_waits{};
+
+    struct Counts
+    {
+        unsigned freed{}, reused{}, moved{}, refused{}, joined_freed{}, stopped_inside{}, flushed_inside{}, stops{};
+    } counts{};
+
+    unsigned pick(unsigned count)
+    {
+        return random.next() % count;
+    }
+
+    Thing* construct(void* storage, usize slot)
+    {
+        auto* thing = new (storage) Thing{};
+        thing->model = this;
+        thing->slot = slot;
+        thing->life = ++lives;
+        thing->work.work.data = thing;
+        thing->work.work.function = run_thing;
+        return things[slot] = thing;
+    }
+
+    void open(Queue& queue)
+    {
+        const auto workers = 1 + pick(3);
+        const bool ordered = workers == 1 && pick(2) != 0;
+        queue = {make_queue(ordered ? WorkQueueKind::ordered : WorkQueueKind::unbound, workers), false};
+    }
+
+    void submit(Thing& thing, Queue& queue)
+    {
+        if (queue.work == nullptr)
+        {
+            return;
+        }
+        const u64 delay = pick(3) != 0 ? 0 : 1 + pick(3000);
+        const bool change = pick(3) == 0;
+        const bool had = thing.pending != 0;
+        const bool taken = change ? tasks.modify_delayed(*queue.work, thing.work, delay, model_module)
+                                  : tasks.queue_delayed(*queue.work, thing.work, delay, model_module);
+        CHECK(!taken || had == change);
+        // A change says false for a new submission and for a refused one.
+        const bool made = taken || (change && !had && thing.work.work.state == WorkState::pending);
+        CHECK(made || queue.work->draining || thing.cancelling != 0 || (had && !change));
+        if (made)
+        {
+            submissions[thing.pending].ended = true;
+            counts.moved += thing.running != 0 && submissions[thing.running].queue != &queue;
+            thing.pending = submissions.size();
+            submissions.push_back({&queue, &thing});
+        }
+    }
+
+    // Whether `queue` lists the thing now, not its timer.
+    static bool listed(const Thing& thing)
+    {
+        return thing.pending != 0 && thing.work.target == nullptr;
+    }
+
+    void flush_thing(Thing& thing, const Thing* self, usize running)
+    {
+        const auto target = thing.pending != 0 ? thing.pending : thing.running;
+        // Refused for the function's own item, for one that needs its worker,
+        // and for one an ordered queue may hold behind its next run.
+        bool refused = &thing == self, behind = false;
+        if (running != 0 && thing.pending != 0)
+        {
+            const auto* queue = submissions[thing.pending].queue;
+            refused |= submissions[running].queue == queue && queue->work->workers == 1;
+            behind = queue->work->kind == WorkQueueKind::ordered && self != nullptr && listed(*self)
+                     && submissions[self->pending].queue == queue;
+        }
+        auto flushed = tasks.flush_work(thing.work.work);
+        if (!flushed)
+        {
+            CHECK((refused || behind) && flushed.status().code() == StatusCode::invalid_argument);
+            ++counts.refused;
+            return;
+        }
+        CHECK(!refused && flushed.value() == (target != 0));
+        CHECK(target == 0 || submissions[target].ended);
+    }
+
+    void cancel_thing(Thing& thing, const Thing* self)
+    {
+        const auto pending = thing.pending, running = thing.running;
+        const auto slot = thing.slot;
+        const auto life = thing.life;
+        const bool own = &thing == self;
+        if (!own)
+        {
+            submissions[pending].ended = true;
+            thing.pending = 0;
+        }
+        ++thing.cancelling;
+        auto was = tasks.cancel_delayed_sync(thing.work);
+        const bool lives_on = things[slot] == &thing && thing.life == life;
+        if (lives_on)
+        {
+            --thing.cancelling;
+        }
+        if (own)
+        {
+            CHECK(!was && was.status().code() == StatusCode::invalid_argument);
+            ++counts.refused;
+            return;
+        }
+        CHECK(was && was.value() == (pending != 0));
+        CHECK(running == 0 || submissions[running].ended);
+        counts.joined_freed += !lives_on;
+    }
+
+    // What the calling function would wait for on this queue is itself.
+    bool own_wait(const Queue& queue, const Thing* self, usize running) const
+    {
+        return running != 0
+               && (submissions[running].queue == &queue
+                   || (self != nullptr && listed(*self) && submissions[self->pending].queue == &queue));
+    }
+
+    void flush_queue(Queue& queue, const Thing* self, usize running)
+    {
+        if (queue.work == nullptr)
+        {
+            return;
+        }
+        std::vector<usize> targets;
+        for (const auto* thing : things)
+        {
+            if (thing != nullptr)
+            {
+                for (const auto number : {listed(*thing) ? thing->pending : 0, thing->running})
+                {
+                    if (number != 0 && submissions[number].queue == &queue)
+                    {
+                        targets.push_back(number);
+                    }
+                }
+            }
+        }
+        const bool refused = own_wait(queue, self, running);
+        const auto status = tasks.flush(*queue.work);
+        CHECK(status.ok() == !refused);
+        counts.refused += refused;
+        counts.flushed_inside += running != 0 && !refused;
+        for (const auto number : targets)
+        {
+            CHECK(refused || submissions[number].ended);
+        }
+    }
+
+    void stop_queue(Queue& queue, const Thing* self, usize running)
+    {
+        if (queue.work == nullptr || queue.closing)
+        {
+            return;
+        }
+        const bool refused = own_wait(queue, self, running);
+        queue.closing = true;
+        if (auto status = tasks.stop_work_queue(*queue.work); !status)
+        {
+            CHECK(status.code() == (refused ? StatusCode::invalid_argument : StatusCode::busy));
+            counts.refused += refused;
+            queue.closing = false;
+            return;
+        }
+        CHECK(!refused);
+        for (const auto& submission : submissions)
+        {
+            CHECK(submission.queue != &queue || submission.ended);
+        }
+        free_queue(queue.work);
+        ++counts.stops;
+        counts.stopped_inside += running != 0;
+        // The next queue has a record of its own: old numbers stay ended.
+        open(queue);
+    }
+
+    // One random call. A function passes its item, null once it ended it, and
+    // the number of its run.
+    void act(Thing* self, usize running)
+    {
+        auto& queue = queues[pick(2)];
+        auto* thing = self != nullptr && pick(3) == 0 ? self : things[pick(thing_count)];
+        const auto call = pick(12);
+        const bool waits = call >= 5;
+        if (running != 0 && waits)
+        {
+            if (function_waits)
+            {
+                return;
+            }
+            function_waits = true;
+        }
+        if (call < 4)
+        {
+            if (thing != nullptr)
+            {
+                submit(*thing, queue);
+            }
+        }
+        else if (call == 4)
+        {
+            if (thing != nullptr)
+            {
+                const auto pending = thing->pending;
+                submissions[pending].ended = true;
+                thing->pending = 0;
+                CHECK(tasks.cancel_delayed(thing->work) == (pending != 0));
+            }
+        }
+        else if (call < 7)
+        {
+            if (thing != nullptr)
+            {
+                flush_thing(*thing, self, running);
+            }
+        }
+        else if (call < 9)
+        {
+            if (thing != nullptr)
+            {
+                cancel_thing(*thing, self);
+            }
+        }
+        else if (call < 11)
+        {
+            flush_queue(queue, self, running);
+        }
+        else
+        {
+            stop_queue(queue, self, running);
+        }
+        if (running != 0 && waits)
+        {
+            function_waits = false;
+        }
+    }
+
+    static void run_thing(WorkItem* work)
+    {
+        auto* self = static_cast<Thing*>(work->data);
+        auto& model = *self->model;
+        const auto running = self->pending;
+        CHECK(running != 0 && self->running == 0 && !model.submissions[running].ended);
+        CHECK(model.submissions[running].thing == self && model.things[self->slot] == self);
+        self->running = running;
+        self->pending = 0;
+        for (unsigned turns = model.pick(4); turns != 0; --turns)
+        {
+            tasks.yield();
+            if (model.budget != 0)
+            {
+                --model.budget;
+                model.act(self, running);
+            }
+        }
+        if (model.budget != 0 && model.pick(3) == 0)
+        {
+            const auto slot = self->slot;
+            model.submissions[self->pending].ended = true;
+            CHECK(tasks.cancel_delayed(self->work) == (self->pending != 0));
+            // Its bytes look pending to whoever still reads them.
+            std::memset(static_cast<void*>(self), 1, sizeof(*self));
+            if (model.pick(2) != 0)
+            {
+                auto* next = model.construct(self, slot);
+                model.submit(*next, model.queues[model.pick(2)]);
+                ++model.counts.reused;
+            }
+            else
+            {
+                ::operator delete(self);
+                model.things[slot] = nullptr;
+                ++model.counts.freed;
+            }
+            tasks.yield();
+            if (model.budget != 0)
+            {
+                --model.budget;
+                model.act(nullptr, running);
+            }
+            tasks.yield();
+        }
+        else
+        {
+            self->running = 0;
+        }
+        model.submissions[running].ended = true;
+    }
+
+    static int run_client(void* data)
+    {
+        auto& model = *static_cast<WaitModel*>(data);
+        while (model.budget != 0)
+        {
+            --model.budget;
+            const auto slot = model.pick(thing_count);
+            if (model.things[slot] == nullptr)
+            {
+                model.construct(::operator new(sizeof(Thing)), slot);
+            }
+            model.act(nullptr, 0);
+            if (model.pick(2) != 0)
+            {
+                tasks.yield();
+            }
+        }
+        return 0;
+    }
+
+    template <typename Condition>
+    void ends(Condition condition, unsigned seed, const char* what)
+    {
+        const u64 limit = now() + 5000 * ms;
+        while (!condition())
+        {
+            static_cast<void>(tasks.run_pending(1));
+            if (now() > limit)
+            {
+                std::fprintf(stderr, "wait model: seed %u: %s\n", seed, what);
+                std::abort();
+            }
+        }
+    }
+
+    void run(unsigned seed)
+    {
+        random = {seed * 7919ull + 17};
+        budget = 120;
+        submissions.assign(1, {nullptr, nullptr, true});
+        for (auto& queue : queues)
+        {
+            open(queue);
+        }
+        for (auto& client : clients)
+        {
+            client = &spawn(run_client, this, "client");
+            CHECK(tasks.wake(*client));
+        }
+        for (auto* client : clients)
+        {
+            ends([&] { return client->state == KernelTaskState::exited; }, seed, "a caller still waits");
+            CHECK(finish(*client) == 0);
+        }
+        const auto quiet = [&]
+        {
+            for (const auto& submission : submissions)
+            {
+                if (!submission.ended)
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+        ends(quiet, seed, "a submission did not end");
+        CHECK(!function_waits && tasks.armed_timers(model_module) == 0);
+        for (auto& queue : queues)
+        {
+            auto& stopper = spawn(
+                [](void* data) { return tasks.stop_work_queue(*static_cast<ModuleWorkQueue*>(data)).ok() ? 1 : 0; },
+                queue.work,
+                "stopper"
+            );
+            CHECK(tasks.wake(stopper));
+            ends(
+                [&] { return stopper.state == KernelTaskState::exited; },
+                seed,
+                "a worker or its queue's owner sleeps"
+            );
+            CHECK(finish(stopper) == 1);
+            free_queue(queue.work);
+        }
+        for (auto*& thing : things)
+        {
+            ::operator delete(thing);
+            thing = nullptr;
+        }
+        CHECK(tasks.statistics().live == 0);
+    }
+
+    static void runs(unsigned count)
+    {
+        WaitModel model{};
+        for (unsigned seed = 1; seed <= count; ++seed)
+        {
+            model.run(seed);
+        }
+        const auto& c = model.counts;
+        CHECK(c.freed && c.reused && c.moved && c.refused && c.joined_freed && c.stopped_inside && c.flushed_inside);
+        CHECK(c.stops && !test::lock_violations());
+        std::printf(
+            "wait model: runs=%u freed=%u reused=%u joined_freed=%u moved=%u refused=%u flushed_inside=%u "
+            "stops=%u stopped_inside=%u\n",
+            count,
+            c.freed,
+            c.reused,
+            c.joined_freed,
+            c.moved,
+            c.refused,
+            c.flushed_inside,
+            c.stops,
+            c.stopped_inside
+        );
+    }
+};
+
+// Three CPUs cancel items whose functions free them on CPU 0 as soon as they
+// notice the cancel: it took their next submission away, or refuses one.
+void concurrent_free(unsigned rounds)
+{
+    struct Owned
+    {
+        DelayedWork work{};
+        ModuleWorkQueue* queue{};
+        std::atomic<bool>* started{};
+    };
+
+    std::atomic<bool> done{false};
+    std::atomic<unsigned> freed{0};
+    std::array queues{make_queue(WorkQueueKind::unbound, 3), make_queue(WorkQueueKind::unbound, 2)};
+    std::thread callers(
+        [&]
+        {
+            test::race(
+                3,
+                [&](unsigned cpu)
+                {
+                    for (unsigned i = 0; i < rounds; ++i)
+                    {
+                        std::atomic<bool> started{false};
+                        auto* owned = new Owned{{}, queues[(i + 1) % 2], &started};
+                        owned->work.work.data = owned;
+                        owned->work.work.function = [](WorkItem* work)
+                        {
+                            auto* self = static_cast<Owned*>(work->data);
+                            self->started->store(true);
+                            while (tasks.queue_work(*self->queue, *work))
+                            {
+                                tasks.yield();
+                                if (!tasks.cancel_delayed(self->work))
+                                {
+                                    break;
+                                }
+                            }
+                            delete self;
+                        };
+                        CHECK(tasks.queue_work(*queues[i % 2], owned->work.work));
+                        while (cpu != 1 && i % 4 != 0 && !started.load())
+                        {
+                            std::this_thread::yield();
+                        }
+                        CHECK(tasks.cancel_delayed_sync(owned->work));
+                        if (started.load())
+                        {
+                            freed.fetch_add(1);
+                        }
+                        else
+                        {
+                            delete owned;
+                        }
+                    }
+                }
+            );
+            done = true;
+        }
+    );
+    drive([&] { return done.load(); });
+    callers.join();
+    destroy_queue(queues[0]);
+    destroy_queue(queues[1]);
+    CHECK(freed.load() != 0 && tasks.statistics().live == 0 && !test::lock_violations());
+    std::printf("work freed under a cancel: %u of %u\n", freed.load(), 3 * rounds);
+}
+
 // The same calls from three host threads while timers expire and items run
 // on CPU 0. Each item has one CPU that queues it, so a synchronous cancel
 // there ends every use until that CPU queues it again. In the end one CPU
@@ -2028,7 +2547,9 @@ int main()
 #if defined(OK_HOSTED_LOCK_MODEL)
     remote_destroy();
     WorkModel{}.run(40000);
+    WaitModel::runs(1500);
     concurrent_work(20);
+    concurrent_free(3000);
 #if !defined(__SANITIZE_THREAD__) // It looks at a task's state without the lock.
     concurrent();
 #endif
