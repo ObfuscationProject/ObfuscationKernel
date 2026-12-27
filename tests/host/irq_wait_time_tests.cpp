@@ -856,6 +856,40 @@ static void check_event_consumer_ipi()
     smp::cpu_record(0).ipi_pending.store(0);
 }
 
+// A driver completion and a consumer repost can race without the kernel lock.
+static void check_audio_reposts()
+{
+    using interrupt::EventSource;
+    constexpr usize count = 100000;
+    const auto before = interrupt::event_statistics(EventSource::audio);
+    interrupt::post_event(EventSource::audio);
+    std::atomic<bool> go{};
+    const auto post = [&]
+    {
+        for (usize i = 0; i < count; ++i)
+        {
+            interrupt::post_event(EventSource::audio);
+        }
+    };
+    std::thread producer(
+        [&]
+        {
+            smp::ScopedHostedCpu secondary(1);
+            go.store(true, std::memory_order_release);
+            post();
+        }
+    );
+    while (!go.load(std::memory_order_acquire))
+    {
+        std::this_thread::yield();
+    }
+    post();
+    producer.join();
+    CHECK(interrupt::take_event(EventSource::audio) && !interrupt::take_event(EventSource::audio));
+    const auto after = interrupt::event_statistics(EventSource::audio);
+    CHECK(after.posted - before.posted == 2 * count + 1 && after.served == before.served + 1);
+}
+
 struct ModelUart
 {
     int fifo[600]{};
@@ -1225,6 +1259,7 @@ int main()
     check_console_ring();
     // Drives the console source, which check_console_ring() expects undriven.
     check_event_consumer_ipi();
+    check_audio_reposts();
     check_calibrated_clock();
     check_interval_timer();
     check_timer_codec();

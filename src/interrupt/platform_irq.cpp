@@ -120,6 +120,7 @@ struct alignas(64) CpuInterrupts
     std::atomic<usize> ticks{};
     std::atomic<usize> delivered{};
     std::atomic<usize> serviced{};
+    std::array<std::atomic<usize>, event_source_count> posts{};
     // Set by a top half, tick or IPI this CPU took; ends its wait.
     std::atomic<bool> woken{};
     // Inside wait_for_interrupt(): the line it waits for (waiting_any for any
@@ -964,15 +965,20 @@ Result<PlatformLine> isa_irq_line(u8 irq, IrqTrigger trigger)
 
 namespace
 {
-// The statistics change under the kernel lock (drivers, bottom halves and the
-// consumer all hold it); `posted` is also read by an idle consumer.
-constinit std::array<EventStatistics, event_source_count> events{};
+// Only the consumer counts passes. Posts can come from several CPUs.
+struct EventCounters
+{
+    std::atomic<bool> driven{};
+    std::atomic<usize> served{}, polled{};
+};
+
+constinit std::array<EventCounters, event_source_count> events{};
 constinit std::array<std::atomic<bool>, event_source_count> posted{};
 } // namespace
 
 void drive_events(EventSource source)
 {
-    events[static_cast<usize>(source)].driven = true;
+    events[static_cast<usize>(source)].driven.store(true, std::memory_order_release);
 }
 
 // An undriven source is polled on every pass anyway; a consumer's repost (a
@@ -984,9 +990,9 @@ void drive_events(EventSource source)
 void post_event(EventSource source)
 {
     const auto index = static_cast<usize>(source);
-    if (events[index].driven)
+    if (event_driven(source))
     {
-        ++events[index].posted;
+        bump(local_interrupts().posts[index]);
     }
     if (!posted[index].exchange(true, std::memory_order_acq_rel) && smp::current_cpu() != event_consumer)
     {
@@ -997,17 +1003,17 @@ void post_event(EventSource source)
 bool take_event(EventSource source)
 {
     const auto index = static_cast<usize>(source);
-    if (!events[index].driven)
+    if (!event_driven(source))
     {
         posted[index].store(false, std::memory_order_relaxed);
-        ++events[index].polled;
+        bump(events[index].polled);
         return true;
     }
     if (!posted[index].exchange(false, std::memory_order_acq_rel))
     {
         return false;
     }
-    ++events[index].served;
+    bump(events[index].served);
     return true;
 }
 
@@ -1018,7 +1024,7 @@ void discard_event(EventSource source)
 
 bool event_driven(EventSource source)
 {
-    return events[static_cast<usize>(source)].driven;
+    return events[static_cast<usize>(source)].driven.load(std::memory_order_acquire);
 }
 
 bool events_posted()
@@ -1040,7 +1046,17 @@ sched::WakeSource event_wake_source(EventSource source)
 
 EventStatistics event_statistics(EventSource source)
 {
-    return events[static_cast<usize>(source)];
+    const auto index = static_cast<usize>(source);
+    EventStatistics result{
+        .driven = event_driven(source),
+        .served = events[index].served.load(std::memory_order_relaxed),
+        .polled = events[index].polled.load(std::memory_order_relaxed),
+    };
+    for (const auto& cpu : cpu_interrupts)
+    {
+        result.posted += cpu.posts[index].load(std::memory_order_relaxed);
+    }
+    return result;
 }
 
 namespace

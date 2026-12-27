@@ -175,6 +175,11 @@ notifications (see [audio](audio.md)). The outer loop retains a local retry
 if the playback gate is busy. The optional audio counters appear in
 `OK_IRQ_EVENTS` only when driven or polled.
 
+A completion and a repost can run simultaneously on different CPUs. Each
+CPU counts its own posts. CPU 0 counts served and polled passes. The report
+sums native-width counters on read, so a live snapshot can span several
+posts. Concurrent posts still set just one pending bit per source.
+
 `sched::WaitRegistration` records the `WakeSource` that completed a wait:
 another thread, a timer (every timeout), an interrupt-driven device event, or
 a polled device. Console reads, poll/select on the console or a socket, TCP
