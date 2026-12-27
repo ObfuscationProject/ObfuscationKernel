@@ -12,6 +12,7 @@
 #include "resource_drain.hpp"
 #include "ok/net/service_gate.hpp"
 // clang-format on
+#include "../fs/path_metrics.hpp"
 
 namespace ok::sched
 {
@@ -127,22 +128,27 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
             return Status::bad_descriptor("pathname UNIX description has no reserved endpoint");
         }
     }
-    for (const auto& existing : descriptions_)
+    if (description.native_shared_file || description.native_tcp_handle)
     {
-        if (description.native_shared_file && existing.used
-            && existing.native_shared_file == description.native_shared_file)
+        for (const auto& existing : descriptions_)
         {
-            return Status::already_exists("shared file owner already belongs to an open description");
-        }
-        if (description.native_tcp_handle && existing.used
-            && existing.native_tcp_handle == description.native_tcp_handle)
-        {
-            return Status::already_exists("TCP owner already belongs to an open description");
+            OK_PATH_COUNT(duplicate_slots);
+            if (description.native_shared_file && existing.used
+                && existing.native_shared_file == description.native_shared_file)
+            {
+                return Status::already_exists("shared file owner already belongs to an open description");
+            }
+            if (description.native_tcp_handle && existing.used
+                && existing.native_tcp_handle == description.native_tcp_handle)
+            {
+                return Status::already_exists("TCP owner already belongs to an open description");
+            }
         }
     }
     const auto limit = claimable(descriptions_.size(), system_open_descriptions);
     for (usize i = 3; i < limit; ++i)
     {
+        OK_PATH_COUNT(description_slots);
         if (!descriptions_[i].used)
         {
             description_use_.claimed(i);

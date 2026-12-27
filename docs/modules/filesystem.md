@@ -29,6 +29,20 @@ paths, resolving `..` and rejecting cross-mount rename/link operations. Boot
 root selection explicitly rebinds the kernel service cwd to the selected root;
 ordinary covered directory handles remain unreachable by pathname.
 
+Native string arguments, including both rename paths and unlink, use
+checked copies bounded by the current page and the remaining 256-byte
+capacity. A refused range is retried in smaller pieces. A terminator ends
+the walk before the next page. The Linux open adapter has its own bytewise
+copy in the SDK.
+
+An exclusive create of an ordinary leaf uses the no-follow creation walk
+after reserving the descriptor. Special components, trailing separators and
+deferred creation retain the preliminary lookup. Rename shares the retained
+parent for identical prefixes with ordinary leaves, matching roots, starting
+handles and search credentials. Both parent access checks still run. Mount
+protection skips regular nodes in the local RAM pool, including replacement
+targets. Only directories can cover a mount or be an ancestor of one.
+
 `FileSystemMode` records the configured stack rather than performing a mount:
 
 - `ram_only`: the initial built-in VFS tree.
@@ -45,6 +59,10 @@ payload buffers of 4096 bytes, with at most 64 children per directory. A
 directory entry is a list record embedded in its node. Only a further hard
 link takes one of 64 pooled records. The boot mount at /dev/shm uses separate
 storage for regular files.
+Allocation tries the last released unlinked RAM node index first and wraps once
+through the pool. This hint owns no reference. A reusable node can keep
+its payload slot for the next writable file. Configuration clears it once
+before publication, including when it came from another node.
 Exhaustion of any of these is ENOSPC, as on tmpfs, and `statfs` (`df -i /tmp`)
 reports the free nodes and buffers. The boot archive may take at most
 `max_ram_nodes - ram_runtime_reserve` (256) nodes and is refused at boot

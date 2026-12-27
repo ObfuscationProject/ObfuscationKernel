@@ -21,6 +21,45 @@ protocol, slice plan and evidence are in
 [EXT4_DURABLE_WRITER](../qualification/EXT4_DURABLE_WRITER.md). A volume
 without a journal keeps the **legacy** profile described below.
 
+## Clean metadata cache
+
+A writable durable mount with a working 4 KiB page allocator uses the
+permanent root directory's otherwise unused `FilePageCache`. Page zero holds
+tags. Each other page holds one clean 1, 2 or 4 KiB filesystem block. The
+pages are allocated on demand from the same account as file data and
+included in `cached_pages`. The limit including tags is the smallest of
+64 pages, one page per 1024 managed frames and one eighth of `cache_pages`,
+rounded down. Fewer than two pages disables caching. On 64 MiB this costs
+at most 16 pages plus the file-page index (at most 16 entries, 640 bytes
+on a 64-bit build, before slab rounding). There is no static payload.
+An allocation miss can always use the caller's uncached buffer.
+
+The cache covers inode table reads, directory lookup and enumeration
+(including htree blocks), owner-checked extent mapping and the durable
+allocator's inode and block bitmaps. Admission follows validation. A table
+block tracks verified inode records separately. Directory and extent tags
+include the inode and generation, and directory tags distinguish index
+and root formats. Bitmap checks use the descriptor checksum fields, except
+for a bitmap just synthesized from an uninitialized group. Regular data,
+symlinks, superblocks, descriptors, journal traffic and the committed-home
+reads used by ordered allocation do not enter this cache.
+
+The running transaction wins on every read. A frozen transaction stays
+authoritative until checkpoint completion. Neither supplies cache fills.
+Staging, direct writes and forgetting a freed block invalidate all tags
+for its physical number before reuse. Undo cannot restore a stale tag.
+A failed check discards the suspect image. A failed mount operation that
+quarantines the volume, whole-batch abort, clean seal and destruction
+discard the cache. Journal replay, including revokes, precedes allocator
+binding. A new volume starts empty. As with file pages, the mounted device
+must have a single writer. Out-of-band changes require a new mount.
+
+Free slots precede round-robin replacement. File-page allocation pressure
+drops metadata before file eviction or write-back. Metadata reads and
+periodic `commit_due` also release the entire cache when free frames fall
+to the atomic reserve plus 1/32 of managed frames. Reclaim runs under the
+provider gate, never from an allocator callback.
+
 ## Durable allocation and ordered data
 
 Until the first block free in a batch, a clear allocation bit cannot have
@@ -294,6 +333,13 @@ transport.
   with e2fsck. Measure peer latency separately with throttled guest disks.
 
 ## Validation
+
+`python3 scripts/test_posix_ext4_truncate.py` includes the hosted counting
+disk model. It checks absolute and dirfd-relative RAM churn, a five-directory
+open and the file reads of a small static image (script probe, ELF prefix,
+one load segment). It exercises allocator pressure, replacement, abort,
+block reuse, concurrent gate owners, checksums and failed reads. It does
+not enter user mode.
 
 `python3 scripts/test_split_file_io.py` compares delayed and synchronous
 write and flush traces and final images, injects failed barriers and

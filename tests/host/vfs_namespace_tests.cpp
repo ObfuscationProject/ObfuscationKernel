@@ -152,6 +152,10 @@ void mounts_and_capacity()
     CHECK(vfs.link("/parent/mount/file", "/tmp/alias").code() == StatusCode::cross_device);
     CHECK(vfs.rename("/parent/mount", "/moved").code() == StatusCode::busy);
     CHECK(vfs.rename("/parent", "/moved").code() == StatusCode::busy);
+    CHECK(vfs.create("/tmp/replacement", NodeType::regular));
+    CHECK(vfs.rename("/tmp/replacement", "/parent/mount").code() == StatusCode::busy);
+    CHECK(vfs.rename("/tmp/replacement", "/parent").code() == StatusCode::busy);
+    CHECK(vfs.unlink("/tmp/replacement"));
     CHECK(vfs.create("/full", NodeType::directory));
     for (unsigned i = 0; i < max_child_nodes; ++i)
     {
@@ -171,6 +175,19 @@ void independent_buffer_reuse()
 {
     auto storage = std::make_unique<VirtualFileSystem>();
     auto& vfs = *storage;
+    CHECK(vfs.create("/tmp/old", NodeType::regular));
+    CHECK(vfs.write_file("/tmp/old", bytes("previous contents")));
+    CHECK(vfs.unlink("/tmp/old"));
+    CHECK(vfs.create("/tmp/new", NodeType::regular));
+    auto fresh = vfs.resolve({}, "/tmp/new");
+    CHECK(fresh && fresh.value().node()->write(16, bytes("x")));
+    auto zero = fresh.value().node()->read(0, 17);
+    CHECK(zero && zero.value().size == 17);
+    for (unsigned i = 0; i < 16; ++i)
+    {
+        CHECK(zero.value().data[i] == std::byte{});
+    }
+    CHECK(fresh.value().release() && vfs.unlink("/tmp/new"));
     CHECK(vfs.create("/tmp/early-directory", NodeType::directory));
     for (unsigned i = 0; i < max_ram_file_buffers; ++i)
     {

@@ -5,6 +5,7 @@
 // Layouts follow the ext4 and JBD2 on-disk formats (crc32c, Castagnoli, as a
 // raw state without the final complement).
 
+#include "../path_metrics.hpp"
 #include "ok/core/types.hpp"
 
 #include <array>
@@ -33,6 +34,12 @@ inline constexpr std::array<u32, 256> crc32c_table = make_crc32c_table();
 
 [[nodiscard]] constexpr u32 crc32c(u32 crc, const std::byte* data, usize size)
 {
+#ifdef OK_HOST_PATH_METRICS
+    if (!std::is_constant_evaluated())
+    {
+        path_metrics.crc_bytes += size;
+    }
+#endif
     for (usize index = 0; index < size; ++index)
     {
         crc = crc32c_table[(crc ^ std::to_integer<u8>(data[index])) & 0xffu] ^ (crc >> 8);
@@ -47,6 +54,12 @@ inline constexpr std::array<u32, 256> crc32c_table = make_crc32c_table();
 
 [[nodiscard]] constexpr u32 crc32c_zeros(u32 crc, usize size)
 {
+#ifdef OK_HOST_PATH_METRICS
+    if (!std::is_constant_evaluated())
+    {
+        path_metrics.crc_bytes += size;
+    }
+#endif
     for (usize index = 0; index < size; ++index)
     {
         crc = crc32c_table[crc & 0xffu] ^ (crc >> 8);

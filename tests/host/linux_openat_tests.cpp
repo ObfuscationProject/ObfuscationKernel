@@ -343,6 +343,13 @@ void test_profile(
     CHECK(kernel.posix().write(4, bytes).value() == sizeof(data) - 1);
     CHECK(kernel.posix().close(4));
     CHECK(open("/work/file", Open::create | Open::exclusive) == -17);
+    constexpr auto exclusive = Open::create | Open::exclusive;
+    CHECK(open("/work/link", exclusive) == -17);
+    CHECK(open("/work/file/", exclusive) == -20);
+    CHECK(open("/work/", exclusive) == -17);
+    CHECK(open("/work/.", exclusive) == -17);
+    CHECK(open("/work/..", exclusive) == -17);
+    CHECK(open("/missing/file", exclusive) == -2);
     CHECK(open("/work/file", Open::directory) == -20);
     CHECK(open("/work", 1) == -21);
     CHECK(open("/work", Open::truncate) == -21);
@@ -625,10 +632,41 @@ void test_legacy(
     );
 }
 
+void native_path_copies()
+{
+    FixedString<256> result;
+    const auto read = [&](uptr address) { return native::string_from_user({}, address, result); };
+    constexpr auto path = "/run/wp10-42/d0/file0";
+    put_path(path);
+    mock::copies = 0;
+    CHECK(read(path_address) && result.view() == path && mock::copies == 1);
+    const auto boundary = hw::user_begin + hw::page_size;
+    put_path("abc", boundary - 4);
+    mock::forbidden = boundary;
+    mock::copies = 0;
+    CHECK(read(boundary - 4) && result.view() == "abc" && mock::copies == 1);
+    put_path("abc", boundary - 2);
+    CHECK(read(boundary - 2).code() == StatusCode::fault);
+    mock::forbidden = 0;
+    mock::copies = 0;
+    CHECK(read(boundary - 2) && result.view() == "abc" && mock::copies == 2);
+    mock::forbidden = path_address + 32;
+    CHECK(read(path_address) && result.view() == path);
+    mock::forbidden = path_address + 4;
+    CHECK(read(path_address).code() == StatusCode::fault);
+    mock::forbidden = 0;
+    CHECK(read(~uptr{0}).code() == StatusCode::fault);
+    std::memset(mock::memory.data() + 128, 'a', 256);
+    CHECK(read(path_address).code() == StatusCode::overflow);
+    mock::memory[128 + 255] = std::byte{};
+    CHECK(read(path_address) && result.size() == 255);
+}
+
 int main()
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
+    native_path_copies();
     auto made = kernel.scheduler().create_user_process(
         "openat",
         kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})

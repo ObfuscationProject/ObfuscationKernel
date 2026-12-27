@@ -3,6 +3,7 @@
 #include "ok/fs/archive_directory_profile.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "ok/smp/kernel_work.hpp"
+#include "path_metrics.hpp"
 #include "ram_directory.hpp"
 #include "ram_lookup_stats.hpp"
 
@@ -13,6 +14,9 @@ namespace ok::fs
 
 namespace
 {
+// An index carries no identity, even when another VFS updates it.
+constinit std::atomic<usize> ram_reuse_hint{};
+
 Status preserve_operation(Status operation, Status cleanup)
 {
     return operation.ok() ? cleanup : operation;
@@ -173,6 +177,7 @@ Status RamNode::configure_locked(std::string_view name, NodeType type, FileBuffe
     readonly_data_ = {};
     if (data_ != nullptr)
     {
+        OK_PATH_COUNT(clears);
         *data_ = {};
     }
     child_count_ = 0;
@@ -355,6 +360,10 @@ Status RamNode::release()
             return Status::invalid_argument("RAM node reference count is zero");
         }
         --references_;
+        if (owner && !references_ && !metadata_.link_count && !borrowed_identity_exposed_)
+        {
+            ram_reuse_hint.store(static_cast<usize>(this - owner->nodes_.data()), std::memory_order_relaxed);
+        }
         handle = take_backing_locked();
     }
     return handle ? owner->storage_.release(*owner->storage_.owner, handle) : Status{};
@@ -2558,14 +2567,6 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
         [&]() -> Result<PathReference>
         {
             const auto& resolved = result.value();
-            auto retain_child = [&](Node* node) -> Result<PathReference>
-            {
-                if (auto status = node->retain(); !status)
-                {
-                    return status;
-                }
-                return PathReference({node, resolved.object.mount_id});
-            };
             if (resolved.leaf.empty())
             {
                 return Status::already_exists("node already exists");
@@ -2697,35 +2698,27 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                 }
                 node->backing_ = published.value();
             }
-            if (socket_reference || backing)
+            // Hold the new identity before an unlink can race publication.
+            if (auto status = node->retain(); !status)
             {
-                if (auto status = node->retain(); !status)
-                {
-                    node->metadata_.link_count = 0;
-                    return status;
-                }
-                PathReference held({node, resolved.object.mount_id});
-                if (auto status = ram_parent->attach_child(*node); !status)
-                {
-                    {
-                        smp::ScopedSpinLock guard(node->lock_);
-                        node->metadata_.link_count = 0;
-                    }
-                    return preserve_operation(status, held.release());
-                }
-                if (socket_reference)
-                {
-                    add_socket_reference(held.handle());
-                }
-                return held;
-            }
-            auto status = ram_parent->attach_child(*node);
-            if (!status.ok())
-            {
+                smp::ScopedSpinLock guard(node->lock_);
                 node->metadata_.link_count = 0;
                 return status;
             }
-            return retain_child(node);
+            PathReference held({node, resolved.object.mount_id});
+            if (auto status = ram_parent->attach_child(*node); !status)
+            {
+                {
+                    smp::ScopedSpinLock guard(node->lock_);
+                    node->metadata_.link_count = 0;
+                }
+                return preserve_operation(status, held.release());
+            }
+            if (socket_reference)
+            {
+                add_socket_reference(held.handle());
+            }
+            return held;
         }
     );
 }
@@ -3018,7 +3011,21 @@ Status VirtualFileSystem::rename(
     {
         return operation.status();
     }
-    auto from = resolve_unlocked(source_context, oldpath, FinalComponent::parent);
+    const auto split = oldpath.rfind('/') + 1;
+    const auto source_leaf = oldpath.substr(split);
+    const bool shared = split == newpath.rfind('/') + 1 && oldpath.substr(0, split) == newpath.substr(0, split)
+                        && valid_component(source_leaf) && valid_component(newpath.substr(split))
+                        && newpath.size() < 256 && oldpath.size() < 256 && source_context.root == target_context.root
+                        && source_context.start == target_context.start
+                        && source_context.check_search == target_context.check_search
+                        && source_context.credentials.uid == target_context.credentials.uid
+                        && source_context.credentials.gid == target_context.credentials.gid;
+    // Symlink expansion must fit with the longer suffix, too.
+    auto from = resolve_unlocked(
+        source_context,
+        shared && newpath.size() > oldpath.size() ? newpath : oldpath,
+        FinalComponent::parent
+    );
     if (!from)
     {
         return from.status();
@@ -3027,6 +3034,93 @@ Status VirtualFileSystem::rename(
         from.value(),
         [&]() -> Status
         {
+            auto move = [&](PathHandle new_parent, std::string_view target_leaf, bool trailing) -> Status
+            {
+                const auto old_parent = from.value().object;
+                const auto old_leaf = shared ? source_leaf : from.value().leaf.view();
+                auto source_found = lookup_for_change(old_parent.node, old_leaf);
+                if (!source_found)
+                {
+                    return source_found.status();
+                }
+                PathReference source_hold({source_found.value(), old_parent.mount_id});
+                return with_reference(
+                    source_hold,
+                    [&]() -> Status
+                    {
+                        auto target_found = lookup_for_change(new_parent.node, target_leaf);
+                        if (!target_found && target_found.status().code() != StatusCode::not_found)
+                        {
+                            return target_found.status();
+                        }
+                        std::optional<PathReference> target_hold;
+                        if (target_found)
+                        {
+                            target_hold.emplace(PathReference({target_found.value(), new_parent.mount_id}));
+                        }
+                        auto operation = [&]() -> Status
+                        {
+                            auto* source = source_found.value();
+                            auto* target = target_found ? target_found.value() : nullptr;
+                            auto metadata = source->query_metadata();
+                            if (!metadata)
+                            {
+                                return metadata.status();
+                            }
+                            if (metadata.value().type != NodeType::directory
+                                && (from.value().trailing_slash || trailing))
+                            {
+                                return Status::not_directory("file rename path has a trailing slash");
+                            }
+                            if (old_parent.mount_id != new_parent.mount_id
+                                || old_parent.node->filesystem_identity() != new_parent.node->filesystem_identity())
+                            {
+                                return Status::cross_device("rename crosses mounts");
+                            }
+                            if (auto status = parent_access(source_context, old_parent, source); !status.ok())
+                            {
+                                return status;
+                            }
+                            if (auto status = parent_access(target_context, new_parent, target); !status.ok())
+                            {
+                                return status;
+                            }
+                            auto source_protected = protects_mount(*source);
+                            if (!source_protected)
+                            {
+                                return source_protected.status();
+                            }
+                            if (source_protected.value())
+                            {
+                                return Status::busy("rename of a mount point or its ancestor is unavailable");
+                            }
+                            if (target)
+                            {
+                                auto target_protected = protects_mount(*target);
+                                if (!target_protected)
+                                {
+                                    return target_protected.status();
+                                }
+                                if (target_protected.value())
+                                {
+                                    return Status::busy("rename of a mount point or its ancestor is unavailable");
+                                }
+                            }
+                            return old_parent.node->rename(old_leaf, *new_parent.node, target_leaf);
+                        };
+                        auto status = operation();
+                        if (target_hold)
+                        {
+                            status = preserve_operation(status, target_hold->release());
+                        }
+                        return status;
+                    }
+                );
+            };
+            if (shared)
+            {
+                return move(from.value().object, newpath.substr(split), false);
+            }
             auto to = resolve_unlocked(target_context, newpath, FinalComponent::parent);
             if (!to)
             {
@@ -3034,89 +3128,7 @@ Status VirtualFileSystem::rename(
             }
             return with_retained(
                 to.value(),
-                [&]() -> Status
-                {
-                    const auto old_parent = from.value().object, new_parent = to.value().object;
-                    auto source_found = lookup_for_change(old_parent.node, from.value().leaf.view());
-                    if (!source_found)
-                    {
-                        return source_found.status();
-                    }
-                    PathReference source_hold({source_found.value(), old_parent.mount_id});
-                    return with_reference(
-                        source_hold,
-                        [&]() -> Status
-                        {
-                            auto target_found = lookup_for_change(new_parent.node, to.value().leaf.view());
-                            if (!target_found && target_found.status().code() != StatusCode::not_found)
-                            {
-                                return target_found.status();
-                            }
-                            std::optional<PathReference> target_hold;
-                            if (target_found)
-                            {
-                                target_hold.emplace(PathReference({target_found.value(), new_parent.mount_id}));
-                            }
-                            auto operation = [&]() -> Status
-                            {
-                                auto* source = source_found.value();
-                                auto* target = target_found ? target_found.value() : nullptr;
-                                auto metadata = source->query_metadata();
-                                if (!metadata)
-                                {
-                                    return metadata.status();
-                                }
-                                if (metadata.value().type != NodeType::directory
-                                    && (from.value().trailing_slash || to.value().trailing_slash))
-                                {
-                                    return Status::not_directory("file rename path has a trailing slash");
-                                }
-                                if (old_parent.mount_id != new_parent.mount_id
-                                    || old_parent.node->filesystem_identity() != new_parent.node->filesystem_identity())
-                                {
-                                    return Status::cross_device("rename crosses mounts");
-                                }
-                                if (auto status = parent_access(source_context, old_parent, source); !status.ok())
-                                {
-                                    return status;
-                                }
-                                if (auto status = parent_access(target_context, new_parent, target); !status.ok())
-                                {
-                                    return status;
-                                }
-                                auto source_protected = protects_mount(*source);
-                                if (!source_protected)
-                                {
-                                    return source_protected.status();
-                                }
-                                if (source_protected.value())
-                                {
-                                    return Status::busy("rename of a mount point or its ancestor is unavailable");
-                                }
-                                if (target)
-                                {
-                                    auto target_protected = protects_mount(*target);
-                                    if (!target_protected)
-                                    {
-                                        return target_protected.status();
-                                    }
-                                    if (target_protected.value())
-                                    {
-                                        return Status::busy("rename of a mount point or its ancestor is unavailable");
-                                    }
-                                }
-                                return old_parent.node
-                                    ->rename(from.value().leaf.view(), *new_parent.node, to.value().leaf.view());
-                            };
-                            auto status = operation();
-                            if (target_hold)
-                            {
-                                status = preserve_operation(status, target_hold->release());
-                            }
-                            return status;
-                        }
-                    );
-                }
+                [&] { return move(to.value().object, to.value().leaf.view(), to.value().trailing_slash); }
             );
         }
     );
@@ -3596,6 +3608,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     FinalComponent policy
 )
 {
+    OK_PATH_COUNT(walks);
     if (path.empty())
     {
         return Status::not_found("empty pathname");
@@ -3639,6 +3652,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         {
             return Status::not_directory("path component has no node");
         }
+        OK_PATH_COUNT(searches);
         auto parent_metadata = current.node->query_metadata();
         if (!parent_metadata)
         {
@@ -3806,6 +3820,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
                 {
                     return status;
                 }
+                OK_PATH_COUNT(crossings);
                 auto mounted = PathHandle{mounts_[i].root, i + 1};
                 if (auto status = transfer_retained(current_hold, PathReference(mounted)); !status)
                 {
@@ -3916,6 +3931,16 @@ Status VirtualFileSystem::parent_access(const ResolveContext& context, PathHandl
 
 Result<bool> VirtualFileSystem::protects_mount(Node& node)
 {
+    // Mount roots, covered nodes and their ancestors are directories.
+    if (auto* ram = ram_node(&node))
+    {
+        smp::ScopedSpinLock guard(ram->lock_);
+        if (ram->metadata_.type == NodeType::regular)
+        {
+            return false;
+        }
+    }
+    OK_PATH_COUNT(sweeps);
     for (const auto& mount : mounts_)
     {
         if (!mount.attached())
@@ -3983,8 +4008,12 @@ RamNode* VirtualFileSystem::allocate_node(std::string_view name, NodeType type, 
     {
         return nullptr;
     }
-    for (auto& node : nodes_)
+    const auto start = root_ ? ram_reuse_hint.load(std::memory_order_relaxed) : 0;
+    for (usize n = 0; n < nodes_.size(); ++n)
     {
+        const auto index = (start + n) % nodes_.size();
+        auto& node = nodes_[index];
+        OK_PATH_COUNT(nodes);
         if (!node.reusable())
         {
             continue;
@@ -3994,13 +4023,22 @@ RamNode* VirtualFileSystem::allocate_node(std::string_view name, NodeType type, 
         {
             return nullptr;
         }
-        release_file_buffer(node.data_);
+        auto* buffer = node.data_;
         node.data_ = nullptr;
-        auto* buffer = readonly || backed ? nullptr : allocate_file_buffer(type);
-        if (!readonly && !backed && type != NodeType::directory && type != NodeType::socket && !buffer)
+        if (readonly || backed || type == NodeType::directory || type == NodeType::socket)
         {
-            return nullptr;
+            release_file_buffer(buffer);
+            buffer = nullptr;
         }
+        else if (!buffer)
+        {
+            buffer = allocate_file_buffer(type);
+            if (!buffer)
+            {
+                return nullptr;
+            }
+        }
+        // configure_locked clears the private buffer once before publication.
         if (!node.configure(name, type, buffer).ok())
         {
             release_file_buffer(buffer);
@@ -4024,10 +4062,10 @@ FileBuffer* VirtualFileSystem::allocate_file_buffer(NodeType type)
     }
     for (usize i = 0; i < file_buffers_.size(); ++i)
     {
+        OK_PATH_COUNT(buffers);
         if (!file_buffer_used_[i])
         {
             file_buffer_used_[i] = true;
-            file_buffers_[i] = {};
             return &file_buffers_[i];
         }
     }
@@ -4039,7 +4077,6 @@ FileBuffer* VirtualFileSystem::allocate_file_buffer(NodeType type)
         {
             auto* buffer = node.data_;
             node.data_ = nullptr;
-            *buffer = {};
             return buffer; // Its pool slot remains allocated to the new inode.
         }
     }
@@ -4056,7 +4093,6 @@ void VirtualFileSystem::release_file_buffer(FileBuffer* buffer)
     {
         if (&file_buffers_[i] == buffer)
         {
-            file_buffers_[i] = {};
             file_buffer_used_[i] = false;
             return;
         }

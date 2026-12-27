@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 using namespace ok;
 #define CHECK(x)                                                                                                       \
@@ -238,19 +239,15 @@ void open_cleanup_sweep(const Bytes& baseline)
     );
 }
 
+#ifdef OK_HOST_PATH_METRICS
+#include "ext4_path_walks.hpp"
+#endif
+
 int main(int argc, char** argv)
 {
     testing::ext4_clock::reset();
 
-    struct LegacyClockGuard
-    {
-        ~LegacyClockGuard()
-        {
-            CHECK(testing::ext4_clock::calls() == 0);
-        }
-    } legacy_clock_guard;
-
-    CHECK(argc == 2);
+    CHECK(argc == 2 || argc == 3);
     auto* file = std::fopen(argv[1], "rb");
     CHECK(file);
     CHECK(!std::fseek(file, 0, SEEK_END));
@@ -260,6 +257,23 @@ int main(int argc, char** argv)
     Bytes baseline(static_cast<usize>(size));
     CHECK(std::fread(baseline.data(), 1, baseline.size(), file) == baseline.size());
     std::fclose(file);
+#ifdef OK_HOST_PATH_METRICS
+    if (argc == 3)
+    {
+        CHECK(std::string_view(argv[2]) == "walks");
+        path_walks(baseline, true);
+        path_walks(baseline, false);
+        return 0;
+    }
+#endif
+    struct LegacyClockGuard
+    {
+        ~LegacyClockGuard()
+        {
+            CHECK(testing::ext4_clock::calls() == 0);
+        }
+    } legacy_clock_guard;
+
     open_cleanup_sweep(baseline);
     auto* success = new Fixture(baseline);
     success->disk.arm();

@@ -87,6 +87,15 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
     auto frame = node.cache_.obtain(index);
     if (!frame && frame.status().code() == StatusCode::no_memory)
     {
+        // Return speculative metadata before forcing file write-back.
+        if (auto status = nodes_[0].cache_.clear(); !status)
+        {
+            return status;
+        }
+        frame = node.cache_.obtain(index);
+    }
+    if (!frame && frame.status().code() == StatusCode::no_memory)
+    {
         if (auto status = cache_reclaim(); !status)
         {
             return status;
