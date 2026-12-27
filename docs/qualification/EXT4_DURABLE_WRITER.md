@@ -195,8 +195,8 @@ an interrupted shrink at its committed target size. `batch_operations = 1`
 commits each mutation before return, including all steps of a large shrink.
 
 `sync` (and `fsync`) writes pages home, commits and writes `s_start = 0`.
-It clears `needs_recovery` unless shutdown has already recorded mapped
-data loss. `OK_SYS_SYNC_PERSISTENT` (`Ext4Node::sync_persistent`) is
+It clears `needs_recovery` unless a detached inode remains or shutdown
+has already recorded mapped data loss. `OK_SYS_SYNC_PERSISTENT` (`Ext4Node::sync_persistent`) is
 that same barrier on a writable durable volume, on any regular file or
 directory node: it returns only after the checked commit, checkpoint, empty
 log and final device FLUSH, so nothing it covers is written after its last
@@ -228,6 +228,10 @@ Kept separate; none of them is physical power loss on hardware.
   in a FLUSH (a "flushed only" cut taken right after the call loses nothing),
   a repeated call still flushes, and the image saved without an unmount is
   clean (`e2fsck -fn`), has an empty journal and the file's full size.
+  When rename replaces an open file, the directory barrier leaves an empty
+  log and a recovery marker for the orphan. The writer and `e2fsck` each
+  recover the replacement from the image at the barrier. On the live
+  mount, sync after last close clears the marker.
   Read-only durable and non-journalled volumes refuse without a write.
 
 - **Hosted model** (`scripts/test_ext4_durable.py`, `tests/host/ext4_durable_tests.cpp`):

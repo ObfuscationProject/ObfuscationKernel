@@ -1739,8 +1739,7 @@ Status Ext4FileSystem::sync_active(SyncTicket* ticket)
     {
         return Status::not_initialized("ext4 unmounted");
     }
-    // Commit, checkpoint, empty the log and clear needs_recovery: the volume
-    // is clean for offline checkers until the next transaction.
+    // An empty journal can still have open orphans to recover.
     if (durable())
     {
         return writable_ ? journal_quiesce(ticket) : Status::success();
@@ -4005,7 +4004,7 @@ Status Ext4Node::sync_persistent()
     }
     // The durable sync_active is journal_quiesce: ordered data written back,
     // the open batch committed, the log checkpointed and emptied,
-    // needs_recovery cleared and a final device FLUSH, all of it checked.
+    // then a final checked device FLUSH even if orphan recovery is pending.
     return sync();
 }
 

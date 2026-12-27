@@ -327,10 +327,12 @@ inline extents with at most four physical runs. Journals, metadata checksums,
 writes. See [Device-backed ext4](ext4-storage.md) for the complete format and
 capacity limits.
 
-Before mutation, ext4 marks the superblock unclean and flushes it. Successful
-synchronization marks it clean only when no unlinked open inode remains.
-Interrupted mutation requires offline `e2fsck` before a writable mount; the
-implementation does not provide journal recovery or crash-atomic updates.
+Before mutation, the non-journalled writer marks the superblock unclean
+and flushes it. Sync marks it clean only when no unlinked open inode
+remains. Interrupted mutation requires offline `e2fsck` before a writable
+mount. The [durable writer](ext4-storage.md) checkpoints the journal on
+sync and retains the recovery marker while an open orphan still needs
+reclamation, including after rename over an open file.
 
 ObfuscationOS supplies real Virtio disk transports for i386, x86_64, arm32,
 aarch64, rv32, rv64, loongarch64, mips, mips64 and ppc. Device and reboot-persistence

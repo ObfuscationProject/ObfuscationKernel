@@ -1343,6 +1343,12 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
         journal_abort();
         return io_status(status);
     };
+    // An open orphan still needs a writable recovery even with an empty log.
+    const auto keep_recovery = [this]
+    {
+        smp::ScopedSpinLock guard(identity_lock_);
+        return report_.data_lost || detached_;
+    };
     bool progressed = false;
     while (state.phase != Phase::idle)
     {
@@ -1435,7 +1441,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
             }
             if (state.phase == Phase::clear_recovery)
             {
-                if (journal_.recover_on_disk && !report_.data_lost)
+                if (journal_.recover_on_disk && !keep_recovery())
                 {
                     if (auto status = set_recovery_flag(false, true); !status)
                     {
@@ -1544,7 +1550,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                 state.phase = Phase::clear_recovery;
                 break;
             case Phase::final_flush:
-                journal_.recover_on_disk = report_.data_lost;
+                journal_.recover_on_disk = keep_recovery();
                 state.phase = Phase::idle;
                 break;
             default:

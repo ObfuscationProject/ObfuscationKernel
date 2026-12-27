@@ -543,12 +543,19 @@ recovery and the shutdown seal run to completion.
    home flush must complete before the journal sequence advances, the mount
    drops undo and transaction state or the commit count increases.
    Automatic and periodic commits end here.
-4. Explicit sync also empties a nonempty log and flushes it, clears a set
-   recovery marker unless the mount has reported data loss, and waits
-   for the final device flush. Even an already empty, clean journal
-   gets that last flush. A submission or completion
+4. Explicit sync empties a nonempty log and flushes it. It clears the
+   recovery marker only when no detached inode remains and the mount
+   has reported no data loss. Even an already empty, clean journal
+   gets the final device flush. A submission or completion
    error quarantines the mount and surfaces as EIO. The transport must
    preserve every barrier.
+
+When a rename replaces an open file, syncing the directory makes the new
+entry durable. The old file stays usable through its references. The
+journal can be empty with `needs_recovery` still set because the orphan
+chain holds that inode. A read-only mount refuses the image. A writable
+mount reclaims the orphan. On the live mount, the next sync after last
+close can clear the marker once reclamation commits.
 
 On a durable mount, quarantine also rejects inode reads under either
 timestamp policy. A failed cache fill drops the file's clean pages so

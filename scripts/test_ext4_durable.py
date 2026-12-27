@@ -36,8 +36,9 @@ power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
 6. Persistent sync (OK_SYS_SYNC_PERSISTENT): with a batch open, the call on a
    file and its directory commits, checkpoints and flushes; the image taken
    right after it (no unmount, no seal) is clean, has an empty journal and
-   holds the data. Read-only durable and non-journalled volumes refuse it
-   without a write.
+   holds the data. A second case keeps an open replacement victim and
+   checks orphan recovery after directory sync. Read-only durable and
+   non-journalled volumes refuse persistent sync without a write.
 7. Reads: 1000 reads and listings of a maintained volume, minutes apart, stage
    access times without a commit or FLUSH; journal pressure or the next
    mutating operation commits them.
@@ -265,6 +266,17 @@ def persistent(app, tmp, block_size, mode):
     fsck_clean(image, f'persistent {block_size} {mode}')
     dumped = run(['debugfs', '-R', 'stat /logs/current', image]).stdout
     assert re.search(r'Size: %d\b' % (int(block_size) * 2 + 77), dumped), dumped
+    replacement = tmp / f'replacement-{block_size}-{mode}.img'
+    mkfs(replacement, block_size, PROFILES['csum-htree'], '16M')
+    run([app, replacement, 'synced-replacement'], mode=mode)
+    cut = Path(str(replacement) + '.cut')
+    header = run(['dumpe2fs', '-h', cut]).stdout
+    assert 'needs_recovery' in header and re.search(r'Journal start:\s+0\b', header), header
+    repaired = run(['e2fsck', '-fy', cut], check=False)
+    assert repaired.returncode in (0, 1), repaired.stdout + repaired.stderr
+    for recovered in (replacement, cut):
+        fsck_clean(recovered, f'replaced open file {block_size} {mode}')
+        assert debugfs(recovered, 'cat /logs/current') == 'new contents'
     refusals = []
     for variant, features in (('persistent-ro', PROFILES['csum-htree']),
                               ('persistent-legacy', 'none,extent,filetype,sparse_super,large_file')):

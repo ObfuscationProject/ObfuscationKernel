@@ -1130,6 +1130,65 @@ void verify(fs::Ext4FileSystem& filesystem, u32 block_size)
     }
 }
 
+void synced_replacement(const char* path)
+{
+    DelayedDisk disk(load(path), true);
+    fs::Ext4FileSystem volume;
+    auto config = options(true);
+    config.submission = &disk;
+    CHECK_OK(volume.mount(disk, config));
+    auto dir = make(*volume.root(), "logs", fs::NodeType::directory);
+    auto old = make(*dir.node, "current");
+    auto next = make(*dir.node, "next");
+    write_all(*old.node, 0, "old contents");
+    write_all(*next.node, 0, "new contents");
+
+    // The rename has to finish the writer's checkpoint before checking both entries.
+    fs::SyncTicket ticket{};
+    {
+        const fs::SyncScope scope(next.node, ticket);
+        CHECK(next->sync().code() == StatusCode::would_block && disk.pending);
+    }
+    const fs::ResolveContext context{};
+    auto moved = dir->rename_checked("next", *dir.node, "current", {*next.node, old.node, context, context});
+    CHECK(moved && moved.value() && !disk.pending);
+    CHECK_OK(ticket.poll());
+    // A pending directory barrier must not let a stale unlink remove the replacement.
+    fs::SyncTicket barrier{};
+    {
+        const fs::SyncScope scope(dir.node, barrier);
+        CHECK(dir->sync_persistent().code() == StatusCode::would_block && disk.pending);
+    }
+    fs::RemovalCheck stale{*old.node};
+    CHECK_OK(dir->remove_checked("current", false, context, &stale));
+    CHECK(stale.changed && !disk.pending);
+    CHECK_OK(barrier.poll());
+    CHECK(!disk.log().empty() && disk.log().back().flush);
+    RecordingDevice cut(disk.image());
+    save((std::string(path) + ".cut").c_str(), cut.image());
+    CHECK(!old->metadata().link_count);
+    CHECK(std::to_integer<u8>(cut.image()[1024 + 96]) & 4);
+    CHECK(read_all(*old.node) == "old contents");
+    CHECK(find(*dir.node, "current").node == next.node && !find(*dir.node, "next"));
+    {
+        fs::Ext4FileSystem readonly;
+        CHECK(readonly.mount(cut, options(false)).code() == StatusCode::denied && !cut.writes());
+    }
+    fs::Ext4FileSystem recovered;
+    CHECK_OK(recovered.mount(cut, options(true)));
+    CHECK(recovered.durable_report().reclaimed_orphans == 1);
+    auto logs = find(*recovered.root(), "logs");
+    CHECK(logs && !find(*logs.node, "next"));
+    auto current = find(*logs.node, "current");
+    CHECK(current && read_all(*current.node) == "new contents");
+    CHECK_OK(recovered.sync());
+    CHECK_OK(old.node->release());
+    old.node = nullptr;
+    CHECK_OK(dir->sync_persistent());
+    CHECK(!(std::to_integer<u8>(disk.image()[1024 + 96]) & 4));
+    save(path, cut.image());
+}
+
 void append_batch(const char* path)
 {
     DelayedDisk disk(load(path), true);
@@ -2188,6 +2247,11 @@ int main(int argc, char** argv)
     if (mode == "bounded")
     {
         bounded(argv[1]);
+        return 0;
+    }
+    if (mode == "synced-replacement")
+    {
+        synced_replacement(argv[1]);
         return 0;
     }
     if (mode == "handoff")
