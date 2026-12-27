@@ -792,6 +792,7 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
             result.wait_members += entry.pid || entry.tid || entry.object.pool;
         }
     };
+    result.wait_members += file_request_count();
     members(poll_waits);
     members(futex_waits);
     for (const auto& wait : lock_waits)

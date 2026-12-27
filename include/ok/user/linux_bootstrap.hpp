@@ -506,7 +506,11 @@ i64 linux_vfork(Kernel& kernel, sched::ProcessId, uptr stack, Fork&& fork)
 // The native callback is statically bound to the existing checked user-copy
 // boundary. This adapter does not duplicate file/VM implementation or guess
 // unsupported Linux syscall signatures. Integration must select it per image.
-template <lu::Profile Profile, typename NativeCall, typename PrepareThread = RejectThreadPreparation>
+template <
+    lu::Profile Profile,
+    auto OffsetCall = nullptr,
+    typename NativeCall,
+    typename PrepareThread = RejectThreadPreparation>
 i64 dispatch(
     Kernel& kernel,
     sched::ProcessId pid,
@@ -1959,6 +1963,20 @@ i64 dispatch(
                  0}
             };
             return native(call, complete);
+        }
+        if constexpr (!std::is_same_v<decltype(OffsetCall), std::nullptr_t>)
+        {
+            return OffsetCall(
+                kernel,
+                *process,
+                pinned,
+                fd,
+                decoded.value(),
+                is(Operation::lseek) || is(Operation::_llseek),
+                is(Operation::_llseek),
+                is(Operation::pwrite64),
+                complete
+            );
         }
         linux_file_io::ProcessAccess file_access{kernel.posix(), process->resources(), fd, open};
         if (is(Operation::lseek) || is(Operation::_llseek))

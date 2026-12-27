@@ -3,6 +3,7 @@
 // ext4 layout module: ext4 superblock and inode layout, timestamps, block accounting, the
 // checked read-only view and the VFS filesystem.
 
+#include "ok/block/submission.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/types.hpp"
 #include "ok/driver/driver.hpp"
@@ -227,6 +228,8 @@ struct Ext4MountOptions
     // the running transaction until one of these commits it (lazytime).
     u32 batch_operations{32};
     u32 batch_seconds{5};
+    // Optional, for the same device and lifetime as the mount.
+    driver::BlockSubmission* submission{};
 };
 
 // Which writer a mount selected. `legacy` is the bounded non-journalled subset;
@@ -265,6 +268,7 @@ struct Ext4DurableReport
     bool frozen{false}; // freeze_clean() sealed the volume clean.
 };
 
+struct SyncTicket;
 class Ext4FileSystem;
 
 class Ext4Node final : public Node
@@ -386,7 +390,7 @@ private:
 // directories, dir_index/flex_bg/resize_inode/uninit groups.
 //
 // Operation gate: one operation at a time per filesystem, across CPUs. It is
-// held across all device I/O and drains detached nodes before it opens. The
+// released between checkpoint steps with the batch frozen. The
 // owning CPU re-entering it (a provider callback) gets busy; another CPU
 // waits, marked SPINNING, outside the identity lock. The hold is recorded at
 // lock rank fs_provider, so it nests inside ofd_position and the kernel lock.
@@ -468,7 +472,7 @@ private:
     }
 
     Status mount_active(driver::BlockDevice& device, Ext4MountOptions options);
-    Status sync_active();
+    Status sync_active(SyncTicket* ticket = nullptr);
     using Block = std::array<std::byte, 4096>;
     using Inode = std::array<std::byte, 256>;
 
@@ -541,7 +545,36 @@ private:
     Status load_journal();
     Status recover_journal();
     Status reclaim_orphans();
-    Status journal_commit();
+    Status journal_commit(SyncTicket* ticket = nullptr, bool quiesce = false);
+    enum class Phase : u8
+    {
+        idle,
+        commit_flush,
+        home,
+        overwrites,
+        home_flush,
+        empty_log,
+        empty_flush,
+        clear_recovery,
+        final_flush
+    };
+
+    struct Checkpoint
+    {
+        Phase phase{};
+        bool quiesce{}, submitted{};
+        u32 head{};
+        usize home{}, count{};
+        std::array<driver::BlockWrite, driver::BlockSubmission::batch_limit> writes{};
+        u64 serial{};
+    } checkpoint_{};
+
+    driver::BlockSubmission* submission_{};
+    Status start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce, u32 head = 0);
+    Status advance_checkpoint(SyncTicket* ticket);
+    Status resume_checkpoint(u64 serial, SyncTicket* ticket);
+    Status finish_checkpoint(SyncTicket* ticket);
+    Status empty_log();
     // Ends a successful operation: commits when the batch is due.
     Status batch_finish();
     [[nodiscard]] bool batch_due() const;
@@ -576,7 +609,7 @@ private:
     Status cache_zero_tail(Ext4Node& node, u32 ino, const Inode& inode);
     void cache_drop(Ext4Node& node);
     Status cache_reclaim();
-    Status journal_quiesce();
+    Status journal_quiesce(SyncTicket* ticket = nullptr);
     void journal_abort();
     Status journal_reserve(usize blocks);
     // Blocks freed by the batch are reusable only after it commits: commits
@@ -588,7 +621,7 @@ private:
     Status journal_read(u32 logical, Block& out) const;
     Status journal_write(u32 logical, const Block& data);
     Result<u32> journal_physical(u32 logical) const;
-    Status set_recovery_flag(bool on);
+    Status set_recovery_flag(bool on, bool defer_flush = false);
     [[nodiscard]] usize transaction_slot(u32 block) const; // transaction_capacity when absent
     Status update_group(u32 group, bool inode, const Block* bitmap, int delta, bool directory, u32 used_index);
     Status initialize_group(u32 group, bool inode);

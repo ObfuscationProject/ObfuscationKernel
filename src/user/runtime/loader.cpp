@@ -1928,6 +1928,10 @@ i64 exec_image(
             return error(Status::no_process("exec caller's group departed"));
     }
     ExecThaw thaw{kernel.scheduler(), pid, calling_tid};
+    if (auto status = wait_for_file_requests(kernel.scheduler(), *process, complete); !status || !complete)
+    {
+        return status ? 0 : error(status);
+    }
     FixedString<256> path;
     Arguments arguments;
     if (auto status = string_from_user(space, a[0], path); !status.ok())

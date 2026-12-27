@@ -168,6 +168,33 @@ another. A steal takes the entry the victim would run next and carries its lag
 over. Without an accounting clock (the hosted models) the order is plain FIFO.
 There is no weight or priority: `priority` still orders kernel records only.
 
+### File syscall continuations
+
+A regular file transfer checks elapsed monotonic time after each full
+4 KiB chunk when more is requested. After about 2 ms it yields for
+runnable work eligible here, a due deadline or pending platform interrupt.
+The queue check consumes no entry or probe. One chunk can take longer.
+The normal end of the step requeues the caller. A new pick continues its
+saved cursor before another trap decode or return to user mode.
+
+Each thread slot has one request with its original counted description,
+arguments, vector descriptors, byte and vector progress, append decision
+and any wait ticket. Buffer contents are copied a chunk at a time. A
+sibling's close or dup2 cannot redirect the transfer. Conflicting writers
+and users of the shared position sleep on the owner and recheck on wake.
+Only the claims survive the slice. The step unwinds the provider, user
+copy, descriptor binding and all CPU locks before another pick.
+
+File waits follow uninterruptible disk-wait semantics for caught signals.
+Delivery waits for completion, with no syscall restart. A short transfer
+or later error returns the completed prefix. A pending fatal exit stops
+further slices. Group retirement drops claims and references, preserving
+the completed prefix on disk or in cache. There is no user return to a
+dead caller. Exec waits for sibling requests before replacing the image.
+[Durable checkpoints](ext4-storage.md#split-checkpoints-on-a-durable-mount)
+use the same thread record. `scripts/test_split_file_io.py` exercises these
+paths in a hosted model.
+
 ### Task locks and placement (smp-scaling WP4a)
 
 Every thread transition runs under its process slot's `task` lock (rank 52),

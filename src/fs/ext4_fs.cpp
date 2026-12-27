@@ -5,6 +5,7 @@
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "ok/smp/lock.hpp"
+#include "split_sync.hpp"
 
 namespace ok::fs
 {
@@ -89,9 +90,22 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
     // busy; a waiter spins SPINNING and serves its interrupts, since the
     // holder may wait for a device line routed to it. The identity checks
     // run once this CPU holds the gate.
-    if (!gate_.enter())
+    for (;;)
     {
-        return Status::busy("ext4 backend operation is active");
+        if (!gate_.enter())
+        {
+            return Status::busy("ext4 backend operation is active");
+        }
+        if (checkpoint_.phase == Phase::idle)
+        {
+            break;
+        }
+        // An operation already in progress cannot restart its path walk.
+        // Help the older batch to completion before touching its buffers.
+        if (auto status = finish_checkpoint(nullptr); !status)
+        {
+            return status;
+        }
     }
     Status refused{};
     {
@@ -131,6 +145,37 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
     }
     undo_begin();
     return {};
+}
+
+Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
+{
+    if (ticket)
+    {
+        if (!gate_.try_enter())
+        {
+            return Status::would_block("ext4 checkpoint in progress");
+        }
+    }
+    else if (auto status = gate_.enter(); !status)
+    {
+        return status;
+    }
+    if (checkpoint_.serial != serial || checkpoint_.phase == Phase::idle)
+    {
+        // A helper finished this generation. Even this short gate hold
+        // can owe a last release its detached-inode drain.
+        const bool failed = failed_;
+        const auto finished = finish_operation();
+        return failed ? Status::io_error("ext4 checkpoint failed") : finished;
+    }
+    return finish_checkpoint(ticket);
+}
+
+Status Ext4FileSystem::finish_checkpoint(SyncTicket* ticket)
+{
+    auto status = advance_checkpoint(ticket);
+    const auto finished = finish_operation(status.ok());
+    return status ? finished : status;
 }
 
 Status Ext4FileSystem::drain_detached()
@@ -188,6 +233,12 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
 {
     // Run by the owning CPU; the gate opens with the identity lock held.
     const auto open_gate = [this] { gate_.leave(); };
+    if (checkpoint_.phase != Phase::idle)
+    {
+        // Undo state and detached nodes still belong to this checkpoint.
+        open_gate();
+        return {};
+    }
     // A failed durable action leaves no trace: the blocks it staged are
     // restored to their state before it inside the running batch. Cleanup
     // and the batch policy then run for the operation's successful part.
@@ -612,6 +663,11 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
     {
         return Status::busy("ext4 already mounted");
     }
+    if (options.submission && &options.submission->device() != &device)
+    {
+        return Status::invalid_argument("ext4 submission belongs to another device");
+    }
+    submission_ = options.submission;
     timestamps_ = options.timestamps;
     const auto geometry = device.geometry();
     if (geometry.block_size != 512 || geometry.block_count < 8)
@@ -1002,7 +1058,7 @@ Status Ext4FileSystem::commit_due(u64 now_ns)
             {
                 return Status::success();
             }
-            return data_flush();
+            return transaction_count_ ? journal_commit(SyncScope::take(nullptr)) : data_flush();
         }
     );
 }
@@ -1342,7 +1398,7 @@ void Ext4FileSystem::restore_dirty_marker(std::array<std::byte, 1024>& super)
     static_cast<void>(device_->flush());
 }
 
-Status Ext4FileSystem::sync_active()
+Status Ext4FileSystem::sync_active(SyncTicket* ticket)
 {
     if (auto status = drain_detached(); !status)
     {
@@ -1360,7 +1416,7 @@ Status Ext4FileSystem::sync_active()
     // is clean for offline checkers until the next transaction.
     if (durable())
     {
-        return writable_ ? journal_quiesce() : Status::success();
+        return writable_ ? journal_quiesce(ticket) : Status::success();
     }
     if (auto status = io_status(device_->flush()); !status.ok())
     {
@@ -3357,7 +3413,7 @@ Status Ext4Node::sync()
     {
         return Status::not_found("ext4 node has no owner");
     }
-    return fs_->operation(this, [&] { return fs_->sync_active(); });
+    return fs_->operation(this, [&] { return fs_->sync_active(SyncScope::take(this)); });
 }
 
 Status Ext4Node::sync_persistent()
@@ -3375,7 +3431,7 @@ Status Ext4Node::sync_persistent()
     // The durable sync_active is journal_quiesce: ordered data written back,
     // the open batch committed, the log checkpointed and emptied,
     // needs_recovery cleared and a final device FLUSH, all of it checked.
-    return fs_->operation(this, [&] { return fs_->sync_active(); });
+    return fs_->operation(this, [&] { return fs_->sync_active(SyncScope::take(this)); });
 }
 
 Status Ext4Node::retain_locked()
@@ -3442,6 +3498,12 @@ Status Ext4Node::release()
         {
             return {};
         }
+    }
+    if (fs_->checkpoint_.phase != Ext4FileSystem::Phase::idle)
+    {
+        // The checkpoint finisher will drain this orphan.
+        fs_->gate_.leave();
+        return {};
     }
     // The gate was free: this inline cleanup is an operation of its own.
     fs_->undo_begin();

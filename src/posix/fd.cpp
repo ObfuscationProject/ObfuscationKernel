@@ -1048,15 +1048,20 @@ Result<usize> PosixService::read_held(const FileDescriptor& entry, std::span<std
 
 Result<usize> PosixService::write_held(FileDescriptor& entry, std::span<const std::byte> in)
 {
+    return write_held(entry, in, (entry.flags & o_APPEND) != 0);
+}
+
+Result<usize> PosixService::write_held(FileDescriptor& entry, std::span<const std::byte> in, bool append)
+{
     auto* lock = file_position_lock(&entry, true);
     if (!lock || !lock->owned_by_current_cpu() || !writer_gate(entry).owned_by_current_cpu())
     {
         return Status::denied("held write without position and file locks");
     }
-    return entry.native_shared_file ? write_shared(entry, in) : write_node(entry, in);
+    return entry.native_shared_file ? write_shared(entry, in, append) : write_node(entry, in, append);
 }
 
-Result<usize> PosixService::write_shared(FileDescriptor& entry, std::span<const std::byte> in)
+Result<usize> PosixService::write_shared(FileDescriptor& entry, std::span<const std::byte> in, bool append)
 {
     auto* service = scheduler_->shared_memory_files();
     if (!service)
@@ -1067,7 +1072,7 @@ Result<usize> PosixService::write_shared(FileDescriptor& entry, std::span<const 
     {
         return usize{0};
     }
-    if (entry.flags & o_APPEND)
+    if (append)
     {
         auto appended = service->append(entry.native_shared_file, in);
         if (!appended)
@@ -1158,9 +1163,9 @@ Result<usize> PosixService::write(Fd fd, std::span<const std::byte> in)
     return writer.status() ? write_held(*entry, in) : Result<usize>{writer.status()};
 }
 
-Result<usize> PosixService::write_node(FileDescriptor& entry, std::span<const std::byte> in)
+Result<usize> PosixService::write_node(FileDescriptor& entry, std::span<const std::byte> in, bool append)
 {
-    if ((entry.flags & o_APPEND) != 0)
+    if (append)
     {
         // Atomic O_APPEND (spec 4.13): the provider reads the end of file and
         // writes there in one step, against every other description's write.

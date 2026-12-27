@@ -1,5 +1,8 @@
 #include "ok/fs/page_cache.hpp"
 
+#include "ok/arch/clock.hpp"
+#include "split_sync.hpp"
+
 namespace ok::fs
 {
 
@@ -24,10 +27,15 @@ StorageHousekeeping housekeeping_hook{};
 void* housekeeping_context{};
 u64 housekeeping_last{};
 bool housekeeping_ran{};
+SyncTicket periodic{};
 } // namespace
 
 void set_storage_housekeeping(StorageHousekeeping hook, void* context)
 {
+    if (periodic.mount)
+    {
+        static_cast<void>(periodic.poll(true));
+    }
     housekeeping_hook = hook;
     housekeeping_context = context;
     housekeeping_ran = false;
@@ -39,6 +47,27 @@ Status run_storage_housekeeping(u64 now_ns)
     {
         return Status::success();
     }
+#if defined(OK_KERNEL_FREESTANDING)
+    periodic.started = now_ns;
+    periodic.yield = [](u64 start)
+    {
+        const auto now = arch::monotonic_nanoseconds();
+        return now && now.value() - start >= 2'000'000;
+    };
+#endif
+    if (periodic.mount)
+    {
+        const auto status = periodic.poll();
+        if (periodic.mount)
+        {
+            return {};
+        }
+        if (!status)
+        {
+            housekeeping_hook = nullptr;
+        }
+        return status;
+    }
     if (housekeeping_ran && now_ns >= housekeeping_last
         && now_ns - housekeeping_last < storage_housekeeping_interval_ns)
     {
@@ -46,7 +75,12 @@ Status run_storage_housekeeping(u64 now_ns)
     }
     housekeeping_ran = true;
     housekeeping_last = now_ns;
+    const SyncScope scope(nullptr, periodic);
     const auto status = housekeeping_hook(housekeeping_context, now_ns);
+    if (periodic.mount)
+    {
+        return {};
+    }
     if (!status)
     {
         housekeeping_hook = nullptr;

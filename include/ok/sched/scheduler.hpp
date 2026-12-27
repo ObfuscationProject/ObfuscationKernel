@@ -1829,6 +1829,20 @@ public:
     // Vacates the CPU; the thread returns to runnable unless it blocked or exited.
     Status clear_on_cpu(ProcessId pid, ThreadId tid, smp::CpuId cpu);
 
+    [[nodiscard]] bool has_peer(smp::CpuId cpu) const
+    {
+        for (smp::CpuId source = 0; source < cpu_count_; ++source)
+        {
+            const auto& queue = run_queue(source);
+            if (cpu_online(source) && !queue.empty()
+                && queue.any([&](ThreadHandle handle) { return steal_eligible(handle, source, cpu); }))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     [[nodiscard]] const SchedulerRunQueue& run_queue(smp::CpuId cpu) const
     {
         return run_queues_.get(cpu);

@@ -31,6 +31,11 @@ The native runtime initializes its backend (the trap vectors) and starts the
 service before it mounts the root, so the root's disk and the entropy source
 complete through their lines from the first request.
 
+A [split file transfer](scheduler.md#file-syscall-continuations) can use
+`platform_irq_pending()` as a reason to end its time slice. The normal
+loop still drains the line. A pending ext4 checkpoint uses deadline polling
+and does not rely on a new IRQ wake path.
+
 ### Several CPUs
 
 `IrqRouter` (`ok/interrupt/irq_chip.hpp`) keeps its line records, handler

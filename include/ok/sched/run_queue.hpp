@@ -217,6 +217,15 @@ public:
         return taken;
     }
 
+    // Inspect work without consuming a wakeup probe or changing the queue clock.
+    template <typename Predicate>
+    requires std::predicate<Predicate&, Entry>
+    [[nodiscard]] bool any(Predicate eligible) const
+    {
+        Guard guard{lock_};
+        return next(eligible) != Capacity;
+    }
+
     [[nodiscard]] bool contains(Entry ref) const
     {
         Guard guard{lock_};

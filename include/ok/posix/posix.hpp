@@ -396,6 +396,7 @@ public:
     // The caller commits a read only after the copy to user memory succeeds.
     Result<usize> read_held(const sched::OpenFileDescription& entry, std::span<std::byte> out);
     Result<usize> write_held(sched::OpenFileDescription& entry, std::span<const std::byte> in);
+    Result<usize> write_held(sched::OpenFileDescription& entry, std::span<const std::byte> in, bool append);
     Result<usize> pread(const sched::OpenFileDescription& entry, std::span<std::byte> out, usize offset);
     [[nodiscard]] bool positioned_append(const sched::OpenFileDescription& entry);
     template <PositionedWritePolicy Policy>
@@ -563,8 +564,8 @@ private:
     [[nodiscard]] static bool file_backed(const FileDescriptor& entry, bool writing);
     // Reads preview the current offset. Writes also commit the new offset.
     Result<usize> read_node(const FileDescriptor& entry, std::span<std::byte> out);
-    Result<usize> write_node(FileDescriptor& entry, std::span<const std::byte> in);
-    Result<usize> write_shared(FileDescriptor& entry, std::span<const std::byte> in);
+    Result<usize> write_node(FileDescriptor& entry, std::span<const std::byte> in, bool append);
+    Result<usize> write_shared(FileDescriptor& entry, std::span<const std::byte> in, bool append);
 
     struct CpuCaller
     {

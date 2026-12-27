@@ -55,8 +55,8 @@ has them all.
 | 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
 | 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
-| 16 | `ofd_position` | B | per description | Offset and append mode across one offset-dependent I/O with its provider call |
-| 17 | `posix::file_write_rank` | B (gate) | 127 | All chunks of a file write across open descriptions |
+| 16 | `ofd_position` | B | per description | Offset and append mode during one file slice or seek |
+| 17 | `posix::file_write_rank` | B (gate) | 127 | Chunks within a file write slice across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
@@ -73,6 +73,7 @@ has them all.
 | 44 | `module_maps` | A | 1 | Driver-backed user mappings: the areas of module file mappings, their generations and zap counts (`module-files.md` row 15); inside it a file reference (`module_files`) and the backend's translation writers (`arch_spaces`, `page_pool`) |
 | 45 | `module_files` | A, leaf | 1 | Native modules' character regions, device nodes and module files: slots, generations, reference counts (`module-files.md`) |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
+| 47 | `file_io::lock` | A | 1 | Sleeping position and writer owners, wait registration and removal |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Native modules' RCU grace-period state and callback lists (`module-services.md`) |
 | 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
@@ -145,7 +146,14 @@ across waits. Whole-file locks use the pinned description directly.
 Status flags use one atomic word, so a pipe caller takes no position
 lock into wait registration.
 
-**File writes.** The descriptor lookup releases `files` and `ofd_table`
+**File writes.** A runtime transfer first claims the description position
+for sequential access and the inode or memfd for writing. A seek also
+claims the position. The short lock at rank 47 publishes both claims
+together or registers a wait on a conflicting owner. It drops before any
+provider call. Only a request record owns these claims between slices.
+The owner unlinks before waking contenders, which retry both claims.
+
+The descriptor lookup releases `files` and `ofd_table`
 before taking any serving lock. Ordinary writes take `ofd_position` and
 then one writer gate. Linux positioned writes hold `ofd_position` only
 to sample `O_APPEND`, releasing it before taking the writer gate. Native
@@ -154,7 +162,7 @@ position lock inside that gate.
 
 The retained node address or memfd slot selects the gate. Independent
 opens of one node share it. A collision makes unrelated writes wait.
-The gate spans all chunks, including copies between provider calls.
+The gate spans the chunks of one slice, including intermediate copies.
 Each provider releases its own locks before the next user copy. Fault
 recovery can therefore take `mm` (22) and must release it before the
 next provider operation (18). A copy fault ends the request and releases
@@ -244,9 +252,9 @@ by that loop. The shutdown seal's `freeze_clean()` takes the gate under the
 BKL after every other CPU stopped. The fixed address-space slot tables
 (x86_64, aarch64, rv64) are released at shutdown retirement under
 `arch_spaces` (64) by `release_idle_tables()`, once no space is live and no
-CPU executes user code. A commit holds the gate while the CPU halts for the
-disk; `ext4-storage.md` "A commit keeps the CPU" says why that wait is no
-sleep and what would make it one.
+CPU executes user code. A pending [checkpoint](ext4-storage.md#split-checkpoints-on-a-durable-mount)
+releases the gate with the transaction frozen. An arriving operation can
+finish that generation synchronously before touching the buffers.
 
 **Unranked.** These are outside the order and the lock-debug record:
 

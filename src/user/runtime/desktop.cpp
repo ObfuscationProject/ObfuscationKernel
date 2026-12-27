@@ -313,6 +313,7 @@ constinit std::array<LockWait, sched::max_thread_slots> lock_waits{};
 
 void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid)
 {
+    cancel_file_requests(kernel, pid);
     cancel_lock_waits(kernel, pid);
     cancel_pipe_read(kernel, pid);
     cancel_pipe_write(kernel, pid);

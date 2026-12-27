@@ -793,6 +793,9 @@ struct LockWait
 
 extern std::array<LockWait, sched::max_thread_slots> lock_waits;
 void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
+usize file_request_count();
+void cancel_file_requests(Kernel& kernel, sched::ProcessId pid);
+Status wait_for_file_requests(sched::SchedulerState& scheduler, sched::ProcessControlBlock& process, bool& complete);
 void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid);
 std::optional<i64> resume_lock(
     Kernel& kernel,

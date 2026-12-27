@@ -17,6 +17,7 @@
 #include "ext4/latch.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/fs/ext4/layout.hpp"
+#include "split_sync.hpp"
 
 namespace ok::fs
 {
@@ -726,7 +727,7 @@ usize Ext4FileSystem::transaction_slot(u32 block) const
 
 // Sets or clears needs_recovery on the home superblock (and on a staged copy,
 // so a checkpoint cannot undo it), then flushes.
-Status Ext4FileSystem::set_recovery_flag(bool on)
+Status Ext4FileSystem::set_recovery_flag(bool on, bool defer_flush)
 {
     std::array<std::byte, 1024> super{};
     if (auto status = io_status(device_->read_blocks(2, super)); !status)
@@ -751,6 +752,10 @@ Status Ext4FileSystem::set_recovery_flag(bool on)
     if (const auto slot = transaction_slot(1024 / block_size_); slot < transaction_count_)
     {
         patch(transaction_data_[slot].data() + 1024 % block_size_);
+    }
+    if (defer_flush)
+    {
+        return {};
     }
     if (auto status = io_status(device_->flush()); !status)
     {
@@ -959,7 +964,7 @@ Status Ext4FileSystem::journal_reserve(usize blocks)
     return journal_commit();
 }
 
-Status Ext4FileSystem::journal_commit()
+Status Ext4FileSystem::journal_commit(SyncTicket* ticket, bool quiesce)
 {
     if (!transaction_count_)
     {
@@ -1018,7 +1023,7 @@ Status Ext4FileSystem::journal_commit()
                 return fail(status);
             }
         }
-        return Status::success();
+        return quiesce ? start_checkpoint(ticket, Phase::empty_log, true) : Status::success();
     }
     const bool v3 = journal_.csum_v3 || journal_.upgrade, wide = journal_.wide;
     const usize tag_bytes = v3 ? 16 : (wide ? 12 : 8);
@@ -1163,100 +1168,235 @@ Status Ext4FileSystem::journal_commit()
     {
         return fail(status);
     }
-    if (auto status = io_status(device_->flush()); !status)
-    {
-        return fail(status);
-    }
-    // Checkpoint: the committed blocks go home before the operation returns,
-    // with the remaining dirty pages (overwrites of earlier blocks).
-    for (usize index = 0; index < count; ++index)
-    {
-        if (auto status = io_status(device_->write_blocks(
-                static_cast<u64>(transaction_blocks_[index]) * (block_size_ / 512),
-                {transaction_data_[index].data(), block_size_}
-            ));
-            !status)
-        {
-            return fail(status);
-        }
-    }
-    if (write_back())
-    {
-        if (auto status = cache_writeback_all(); !status)
-        {
-            return fail(status);
-        }
-    }
-    if (auto status = io_status(device_->flush()); !status)
-    {
-        return fail(status);
-    }
-    write_sequence_ += count;
-    journal_.head = next(position);
-    journal_.sequence = sequence + 1;
-    journal_.empty_on_disk = false;
-    if (journal_.upgrade)
-    {
-        journal_.upgrade = false;
-        journal_.csum_v3 = true;
-    }
-    transaction_count_ = 0;
-    undo_count_ = undo_base_ = 0;
-    undo_overflow_ = false;
-    ++report_.commits;
-    report_.batched_operations += batch_pending_;
-    batch_pending_ = 0;
-    batch_clock_ = false;
-    batch_freed_ = 0;
-    return Status::success();
+    return start_checkpoint(ticket, Phase::commit_flush, quiesce, next(position));
 }
 
-Status Ext4FileSystem::journal_quiesce()
+Status Ext4FileSystem::journal_quiesce(SyncTicket* ticket)
 {
-    if (write_back())
+    if (write_back() && !transaction_count_)
     {
-        if (auto status = data_flush(); !status)
+        if (auto status = cache_writeback_all(); !status)
         {
             return status;
         }
     }
-    if (auto status = journal_commit(); !status)
+    if (transaction_count_)
     {
-        return status;
+        return journal_commit(ticket, true);
     }
     if (failed_)
     {
         return Status::io_error("ext4 I/O failed; offline fsck required");
     }
-    if (!journal_.empty_on_disk)
+    return start_checkpoint(ticket, Phase::empty_log, true);
+}
+
+Status Ext4FileSystem::empty_log()
+{
+    Block super{};
+    if (auto status = journal_read(0, super); !status)
     {
-        Block super{};
-        if (auto status = journal_read(0, super); !status)
-        {
-            return status;
-        }
-        put_be32(super.data() + 28, 0);
-        put_be32(super.data() + 24, journal_.sequence);
-        if (journal_.csum_v3)
-        {
-            put_be32(super.data() + jbd2_superblock_checksum_offset, jbd2_superblock_checksum(super.data()));
-        }
-        if (auto status = journal_write(0, super); !status)
-        {
-            return status;
-        }
-        if (auto status = io_status(device_->flush()); !status)
-        {
-            return status;
-        }
-        journal_.empty_on_disk = true;
-        journal_.head = journal_.first;
+        return status;
     }
-    if (journal_.recover_on_disk)
+    put_be32(super.data() + 28, 0);
+    put_be32(super.data() + 24, journal_.sequence);
+    if (journal_.csum_v3)
     {
-        return set_recovery_flag(false);
+        put_be32(super.data() + jbd2_superblock_checksum_offset, jbd2_superblock_checksum(super.data()));
     }
-    return io_status(device_->flush());
+    if (auto status = journal_write(0, super); !status)
+    {
+        return status;
+    }
+    return {};
+}
+
+Status Ext4FileSystem::start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce, u32 head)
+{
+    auto& state = checkpoint_;
+    if (state.serial == ~u64{0})
+    {
+        ticket = nullptr;
+    }
+    else
+    {
+        ++state.serial;
+    }
+    state.phase = phase;
+    state.quiesce = quiesce;
+    state.head = head;
+    state.home = 0;
+    auto status = advance_checkpoint(ticket);
+    if (ticket && state.phase != Phase::idle)
+    {
+        ticket->mount = this;
+        ticket->serial = state.serial;
+        ticket->advance = [](void* mount, u64 serial, SyncTicket* next)
+        { return static_cast<Ext4FileSystem*>(mount)->resume_checkpoint(serial, next); };
+    }
+    return status;
+}
+
+// A pending write borrows only transaction_data_, frozen until home_flush.
+// No driver request owns a stack buffer, a page-cache mapping or a gate.
+Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
+{
+    auto& state = checkpoint_;
+    const auto fail = [&](Status status)
+    {
+        state.phase = Phase::idle;
+        state.submitted = false;
+        journal_abort();
+        return io_status(status);
+    };
+    bool progressed = false;
+    while (state.phase != Phase::idle)
+    {
+        if (state.submitted)
+        {
+            auto done = submission_->poll();
+            if (!done)
+            {
+                return fail(done.status());
+            }
+            if (!done.value())
+            {
+                if (ticket)
+                {
+                    ticket->waiting = true;
+                    return Status::would_block("ext4 device request in flight");
+                }
+                smp::serve_while_spinning();
+                continue;
+            }
+            state.submitted = false;
+        }
+        else
+        {
+            if (progressed && ticket && ticket->yield && ticket->yield(ticket->started))
+            {
+                return Status::would_block("ext4 checkpoint slice");
+            }
+            progressed = true;
+            if (state.phase == Phase::overwrites)
+            {
+                if (write_back())
+                {
+                    if (auto status = cache_writeback_all(); !status)
+                    {
+                        return fail(status);
+                    }
+                }
+                state.phase = Phase::home_flush;
+                continue;
+            }
+            if (state.phase == Phase::empty_log)
+            {
+                if (!journal_.empty_on_disk)
+                {
+                    if (auto status = empty_log(); !status)
+                    {
+                        return fail(status);
+                    }
+                    state.phase = Phase::empty_flush;
+                }
+                else
+                {
+                    state.phase = Phase::clear_recovery;
+                }
+                continue;
+            }
+            if (state.phase == Phase::clear_recovery)
+            {
+                if (journal_.recover_on_disk)
+                {
+                    if (auto status = set_recovery_flag(false, true); !status)
+                    {
+                        return fail(status);
+                    }
+                }
+                state.phase = Phase::final_flush;
+                continue;
+            }
+            auto* async = ticket ? submission_ : nullptr;
+            Status status{};
+            if (state.phase == Phase::home)
+            {
+                const auto remaining = transaction_count_ - state.home;
+                state.count = !async ? 1 : remaining < state.writes.size() ? remaining : state.writes.size();
+                for (usize i = 0; i < state.count; ++i)
+                {
+                    const auto index = state.home + i;
+                    state.writes[i] = {
+                        static_cast<u64>(transaction_blocks_[index]) * (block_size_ / 512),
+                        {transaction_data_[index].data(), block_size_}
+                    };
+                }
+                status = async ? async->submit_writes({state.writes.data(), state.count})
+                               : device_->write_blocks(state.writes[0].first_block, state.writes[0].bytes);
+            }
+            else
+            {
+                status = async ? async->submit_flush() : device_->flush();
+            }
+            if (!status)
+            {
+                return fail(status);
+            }
+            if (async)
+            {
+                state.submitted = true;
+                continue;
+            }
+        }
+
+        // Advance only on completion, including the durable barrier.
+        switch (state.phase)
+        {
+            case Phase::commit_flush:
+                state.phase = Phase::home;
+                break;
+            case Phase::home:
+                state.home += state.count;
+                if (state.home == transaction_count_)
+                {
+                    state.phase = Phase::overwrites;
+                }
+                break;
+            case Phase::home_flush:
+                write_sequence_ += transaction_count_;
+                journal_.head = checkpoint_.head;
+                ++journal_.sequence;
+                journal_.empty_on_disk = false;
+                if (journal_.upgrade)
+                {
+                    journal_.upgrade = false;
+                    journal_.csum_v3 = true;
+                }
+                transaction_count_ = 0;
+                undo_count_ = undo_base_ = 0;
+                undo_overflow_ = false;
+                ++report_.commits;
+                report_.batched_operations += batch_pending_;
+                batch_pending_ = 0;
+                batch_clock_ = false;
+                batch_freed_ = 0;
+                state.phase = state.quiesce ? Phase::empty_log : Phase::idle;
+                break;
+            case Phase::empty_flush:
+                journal_.empty_on_disk = true;
+                journal_.head = journal_.first;
+                state.phase = Phase::clear_recovery;
+                break;
+            case Phase::final_flush:
+                journal_.recover_on_disk = false;
+                state.phase = Phase::idle;
+                break;
+            default:
+                return fail(Status::fault("invalid ext4 checkpoint phase"));
+        }
+    }
+    return {};
 }
 
 u32 Ext4FileSystem::inode_seed_of(u32 ino, const Inode& data) const
