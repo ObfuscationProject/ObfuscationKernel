@@ -21,7 +21,7 @@ power-cut matrix, all against e2fsprogs-made images and checked by e2fsck.
 3. Own journal, independent recovery: images cut right after commit FLUSHes
    (before checkpoint) are recovered by this writer and by e2fsck; both trees
    must agree and both images must be clean.
-4. Power-cut matrix: every device operation of a 76/209-step workload is a cut
+4. Power-cut matrix: every device operation of the mutation workload is a cut
    point with four survival policies (flushed only, all issued, a reordered
    subset, a torn newest write); each recovery must match a step boundary no
    older than the last batch committed before the cut, and pass e2fsck -fn.
@@ -522,6 +522,9 @@ def main():
             if args.quick and profile == 'plain-journal' and block_size != '1024':
                 continue
             round_trip(app, tmp, block_size, profile, features)
+    automatic = tmp / 'automatic.img'
+    mkfs(automatic, '4096', PROFILES['csum-htree'], '8M')
+    print(run([app, automatic, 'automatic'], mode='batched').stdout.strip(), flush=True)
     # D11: more than 32 groups (1 KiB blocks, 300 MiB: 39 groups, a
     # multi-block descriptor table), with 32- and 64-byte descriptors.
     for profile in ('linux-like', 'wide', 'uninit'):

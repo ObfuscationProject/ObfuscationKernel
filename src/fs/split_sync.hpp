@@ -19,11 +19,23 @@ struct SyncTicket
     bool (*yield)(u64){};
     u64 started{};
     bool waiting{};
+    bool draining{};
+    bool retry{}; // Joined before admission. The original operation still has to run.
+    // Checkpoints of others met since the call last moved data. Callers that
+    // commit without a pause could pass it by for ever: at the limit it drains
+    // the one it meets and is admitted in the same gate turn.
+    static constexpr u32 join_limit = 8;
+    u32 joins{};
+    u64 request{};
+    bool (*ready)(void*, u64, u64){};
+    // A pending write already copied the input and resolved append.
+    usize offset{}, accepted{}, length{};
 
     Status poll(bool drain = false)
     {
         waiting = false;
-        auto status = advance(mount, serial, drain ? nullptr : this);
+        draining = drain;
+        auto status = advance(mount, serial, this);
         if (status.code() != StatusCode::would_block)
         {
             mount = nullptr;
@@ -32,7 +44,7 @@ struct SyncTicket
     }
 };
 
-// Opt in only for this exact node sync, or the periodic hook (null node).
+// Opt in only for this exact node, or the periodic hook (null node).
 // The binding ends on return from the provider, before any scheduler wait.
 class SyncScope final : private NonCopyable
 {
@@ -47,6 +59,13 @@ public:
     ~SyncScope()
     {
         current_[smp::current_cpu()] = previous_;
+    }
+
+    // Admission and each chunk of a captured transfer share the binding.
+    static SyncTicket* current(const Node* node)
+    {
+        auto* scope = current_[smp::current_cpu()];
+        return scope && scope->node_ == node && !scope->used_ ? &scope->ticket_ : nullptr;
     }
 
     static SyncTicket* take(const Node* node)

@@ -206,7 +206,7 @@ file size, reads beyond EOF return zero, and extension fills holes with zeros.
 `O_TRUNC` and whole-file replacement explicitly truncate. Native `readv`/`writev`
 use checked user buffers; `pread`/`pwrite` preserve the shared open-file offset.
 `fsync` and `fdatasync` reach the node's synchronization operation. RAM nodes
-have no persistent backing. Durable ext4 can [split the checkpoint](ext4-storage.md#split-checkpoints-on-a-durable-mount)
+have no persistent backing. Durable ext4 can [split automatic commits and sync](ext4-storage.md#split-checkpoints-on-a-durable-mount)
 and waits for device FLUSH. Long file transfers use [scheduler
 continuations](scheduler.md#file-syscall-continuations).
 

@@ -65,6 +65,7 @@ has them all.
 | 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
 | 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
+| 15 | `file_io::poll_gate` | B (gate) | 1 | Registered device waits and exact ticket completion |
 | 16 | `ofd_position` | B | per description | Offset and append mode during one file slice or seek |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | Chunks within a file write slice across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
@@ -338,8 +339,15 @@ BKL after every other CPU stopped. The fixed address-space slot tables
 (x86_64, aarch64, rv64) are released at shutdown retirement under
 `arch_spaces` (64) by `release_idle_tables()`, once no space is live and no
 CPU executes user code. A pending [checkpoint](ext4-storage.md#split-checkpoints-on-a-durable-mount)
-releases the gate with the transaction frozen. An arriving operation can
-finish that generation synchronously before touching the buffers.
+releases the gate with the transaction frozen. Captured arrivals can help
+that generation across turns. Non-parkable arrivals drain synchronously.
+
+A serving gate at rank 15 protects the native list of parked storage
+waiters. Registration and removal run outside the position, writer and
+provider gates. The step poller tries the list gate and the mount gate,
+polls the named device request and releases the mount and device gates
+before completing the scheduler wait. Removing a waiter precedes reuse
+of its ticket and release of its description.
 
 The clean metadata tags and images share the per-mount `fs_provider`
 gate (18) with transaction lookup, staging, forget and checkpoint. No

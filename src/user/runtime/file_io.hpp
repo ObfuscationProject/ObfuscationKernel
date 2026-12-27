@@ -38,6 +38,11 @@ struct Call
     PipeVectors vectors{};
     lu::Call seek{};
     std::array<u8, 36> record{};
+
+    bool syncing() const
+    {
+        return kind == Kind::sync || kind == Kind::sync_persistent;
+    }
 };
 
 struct Creation
@@ -57,6 +62,7 @@ struct Request
     u64 writer{};
     bool admitted{}, position{}, owns{}, contested{}, unlocked{};
     Request* next{};
+    Request* polling_next{};
     sched::WaitTicket ticket{};
     fs::SyncTicket sync{};
     posix::PosixService::Truncation truncation{};
@@ -69,6 +75,7 @@ struct Request
     };
 
     linux_file_io::Progress progress{};
+    usize counted{}; // The progress that sync.joins counts from.
 
     void target_truncation(sched::SchedulerState& scheduler, usize size)
     {
@@ -235,11 +242,79 @@ inline void unpublish(Request& request)
     active[&request - requests.data()].store(0, std::memory_order_release);
 }
 
+// Only registered waits are visible to the step poller. Removal precedes
+// ticket reuse and the last description release, including on group exit.
+using PollGate = smp::ServingGate<smp::LockRank{15}>;
+inline constinit PollGate poll_gate{};
+inline constinit Request* polling{};
+
+inline bool complete_storage(sched::SchedulerState& scheduler, Request& request)
+{
+    const auto& sync = request.sync;
+    if (!sync.ready(sync.mount, sync.serial, sync.request))
+    {
+        return false;
+    }
+    static_cast<void>(scheduler.complete_wait(request.ticket, sched::WaitCompletion::ready));
+    return true;
+}
+
+inline void poll_storage(sched::SchedulerState& scheduler)
+{
+    if (!poll_gate.try_enter())
+    {
+        return;
+    }
+    auto** link = &polling;
+    while (auto* item = *link)
+    {
+        if (complete_storage(scheduler, *item))
+        {
+            *link = std::exchange(item->polling_next, nullptr);
+        }
+        else
+        {
+            link = &item->polling_next;
+        }
+    }
+    poll_gate.leave();
+}
+
+inline void unwatch(Request& request)
+{
+    if (request.sync.mount && request.ticket.thread)
+    {
+        const PollGate::Guard guard(poll_gate);
+        auto** link = &polling;
+        while (*link && *link != &request)
+        {
+            link = &(*link)->polling_next;
+        }
+        if (*link)
+        {
+            *link = std::exchange(request.polling_next, nullptr);
+        }
+    }
+}
+
+inline void publish_write(sched::SchedulerState& scheduler, Request& request)
+{
+    const auto& sync = request.sync;
+    if (request.call.kind == Kind::sequential)
+    {
+        auto* open = scheduler.open_description(request.description);
+        const sched::DescriptionPositionGuard position(scheduler.position_lock(open));
+        open->offset = sync.offset + sync.accepted;
+    }
+    request.progress.done += sync.accepted;
+}
+
 inline void release(sched::SchedulerState& scheduler, Request& request)
 {
-    if (request.sync.mount)
+    unwatch(request);
+    if (request.sync.mount && !request.sync.retry && request.sync.poll(true) && request.sync.length)
     {
-        static_cast<void>(request.sync.poll(true));
+        publish_write(scheduler, request);
     }
     drop_claims(scheduler, request);
     auto& pending = request.truncation;
@@ -325,6 +400,17 @@ inline i64 park_sync(sched::SchedulerState& scheduler, Request& request, bool& c
                 {
                     static_cast<void>(scheduler.complete_wait(request.ticket, sched::WaitCompletion::ready));
                 }
+                else if (request.sync.ready)
+                {
+                    const PollGate::Guard guard(poll_gate);
+                    request.polling_next = polling;
+                    polling = &request;
+                    // Completion may have beaten wait registration.
+                    if (complete_storage(scheduler, request))
+                    {
+                        polling = std::exchange(request.polling_next, nullptr);
+                    }
+                }
             }
         }
     }
@@ -336,17 +422,8 @@ inline i64 run_sync(Kernel& kernel, Request& request, bool& complete)
 {
     auto& scheduler = kernel.scheduler();
     const bool persistent = request.call.kind == Kind::sync_persistent;
-    if (const auto now = arch::monotonic_nanoseconds(); now)
-    {
-        request.sync.started = now.value();
-        request.sync.yield = sync_slice;
-    }
     const auto status = [&]
     {
-        if (request.sync.mount)
-        {
-            return request.sync.poll();
-        }
         auto& service = kernel.posix();
         auto* open = scheduler.open_description(request.description);
         const sched::PinnedDescription pin{scheduler, request.description, open, false};
@@ -429,13 +506,61 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
         request.target_truncation(scheduler, 0);
     }
     const auto& call = request.call;
-    if (call.kind == Kind::sync || call.kind == Kind::sync_persistent)
+    auto& sync = request.sync;
+    if (const auto now = arch::monotonic_nanoseconds(); now)
     {
-        return run_sync(kernel, request, complete);
+        sync.started = now.value();
+        sync.yield = sync_slice;
+    }
+    if (sync.mount)
+    {
+        const auto status = sync.poll();
+        if (sync.mount)
+        {
+            return park_sync(scheduler, request, complete);
+        }
+        if (!status || (call.syncing() && !sync.retry))
+        {
+            const auto done = request.progress.done;
+            const auto result = done ? static_cast<i64>(done) : sync_result(status, call.kind == Kind::sync_persistent);
+            release(scheduler, request);
+            return result;
+        }
+        if (sync.retry)
+        {
+            // The refused chunk moved nothing, and the transfer goes on there.
+            // Staging it may have crossed vectors: find the range anew.
+            request.progress.index = request.progress.start = 0;
+            sync.retry = false;
+            ++sync.joins;
+        }
+        else
+        {
+            publish_write(scheduler, request);
+            const auto done = request.progress.done;
+            if (sync.accepted < sync.length || done == call.size)
+            {
+                release(scheduler, request);
+                return static_cast<i64>(done);
+            }
+            sync.length = 0;
+        }
+    }
+    if (std::exchange(request.counted, request.progress.done) != request.progress.done)
+    {
+        sync.joins = 0;
     }
     if (request.owns && stop_signal(request).load(std::memory_order_acquire))
     {
         const auto done = request.progress.done;
+        if (!done)
+        {
+            // Helping a checkpoint did not execute the captured call.
+            drop_claims(scheduler, request);
+            request.owns = request.admitted = false;
+            complete = false;
+            return 0;
+        }
         release(scheduler, request);
         return static_cast<i64>(done);
     }
@@ -449,9 +574,22 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
         complete = false;
         return 0;
     }
+    if (call.syncing())
+    {
+        return run_sync(kernel, request, complete);
+    }
     if (call.kind == Kind::truncate)
     {
-        const auto result = kernel.posix().finish_truncate(request.truncation, call.size);
+        const auto result = [&]
+        {
+            auto* node = pending.slot ? scheduler.open_description(request.description)->node : pending.node;
+            const fs::SyncScope scope(node, sync);
+            return kernel.posix().finish_truncate(request.truncation, call.size);
+        }();
+        if (sync.mount)
+        {
+            return park_sync(scheduler, request, complete);
+        }
         release(scheduler, request);
         return result ? static_cast<i64>(result.value()) : error(result.status());
     }
@@ -508,6 +646,7 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
     bool blocked{};
     const auto transfer = [&]() -> i64
     {
+        const fs::SyncScope scope(open->node, sync);
         using Policy = posix::PositionedWritePolicy;
         switch (call.kind)
         {
@@ -557,6 +696,10 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
         return linux_file_io::linux_lseek<Profile>(access, call.kind == Kind::wide_seek, call.seek);
     };
     const i64 result = transfer();
+    if (sync.mount)
+    {
+        return park_sync(scheduler, request, complete);
+    }
     if (slice.yielded)
     {
         complete = false;
@@ -610,8 +753,9 @@ i64 begin(
     request.description = pin.id();
     request.fd = fd;
     request.call = call;
-    request.position =
-        call.kind != Kind::positioned && call.kind != Kind::linux_positioned && call.kind != Kind::ftruncate;
+    // Sync defers a stop while it can be the only finisher, without excluding transfers.
+    request.position = !call.syncing() && call.kind != Kind::positioned && call.kind != Kind::linux_positioned
+                       && call.kind != Kind::ftruncate;
     request.writer = call.writing ? sched::lock_file_key(pin.id(), *pin.get()) : 0;
     return run<Profile>(kernel, process, request, complete);
 }
@@ -810,6 +954,7 @@ inline i64 resume(
         release(kernel.scheduler(), request);
         return -125;
     }
+    unwatch(request);
     request.ticket = {};
 #ifdef OK_PRIVATE_POLL_MASK
     private_condemn_pending(kernel, process, thread);

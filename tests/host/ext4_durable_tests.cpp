@@ -10,7 +10,9 @@
 //   ext4-durable-test IMAGE replay        mount (replaying), sync, report
 //   ext4-durable-test IMAGE reject        mount must fail without writing
 //   ext4-durable-test IMAGE crash OUTDIR  power-cut matrix with e2fsck
+//   ext4-durable-test IMAGE automatic     compare batch traces and inject faults
 
+#include "../../src/fs/split_sync.hpp"
 #include "ext4_realtime_model.hpp"
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/memory/physical_map.hpp"
@@ -125,7 +127,7 @@ void save(const char* path, const std::vector<std::byte>& bytes)
 
 // A memory disk that records every write and flush, so a run can be cut at
 // any device operation and the surviving image reconstructed.
-class RecordingDevice final : public driver::BlockDevice
+class RecordingDevice : public driver::BlockDevice
 {
 public:
     struct Operation
@@ -227,6 +229,86 @@ private:
     usize fail_at_{~usize{0}};
 };
 
+class DelayedDisk final
+    : public RecordingDevice
+    , public driver::BlockSubmission
+{
+public:
+    using RecordingDevice::RecordingDevice;
+    std::vector<u64> trace;
+    usize fault{}, submitted{};
+    bool pending{}, delay{};
+    std::span<const driver::BlockWrite> batch{};
+
+    driver::BlockDevice& device() override
+    {
+        return *this;
+    }
+
+    bool record(u64 op)
+    {
+        CHECK(!pending);
+        trace.push_back(op);
+        return trace.size() == fault;
+    }
+
+    Status read_blocks(u64 first, std::span<std::byte> out) override
+    {
+        return record(first) ? Status::io_error("read fault") : RecordingDevice::read_blocks(first, out);
+    }
+
+    Status write_blocks(u64 first, std::span<const std::byte> in) override
+    {
+        return record(first | (u64{1} << 63)) ? Status::io_error("write fault")
+                                              : RecordingDevice::write_blocks(first, in);
+    }
+
+    Status flush() override
+    {
+        return record(~u64{0}) ? Status::io_error("flush fault") : RecordingDevice::flush();
+    }
+
+    Status submit_writes(std::span<const driver::BlockWrite> writes) override
+    {
+        CHECK(!pending);
+        batch = writes;
+        pending = delay = true;
+        submitted += writes.empty() ? 1 : writes.size();
+        return {};
+    }
+
+    Status submit_flush() override
+    {
+        return submit_writes({});
+    }
+
+    Result<bool> poll() override
+    {
+        CHECK(pending);
+        if (std::exchange(delay, false))
+        {
+            return false;
+        }
+        pending = false;
+        auto writes = std::exchange(batch, {});
+        if (writes.empty())
+        {
+            if (auto status = flush(); !status)
+            {
+                return status;
+            }
+        }
+        for (const auto& write : writes)
+        {
+            if (auto status = write_blocks(write.first_block, write.bytes); !status)
+            {
+                return status;
+            }
+        }
+        return true;
+    }
+};
+
 std::span<const std::byte> bytes(std::string_view text)
 {
     return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
@@ -309,6 +391,109 @@ Held make(fs::Node& parent, std::string_view name, fs::NodeType type = fs::NodeT
     }
     CHECK(result);
     return Held(result.value());
+}
+
+Status captured_write(fs::Node& node, usize offset, std::string_view input, usize& waits)
+{
+    fs::SyncTicket ticket{};
+    {
+        const fs::SyncScope scope(&node, ticket);
+        const auto result = node.write_some(offset, bytes(input), false);
+        if (!ticket.mount)
+        {
+            CHECK(!result || result.value() == input.size());
+            return result.status();
+        }
+        CHECK(!result && result.status().code() == StatusCode::would_block && ticket.accepted == input.size());
+    }
+    while (ticket.mount)
+    {
+        CHECK(ticket.waiting && ++waits < 512);
+        const auto status = ticket.poll();
+        if (!ticket.mount)
+        {
+            return status;
+        }
+        CHECK(status.code() == StatusCode::would_block);
+    }
+    return Status::fault();
+}
+
+void automatic(const std::vector<std::byte>& image)
+{
+    const auto run = [](DelayedDisk& disk, bool submit, usize fault, usize pages)
+    {
+        fs::Ext4FileSystem volume;
+        auto config = options(true);
+        config.batch_operations = static_cast<u32>(pages);
+        config.submission = submit ? &disk : nullptr;
+        CHECK_OK(volume.mount(disk, config));
+        auto file = make(*volume.root(), "growth");
+        CHECK_OK(file->sync());
+        const auto before = volume.durable_report();
+        disk.trace.clear();
+        disk.fault = fault;
+        usize waits{};
+        Status status{};
+        for (usize i = 0; i < pages && status; ++i)
+        {
+            status = captured_write(*file.node, i * 4096, pattern(4096, u32(i)), waits);
+        }
+        CHECK(!disk.pending && disk.batch.empty());
+        const auto after = volume.durable_report();
+        if (fault)
+        {
+            CHECK(status.code() == StatusCode::io_error && after.commits == before.commits);
+            CHECK(!file->sync() && !volume.freeze_clean() && disk.trace.size() == fault);
+            return;
+        }
+        CHECK_OK(status);
+        CHECK(after.commits == before.commits + 1 && after.batched_operations == before.batched_operations + pages);
+        CHECK(!after.dirty_pages && after.written_back_pages == before.written_back_pages + pages);
+        // One ordered write per page, one home batch of four blocks and two barriers.
+        CHECK(submit ? waits == pages + 3 && disk.submitted == pages + 6 : !waits && !disk.submitted);
+        CHECK(after.cached_pages > pages); // Parking must preserve the clean metadata cache.
+        // The home bitmap survives every wait in this single group.
+        const auto first = std::find_if(disk.trace.begin(), disk.trace.end(), [](u64 op) { return op >> 63; });
+        CHECK(usize(disk.trace.end() - first) >= pages);
+        CHECK(std::all_of(first, first + pages, [](u64 op) { return op != ~u64{0} && (op >> 63); }));
+    };
+    DelayedDisk baseline(image), split(image), single(image);
+    run(baseline, false, 0, 32);
+    run(split, true, 0, 32);
+    CHECK(baseline.trace == split.trace && baseline.image() == split.image());
+    run(single, true, 0, 1);
+    for (usize i = 1; i <= single.trace.size(); ++i)
+    {
+        DelayedDisk failed(image);
+        run(failed, true, i, 1);
+    }
+    {
+        // A cold overwrite must fill the page before it can close a batch.
+        DelayedDisk cold(split.image());
+        fs::Ext4FileSystem volume;
+        auto config = options(true);
+        config.batch_operations = 1;
+        config.submission = &cold;
+        CHECK_OK(volume.mount(cold, config));
+        auto file = find(*volume.root(), "growth");
+        CHECK(file && file->query_metadata());
+        cold.trace.clear();
+        cold.fault = 1; // With a warm inode the first read fills the file page.
+        usize waits{};
+        CHECK(captured_write(*file.node, 0, "x", waits).code() == StatusCode::io_error);
+        CHECK(cold.trace.size() == 1 && !waits && !cold.submitted && !file->sync());
+        CHECK(!std::memcmp(cold.image().data() + cold.trace.front() * 512, pattern(4096, 0).data(), 4096));
+        cold.fault = 0;
+        const auto retry = file->read(0, 4096);
+        CHECK(!retry && retry.status().code() == StatusCode::io_error);
+        CHECK(cold.trace.size() == 1 && !volume.durable_report().cached_pages);
+    }
+    std::printf(
+        "PASS automatic commit, %zu submitted operations, %zu fault positions\n",
+        split.submitted,
+        single.trace.size()
+    );
 }
 
 void write_all(fs::Node& node, usize offset, std::string_view text)
@@ -820,6 +1005,24 @@ std::vector<std::function<void(fs::Ext4FileSystem&)>> crash_steps(u32 b)
     }
     // An explicit sync settles the batch (and writes cached pages home).
     steps.push_back([](fs::Ext4FileSystem& f) { CHECK_OK(f.sync()); });
+    if (mode_name() == "batched")
+    {
+        // Include both submitted passes and their barriers in the cut log.
+        steps.push_back([](fs::Ext4FileSystem& f) { auto a = make(*f.root(), "growth"); });
+        for (usize i = 1; i <= 31; ++i)
+        {
+            steps.push_back(
+                [b, i](fs::Ext4FileSystem& f)
+                {
+                    auto a = find(*f.root(), "growth");
+                    CHECK(a);
+                    usize waits{};
+                    CHECK_OK(captured_write(*a.node, (i - 1) * b, pattern(b, u32(i)), waits));
+                    CHECK((i == 31) == (waits != 0));
+                }
+            );
+        }
+    }
     steps.push_back(
         [](fs::Ext4FileSystem& f)
         {
@@ -998,10 +1201,12 @@ int crash_matrix(const char* image_path, const char* outdir, bool mixed)
     std::vector<std::vector<std::string>> states;
     std::vector<usize> completed; // Device-log length when step i returned.
     std::vector<bool> settled;    // Step i's state was fully committed when it returned.
-    RecordingDevice recorder(base, true);
+    DelayedDisk recorder(base, true);
     {
         fs::Ext4FileSystem filesystem;
-        CHECK_OK(filesystem.mount(recorder, options(true)));
+        auto config = options(true);
+        config.submission = &recorder;
+        CHECK_OK(filesystem.mount(recorder, config));
         CHECK(filesystem.durable_report().profile == fs::Ext4WriterProfile::durable);
         block_size = filesystem.root()->metadata().block_size;
         states.push_back(tree(filesystem));
@@ -1233,10 +1438,12 @@ int crash_matrix(const char* image_path, const char* outdir, bool mixed)
 int commit_cuts(const char* image_path, const char* outdir, usize stride)
 {
     const auto base = load(image_path);
-    RecordingDevice recorder(base, true);
+    DelayedDisk recorder(base, true);
     {
         fs::Ext4FileSystem filesystem;
-        CHECK_OK(filesystem.mount(recorder, options(true)));
+        auto config = options(true);
+        config.submission = &recorder;
+        CHECK_OK(filesystem.mount(recorder, config));
         const u32 block_size = filesystem.root()->metadata().block_size;
         for (const auto& step : crash_steps(block_size))
         {
@@ -1341,6 +1548,11 @@ int main(int argc, char** argv)
     {
         CHECK(argc == 5);
         return commit_cuts(argv[1], argv[3], static_cast<usize>(std::atoi(argv[4])));
+    }
+    if (mode == "automatic")
+    {
+        automatic(load(argv[1]));
+        return 0;
     }
     if (mode == "persistent" || mode == "persistent-ro" || mode == "persistent-legacy")
     {
@@ -1526,8 +1738,10 @@ int main(int argc, char** argv)
         std::printf("PASS rejected without writes: %.*s\n", int(message.size()), message.data());
         return 0;
     }
-    fs::Ext4FileSystem filesystem;
-    auto mounted = filesystem.mount(disk, options(mode != "readonly"));
+    const auto config = options(mode != "readonly");
+    // The boot mount has no dynamic initializer.
+    static constinit fs::Ext4FileSystem filesystem;
+    auto mounted = filesystem.mount(disk, config);
     if (!mounted)
     {
         auto message = mounted.message();

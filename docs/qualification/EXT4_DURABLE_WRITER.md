@@ -21,7 +21,7 @@ private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
 | Slice | Content | State |
 | --- | --- | --- |
 | D1 | `metadata_csum` read and write: superblock, group descriptors, block/inode bitmaps, inodes (lo/hi), extent blocks, directory leaf tails, htree `dx_tail`; `csum_seed` | landed |
-| D2 | JBD2 ordered-mode transaction per operation, synchronous checkpoint, needs_recovery handling, journal checksum v3 (upgraded on first commit like Linux) or none | landed |
+| D2 | JBD2 ordered-mode transactions, resumable checkpoint, needs_recovery handling, journal checksum v3 (upgraded on first commit like Linux) or none | landed |
 | D3 | Mount-time recovery of any committed log: descriptor/commit/revoke records, 32/64-bit tags, escapes, checksum v3 or none, ring wrap; foreign (debugfs/Linux) journals | landed |
 | D4 | Orphan list (`s_last_orphan`/`i_dtime`): unlink of an open inode survives a crash; mount reclaims it | landed |
 | D5 | Extent tree growth to depth 3 (root grow, leaf/index split, append siblings), truncation that frees emptied tree blocks and collapses a one-child root | landed |
@@ -95,11 +95,12 @@ quarantines the mount instead), and on failure those images return and the
 blocks it added are dropped. A write keeps the pages it completed before a
 failing page (a short write). When a batch is due (see D10) it commits:
 
-1. write the journal superblock (`s_start` = this transaction, `s_sequence`),
-   the descriptor(s) and the payload copies; set `needs_recovery` on the home
-   superblock if it is clear; **FLUSH** (ordered data, log, superblocks);
-2. write the commit block (checksum v3 when enabled); **FLUSH**;
-3. write every staged block home; **FLUSH**.
+1. Write newly allocated data home, then write the journal superblock
+   (`s_start` = this transaction, `s_sequence`). Set and flush `needs_recovery`
+   on the home superblock if it is clear. Write the log payloads and
+   descriptors and **FLUSH**.
+2. Write the commit block (checksum v3 when enabled) and **FLUSH**.
+3. Write every staged block home, complete the overwrite pass and **FLUSH**.
 
 Because the checkpoint completes before the next transaction starts, and every
 commit first moves `s_start` to itself, at most the newest committed
@@ -121,16 +122,21 @@ extra I/O. A hole at the new end needs no block.
 
 With `page_memory`, each regular file's 4 KiB pages are cached in kernel
 frames charged to the mount (`cache_pages`, 1024 by default). A page is filled
-from disk when it enters the cache; a write allocates the blocks it covers in
-the batch and copies its bytes into the page, marking it dirty. Dirty pages
-go home at every commit: blocks the batch allocated before the log (ordered
-mode), overwrites of blocks committed earlier after the commit block, so a
-crash never pairs new data with metadata older than the write that produced
-it. A 4 KiB page submitted in full before the log stays dirty through the
-commit barrier. The overwrite pass retires it without another write unless
-it was dirtied again. Smaller blocks retain both passes. With nothing
-staged, sync and fsync write pages home directly. Page
-account exhaustion commits and evicts clean pages; a truncation commits before
+from disk when it enters the cache. A failed fill evicts the file's clean
+pages, including the incomplete frame. After an I/O failure, reads return
+EIO even with the default timestamp policy and a responsive device.
+
+A write allocates its blocks in the batch and copies its bytes into the
+page, marking it dirty. Newly allocated blocks go home before the log.
+The checkpoint retains the last group's home bitmap across waits. A fresh
+4 KiB page stays dirty after its ordered write succeeds. After the commit
+barrier and home metadata writes, the overwrite pass retires that page
+without another write. A new dirty mark cancels submission. Smaller blocks retain both
+passes because a page can mix fresh and previously committed blocks.
+[Split checkpoints](../modules/ext4-storage.md#split-checkpoints-on-a-durable-mount)
+can suspend a captured write during either pass. With nothing staged, sync
+and fsync write pages home directly. Page account exhaustion reclaims clean
+metadata first, then file pages. A truncation commits dirty pages before
 it drops pages. Without `page_memory` data is written through; an overwrite of
 a committed block then commits the batch first, for the same guarantee.
 
@@ -213,8 +219,10 @@ Kept separate; none of them is physical power loss on hardware.
     older than the last batch that had committed, and pass `e2fsck -fn`. It
     runs batched with write-back, batched written through, and per operation;
     the workload includes syncs, an fsync, an overwrite and a truncate followed
-    by an extension past the partial block. A second batched trace fills a
-    nearly full volume with a stream of appends, an overwrite and a truncate,
+    by an extension past the partial block. The write-back lane also includes
+    a batch closed by a captured write with delayed submissions.
+    A second batched trace fills a nearly full volume with a stream of
+    appends, an overwrite and a truncate,
     exercises ENOSPC, undo and reuse, and checks every surviving image after
     replay against the reference tree and with `e2fsck -fn`. It also syncs
     an unaligned shrink and appends zeros at exactly that end. Even a cut
@@ -223,7 +231,10 @@ Kept separate; none of them is physical power loss on hardware.
     with inline extents each issue 9 reads, 43 writes and 3 flushes. The
     recorder checks each data address and injects an ordered write failure
     in a separate transaction to check quarantine. After sync, 32 one-byte
-    appends within a cached block issue 5 reads, 7 writes and 4 flushes.
+    appends within a cached block issue 4 reads, 7 writes and 4 flushes.
+  - A captured batch of 32 fresh 4 KiB pages has 35 waits and 38 submitted
+    operations. Its trace and image match synchronous execution. A separate
+    one-page batch injects errors at every device operation.
   - ENOSPC inside a batch: the failing write is undone, the batch's earlier
     operations and completed pages stay, freed blocks become reusable after a
     forced commit; `e2fsck -fn` clean afterwards. With one free block, a

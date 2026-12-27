@@ -105,7 +105,17 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
         {
             break;
         }
-        // An operation already in progress cannot restart its path walk.
+        // Captured calls have not touched the mount yet. Retry admission
+        // after helping the owner, even when the arriving call is fsync.
+        if (auto* ticket = SyncScope::current(node); ticket && ticket->joins < SyncTicket::join_limit)
+        {
+            bind_checkpoint(*ticket);
+            ticket->retry = true;
+            gate_.leave();
+            return Status::would_block("ext4 checkpoint owns the batch");
+        }
+        // An operation already in progress cannot restart its path walk, and
+        // one passed by too often waits no more.
         // Help the older batch to completion before touching its buffers.
         if (auto status = finish_checkpoint(nullptr); !status)
         {
@@ -154,7 +164,7 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
 
 Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
 {
-    if (ticket)
+    if (!ticket->draining)
     {
         if (!gate_.try_enter())
         {
@@ -169,8 +179,13 @@ Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
     {
         // A helper finished this generation. Even this short gate hold
         // can owe a last release its detached-inode drain.
+        const bool written = ticket->accepted && !ticket->retry && serial < checkpoint_.serial;
         const bool failed = failed_;
         const auto finished = finish_operation();
+        if (written)
+        {
+            return {};
+        }
         return failed ? Status::io_error("ext4 checkpoint failed") : finished;
     }
     return finish_checkpoint(ticket);
@@ -178,8 +193,13 @@ Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
 
 Status Ext4FileSystem::finish_checkpoint(SyncTicket* ticket)
 {
-    auto status = advance_checkpoint(ticket);
+    auto status = advance_checkpoint(ticket && ticket->draining ? nullptr : ticket);
     const auto finished = finish_operation(status.ok());
+    // Reclaiming a detached inode can fail after the write is durable.
+    if (status && ticket && ticket->accepted && !ticket->retry)
+    {
+        return {};
+    }
     return status ? finished : status;
 }
 
@@ -242,7 +262,7 @@ Status Ext4FileSystem::drain_detached()
     }
 }
 
-Status Ext4FileSystem::finish_operation(bool succeeded)
+Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket)
 {
     // Publish under both locks so diagnostics never wait for the provider.
     const auto open_gate = [this]
@@ -287,17 +307,23 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
     }
     for (;;)
     {
+        // A suspended batch already counted its writer. Last-close cleanup starts fresh.
+        if (durable() && !undo_active_)
+        {
+            undo_begin();
+        }
         auto status = drain_detached();
         if (status && durable())
         {
-            status = batch_finish();
+            status = batch_finish(ticket);
         }
-        if (!status && durable())
+        // A suspended batch already counted this operation and owns its undo log.
+        if (!status && durable() && checkpoint_.phase == Phase::idle)
         {
             journal_abort();
         }
         undo_active_ = false;
-        if (failed_ || !status)
+        if (failed_ || (!status && checkpoint_.phase == Phase::idle))
         {
             static_cast<void>(nodes_[0].cache_.clear());
         }
@@ -440,8 +466,15 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
         return write_active(offset, input, &accepted);
     }();
     // A failed final commit takes precedence over a short write.
-    if (auto finished = fs_->finish_operation(action.ok()); !finished)
+    auto* ticket = action || accepted ? SyncScope::current(this) : nullptr;
+    if (auto finished = fs_->finish_operation(action.ok(), ticket); !finished)
     {
+        if (ticket && ticket->mount)
+        {
+            ticket->offset = offset;
+            ticket->accepted = action ? input.size() : accepted;
+            ticket->length = input.size();
+        }
         return finished;
     }
     if (!action && !accepted)
@@ -1125,7 +1158,7 @@ Status Ext4FileSystem::commit_due(u64 now_ns)
             {
                 return Status::success();
             }
-            return transaction_count_ ? journal_commit(SyncScope::take(nullptr)) : data_flush();
+            return data_flush(SyncScope::take(nullptr));
         }
     );
 }
@@ -1539,13 +1572,9 @@ Status Ext4FileSystem::read_block(u32 block, Block& out) const
     return io_status(device_->read_blocks(static_cast<u64>(block) * (block_size_ / 512), {out.data(), block_size_}));
 }
 
-Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
+Status Ext4FileSystem::check_data_write(u32 block)
 {
     MetadataCache::forget(nodes_[0].cache_, block);
-    if (!durable())
-    {
-        return write_block(block, data);
-    }
     if (failed_)
     {
         return Status::io_error("ext4 I/O failed; further writes disabled");
@@ -1557,6 +1586,19 @@ Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
     if (!device_ || !data_block(block) || transaction_slot(block) < transaction_count_)
     {
         return io_status(corrupt());
+    }
+    return {};
+}
+
+Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
+{
+    if (!durable())
+    {
+        return write_block(block, data);
+    }
+    if (auto status = check_data_write(block); !status)
+    {
+        return status;
     }
     const auto status =
         io_status(device_->write_blocks(static_cast<u64>(block) * (block_size_ / 512), {data.data(), block_size_}));
@@ -1675,9 +1717,9 @@ Status Ext4FileSystem::write_block(u32 block, const Block& data)
 
 Result<Ext4FileSystem::Inode> Ext4FileSystem::inode(u32 ino) const
 {
-    if (maintained() && failed_)
+    if (failed_ && (durable() || maintained()))
     {
-        return Status::io_error("maintained ext4 is quarantined");
+        return Status::io_error("ext4 is quarantined");
     }
     if (!ino || ino > inodes_)
     {
@@ -3458,8 +3500,7 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, us
 
     if (fs_->write_back())
     {
-        // Write-back: blocks are allocated in the batch, bytes land in dirty
-        // pages, and every commit writes them home before its log.
+        // Only fresh blocks go home before the log. Overwrites wait for commit.
         if (offset > file_size(node.data()))
         {
             if (auto status = fs_->cache_zero_tail(*this, ino_, node); !status.ok())
