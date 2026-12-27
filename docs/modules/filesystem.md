@@ -173,12 +173,14 @@ parser and the ext4 provider.
 `DirectoryListing` is one page of `directory_listing_capacity` (32) entries
 of 255-byte names, 12.6 KiB, near the old 64-entry, 31-byte page (10.5 KiB),
 because getdents and the providers keep a page on the 64 KiB kernel entry
-stacks. Larger directories are read in pages through `Node::list_from`
-(getdents does); RAM, FAT and ext4 directories page, devfs and sysfs
-directories fit one page (static assertions), and `Node::list()` of a larger
-directory fails with overflow. `VirtualFileSystem::list(path)` returns the
-first page: the rescue shell, the rescue file manager and the OS system GUI
-show at most 32 entries of a directory.
+stacks. Directory streams start at `Node::list_from(0)` and commit the
+provider's `next_directory_cookie` after each complete entry. RAM, FAT and
+ext4 advance by index. [Procfs](procfs.md#nodes-and-ended-processes) resumes
+by PID. Devfs and sysfs directories fit one page (static assertions).
+`Node::list()` of a larger directory fails with overflow.
+`VirtualFileSystem::list(path)` returns the first page. The rescue shell,
+the rescue file manager and the OS system GUI show at most 32 entries of a
+directory.
 
 AF_UNIX pathname sockets bind in the RAM namespace and, with the durable
 ext4 writer, on ext4: `bind` creates a socket inode (mode `S_IFSOCK`, directory

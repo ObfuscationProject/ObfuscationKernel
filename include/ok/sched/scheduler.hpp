@@ -1228,6 +1228,7 @@ public:
     [[nodiscard]] usize desktop_live_objects() const;
     [[nodiscard]] usize flock_count() const;
     Result<DescriptorReservation> prepare_descriptor(u64 pid);
+    Result<i32> create_child_events(ProcessId pid);
     Result<PreparedPtyPair> prepare_pty_pair(u64 pid, u32 flags = 0);
     using PreparedPtyRead = private_pty::RawPtyTable<>::PreparedRead;
     // `timer_expired`: a retry after the reader's VTIME timer ran out.

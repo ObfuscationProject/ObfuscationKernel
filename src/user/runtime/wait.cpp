@@ -250,6 +250,8 @@ void prune_poll_waits(Kernel& kernel)
 
 namespace
 {
+constexpr ChildWaitRequest any_exit{.selector = -1, .nohang = true};
+
 // One wait channel a poll links (spec 4.3 poll_channels).
 struct PollChannel
 {
@@ -311,7 +313,14 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
         return;
     }
     const bool output = (requested & (OK_POLLOUT | wait.write_normal)) != 0;
-    if (description->module_file)
+    if (description->child_events)
+    {
+        if (requested & (OK_POLLIN | wait.read_normal))
+        {
+            add_channel(channels, count, unwatched, Reason::child, child_wait_key(any_exit));
+        }
+    }
+    else if (description->module_file)
     {
         // The module wakes the file's channel (native_module_file_wake).
         add_channel(channels, count, unwatched, Reason::device_read, module_file_wait_key(*description));
@@ -595,12 +604,24 @@ Result<usize> arm_poll(
 }
 
 template <posix::ReadinessPolicy Policy>
-Result<posix::DescriptorReadiness> retained_description_readiness(Kernel& kernel, u16 id, posix::ReadyEvents requested)
+Result<posix::DescriptorReadiness> retained_description_readiness(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    u16 id,
+    posix::ReadyEvents requested
+)
 {
     const auto* description = kernel.scheduler().referenced_description(id);
     if (!description)
     {
         return posix::DescriptorReadiness{.events = posix::ReadyEvents::invalid};
+    }
+    if (description->child_events)
+    {
+        using Events = posix::ReadyEvents;
+        const bool ready =
+            (requested & Events::readable) != Events::none && child_wait_probe(kernel, pid, any_exit) > 0;
+        return posix::DescriptorReadiness{.events = ready ? Events::readable : Events::none};
     }
     if (!description->native_tcp_handle && !description->native_udp_handle)
     {
@@ -838,11 +859,13 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
             }
             auto ready = wait.linux_events ? retained_description_readiness<posix::ReadinessPolicy::linux>(
                                                  kernel,
+                                                 wait.pid,
                                                  wait.descriptions[i],
                                                  static_cast<posix::ReadyEvents>(canonical)
                                              )
                                            : retained_description_readiness<posix::ReadinessPolicy::native>(
                                                  kernel,
+                                                 wait.pid,
                                                  wait.descriptions[i],
                                                  static_cast<posix::ReadyEvents>(canonical)
                                              );
@@ -1711,10 +1734,8 @@ static i64 begin_readiness_wait(
             return finish(-22);
         }
     }
-    // The console's readiness reads the console lease leader's process
-    // record (another process), and seat0's is kernel lock state: a free
-    // poll of a console or a display, input or seat node runs again under
-    // the kernel lock, before anything changed (WP7a).
+    // Child and console readiness read other processes, and seat0 needs
+    // the kernel lock too. Retry before taking any pins (WP7a).
     if (smp::in_kernel_free())
     {
         for (const auto& descriptor : request.descriptors)
@@ -1723,7 +1744,7 @@ static i64 begin_readiness_wait(
             {
                 if (const auto* open = kernel.scheduler().open_description(slot->description);
                     open
-                    && (open->console || open->input_console
+                    && (open->child_events || open->console || open->input_console
                         || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
                     && smp::request_locked_retry())
                 {

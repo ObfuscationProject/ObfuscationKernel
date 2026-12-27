@@ -161,7 +161,7 @@ bool words()
 
 int main()
 {
-    static_assert(OK_UAPI_VERSION_MINOR == 20 && OK_NATIVE_METADATA_VERSION == 1);
+    static_assert(OK_UAPI_VERSION_MINOR == 21 && OK_NATIVE_METADATA_VERSION == 1);
     static_assert(ok::user::native_metadata_module_abi == 100);
     static_assert(OK_SYS_CHMOD == 90 && OK_SYS_FCHMOD == 91 && OK_SYS_CHOWN == 92 && OK_SYS_FCHOWN == 93);
     static_assert(OK_SYS_FCHOWNAT == 260 && OK_SYS_FCHMODAT == 268);

@@ -12,8 +12,9 @@ also acquire the adopter's signal-owner epoch and named thread identity
 in the serialized exit transaction. The scheduler can dispatch live children
 concurrently. Adoption checks stored lifecycle flags and selects the lowest
 live native TID under the adopter's task lock. A live child subsequently observes `getppid()==1`,
-and its later exit uses the new parent lineage. Native PID 1 retains its polling
-wait contract and receives no Linux SIGCHLD.
+and its later exit uses the new parent lineage. Native PID 1 receives no
+SIGCHLD. It can now poll a [child event descriptor](../modules/process-resources.md#native-child-events)
+and collect adopted children with wait4.
 
 The ordinary exit, deferred native TERM/KILL and checked kernel administrative
 termination paths use the same adoption transaction. Administrative native

@@ -68,8 +68,32 @@ The process's task lock protects the thread count, scheduling state and
 CPU accounting. The system running count also takes each process's task
 lock in turn. Separate reads may see different values.
 
-A directory read continues by position. A process that ends between two
-`getdents64` calls of one listing can hide another from that listing.
+Native and Linux `getdents64` list the fixed names first, then PIDs in
+ascending order. Each provider page holds up to 32 entries. After a PID,
+the next page or call resumes strictly above the last PID returned, even
+if it has since been reaped. Removing an earlier entry cannot hide a live
+process. Treat the directory offset as an opaque continuation cookie.
+
+## Native shutdown enumeration
+
+With procfs mounted, PID 1 can enumerate shutdown targets without forking or
+scanning up to the highest PID ever issued.
+
+1. Open `/proc` with `OK_SYS_OPEN` and `OK_O_RDONLY | OK_O_DIRECTORY`.
+   Call `OK_SYS_GETDENTS64` (217) with the fd, a 4096-byte buffer and its
+   size until it returns zero. Each positive result is a byte count. Advance
+   by the native-endian uint16 length at offset 16 of each record. The
+   NUL-terminated name starts at offset 19. Check both fit in the returned
+   bytes. Parse only all-decimal names as positive PIDs and skip PID 1.
+2. Open and read `/proc/PID/status`. Use the first letter after `State:`
+   and whitespace. R, S and T are live targets, including stopped processes.
+   Skip I (kernel) and Z (already exited). `PPid:` identifies direct and
+   adopted children if needed. Close each file and the directory after use.
+3. A sweep is not a snapshot. A listed PID can disappear before the status
+   read or signal, and a fork after the last scan can escape the sweep.
+   Drain wait4 separately and repeat from a fresh directory open as needed.
+   Check the absolute shutdown deadline during each sweep. An enumeration
+   error does not establish an empty system.
 
 ## CPU time
 

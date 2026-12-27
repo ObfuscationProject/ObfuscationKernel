@@ -708,13 +708,14 @@ The step and most syscalls run without the kernel lock
 ([locking](locking.md) lists what still takes it). What remains serialized:
 
 - **Under the kernel lock:**
-  - fork, clone, vfork, execve, exit, exit_group, wait4 and waitid;
+  - fork, clone, vfork, execve, exit, exit_group, wait4, waitid and child_events;
   - setpgid, setsid, the credential setters, getresuid and getresgid;
   - the timer family and `clock_settime`;
   - module, mount, reboot and power calls;
   - the bail-outs: I/O and mm calls of a caller with sibling threads, a file
     mapping, continuations outside the free paths, console operations other
-    than ordinary output, a signal mask for ppoll or pselect6.
+    than ordinary output, a poll of child events, a signal mask for ppoll or
+    pselect6.
 - **Under one global gate or lock:**
   - all signal state, under the signal gate. Free signal calls of different
     processes therefore run one at a time, though in parallel with

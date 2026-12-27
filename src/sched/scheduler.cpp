@@ -2597,6 +2597,10 @@ Status SchedulerState::inherit_descriptors(ProcessResources& parent, FileDescrip
         {
             return Status::bad_descriptor("fork found a stale open description");
         }
+        if (open->child_events)
+        {
+            continue; // Process-local: the child gets no copy and no reference.
+        }
         const auto increment = ++increments[slot.description];
         if (open->references > ~usize{0} - increment)
         {
@@ -2605,7 +2609,7 @@ Status SchedulerState::inherit_descriptors(ProcessResources& parent, FileDescrip
     }
     for (auto fd : parent.files.occupied())
     {
-        if (const auto& slot = *parent.files.entry(fd); slot.used)
+        if (const auto& slot = *parent.files.entry(fd); slot.used && !descriptions_[slot.description].child_events)
         {
             child.replace(fd, slot);
             ++descriptions_[slot.description].references;

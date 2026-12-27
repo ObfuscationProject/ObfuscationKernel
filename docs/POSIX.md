@@ -85,8 +85,9 @@ The native runtime adds real `fork`, `execve`, `wait4` and `pipe` over the
 canonical process table, with guarded user copies. Its supported subset is
 narrower than this internal table: model `mmap`, signal or futex behavior is not
 exposed as native implementation. See [Native execution](NATIVE_EXECUTION.md)
-for the exact scope, tests and limits. `clone`, `kill`, `select` and `poll` remain
-unsupported at the native boundary.
+for the exact scope, tests and limits. Native `poll` accepts
+[child event descriptors](modules/process-resources.md#native-child-events)
+alongside other descriptors.
 
 `stdin`, `stdout`, and `stderr` are reserved as descriptors `0`, `1`, and `2`.
 File descriptors and memory mappings are fixed-capacity kernel objects, not

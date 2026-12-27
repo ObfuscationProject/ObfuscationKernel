@@ -153,6 +153,7 @@ enum class Number : u64
     power_commit = 1033,
     mount_info = 1034,
     pty_pair = 1035,
+    child_events = 1036,
 };
 
 enum class DispatchMode : u8
