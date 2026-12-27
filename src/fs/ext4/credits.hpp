@@ -21,4 +21,8 @@ constexpr usize create = insert + 3 + 3; // Child inode and optional directory o
 constexpr usize link = insert + 1;
 constexpr usize rename = insert + 2 * 4 + 1;   // Source parent, moved directory and victim.
 constexpr usize remove = 2 + 1 + 1 + 2 + hint; // Two inodes, superblock and optional inline conversion.
+
+// Finish the last group, unwind and collapse three levels, then retire the orphan.
+constexpr usize prune = 32;
+constexpr usize truncate = prune - 1 + 3 + 6 + 6 + 10;
 } // namespace ok::fs::ext4_detail::credits

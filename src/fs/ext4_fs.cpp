@@ -218,7 +218,7 @@ Status Ext4FileSystem::drain_detached()
         Status status{};
         if (durable())
         {
-            status = journal_reserve(operation_reserve);
+            status = journal_reserve(credits::truncate);
         }
         if (status)
         {
@@ -2883,6 +2883,15 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
         return Status::overflow("ext4 file too large");
     }
     const auto old = file_size(node.data());
+    const auto growth = is_inline(node) ? 4 + credits::hint : 1;
+    if (auto status = journal_reserve(size < old ? credits::truncate : growth); !status)
+    {
+        return status;
+    }
+    if (auto status = inline_expand(ino, node); !status)
+    {
+        return status;
+    }
     Ext4Node* cached = nullptr;
     if (write_back())
     {
@@ -2917,15 +2926,7 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
             return status;
         }
     }
-    if (size < old && durable())
-    {
-        const auto keep = static_cast<u32>((static_cast<u64>(size) + block_size_ - 1) / block_size_);
-        if (auto status = extent_truncate(ino, node, keep); !status)
-        {
-            return status;
-        }
-    }
-    else if (size < old)
+    if (size < old && !durable())
     {
         const auto keep = static_cast<u32>((static_cast<u64>(size) + block_size_ - 1) / block_size_);
         auto* header = node.data() + 40;
@@ -2991,6 +2992,14 @@ Status Ext4FileSystem::resize(u32 ino, Inode& node, usize size)
         }
     }
     w32(node.data() + 4, static_cast<u32>(size));
+    if (size < old && durable())
+    {
+        const auto keep = static_cast<u32>((static_cast<u64>(size) + block_size_ - 1) / block_size_);
+        if (auto status = extent_truncate(ino, node, keep); !status)
+        {
+            return status;
+        }
+    }
     if (auto status = save_inode(ino, node); !status)
     {
         return status;
@@ -3039,7 +3048,7 @@ Status Ext4FileSystem::destroy(u32 ino)
     {
         // Unwritten pages of a released inode are discarded, not written.
         cache_drop(*victim);
-        // Leaves the orphan list, frees the tree and inode in one transaction.
+        // The orphan stays reachable until its last mappings are gone.
         if (auto status = release_inode(ino, data.value()); !status.ok())
         {
             return status;
@@ -3631,17 +3640,6 @@ Status Ext4Node::truncate_active(usize size)
     if (size > 0xffffffffu)
     {
         return Status::overflow("ext4 file too large");
-    }
-    if (fs_->is_inline(data.value()))
-    {
-        if (auto status = fs_->journal_reserve(6 + credits::hint); !status)
-        {
-            return status;
-        }
-    }
-    if (auto status = fs_->inline_expand(ino_, data.value()); !status)
-    {
-        return status;
     }
     Ext4FileSystem::TimestampEvent event;
     const Ext4FileSystem::TimestampTarget target{

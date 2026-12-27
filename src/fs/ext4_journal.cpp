@@ -14,6 +14,7 @@
 // reallocated until it commits.
 
 #include "ext4/checksum.hpp"
+#include "ext4/credits.hpp"
 #include "ext4/latch.hpp"
 #include "ext4/metadata_cache.hpp"
 #include "ok/arch/realtime.hpp"
@@ -378,7 +379,8 @@ Status Ext4FileSystem::load_journal()
     // writer does so with its first transaction, when the log is empty.
     journal_.upgrade = metadata_csum_ && !journal_.csum_v3;
     journal_.recover_on_disk = true;
-    return Status::success();
+    // A last release must always be able to finish a published unlink.
+    return writable_ ? journal_reserve(credits::truncate) : Status::success();
 }
 
 // Replays every committed transaction from s_start in three passes: find the
@@ -1724,11 +1726,30 @@ Status Ext4FileSystem::orphan_remove(u32 ino)
 
 Status Ext4FileSystem::release_inode(u32 ino, Inode& record)
 {
-    if (auto status = orphan_remove(ino); !status)
-    {
-        return status;
-    }
     const auto type = le16(record.data()) & mode_type_mask;
+    if (le16(record.data() + 26))
+    {
+        // Resume a linked truncate from the committed size without a new timestamp.
+        if (type == mode_regular && !is_inline(record))
+        {
+            if (auto status = writable(record); !status)
+            {
+                return status;
+            }
+            const u64 size = le32(record.data() + 4);
+            if (auto status = extent_truncate(ino, record, static_cast<u32>((size + block_size_ - 1) / block_size_));
+                !status)
+            {
+                return status;
+            }
+        }
+        if (auto status = orphan_remove(ino); !status)
+        {
+            return status;
+        }
+        put_le32(record.data() + 20, 0);
+        return save_inode(ino, record);
+    }
     const bool directory = type == mode_directory;
     if (type == mode_symlink)
     {
@@ -1763,6 +1784,10 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode& record)
                 return status;
             }
         }
+    }
+    if (auto status = orphan_remove(ino); !status)
+    {
+        return status;
     }
     if (const u32 attribute = le32(record.data() + 104))
     {
@@ -1869,7 +1894,7 @@ Status Ext4FileSystem::reclaim_orphan_file()
             {
                 return io_status(Status::io_error("ext4 orphan file entry leaves the inode table"));
             }
-            if (auto status = journal_reserve(operation_reserve); !status)
+            if (auto status = journal_reserve(credits::truncate); !status)
             {
                 return status;
             }
@@ -1878,13 +1903,9 @@ Status Ext4FileSystem::reclaim_orphan_file()
             {
                 return victim.status();
             }
-            // Unlinked: release it; linked (an interrupted truncate): keep it.
-            if (!le16(victim.value().data() + 26))
+            if (auto status = release_inode(ino, victim.value()); !status)
             {
-                if (auto status = release_inode(ino, victim.value()); !status)
-                {
-                    return status;
-                }
+                return status;
             }
             put_le32(data.data() + slot * 4, 0);
             // Retire this slot atomically with its victim before starting another.
@@ -1952,27 +1973,13 @@ Status Ext4FileSystem::reclaim_orphans()
         {
             return record.status();
         }
-        if (!le16(record.value().data() + 26))
+        if (auto status = journal_reserve(credits::truncate); !status)
         {
-            if (auto status = release_inode(head, record.value()); !status)
-            {
-                return status;
-            }
+            return status;
         }
-        else
+        if (auto status = release_inode(head, record.value()); !status)
         {
-            // A linked inode on the list (an interrupted truncate on Linux)
-            // keeps its data; it only leaves the chain.
-            put_le32(s + 232, le32(record.value().data() + 20));
-            put_le32(record.value().data() + 20, 0);
-            if (auto status = save_inode(head, record.value()); !status.ok())
-            {
-                return status;
-            }
-            if (auto status = write_block(1024 / block_size_, super); !status.ok())
-            {
-                return status;
-            }
+            return status;
         }
         ++report_.reclaimed_orphans;
         if (auto status = journal_commit(); !status)

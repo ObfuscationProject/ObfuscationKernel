@@ -79,18 +79,54 @@ and three tree blocks) and both sides of three splits. A directory insert
 reserves 53 including the parent inode, superblock, hint, four existing
 htree blocks and up to three new directory blocks with their mappings.
 Inline directory expansion fits the same bound. Nested helpers never start
-a checkpoint inside a namespace change.
+a checkpoint inside a namespace change. In isolation, inline conversion
+costs at most six images for regular data and seven for a directory,
+whose contents are themselves journalled.
 
 | Operation | Payload bound |
 | --- | --- |
 | Read or listing with atime, set times, chmod, change mode, chown, mount free-count correction | 1 each |
-| Write-through write or append | 18 per new mapping, 1 per overwrite |
+| Write-through write or append | 18 for the first block or a new mapping, 1 for a later overwrite |
 | Write-back write or append | 60, 32 or 18 per page on 1, 2 or 4 KiB blocks |
 | First write to an inline file | Add 2 for the conversion allocation |
 | Create file, socket, directory or symlink | 59 including the child inode and optional block |
 | Hard link | 54 |
 | Rename including replacement or cross-parent directory move | 62 including two possible inline conversions and the victim |
 | Unlink or rmdir | 8 before detached-inode cleanup |
+| Truncate to the same size or grow | 1, or 6 with inline conversion |
+| Shrink, last close, immediate reclamation after removal or replacement, classic orphan or orphan-file recovery | 56 per step |
+| Clear the orphan-file feature marker after cleanup | 1 |
+
+The old write-back reservation was 24 per page. Write-through asked for
+16 only when allocating. Namespace and single-inode changes relied on
+batch headroom or an inner conversion check. Free-count correction,
+orphan cleanup on mount and resize had no operation-wide reservation.
+Last close used the same 40 slots as the batch pressure threshold.
+
+For a single shrink, let G count the groups containing freed data or tree
+blocks and D the descriptor blocks covering them. A single transaction
+could need G + D + 6 slots including the superblock, inode, up to three
+surviving tree blocks and a partial tail. Deleting the whole inode could
+need G + D + 8 including the inode bitmap and descriptor, attribute
+release, chain predecessor or orphan-file slot. G can reach 1024 and D
+can reach 64. The old 40-block batch headroom did not bound either case.
+
+The right-to-left walk stops starting new groups or subtrees after adding
+32 slots. Starting at 31 it can still charge three for the last group,
+six for unwinding three tree levels and six for collapsing the root.
+Ten more cover the inode, superblock, tail, predecessor, orphan-file slot,
+attribute and inode allocation metadata with one slot spare. Reserving 56
+leaves at most 40 earlier slots to undo, even if many freed blocks have
+staged images to forget. Writable admission checks that one such step fits.
+
+The first split publishes the target size, any zeroed tail, the shortened
+tree and a classic orphan link in one transaction. A file unlinked while
+open stays at its existing place on the chain. Each step saves the updated
+tree, checksums, block counts and allocation state before checkpointing.
+After replay, writable mount resumes a linked regular file at its recorded
+size and frees an unlinked inode completely. Only the final step retires
+the marker. A cut during recovery can repeat this process. Truncates that
+fit one step need no new orphan link.
 
 An orphan-file block holds up to 254, 510 or 1022 entries. Recovery
 checkpoints one victim and its cleared, checksummed slot together before
@@ -160,8 +196,8 @@ The initial writer deliberately supports a bounded, non-journalled ext4 subset:
 In this profile journal replay, metadata checksums, indexed directories,
 64-bit group descriptors, bigalloc and inline data are not implemented (the
 durable profile adds the first three). Unsupported feature bits are rejected
-before any write. The default modern `mke2fs -t ext4` feature set (`64bit`,
-`orphan_file`) is not writable by either profile. ObfuscationOS `tools/mkext4.py` produces the supported
+before any write. The durable profile accepts `64bit` and `orphan_file` within its geometry
+limits. The legacy profile rejects both. ObfuscationOS `tools/mkext4.py` produces the supported
 format explicitly, with initialized inode tables and no journal.
 
 ## Symbolic links
