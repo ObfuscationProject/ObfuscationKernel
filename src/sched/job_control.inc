@@ -53,6 +53,8 @@ bool SchedulerState::continue_process(ProcessId pid)
         process->job_.continue_report = true;
         ++process->job_.continue_generation;
         slot.set_flag(RunFlag::stopped, false);
+        // An entry still on another queue just became stealable.
+        smp::return_work[0].post();
         for (auto &thread : process->live_threads())
             if (thread.on_cpu == no_cpu)
                 if (const auto cpu = enqueue_locked(slot, thread); cpu != no_cpu) placed |= 1u << cpu;

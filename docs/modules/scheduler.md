@@ -223,7 +223,9 @@ replaces its lock, notification or wake IPI.
 
 - Producers publish state first. Queue placement posts to the destination.
   A remote entry that CPU 0 can steal also posts to CPU 0 after both the
-  queue and off-CPU mirrors are visible. Affinity changes, earlier deadlines,
+  queue and off-CPU mirrors are visible. Continuing a stopped process
+  posts even if its entries never left their queues. Terminal outbox
+  appends post before the signal drain. Affinity changes, earlier deadlines,
   signal generation, deferred stops, IRQs, events, timers, ready tasks,
   RCU requests, hotplug and shutdown invalidate CPU 0's decision.
 - Stop, exit and freeze publish run flags and inspect owners under the

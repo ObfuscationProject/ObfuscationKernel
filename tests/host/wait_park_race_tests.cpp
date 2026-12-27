@@ -648,6 +648,11 @@ void return_notifications()
         work.begin();
         remote.scheduler.put_prev(1);
         CHECK(remote.scheduler.has_peer(0) && work.pending());
+        CHECK(remote.scheduler.stop_process(peer, 19));
+        CHECK(!remote.scheduler.has_peer(0) && remote.scheduler.find(peer)->leader().queued_cpu == 1);
+        work.begin();
+        CHECK(remote.scheduler.continue_process(peer));
+        CHECK(remote.scheduler.has_peer(0) && work.pending());
         CHECK(remote.scheduler.pick(1) && remote.scheduler.set_cpu_affinity(peer, 2));
         work.begin();
         remote.scheduler.put_prev(1);
