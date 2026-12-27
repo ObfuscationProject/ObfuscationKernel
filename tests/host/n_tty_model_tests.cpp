@@ -60,9 +60,8 @@ std::span<const std::byte> bytes(const std::string& text)
 template <class T>
 std::string echo_of(T& tty)
 {
-    // A pending entry is written as at most 8 bytes.
-    std::string result(tty.echo_pending() * 8, '\0');
-    result.resize(tty.take_echo({reinterpret_cast<std::byte*>(result.data()), result.size()}));
+    std::string result(tty.echo_pending(), '\0');
+    tty.take_echo({reinterpret_cast<std::byte*>(result.data()), result.size()});
     return result;
 }
 
@@ -622,85 +621,218 @@ bool echo_columns()
     return true;
 }
 
-// A line typed while a program writes: its echo is written after the output,
-// so tabs and tab erases meet another column than when they were typed. The
-// screen shows whether erasing the line touches the program's output.
-bool echo_after_output()
+// What the terminal shows of one row: who moved over each cell. A tab erase is
+// the only backspace these tests cause (no typed character is erased), so each
+// one must cross a cell of the tab it erases.
+struct TabScreen
 {
-    struct Screen
-    {
-        usize column{}, lowest{};
-        bool touched{};
+    std::string cells;
+    usize limit{~usize{0}}, left_over{};
+    bool overreached{};
 
-        usize put(std::span<const std::byte> part)
+    void show(char value, char owner)
+    {
+        if (value == '\b')
         {
-            // An odd prefix, so that tabs and erases are also taken in pieces.
-            const usize take = part.size() < 3 ? part.size() : 3;
-            for (const auto byte : part.first(take))
+            overreached = overreached || cells.empty() || cells.back() != 'T';
+            if (!cells.empty())
             {
-                const char value = static_cast<char>(byte);
-                if (value == '\b')
+                cells.pop_back();
+            }
+            return;
+        }
+        // The erase, if any, is over: what it left belongs to no tab now.
+        if (erased)
+        {
+            for (usize index = cells.size(); index && cells[index - 1] == 'T'; --index)
+            {
+                cells[index - 1] = 'L';
+                ++left_over;
+            }
+            erased = false;
+        }
+        if (value == '\r')
+        {
+            cells.clear();
+        }
+        else if (value == '\n')
+        {
+            cells.assign(cells.size(), '.'); // The same column of an empty row.
+        }
+        else if (value == '\t')
+        {
+            cells.append(8 - (cells.size() & 7), 'T');
+        }
+        else
+        {
+            cells += value == ' ' ? 'T' : owner;
+        }
+    }
+
+    usize put(std::span<const std::byte> part)
+    {
+        const usize take = part.size() < limit ? part.size() : limit;
+        for (const auto byte : part.first(take))
+        {
+            const char value = static_cast<char>(byte);
+            show(value, 'E');
+            erased = erased || value == '\b';
+        }
+        limit -= take;
+        return take;
+    }
+
+    bool erased{};
+};
+
+template <class T>
+bool print(T& tty, TabScreen& screen, const Termios& termios, const std::string& text)
+{
+    std::array<std::byte, 64> out{};
+    const auto moved = tty.process_output(termios, bytes(text), out);
+    CHECK(moved.consumed == text.size());
+    for (const auto byte : std::span{out}.first(moved.produced))
+    {
+        screen.show(static_cast<char>(byte), 'P');
+    }
+    return true;
+}
+
+// The erase of a tab never takes back more than the tab moved, whatever was
+// written or dropped inside the line, and takes back exactly that otherwise.
+bool tab_erase_reach()
+{
+    Termios termios = linux_std_termios();
+    const Termios raw_tabs = termios;
+    termios.oflag |= oflag::xtabs;
+    for (const Termios& tabs : {raw_tabs, termios})
+    {
+        // Output between a drained character, a pending tab and its erase.
+        Tty tty{};
+        TabScreen screen{};
+        tty.receive(tabs, bytes("a"), 1, false);
+        tty.drain_echo(screen);
+        CHECK(print(tty, screen, tabs, "12345678"));
+        tty.receive(tabs, bytes("\t"), 1, false);
+        CHECK(print(tty, screen, tabs, "ABCDEF"));
+        tty.drain_echo(screen);
+        tty.receive(tabs, bytes("\x7f"), 1, false);
+        tty.drain_echo(screen);
+        CHECK(!screen.overreached && tty.buffered() == 1 && tty.column() == screen.cells.size());
+        // A reprinted line is certain again.
+        tty.receive(tabs, bytes("\x12"), 1, false);
+        echo_of(tty);
+        tty.receive(tabs, bytes("\t\x7f"), 1, false);
+        const std::string tab = tabs.oflag == termios.oflag ? std::string(7, ' ') : "\t";
+        CHECK(echo_of(tty) == tab + std::string(7, '\b'));
+    }
+    {
+        // Overflow drops the start of the line, not its tab and erase.
+        Tty tty{};
+        TabScreen screen{};
+        CHECK(print(tty, screen, raw_tabs, "123456"));
+        tty.receive(raw_tabs, bytes("a\t\x7f" + std::string(510, 'x')), 1, false);
+        CHECK(tty.echo_discarded());
+        tty.drain_echo(screen);
+        CHECK(!screen.overreached && tty.column() == screen.cells.size());
+    }
+    for (const usize taken : {0, 1, 7})
+    {
+        // Overflow drops the rest of a partly written tab.
+        Tty tty{};
+        TabScreen screen{};
+        CHECK(print(tty, screen, termios, "12345678"));
+        tty.receive(termios, bytes("\t"), 1, false);
+        screen.limit = taken;
+        CHECK(tty.drain_echo(screen) == taken);
+        screen.limit = ~usize{0};
+        tty.receive(termios, bytes("\x7f" + std::string(511, 'x')), 1, false);
+        tty.drain_echo(screen);
+        CHECK(!screen.overreached && tty.column() == screen.cells.size());
+    }
+    return true;
+}
+
+// Random typing, output, partial drains and overflow of a small echo ring.
+bool tab_erase_model()
+{
+    u32 random = 1;
+    const auto next = [&](u32 limit)
+    {
+        random = random * 1103515245U + 12345U;
+        return (random >> 16) % limit;
+    };
+    usize exact = 0, disturbed = 0, dropped = 0;
+    for (usize round = 0; round < 60000; ++round)
+    {
+        Termios termios = linux_std_termios();
+        termios.oflag |= next(2) ? oflag::xtabs : 0;
+        const u32 writes = next(3), drains = 1 + next(4); // Some rounds have no output inside a line.
+        ok::tty::NTty<256, 32> tty{};
+        TabScreen screen{};
+        std::string line;
+        bool clean = true;
+        CHECK(print(tty, screen, termios, std::string(next(12), 'P')));
+        for (u32 step = 4 + next(24); step; --step)
+        {
+            if (next(8) < writes)
+            {
+                clean = clean && line.empty() && !tty.echo_pending();
+                CHECK(print(tty, screen, termios, next(6) ? std::string(1 + next(9), 'P') : "P\n"));
+                continue;
+            }
+            if (!next(drains))
+            {
+                screen.limit = next(12);
+                tty.drain_echo(screen);
+                screen.limit = ~usize{0};
+                continue;
+            }
+            // Only a tab is erased, and a character stands between two tabs.
+            std::string keys;
+            for (u32 count = 1 + next(4); count; --count)
+            {
+                const bool tab = !line.empty() && line.back() == '\t';
+                if (line.size() > 30 || !next(12))
                 {
-                    touched = touched || column <= lowest;
-                    column -= column ? 1 : 0;
+                    keys += '\n';
+                    line.clear();
+                }
+                else if (!next(16))
+                {
+                    keys += '\x12';
+                }
+                else if (tab && next(3))
+                {
+                    keys += '\x7f';
+                    line.pop_back();
                 }
                 else
                 {
-                    column += value == '\t' ? 8 - (column & 7) : 1;
+                    const std::string text = tab || next(2) ? std::string(next(6) ? 1 : 20, 'a') : "\t";
+                    keys += text;
+                    line += text;
                 }
             }
-            return take;
+            CHECK(tty.receive(termios, bytes(keys), 1, false).consumed == keys.size());
+            while (tty.poll_readable(termios))
+            {
+                CHECK(tty.consume(tty.plan_read(termios, 128, true, false)));
+            }
+            CHECK(tty.buffered() == line.size());
         }
-    };
-
-    for (const bool expand : {false, true})
-    {
-        Termios termios = linux_std_termios();
-        termios.oflag |= expand ? oflag::xtabs : 0;
-        u32 random = 1;
-        const auto next = [&](u32 limit)
-        {
-            random = random * 1103515245U + 12345U;
-            return (random >> 16) % limit;
-        };
-        for (usize round = 0; round < 4000; ++round)
-        {
-            Tty tty{};
-            Screen screen{};
-            std::array<std::byte, 64> out{};
-            const auto write = [&](usize count)
-            {
-                const std::string text(count, 'P');
-                const auto moved = tty.process_output(termios, bytes(text), out);
-                CHECK(moved.consumed == count && moved.produced == count);
-                screen.column += count;
-                return true;
-            };
-            const auto type = [&](bool erase)
-            {
-                const std::string key(1, erase ? '\x7f' : next(2) ? '\t' : 'a');
-                CHECK(tty.receive(termios, bytes(key), 1, false).consumed == 1);
-                return true;
-            };
-            CHECK(write(next(12)));
-            for (u32 step = next(10); step; --step)
-            {
-                CHECK(next(3) ? type(!next(4)) : write(next(12)));
-            }
-            screen.lowest = screen.column;
-            while (tty.drain_echo(screen))
-            {
-            }
-            CHECK(!tty.echo_pending() && tty.column() == screen.column);
-            CHECK(tty.receive(termios, bytes("\x15"), 1, false).consumed == 1);
-            while (tty.drain_echo(screen))
-            {
-            }
-            CHECK(!tty.buffered() && !tty.echo_pending());
-            CHECK(!screen.touched && screen.column == screen.lowest && tty.column() == screen.column);
-            CHECK(tty.cleared_outside_live_bytes());
-        }
+        tty.drain_echo(screen);
+        screen.show('.', 'E');
+        CHECK(!screen.overreached && !tty.echo_pending() && tty.cleared_outside_live_bytes());
+        CHECK(tty.column() + 1 == screen.cells.size());
+        clean = clean && !tty.echo_discarded();
+        CHECK(!clean || !screen.left_over);
+        exact += clean;
+        disturbed += !clean;
+        dropped += tty.echo_discarded() != 0;
     }
+    std::printf("n_tty tabs exact=%zu disturbed=%zu dropped=%zu\n", exact, disturbed, dropped);
+    CHECK(exact > 1000 && disturbed > 1000 && dropped > 1000);
     return true;
 }
 
@@ -1114,8 +1246,8 @@ int main()
     {
         return 1;
     }
-    if (!switching_and_capacity() || !echo_ring_and_sink() || !echo_columns() || !echo_after_output()
-        || !differential(steps) || !raw_equivalence(steps))
+    if (!switching_and_capacity() || !echo_ring_and_sink() || !echo_columns() || !tab_erase_reach()
+        || !tab_erase_model() || !differential(steps) || !raw_equivalence(steps))
     {
         return 1;
     }
