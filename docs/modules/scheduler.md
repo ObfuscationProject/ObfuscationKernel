@@ -203,12 +203,17 @@ shared default if the last eligible peer exits or masks the signal.
 A stop closes admission and removes queued claims. Active transfers settle the completed prefix
 before the stop report. A continued contender rejoins at the tail.
 Group retirement drops claims and references. While exec drains admitted
-requests, fresh sibling calls park with their decoded call and retained
-description or truncation target. They stay outside the ownership queue
-and exec skips them on every retry. The quiescer reopens admission on
-drain completion or cancellation. A provider that arms a wait before
-moving any bytes also releases the claims. On wake the saved call
-rechecks admission and reacquires its claims before retrying the provider.
+requests, fresh sibling calls park with their decoded arguments and retained
+description or truncation target. If an `O_CREAT | O_TRUNC` target is
+missing, the open saves the pathname and starting directory. Creation and
+descriptor publication wait for admission. Parked calls stay outside the
+ownership queue and exec skips them on every retry. The quiescer reopens
+admission on drain completion or cancellation.
+
+When a provider arms a wait before moving any bytes, the request releases
+its claims. On wake it rechecks admission and reacquires the claims.
+A `writev` that staged input before this wait retries from byte zero of
+the saved vectors.
 Shutdown counts a published word per slot through final reference release
 or transfer to a range waiter. Detailed wait accounting runs only after
 admission closes and runtime steps have drained.

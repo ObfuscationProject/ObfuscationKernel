@@ -24,7 +24,9 @@ word shared by all aliases. `F_GETFL` takes one snapshot. `FIONBIO` and
 a sleeping position claim across all slices and advance the offset only
 for chunks copied to the caller. Exec waits for admitted file requests
 and thaws the group so they can finish. New requests retain their target
-and decoded arguments before waiting for admission. A failed exec lets
+and decoded arguments before waiting for admission. For a missing
+`O_CREAT | O_TRUNC` target, the request retains the path and its starting
+directory and postpones creation and descriptor publication. A failed exec lets
 them resume. A successful exec releases them with the old image.
 Close or replacement can remove a descriptor slot while the transfer
 finishes on the original open description.

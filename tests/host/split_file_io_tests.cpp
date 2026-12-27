@@ -64,6 +64,7 @@ struct File final : fs::Node
 
     sched::SchedulerState* kill_during_write{};
     mutable sched::SchedulerState* park_read{};
+    sched::SchedulerState* park_write{};
 
     std::string_view name() const override
     {
@@ -121,6 +122,11 @@ struct File final : fs::Node
 
     Status write(usize at, std::span<const std::byte> in) override
     {
+        if (auto* scheduler = std::exchange(park_write, nullptr))
+        {
+            CHECK(scheduler->register_current_wait(sched::ThreadWaitReason::device_read, 72));
+            return Status::would_block("waiting for output");
+        }
         mock::now += cost;
         if (interrupt && at == page)
         {
@@ -469,6 +475,29 @@ void provider_retry(Kernel& kernel)
     CHECK(native::step(kernel) && !t.syscall_pending);
     CHECK(t.native_frame.registers[14] == 1 && *user(output) == std::byte{'R'});
     CHECK(!s.open_description(id.value()) && !native::file_request_count());
+
+    // Staging both vectors before the wait must leave byte zero retryable.
+    const auto writer = s.allocate_description({.writable = true, .node = &file});
+    CHECK(writer && s.install_descriptor(p.resources(), 4, writer.value()));
+    file.park_write = &s;
+    file.size = 0;
+    *user(input) = std::byte{'W'};
+    const std::array<native::PipeVector, 2> vectors{{{input, 1}, {output, 1}}};
+    std::memcpy(user(info_address), vectors.data(), sizeof(vectors));
+    t.native_frame.registers[14] = 20;
+    t.native_frame.registers[9] = 4;
+    t.native_frame.registers[10] = info_address;
+    t.native_frame.registers[11] = 2;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    CHECK(native::step(kernel) && t.syscall_pending && t.wait_registration.active() && !io::owners);
+    mock::entry_trap = {hw::TrapKind::timer};
+    const auto& progress = io::requests[p.thread_index(t)].progress;
+    CHECK(!file.size && !progress.done && !progress.index && !progress.start);
+    std::memset(user(info_address), 0, sizeof(vectors));
+    s.wake_waiters(sched::ThreadWaitReason::device_read, 72);
+    CHECK(native::step(kernel) && !t.syscall_pending && t.native_frame.registers[14] == 2);
+    CHECK(file.size == 2 && !std::memcmp(file.bytes.data(), "WR", 2));
+    CHECK(s.open_description(writer.value())->offset == 2 && !native::file_request_count());
     release(kernel, pid);
 }
 
@@ -594,6 +623,21 @@ void path_truncation(Kernel& kernel, const char* path, i64 expected)
         }
         CHECK(kernel.posix().close(fd) && kernel.posix().close(fresh.value()) && kernel.posix().unlink(path));
     }
+    // A missing target must stay absent until exec reopens admission.
+    const auto count = kernel.posix().open_file_count();
+    io::exec_drain[p.process_slot()] = true;
+    bool complete = true;
+    const auto result = native::dispatch(kernel, pid, {OK_SYS_CREAT, {info_address, 0600}}, complete);
+    CHECK(kernel.posix().resolve_node(posix::at_FDCWD, path).status().code() == StatusCode::not_found);
+    CHECK(!complete && result == 0 && t.wait_registration.active() && kernel.posix().open_file_count() == count);
+    *user(info_address) = std::byte{};
+    io::end_drain(s, p);
+    activate(kernel, pid, t.tid);
+    s.settle_wait_links(0);
+    complete = true;
+    const auto created = io::resume(kernel, p, t, io::requests[p.thread_index(t)], complete);
+    CHECK(complete && created >= 0 && kernel.posix().pin(created)->writable);
+    CHECK(kernel.posix().close(created) && kernel.posix().unlink(path));
     CHECK(kernel.posix().activate(0));
     release(kernel, pid);
 }

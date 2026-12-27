@@ -144,7 +144,17 @@ Result<Fd> PosixService::openat_limited(
     {
         return Status::invalid_argument("unsupported open flags or access mode");
     }
-    auto context = path_context(dirfd, path);
+    // A deferred creation keeps the original cwd or dirfd across the wait.
+    auto context = [&]() -> Result<HeldResolveContext>
+    {
+        if (deferred && deferred->create_from)
+        {
+            const auto start = *deferred->create_from;
+            *deferred = {};
+            return HeldResolveContext{{.start = start, .credentials = credentials(), .check_search = true}, start.node};
+        }
+        return path_context(dirfd, path);
+    }();
     if (!context)
     {
         return context.status();
@@ -183,6 +193,11 @@ Result<Fd> PosixService::openat_limited(
         if (existing.status().code() != StatusCode::not_found || !(flags & o_CREAT))
         {
             return existing.status();
+        }
+        if (deferred && deferred->defer_create)
+        {
+            deferred->create_from = context.value().take_start();
+            return Status::would_block("open awaits creation");
         }
         auto fresh = vfs_->create_file(
             context.value(),

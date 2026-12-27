@@ -387,8 +387,10 @@ its own lock ([locking](locking.md)); among them:
   Later faults return the completed byte count. Vector preflight can
   reject an inaccessible range before any transfer. Readers may see
   intermediate data. File syscalls for `truncate`, `ftruncate` and
-  `O_TRUNC` opens queue for the same writer claim. A waiting open keeps
-  its reserved slot and unpublished description. Path truncation retains
+  `O_TRUNC` opens on existing targets queue for the same writer claim.
+  An open waiting for that claim keeps its reserved slot and unpublished
+  description. During an exec drain, a missing `O_CREAT | O_TRUNC` target
+  is looked up again after admission, before creation. Path truncation retains
   the resolved node, and descriptor truncation retains its original
   description. Mapped stores remain outside this ordering.
 - **Provider gates.** One operation at a time per filesystem, across CPUs

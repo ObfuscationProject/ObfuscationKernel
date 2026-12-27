@@ -7,6 +7,8 @@
 #include "ok/user/linux_record_lock.hpp"
 #include "private.hpp"
 
+#include <new>
+
 namespace ok::user::native::runtime_detail
 {
 namespace file_io
@@ -38,6 +40,13 @@ struct Call
     std::array<u8, 36> record{};
 };
 
+struct Creation
+{
+    FixedString<256> path;
+    u32 flags, mode;
+    u64 maximum;
+};
+
 // Only the CPU running the thread (or its quiescer) changes the cursor.
 // The list publishes immutable ownership keys, never a stack or CPU binding.
 struct Request
@@ -51,8 +60,23 @@ struct Request
     sched::WaitTicket ticket{};
     fs::SyncTicket sync{};
     posix::PosixService::Truncation truncation{};
-    Call call{};
+
+    // Only a missing target needs the pathname across an exec drain.
+    union
+    {
+        Call call{};
+        Creation creation;
+    };
+
     linux_file_io::Progress progress{};
+
+    void target_truncation(sched::SchedulerState& scheduler, usize size)
+    {
+        ::new (&call) Call{.kind = Kind::truncate, .size = size};
+        description = truncation.description;
+        writer = truncation.node ? sched::lock_file_key(0, {.node = truncation.node})
+                                 : sched::lock_file_key(description, *scheduler.open_description(description));
+    }
 
     u64 channel() const
     {
@@ -219,6 +243,10 @@ inline void release(sched::SchedulerState& scheduler, Request& request)
     }
     drop_claims(scheduler, request);
     auto& pending = request.truncation;
+    if (pending.create_from && pending.create_from->node)
+    {
+        static_cast<void>(pending.create_from->node->release());
+    }
     if (pending.slot)
     {
         scheduler.cancel_descriptor_slot(scheduler.find(request.caller.pid)->resources(), pending.slot);
@@ -386,6 +414,20 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
     }
     request.admitted = true;
     const auto fd = request.fd;
+    auto& pending = request.truncation;
+    if (pending.create_from)
+    {
+        const auto& open = request.creation;
+        const auto result =
+            kernel.posix().openat_limited(fd, open.path.view(), open.flags, open.mode, open.maximum, &pending);
+        if (!pending.slot)
+        {
+            release(scheduler, request);
+            return result ? static_cast<i64>(result.value()) : error(result.status());
+        }
+        // A file created during the drain still needs the writer claim.
+        request.target_truncation(scheduler, 0);
+    }
     const auto& call = request.call;
     if (call.kind == Kind::sync || call.kind == Kind::sync_persistent)
     {
@@ -525,7 +567,8 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
         const auto wait = scheduler.wait_snapshot(process, *caller);
         if (wait.ticket.generation != previous_generation)
         {
-            // No byte moved. Keep the call but let other owners and exec pass.
+            // Staging may have crossed vectors before the first byte was accepted.
+            request.progress = {};
             drop_claims(scheduler, request);
             request.owns = false;
             request.admitted = false;
@@ -659,18 +702,16 @@ struct FileCalls
             return -16;
         }
         auto& pending = request.truncation;
-        const auto result = invoke(pending);
-        if (!pending.node && !pending.slot)
+        const auto result = invoke(request);
+        if (!pending.node && !pending.slot && !pending.create_from)
         {
             return result;
         }
         publish(request, {process.pid(), thread->tid});
-        request.description = pending.description;
-        request.call.kind = Kind::truncate;
-        request.call.size = size;
-        request.writer =
-            pending.node ? sched::lock_file_key(0, {.node = pending.node})
-                         : sched::lock_file_key(pending.description, *scheduler.open_description(pending.description));
+        if (!pending.create_from)
+        {
+            request.target_truncation(scheduler, size);
+        }
         return run(kernel, process, request, complete);
     }
 
@@ -687,9 +728,9 @@ struct FileCalls
             process,
             size,
             complete,
-            [&](auto& pending)
+            [&](Request& request)
             {
-                const auto status = kernel.posix().truncate(path, size, &pending);
+                const auto status = kernel.posix().truncate(path, size, &request.truncation);
                 return status ? 0 : error(status);
             }
         );
@@ -711,9 +752,16 @@ struct FileCalls
             process,
             0,
             complete,
-            [&](auto& pending)
+            [&](Request& request)
             {
+                auto& pending = request.truncation;
+                pending.defer_create = exec_drain[process.process_slot()];
                 const auto result = kernel.posix().openat_limited(dirfd, path, flags, mode, maximum, &pending);
+                if (pending.create_from)
+                {
+                    request.fd = dirfd;
+                    ::new (&request.creation) Creation{FixedString<256>{path}, flags, mode, maximum};
+                }
                 return result ? static_cast<i64>(result.value()) : error(result.status());
             }
         );

@@ -9,6 +9,7 @@
 #include "ok/user/user.hpp"
 
 #include <array>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -206,6 +207,12 @@ public:
     HeldResolveContext& operator=(const HeldResolveContext&) = delete;
     HeldResolveContext& operator=(HeldResolveContext&&) = delete;
 
+    [[nodiscard]] fs::PathHandle take_start()
+    {
+        retained_ = nullptr;
+        return std::exchange(start, {});
+    }
+
     ~HeldResolveContext()
     {
         if (retained_)
@@ -348,6 +355,9 @@ public:
         fs::Node* node{};
         u32 flags{};
         u64 maximum{};
+        // A missing target parks with the retained start until retry or cancellation.
+        bool defer_create{};
+        std::optional<fs::PathHandle> create_from{};
     };
 
     Result<Fd> openat_limited(
