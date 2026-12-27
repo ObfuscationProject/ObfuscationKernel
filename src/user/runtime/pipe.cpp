@@ -296,10 +296,9 @@ void prune_pipe_reads(Kernel& kernel)
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
         if (!process || !thread || !thread->native_active || !thread->syscall_pending
             || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited || thread->wait_registration.ticket() != wait.ticket
-            || (thread->wait_registration.active()
-                && (thread->state != sched::ProcessState::blocked
-                    || thread->wait_reason != sched::ThreadWaitReason::pipe_read || thread->wait_key != wait.pipe)))
+            || thread->state == sched::ProcessState::exited
+            || !kernel.scheduler()
+                    .observe_wait(*process, *thread, wait.ticket, sched::ThreadWaitReason::pipe_read, wait.pipe))
         {
             cancel_pipe_read(kernel, object);
         }
@@ -689,10 +688,9 @@ void prune_pipe_writes(Kernel& kernel)
         const auto* thread = kernel.scheduler().find_thread(wait.pid, wait.tid);
         if (!process || !thread || !thread->native_active || !thread->syscall_pending
             || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-            || thread->state == sched::ProcessState::exited || thread->wait_registration.ticket() != wait.ticket
-            || (thread->wait_registration.active()
-                && (thread->state != sched::ProcessState::blocked
-                    || thread->wait_reason != sched::ThreadWaitReason::pipe_write || thread->wait_key != wait.pipe)))
+            || thread->state == sched::ProcessState::exited
+            || !kernel.scheduler()
+                    .observe_wait(*process, *thread, wait.ticket, sched::ThreadWaitReason::pipe_write, wait.pipe))
         {
             cancel_pipe_write(kernel, object);
         }
