@@ -482,7 +482,8 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
     const auto& files = scheduler.find(g.pid)->fd_table();
     const auto id = files.entry(fd.value())->description;
     CHECK(scheduler.epoll_control(id, 1, files.entry(g.fd)->description, g.fd, 0x100, 0));
-    CHECK(observer.observe_shared_link(0, 0, 0));
+    u64 returns = observer.state().credit_sequence;
+    CHECK(observer.observe_shared_link(0, 0, 0, returns));
     // select and MIPS poll use different outer masks for normal writes.
     for (u16 normal : {0, 4})
     {
@@ -496,15 +497,15 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
         expect(native::poll_channels(kernel, outer, channels) == 2);
         expect(channels.channels[1].key == native::udp_credit_channel);
         expect(!native::nested_epoll_events(kernel, outer, id));
-        CHECK(observer.observe_shared_link(1, 0, 0));
+        CHECK(observer.observe_shared_link(1, 0, 0, ++returns));
         expect(native::nested_epoll_events(kernel, outer, id) == OK_POLLIN);
-        CHECK(observer.observe_shared_link(0, 0, 0));
+        CHECK(observer.observe_shared_link(0, 0, 0, returns));
     }
     auto* wait = arm_poll(OK_POLLIN);
-    CHECK(observer.observe_shared_link(8, 0, 0));
+    CHECK(observer.observe_shared_link(8, 0, 0, ++returns));
     CHECK(native::notify_udp_receives(kernel));
     expect(caller.wait_registration.active());
-    CHECK(observer.observe_shared_link(0, 0, 0));
+    CHECK(observer.observe_shared_link(0, 0, 0, returns));
     CHECK(native::notify_udp_receives(kernel));
     expect(wait && udp_poll_links(kernel, g.endpoint) == 1);
     for (usize pass = 0; pass < 3; ++pass)
@@ -532,7 +533,7 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
     CHECK(kernel.native_udp().consume(g.endpoint));
     wait = arm_poll(OK_POLLOUT);
     CHECK(wait);
-    CHECK(observer.observe_shared_link(1, 0, 0));
+    CHECK(observer.observe_shared_link(1, 0, 0, ++returns));
     expect(native::udp_executor_wake_owed(kernel, true) && !native::udp_executor_wake_owed(kernel));
     expect(native::step(kernel));
     expect(!caller.syscall_pending && result(kernel, g) == 1);
@@ -544,26 +545,26 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
     const auto writable = stamp();
     for (usize credit : {8, 7, 1})
     {
-        CHECK(observer.observe_shared_link(credit, 0, 0));
+        CHECK(observer.observe_shared_link(credit, 0, 0, returns));
         expect(!native::udp_executor_wake_owed(kernel, true));
         CHECK(native::notify_udp_receives(kernel));
         expect(stamp() == writable);
     }
-    CHECK(observer.observe_shared_link(0, 0, 0));
-    CHECK(observer.observe_shared_link(8, 0, 0));
-    CHECK(observer.observe_shared_link(7, 0, 0));
+    CHECK(observer.observe_shared_link(0, 0, 0, returns));
+    CHECK(observer.observe_shared_link(8, 0, 0, ++returns));
+    CHECK(observer.observe_shared_link(7, 0, 0, returns));
     expect(native::udp_executor_wake_owed(kernel, true));
     CHECK(native::notify_udp_receives(kernel));
     expect(stamp() != writable && !native::udp_executor_wake_owed(kernel, true));
-    CHECK(observer.observe_shared_link(0, 0, 0));
+    CHECK(observer.observe_shared_link(0, 0, 0, returns));
     CHECK(native::notify_udp_receives(kernel));
     const auto owner = arm(kernel, g);
     const auto before = native::udp_wait_statistics();
     for (usize left = 65536; left;)
     {
-        CHECK(observer.observe_shared_link(1, 0, 0));
+        CHECK(observer.observe_shared_link(1, 0, 0, ++returns));
         CHECK(native::notify_udp_receives(kernel));
-        CHECK(observer.observe_shared_link(0, 0, 0));
+        CHECK(observer.observe_shared_link(0, 0, 0, returns));
         CHECK(native::notify_udp_receives(kernel));
         left -= left < 1460 ? left : 1460;
     }

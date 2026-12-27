@@ -119,7 +119,7 @@ public:
         return {};
     }
 
-    Status observe_shared_link(usize credit, usize controls, u64 dropped, Status outcome = {})
+    Status observe_shared_link(usize credit, usize controls, u64 dropped, u64 credit_returns, Status outcome = {})
     {
         if (!shared_link_)
         {
@@ -136,6 +136,7 @@ public:
             outcome = Status::io_error("shared Ethernet ledger exceeds its contract");
         }
         credit_ = credit;
+        credit_sequence_ = credit_returns;
         count_ = controls;
         dropped_control_ = dropped;
         if (!outcome)
@@ -143,17 +144,12 @@ public:
             static_cast<void>(retire(outcome));
         }
         if (before.active != active_ || before.failed != !failure_.ok() || before.transmit_credit != credit_
-            || before.failure_cause != failure_cause_)
+            || before.failure_cause != failure_cause_ || before.credit_sequence != credit_sequence_)
         {
             if (!readiness_sequence_.advance())
             {
                 return failure_.ok() ? retire(Status::overflow("shared UDP readiness is exhausted")) : failure_;
             }
-        }
-        // Keep a return of credit visible even across several observations.
-        if (!before.transmit_credit && credit_)
-        {
-            credit_sequence_ = readiness_sequence_.value();
         }
         return failure_;
     }

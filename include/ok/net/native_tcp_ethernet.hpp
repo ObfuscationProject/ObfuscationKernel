@@ -10,10 +10,11 @@ struct TcpEthernetState
     usize credit{}, controls{};
     u64 received{}, tcp_received{}, udp_received{}, submitted{}, dropped{}, dropped_control{};
     StatusCode cause{StatusCode::ok};
-    // The last device pass stopped at its receive budget; frames may remain.
+    // Another device pass is needed to drain RX or finish DAD.
     bool receive_backlog{};
     // ICMP errors a TCP connection or UDP socket took.
     u64 icmp_errors{};
+    u64 credit_returns{};
 };
 
 // What the kernel loop asks of one pass. Without a device event (the link's
@@ -53,8 +54,23 @@ public:
             dropped_control_,
             cause_,
             backlog_,
-            icmp_errors_
+            icmp_errors_,
+            credit_returns_
         };
+    }
+
+    // Direct UDP and both backlog flushes share the driver's ring.
+    Status datagram_submission(Status result)
+    {
+        if (result && credit_)
+        {
+            --credit_;
+        }
+        else if (result.code() == StatusCode::would_block)
+        {
+            credit_ = 0;
+        }
+        return result;
     }
 
     Status retire(NativeTcpStreamService& tcp, TcpStreamWaits& waits, Status cause)
@@ -126,6 +142,10 @@ public:
             if (reaped.value().completed > budget || reaped.value().credit > maximum_credit)
             {
                 return retire(tcp, waits, Status::io_error("Ethernet TX ledger exceeds its contract"));
+            }
+            if (!credit_ && reaped.value().credit)
+            {
+                ++credit_returns_;
             }
             credit_ = reaped.value().credit;
         }
@@ -397,6 +417,7 @@ private:
 
     std::array<std::byte, 1514> incoming_{}, outgoing_{};
     usize controls_{}, credit_{};
+    u64 credit_returns_{};
     u64 received_{}, tcp_received_{}, udp_received_{}, submitted_{}, dropped_{}, dropped_control_{}, icmp_errors_{};
     bool retired_{}, backlog_{};
     StatusCode cause_{StatusCode::ok};

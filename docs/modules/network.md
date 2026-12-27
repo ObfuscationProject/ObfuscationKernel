@@ -67,8 +67,10 @@ Layers:
   wake poll waiters even when the NIC has no transmit credit. Only output
   watches link the shared transmit-credit channel, including EPOLLWRNORM
   inside an epoll descriptor watched by select or poll. It wakes when credit
-  returns from zero, even between notification passes. Link failure wakes
-  all socket polls and blocked receivers.
+  returns from zero, even between notification passes. Direct sends and
+  both backlog flushes debit the same ledger as TCP. The driver reap
+  counts recoveries and UDP sees remaining credit after the final flush.
+  Link failure wakes all socket polls and blocked receivers.
 - By default the 16 UDP sockets share 64 datagram slots. Each socket retains two
   guaranteed slots (the SDK queue capacity) and can hold eight in total
   (11,776 payload bytes reported by SO_RCVBUF). Of 32 extra slots, up to

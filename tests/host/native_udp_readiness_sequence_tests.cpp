@@ -386,12 +386,12 @@ void shared_control_capacity()
     CHECK(observer.use_shared_link());
     for (usize queued = 1; queued <= EthernetInterface::control_capacity; ++queued)
     {
-        CHECK(observer.observe_shared_link(0, queued, 0));
+        CHECK(observer.observe_shared_link(0, queued, 0, 0));
         CHECK(observer.state().pending_control == queued);
     }
-    CHECK(observer.observe_shared_link(8, 0, 0));
+    CHECK(observer.observe_shared_link(8, 0, 0, 1));
     CHECK(!observer.state().failed && observer.state().transmit_credit == 8);
-    CHECK(!observer.observe_shared_link(0, EthernetInterface::control_capacity + 1, 0));
+    CHECK(!observer.observe_shared_link(0, EthernetInterface::control_capacity + 1, 0, 1));
     CHECK(observer.state().failed);
 }
 

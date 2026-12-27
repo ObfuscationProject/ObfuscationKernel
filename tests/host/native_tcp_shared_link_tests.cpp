@@ -29,6 +29,11 @@ public:
     Result<net::NativeUdpTransmitState> network_poll_transmit(Kernel&, usize budget) override
     {
         ++reaps;
+        if (limited && returned)
+        {
+            credit = returned;
+            returned = 0;
+        }
         expect(budget == net::NativeTcpEthernetExecutor::budget);
         return failure == StatusCode::ok
                    ? Result<net::NativeUdpTransmitState>{net::NativeUdpTransmitState{0, credit}}
@@ -43,6 +48,14 @@ public:
 
     Status network_try_transmit(Kernel&, std::span<const std::byte> frame) override
     {
+        if (limited && !credit)
+        {
+            return Status::would_block();
+        }
+        if (limited)
+        {
+            --credit;
+        }
         auto eth = net::wire::ethernet(frame);
         CHECK(eth);
         if (eth.value().type == net::wire::ethertype_arp)
@@ -58,6 +71,8 @@ public:
         return reaps + receives + submissions;
     }
 
+    bool limited{};
+    usize returned{};
     usize arp{}, credit{8}, reaps{}, receives{}, submissions{};
     StatusCode failure{StatusCode::ok};
 };
@@ -227,7 +242,7 @@ void existing_observer_failure(Kernel& kernel, Link& extension)
     config.extension = &extension;
     CHECK(kernel.boot(config));
     auto& observer = const_cast<net::NativeUdpExecutor&>(kernel.native_udp_executor());
-    expect(!observer.observe_shared_link(0, 0, 0, Status::denied("hosted preexisting observer failure")));
+    expect(!observer.observe_shared_link(0, 0, 0, 0, Status::denied("hosted preexisting observer failure")));
     expect(!kernel.native_udp().configured());
     const auto clocks = mock::clock_reads;
     expect(!kernel.poll_network());
@@ -283,6 +298,34 @@ void udp_clock(Kernel& kernel, Link& extension)
         left -= size;
     }
     expect(mock::clock_reads - reads == 45);
+    // Direct TX and backlog exhaustion between two positive observations.
+    extension.limited = true;
+    extension.credit = 1;
+    CHECK(kernel.poll_network());
+    auto before = kernel.native_udp_executor().state();
+    expect(before.transmit_credit == 1);
+    const auto stamp = [&]
+    { return kernel.scheduler().wake_sequence(sched::ThreadWaitReason::udp_receive, native::udp_credit_channel); };
+    CHECK(native::notify_udp_receives(kernel));
+    const auto exhausted = stamp();
+    for (usize i = 0; i < 5; ++i)
+    {
+        CHECK(kernel.transmit_datagram(frame));
+    }
+    expect(kernel.transmit_datagram(frame).code() == StatusCode::no_space);
+    extension.returned = 5;
+    CHECK(kernel.poll_network());
+    auto after = kernel.native_udp_executor().state();
+    expect(after.credit_sequence != before.credit_sequence);
+    expect(extension.credit == 1 && after.transmit_credit == 1);
+    CHECK(native::notify_udp_receives(kernel));
+    const auto writable = stamp();
+    expect(writable != exhausted);
+    extension.credit = 4;
+    CHECK(kernel.poll_network());
+    expect(kernel.native_udp_executor().state().credit_sequence == after.credit_sequence);
+    CHECK(native::notify_udp_receives(kernel));
+    expect(stamp() == writable);
     CHECK(udp.close(socket.value()));
     mock::now = 0;
 }

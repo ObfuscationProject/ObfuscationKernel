@@ -761,12 +761,15 @@ bool Kernel::flush_transmit_backlog_locked()
     {
         return transmit_backlog_.empty();
     }
-    return transmit_backlog_.flush([&](std::span<const std::byte> frame)
-                                   { return owner->network_try_transmit(*this, frame); });
+    return transmit_backlog_.flush(
+        [&](std::span<const std::byte> frame)
+        { return native_ethernet_executor_.datagram_submission(owner->network_try_transmit(*this, frame)); }
+    );
 }
 
 Status Kernel::transmit_datagram(std::span<const std::byte> frame)
 {
+    const net::ServiceScope net_service;
     auto* owner = extension();
     if (!owner)
     {
@@ -778,7 +781,8 @@ Status Kernel::transmit_datagram(std::span<const std::byte> frame)
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
         const auto offered = transmit_backlog_.offer(
             frame,
-            [&](std::span<const std::byte> bytes) { return owner->network_try_transmit(*this, bytes); }
+            [&](std::span<const std::byte> bytes)
+            { return native_ethernet_executor_.datagram_submission(owner->network_try_transmit(*this, bytes)); }
         );
         // Sent, refused by the NIC for good, or the backlog full: nothing waits.
         if (!offered || !transmit_backlog_.size())
@@ -926,8 +930,7 @@ Status Kernel::poll_network()
     };
     const auto result =
         native_ethernet_executor_.poll(native_tcp_, native_udp_, native_tcp_waits_, transport, iss, now, pass);
-    const auto state = native_ethernet_executor_.state();
-    if (state.receive_backlog)
+    if (native_ethernet_executor_.state().receive_backlog)
     {
         interrupt::post_event(EventSource::network);
     }
@@ -938,6 +941,7 @@ Status Kernel::poll_network()
         const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
         static_cast<void>(flush_transmit_backlog_locked());
     }
+    const auto state = native_ethernet_executor_.state();
     if (network_probe_.armed() && !state.retired)
     {
         network_probe_.step(
@@ -961,6 +965,7 @@ Status Kernel::poll_network()
         state.credit,
         state.controls,
         state.dropped_control,
+        state.credit_returns,
         state.retired ? Status{state.cause, "common Ethernet link is retired"} : Status{}
     );
     if (!observed)
@@ -993,7 +998,8 @@ Status Kernel::retire_native_link(Status cause)
     const auto retired = existing.retired ? Status::io_error("TCP Ethernet executor is retired")
                                           : native_ethernet_executor_.retire(native_tcp_, native_tcp_waits_, cause);
     const auto state = native_ethernet_executor_.state();
-    const auto observed = native_udp_executor_.observe_shared_link(0, 0, state.dropped_control, cause);
+    const auto observed =
+        native_udp_executor_.observe_shared_link(0, 0, state.dropped_control, state.credit_returns, cause);
     return !observed ? observed : retired;
 }
 
