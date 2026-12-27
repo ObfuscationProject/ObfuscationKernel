@@ -152,6 +152,10 @@ void mounts_and_capacity()
     CHECK(vfs.link("/parent/mount/file", "/tmp/alias").code() == StatusCode::cross_device);
     CHECK(vfs.rename("/parent/mount", "/moved").code() == StatusCode::busy);
     CHECK(vfs.rename("/parent", "/moved").code() == StatusCode::busy);
+    CHECK(vfs.create("/tmp/replacement", NodeType::regular));
+    CHECK(vfs.rename("/tmp/replacement", "/parent/mount").code() == StatusCode::busy);
+    CHECK(vfs.rename("/tmp/replacement", "/parent").code() == StatusCode::busy);
+    CHECK(vfs.unlink("/tmp/replacement"));
     CHECK(vfs.create("/full", NodeType::directory));
     for (unsigned i = 0; i < max_child_nodes; ++i)
     {

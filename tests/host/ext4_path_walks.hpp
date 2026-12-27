@@ -179,13 +179,15 @@ void path_walks(const Bytes& image, bool mounted)
                 m.operations
             );
             const bool prefix = mounted && !relative;
-            CHECK(
-                open == (prefix ? 8 : 0) && rename == (mounted ? (relative ? 10 : 18) : 0)
-                && unlink == (mounted ? (relative ? 10 : 14) : 0)
-            );
-            CHECK(m.walks == 5 && m.sweeps == 2 && m.parents == (mounted ? 10 : 0));
+            CHECK(open == (prefix ? 8 : 0) && rename == (prefix ? 8 : 0) && unlink == (prefix ? 4 : 0));
+            CHECK(m.walks == 5 && !m.sweeps && !m.parents && m.operations == (prefix ? 15 : 0));
         }
     }
+    CHECK(vfs.create("/run/x", fs::NodeType::regular));
+    CHECK(vfs.create("/run/y", fs::NodeType::regular));
+    fs::path_metrics = {};
+    CHECK(service.rename("/run/x", "/run/y") && service.unlink("/run/y"));
+    CHECK(!fs::path_metrics.sweeps);
     CHECK(service.close(dir.value()));
     if (!mounted)
     {

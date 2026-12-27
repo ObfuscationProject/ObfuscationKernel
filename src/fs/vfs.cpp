@@ -3920,6 +3920,15 @@ Status VirtualFileSystem::parent_access(const ResolveContext& context, PathHandl
 
 Result<bool> VirtualFileSystem::protects_mount(Node& node)
 {
+    // Mount roots, covered nodes and their ancestors are directories.
+    if (auto* ram = ram_node(&node))
+    {
+        smp::ScopedSpinLock guard(ram->lock_);
+        if (ram->metadata_.type == NodeType::regular)
+        {
+            return false;
+        }
+    }
     OK_PATH_COUNT(sweeps);
     for (const auto& mount : mounts_)
     {
