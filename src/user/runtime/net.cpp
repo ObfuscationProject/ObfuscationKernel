@@ -69,6 +69,8 @@ struct UdpReceiveQueue
 };
 
 std::array<UdpReceiveQueue, net::NativeUdpService::socket_capacity> udp_receive_queues{};
+// Count reservations too, across allocation callbacks.
+usize native_receivers{}, linux_receivers{};
 bool udp_receive_rescan{};
 u64 udp_executor_seen{};
 bool udp_executor_failed_seen{};
@@ -133,6 +135,11 @@ Status native_udp_receive_invariant(Status status)
 
 memory::ObjectHandle native_udp_receive_object(sched::ProcessId pid, sched::ThreadId tid)
 {
+    const net::ServiceScope net_service;
+    if (!native_receivers)
+    {
+        return {};
+    }
     for (const auto& entry : native_udp_receive_waits)
     {
         if (entry.pid == pid && entry.tid == tid)
@@ -193,6 +200,7 @@ void retire_native_udp_receive(Kernel& kernel, memory::ObjectHandle object)
     owned.retained_description = sched::invalid_description;
     owned.origin_binding.reset();
     *member = {};
+    --native_receivers;
     // All release edges are consumed locally before any fallible/callback boundary.
     if (detached.origin_binding)
     {
@@ -466,11 +474,13 @@ i64 begin_native_udp_receive(
     }
 #endif
     *slot = {process.pid(), thread.tid, {}};
+    ++native_receivers;
     const auto created =
         native_udp_receive_objects.create(process.pid(), thread.tid, captured.value(), operation, endpoint);
     if (!created)
     {
         *slot = {};
+        --native_receivers;
         return error(created.status());
     }
     const auto object = created.value();
@@ -637,6 +647,10 @@ Status scan_native_udp_receives(Kernel& kernel)
     if (auto status = notify_udp_receives(kernel); !status)
     {
         return status;
+    }
+    if (!native_receivers)
+    {
+        return {};
     }
     for (const auto& entry : native_udp_receive_waits)
     {
@@ -860,6 +874,10 @@ bool tcp_immediate_frame(
 [[maybe_unused]] memory::ObjectHandle linux_udp_receive_object(sched::ProcessId pid, sched::ThreadId tid)
 {
     const net::ServiceScope net_service;
+    if (!linux_receivers)
+    {
+        return {};
+    }
     for (const auto& entry : linux_udp_receive_waits)
     {
         if (entry.pid == pid && entry.tid == tid)
@@ -1074,6 +1092,7 @@ private:
     owned.binding.reset();
     owned.ticket = {};
     owned.retained_description = sched::invalid_description;
+    --linux_receivers;
     *member = {}; // Consume every release edge before the first cleanup boundary.
     Status failure{};
     auto record = [&](Status status)
@@ -1208,6 +1227,10 @@ Status prune_departed_linux_udp_receives(Kernel& kernel)
     // Network service state (net/service_gate.hpp).
     const net::ServiceScope net_service;
     Status failure{};
+    if (!linux_receivers)
+    {
+        return {};
+    }
     for (const auto& entry : linux_udp_receive_waits)
     {
         if (!entry.pid)
@@ -1428,9 +1451,11 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
         return immediate(status);
     }
 #endif
+    ++linux_receivers;
     const auto staged = linux_udp_receive_store.stage(kernel, process, thread, access, original, admission);
     if (!staged.ok())
     {
+        --linux_receivers;
         if (staged.contained
             || (staged.status.code() != StatusCode::no_memory && staged.status.code() != StatusCode::busy
                 && staged.status.code() != StatusCode::overflow))
@@ -1648,6 +1673,10 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
     {
         return status;
     }
+    if (!linux_receivers)
+    {
+        return {};
+    }
     for (const auto& entry : linux_udp_receive_waits)
     {
         if (!entry.pid || !entry.object.pool)
@@ -1736,53 +1765,59 @@ Status notify_udp_receives(Kernel& kernel)
         {
             return false;
         }
-        for (const auto& entry : native_udp_receive_waits)
+        if (native_receivers)
         {
-            if (!entry.pid)
+            for (const auto& entry : native_udp_receive_waits)
             {
-                continue;
+                if (!entry.pid)
+                {
+                    continue;
+                }
+                auto resolved = native_udp_receive_objects.resolve(entry.object);
+                if (!resolved || resolved.value()->ticket != ticket)
+                {
+                    continue;
+                }
+                const auto& wait = *resolved.value();
+                if (wait.phase != NativeUdpOwnerPhase::published)
+                {
+                    return true;
+                }
+                auto evaluated = evaluate_native_udp_receive(kernel, wait);
+                if (!evaluated)
+                {
+                    failure = evaluated.status();
+                    return false;
+                }
+                return evaluated.value();
             }
-            auto resolved = native_udp_receive_objects.resolve(entry.object);
-            if (!resolved || resolved.value()->ticket != ticket)
-            {
-                continue;
-            }
-            const auto& wait = *resolved.value();
-            if (wait.phase != NativeUdpOwnerPhase::published)
-            {
-                return true;
-            }
-            auto evaluated = evaluate_native_udp_receive(kernel, wait);
-            if (!evaluated)
-            {
-                failure = evaluated.status();
-                return false;
-            }
-            return evaluated.value();
         }
-        for (const auto& entry : linux_udp_receive_waits)
+        if (linux_receivers)
         {
-            if (!entry.pid || !entry.object.pool)
+            for (const auto& entry : linux_udp_receive_waits)
             {
-                continue;
+                if (!entry.pid || !entry.object.pool)
+                {
+                    continue;
+                }
+                auto resolved = linux_udp_receive_objects.resolve(entry.object);
+                if (!resolved || resolved.value()->ticket != ticket)
+                {
+                    continue;
+                }
+                const auto& wait = *resolved.value();
+                if (wait.phase != LinuxUdpReceivePhase::published)
+                {
+                    return true;
+                }
+                ++udp_wait_counters.evaluated;
+                if (auto status = linux_udp_receive_post_arm(kernel, wait); !status)
+                {
+                    failure = status;
+                    return false;
+                }
+                return !kernel.scheduler().wait_pending(ticket);
             }
-            auto resolved = linux_udp_receive_objects.resolve(entry.object);
-            if (!resolved || resolved.value()->ticket != ticket)
-            {
-                continue;
-            }
-            const auto& wait = *resolved.value();
-            if (wait.phase != LinuxUdpReceivePhase::published)
-            {
-                return true;
-            }
-            ++udp_wait_counters.evaluated;
-            if (auto status = linux_udp_receive_post_arm(kernel, wait); !status)
-            {
-                failure = status;
-                return false;
-            }
-            return !kernel.scheduler().wait_pending(ticket);
         }
         // Not a receive wait (none other enlists here): drop it.
         return true;
@@ -1822,14 +1857,7 @@ Status notify_udp_receives(Kernel& kernel)
         {
             waiting = waiting || queue.waiting();
         }
-        for (const auto& entry : native_udp_receive_waits)
-        {
-            waiting = waiting || entry.pid;
-        }
-        for (const auto& entry : linux_udp_receive_waits)
-        {
-            waiting = waiting || entry.pid;
-        }
+        waiting = waiting || native_receivers || linux_receivers;
         if (!waiting)
         {
             udp_receive_rescan = false;

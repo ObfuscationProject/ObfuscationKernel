@@ -118,12 +118,7 @@ public:
 
     [[nodiscard]] usize records() const
     {
-        usize count{};
-        for (const auto& record : waits_)
-        {
-            count += record.used;
-        }
-        return count;
+        return records_;
     }
 
     Result<sched::WaitTicket> arm(u64 pid, i32 fd, u8 interests, std::optional<u64> deadline = {})
@@ -201,6 +196,7 @@ public:
             remember(scheduler_.release_description(id));
             return ticket.status();
         }
+        ++records_;
         *record = {
             true,
             true,
@@ -256,6 +252,7 @@ public:
         }
         const auto detached = *record;
         *record = {};
+        --records_;
         return detached.held ? remember(scheduler_.release_description(detached.description)) : Status::success();
     }
 
@@ -315,6 +312,10 @@ public:
         if (auto status = notify_changed(source); !status)
         {
             return status;
+        }
+        if (!records_)
+        {
+            return status_;
         }
         for (auto& record : waits_)
         {
@@ -523,6 +524,7 @@ private:
 
     sched::SchedulerState& scheduler_;
     NativeTcpStreamService& service_;
+    usize records_{};
     std::array<Record, capacity> waits_{};
     std::array<sched::WaitQueue<2>, queue_count> queues_{};
     TcpWaitStats stats_{};

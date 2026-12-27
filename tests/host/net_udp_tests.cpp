@@ -119,7 +119,12 @@ void bursts()
     }
     CHECK(udp.consume(first));
     fill(9002, 1);
+    udp.take_changed([](u32) {});
     CHECK(udp.close(first));
+    auto replacement = open(4, 9000);
+    CHECK(first != replacement && udp.changed_slot(first & 0xff));
+    CHECK(udp.take_changed([&](u32 handle) { CHECK(handle == replacement); }) == 1);
+    CHECK(!udp.take_changed([](u32) {}));
     fill(9002, 1);
     fill(9006, 4);
 }

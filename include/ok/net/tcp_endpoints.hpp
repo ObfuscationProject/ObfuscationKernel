@@ -191,6 +191,11 @@ public:
         return now_;
     }
 
+    [[nodiscard]] bool prepared() const
+    {
+        return pending_ || accept_holds_;
+    }
+
     [[nodiscard]] PoolState pools() const
     {
         PoolState out{};
@@ -526,6 +531,7 @@ public:
         child.accept_operation = operation;
         child.accept_queue_order = order;
         ++owner->accept_holds;
+        ++accept_holds_;
         ++owner->sequence;
         return AcceptPreview{
             {handle, connection_handle(chosen), operation, order},
@@ -568,6 +574,7 @@ public:
         child.references = 1;
         child.accept_operation = child.accept_queue_order = 0;
         --owner.accept_holds;
+        --accept_holds_;
         ++owner.sequence;
         ++child.sequence;
         return ticket.child;
@@ -594,6 +601,7 @@ public:
         const bool queued = acceptable(*child, ticket.listener) && child->queue_order == ticket.queue_order;
         child->accept_operation = child->accept_queue_order = 0;
         --owner.accept_holds;
+        --accept_holds_;
         if (queued && owner.used && !owner.terminal)
         {
             if (owner.sequence >= limits_.readiness_max)
@@ -617,6 +625,11 @@ public:
     usize take_changed(Visit&& visit)
     {
         usize count = 0;
+        if (!changed_)
+        {
+            return 0;
+        }
+        changed_ = false;
         for (usize word = 0; word < changes_.size(); ++word)
         {
             u32 pending = changes_[word];
@@ -1024,6 +1037,10 @@ public:
             return s;
         }
         now_ = now;
+        if (!connection_count_)
+        {
+            return {};
+        }
         for (usize i = 0; i < Connections; ++i)
         {
             auto& slot = connections_[i];
@@ -1174,6 +1191,10 @@ private:
             {
                 return status;
             }
+        }
+        if (!connection_count_ || (local && !*local && local_count_ == connection_count_))
+        {
+            return std::optional<EndpointPacket>{};
         }
         for (usize checked = 0; checked < Connections; ++checked)
         {
@@ -1515,6 +1536,7 @@ private:
         slot.sequence = 1;
         slot.references = 1;
         slot.used = true;
+        ++connection_count_;
         slot.terminal = slot.parent = slot.closing = slot.abort_pending = false;
         slot.parent_generation = slot.queue_order = slot.retire_deadline = slot.accept_operation =
             slot.accept_queue_order = 0;
@@ -1542,6 +1564,7 @@ private:
 
     void mark_changed(usize index)
     {
+        changed_ = true;
         changes_[index / 32] |= u32{1} << (index % 32);
     }
 
@@ -1639,6 +1662,7 @@ private:
             release_core(slot);
         }
         slot.used = false;
+        --connection_count_;
         slot.references = 0;
         slot.parent = false;
         slot.queue_order = 0;
@@ -1759,8 +1783,8 @@ private:
     // Socket calls and the poller share the same coalesced readiness edges.
     std::array<u32, (Connections + Listeners + 31) / 32> changes_{};
     u64 now_{}, transmit_serial_{}, accept_serial_{}, accept_operation_serial_{};
-    usize round_robin_{}, local_count_{};
+    usize round_robin_{}, local_count_{}, connection_count_{}, accept_holds_{};
     TransmitTicket ticket_{};
-    bool pending_{}, retired_{}, callback_{};
+    bool pending_{}, retired_{}, callback_{}, changed_{};
 };
 } // namespace ok::net::tcp

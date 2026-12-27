@@ -206,12 +206,16 @@ public:
     requires requires(Visit& visit, u32 handle) { visit(handle); }
     usize take_changed(Visit&& visit)
     {
+        if (!changes_)
+        {
+            return 0;
+        }
         usize count = 0;
         for (usize i = 0; i < sockets_.size(); ++i)
         {
-            if (sockets_[i].changed)
+            if (changed_slot(i + 1))
             {
-                sockets_[i].changed = false;
+                changes_ &= ~(u32{1} << i);
                 visit((sockets_[i].generation << 8) | static_cast<u32>(i + 1));
                 ++count;
             }
@@ -224,7 +228,7 @@ public:
     // still owed (spec 4.10).
     [[nodiscard]] bool changed_slot(usize slot) const
     {
-        return slot >= 1 && slot <= sockets_.size() && sockets_[slot - 1].changed;
+        return slot >= 1 && slot <= sockets_.size() && (changes_ & (u32{1} << (slot - 1)));
     }
 
     [[nodiscard]] u64 dropped_frames() const
@@ -259,7 +263,7 @@ private:
 
     struct Socket
     {
-        bool used{}, bound{}, retired{}, associated{}, port_locked{}, changed{}, refused{};
+        bool used{}, bound{}, retired{}, associated{}, port_locked{}, refused{};
         Family family{Family::ipv4};
         u32 generation{};
         u16 port{};
@@ -288,7 +292,15 @@ private:
     NativeUdpFrame drop();
     Result<NativeUdpFrame> queue(const IpAddress& source, const IpAddress& destination, const wire::Udp& udp);
 
+    void mark_changed(const Socket& socket)
+    {
+        static_assert(socket_capacity <= 32);
+        changes_ |= u32{1} << (&socket - sockets_.data());
+    }
+
     void dequeue(Socket& socket);
+
+    u32 changes_{};
 
     std::array<Socket, socket_capacity> sockets_{};
     std::array<Owner, socket_capacity> owners_{};

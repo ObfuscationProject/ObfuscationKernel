@@ -63,7 +63,7 @@ Layers:
   16 are charged to one opening effective UID across both families and
   personalities. Consume and last close return the charges. Exhaustion
   drops the incoming datagram. Payload storage totals 94,208 bytes.
-  Including metadata the whole service takes 98,720 bytes on hosted
+  Including metadata the whole service takes 98,728 bytes on hosted
   x86-64. Alignment and pointer widths depend on the profile.
 - UDP receive wait queues retain only tickets. Under the task lock, notification
   and pruning check the live process slot and PID before reading the thread
@@ -72,6 +72,9 @@ Layers:
   gate, which also protects publication and retirement. If a Linux receive
   deadline and packet arrival race, the same ready ticket permits one retry
   for queued data.
+- The link pass skips empty connection, deferred-close, wait, neighbour,
+  held-packet, route and address tables. Socket change bits outlive close
+  until notification, even if another socket has reused the slot.
 - Linux blocking TCP connect waits for the retained endpoint's handshake
   to finish, even if another writer fills the send buffer. A nonzero
   `SO_SNDTIMEO` limits this wait. The deadline saturates at the maximum

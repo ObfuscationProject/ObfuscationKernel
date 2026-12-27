@@ -651,47 +651,50 @@ public:
         {
             return Status::success();
         }
-        for (auto& a : addresses_)
+        if (address_count_)
         {
-            if (!a.used)
+            for (auto& a : addresses_)
             {
-                continue;
-            }
-            if (now_ >= a.valid_until)
-            {
-                remove_address(a);
-                continue;
-            }
-            if (a.state == Ipv6AddressState::preferred && now_ >= a.preferred_until)
-            {
-                a.state = Ipv6AddressState::deprecated;
-            }
-            if (a.state != Ipv6AddressState::tentative || now_ < a.dad_deadline)
-            {
-                continue;
-            }
-            if (a.dad_sent)
-            {
-                a.state = now_ >= a.preferred_until ? Ipv6AddressState::deprecated : Ipv6AddressState::preferred;
-                if (wire::link_local(a.address))
+                if (!a.used)
                 {
-                    solicit_deadline_ = now_;
+                    continue;
                 }
-                continue;
+                if (now_ >= a.valid_until)
+                {
+                    remove_address(a);
+                    continue;
+                }
+                if (a.state == Ipv6AddressState::preferred && now_ >= a.preferred_until)
+                {
+                    a.state = Ipv6AddressState::deprecated;
+                }
+                if (a.state != Ipv6AddressState::tentative || now_ < a.dad_deadline)
+                {
+                    continue;
+                }
+                if (a.dad_sent)
+                {
+                    a.state = now_ >= a.preferred_until ? Ipv6AddressState::deprecated : Ipv6AddressState::preferred;
+                    if (wire::link_local(a.address))
+                    {
+                        solicit_deadline_ = now_;
+                    }
+                    continue;
+                }
+                auto built = wire::build_neighbor_solicitation(
+                    std::span{scratch_}.subspan(14),
+                    {},
+                    wire::solicited_node(a.address),
+                    a.address,
+                    {}
+                );
+                if (built)
+                {
+                    static_cast<void>(send(built.value()));
+                }
+                ++a.dad_sent;
+                a.dad_deadline = deadline(now_, dad_retransmit_ms);
             }
-            auto built = wire::build_neighbor_solicitation(
-                std::span{scratch_}.subspan(14),
-                {},
-                wire::solicited_node(a.address),
-                a.address,
-                {}
-            );
-            if (built)
-            {
-                static_cast<void>(send(built.value()));
-            }
-            ++a.dad_sent;
-            a.dad_deadline = deadline(now_, dad_retransmit_ms);
         }
         if (config_.ipv6 && solicitations_ < router_solicitations && now_ >= solicit_deadline_ && !router_seen_)
         {
@@ -997,6 +1000,7 @@ private:
         {
             if (!a.used)
             {
+                ++address_count_;
                 a = {true, address, prefix, Ipv6AddressState::tentative, valid, preferred, now_, 0};
                 return;
             }
@@ -1005,6 +1009,7 @@ private:
 
     void remove_address(Address& a)
     {
+        --address_count_;
         a = {};
     }
 
@@ -1565,6 +1570,7 @@ private:
     Nd nd_{};
     RouteTable<wire::Ipv4> routes4_{};
     RouteTable<wire::Ipv6> routes6_{};
+    usize address_count_{};
     std::array<Address, max_ipv6_addresses> addresses_{};
     std::array<Frame, control_capacity> control_{};
     usize control_head_{}, control_count_{};

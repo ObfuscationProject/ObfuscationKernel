@@ -281,7 +281,7 @@ Status NativeUdpService::close(u32 handle)
     --owners_[socket->owner].sockets;
     *socket = {};
     socket->generation = generation;
-    socket->changed = true;
+    mark_changed(*socket);
     return Status::success();
 }
 
@@ -294,7 +294,7 @@ Status NativeUdpService::select_address(Socket& socket, const IpAddress& address
 {
     if (local_writable(socket.address) != local_writable(address))
     {
-        socket.changed = true;
+        mark_changed(socket);
         if (!readiness_sequence_.advance())
         {
             return status();
@@ -910,7 +910,7 @@ Result<NativeUdpFrame> NativeUdpService::queue(
         queued.bytes[i] = udp.payload[i];
     }
     ++socket.count;
-    socket.changed = true;
+    mark_changed(socket);
     return NativeUdpFrame{NativeUdpFrameKind::udp_queued, 0, (socket.generation << 8) | static_cast<u32>(best + 1)};
 }
 
@@ -941,7 +941,8 @@ Result<bool> NativeUdpService::icmp_error(
         {
             return status();
         }
-        socket.refused = socket.changed = true;
+        socket.refused = true;
+        mark_changed(socket);
         return true;
     }
     return false;

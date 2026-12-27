@@ -711,6 +711,12 @@ int main()
     const auto opened = peer.open();
     CHECK(opened);
     sender = opened.value();
+    for (usize pass = 0; pass < 45; ++pass)
+    {
+        CHECK(native::prune_departed_linux_udp_receives(kernel));
+        CHECK(native::scan_native_udp_receives(kernel));
+        CHECK(native::scan_linux_udp_receives(kernel));
+    }
     copied_capacity_and_double_cleanup(kernel);
     preflight_fault_preserves_packet(kernel);
     rearm_after_other_consumer(kernel);
@@ -722,6 +728,7 @@ int main()
     icmp_refusal_wakes_receiver(kernel);
     poll_sleeps_on_socket_queue(kernel);
     poll_links_every_descriptor(kernel);
+    expect(!native::native_receivers && !native::linux_receivers);
     expect(kernel.native_udp().active_sockets() == 0);
     expect(native::entry_stacks.accounting().leased_slots == 0);
     const auto owners = native::native_udp_receive_objects.accounting();

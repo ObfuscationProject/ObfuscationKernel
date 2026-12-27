@@ -99,7 +99,7 @@ public:
         {
             return Status::not_initialized("TCP Ethernet link has no interface");
         }
-        if (tcp.endpoints().pools().prepared)
+        if (tcp.endpoints().prepared())
         {
             return Status::busy("TCP external packet ticket must complete first");
         }

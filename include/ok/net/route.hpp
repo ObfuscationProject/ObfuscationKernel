@@ -69,12 +69,7 @@ public:
 
     [[nodiscard]] usize size() const
     {
-        usize n{};
-        for (const auto& s : slots_)
-        {
-            n += s.used;
-        }
-        return n;
+        return count_;
     }
 
     template <class Visit>
@@ -112,6 +107,7 @@ public:
             if (!slot.used)
             {
                 slot.used = true;
+                ++count_;
                 slot.order = ++order_;
                 slot.route = route;
                 return Status::success();
@@ -128,6 +124,7 @@ public:
             return Status::not_found("route is unknown");
         }
         *slot = {};
+        --count_;
         return Status::success();
     }
 
@@ -143,12 +140,13 @@ public:
                 ++removed;
             }
         }
+        count_ -= removed;
         return removed;
     }
 
     usize expire(u64 now)
     {
-        return remove_if([now](const Route<Address>& r) { return now >= r.expires; });
+        return !count_ ? 0 : remove_if([now](const Route<Address>& r) { return now >= r.expires; });
     }
 
     [[nodiscard]] std::optional<u64> next_expiry() const
@@ -219,6 +217,7 @@ private:
     }
 
     std::array<Slot, Capacity> slots_{};
+    usize count_{};
     u64 order_{};
 };
 } // namespace ok::net
