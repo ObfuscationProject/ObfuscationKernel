@@ -38,6 +38,11 @@ struct Call
     PipeVectors vectors{};
     lu::Call seek{};
     std::array<u8, 36> record{};
+
+    bool syncing() const
+    {
+        return kind == Kind::sync || kind == Kind::sync_persistent;
+    }
 };
 
 struct Creation
@@ -506,7 +511,6 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
         sync.started = now.value();
         sync.yield = sync_slice;
     }
-    const bool syncing = call.kind == Kind::sync || call.kind == Kind::sync_persistent;
     if (sync.mount)
     {
         const auto status = sync.poll();
@@ -514,7 +518,7 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
         {
             return park_sync(scheduler, request, complete);
         }
-        if (!status || (syncing && !sync.retry) || (sync.retry && request.progress.done))
+        if (!status || (call.syncing() && !sync.retry) || (sync.retry && request.progress.done))
         {
             const auto done = request.progress.done;
             const auto result = done ? static_cast<i64>(done) : sync_result(status, call.kind == Kind::sync_persistent);
@@ -539,10 +543,6 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
             sync.length = 0;
         }
     }
-    if (syncing)
-    {
-        return run_sync(kernel, request, complete);
-    }
     if (request.owns && stop_signal(request).load(std::memory_order_acquire))
     {
         const auto done = request.progress.done;
@@ -566,6 +566,10 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
     {
         complete = false;
         return 0;
+    }
+    if (call.syncing())
+    {
+        return run_sync(kernel, request, complete);
     }
     if (call.kind == Kind::truncate)
     {
@@ -742,8 +746,9 @@ i64 begin(
     request.description = pin.id();
     request.fd = fd;
     request.call = call;
-    request.position =
-        call.kind != Kind::positioned && call.kind != Kind::linux_positioned && call.kind != Kind::ftruncate;
+    // Sync defers a stop while it can be the only finisher, without excluding transfers.
+    request.position = !call.syncing() && call.kind != Kind::positioned && call.kind != Kind::linux_positioned
+                       && call.kind != Kind::ftruncate;
     request.writer = call.writing ? sched::lock_file_key(pin.id(), *pin.get()) : 0;
     return run<Profile>(kernel, process, request, complete);
 }

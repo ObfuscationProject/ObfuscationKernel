@@ -1776,6 +1776,14 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
                 );
                 CHECK(!t.probe && t.wait_registration.active() && pending(pid).info.signal == sigchld);
             }
+            if (!failure)
+            {
+                // No housekeeping or second caller can advance this mount.
+                native::private_jobctl_stop(kernel, p, 19);
+                CHECK(!p.job_control().stopped && disk.active);
+                const auto& request = io::requests[p.thread_index(t)];
+                CHECK(!request.position && !request.writer);
+            }
             for (usize turns = 0; t.syscall_pending && turns < 128; ++turns)
             {
                 CHECK(disk.active && t.wait_registration.active() && s.open_description(id.value()));
@@ -1789,6 +1797,7 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
                 CHECK(native::step(kernel));
             }
             CHECK(!t.syscall_pending && !disk.active && !s.open_description(id.value()));
+            CHECK(p.job_control().stopped == !failure && !io::owners);
             const auto result = t.native_frame.registers[operation == N::sync_persistent ? 0 : 14];
             CHECK(static_cast<i64>(result) == (failure ? -5 : 0));
             CHECK(disk.barriers == (failure ? failure : 4));

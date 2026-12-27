@@ -221,7 +221,10 @@ if another checkpoint fails before the caller resumes or exits. Failure
 of the pending chunk returns the earlier prefix or EIO. A call that joined another
 checkpoint returns any completed prefix or retries its first chunk after
 that generation.
-An arriving fsync then runs its own synchronization.
+An arriving fsync then runs its own synchronization. Captured sync calls
+participate in stop admission without claiming a file position or excluding
+writers. A stop waits for an active checkpoint to finish even on a mount
+without housekeeping. Any caller can still help the mount finish it.
 
 When a provider arms an ordinary wait before moving any bytes, the request releases
 its claims. On wake it rechecks admission and reacquires the claims.
