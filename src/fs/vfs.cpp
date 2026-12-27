@@ -3803,11 +3803,12 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     {
         return status;
     }
-    FixedString<256> pending;
-    if (auto status = pending.assign(path); !status.ok())
+    if (path.size() >= 256)
     {
         return Status::name_too_long("pathname exceeds capacity");
     }
+    auto pending = path;
+    std::optional<FixedString<256>> storage;
     const auto root = context.root.node ? context.root : root_handle();
     auto current = path.front() == '/' || !context.start.node ? root : context.start;
     if (!current.node)
@@ -3822,7 +3823,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     current_hold.emplace(PathReference(current));
     usize cursor = 0, expansions = 0;
     std::string_view segment;
-    while (next_segment(pending.view(), cursor, segment))
+    while (next_segment(pending, cursor, segment))
     {
         smp::rcu_checkpoint();
         if (!current.node)
@@ -3847,13 +3848,15 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
                 return status;
             }
         }
-        usize next = cursor;
-        while (next < pending.size() && pending.view()[next] == '/')
+        // Keep the exact suffix for symlink expansion and its capacity check.
+        const usize suffix = cursor;
+        while (cursor < pending.size() && pending[cursor] == '/')
         {
-            ++next;
+            OK_PATH_COUNT(separators);
+            ++cursor;
         }
-        const bool final = next == pending.size();
-        const bool trailing = final && cursor < pending.size();
+        const bool final = cursor == pending.size();
+        const bool trailing = final && suffix != cursor;
         if (final
             && (policy == FinalComponent::parent
                 || (policy == FinalComponent::create_directory && segment != "." && segment != "..")))
@@ -3972,7 +3975,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             {
                 return Status::invalid_argument("symlink target contains a null byte");
             }
-            if (!expanded.assign(target).ok() || !expanded.append(pending.view().substr(cursor)).ok())
+            if (!expanded.assign(target).ok() || !expanded.append(pending.substr(suffix)).ok())
             {
                 return Status::name_too_long("expanded pathname exceeds capacity");
             }
@@ -3992,7 +3995,8 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
                 }
                 current = root;
             }
-            pending = expanded;
+            OK_PATH_COUNT(path_copies);
+            pending = storage.emplace(expanded).view();
             cursor = 0;
             continue;
         }
@@ -4026,7 +4030,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     {
         return Status::invalid_argument("root has no final pathname component");
     }
-    if (pending.view().back() == '/')
+    if (pending.back() == '/')
     {
         auto metadata = current.node->query_metadata();
         if (!metadata)
@@ -4311,6 +4315,7 @@ bool VirtualFileSystem::next_segment(std::string_view path, usize& cursor, std::
 {
     while (cursor < path.size() && path[cursor] == '/')
     {
+        OK_PATH_COUNT(separators);
         ++cursor;
     }
     if (cursor >= path.size())

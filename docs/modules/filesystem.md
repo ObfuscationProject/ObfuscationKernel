@@ -46,6 +46,10 @@ up the new name again. A concurrent unlink cannot turn that success into
 a missing-name error. Releasing the retained parent can still report a
 cleanup failure.
 
+The resolver reads the caller's pathname view until a symlink requires
+expansion. It advances past separators once and keeps the original suffix
+for the expansion length check, including repeated and trailing slashes.
+
 An exclusive create of an ordinary leaf uses the no-follow creation walk
 after reserving the descriptor. Special components, trailing separators and
 deferred creation retain the preliminary lookup. Rename shares the retained

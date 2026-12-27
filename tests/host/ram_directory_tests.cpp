@@ -75,6 +75,7 @@ void walk_cost()
             auto stat = service->stat(path);
             assert(stat && path_metrics.ram_metadata == depth + 1);
             assert(path_metrics.admissions == 1 && path_metrics.credentials == 1);
+            assert(!path_metrics.path_copies && path_metrics.separators == depth);
             assert(!path_metrics.mount_slots && !path_metrics.wait_slots);
             path_metrics = {};
             auto opened = service->open(path, posix::o_RDONLY);
@@ -106,6 +107,10 @@ void walk_cost()
         service->stat("/alias/f")
         && service->statat(posix::at_FDCWD, "/alias", posix::at_SYMLINK_NOFOLLOW).value().type == NodeType::symlink
     );
+    assert(fs->create({}, "/second", NodeType::symlink, 0777, 0, 0, "/alias"));
+    path_metrics = {};
+    assert(service->stat("/second///./f") && path_metrics.path_copies == 2);
+    assert(service->stat("/second///f///").status().code() == StatusCode::not_directory);
     assert(service->set_identity(1000, 1000));
     assert(fs->chmod("/a", 0700));
     assert(service->stat("/alias/f").status().code() == StatusCode::denied);
