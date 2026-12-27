@@ -2556,7 +2556,7 @@ i64 fork_process(
     {
         if (const auto* caller = kernel.scheduler().find_thread(pid, calling_tid))
         {
-            private_fork_condemn(kernel, *parent, *caller);
+            private_condemn_pending(kernel, *parent, *caller);
         }
     }
 #endif

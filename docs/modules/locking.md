@@ -147,11 +147,18 @@ Status flags use one atomic word, so a pipe caller takes no position
 lock into wait registration.
 
 **File writes.** A runtime transfer first claims the description position
-for sequential access and the inode or memfd for writing. A seek also
-claims the position. The short lock at rank 47 publishes both claims
-together or registers a wait on a conflicting owner. It drops before any
-provider call. Only a request record owns these claims between slices.
-The owner unlinks before waking contenders, which retry both claims.
+for sequential access and the inode or memfd for writing. A seek or
+a record lock relative to SEEK_CUR also claims the position. Record
+locks release that claim after sampling the base, before waiting on a
+range. Truncation claims the writer. The rank 47 lock protects a FIFO of
+owners and contenders. Each request acquires both claims together when
+no older request conflicts. A departing request wakes its successors.
+The lock drops before provider calls. Only the request record holds
+claims between slices.
+
+Fork checks reference capacity and retains its descriptor snapshot under
+one hold of `files` then `ofd_table`. A failed fork drops the snapshot
+outside those locks. Unpublished open reservations stay with the parent.
 
 The descriptor lookup releases `files` and `ofd_table`
 before taking any serving lock. Ordinary writes take `ofd_position` and

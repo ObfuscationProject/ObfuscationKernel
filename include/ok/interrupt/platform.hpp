@@ -46,6 +46,8 @@ usize drain_platform_irqs();
 // the line itself (Malta): claims the controller's pending line and runs its
 // top half. A no-op elsewhere.
 void claim_platform_irq();
+// At a syscall slice boundary, accept local lines without halting, then drain.
+void service_slice_interrupts();
 [[nodiscard]] bool platform_irq_pending();
 // Halts this CPU, interrupts masked, until it took a device line, a tick (its
 // local timer on a secondary CPU) or an IPI; a top half another CPU runs ends

@@ -1807,11 +1807,8 @@ std::optional<bool> private_free_wait_admitted(
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread
 );
-// Whether a signal can interrupt a waiting thread's wait (spec 4.7): the
-// interruptible class its owner recorded at park (the predicate decides an
-// armed wait not parked yet; a parked wait without a class counts
-// admit_shadow_mismatch, WP7b). False for a thread not waiting.
-bool private_wait_interruptible(
+// Admission includes deferred file waits. Only interruptible waits get a probe.
+bool private_accepts_signal(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread
@@ -1914,10 +1911,14 @@ JobSignalOutcome private_generate_signal(
 
 // tkill/tgkill admission of a blocked target: job-control signals and stopped
 // targets reach the generation core without interrupting the wait.
-// Before fork publication: a pending fatal default `thread` can take becomes
+// Before fork publication or another transfer slice: a pending fatal default `thread` can take becomes
 // the group's pending exit (spec 4.12; Linux copy_process with a signal
 // pending).
-void private_fork_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
+void private_condemn_pending(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread
+);
 bool private_jobctl_admit_blocked(
     Kernel& kernel,
     const sched::ProcessControlBlock& recipient,

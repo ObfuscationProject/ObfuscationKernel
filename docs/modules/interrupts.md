@@ -31,10 +31,13 @@ The native runtime initializes its backend (the trap vectors) and starts the
 service before it mounts the root, so the root's disk and the entropy source
 complete through their lines from the first request.
 
-A [split file transfer](scheduler.md#file-syscall-continuations) can use
-`platform_irq_pending()` as a reason to end its time slice. The normal
-loop still drains the line. A pending ext4 checkpoint uses deadline polling
-and does not rely on a new IRQ wake path.
+At an elapsed [file slice](scheduler.md#file-syscall-continuations) the
+runtime returns through the step guards even if the router has no pending
+line. With the controller started, `service_slice_interrupts()` gives
+the CPU a bounded interrupt window on x86 or polls its controller on the
+other profiles, then drains pending bottom halves. This also covers
+lines still masked at the CPU. A pending ext4 checkpoint retains its
+retry deadline.
 
 ### Several CPUs
 

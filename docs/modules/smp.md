@@ -386,7 +386,11 @@ its own lock ([locking](locking.md)); among them:
   after a later copy fault. A fault before any progress returns `EFAULT`.
   Later faults return the completed byte count. Vector preflight can
   reject an inaccessible range before any transfer. Readers may see
-  intermediate data. The gate does not cover truncation or mapped stores.
+  intermediate data. File syscalls for `truncate`, `ftruncate` and
+  `O_TRUNC` opens queue for the same writer claim. A waiting open keeps
+  its reserved slot and unpublished description. Path truncation retains
+  the resolved node, and descriptor truncation retains its original
+  description. Mapped stores remain outside this ordering.
 - **Provider gates.** One operation at a time per filesystem, across CPUs
   (ext4, journalled ext4, simplefs, FAT; rank `fs_provider`). The owning CPU
   re-entering gets `busy`; another CPU waits, marked `SPINNING` and serving

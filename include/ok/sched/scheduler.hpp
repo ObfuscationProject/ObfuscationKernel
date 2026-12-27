@@ -121,6 +121,7 @@ enum class WaitClass : u8
     unknown,
     none,
     interruptible,
+    deferred, // Queue signals without interrupting the wait.
 };
 
 struct CpuUsage
@@ -1515,7 +1516,7 @@ public:
     // (reason, key) before this returns (spec 4.3 A1), and the owner first
     // drops whatever its previous wait left linked. Tokens never identify a
     // TCB address.
-    Result<WaitTicket> register_current_wait(ThreadWaitReason reason, u64 key);
+    Result<WaitTicket> register_current_wait(ThreadWaitReason reason, u64 key, WaitClass initial = WaitClass::unknown);
 
     // The reasons whose waits wake_waiters completes, so their waits are
     // linked on their own channel when armed: child, pipe, console, PTY,
@@ -1896,7 +1897,25 @@ public:
         armed,
         parked,
     };
-    [[nodiscard]] WaitView wait_view(const ProcessControlBlock& process, const ThreadControlBlock& thread);
+
+    struct WaitSnapshot
+    {
+        ProcessState state{};
+        WaitView view{};
+        WaitClass classification{};
+        ThreadWaitReason reason{};
+        u64 key{};
+        WaitTicket ticket{};
+        bool probe{}, queued{};
+    };
+
+    [[nodiscard]] WaitSnapshot wait_snapshot(const ProcessControlBlock& process, const ThreadControlBlock& thread);
+
+    [[nodiscard]] WaitView wait_view(const ProcessControlBlock& process, const ThreadControlBlock& thread)
+    {
+        return wait_snapshot(process, thread).view;
+    }
+
     // Probes an armed thread (its put_prev queues it) and kicks its CPU out
     // of user mode; false when it is not armed.
     bool probe_armed(ProcessControlBlock& process, ThreadControlBlock& thread);

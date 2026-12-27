@@ -66,6 +66,7 @@ struct DirectedSignalTarget
     sched::ProcessControlBlock* process{};
     sched::ThreadControlBlock* thread{};
     bool retired_leader{};
+    bool needs_admission{};
 
     [[nodiscard]] explicit operator bool() const
     {
@@ -100,14 +101,20 @@ struct DirectedSignalTarget
             {
                 continue;
             }
-            const bool retired = thread.state == sched::ProcessState::exited;
+            const auto wait = scheduler.wait_snapshot(process, thread);
+            const bool retired = wait.state == sched::ProcessState::exited;
             // The group leader remains addressable until wait/reap even after
             // its native entry resources are gone. Retired nonleaders do not.
             if (retired && tid != process.pid())
             {
                 return {};
             }
-            return {&process, &thread, retired};
+            return {
+                &process,
+                &thread,
+                retired,
+                wait.state == sched::ProcessState::blocked && wait.classification != sched::WaitClass::deferred
+            };
         }
     }
     return {};
@@ -116,8 +123,8 @@ struct DirectedSignalTarget
 // The callback owns actual target action/queue acquisition. In particular it is
 // never called by a zero probe, a refused request or a retained retired leader.
 // This is shared by the native boundary and scheduler-backed model tests.
-// A blocked target is admitted only by the callback, which also sees the
-// signal: job-control signals act on a blocked thread without interrupting it.
+// Deferred waits always accept queued signals. Other blocked targets need
+// the caller's admission check, including job-control exceptions.
 struct RejectDirectedBlockedWait
 {
     bool operator()(const sched::ProcessControlBlock&, const sched::ThreadControlBlock&, i32) const
@@ -172,10 +179,7 @@ template <abi::linux_user::Profile Profile, typename Deliver, typename AdmitBloc
     {
         return -95;
     }
-    // Only a caller with a qualified wait continuation may admit blocked tasks.
-    // The default remains refusal; signal masks and blocked waits are distinct.
-    if (target.thread->state == sched::ProcessState::blocked
-        && !std::forward<AdmitBlocked>(admit_blocked)(*target.process, *target.thread, signal))
+    if (target.needs_admission && !std::forward<AdmitBlocked>(admit_blocked)(*target.process, *target.thread, signal))
     {
         return -95;
     }

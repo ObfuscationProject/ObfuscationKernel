@@ -385,6 +385,37 @@ Result<usize> Ext4Node::append(std::span<const std::byte> input)
     );
 }
 
+Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> input, bool at_end)
+{
+    if (!fs_)
+    {
+        return Status::not_found("ext4 node has no owner");
+    }
+    usize accepted{};
+    const auto status = fs_->operation(
+        this,
+        [&]() -> Status
+        {
+            if (at_end)
+            {
+                auto current = query_metadata_active();
+                if (!current)
+                {
+                    return current.status();
+                }
+                offset = current.value().size;
+            }
+            return write_active(offset, input, &accepted);
+        }
+    );
+    // Let the operation roll back the failing page before reporting the prefix.
+    if (!status && accepted < input.size() && accepted)
+    {
+        return accepted;
+    }
+    return status ? Result<usize>{input.size()} : Result<usize>{status};
+}
+
 Status Ext4Node::truncate(usize size)
 {
     if (!fs_)
@@ -3175,7 +3206,7 @@ Result<FileBuffer> Ext4Node::read_active(usize offset, usize count) const
     return out;
 }
 
-Status Ext4Node::write_active(usize offset, std::span<const std::byte> input)
+Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, usize* accepted)
 {
     if (!fs_ || !ino_)
     {
@@ -3238,7 +3269,7 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input)
                 return status;
             }
         }
-        if (auto status = fs_->cache_write(*this, ino_, node, offset, input); !status.ok())
+        if (auto status = fs_->cache_write(*this, ino_, node, offset, input, accepted); !status.ok())
         {
             return status;
         }
@@ -3356,6 +3387,12 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input)
         if (auto status = fs_->save_inode(ino_, node); !status.ok())
         {
             return status;
+        }
+        if (accepted && fs_->durable())
+        {
+            // Write-through overwrites are already visible on the device.
+            fs_->undo_checkpoint();
+            *accepted = done;
         }
     }
     mutation.committed = true;

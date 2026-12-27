@@ -52,9 +52,9 @@ using Candidate = sched::ThreadRef;
 usize file_request_count()
 {
     usize count{};
-    for (const auto& request : file_io::requests)
+    for (const auto& published : file_io::active)
     {
-        count += request.caller.tid != 0;
+        count += published.load(std::memory_order_acquire);
     }
     return count;
 }
@@ -89,6 +89,7 @@ void cancel_file_requests(Kernel& kernel, sched::ProcessId pid)
     {
         return;
     }
+    file_io::stops[process->process_slot()].store(0, std::memory_order_release);
     for (auto& request :
          std::span{file_io::requests}.subspan(process->thread_index(process->leader()), sched::max_threads_per_process))
     {
@@ -108,6 +109,8 @@ struct RuntimeStepGuard
 {
     smp::CpuId cpu{smp::current_cpu()};
 
+    bool file_slice{};
+
     RuntimeStepGuard()
     {
         runtime_step_active[cpu].store(true, std::memory_order_seq_cst);
@@ -115,6 +118,13 @@ struct RuntimeStepGuard
 
     ~RuntimeStepGuard()
     {
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_FILE_IRQ_MODEL)
+        // Provider, binding and step guards have unwound.
+        if (file_slice)
+        {
+            interrupt::service_slice_interrupts();
+        }
+#endif
         flush_emit();
         runtime_step_active[cpu].store(false, std::memory_order_release);
     }
@@ -1542,6 +1552,35 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
         }
         request.args[path_arg] = reinterpret_cast<uptr>(path.c_str());
     }
+    if (number == N::ftruncate)
+    {
+        return file_io::FileCalls::ftruncate(kernel, *process, fd, a[1], complete);
+    }
+    if (number == N::truncate)
+    {
+        return file_io::FileCalls::truncate(kernel, *process, path.view(), a[1], complete);
+    }
+    if (number == N::open || number == N::openat || number == N::creat)
+    {
+        const bool relative = number == N::openat;
+        const bool create = number == N::creat;
+        const auto flags =
+            create ? posix::o_CREAT | posix::o_WRONLY | posix::o_TRUNC : static_cast<u32>(a[relative ? 2 : 1]);
+        if (flags & posix::o_TRUNC)
+        {
+            const auto mode = relative ? a[3] : (create ? a[1] : a[2]);
+            return file_io::FileCalls::open(
+                kernel,
+                *process,
+                relative ? fd : posix::at_FDCWD,
+                path.view(),
+                flags,
+                static_cast<u32>(mode),
+                ~u64{0},
+                complete
+            );
+        }
+    }
     if (input_arg >= 0)
     {
         if (!uaccess::copy_from_user(space, buffer.data(), a[input_arg], input_size))
@@ -1967,8 +2006,9 @@ usize audit_signal_probes([[maybe_unused]] Kernel& kernel, [[maybe_unused]] u64 
         }
         for (auto& thread : candidate.live_threads())
         {
-            if (!thread.native_active || thread.state != sched::ProcessState::blocked || thread.probe
-                || thread.on_cpu != sched::no_cpu || thread.queued_cpu != sched::no_cpu)
+            const auto wait = kernel.scheduler().wait_snapshot(candidate, thread);
+            if (!thread.native_active || wait.view != sched::SchedulerState::WaitView::parked
+                || wait.classification == sched::WaitClass::deferred || wait.probe || wait.queued)
             {
                 continue;
             }
@@ -2171,7 +2211,9 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
     }
     auto& process = *slot.process;
     auto& thread = *slot.thread;
-    if (!thread.native_active || thread.state != sched::ProcessState::blocked || !thread.wait_registration.active())
+    const auto wait = kernel.scheduler().wait_snapshot(process, thread);
+    if (!thread.native_active || wait.view == sched::SchedulerState::WaitView::not_waiting
+        || wait.classification == sched::WaitClass::deferred)
     {
         return;
     }
@@ -2198,15 +2240,20 @@ void settle_park([[maybe_unused]] Kernel& kernel, [[maybe_unused]] StepLock& loc
 // With a restart origin a signal ends it with EINTR or restarts it
 // under SA_RESTART as it does a module's file call. Without an origin the wait
 // stays uninterruptible; a kill ends it.
-void bind_descriptor_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+void bind_descriptor_wait(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool device_only = false
+)
 {
-    if (file_io::requests[process.thread_index(thread)].caller.tid)
-    {
-        return;
-    }
-    const bool lock_wait = thread.wait_reason == sched::ThreadWaitReason::device_read
-                           && ((thread.wait_key >> 56) == 0x46 || (thread.wait_key >> 56) == 0x49);
-    if (process.resources().personality != Personality::linux || !thread.wait_registration.active()
+    const auto wait = kernel.scheduler().wait_snapshot(process, thread);
+    const bool lock_wait =
+        wait.reason == sched::ThreadWaitReason::device_read && ((wait.key >> 56) == 0x46 || (wait.key >> 56) == 0x49);
+    if (process.resources().personality != Personality::linux
+        || wait.view == sched::SchedulerState::WaitView::not_waiting
+        || wait.classification == sched::WaitClass::deferred
+        || (device_only && wait.reason != sched::ThreadWaitReason::device_read)
         || (!lock_wait
             && linux_unix_path_call<lu::configured_native_profile()>(thread.native_frame, kernel.scheduler(), process)
                    == lu::UnixPathCall::none))
@@ -2226,10 +2273,7 @@ void bind_descriptor_wait(Kernel& kernel, sched::ProcessControlBlock& process, s
     static_cast<void>(syscall_origins.bind_module_call(
         origin,
         thread.native_frame,
-        {thread.wait_registration.ticket(),
-         static_cast<i32>(static_cast<u32>(call.value().arguments[0])),
-         thread.wait_key,
-         thread.wait_reason}
+        {wait.ticket, static_cast<i32>(static_cast<u32>(call.value().arguments[0])), wait.key, wait.reason}
     ));
 }
 
@@ -3045,7 +3089,7 @@ i64 free_call(
 #endif
     if (linux)
     {
-        const auto result = linux_bootstrap::dispatch<profile, file_io::linux_offset<profile>>(
+        const auto result = linux_bootstrap::dispatch<profile, file_io::linux_offset<profile>, file_io::FileCalls>(
             kernel,
             pid,
             thread.native_frame,
@@ -3314,7 +3358,19 @@ bool step(Kernel& kernel)
                 finish(kernel, chosen.pid, 127);
             }
         }
+        else if (!file.caller.tid)
+        {
+            bind_descriptor_wait(kernel, *process, *running);
+        }
+        step_guard.file_slice = !complete && file.caller.tid;
+        file_io::settle_stop(kernel, *process);
         settle_park(kernel, lock, cpu);
+        put_prev();
+        return runtime_failure.ok();
+    }
+    if (file_io::stops[process->process_slot()].load(std::memory_order_acquire))
+    {
+        file_io::settle_stop(kernel, *process);
         put_prev();
         return runtime_failure.ok();
     }
@@ -3873,14 +3929,15 @@ bool step(Kernel& kernel)
                     else
                     {
                         result = process->resources().personality == Personality::linux
-                                     ? linux_bootstrap::dispatch<profile, file_io::linux_offset<profile>>(
-                                           kernel,
-                                           chosen.pid,
-                                           running->native_frame,
-                                           complete,
-                                           [&](hw::Syscall call, bool& done)
-                                           { return dispatch(kernel, chosen.pid, call, done); }
-                                       )
+                                     ? linux_bootstrap::
+                                           dispatch<profile, file_io::linux_offset<profile>, file_io::FileCalls>(
+                                               kernel,
+                                               chosen.pid,
+                                               running->native_frame,
+                                               complete,
+                                               [&](hw::Syscall call, bool& done)
+                                               { return dispatch(kernel, chosen.pid, call, done); }
+                                           )
                                      : dispatch(kernel, chosen.pid, hw::syscall(running->native_frame), complete);
                     }
                     if (!complete)
@@ -3931,7 +3988,7 @@ bool step(Kernel& kernel)
                 {
                     result =
                         process->resources().personality == Personality::linux
-                            ? linux_bootstrap::dispatch<profile, file_io::linux_offset<profile>>(
+                            ? linux_bootstrap::dispatch<profile, file_io::linux_offset<profile>, file_io::FileCalls>(
                                   kernel,
                                   chosen.pid,
                                   running->native_frame,
@@ -4064,15 +4121,15 @@ bool step(Kernel& kernel)
         }
 #endif
         auto* resumed = route.free ? running : kernel.scheduler().find_thread(chosen.pid, chosen.tid);
+        step_guard.file_slice = !complete && resumed && file.caller.tid;
         if (route.free && !complete && file.caller.tid)
         {
             // Only an admitted free call may resume without the kernel lock.
             file.unlocked = true;
         }
-        if (!route.free && after && resumed && resumed->native_active && !complete
-            && resumed->wait_reason == sched::ThreadWaitReason::device_read)
+        if (!route.free && after && resumed && resumed->native_active && !complete)
         {
-            bind_descriptor_wait(kernel, *after, *resumed);
+            bind_descriptor_wait(kernel, *after, *resumed, true);
         }
         if (after && resumed && resumed->native_active && complete)
         {
@@ -4088,6 +4145,10 @@ bool step(Kernel& kernel)
         }
         file_binding.reset();
         drop_route_pin(route);
+        if (after && resumed && resumed->native_active)
+        {
+            file_io::settle_stop(kernel, *after);
+        }
     }
     settle_park(kernel, lock, cpu);
     put_prev();

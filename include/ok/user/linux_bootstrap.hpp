@@ -509,6 +509,7 @@ i64 linux_vfork(Kernel& kernel, sched::ProcessId, uptr stack, Fork&& fork)
 template <
     lu::Profile Profile,
     auto OffsetCall = nullptr,
+    typename FileCalls = void,
     typename NativeCall,
     typename PrepareThread = RejectThreadPreparation>
 i64 dispatch(
@@ -2014,7 +2015,12 @@ i64 dispatch(
         Status status;
         if (is(Operation::ftruncate) || is(Operation::ftruncate64))
         {
-            status = kernel.posix().ftruncate(static_cast<i32>(static_cast<u32>(a[0])), static_cast<usize>(length));
+            const auto fd = static_cast<i32>(static_cast<u32>(a[0]));
+            if constexpr (!std::is_void_v<FileCalls>)
+            {
+                return FileCalls::ftruncate(kernel, *process, fd, static_cast<usize>(length), complete);
+            }
+            status = kernel.posix().ftruncate(fd, static_cast<usize>(length));
         }
         else
         {
@@ -2022,6 +2028,10 @@ i64 dispatch(
             if (status = copy_pathname(space, static_cast<uptr>(a[0]), path); !status)
             {
                 return -syscall::ErrnoMapper::errno_for(status);
+            }
+            if constexpr (!std::is_void_v<FileCalls>)
+            {
+                return FileCalls::truncate(kernel, *process, path.view(), static_cast<usize>(length), complete);
             }
             status = kernel.posix().truncate(path.view(), static_cast<usize>(length));
         }
@@ -2394,7 +2404,22 @@ i64 dispatch(
                 complete,
                 [&](std::span<u8> data) { return uaccess::copy_from_user(space, data.data(), address, data.size()); },
                 [&](std::span<const u8> data)
-                { return uaccess::copy_to_user(space, address, data.data(), data.size()); }
+                { return uaccess::copy_to_user(space, address, data.data(), data.size()); },
+                [&]
+                {
+                    if constexpr (!std::is_void_v<FileCalls>)
+                    {
+                        return [&](const sched::PinnedDescription& pin, const auto& data)
+                        {
+                            return FileCalls::template relative<
+                                Profile>(kernel, *process, pin, fd, command, address, data, complete);
+                        };
+                    }
+                    else
+                    {
+                        return nullptr;
+                    }
+                }()
             );
         }
         switch (command)
@@ -2853,6 +2878,22 @@ i64 dispatch(
         }
         // O_NOCTTY is decoded into the native flag: the common service skips
         // the automatic controlling-terminal acquisition of a /dev/pts open.
+        if constexpr (!std::is_void_v<FileCalls>)
+        {
+            if (request.value().native_flags & posix::o_TRUNC)
+            {
+                return FileCalls::open(
+                    kernel,
+                    *process,
+                    dirfd,
+                    path.view(),
+                    request.value().native_flags,
+                    mode & 07777u,
+                    Open::max_regular_size(request.value()),
+                    complete
+                );
+            }
+        }
         auto opened = kernel.posix().openat_limited(
             dirfd,
             path.view(),

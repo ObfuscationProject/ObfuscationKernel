@@ -172,7 +172,8 @@ There is no weight or priority: `priority` still orders kernel records only.
 
 A regular file transfer checks elapsed monotonic time after each full
 4 KiB chunk when more is requested. After about 2 ms it yields for
-runnable work eligible here, a due deadline or pending platform interrupt.
+runnable work eligible here, a due deadline or service of a started
+interrupt controller. This gives even a lone caller a service boundary.
 The queue check consumes no entry or probe. One chunk can take longer.
 The normal end of the step requeues the caller. A new pick continues its
 saved cursor before another trap decode or return to user mode.
@@ -181,16 +182,22 @@ Each thread slot has one request with its original counted description,
 arguments, vector descriptors, byte and vector progress, append decision
 and any wait ticket. Buffer contents are copied a chunk at a time. A
 sibling's close or dup2 cannot redirect the transfer. Conflicting writers
-and users of the shared position sleep on the owner and recheck on wake.
-Only the claims survive the slice. The step unwinds the provider, user
-copy, descriptor binding and all CPU locks before another pick.
+and users of the shared position queue in arrival order. Each waits on
+the last older conflict and rechecks both claims on wake. Cancellation
+removes the request and wakes its successors. The claims survive the
+slice. The step unwinds the provider, user copy, descriptor binding and
+all CPU locks before another pick.
 
-File waits follow uninterruptible disk-wait semantics for caught signals.
-Delivery waits for completion, with no syscall restart. A short transfer
-or later error returns the completed prefix. A pending fatal exit stops
-further slices. Group retirement drops claims and references, preserving
-the completed prefix on disk or in cache. There is no user return to a
-dead caller. Exec waits for sibling requests before replacing the image.
+Ownership, checkpoint and exec waits publish their deferred signal
+class under the task lock at arm time. Both process and directed signals
+can queue. Caught signals wait for syscall completion without a restart.
+Before another slice, an unmasked terminating default becomes a group exit
+under the signal gate, subject to init protection. A stop closes admission
+and removes queued claims. Active transfers settle the completed prefix
+before the stop report. A continued contender rejoins at the tail.
+Group retirement drops claims and references. Exec waits for sibling
+requests before replacing the image. Shutdown counts a published word per
+slot through final reference release.
 [Durable checkpoints](ext4-storage.md#split-checkpoints-on-a-durable-mount)
 use the same thread record. `scripts/test_split_file_io.py` exercises these
 paths in a hosted model.

@@ -1,6 +1,7 @@
 // Hosted entry, scheduler and user-copy model. No guest execution.
 #define OK_NATIVE_MODEL_MEMORY_BYTES 65536
 #define OK_NATIVE_SIGNAL_RUNTIME 1
+#define OK_FILE_IRQ_MODEL 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_FRAME_SYSCALL_MODEL 1
 #include "native_child_exit_runtime_fixture.hpp"
@@ -30,7 +31,37 @@ struct File final : fs::Node
     std::array<std::byte, 8 * page> bytes{};
     usize size{};
     u64 cost{2'000'000};
-    bool fail{};
+    bool fail{}, check_release{}, interrupt{};
+    sched::OpenFileDescription* fork_source{};
+
+    Status retain() override
+    {
+        if (fork_source)
+        {
+            // cwd retention can run a provider between validation and publication.
+            CHECK(fork_source->references == 4);
+            return Status::no_space();
+        }
+        return {};
+    }
+
+    Status release() override
+    {
+        if (check_release)
+        {
+            CHECK(native::file_request_count() == 1);
+            check_release = false;
+        }
+        return {};
+    }
+
+    Status truncate(usize length) override
+    {
+        CHECK(length <= bytes.size());
+        size = length;
+        return {};
+    }
+
     sched::SchedulerState* kill_during_write{};
 
     std::string_view name() const override
@@ -85,6 +116,10 @@ struct File final : fs::Node
     Status write(usize at, std::span<const std::byte> in) override
     {
         mock::now += cost;
+        if (interrupt && at == page)
+        {
+            ok_interrupt_top_half(8);
+        }
         if (fail || at + in.size() > bytes.size())
         {
             return Status::no_space();
@@ -235,15 +270,112 @@ void exercise(Kernel& kernel)
     CHECK(submit(first, N::write, shared, input, 2 * page) == 0 && a.progress.done == page);
     CHECK(submit(second, N::execve, 0, 0, 0) == 0 && second.syscall_pending);
     CHECK(!scheduler.frozen(pid) && second.wait_registration.active());
+    CHECK(scheduler.wait_snapshot(process, second).classification == sched::WaitClass::deferred);
     CHECK(resume(first, a) == 2 * page && !second.wait_registration.active());
     CHECK(submit(second, N::execve, 0, 0, 0) < 0 && !second.syscall_pending);
 
+    // Admission is FIFO even when a younger caller runs first after wake.
+    auto& third = *scheduler.find_thread(pid, peer(kernel, pid));
+    auto& c = io::requests[process.thread_index(third)];
+    file.size = 0;
+    original->offset = 0;
+    CHECK(submit(first, N::write, shared, input, 2 * page) == 0);
+    CHECK(submit(second, N::write, other, output, page) == 0 && !b.owns);
+    CHECK(resume(first, a) == 2 * page);
+    CHECK(submit(third, N::write, shared, input, page) == 0 && !c.owns);
+    CHECK(resume(second, b) == page && resume(third, c) == page);
+    CHECK(file.size == 3 * page && file.bytes[2 * page] == std::byte{'A'});
+
+    // An older waiter that lacks the position reserves the writer too.
+    original->offset = 0;
+    CHECK(submit(first, N::read, shared, output, 2 * page) == 0 && a.owns);
+    CHECK(submit(second, N::write, shared, input, page) == 0 && !b.owns);
+    CHECK(submit(third, N::pwrite64, other, input, page, 0) == 0 && !c.owns);
+    CHECK(scheduler.complete_wait(b.ticket, sched::WaitCompletion::cancelled));
+    CHECK(resume(second, b) == -125 && !third.wait_registration.active());
+    CHECK(resume(third, c) == page && resume(first, a) == 2 * page);
+
+    // F_SETLK must use the final shared offset and the captured flock.
+    original->offset = 0;
+    CHECK(submit(first, N::read, shared, output, 2 * page) == 0 && a.owns);
+    const auto relative_lock = [&](u32 command, u8 offset)
+    {
+        activate(kernel, pid, tid);
+        auto& frame = second.native_frame;
+        frame.registers[14] = 72;
+        frame.registers[9] = shared;
+        frame.registers[10] = command;
+        frame.registers[11] = info_address;
+        std::memset(user(info_address), 0, 32);
+        user(info_address)[0] = user(info_address)[2] = user(info_address)[16] = std::byte{1};
+        user(info_address)[8] = std::byte{offset};
+        bool done = true;
+        CHECK(
+            (user::linux_bootstrap::dispatch<lu::Profile::x86_64, io::linux_offset<lu::Profile::x86_64>, io::FileCalls>(
+                 kernel,
+                 pid,
+                 frame,
+                 done,
+                 [&](hw::Syscall call, bool& complete) { return native::dispatch(kernel, pid, call, complete); }
+             )
+             == 0)
+        );
+        CHECK(!done && b.ticket.thread == tid);
+        second.syscall_pending = true;
+        std::memset(user(info_address), 0xff, 32);
+        CHECK(kernel.posix().activate(0));
+    };
+    relative_lock(6, 0);
+    CHECK(resume(first, a) == 2 * page && resume(second, b) == 0);
+    const auto outsider = create(kernel);
+    auto& owner = scheduler.find(outsider)->resources();
+    sched::RecordLock query{sched::lock_file_key(id, *original), outsider, &owner, 0, 3 * page, 1};
+    CHECK(
+        scheduler.record_lock(query, true, false) && query.owner == &process.resources() && query.first == 2 * page
+        && query.last == 2 * page
+    );
+    // A blocking grant must not keep the position while waiting on the range.
+    sched::RecordLock held{query.key, outsider, &owner, 2 * page + 1, 2 * page + 1, 1};
+    CHECK(scheduler.record_lock(held, false, false));
+    original->offset = 0;
+    CHECK(submit(first, N::read, shared, output, 2 * page) == 0 && a.owns);
+    relative_lock(7, 1);
+    CHECK(resume(first, a) == 2 * page && resume(second, b) == -11);
+    CHECK(!io::owners && second.wait_registration.active() && second.syscall_pending);
+    CHECK(submit(third, N::lseek, shared, 37, 0) == 37);
+    held.type = 2;
+    CHECK(scheduler.record_lock(held, false, false) && !second.wait_registration.active());
+    activate(kernel, pid, tid);
+    scheduler.settle_wait_links(0);
+    bool granted = true;
+    CHECK(native::resume_lock(kernel, process, second, granted) == 0 && granted);
+    second.syscall_pending = false;
+    CHECK(kernel.posix().activate(0));
+    held.type = 1;
+    CHECK(scheduler.record_lock(held, true, false) && held.owner == &process.resources());
+    release(kernel, outsider);
+
+    // Replacement of a queued ftruncate descriptor cannot redirect it.
+    File replacement;
+    replacement.size = 17;
+    const auto replacement_id = scheduler.allocate_description({.writable = true, .node = &replacement});
+    CHECK(replacement_id && scheduler.install_descriptor(process.resources(), 9, replacement_id.value()));
+    file.size = 0;
+    CHECK(submit(first, N::write, other, input, 2 * page) == 0 && a.owns);
+    CHECK(submit(second, N::ftruncate, shared, 0, 0) == 0 && !b.owns && b.ticket.thread);
+    CHECK(file.size == page);
+    activate(kernel, pid, third.tid);
+    CHECK(kernel.posix().duplicate_to(9, shared));
+    CHECK(kernel.posix().activate(0));
+    CHECK(resume(first, a) == 2 * page && independent->offset == 2 * page && file.size == 2 * page);
+    CHECK(resume(second, b) == 0 && file.size == 0 && replacement.size == 17 && !scheduler.open_description(id));
+
     // A fatal exit while parked must retire the counted pin and writer.
-    CHECK(submit(first, N::write, shared, input, 3 * page) == 0 && a.progress.done == page);
+    CHECK(submit(first, N::write, other, input, 3 * page) == 0 && a.progress.done == page);
     static_cast<void>(scheduler.request_group_exit(pid, {0, 9}));
     CHECK(native::step(kernel));
     CHECK(!io::owners && !native::file_request_count());
-    CHECK(!scheduler.open_description(id));
+    CHECK(!scheduler.open_description(id) && !scheduler.open_description(replacement_id.value()));
     release(kernel, pid);
 }
 
@@ -296,6 +428,249 @@ void scheduled_writers(Kernel& kernel)
     CHECK(!std::memcmp(file.bytes.data(), user(first_won ? input : output), 3 * page));
     CHECK(!std::memcmp(file.bytes.data() + 3 * page, user(first_won ? output : input), 3 * page));
     CHECK(s.open_description(id.value())->offset == (first_won ? 3 : 6) * page);
+    release(kernel, pid);
+}
+
+void path_truncation(Kernel& kernel)
+{
+    auto& s = kernel.scheduler();
+    const auto pid = create(kernel);
+    auto& p = *s.find(pid);
+    auto& t = *s.find_thread(pid, peer(kernel, pid));
+    const auto path = "/truncate-sliced";
+    std::strcpy(reinterpret_cast<char*>(user(info_address)), path);
+    for (auto operation : {N::truncate, N::open, N::creat, N::openat})
+    {
+        activate(kernel, pid, pid);
+        const auto file = kernel.posix().open(path, posix::o_CREAT | posix::o_RDWR | posix::o_APPEND, 0666);
+        CHECK(file);
+        const auto fd = static_cast<uptr>(file.value());
+        auto pin = kernel.posix().pin(fd);
+        auto* node = pin->node;
+        bool complete = true;
+        mock::copy_clock_step = 2'000'000;
+        CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {fd, input, page * 2}}, complete) == 0 && !complete);
+        mock::copy_clock_step = 0;
+        activate(kernel, pid, t.tid);
+        complete = true;
+        const uptr flags = posix::o_RDWR | posix::o_TRUNC | posix::o_CLOEXEC;
+        const bool relative = operation == N::openat;
+        CHECK(
+            native::dispatch(
+                kernel,
+                pid,
+                {static_cast<uptr>(operation),
+                 {relative ? static_cast<uptr>(posix::at_FDCWD) : info_address,
+                  relative               ? info_address
+                  : operation == N::open ? flags
+                                         : 0,
+                  flags}},
+                complete
+            ) == 0
+            && !complete
+        );
+        auto& b = io::requests[p.thread_index(t)];
+        CHECK(b.ticket.thread && node->metadata().size == page);
+        activate(kernel, pid, pid);
+        CHECK(kernel.posix().unlink(path));
+        auto fresh = kernel.posix().open(path, posix::o_CREAT | posix::o_RDWR, 0666);
+        CHECK(fresh && kernel.posix().write(fresh.value(), {user(input), 7}));
+        complete = true;
+        CHECK(
+            io::resume(kernel, p, p.leader(), io::requests[p.thread_index(p.leader())], complete) == page && complete
+        );
+        activate(kernel, pid, t.tid);
+        s.settle_wait_links(0);
+        auto result = io::resume(kernel, p, t, b, complete);
+        CHECK(complete && node->metadata().size == 0 && kernel.posix().pin(fresh.value())->node->metadata().size == 7);
+        if (operation != N::truncate)
+        {
+            CHECK(result >= 0 && kernel.posix().pin(result)->node == node);
+            CHECK(operation == N::creat || p.fd_table().entry(result)->close_on_exec);
+            CHECK(kernel.posix().close(result));
+        }
+        else
+        {
+            CHECK(result == 0);
+        }
+        CHECK(kernel.posix().close(fd) && kernel.posix().close(fresh.value()) && kernel.posix().unlink(path));
+    }
+    CHECK(kernel.posix().activate(0));
+    release(kernel, pid);
+}
+
+void signals_and_stop(Kernel& kernel)
+{
+    auto& s = kernel.scheduler();
+    File file;
+    const auto writer = create(kernel), waiter = create(kernel);
+    auto& p = *s.find(writer);
+    auto& q = *s.find(waiter);
+    auto& a = p.leader();
+    auto& b = q.leader();
+    const auto install = [&](auto& process)
+    {
+        const auto id =
+            s.allocate_description({.readable = true, .writable = true, .flags = posix::o_APPEND, .node = &file});
+        CHECK(id && s.install_descriptor(process.resources(), 4, id.value()));
+        return id.value();
+    };
+    const auto id = install(p);
+    install(q);
+    auto send = [&](u64 sender, u64 recipient, u32 sig, bool directed = false)
+    {
+        auto& process = *s.find(sender);
+        auto& t = process.leader();
+        const auto before = t.native_frame;
+        t.native_frame.registers[14] = directed ? 234 : 62;
+        t.native_frame.registers[9] = recipient;
+        t.native_frame.registers[10] = directed ? recipient : sig;
+        t.native_frame.registers[11] = sig;
+        bool complete = true;
+        i64 result = -1;
+        CHECK(native::private_signal_call(kernel, process, t, complete, result) && result == 0 && complete);
+        t.native_frame = before;
+    };
+    auto start = [&](auto& t, usize count)
+    {
+        activate(kernel, t.owner, t.tid);
+        t.syscall_pending = true;
+        bool complete = true;
+        CHECK(native::dispatch(kernel, t.owner, {OK_SYS_WRITE, {4, input, count}}, complete) == 0 && !complete);
+    };
+    start(a, page * 3);
+    CHECK(kernel.posix().activate(0));
+    start(b, page);
+    auto wait = s.wait_snapshot(q, b);
+    CHECK(wait.view == sched::SchedulerState::WaitView::armed && wait.classification == sched::WaitClass::deferred);
+    CHECK(io::owners && io::owners->next && !io::owners->next->owns);
+    send(writer, waiter, 19);
+    CHECK(q.job_control().stopped && !io::owners->next);
+    send(writer, waiter, 18);
+    CHECK(!q.job_control().stopped && s.wait_snapshot(q, b).ticket == wait.ticket);
+    // Complete a wake between arming and park settlement on the owner CPU.
+    CHECK(s.complete_wait(wait.ticket, sched::WaitCompletion::ready));
+    {
+        native::StepLock lock;
+        native::bind_descriptor_wait(kernel, q, b);
+        native::settle_park(kernel, lock, 0);
+    }
+    CHECK(kernel.posix().activate(0) && b.queued_cpu == 0 && !b.probe);
+    activate(kernel, waiter, waiter);
+    s.settle_wait_links(0);
+    bool complete = true;
+    CHECK(io::resume(kernel, q, b, io::requests[q.thread_index(b)], complete) == 0 && !complete);
+    CHECK(s.wait_snapshot(q, b).ticket != wait.ticket);
+    action(kernel, waiter, handler);
+    auto& actions = *native::private_signal_table(kernel, waiter);
+    constexpr u32 usr1 = 10;
+    *actions.find(usr1) = *actions.find(sigchld);
+    send(writer, waiter, usr1);
+    CHECK(pending(waiter).info.signal == usr1 && !b.probe);
+    CHECK(kernel.posix().activate(0));
+    send(writer, waiter, usr1, true);
+    CHECK(native::private_signal_queue(b)->maybe_pending() && !b.probe);
+    send(waiter, writer, 19);
+    CHECK(!p.job_control().stop_report && !p.job_control().stopped);
+    CHECK(native::step(kernel));
+    CHECK(p.job_control().stop_report && p.job_control().stopped && io::owners && !io::owners->owns);
+    CHECK(file.size == page && s.open_description(id)->offset == page && a.native_frame.registers[14] == page);
+    CHECK(native::step(kernel) && !b.syscall_pending && file.size == page * 2);
+    CHECK(native::private_signal_queue(b)->maybe_pending() && pending(waiter).info.signal == usr1);
+    send(waiter, writer, 18);
+    CHECK(!p.job_control().stopped);
+    start(a, page * 3);
+    CHECK(kernel.posix().activate(0));
+    a.native_signal_mask.set(15);
+    send(waiter, writer, 15);
+    activate(kernel, writer, writer);
+    complete = true;
+    CHECK(io::resume(kernel, p, a, io::requests[p.thread_index(a)], complete) == 0 && !complete);
+    CHECK(!s.exit_pending(writer) && file.size == 4 * page);
+    CHECK(kernel.posix().activate(0));
+    a.native_signal_mask.set(15, false);
+    release(kernel, waiter);
+    CHECK(native::step(kernel) && file.size == page * 4 && !io::owners && s.exit_pending(writer));
+    CHECK(native::step(kernel) && !s.open_description(id));
+    release(kernel, writer);
+}
+
+void fork_and_count(Kernel& kernel)
+{
+    File file;
+    auto& s = kernel.scheduler();
+    const auto pid = create(kernel);
+    auto& p = *s.find(pid);
+    const auto id = s.allocate_description({.writable = true, .node = &file});
+    CHECK(
+        id && s.install_descriptor(p.resources(), 4, id.value()) && s.install_descriptor(p.resources(), 5, id.value())
+    );
+    auto* original = s.open_description(id.value());
+    activate(kernel, pid, pid);
+    const auto old = p.resources().cwd_node;
+    p.resources().cwd_node = &file;
+    file.fork_source = original;
+    CHECK(!s.fork_process(pid) && original->references == 2);
+    file.fork_source = nullptr;
+    p.resources().cwd_node = old;
+    auto& t = *s.find_thread(pid, peer(kernel, pid));
+    bool complete = true;
+    CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, input, page * 2}}, complete) == 0 && !complete);
+    activate(kernel, pid, t.tid);
+    CHECK(kernel.posix().close(4) && kernel.posix().close(5));
+    file.check_release = true;
+    activate(kernel, pid, pid);
+    complete = true;
+    CHECK(io::resume(kernel, p, p.leader(), io::requests[p.thread_index(p.leader())], complete) == 2 * page);
+    CHECK(complete && !file.check_release && !native::file_request_count());
+    CHECK(kernel.posix().activate(0));
+    release(kernel, pid);
+}
+
+void interrupt_service(Kernel& kernel)
+{
+    File file;
+    file.interrupt = true;
+    auto& s = kernel.scheduler();
+    const auto pid = create(kernel);
+    auto& p = *s.find(pid);
+    auto& t = p.leader();
+    const auto id = s.allocate_description({.writable = true, .node = &file});
+    CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+
+    struct Service
+    {
+        sched::DescriptionPositionLock* position;
+        bool ran{};
+    } context{s.position_lock(s.open_description(id.value()))};
+
+    const auto handler = +[](void* data, interrupt::IrqLine)
+    {
+        auto& state = *static_cast<Service*>(data);
+        CHECK(
+            !state.position->owned_by_current_cpu() && !smp::in_kernel_free()
+            && !smp::kernel_lock.owned_by_current_cpu()
+        );
+        state.ran = true;
+    };
+    smp::bkl_lock();
+    CHECK(interrupt::start_platform_irqs());
+    CHECK(interrupt::bind_platform_irq(8, interrupt::IrqTrigger::edge, handler, &context));
+    smp::bkl_unlock();
+    t.native_frame.pc = site + 2;
+    *user(site) = std::byte{0x0f};
+    *user(site + 1) = std::byte{0x05};
+    t.native_frame.registers[14] = 1;
+    t.native_frame.registers[9] = 4;
+    t.native_frame.registers[10] = input;
+    t.native_frame.registers[11] = 3 * page;
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    CHECK(!interrupt::platform_irq_pending());
+    CHECK(native::step(kernel) && file.size == page && !context.ran);
+    mock::entry_trap = {hw::TrapKind::timer};
+    CHECK(native::step(kernel) && file.size == 2 * page && context.ran);
+    CHECK(native::step(kernel) && file.size == 3 * page && !t.syscall_pending);
+    CHECK(interrupt::unbind_platform_irq(8, handler, &context));
     release(kernel, pid);
 }
 
@@ -548,6 +923,15 @@ void checkpoints(Kernel& kernel, const char* path)
             CHECK(native::dispatch(kernel, pid, {static_cast<uptr>(operation), {4}}, complete) == 0 && !complete);
             CHECK(s.close_descriptor(p.resources(), 4));
             CHECK(kernel.posix().activate(0));
+            if (operation == N::fsync)
+            {
+                action(kernel, pid, handler);
+                CHECK(
+                    native::private_generate_signal(kernel, p, {{sigchld, 0, 1, 0}})
+                    == native::JobSignalOutcome::accepted
+                );
+                CHECK(!t.probe && t.wait_registration.active() && pending(pid).info.signal == sigchld);
+            }
             for (usize turns = 0; t.syscall_pending && turns < 128; ++turns)
             {
                 CHECK(disk.active && t.wait_registration.active() && s.open_description(id.value()));
@@ -618,6 +1002,52 @@ void checkpoints(Kernel& kernel, const char* path)
         map.add({reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable}, memory::MapSource::fdt)
     );
     CHECK(map.normalize(page) && memory.initialize(map, page) && memory.initialize_objects());
+    for (bool cached : {true, false})
+    {
+        // Exactly the last byte of the second unaligned chunk needs a block.
+        Disk full(image);
+        auto mount = std::make_unique<fs::Ext4FileSystem>();
+        CHECK(mount->mount(full, fs::Ext4MountOptions{.page_memory = cached ? &memory : nullptr, .cache_pages = 16}));
+        auto* root = mount->root();
+        CHECK(root->create("target", fs::NodeType::regular) && root->create("fill", fs::NodeType::regular));
+        auto* target = root->lookup("target");
+        auto* fill = root->lookup("fill");
+        std::memset(user(input), 'X', 2 * page);
+        std::memset(user(output), 'Y', 2 * page);
+        CHECK(target && fill && target->write(0, {user(input), 2 * page}) && target->sync());
+        usize at = 0;
+        for (;;)
+        {
+            const auto status = fill->write(at, {user(input), 1024});
+            if (!status)
+            {
+                CHECK(status.code() == StatusCode::no_space);
+                break;
+            }
+            at += 1024;
+        }
+        CHECK(fill->sync());
+        const auto pid = create(kernel);
+        auto& s = kernel.scheduler();
+        auto& p = *s.find(pid);
+        activate(kernel, pid, pid);
+        const auto id = s.allocate_description({.readable = true, .writable = true, .offset = 1, .node = target});
+        CHECK(id && s.install_descriptor(p.resources(), 4, id.value()));
+        auto* open = s.open_description(id.value());
+        bool done = true;
+        CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, output, 2 * page}}, done) == 2 * page - 1 && done);
+        CHECK(open->offset == page * 2 && target->metadata().size == page * 2);
+        const auto last = target->read(page, page);
+        CHECK(last && last.value().size == page && !std::memcmp(last.value().data.data(), user(output), page));
+        CHECK(native::dispatch(kernel, pid, {OK_SYS_PWRITE64, {4, input, 2 * page, 1}}, done) == 2 * page - 1 && done);
+        CHECK(target->truncate(2 * page - 1) && kernel.posix().fcntl(4, posix::f_SETFL, posix::o_APPEND));
+        open->offset = 0;
+        CHECK(native::dispatch(kernel, pid, {OK_SYS_WRITE, {4, output, 2}}, done) == 1 && done);
+        CHECK(open->offset == page * 2 && target->metadata().size == page * 2 && target->sync());
+        CHECK(kernel.posix().activate(0));
+        release(kernel, pid);
+        CHECK(mount->freeze_clean());
+    }
     Disk disk(image);
     auto volume = std::make_unique<fs::Ext4FileSystem>();
     CHECK(volume->mount(disk, fs::Ext4MountOptions{.page_memory = &memory, .cache_pages = 2, .submission = &disk}));
@@ -670,9 +1100,13 @@ int main(int argc, char** argv)
     scheduled_writers(kernel);
     exercise(kernel);
     partial_exit(kernel);
+    path_truncation(kernel);
+    signals_and_stop(kernel);
+    fork_and_count(kernel);
     sibling_exec(kernel);
     CHECK(argc == 2);
     checkpoints(kernel, argv[1]);
+    interrupt_service(kernel);
     CHECK(smp::lock_violation_count(0) == violations);
     std::puts("PASS split file calls, ownership, copies, signals, exec and exit (hosted)");
 }

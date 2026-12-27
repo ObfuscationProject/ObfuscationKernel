@@ -66,6 +66,11 @@ public:
         return {};
     }
 
+    sched::SchedulerState::DescriptorSlot take()
+    {
+        return std::exchange(slot_, {});
+    }
+
     [[nodiscard]] Fd fd() const
     {
         return slot_.fd;
@@ -120,7 +125,14 @@ Result<Fd> PosixService::openat(Fd dirfd, std::string_view path, u32 flags, u32 
     return openat_limited(dirfd, path, flags, mode, ~u64{0});
 }
 
-Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 flags, u32 mode, u64 max_regular_size)
+Result<Fd> PosixService::openat_limited(
+    Fd dirfd,
+    std::string_view path,
+    u32 flags,
+    u32 mode,
+    u64 max_regular_size,
+    Truncation* deferred
+)
 {
     if (!initialized_ || vfs_ == nullptr)
     {
@@ -310,15 +322,19 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
         reserved->module_file = module_file;
     }
     // Character devices of modules ignore O_TRUNC, as Linux's do.
-    if (!created && !module_file && (flags & o_TRUNC) != 0)
+    const bool truncating = !created && !module_file && (flags & o_TRUNC) != 0;
+    if (truncating)
     {
         if (metadata.type != fs::NodeType::regular && metadata.type != fs::NodeType::device)
         {
             return Status::invalid_argument("cannot truncate non-regular file");
         }
-        if (auto status = node->truncate(0); !status.ok())
+        if (!deferred)
         {
-            return status;
+            if (auto status = node->truncate(0); !status.ok())
+            {
+                return status;
+            }
         }
     }
 
@@ -347,6 +363,15 @@ Result<Fd> PosixService::openat_limited(Fd dirfd, std::string_view path, u32 fla
     static_cast<void>(entry.path.assign(path));
     *reserved = entry;
     const auto number = fd.fd();
+    if (truncating && deferred)
+    {
+        if (auto status = scheduler_->retain_description(description.value()); !status)
+        {
+            return status;
+        }
+        *deferred = {fd.take(), description.value(), nullptr, flags, max_regular_size};
+        return Status::would_block("open awaits truncation");
+    }
     if (auto status = fd.publish(description.value(), (flags & o_CLOEXEC) != 0); !status.ok())
     {
         return status;
@@ -1165,29 +1190,17 @@ Result<usize> PosixService::write(Fd fd, std::span<const std::byte> in)
 
 Result<usize> PosixService::write_node(FileDescriptor& entry, std::span<const std::byte> in, bool append)
 {
-    if (append)
-    {
-        // Atomic O_APPEND (spec 4.13): the provider reads the end of file and
-        // writes there in one step, against every other description's write.
-        auto appended = entry.node->append(in);
-        if (!appended)
-        {
-            return appended.status();
-        }
-        entry.offset = appended.value() + in.size();
-        return in.size();
-    }
-    const usize offset = entry.offset;
-    if (in.size() > ~usize{0} - offset)
+    usize offset = entry.offset;
+    if (!append && in.size() > ~usize{0} - offset)
     {
         return Status::overflow("write offset overflow");
     }
-    if (auto status = entry.node->write(offset, in); !status.ok())
+    const auto count = entry.node->write_some(offset, in, append);
+    if (count)
     {
-        return status;
+        entry.offset = offset + count.value();
     }
-    entry.offset = offset + in.size();
-    return in.size();
+    return count;
 }
 
 Status PosixService::fsync(Fd fd)
@@ -1248,7 +1261,7 @@ Status PosixService::ftruncate(Fd fd, usize size)
     return entry->node->truncate(size);
 }
 
-Status PosixService::truncate(std::string_view path, usize size)
+Status PosixService::truncate(std::string_view path, usize size, Truncation* pending)
 {
     // On the node: a program at its open files limit can still truncate.
     if (!initialized_ || vfs_ == nullptr)
@@ -1287,9 +1300,66 @@ Status PosixService::truncate(std::string_view path, usize size)
     {
         return Status::denied("kernel attribute is read-only");
     }
+    if (pending)
+    {
+        if (auto status = node->retain(); !status)
+        {
+            return status;
+        }
+        if (auto status = resolved.value().release(); !status)
+        {
+            static_cast<void>(node->release());
+            return status;
+        }
+        pending->node = node;
+        return Status::would_block("path awaits truncation");
+    }
     const auto status = node->truncate(size);
     const auto released = resolved.value().release();
     return status ? released : status;
+}
+
+Result<Fd> PosixService::finish_truncate(Truncation& pending, usize size)
+{
+    const bool opening = static_cast<bool>(pending.slot);
+    auto* entry = opening ? scheduler_->open_description(pending.description) : nullptr;
+    auto* node = entry ? entry->node : pending.node;
+    if (!node)
+    {
+        return Status::bad_descriptor("lost truncation target");
+    }
+    auto info = node->query_metadata();
+    if (!info)
+    {
+        return info.status();
+    }
+    if (info.value().type != fs::NodeType::regular && !(opening && info.value().type == fs::NodeType::device))
+    {
+        return Status::invalid_argument("invalid truncation target");
+    }
+    const auto access = opening ? access_for_open(pending.flags) : 0u;
+    if (auto status = fs::require_access(info.value(), credentials(), access | fs::access_write); !status)
+    {
+        return status;
+    }
+    if (opening && info.value().type == fs::NodeType::regular && info.value().size > pending.maximum)
+    {
+        return Status::overflow("regular file exceeds selected open size policy");
+    }
+    if (auto status = node->truncate(size); !status)
+    {
+        return status;
+    }
+    if (!opening)
+    {
+        auto status = std::exchange(pending.node, nullptr)->release();
+        return status ? Result<Fd>{0} : Result<Fd>{status};
+    }
+    const auto fd = pending.slot.fd;
+    auto status =
+        scheduler_
+            ->install_reserved_descriptor(resources(), pending.slot, pending.description, pending.flags & o_CLOEXEC);
+    return status ? Result<Fd>{fd} : Result<Fd>{status};
 }
 
 Result<usize> PosixService::pread(Fd fd, std::span<std::byte> out, usize offset)
@@ -1455,11 +1525,7 @@ Result<usize> PosixService::pwrite_held(
             {
                 return Status::overflow("positioned write exceeds native offset capacity");
             }
-            if (auto appended = entry.node->append(in); !appended)
-            {
-                return appended.status();
-            }
-            return in.size();
+            return entry.node->write_some(offset, in, true);
         }
         if (offset > maximum_offset || in.size() > maximum_offset - offset)
         {
@@ -1470,11 +1536,7 @@ Result<usize> PosixService::pwrite_held(
     {
         return Status::overflow("positioned write offset overflow");
     }
-    if (auto status = entry.node->write(offset, in); !status.ok())
-    {
-        return status;
-    }
-    return in.size();
+    return entry.node->write_some(offset, in, false);
 }
 
 template Result<usize> PosixService::pwrite_held<

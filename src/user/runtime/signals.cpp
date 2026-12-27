@@ -3429,13 +3429,18 @@ std::optional<bool> private_free_wait_admitted(
     return std::nullopt;
 }
 
-bool private_wait_interruptible(
+static bool private_wait_interruptible(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 )
 {
-    switch (kernel.scheduler().wait_view(process, thread))
+    if (wait.classification != sched::WaitClass::unknown)
+    {
+        return wait.classification == sched::WaitClass::interruptible;
+    }
+    switch (wait.view)
     {
         case sched::SchedulerState::WaitView::not_waiting:
             return false;
@@ -3446,29 +3451,27 @@ bool private_wait_interruptible(
             // a free syscall (a kill without the kernel lock, WP7b) must not read objects
             // their owner is still changing: it takes the wait as interruptible,
             // and the owner's resume re-evaluates it.
-            if (thread.wait_class != sched::WaitClass::unknown)
-            {
-                return thread.wait_class == sched::WaitClass::interruptible;
-            }
             return smp::in_kernel_free() || private_signal_admit_blocked(kernel, process, thread);
         case sched::SchedulerState::WaitView::parked:
             break;
     }
-    // Parked: the class its owner recorded from its own wait objects when it
-    // parked decides (spec 4.7). The shadow evaluation of the old predicate
-    // is gone (WP7b). Every park of the kernel records a class (settle_park),
-    // so a parked wait without one is a protocol fault, counted in
-    // admit_shadow_mismatch; it is decided by the predicate, which then reads
-    // objects nobody but a quiescer changes. A hosted model's direct park
-    // records none.
-    if (thread.wait_class != sched::WaitClass::unknown)
-    {
-        return thread.wait_class == sched::WaitClass::interruptible;
-    }
+        // Only a hosted direct park may lack a recorded class.
 #if defined(OK_KERNEL_FREESTANDING)
     smp::count_check(smp::KernelCheck::admit_shadow_mismatch, "parked wait without a recorded class");
 #endif
     return private_signal_admit_blocked(kernel, process, thread);
+}
+
+bool private_accepts_signal(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread
+)
+{
+    const auto wait = kernel.scheduler().wait_snapshot(process, thread);
+    return wait.state == sched::ProcessState::running || wait.state == sched::ProcessState::runnable
+           || wait.classification == sched::WaitClass::deferred
+           || private_wait_interruptible(kernel, process, thread, wait);
 }
 
 bool private_wait_signal_ready(
@@ -3504,9 +3507,8 @@ void private_signal_probe(Kernel& kernel, sched::ProcessControlBlock& process)
         {
             continue;
         }
-        const auto view = scheduler.wait_view(process, thread);
-        if (view == sched::SchedulerState::WaitView::not_waiting
-            || !private_wait_interruptible(kernel, process, thread))
+        const auto wait = scheduler.wait_snapshot(process, thread);
+        if (!private_wait_interruptible(kernel, process, thread, wait))
         {
             continue;
         }
@@ -3536,7 +3538,7 @@ void private_signal_probe(Kernel& kernel, sched::ProcessControlBlock& process)
         }
         // A parked waiter is queued (a stopped or frozen group keeps the
         // probe for its continue or thaw); an armed one is queued by put_prev.
-        if (view == sched::SchedulerState::WaitView::armed)
+        if (wait.view == sched::SchedulerState::WaitView::armed)
         {
             static_cast<void>(scheduler.probe_armed(process, thread));
         }
@@ -3751,11 +3753,11 @@ PrivateTimerSend private_timer_signal(
         // SIGEV_THREAD_ID follows the tgkill admission of its target.
         const bool ignored = Codec::ignored(signal, *action);
         auto* target = kernel.scheduler().find_thread(process.pid(), tid);
-        if (!target || target->state == sched::ProcessState::exited || !target->native_active)
+        if (!target || target->slot_state == sched::ThreadSlotState::exited || !target->native_active)
         {
             return PrivateTimerSend::departed;
         }
-        if (target->state == sched::ProcessState::blocked && !private_wait_interruptible(kernel, process, *target))
+        if (!private_accepts_signal(kernel, process, *target))
         {
             return PrivateTimerSend::retry;
         }

@@ -189,9 +189,16 @@ other device users, drop every CPU lock before returning and permit
 another CPU to poll. A synchronous drain must make progress with no
 scheduler turn, including a bounded device timeout.
 
-The `BlockDevice` and `Node` virtual interfaces are unchanged. Existing
-providers use synchronous methods, with possible yields between checkpoint
-steps. The exported mount options and filesystem layout change. Apply the
+The `BlockDevice` virtual interface is unchanged. Existing providers use
+synchronous methods, with possible yields between checkpoint steps.
+`Node::write_some` adds a virtual method for counted writes. Its default
+calls `write` or `append` and reports the full successful span. Ext4
+resolves append under the provider gate and returns the actual start and
+accepted byte count. On durable mounts a counted write keeps the
+completed prefix if a later allocation fails. Write-back records the
+prefix after each cache page and write-through after each filesystem
+block, including a partial first page or block.
+The exported mount options and filesystem layout change. Apply the
 worktree's single module ABI bump at merge and rebuild the paired
 ObfuscationOS SDK consumers. The OS virtio-blk module and root mount
 still need to provide and select the companion. The kernel RAM model

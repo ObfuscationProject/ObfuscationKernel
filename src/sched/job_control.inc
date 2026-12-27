@@ -62,11 +62,15 @@ bool SchedulerState::continue_process(ProcessId pid)
     wake_job_waiters(*process);
     // Terminal calls blocked across the stop re-run their job-control check
     // (Linux restarts them after the stop interrupted the wait).
-    for (auto &thread : process->thread_records())
-        if (thread.state == ProcessState::blocked &&
-            (thread.wait_reason == ThreadWaitReason::console_read || thread.wait_reason == ThreadWaitReason::pty_read ||
-             thread.wait_reason == ThreadWaitReason::pty_write || thread.wait_reason == ThreadWaitReason::job_control))
-            static_cast<void>(complete_wait(thread.wait_registration.ticket(), WaitCompletion::ready));
+    for (auto& thread : process->thread_records())
+    {
+        const auto wait = wait_snapshot(*process, thread);
+        if (wait.reason == ThreadWaitReason::console_read || wait.reason == ThreadWaitReason::pty_read
+            || wait.reason == ThreadWaitReason::pty_write || wait.reason == ThreadWaitReason::job_control)
+        {
+            static_cast<void>(complete_wait(wait.ticket, WaitCompletion::ready));
+        }
+    }
     return true;
 }
 void SchedulerState::consume_job_report(ProcessId pid, bool stop)

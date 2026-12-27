@@ -450,10 +450,13 @@ handler runs under it after the continue.
   the continue (Linux `wants_signal`); a stopped native process applies its
   recorded terminating default after the continue. A process already
   condemned by a fatal signal no longer stops.
-- A stop applies when the signal is generated, if it is deliverable then: some
-  thread does not block it and no signal that thread would dequeue first is
-  pending. Otherwise it is queued and applies when delivery or the settle pass
-  reaches it.
+- A stop is decided at generation if some thread can take the signal
+  and has no earlier signal to dequeue. Otherwise it is queued until
+  delivery or the settle pass reaches it. For
+  [split file calls](scheduler.md#file-syscall-continuations),
+  the decision closes admission first. The stop overlay and parent report
+  wait until the last owner settles its prefix and drops both claims.
+  SIGCONT cancels an outstanding stop decision.
 - A terminating default sent to a running Linux process none of whose
   unblocking threads can take a signal now terminates it (Linux
   `complete_signal` fatal shortcut) before any of its threads runs again,
@@ -598,14 +601,17 @@ TIOCNOTTY from another member only detaches that member.
 
 - kill, tkill and tgkill accept every signal number. Init (pid 1) is
   protected as in §9.3 for every sender, timers and SIGPIPE included.
+- A thread waiting for a file claim, a checkpoint or a sibling's file
+  request during exec accepts both process and directed signals. Caught
+  signals stay queued until the syscall completes. The wait stays armed.
 - A caught signal sent by a user to a running Linux process whose unblocked
-  threads are all in waits that cannot be interrupted returns EOPNOTSUPP and
-  has no effect. SIGCONT and the stop signals are the exception: their
-  discards and the continue happen at generation, so they are queued and the
-  call returns 0. The kernel's own signals in that case are retried (owed)
-  until such a wait completes and are not shown by `rt_sigpending`; owed
-  signals survive an exec in the same personality and are dropped by an exec
-  into the other one.
+  threads are all in waits that allow neither interruption nor deferred
+  delivery returns EOPNOTSUPP and has no effect. SIGCONT and stop signals
+  are exceptions. They discard opposing signals at generation and SIGCONT
+  continues the process. The signals queue and the call returns 0.
+  For waits that reject a user signal, the kernel retries its own signals
+  until the wait completes. These owed signals stay out of `rt_sigpending`
+  and survive exec only within the same personality.
 - `kill(-1)` returns EOPNOTSUPP.
 - Since S7 a Linux console read and PTY read or write blocked in its syscall
   is an interruptible wait (§9.9): a caught signal is accepted (0) and a
@@ -724,8 +730,8 @@ from 80, and the paired OS consumer declares 81 and refuses 80 and 82.
 
 | # | Deviation | Status |
 |---|---|---|
-| 1 | A stop applies at generation when deliverable. While stopped, `sigtimedwait`, `epoll_wait` and similar calls keep waiting instead of returning EINTR on continue. | landed (S2, S3) |
-| 2 | Kernel signals to threads in waits that cannot be interrupted are retried (owed) and not visible in `sigpending`; an exec into the other personality drops them. A user's caught signal other than SIGCONT and the stops gets EOPNOTSUPP in that case. | landed (S3) |
+| 1 | A deliverable stop is decided at generation. File owners settle before the report. While stopped, `sigtimedwait`, `epoll_wait` and similar calls keep waiting instead of returning EINTR on continue. | landed (S2, S3) |
+| 2 | Kernel signals to threads in waits that allow neither interruption nor deferred delivery are retried (owed) and stay out of `sigpending`. An exec into the other personality drops them. A user's caught signal other than SIGCONT and the stops gets EOPNOTSUPP in that case. | landed (S3) |
 | 3 | Native personality: SIG_DFL/SIG_IGN only, no masks, SIGCHLD SIG_IGN refused (an inherited one reverts at exec), tgkill to native refused. A native child sends no SIGCHLD. A native recipient records the first terminating default at generation instead of queueing it. | landed (S3) |
 | 4 | No ptrace stops, no `kill(-1)`, no core bit. `waitid` is RV32-only. | landed (S3) |
 | 5 | No devpts filesystem: no mount options, no `newinstance`, no `/dev/pts/ptmx`. `st_dev(/dev/pts/N) == st_dev(/dev)`. The gid policy is the opener's egid. | landed (S6) |
@@ -748,7 +754,7 @@ from 80, and the paired OS consumer declares 81 and refuses 80 and 82.
 | 22 | (withdrawn) A session leader that holds the master's last descriptor gives its foreground group SIGHUP alone at exit, as Linux does: `do_exit` runs `disassociate_ctty(1)` before `exit_task_work` runs the deferred master `__fput`, so the later `pty_close` hangup finds no session. | not a deviation (S8) |
 | 23 | A zero-length read or write of a PTY slave returns 0 before the job-control check; Linux `n_tty_read` runs the check for a zero count too. | landed (S8) |
 | 24 | The boot stdio console descriptors are job-controlled like `/dev/tty`. Linux opens init's stdio from `/dev/console`, whose reads and writes skip the check (`redirected_tty_write`); here the console is the only terminal and the boot stdio are the console itself, so a shell on them has job control. Descriptors opened from `/dev/console` skip it as on Linux. | landed (S8) |
-| 25 | With secondary CPUs online, a stop is reported to the parent (WUNTRACED, SIGCHLD) when it is generated, while a thread of the process on another CPU may still run user code until the kick IPI lands and finish a syscall it already trapped (an admitted ext4 section included). The window is bounded by one syscall: a blocking call parks in an armed wait. Linux `do_signal_stop` notifies the parent only when the last thread joins the group stop, so a WUNTRACED report there means no thread still runs. | landed (merge with feat/smp-bringup) |
+| 25 | With secondary CPUs online, the stop becomes visible to the parent through WUNTRACED and SIGCHLD when the overlay takes effect, after file claims are released. A thread on another CPU may still run user code until the kick IPI lands and finish one already trapped syscall. A blocking call parks in an armed wait. Linux `do_signal_stop` notifies the parent only when the last thread joins the group stop, so a WUNTRACED report there means no thread still runs. | landed (merge with feat/smp-bringup) |
 
 ## Tests
 

@@ -292,6 +292,7 @@ public:
     Result<FileBuffer> read(usize offset, usize count) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
+    Result<usize> write_some(usize& offset, std::span<const std::byte> data, bool at_end) override;
     Status truncate(usize size) override;
     Status sync() override;
     // OK_SYS_SYNC_PERSISTENT: only a writable durable volume admits it. The
@@ -345,7 +346,7 @@ private:
     };
     Result<Metadata> query_metadata_active() const;
     Result<FileBuffer> read_active(usize offset, usize count) const;
-    Status write_active(usize offset, std::span<const std::byte> data);
+    Status write_active(usize offset, std::span<const std::byte> data, usize* accepted = nullptr);
     Status truncate_active(usize size);
     Result<Node*> lookup_active(std::string_view child, bool retained, bool exposed);
     Result<Node*> create_active(std::string_view name, const InitialNodeAttributes& attributes, bool retained);
@@ -597,7 +598,14 @@ private:
     Status cache_bind(memory::MemoryManager* memory, u32 pages);
     Result<memory::PhysicalFrame> cache_page(Ext4Node& node, u32 ino, const Inode& inode, u64 index, bool fill);
     Status cache_read(Ext4Node& node, u32 ino, const Inode& inode, usize offset, std::span<std::byte> out);
-    Status cache_write(Ext4Node& node, u32 ino, Inode& inode, usize offset, std::span<const std::byte> in);
+    Status cache_write(
+        Ext4Node& node,
+        u32 ino,
+        Inode& inode,
+        usize offset,
+        std::span<const std::byte> in,
+        usize* accepted
+    );
     // fresh_only: write just the blocks allocated by the running batch and
     // keep the pages dirty (before a commit); otherwise write and clean all.
     Status cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, bool fresh_only = false);

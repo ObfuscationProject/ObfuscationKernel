@@ -336,9 +336,29 @@ public:
     Status set_credentials(user::Credentials credentials);
     Result<Fd> open(std::string_view path, u32 flags, u32 mode = 0644);
     Result<Fd> openat(Fd dirfd, std::string_view path, u32 flags, u32 mode = 0644);
+
     // Admission policy is checked before truncation/publication. Native opens
     // have no extra size bound; a selected Linux ABI may impose MAX_NON_LFS.
-    Result<Fd> openat_limited(Fd dirfd, std::string_view path, u32 flags, u32 mode, u64 max_regular_size);
+    // An unpublished open keeps its slot and description. Path truncate
+    // needs only a node reference, even at the descriptor limit.
+    struct Truncation
+    {
+        sched::SchedulerState::DescriptorSlot slot{};
+        u16 description{sched::invalid_description};
+        fs::Node* node{};
+        u32 flags{};
+        u64 maximum{};
+    };
+
+    Result<Fd> openat_limited(
+        Fd dirfd,
+        std::string_view path,
+        u32 flags,
+        u32 mode,
+        u64 max_regular_size,
+        Truncation* pending = nullptr
+    );
+    Result<Fd> finish_truncate(Truncation& pending, usize size);
     Result<std::array<Fd, 2>> pipe(u32 flags = 0);
     Result<std::array<Fd, 2>> unix_socketpair(u32 flags = 0);
     Result<Fd> unix_socket(u32 flags = 0);
@@ -411,7 +431,7 @@ public:
     Status fsync(Fd fd);
     Status sync_persistent(Fd fd);
     Status ftruncate(Fd fd, usize size);
-    Status truncate(std::string_view path, usize size);
+    Status truncate(std::string_view path, usize size, Truncation* pending = nullptr);
     Result<usize> pread(Fd fd, std::span<std::byte> out, usize offset);
     Result<usize> pwrite(Fd fd, std::span<const std::byte> in, usize offset);
     template <PositionedWritePolicy Policy>
