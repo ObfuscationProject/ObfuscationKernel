@@ -1,15 +1,18 @@
 #pragma once
 #include "ok/core/types.hpp"
+
 #include <string_view>
+
 namespace ok::user
 {
-inline constexpr std::string_view native_job_control_profile = "bootcpu-overlay-stop-cont-wuntraced-wcontinued-pgrp-wait-nocldstop-owed-kernel-v1";
+inline constexpr std::string_view native_job_control_profile =
+    "bootcpu-overlay-stop-cont-wuntraced-wcontinued-pgrp-wait-nocldstop-owed-kernel-v1";
 inline constexpr u32 native_job_control_version = 1;
 inline constexpr u32 native_job_control_module_abi = 100;
 inline constexpr u32 native_job_control_serialized_boot_cpu = 1;
-inline constexpr u32 native_job_control_process_capacity = 64;
+inline constexpr u32 native_job_control_process_capacity = 1024;
 inline constexpr u32 native_job_control_signal_max = 64;
-inline constexpr u32 native_job_control_owed_kernel_records = 64;
+inline constexpr u32 native_job_control_owed_kernel_records = 1024;
 inline constexpr u32 native_job_control_sigaction_bytes = 24;
 inline constexpr u32 native_job_control_cld_stopped = 5;
 inline constexpr u32 native_job_control_cld_continued = 6;

@@ -2471,6 +2471,8 @@ Status SchedulerState::allocate_block(ProcessSlot& slot, ProcessId pid, std::str
         return Status::no_memory("process storage exhausted");
     }
     slot.pcb = ::new (reinterpret_cast<void*>(base)) ProcessControlBlock(pid, name);
+    slot.pcb->charges_ = &process_charges_;
+    process_charges_.acquire(slot.pcb->credentials().uid);
     slot.storage = this;
     slot.retire = [](void* owner, u16 index, ProcessControlBlock* block)
     { static_cast<SchedulerState*>(owner)->release_block(index, block); };
@@ -2498,6 +2500,7 @@ void SchedulerState::release_block(u16 index, ProcessControlBlock* block)
             --field_count_;
         }
     }
+    process_charges_.release(block->credentials().uid);
     block->~ProcessControlBlock();
 #if __STDC_HOSTED__ && !defined(OK_KERNEL_FREESTANDING)
     if (!frame_backed_)
@@ -2844,6 +2847,10 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     }
     // Fork capacity is a retryable process-resource limit (EAGAIN), not an
     // arithmetic overflow. Check before retaining cwd or descriptor ownership.
+    if (!process_charges_.admits(source->credentials().uid))
+    {
+        return Status::would_block("real UID process limit reached");
+    }
     if (source->children().full() || directory_.full())
     {
         return Status::would_block("fork process or child table capacity exceeded");

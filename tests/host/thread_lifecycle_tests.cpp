@@ -585,8 +585,126 @@ void exited_slot_iteration()
     CHECK(f.scheduler.process_count() == 1 && f.scheduler.find(pid) == process);
 }
 
+void uid_admission()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto a = f.process(), b = f.process();
+    s.set_uid_process_limit(2);
+    CHECK(s.set_credentials(a, {.uid = 1000, .euid = 1000}));
+    CHECK(s.set_credentials(b, {.uid = 2024, .euid = 1000}));
+    auto pending = s.fork_process(a, false);
+    CHECK(pending && !s.fork_process(a));
+    CHECK(s.discard_fork(a, pending.value()));
+    auto first = s.fork_process(a);
+    CHECK(first && s.fork_process(a).status().code() == StatusCode::would_block);
+    auto other = s.fork_process(b);
+    CHECK(other && !s.fork_process(b));
+    auto pin = s.pin(first.value());
+    CHECK(pin && s.exit_process(first.value(), 0) && s.reap_process(first.value()));
+    CHECK(!s.fork_process(a));
+    pin.release();
+    CHECK(s.fork_process(a));
+    CHECK(s.set_credentials(other.value(), {.uid = 0, .euid = 0}) && s.fork_process(b));
+}
+
+void full_table_reuse()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    static bool refuse{};
+    s.set_process_fields([](uptr, usize) -> Status { return refuse ? Status::no_memory("model refusal") : Status{}; });
+
+    struct Reference
+    {
+        ProcessId pid{};
+        ThreadId tid{};
+    };
+
+    std::array<Reference, max_processes> model{};
+    auto insert = [&](usize i)
+    {
+        auto& expected = model[i];
+        expected.pid = f.process();
+        expected.tid = f.peer(expected.pid);
+        CHECK(s.slot_of(expected.pid) == i);
+    };
+    for (usize i = 0; i < model.size(); ++i)
+    {
+        insert(i);
+        if (i == 64 || i == 254 || i == 255 || i == 1023)
+        {
+            CHECK(s.process_count() == i + 1);
+        }
+    }
+    u32 seed = 7167;
+    for (usize turn = 0; turn < 2048; ++turn)
+    {
+        seed = seed * 1664525 + 1013904223;
+        const auto index = (seed >> 12) % model.size();
+        const auto old = model[index];
+        auto pin = s.pin(old.pid);
+        auto* peer = s.find_thread_by_tid(old.tid);
+        CHECK(peer && pin && peer->owner == old.pid);
+        const auto handle = SchedulerState::handle_of(*pin.get(), *peer);
+        CHECK(s.exit_process(old.pid, 0) && s.reap_process(old.pid));
+        CHECK(!s.thread_at(handle) && !s.find(old.pid) && !s.find_thread_by_tid(old.tid));
+        CHECK(!s.create_process("pinned", f.context));
+        pin.release();
+        CHECK(!s.slot_of(old.pid));
+        if (seed & 8)
+        {
+            refuse = true;
+            CHECK(s.create_process("refused", f.context).status().code() == StatusCode::no_memory);
+            refuse = false;
+        }
+        insert(index);
+        CHECK(!s.thread_at(handle) && !s.find_record(old.tid));
+        if (!(turn % 31))
+        {
+            usize n = 0;
+            for (auto& process : s.processes())
+            {
+                CHECK(n < model.size() && process.pid() == model[n].pid && process.live_count() == 2);
+                CHECK(s.find_thread_by_tid(model[n].tid) == &process.thread_slot(1));
+                ++n;
+            }
+            CHECK(n == model.size());
+        }
+    }
+}
+
+void full_adoption()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    const arch::CpuContext user{.mode = arch::PrivilegeMode::user};
+    auto init = s.create_init_process(user);
+    auto parent = s.create_user_process("parent", user);
+    CHECK(init && parent && s.set_runnable(init.value()) && s.set_runnable(parent.value()));
+    std::array<ProcessId, max_processes - 2> children{};
+    for (auto& child : children)
+    {
+        auto born = s.fork_process(parent.value());
+        CHECK(born);
+        child = born.value();
+    }
+    CHECK(!s.fork_process(parent.value()) && s.exit_process(parent.value(), 0));
+    auto* adopter = s.find(init.value());
+    CHECK(adopter && adopter->children().size() == children.size());
+    usize n = 0;
+    for (auto pid : adopter->children())
+    {
+        CHECK(pid == children[n++] && s.find(pid)->parent_pid() == init.value());
+    }
+    CHECK(s.reap_process(parent.value()) && s.fork_process(init.value()));
+}
+
 int main()
 {
+    uid_admission();
+    full_table_reuse();
+    full_adoption();
     charged_process_lifetime();
     identities_and_reuse();
     peer_lifetime_and_group_boundary();

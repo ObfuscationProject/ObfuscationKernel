@@ -20,7 +20,7 @@
 namespace ok::sched
 {
 
-inline constexpr usize max_processes = 64;
+inline constexpr usize max_processes = 1024;
 inline constexpr usize max_threads_per_process = 8;
 inline constexpr usize max_thread_slots = max_processes * max_threads_per_process;
 inline constexpr u16 invalid_process_slot = 0xffff;

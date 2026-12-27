@@ -1,5 +1,5 @@
 // Deadlines (smp-scaling WP4b, spec 4.6): the indexed min-heap against a
-// reference model, its full 576-key capacity, and the scheduler's use of it
+// reference model, its full 9,216-key capacity, and the scheduler's use of it
 // on the real spin locks (OK_HOSTED_LOCK_MODEL, OK_LOCK_DEBUG): one deadline
 // per wait, removal on completion, the timeout, retry and probe actions,
 // process keys, batched expiry and expiry racing completion on host threads.
@@ -138,7 +138,7 @@ void heap_against_model()
     std::printf("heap_model operations=200000 pops=%zu moves=%zu\n", pops, moves);
 }
 
-// Every key at once: 512 thread keys and 64 process keys fit; a set of a
+// Every key at once: 8,192 thread keys and 1,024 process keys fit; a set of a
 // present key moves it and never grows the heap; out-of-range keys are refused.
 void heap_capacity()
 {

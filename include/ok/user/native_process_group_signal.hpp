@@ -77,7 +77,7 @@ template <u32 MaximumSignal, typename Deliver>
         }
     } release{held ? nullptr : &scheduler.task_table_lock()};
 
-    std::array<u32, sched::max_processes> targets{};
+    std::array<u32, sched::max_processes> targets;
     usize count = 0;
     for (const auto& process : scheduler.processes())
     {

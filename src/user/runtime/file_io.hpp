@@ -89,7 +89,7 @@ inline constinit ThreadTable<Request> requests{};
 using Lock = smp::FineLock<smp::LockRank{47}>;
 inline constinit Lock lock{};
 inline constinit Request* owners{};
-inline constinit std::array<std::atomic<u32>, sched::max_thread_slots> active{};
+inline constinit ThreadTable<std::atomic<u32>> active{};
 inline constinit std::array<std::atomic<u32>, sched::max_processes> stops{};
 
 // Only a quiescer changes admission. Existing owners and contenders can drain.

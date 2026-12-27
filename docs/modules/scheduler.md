@@ -98,7 +98,7 @@ Only the anchors in `include/ok/sched/task_table.hpp` are permanent.
 A PCB and its eight TCBs stay at one address from preparation through last
 unpin. Their address can change when a slot is reused.
 
-- 64 `ProcessSlot` anchors hold the task lock, identity, lifecycle, pins,
+- 1,024 `ProcessSlot` anchors hold the task lock, identity, lifecycle, pins,
   group transition state and placement and affinity mirrors. A next-fit
   bitmap reserves an embryo before allocation. The PCB and the process's
   private runtime fields occupy a charged direct-map run. Failed preparation
@@ -517,6 +517,26 @@ per lock hold. All due process keys fit in one service pass before timer
 rearm, including when more than 256 timers remain continuously due. The
 signal gate serializes process timer reviews, indexed by nonempty words.
 
+## Admission
+
+The logical limit is 1,024 processes with eight TCBs each, or 8,192 thread
+slots. There are 9,216 possible deadline keys. PID and TID allocation still
+uses the existing monotonic namespace. Slot reuse requires a new identity.
+
+A kernel caller can set a lower limit for forks by nonzero real UID with
+`set_uid_process_limit`. The default equals the process ceiling. Hidden
+forks, zombies and pinned reaps count until discard or final release. A
+real UID change moves the charge. A refused fork reports `would_block`.
+Administrative creation and UID changes can cross the configured limit.
+These charges are independent of descriptor and mapping limits.
+
+Poll and futex pools each admit up to 1,024 waiters, subject to available
+pages. The bounded wait hash still sends excess links to timed retry.
+The hosted `test_native_wait_ownership.py --storage` model supplies 64 MiB
+of frame storage and exercises admission, refusal, cleanup and reuse.
+Firmware reservations and other consumers reduce the space available
+on a guest.
+
 ## Native entry storage
 
 The native runtime acquires a charged supervisor run per lease. It contains
@@ -525,6 +545,10 @@ fields. A separate page charge covers stable registry records and wait
 publication words in batches. Those pages remain at the high-water mark
 because retired views and lock-free scans can still name them. Inactive
 release clears and returns the owner run. A damaged lease stays quarantined.
+The backing byte count covers leased runs and retained registry pages.
+Sparse owner iteration skips empty groups of 32 slots. Wait scans visit
+only leased records, even after a larger workload drains. Thread exit and
+exec cancel waits before returning their leases.
 
 The registry accepts up to 8,192 leases, subject to available contiguous
 frames. The run allocator leaves 32 frames for kernel progress. Stack

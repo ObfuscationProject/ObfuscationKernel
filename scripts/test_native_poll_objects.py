@@ -51,7 +51,7 @@ def main():
   for arch in arches:
    run([xmake,'build','-P',source,'-j2','-v','poll-objects-'+arch],arch+'-build')
    binary=source/'bin'/('poll-objects-'+arch);output=run([binary],arch+'-run')
-   expected='PASS hosted actual-runtime poll objects: registrations=64 overflow=ENOMEM resumed=1 destructions=65 user_mapping_object_refused=1'
+   expected='PASS hosted actual-runtime poll objects: registrations=64 pool_capacity=1024 overflow=ENOMEM resumed=1 destructions=1025 user_mapping_object_refused=1'
    if expected not in output or 'guest=0 hardware_isolation=0 smp=0' not in output:raise ValueError('missing exact runtime pressure success marker')
    record['rows'].append(dict(architecture=arch,status='passed',binary_sha256=sha(binary),output=output.strip()));save();print('PASS',arch,'hosted actual-runtime object pressure',flush=True)
   for name,digest in record['source_sha256'].items():

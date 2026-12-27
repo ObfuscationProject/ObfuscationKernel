@@ -25,6 +25,7 @@ memory::TaskRuns stack_runs;
 void process_columns(auto visit)
 {
     visit(file_io::requests.rows);
+    visit(file_io::active.rows);
     visit(lock_waits.rows);
 #ifdef OK_PRIVATE_POLL_MASK
     visit(private_signal_actions);
@@ -157,9 +158,12 @@ using Candidate = sched::ThreadRef;
 usize file_request_count()
 {
     usize count{};
-    for (const auto& published : file_io::active)
+    for (const auto& row : file_io::active.rows)
     {
-        count += published.load(std::memory_order_acquire);
+        for (const auto& published : row)
+        {
+            count += published.load(std::memory_order_acquire);
+        }
     }
     return count;
 }
@@ -995,19 +999,6 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                     }
                 }
             }
-            if (auto status = retire_native_thread(*thread); !status)
-            {
-                runtime_failure = status;
-                started = false;
-                complete = false;
-                return error(status);
-            }
-            if (!runtime_failure)
-            {
-                started = false;
-                complete = false;
-                return error(runtime_failure);
-            }
             for (const auto& entry : poll_waits)
             {
                 if (entry.pid == pid && entry.tid == calling_tid)
@@ -1024,6 +1015,19 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 {
                     cancel_child_wait(kernel, entry.object);
                 }
+            }
+            if (auto status = retire_native_thread(*thread); !status)
+            {
+                runtime_failure = status;
+                started = false;
+                complete = false;
+                return error(status);
+            }
+            if (!runtime_failure)
+            {
+                started = false;
+                complete = false;
+                return error(runtime_failure);
             }
             const auto live = process->live_count();
             static_cast<void>(retire_robust(kernel, *process, thread->tls, thread->tid));
@@ -2204,7 +2208,7 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         // Expire thread tickets even while another CPU holds the BKL.
         // Zero stays due even for a timer service with an earlier clock sample.
         const SignalHold signals;
-        std::array<u16, sched::max_processes> processes{};
+        std::array<u16, sched::max_processes> processes;
         const auto due = scheduler.expire_deadlines(now, processes);
         for (usize i = 0; i < due; ++i)
         {
@@ -2305,7 +2309,7 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     // Due deadlines (spec 4.6): thread keys time out, retry or probe their
     // wait here; due process keys run their timers below. Poll timeouts,
     // sleeps and PTY VTIME timers are thread keys, so no step scans them.
-    std::array<u16, sched::max_processes> due_timers{};
+    std::array<u16, sched::max_processes> due_timers;
     usize due_timer_count = 0;
     // Publish seat readiness at the expiry sample before completing polls.
     const auto expiry =

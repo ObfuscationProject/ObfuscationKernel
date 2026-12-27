@@ -54,9 +54,10 @@ another process's memory.
 
 ## Nodes and ended processes
 
-PIDs are not reused, so a node is bound to a PID. The provider keeps 80
-process nodes (the process table holds 64); one whose process ended is given
-away only when no descriptor holds it. A held descriptor then reads ESRCH,
+The scheduler admits up to 1,024 processes. Directory cookies page through
+their PIDs independently of the 80 cached process nodes. A lookup can
+reuse an unreferenced node. A descriptor keeps its original PID even
+after that process ends. A held descriptor then reads ESRCH,
 and its `fstat` is ENOENT; it never shows another process. Scalar and
 vectored reads pin the description and check the node even when a sibling
 is retiring. They run under the kernel lock (`concurrent_io()` is false).

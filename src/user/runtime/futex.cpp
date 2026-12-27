@@ -55,7 +55,7 @@ SyscallOrigins::FutexBinding futex_origin_binding(memory::ObjectHandle object, c
 }
 
 constinit FutexObjects futex_objects{page_pool, sched::max_processes};
-constinit memory::LeaseTable<FutexWaitIndex> futex_waits{};
+constinit FutexIndexTable futex_waits{};
 constinit FutexBucketTable futex_buckets{};
 
 // A digest of exactly the fields same_futex_key compares.
@@ -929,7 +929,7 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
     const auto from = futex_bucket_of(source.value()), to = futex_bucket_of(destination.value());
     const bool same_key = same_futex_key(source.value(), destination.value());
     // Keep replacements in queue order. A deadline can win after preflight.
-    std::array<FutexWait*, sched::max_processes> chosen{};
+    std::array<FutexWait*, sched::max_processes> chosen;
     usize candidates = 0, woken = 0, moved = 0;
     u32 kicks = 0;
     {

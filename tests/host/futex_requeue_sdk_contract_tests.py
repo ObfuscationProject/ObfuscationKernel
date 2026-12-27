@@ -97,7 +97,7 @@ class FutexRequeueSdkContract(unittest.TestCase):
                 ('native_futex_cmp_requeue_linux_operation = 4', 'native_futex_cmp_requeue_linux_operation = 5'),
                 ('native_futex_requeue_private_flag = 128', 'native_futex_requeue_private_flag = 129'),
                 ('native_futex_requeue_key_domains = 2', 'native_futex_requeue_key_domains = 3'),
-                ('native_futex_requeue_waiter_capacity = 64', 'native_futex_requeue_waiter_capacity = 65'),
+                ('native_futex_requeue_waiter_capacity = 1024', 'native_futex_requeue_waiter_capacity = 64'),
                 ('native_futex_requeue_sequence_bits = 64', 'native_futex_requeue_sequence_bits = 65'),
                 ('native_futex_requeue_original_continuation_preserved = 1', 'native_futex_requeue_original_continuation_preserved = 2'),
                 ('native_futex_requeue_same_key_sequence_preserved = 1', 'native_futex_requeue_same_key_sequence_preserved = 2'),

@@ -16,6 +16,9 @@ before reaping. Reaping a process that still owns native pages returns `busy`.
 The scheduler allocates one process block before publishing the PID.
 The kernel binds native signal actions, owed signals, timers, file requests
 and record lock waits to this run. The last pin returns it after reap.
+During nonleader exec the caller's pending signals move to the retained
+leader before release of the old lease. Child lineage is rebound after
+installation, once a replacement leader can receive notifications.
 The rescue task manager samples CPU use for up to 64 processes per view.
 Standalone hosted fixtures can supply their own flat runtime tables.
 

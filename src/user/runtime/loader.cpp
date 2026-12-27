@@ -2194,6 +2194,7 @@ i64 exec_image(
 #endif
             retirement.consume(kernel, *process);
             static_cast<void>(kernel.scheduler().close_on_exec_descriptors(process->resources()));
+            cancel_poll(kernel, pid);
             return status;
         }
     );
@@ -2219,7 +2220,6 @@ i64 exec_image(
         complete = false;
         return 0;
     }
-    cancel_poll(kernel, pid);
     if (!runtime_failure)
     {
         static_cast<void>(image.value().retain_for_diagnosis());

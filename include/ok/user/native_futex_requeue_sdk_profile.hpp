@@ -11,15 +11,18 @@
 // queues, Linux bucket priority, PI, realtime scheduling, file-backed keys or
 // cross-process CLONE_VM.
 #include <ok/core/module.hpp>
-#include <ok/user/native_futex.hpp>
 #include <ok/sched/scheduler.hpp>
+#include <ok/user/native_futex.hpp>
+
 #include <string_view>
 #include <type_traits>
 
 namespace ok::user::native
 {
-inline constexpr std::string_view native_futex_requeue_profile = "kernel-lock-atomic-compare-nonpi-read-keys-signed-counts-exact-origin-ticket-sequence-owned-transfer-v2";
-inline constexpr std::string_view linux_futex_requeue_profile = "kernel-lock-atomic-compare-nonpi-read-keys-signed-counts-exact-origin-ticket-sequence-owned-transfer-v2";
+inline constexpr std::string_view native_futex_requeue_profile =
+    "kernel-lock-atomic-compare-nonpi-read-keys-signed-counts-exact-origin-ticket-sequence-owned-transfer-v2";
+inline constexpr std::string_view linux_futex_requeue_profile =
+    "kernel-lock-atomic-compare-nonpi-read-keys-signed-counts-exact-origin-ticket-sequence-owned-transfer-v2";
 inline constexpr u32 native_futex_requeue_module_abi = 100;
 inline constexpr usize native_futex_requeue_word_bits = 32;
 inline constexpr usize native_futex_requeue_operation_count = 2;
@@ -27,7 +30,7 @@ inline constexpr usize native_futex_requeue_linux_operation = 3;
 inline constexpr usize native_futex_cmp_requeue_linux_operation = 4;
 inline constexpr usize native_futex_requeue_private_flag = 128;
 inline constexpr usize native_futex_requeue_key_domains = 2;
-inline constexpr usize native_futex_requeue_waiter_capacity = 64;
+inline constexpr usize native_futex_requeue_waiter_capacity = 1024;
 inline constexpr usize native_futex_requeue_sequence_bits = 64;
 inline constexpr u32 native_futex_requeue_original_continuation_preserved = 1;
 inline constexpr u32 native_futex_requeue_same_key_sequence_preserved = 1;
@@ -53,11 +56,9 @@ static_assert(std::is_same_v<decltype(FutexRequeueRequest::wake_limit), u32>);
 static_assert(std::is_same_v<decltype(FutexRequeueRequest::requeue_limit), u32>);
 static_assert(std::is_same_v<decltype(FutexRequeueRequest::expected), u32>);
 static_assert(std::is_same_v<decltype(FutexRequeueRequest::compare), bool>);
-static_assert(std::is_same_v<decltype(&futex_requeue),
-                           i64 (*)(Kernel &, sched::ProcessId, const FutexRequeueRequest &)>);
+static_assert(std::is_same_v<decltype(&futex_requeue), i64 (*)(Kernel&, sched::ProcessId, const FutexRequeueRequest&)>);
 static_assert(std::is_standard_layout_v<FutexRequeueRequest>);
 static_assert(std::is_trivially_copyable_v<FutexRequeueRequest>);
 static_assert(static_cast<u8>(FutexKeyDomain::private_address_space) == 0);
-static_assert(static_cast<u8>(FutexKeyDomain::anonymous_shared_operation) + 1 ==
-              native_futex_requeue_key_domains);
+static_assert(static_cast<u8>(FutexKeyDomain::anonymous_shared_operation) + 1 == native_futex_requeue_key_domains);
 } // namespace ok::user::native

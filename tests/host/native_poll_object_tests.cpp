@@ -410,7 +410,8 @@ ObjectHandle wait(Kernel& kernel, const Owner& owner, usize thread_index)
 void pressure_and_cleanup(Kernel& kernel)
 {
     constexpr usize owner_count = 8;
-    static_assert(owner_count * sched::max_threads_per_process == sched::max_processes);
+    constexpr usize live = owner_count * sched::max_threads_per_process;
+    static_assert(live < sched::max_processes);
     static_assert(native::PollObjects::capacity >= sched::max_processes);
     std::array<uptr, native::hosted_page_count> users{};
     const auto quota = native::page_pool.user_capacity_count();
@@ -427,7 +428,14 @@ void pressure_and_cleanup(Kernel& kernel)
     const auto baseline = native::poll_objects.accounting();
     CHECK(baseline.live_objects == 0 && baseline.backing_pages == 0);
     std::array<Owner, owner_count + 1> owners{};
-    std::array<ObjectHandle, sched::max_processes> handles{};
+    std::array<ObjectHandle, live> handles{};
+    std::array<ObjectHandle, sched::max_processes - live> held{};
+    for (auto& object : held)
+    {
+        auto reservation = native::poll_objects.create();
+        CHECK(reservation);
+        object = reservation.value();
+    }
     usize count = 0;
     for (usize i = 0; i < owner_count; ++i)
     {
@@ -438,7 +446,7 @@ void pressure_and_cleanup(Kernel& kernel)
         }
         CHECK(kernel.scheduler().open_description(owners[i].read_description)->references == 9);
     }
-    CHECK(count == 64 && native::poll_objects.accounting().live_objects == 64);
+    CHECK(count == live && native::poll_objects.accounting().live_objects == held.size() + 64);
     CHECK(native::wait_scan(native::poll_objects, native::poll_waits).size() == native::poll_waits.size());
     CHECK(native::poll_objects.accounting().backing_pages == native::poll_object_pages);
     CHECK(
@@ -469,7 +477,7 @@ void pressure_and_cleanup(Kernel& kernel)
     CHECK(kernel.scheduler().open_description(overflow.read_description)->references == references);
     CHECK(mock::outputs == outputs && native::poll_objects.accounting().allocations == before.allocations);
     CHECK(
-        native::poll_objects.accounting().live_objects == 64
+        native::poll_objects.accounting().live_objects == held.size() + 64
         && native::page_pool.object_count() == native::poll_object_pages
     );
 
@@ -477,11 +485,11 @@ void pressure_and_cleanup(Kernel& kernel)
     native::cancel_poll(kernel, stale);
     CHECK(!native::poll_objects.resolve(stale) && !native::poll_objects.destroy(stale));
     CHECK(kernel.scheduler().open_description(owners[0].read_description)->references == 8);
-    CHECK(native::poll_objects.accounting().live_objects == 63);
+    CHECK(native::poll_objects.accounting().live_objects == held.size() + 63);
     auto resumed = wait(kernel, overflow, 0);
     CHECK(resumed.generation > stale.generation && !native::poll_objects.resolve(stale));
     CHECK(!native::poll_objects.destroy(stale));
-    CHECK(native::poll_objects.accounting().live_objects == 64);
+    CHECK(native::poll_objects.accounting().live_objects == held.size() + 64);
     CHECK(kernel.scheduler().open_description(overflow.read_description)->references == 2);
     CHECK(!native::page_pool.allocate());
 
@@ -489,13 +497,13 @@ void pressure_and_cleanup(Kernel& kernel)
     // while preserving waits owned by all other processes.
     native::cancel_poll(kernel, owners[0].pid);
     CHECK(kernel.scheduler().open_description(owners[0].read_description)->references == 1);
-    CHECK(native::poll_objects.accounting().live_objects == 57);
+    CHECK(native::poll_objects.accounting().live_objects == held.size() + 57);
     for (usize i = 0; i < 8; ++i)
     {
         CHECK(!native::poll_objects.resolve(handles[i]));
     }
     native::cancel_poll(kernel, owners[0].pid);
-    CHECK(native::poll_objects.accounting().live_objects == 57);
+    CHECK(native::poll_objects.accounting().live_objects == held.size() + 57);
 
     // Closing the last writer completes each of eight independent thread waits.
     const auto ready_outputs = mock::outputs;
@@ -516,7 +524,7 @@ void pressure_and_cleanup(Kernel& kernel)
         CHECK(native::step(kernel));
     }
     CHECK(mock::outputs == ready_outputs + 8);
-    CHECK(native::poll_objects.accounting().live_objects == 49);
+    CHECK(native::poll_objects.accounting().live_objects == held.size() + 49);
     CHECK(kernel.scheduler().open_description(owners[1].read_description)->references == 1);
     for (auto tid : owners[1].tids)
     {
@@ -530,7 +538,7 @@ void pressure_and_cleanup(Kernel& kernel)
     CHECK(native::step(kernel));
     CHECK(!kernel.scheduler().find(owners[2].pid));
     CHECK(!kernel.scheduler().open_description(owners[2].read_description));
-    CHECK(native::poll_objects.accounting().live_objects == 41);
+    CHECK(native::poll_objects.accounting().live_objects == held.size() + 41);
 
     // Exec cancels both surviving and removed TID records; no stale completion
     // copies a result into the replacement address space.
@@ -555,13 +563,18 @@ void pressure_and_cleanup(Kernel& kernel)
     {
         CHECK(!native::poll_object(owners[3].pid, tid).pool);
     }
-    CHECK(native::poll_objects.accounting().live_objects == 33);
+    CHECK(native::poll_objects.accounting().live_objects == held.size() + 33);
     CHECK(kernel.scheduler().open_description(owners[3].read_description)->references == 1);
 
     for (const auto& owner : owners)
     {
         native::release_process(kernel, owner.pid);
     }
+    for (auto handle : held)
+    {
+        CHECK(native::poll_objects.destroy(handle));
+    }
+    CHECK(native::poll_objects.trim_empty_pages());
     const auto stacks = native::entry_stacks.accounting();
     CHECK(!stacks.leased_slots && !stacks.active_slots && !stacks.quarantined_slots);
     CHECK(stacks.reservations == stacks.releases);
@@ -569,8 +582,8 @@ void pressure_and_cleanup(Kernel& kernel)
     CHECK(
         native::poll_objects.accounting().backing_pages == 0 && native::poll_objects.accounting().quarantined_pages == 0
     );
-    CHECK(native::poll_objects.accounting().allocations - baseline.allocations == 65);
-    CHECK(native::poll_objects.accounting().destructions - baseline.destructions == 65);
+    CHECK(native::poll_objects.accounting().allocations - baseline.allocations == sched::max_processes + 1);
+    CHECK(native::poll_objects.accounting().destructions - baseline.destructions == sched::max_processes + 1);
     CHECK(native::page_pool.object_count() == 0 && native::page_pool.user_count() == quota);
     CHECK(native::page_pool.free_count() == native::kernel_reserve_pages && !native::page_pool.allocate());
     CHECK(!native::poll_objects.resolve(resumed));
@@ -604,8 +617,8 @@ int main()
     provider_mapping_and_lifetime();
     pressure_and_cleanup(kernel);
     std::printf(
-        "PASS hosted actual-runtime poll objects: registrations=64 overflow=ENOMEM resumed=1 "
-        "destructions=65 user_mapping_object_refused=1 backing_pages=%zu guest=0 hardware_isolation=0 smp=0\n",
+        "PASS hosted actual-runtime poll objects: registrations=64 pool_capacity=1024 overflow=ENOMEM resumed=1 "
+        "destructions=1025 user_mapping_object_refused=1 backing_pages=%zu guest=0 hardware_isolation=0 smp=0\n",
         native::poll_object_pages
     );
 }

@@ -16,7 +16,7 @@ SOURCES = ('src/fs/procfs.cpp', 'src/sched/scheduler.cpp', 'src/sched/descriptio
            'src/posix/fd.cpp', 'src/posix/path.cpp', 'src/posix/process.cpp', 'src/fs/vfs.cpp',
            'src/driver/driver.cpp', 'src/smp/smp.cpp', 'src/arch/arch.cpp', 'src/arch/terminal_power.cpp',
            'src/syscall/linux.cpp', 'src/memory/memory.cpp', 'src/net/native_udp.cpp', 'src/arch/x86_64/ops.cpp')
-MARKER = r'^PROCFS_MODEL_PASS checks=\d+ refused_opens=6 listed=64 constinit=1 guest=0$'
+MARKER = r'^PROCFS_MODEL_PASS checks=\d+ refused_opens=6 listed=1024 constinit=1 guest=0$'
 
 
 def sha(path):

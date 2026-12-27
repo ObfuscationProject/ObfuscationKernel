@@ -14,7 +14,7 @@ namespace ok::arch::execution
 // Slots of a fixed table: one live space per process, one per quarantine
 // slot (a process's space plus one replacement candidate) and one per CPU.
 // The native runtime checks this sum against its own limits.
-inline constexpr usize fixed_space_slots = 64 + (64 + 1) + 16;
+inline constexpr usize fixed_space_slots = 1024 + (1024 + 1) + 16;
 
 // Address-space slots of one backend, kept in table storage. Generations come
 // from one sequence that outlives the storage. Handles check the slot and

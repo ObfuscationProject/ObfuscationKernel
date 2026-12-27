@@ -200,6 +200,17 @@ void ranges()
         ++visited;
     }
     check(visited == 1, "only one occupied slot");
+    const auto recycled = ids.back();
+    directory.release(1023);
+    check(directory.claim(17) == 17, "claim a different slot");
+    directory.install(17 * 8, 1);
+    directory.install(17 * 8 + 1, recycled);
+    check(
+        directory.lookup(recycled) == 17 * 8 + 1 && directory.lookup(1) == 17 * 8,
+        "reused names resolve to new owners"
+    );
+    directory.release(17);
+    check(!directory.lookup(recycled) && !directory.lookup(1), "release reused names");
 
     static std::array<Slot, max_processes> slots{};
     check(allocate(slots[3], 30) && allocate(slots[5], 50) && allocate(slots[9], 90), "three slots");
@@ -248,7 +259,7 @@ void ranges()
     }
     check(live.size() == 2 && live_sum == 25, "live slots skip exited, embryo and free");
     check(records.size() == 4 && record_sum == 50, "records hold live and exited slots");
-    static_assert(thread_index(63, 7) == 511 && max_thread_slots == 512);
+    static_assert(thread_index(1023, 7) == 8191 && max_thread_slots == 8192);
     constexpr ThreadHandle none{};
     static_assert(!none.valid() && ThreadHandle{5, 9}.valid() && !ThreadHandle{5, 0}.valid());
 }

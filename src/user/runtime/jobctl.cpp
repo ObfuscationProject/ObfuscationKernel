@@ -20,6 +20,7 @@ bool jobctl_stop_decided(const sched::ProcessControlBlock& process)
 
 #ifdef OK_PRIVATE_POLL_MASK
 ProcessTable<OwedKernelSignals> jobctl_owed{};
+constinit sched::TaskBits<sched::max_processes> owed_slots{};
 
 namespace
 {
@@ -157,16 +158,21 @@ bool jobctl_owe(const PrivateSignalActions& state, u32 signal)
             return false;
         }
         jobctl_owed[*index] = {state.pid, state.epoch, u32{1} << signal};
+        owed_slots.set(*index, true);
         return true;
     }
-    for (auto& entry : jobctl_owed)
+#if !defined(OK_KERNEL_FREESTANDING) && !defined(OK_HOSTED_OWNER_ROWS)
+    for (usize i = 0; i < jobctl_owed.size(); ++i)
     {
+        auto& entry = jobctl_owed[i];
         if (!entry.bits)
         {
+            owed_slots.set(i, true);
             entry = {state.pid, state.epoch, u32{1} << signal};
             return true;
         }
     }
+#endif
     return false;
 }
 
@@ -386,7 +392,7 @@ void jobctl_orphan_pass(
         return;
     }
     const auto group = exited->process_group_id(), session = exited->session_id();
-    std::array<u32, sched::max_process_children + 1> groups{};
+    std::array<u32, sched::max_process_children + 1> groups;
     usize count{};
     const auto consider = [&](sched::ProcessId candidate, sched::ProcessId ignored)
     {
@@ -902,7 +908,7 @@ KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId grou
     // The group is enumerated and signalled under the task table (spec 4.7).
     const TaskTableHold table{kernel.scheduler().task_table_lock(), true};
     // Snapshot PIDs only; each send may change the process table.
-    std::array<u32, sched::max_processes> targets{};
+    std::array<u32, sched::max_processes> targets;
     usize count = 0;
     for (const auto& process : kernel.scheduler().processes())
     {
@@ -937,16 +943,19 @@ KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId grou
 bool private_jobctl_service(Kernel& kernel)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
-    for (auto& entry : jobctl_owed)
+    for (auto index : owed_slots.indices())
     {
+        auto& entry = jobctl_owed[index];
         if (!entry.bits)
         {
+            owed_slots.set(index, false);
             continue;
         }
         auto* process = kernel.scheduler().find(entry.pid);
         const auto* state = private_signal_find(entry.pid);
         if (!process || jobctl_completed(*process) || !state || state->epoch != entry.epoch)
         {
+            owed_slots.set(index, false);
             entry = {};
             continue;
         }
@@ -971,6 +980,7 @@ bool private_jobctl_service(Kernel& kernel)
         }
         if (!entry.bits)
         {
+            owed_slots.set(index, false);
             entry = {};
         }
     }

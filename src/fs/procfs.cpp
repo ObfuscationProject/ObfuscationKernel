@@ -387,7 +387,7 @@ ProcFileSystem::Entry* ProcFileSystem::entry_of(u64 pid)
     auto* entry = free ? free : idle;
     if (!entry)
     {
-        return nullptr; // every entry is open: more dead processes than the spare ones
+        return nullptr; // Every cached node is retained.
     }
     entry->pid = pid;
     entry->name = decimal(pid);

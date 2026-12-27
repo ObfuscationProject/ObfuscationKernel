@@ -31,7 +31,7 @@ constinit fs::ProcFileSystem constant; // the kernel runs no dynamic initializer
 
 struct Model
 {
-    std::array<fs::ProcProcess, 80> processes{};
+    std::array<fs::ProcProcess, sched::max_processes> processes{};
     usize count{};
     u64 self{1};
     fs::ProcSystem system{
@@ -230,7 +230,7 @@ void many()
 {
     static fs::ProcFileSystem proc;
     Model model;
-    for (u64 pid = 1; pid <= 64; ++pid)
+    for (u64 pid = 1; pid <= sched::max_processes; ++pid)
     {
         model.add(pid * 3, "p", 0);
     }
@@ -258,7 +258,7 @@ void many()
             break;
         }
     }
-    CHECK(seen == 64 && last == 192);
+    CHECK(seen == sched::max_processes && last == 3 * sched::max_processes);
     // A held node keeps naming its ended process and is not given away.
     auto held = proc.root().lookup_child_retained("3");
     CHECK(held);
@@ -267,11 +267,11 @@ void many()
     model.remove(3);
     CHECK(stat->read(0, 10).status().code() == StatusCode::no_process && !stat->query_metadata());
     CHECK(!at(proc, "3"));
-    for (u64 pid = 2; pid <= 64; ++pid)
+    for (u64 pid = 2; pid <= sched::max_processes; ++pid)
     {
         CHECK(has(text(at(proc, std::to_string(pid * 3), "comm")), "p"));
     }
-    for (u64 pid = 1000; pid < 1200; ++pid) // a long run of short processes
+    for (u64 pid = 4000; pid < 4200; ++pid) // a long run of short processes
     {
         model.add(pid, "q", 0);
         CHECK(text(at(proc, std::to_string(pid), "comm")) == "q\n");
@@ -489,5 +489,5 @@ int main()
     listing_after_reap<posix::DirectoryPolicy::linux>();
     const usize refused = opens();
     accounting();
-    std::printf("PROCFS_MODEL_PASS checks=%zu refused_opens=%zu listed=64 constinit=1 guest=0\n", checks, refused);
+    std::printf("PROCFS_MODEL_PASS checks=%zu refused_opens=%zu listed=1024 constinit=1 guest=0\n", checks, refused);
 }

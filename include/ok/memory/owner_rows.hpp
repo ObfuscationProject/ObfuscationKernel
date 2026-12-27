@@ -38,11 +38,22 @@ public:
 
     void set(usize i, uptr address)
     {
+        attach(i, address);
+        set_active(i, address != 0);
+    }
+
+    // Publication words outlive the lease that makes them iterable.
+    void attach(usize i, uptr address)
+    {
         rows_[i].store(address, std::memory_order_release);
+    }
+
+    void set_active(usize i, bool active)
+    {
         const auto index = i / 32;
         const auto bit = u32{1} << (i % 32);
         const auto old = occupied_[index].load(std::memory_order_relaxed);
-        const auto word = address ? old | bit : old & ~bit;
+        const auto word = active ? old | bit : old & ~bit;
         occupied_[index].store(word, std::memory_order_release);
         if ((word == 0) != (old == 0))
         {

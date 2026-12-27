@@ -186,7 +186,7 @@ public:
                             {
                                 const auto storage = page.value() + page_size + i * indexes_.bytes();
                                 stable_(storage);
-                                indexes_.set(slot + i, storage);
+                                indexes_.attach(slot + i, storage);
                             }
                         }
                     }
@@ -214,6 +214,10 @@ public:
                     .generation = ++generation_,
                     .state = State::reserved
                 };
+                if (stable_)
+                {
+                    indexes_.set_active(slot, true);
+                }
                 ++leased_;
                 if (leased_ > peak_)
                 {
@@ -338,6 +342,10 @@ public:
             }
             *link = links_[handle.slot];
             record.pid = record.tid = 0;
+            if (stable_)
+            {
+                indexes_.set_active(handle.slot, false);
+            }
             if (prepare_)
             {
                 rows_.set(handle.slot, 0);

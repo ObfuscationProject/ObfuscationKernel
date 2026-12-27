@@ -13,6 +13,7 @@
 #include "ok/sched/descriptor_reservation.hpp"
 #include "ok/sched/job_control.hpp"
 #include "ok/sched/owed_wakes.hpp"
+#include "ok/sched/process_charges.hpp"
 #include "ok/sched/pty_pair.hpp"
 #include "ok/sched/record_locks.hpp"
 #include "ok/sched/resources.hpp"
@@ -495,6 +496,10 @@ public:
     // lock, replaces them.
     void set_credentials(user::Credentials credentials)
     {
+        if (charges_ && credentials_.uid != credentials.uid)
+        {
+            charges_->transfer(credentials_.uid, credentials.uid);
+        }
         __atomic_store_n(&credentials_.uid, credentials.uid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.gid, credentials.gid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.euid, credentials.euid, __ATOMIC_RELAXED);
@@ -755,6 +760,7 @@ private:
     bool background_{false};
     ProcessExecution execution_{ProcessExecution::kernel_thread};
     u64 address_space_id_{0};
+    ProcessCharges* charges_{};
     user::Credentials credentials_{user::kernel_credentials()};
     u8 priority_{scheduler_default_priority};
     u16 cpu_affinity_mask_{cpu_affinity_any};
@@ -999,6 +1005,13 @@ protected:
 #endif
 public:
     using ProcessRows = memory::OwnerRows<max_processes>;
+
+    // Optional ceiling for unprivileged forks, including hidden embryos and pins.
+    void set_uid_process_limit(usize limit)
+    {
+        process_charges_.set_limit(limit);
+    }
+
     Status bind_process_frames(memory::FrameAllocator& frames, usize limit, usize reserve = 32);
 
     ProcessRows& process_fields()
@@ -2680,6 +2693,7 @@ private:
     // and release hold task_table, then the slot's task lock.
     mutable TaskTableLock task_table_{};
     ChildLinks<max_process_children> children_{};
+    ProcessCharges process_charges_{};
     memory::TaskRuns process_runs_{};
     bool frame_backed_{};
     ProcessRows fields_{};

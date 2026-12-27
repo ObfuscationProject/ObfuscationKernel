@@ -24,7 +24,7 @@ class Node;
 namespace ok::sched
 {
 // A single surviving init may own every other process in the bounded table.
-inline constexpr usize max_process_children = 64;
+inline constexpr usize max_process_children = 1024;
 // Distinct VM areas per process (contiguous runs of mapped pages with one
 // access and sharing). A dynamically linked program holds its image, the musl
 // loader, RELRO splits, the heap, dlopen'ed objects and, per thread, a stack

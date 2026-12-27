@@ -165,7 +165,9 @@ from the current records so it keeps any changes a sibling made meanwhile.
 User translations are reached through windows (`ok/smp/bringup.hpp`). A user
 entry opens a user window, and every kernel user access (`copy_*_user`,
 `user_range`, `user_word`) a kernel window, before it validates its space in
-the slot table. On x86_64, aarch64 and rv64 the writer publishes initialized
+the slot table. The three fixed registries acquire pages up to 2,065 slots.
+A published page stays in place until idle shutdown. A failed expansion
+leaves the previous handles usable. On x86_64, aarch64 and rv64 the writer publishes initialized
 leaf tables with release stores. Software walks, including driver invalidation,
 load the directory entries with acquire ordering. To revoke access the writer
 updates or clears the leaf, advances the TLB generation and calls

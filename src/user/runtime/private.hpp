@@ -981,7 +981,13 @@ struct FutexWaitIndex
     }
 };
 
-extern memory::LeaseTable<FutexWaitIndex> futex_waits;
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+using FutexIndexTable = memory::LeaseTable<FutexWaitIndex>;
+#else
+// Hosted futex models also create waiters without an entry-stack lease.
+using FutexIndexTable = std::array<FutexWaitIndex, sched::max_processes>;
+#endif
+extern FutexIndexTable futex_waits;
 // The 64 futex hash buckets (spec 4.5): FineLock<futex_bucket> each.
 using FutexBucketTable = FutexBuckets<FutexWait, smp::FineLock<smp::LockRank::futex_bucket>>;
 extern FutexBucketTable futex_buckets;
