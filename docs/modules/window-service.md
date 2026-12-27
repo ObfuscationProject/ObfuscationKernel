@@ -21,7 +21,7 @@ composes from (step 3). The compositor itself is a program of ObfuscationOS.
 The node is a character device (10, 243) of the module file table
 (`module-files.md`) that the kernel owns itself. Both personalities, `poll`,
 `epoll`, `fork`, descriptor passing and process exit therefore work as for a
-driver's node, and no path of the kernel needed a new case.
+driver's node. Mapping admission reserves slots for compositor picture views.
 `start_service` publishes it before the first user program.
 
 An open is a connection. A mapping holds a reference on the file, as on Linux,
@@ -64,8 +64,9 @@ takes, and the kernel decides that from the caller's effective uid.
   destinations before taking anything. It then takes the events or scene once.
   If a thread removes write access during the copy, the call can return
   `EFAULT` and lose only that connection's answer. The node does not restore the
-  records. A lost scene answer requests a fresh scene. A failed copy of a
-  newly created desktop, window or buffer still undoes the creation.
+  records. A lost scene answer requests a fresh scene. On a failed desktop
+  or window reply the node requests destruction. A new buffer stays private
+  until the reply succeeds. A failed reply cancels the slot and charge.
 - **No log line** carries a title or an application id.
 
 ## Input
@@ -231,9 +232,9 @@ identify which resource ran out. Check the failed operation and errno.
 A program opening one descriptor per window can still hit its file limit.
 Starting a new process per window can still fill the process table.
 
-The v1 records, numbers, offsets and header are unchanged. The kernel admits
-more connections than the original `OK_WINDOW_MAX_CONNECTIONS` value of 64.
-That constant sizes no wire array. The compositor uses
+The v1 records, request numbers and offsets are unchanged.
+`OK_WINDOW_MAX_CONNECTIONS` now gives the service's limit of 224 programs
+per desktop. That constant sizes no wire array. The compositor uses
 `OK_WINDOW_MAX_DESKTOP_WINDOWS` for its scene, picture and title arrays.
 A desktop still has at most 256 windows, including popups and hidden windows.
 The 32-bit window number includes an eight-bit index. Lookups check the
@@ -242,20 +243,29 @@ whole number and the connection. Picture and buffer numbers use values
 
 | Admission | Bound | Charge and release |
 | --- | --- | --- |
-| Connections | 64 per opening PID, 224 per non-root opening uid (formerly 128), 224 programs per desktop (formerly 64) | All roles count on open. A desktop counts a program on connection. The 256 kernel files include the manager and compositor. |
+| Connections | 64 per opening PID, 224 per non-root opening UID (formerly 128), 224 programs per desktop (formerly 64) | All roles count on open. A desktop counts a program on connection. The 256 kernel files include the manager and compositor. |
 | Windows | 64 per connection, 128 per opening PID, 256 per desktop | One record on creation, returned on destruction, parent removal, desktop end or final file release. |
-| Buffer storage | Half of RAM globally, a quarter per desktop, an eighth of RAM reserved within the total for the greeter | Data pages include clipboard items. An opener can hold at most half the desktop allowance in buffer data **and page tables** across all its connections. Clipboard items belong to the desktop. The kernel module page account also bounds data, tables and the revocation page together at half of RAM. |
-| Module mappings | 1,024 per address-space owner, 4,096 system-wide, eight temporary replacement slots | Charged on reservation through the last fault pin. Split tails and fork copies take their own slots. See [module files](module-files.md). |
+| Buffer storage | Half of managed RAM less the shared revocation page globally, a quarter per desktop, an eighth reserved within the global allowance for the greeter | Data and table pages count together at every level. One opening PID can hold half a desktop allowance across all its connections. Clipboard storage counts against the desktop and global limits. Mapping lengths cover data only. |
+| Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
+
+With 64 MiB of managed RAM, the module page allowance is 8,192 pages.
+The shared revocation page leaves 8,191 for storage. Ordinary desktops
+can use at most 6,143, leaving 2,048 for the greeter. A 64 × 48 picture
+uses three data pages and one table page. The reserve protects quota.
+Physical allocation, record allocation and the other admission limits
+can still prevent creation.
 
 The two 224 limits leave 32 of the kernel's 256 file slots outside
-any one desktop or non-root uid. Several users together can still fill
+any one desktop or non-root UID. Several users together can still fill
 the kernel file table. The opener's account follows the file through
-duplication, passing and fork.
+duplication, passing and fork. A process using connections from two
+opening PIDs can therefore hold more than 128 windows.
 A mapping charges its own address space for the area. A compositor mapping
 can keep the opener's buffer charge even after the program file is gone.
-The last buffer reference releases that charge. Failed reservations, failed
-allocation and failed create answer copies leave no new charge. A service
-limit gives `ENOSPC`, failed storage or mapping admission gives `ENOMEM`,
+The last buffer reference releases that charge. Failed buffer reservations,
+allocations and buffer reply copies leave no new charge. Old compositor
+views occupy their slots until the last pin drops. A service limit
+gives `ENOSPC`, failed storage or mapping admission gives `ENOMEM`,
 and full process or global file tables give `EMFILE` or `ENFILE`. A short
 scene array gives `ENOSPC` without taking the previous scene.
 
@@ -266,7 +276,7 @@ headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
 page size is 4,096 bytes on all ten. Only the v1 wire sizes are portable.
 Together, the service and empty mapping table dropped from 27,504 to
-15,896 B in this model. The desktop index and mapping pages are extra
+13,936 B in this model. The desktop index and mapping pages are extra
 only while allocated.
 
 | Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
@@ -284,7 +294,7 @@ only while allocated.
 
 | Other bounds | Entries and bytes |
 | --- | --- |
-| Module mappings (`ok/user/module_mappings.hpp`) | Formerly 264 × 64 B = 16,896 B inline. Now 128 directory entries × 24 B = 3,072 B, plus 0–128 owner pages (at most 512 KiB), each holding 64 areas. A pending batch of 16 calls and eight roots is 472 B. Commit indexes the pinned slot directly. |
+| Module mappings (`ok/user/module_mappings.hpp`) | 1,224 B fixed, including 69 directory entries × 16 B. Up to 69 shared pages (276 KiB), each holding 64 areas of 64 B. A pending batch of 16 calls and eight roots is 472 B. A zap collects up to 64 roots in 544 B. Commit indexes the pinned slot directly. |
 | Translation cache (`ok/arch/execution_spaces.hpp`) | Where used, 256 × 32 B plus counters = 8,208 B. Eviction causes a refault and frees no area. |
 | Module files (`ok/fs/module_file_table.hpp`) | 256 kernel and 128 module slots × 72 B = 27,648 B. One window node uses one of 16 node records (80 B each) and one of eight regions (120 B each). |
 | Scheduler (`ok/sched/resources.hpp`, `scheduler.hpp`) | 64 process slots × 19,232 B. Each descriptor table has 64 × 32 B = 2,048 B. The 512 shared open descriptions use 512 × 304 B = 155,648 B. The ordinary VM area limit does not count module mappings. |
@@ -315,25 +325,30 @@ is woken. It takes `module_files` for file references and samples the clock
 for `LOCK`. One pass collects references for all pending wakes, at most one
 per connection. The node wakes that batch outside the lock. Later changes
 belong to the calls that made them. Creating a buffer charges it
-under the lock, finds and clears its pages without it, and attaches it under the
-lock again, so a large buffer does not hold up other programs. The design's one
-lock per desktop waits for a measurement that asks for it.
+under the lock and finds and clears its pages without it. The node reserves
+a number and slot under the lock and holds a reference during copyout.
+Mapping, presentation and destruction reject the pending buffer. The node
+then publishes it or cancels it under the lock. If the window disappeared,
+the node drops the reply reference without touching a reused number.
 
 ## Tests
 
-- Model: `scripts/test_window_service.py`. Every rule and limit above; 20 random
+- The hosted model in `scripts/test_window_service.py` runs 20 random
   request sequences, each step checked against the counts, charges and links, and
-  against a scene the test derives by itself: nothing on the screen may change
-  without `SCENE`; the node over the real file table and page runs, including
-  memory that runs out inside a buffer; the seat's input handed over and taken
-  back, two fake screens with failed flushes, late copy faults and a mapping
-  table with a recording backend for fork and revocation. Scene tests
-  fragment free memory, take another scene, present black and attempt
-  completion during copy. Five threads use the real lock while desktops end
-  under their programs and the compositor.
+  against a scene the test derives by itself. Nothing on the screen may change
+  without `SCENE`. Node tests use the real file table and page runs, including
+  memory that runs out inside a buffer, a failed create reply with a sibling
+  attempting to use the buffer, and a window closed during copyout. On 64 MiB
+  of modeled RAM it fills the ordinary allowance and allocates the full
+  greeter reserve. It also checks seat input handoff, two fake screens with
+  failed flushes, late copy faults and a mapping table with a recording
+  backend for fork and revocation. Scene tests fragment free memory,
+  take another scene, present black and attempt completion during copy.
+  Five threads use the real lock while desktops end under their programs
+  and the compositor.
   The large node model fills two desktops with 512 windows, 224 program
   opens on the shown desktop and 1,280 mappings. It checks quota isolation,
-  stale numbers, short snapshots, growth failure and reclamation. A separate
+  stale numbers, short snapshots and reclamation. A separate
   run tries all 120 orders of closing the client, unmapping the two views,
   ending the desktop and completing the frame. The state model holds all
   65,535 picture numbers through retirement, frees one and reuses it.

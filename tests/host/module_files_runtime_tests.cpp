@@ -284,24 +284,77 @@ void check_failed_fork(Kernel& kernel, sched::ProcessControlBlock& process)
     CHECK(file);
     auto& mappings = native::module_mappings;
     const usize before = native::page_pool.object_count();
+    const auto saved = process.credentials();
+    process.set_credentials(user::default_user_credentials());
+    const u32 uid = process.credentials().euid;
     constexpr usize count = user::module_mapping_owner_limit;
     for (usize i = 0; i < count; ++i)
     {
         CHECK(!i || mappings.backend().reference(file.value()));
         CHECK(
-            mappings.add(&parent, hw::user_begin + (i + 1) * hw::page_size, 1, file.value(), nullptr, i, hw::page_read)
+            native::native_mmap_module(
+                parent,
+                hw::user_begin + (i + 1) * hw::page_size,
+                hw::page_size,
+                false,
+                file.value(),
+                nullptr,
+                i,
+                hw::page_read,
+                false,
+                uid
+            )
         );
     }
     static sched::ProcessResources peers[user::module_mapping_capacity / count - 1];
+    const auto refused = [&]
+    {
+        mock::fork_parent = &parent.mm;
+        bool complete = true;
+        CHECK(native::fork_process(kernel, process.pid(), &process, process.leader().tid, complete) == -12);
+        CHECK(!mock::fork_parent && native::runtime_status() && mappings.areas_of(&parent) == count);
+    };
     for (auto& peer : peers)
     {
-        CHECK(mappings.drain([&](auto& pending, usize& at) { return mappings.copy(&parent, &peer, pending, at); }));
+        const u32 owner = &peer == peers ? uid : 0;
+        CHECK(mappings.drain([&](auto& pending, usize& at)
+                             { return mappings.copy(&parent, &peer, pending, at, owner); }));
+        if (&peer == peers)
+        {
+            // Only this user is full. The real fork path must charge its child.
+            refused();
+        }
     }
     CHECK(native::page_pool.object_count() == before + user::module_mapping_capacity / user::module_mapping_chunk);
-    mock::fork_parent = &parent.mm;
-    bool complete = true;
-    CHECK(native::fork_process(kernel, process.pid(), &process, process.leader().tid, complete) == -12);
-    CHECK(!mock::fork_parent && native::runtime_status() && mappings.areas_of(&parent) == count);
+    process.set_credentials(user::root_credentials());
+    refused();
+    process.set_credentials(saved);
+
+    // The reserve follows the node's grant, even for MAP_FIXED.
+    static sched::ProcessResources view;
+    ModuleFile window{&operations, nullptr, nullptr, fs::window_major, fs::window_minor, 0, 0};
+    const auto place = [&](ModuleFile* source, bool read_only, bool fixed)
+    {
+        return native::native_mmap_module(
+            view,
+            hw::user_begin + hw::page_size,
+            hw::page_size,
+            fixed,
+            source,
+            nullptr,
+            0,
+            hw::page_read,
+            read_only,
+            uid
+        );
+    };
+    CHECK(!place(file.value(), true, false) && !place(&window, false, true));
+    for (bool fixed : {false, true})
+    {
+        CHECK(place(&window, true, fixed));
+        // The synthetic node has no file table reference to put.
+        CHECK(!mappings.detach(&view) && mappings.areas_of(&view) == 0);
+    }
     for (auto& peer : peers)
     {
         CHECK(mappings.detach(&peer));

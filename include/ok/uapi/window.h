@@ -49,9 +49,9 @@
 
 #define OK_WINDOW_UAPI_VERSION 1
 
-#define OK_WINDOW_MAX_DESKTOPS 9U     /* the greeter's included */
-#define OK_WINDOW_MAX_CONNECTIONS 64U /* programs per desktop */
-#define OK_WINDOW_MAX_WINDOWS 64U     /* per connection */
+#define OK_WINDOW_MAX_DESKTOPS 9U      /* the greeter's included */
+#define OK_WINDOW_MAX_CONNECTIONS 224U /* programs per desktop */
+#define OK_WINDOW_MAX_WINDOWS 64U      /* per connection */
 #define OK_WINDOW_MAX_DESKTOP_WINDOWS 256U
 #define OK_WINDOW_MAX_BUFFERS 3U /* per window */
 #define OK_WINDOW_MAX_DAMAGE 16U

@@ -179,14 +179,14 @@ Status native_module_copy_from_user(const ModuleCall&, void* to, uptr from, usiz
 
 Status native_module_copy_to_user(const ModuleCall&, uptr to, const void* from, usize size)
 {
-    if (!to || to == read_only_record || (stores_until_fault >= 0 && stores_until_fault-- == 0))
-    {
-        return Status::fault("null");
-    }
     if (during_copy)
     {
         auto callback = std::exchange(during_copy, {});
         callback();
+    }
+    if (!to || to == read_only_record || (stores_until_fault >= 0 && stores_until_fault-- == 0))
+    {
+        return Status::fault("null");
     }
     std::memcpy(reinterpret_cast<void*>(to), from, size);
     return Status::success();
@@ -304,6 +304,8 @@ struct Model
             service.cancel_buffer(*record);
             return status;
         }
+        Retired retired{};
+        CHECK(service.finish_buffer(connection, *record, true, retired) && !retired.buffers);
         static_cast<void>(record.release());
         ++records;
         return request;
@@ -667,10 +669,10 @@ void buffers()
     const auto a = model.buffer(program, picture(window)).value();
     const auto b = model.buffer(program, picture(window, 33, 32)).value();
     CHECK(a.pitch == 256 && a.length == 8192 && a.offset == u64{a.buffer} << buffer_offset_shift);
-    CHECK(b.pitch == 132 && b.length == 8192 && b.buffer != a.buffer && service.pages() == 4);
+    CHECK(b.pitch == 132 && b.length == 8192 && b.buffer != a.buffer && service.pages() == 6);
     CHECK(model.buffer(program, picture(window)));
     CHECK(code(model.buffer(program, picture(window)).status()) == StatusCode::no_space);
-    CHECK(service.pages() == 6 && service.desktop(model.desktop_number)->pages == 6);
+    CHECK(service.pages() == 9 && service.desktop(model.desktop_number)->pages == 9);
 
     // Presenting hands a buffer over; the next one brings it back.
     CHECK(service.present(program, show(window, a.buffer)));
@@ -711,9 +713,9 @@ void buffers()
     CHECK(code(service.map_buffer(model.other, b.offset, 4096, true).status()) == StatusCode::no_device);
     auto* mapped = service.map_buffer(program, b.offset, 8192, true).value();
     Service::duplicate_mapping(*mapped);
-    CHECK(model.destroy_buffer(program, b.buffer) && service.pages() == 6);
+    CHECK(model.destroy_buffer(program, b.buffer) && service.pages() == 9);
     model.unmap(*mapped);
-    CHECK(service.pages() == 6 && model.end(model.manager, model.desktop_number) && service.pages() == 2);
+    CHECK(service.pages() == 9 && model.end(model.manager, model.desktop_number) && service.pages() == 3);
     CHECK(model.records == 1);
     model.unmap(*mapped);
     CHECK(service.pages() == 0 && model.records == 0);
@@ -729,13 +731,13 @@ void buffers()
     }
     const auto pages = [&](Connection& connection, u32 count)
     { return model.buffer(connection, picture(connection.windows->number, 1024, count)).status(); };
-    CHECK(code(pages(users[0], 401)) == StatusCode::no_space && pages(users[0], 400) && pages(users[1], 400));
-    CHECK(code(pages(users[2], 101)) == StatusCode::no_space && pages(users[2], 100));
+    CHECK(code(pages(users[0], 400)) == StatusCode::no_space && pages(users[0], 399) && pages(users[1], 399));
+    CHECK(code(pages(users[2], 100)) == StatusCode::no_space && pages(users[2], 99));
     CHECK(code(pages(users[2], 1)) == StatusCode::no_space && service.pages() == 900);
     CHECK(service.open(greeter, 0, nullptr));
     const u32 login = model.desktop(model.manager, 0, OK_WINDOW_DESKTOP_GREETER);
     CHECK(service.connect(greeter, 0, role(OK_WINDOW_ROLE_PROGRAM, login)) && model.window(greeter, toplevel()));
-    CHECK(pages(greeter, 100) && code(pages(greeter, 1)) == StatusCode::no_space);
+    CHECK(pages(greeter, 99) && code(pages(greeter, 1)) == StatusCode::no_space);
     model.close(users[0]);
     CHECK(service.pages() == 600);
 
@@ -1932,11 +1934,11 @@ void clipboard()
     CHECK(service.pages() == before && get(desk.other).first.item == 0);
     auto stale = item(0, serial);
     CHECK(service.prepare_clipboard(desk.other, stale, nullptr) && stale.item == 1);
-    CHECK(set(desk.other, item(5000, serial, "text/html")) && service.pages() == before + 2);
+    CHECK(set(desk.other, item(5000, serial, "text/html")) && service.pages() == before + 3);
     Retired retired{};
     auto clear = item(0, serial);
     CHECK(code(service.set_clipboard(desk.other, clear, nullptr, retired, stale.item)) == StatusCode::busy);
-    CHECK(!retired.buffers && service.pages() == before + 2);
+    CHECK(!retired.buffers && service.pages() == before + 3);
 
     // Only the program with the focus reads it, or hears of it.
     CHECK(told(desk.other) == 0 && told(desk.program) == 0);
@@ -1954,9 +1956,9 @@ void clipboard()
     // A reader keeps its item while another replaces it, and past the desktop.
     desk.press(30);
     const u32 next = desk.events(desk.program).back().serial;
-    CHECK(set(desk.program, item(1, next)) && service.pages() == before + 3);
+    CHECK(set(desk.program, item(1, next)) && service.pages() == before + 5);
     desk.unmap(*pages);
-    CHECK(service.pages() == before + 1);
+    CHECK(service.pages() == before + 2);
     CHECK(code(set(desk.program, item(401 * 4096, next))) == StatusCode::invalid_argument);
     desk.release(30);
     desk.click(410, 110);
@@ -1979,7 +1981,7 @@ void clipboard()
         code(service.read_clipboard(desk.other, record = sized<ok_window_clipboard>()).status())
         == StatusCode::permission
     );
-    CHECK(desk.end(desk.manager, desk.desktop_number) && service.pages() == 1);
+    CHECK(desk.end(desk.manager, desk.desktop_number) && service.pages() == 2);
     desk.unmap(*kept);
     CHECK(code(set(desk.other, item(1, 1))) == StatusCode::no_device);
     desk.finish();
@@ -2515,7 +2517,7 @@ void random_requests(u32 seed)
         CHECK(service.readable(compositor) || view() == seen);
         for (const auto* buffer : live)
         {
-            pages += buffer->pages;
+            pages += buffer->pages + buffer_tables(buffer->pages);
         }
         CHECK(pages == service.pages() && pages <= 900);
     }
@@ -2545,7 +2547,7 @@ void random_requests(u32 seed)
 
 struct Machine
 {
-    static constexpr usize page = 4096, pages = 8192;
+    static constexpr usize page = 4096, pages = 16384;
     std::unique_ptr<std::byte[]> ram{new (std::align_val_t{page * 16}) std::byte[pages * page]};
     memory::FrameMetadataStorage<pages> metadata;
     memory::FrameAllocator frames;
@@ -2654,10 +2656,27 @@ void through_the_node(Machine& machine)
     // 1280 x 800: more data pages than one table page names.
     const usize before_buffer = machine.free();
     auto buffer = picture(window.window, 1280, 800);
-    stores_until_fault = 0;
+    auto& connection = *static_cast<Connection*>(program.file->private_data);
+    during_copy = [&]
+    {
+        auto guessed = show(window.window, 1);
+        CHECK(program(OK_WINDOW_IOC_PRESENT, guessed) == -OK_ENXIO);
+        ModuleMapping premature{};
+        CHECK(program.file->operations->mmap(*program.file, program.call, {4096, 4096, 3, 1}, premature) == -OK_ENXIO);
+        CHECK(program.number(OK_WINDOW_IOC_DESTROY_BUFFER, 1) == -OK_ENXIO);
+        stores_until_fault = 0;
+    };
     CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == -OK_EFAULT && machine.free() == before_buffer);
+    CHECK(!during_copy && !connection.account->pages && !connection.desktop->pages && !connection.windows->buffers[0]);
+
+    // Losing the window during copy drops only its reference.
+    auto closing = toplevel();
+    CHECK(program(OK_WINDOW_IOC_CREATE_WINDOW, closing) == 0);
+    auto lost = picture(closing.window);
+    during_copy = [&] { CHECK(program.number(OK_WINDOW_IOC_DESTROY_WINDOW, closing.window) == 0); };
+    CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, lost) == -OK_ENXIO && !connection.account->pages);
     CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0 && buffer.length == 1280 * 800 * 4);
-    auto big = picture(window.window, 1280, 801);
+    auto big = picture(window.window, 1280, 840);
     CHECK(program(OK_WINDOW_IOC_CREATE_BUFFER, big) == -OK_ENOSPC); // The process limit.
 
     ModuleMapping mapping{};
@@ -2726,6 +2745,47 @@ void through_the_node(Machine& machine)
     CHECK(second.number(OK_WINDOW_IOC_END_DESKTOP, desktop.desktop) == 0);
     second.close();
     CHECK(machine.free() == free_before);
+}
+
+void greeter_reserve(Machine& machine)
+{
+    static_assert(Machine::page * Machine::pages == 64 * 1024 * 1024);
+    const auto before = machine.free();
+    Program manager(machine, 0);
+    auto connect = role(OK_WINDOW_ROLE_MANAGER);
+    CHECK(manager(OK_WINDOW_IOC_CONNECT, connect) == 0);
+    std::vector<std::unique_ptr<Program>> clients;
+    const auto usage = [] { return native_module_loader().module_memory().usage(memory::kernel_memory_slot).pages; };
+    for (u32 i = 0; i < 4; ++i)
+    {
+        auto desktop = sized<ok_window_desktop>();
+        desktop.uid = 1000 + i;
+        desktop.flags = i == 3 ? OK_WINDOW_DESKTOP_GREETER : 0;
+        CHECK(manager(OK_WINDOW_IOC_CREATE_DESKTOP, desktop) == 0);
+        clients.push_back(std::make_unique<Program>(machine, desktop.uid, 10 + i));
+        auto& client = *clients.back();
+        connect = role(OK_WINDOW_ROLE_PROGRAM, desktop.desktop);
+        auto window = toplevel();
+        CHECK(client(OK_WINDOW_IOC_CONNECT, connect) == 0 && client(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
+        // 2,044 data pages and four tables. The revocation page takes the last ordinary slot.
+        auto buffer = picture(window.window, 1024, 2044);
+        if (i == 2)
+        {
+            CHECK(client(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == -OK_ENOSPC);
+            --buffer.height;
+        }
+        CHECK(client(OK_WINDOW_IOC_CREATE_BUFFER, buffer) == 0);
+        CHECK(buffer.length == u64{buffer.height} * Machine::page);
+        CHECK(usage() == (i + 1) * 2048 + (i < 2));
+    }
+    for (auto& client : clients)
+    {
+        auto* desktop = static_cast<Connection*>(client->file->private_data)->desktop;
+        CHECK(manager.number(OK_WINDOW_IOC_END_DESKTOP, desktop->number) == 0);
+        client->close();
+    }
+    manager.close();
+    CHECK(usage() == 1 && machine.free() == before);
 }
 
 class FakeKeyboard final : public display::InputDevice
@@ -3357,7 +3417,9 @@ void full_desktop(Machine& machine)
     std::vector<std::unique_ptr<Program>> clients;
     constexpr usize count = OK_WINDOW_MAX_DESKTOP_WINDOWS;
     std::array<int, 8> owners{};
-    static_assert(count >= 256 && desktop_connection_capacity >= 200);
+    static_assert(
+        count >= 256 && OK_WINDOW_MAX_CONNECTIONS == 224 && desktop_connection_capacity == OK_WINDOW_MAX_CONNECTIONS
+    );
     for (usize i = 0; i < desktop_connection_capacity; ++i)
     {
         clients.push_back(std::make_unique<Program>(machine, desktop.uid, 100 + i % owners.size()));
@@ -3531,7 +3593,7 @@ void process_limits(Machine& machine)
     clients.pop_back();
     Program reopened(machine, 1000, 17);
     CHECK(reopened(OK_WINDOW_IOC_CONNECT, connect) == 0 && reopened(OK_WINDOW_IOC_CREATE_WINDOW, window) == 0);
-    auto big = picture(window.window, 1024, 1022);
+    auto big = picture(window.window, 1024, 2044);
     CHECK(reopened(OK_WINDOW_IOC_CREATE_BUFFER, big) == 0);
     ModuleMapping mapping{};
     CHECK(reopened.file->operations->mmap(*reopened.file, reopened.call, {big.offset, 4096, 3, 1}, mapping) == 0);
@@ -3638,7 +3700,7 @@ void release_orders(Machine& machine)
 void picture_exhaustion()
 {
     Session model;
-    model.service.limit({100000, 100000, 0});
+    model.service.limit({200000, 200000, 0});
     const u32 window = model.window(model.program, toplevel()).value();
     std::vector<Buffer*> held;
     for (u32 i = 0; i < last_buffer_number; ++i)
@@ -3650,7 +3712,7 @@ void picture_exhaustion()
         CHECK(model.destroy_buffer(model.program, record.buffer));
     }
     CHECK(code(model.buffer(model.program, picture(window, 1, 1)).status()) == StatusCode::no_space);
-    CHECK(model.service.pages() == held.size());
+    CHECK(model.service.pages() == 2 * held.size());
     Retired retired{};
     model.service.unmap_buffer(*held.back(), retired);
     held.pop_back();
@@ -3925,6 +3987,7 @@ int main()
     }
     auto machine = std::make_unique<Machine>();
     through_the_node(*machine);
+    greeter_reserve(*machine);
     through_the_seat(*machine);
     fragmented_scene(*machine);
     picture_exhaustion();

@@ -951,8 +951,7 @@ namespace
 {
 usize storage_pages(usize pages)
 {
-    constexpr usize entries = buffer_page_size / sizeof(uptr);
-    return pages + (pages + entries - 1) / entries;
+    return pages + buffer_tables(pages);
 }
 } // namespace
 
@@ -1007,14 +1006,15 @@ Status Service::reserve_buffer(Connection& connection, ok_window_buffer& request
 Status Service::charge(Desktop& desktop, usize pages, Buffer& record)
 {
     const usize total = desktop.greeter ? limits_.total : limits_.total - limits_.reserve;
-    if (desktop.pages + pages > limits_.desktop || pages_ + pages > total)
+    const usize storage = storage_pages(pages);
+    if (desktop.pages + storage > limits_.desktop || pages_ + storage > total)
     {
         return Status::no_space("the desktop's memory");
     }
     record.pages = pages;
     record.desktop = desktop.number;
-    desktop.pages += pages;
-    pages_ += pages;
+    desktop.pages += storage;
+    pages_ += storage;
     return Status::success();
 }
 
@@ -1041,12 +1041,13 @@ Status Service::attach_buffer(Connection& connection, ok_window_buffer& request,
             connection.last_buffer = connection.last_buffer % last_buffer_number + 1;
         } while (own_buffer(connection, connection.last_buffer).window);
         record.number = connection.last_buffer;
-        record.references = 1;
         record.picture = next_picture();
         if (!record.picture)
         {
             return Status::no_space("picture numbers");
         }
+        record.state = BufferState::pending;
+        record.references = 2; // The window may disappear during copyout.
         slot = &record;
         request.buffer = record.number;
         request.pitch = record.pitch;
@@ -1055,6 +1056,27 @@ Status Service::attach_buffer(Connection& connection, ok_window_buffer& request,
         return Status::success();
     }
     return Status::no_space("the window's buffers");
+}
+
+Status Service::finish_buffer(Connection& connection, Buffer& record, bool publish, Retired& retired)
+{
+    const auto owned = own_buffer(connection, record.number);
+    if (!owned.slot || *owned.slot != &record)
+    {
+        drop_buffer(record, retired);
+        return Status::no_device("the window closed during buffer creation");
+    }
+    if (publish)
+    {
+        record.state = BufferState::program;
+    }
+    else
+    {
+        *owned.slot = nullptr;
+        drop_buffer(record, retired);
+    }
+    drop_buffer(record, retired);
+    return Status::success();
 }
 
 void Service::cancel_buffer(const Buffer& record)
@@ -1069,7 +1091,7 @@ Status Service::destroy_buffer(Connection& connection, uptr number, Retired& ret
         return status;
     }
     const auto owned = own_buffer(connection, number);
-    if (!owned.window)
+    if (!owned.window || (*owned.slot)->state == BufferState::pending)
     {
         return Status::no_device("no such buffer");
     }
@@ -1101,7 +1123,7 @@ Status Service::present(Connection& connection, const ok_window_present& request
             }
         }
     }
-    if (!selected)
+    if (!selected || selected->state == BufferState::pending)
     {
         return Status::no_device("no such window or buffer");
     }
@@ -1189,7 +1211,7 @@ Result<Buffer*> Service::map_buffer(Connection& connection, u64 offset, u64 leng
         const auto owned = own_buffer(connection, static_cast<uptr>(number));
         buffer = owned.window ? *owned.slot : nullptr;
     }
-    if (!buffer)
+    if (!buffer || buffer->state == BufferState::pending)
     {
         return Status::no_device("no such buffer");
     }
@@ -2985,14 +3007,15 @@ void Service::drop_buffer(Buffer& buffer, Retired& retired)
 
 void Service::uncharge(const Buffer& buffer)
 {
+    const usize storage = storage_pages(buffer.pages);
     if (buffer.account)
     {
-        buffer.account->pages -= storage_pages(buffer.pages);
+        buffer.account->pages -= storage;
     }
-    pages_ -= buffer.pages;
+    pages_ -= storage;
     if (auto* desktop = find_desktop(buffer.desktop))
     {
-        desktop->pages -= buffer.pages;
+        desktop->pages -= storage;
     }
 }
 

@@ -426,14 +426,23 @@ the module keeps a frame it answered until it zapped it or the object's last
   every file-backed mapping (it is rare); faults and zaps do not.
 - **The table** (`ok::user::ModuleMappingTable`, `ok/user/module_mappings.hpp`,
   header-inline so the hosted model runs the same code; the kernel's instance
-  is the runtime's `module_mappings`). Up to 4,096 areas system-wide,
-  1,024 per process and eight extra slots for replacements. A directory
-  of 128 entries points to pages of 64 records, one process per page.
-  Each page comes from the native kernel object reserve on demand and
-  returns when its last slot loses its last pin. Reservations, split
-  tails, fork copies and removed areas with pending pins count against
-  their owners. The owner is the address space mapping the file, even
-  for an inherited file. A failed growth returns `ENOMEM`. A split gets
+  is the runtime's `module_mappings`). The system admits 4,096 ordinary
+  areas, at most 2,048 per non-root effective UID. Each address space
+  can hold 1,024 areas across all UIDs and roles. An mmap charges the
+  caller, even on an inherited file. A split tail keeps the area's UID.
+  Fork copies charge the child's effective UID. Each reservation counts
+  immediately and each removed area stays charged through its last pin.
+  Eight extra slots allow temporary overlap when replacing whole areas
+  in the same account.
+  The first 256 direct compositor views have separate capacity, enough
+  for one full scene even when ordinary slots are exhausted. Only the
+  kernel window node's permanently read-only grants qualify. Further
+  views, split tails and fork copies use ordinary slots. Retained views
+  still occupy their slots across compositor restarts.
+  A directory of 69 entries points to pages of 64 records. Any owner
+  can use a free record on any page. Each page comes from the native
+  kernel object reserve on demand and returns when its last slot loses
+  its last pin. A limit or failed growth returns `ENOMEM`. A split gets
   its tail and file reference before clearing any translation. Fork
   failure tears down any copies already made with the unpublished child.
   The slot number addresses the directory and page directly, so growth
@@ -474,11 +483,12 @@ the module keeps a frame it answered until it zapped it or the object's last
   `module_maps` alone, never a process's `mm`: for each area showing the
   object pages it moves the zap count and clears the translations
   (`hw::clear_device_pages`, under the backend's page-table lock where
-  other CPUs run). After the lock it runs `quiesce_root` for every space it
-  touched (the TLB generation moved; the shootdown happens there). A fault
-  holding `mm` while the module waits for its own lock therefore cannot
-  deadlock against a zap, and a commit after the zap sees the moved count
-  and asks again. A zap may wait, so no spin lock may be held across it.
+  other CPUs run). The entire scan holds the lock so a split cannot place
+  a tail behind the cursor. The scan collects distinct roots, at most one
+  per process slot. After dropping the lock it runs `quiesce_root` for each
+  root. A fault callback runs without `mm` or `module_maps`. A commit
+  after a zap sees the changed count and asks again. A zap may wait, so
+  no spin lock may be held across it.
 - **Teardown, fork, exec, mprotect.** `munmap` (and `MAP_FIXED`) trims an
   area, splits it in two (the tail is a new area: `map_open`) or removes it
   (`map_close` after its translations were cleared and quiesced); process
@@ -530,14 +540,18 @@ Hosted models (scope=model):
   parks and the module's wake completes it), poll and epoll readiness, an
   anonymous file installed by an ioctl, `fget` back through a second ioctl,
   `dup`, `SCM_RIGHTS` to a socket pair, close and process exit releasing
-  every file exactly once.
+  every file exactly once. The runtime model also checks failed fork cleanup
+  at the UID and global limits and admission to the compositor reserve.
 - `tests/host/module_mappings_tests.cpp` (same runner, plus a race build):
   row 15's table with a recording page-table backend -- faults in two
   processes, a zap that clears both and quiesces both spaces, a fault racing
   a zap (the commit is stale and the fault asks again), `munmap` trimming
   and splitting an area (`map_open` for the tail), `fork`, `mprotect`, exit
-  and exec closing every mapping once, per-owner and system exhaustion,
-  failed growth at a page boundary and balanced file references.
+  and exec closing every mapping once, sparse pages shared across owners,
+  owner, UID and system exhaustion, compositor capacity, failed growth
+  at a page boundary and balanced file references. A split during the
+  first quiescence puts the ninth root's tail into an earlier slot and
+  checks that its old translation is gone.
   It also checks the uniprocessor backends' page cache (keys, replacement,
   eviction, clears). The race build has host
   threads faulting in two processes, zapping, and unmapping and remapping.
@@ -629,7 +643,7 @@ personalities, are the ObfuscationOS module files gate's.
 ## Not yet
 
 - Row 15: device memory (a BAR aperture) as a fault answer; more than 4,096
-  areas, or 256 cached driver-backed pages on the record-refill profiles;
+  ordinary areas, or 256 cached driver-backed pages on the record-refill profiles;
   `mremap` of an area; a kernel copy racing a zap of its page may fail with
   `EFAULT`; `mmap` of a module file runs under the kernel lock; the
   write-combining and uncached encodings are not yet checked on hardware

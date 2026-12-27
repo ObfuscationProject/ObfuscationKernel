@@ -1,4 +1,6 @@
 // Native page pool, address-space retirement, mmap/mprotect/munmap/brk and fork copies.
+#include "ok/fs/display_node.hpp"
+#include "ok/uapi/window.h"
 #include "private.hpp"
 
 namespace ok::user::native
@@ -2031,7 +2033,8 @@ Result<uptr> native_mmap_module(
     void* object,
     u64 first_page,
     u8 flags,
-    bool read_only
+    bool read_only,
+    u32 uid
 )
 {
     if (!size || (size & (hw::page_size - 1)))
@@ -2054,9 +2057,12 @@ Result<uptr> native_mmap_module(
     {
         return Status::no_process("native address space was torn down");
     }
+    // Only compositor views of the kernel window node are permanently read-only.
+    static_assert(module_mapping_compositor_reserve >= OK_WINDOW_MAX_DESKTOP_WINDOWS);
+    const bool compositor = read_only && file->major == fs::window_major && file->minor == fs::window_minor;
     if (fixed)
     {
-        const auto slot = module_mappings.reserve(&resources, hint, hint + size);
+        const auto slot = module_mappings.reserve(&resources, hint, hint + size, uid, compositor);
         if (!slot)
         {
             return slot.status();
@@ -2066,8 +2072,7 @@ Result<uptr> native_mmap_module(
             module_mappings.cancel(slot.value());
             return status;
         }
-        module_mappings
-            .fill(slot.value(), &resources, hint, size / hw::page_size, file, object, first_page, flags, read_only);
+        module_mappings.fill(slot.value(), hint, size / hw::page_size, file, object, first_page, flags, read_only);
         return hint;
     }
     auto available = [&](uptr candidate)
@@ -2088,8 +2093,18 @@ Result<uptr> native_mmap_module(
             return Status::no_memory("native virtual address window exhausted");
         }
     }
-    auto added =
-        module_mappings.add(&resources, address, size / hw::page_size, file, object, first_page, flags, read_only);
+    auto added = module_mappings.add(
+        &resources,
+        address,
+        size / hw::page_size,
+        file,
+        object,
+        first_page,
+        flags,
+        read_only,
+        uid,
+        compositor
+    );
     if (!added)
     {
         return added.status();
@@ -2561,8 +2576,10 @@ i64 fork_process(
     {
         auto& parent = process->resources();
         const sched::AddressSpaceGate::Hold hold(parent.mm);
-        return module_mappings.drain([&](ModuleMappings::Pending& pending, usize& cursor)
-                                     { return module_mappings.copy(&parent, &child->resources(), pending, cursor); });
+        return module_mappings.drain(
+            [&](ModuleMappings::Pending& pending, usize& cursor)
+            { return module_mappings.copy(&parent, &child->resources(), pending, cursor, child->credentials().euid); }
+        );
     }();
     if (!areas_copied)
     {

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <utility>
@@ -55,6 +56,7 @@ struct RecordingBackend
 {
     usize pages_in_use{};
     bool fail_growth{};
+    std::function<void()> on_quiesce{};
 
     void* allocate_page()
     {
@@ -93,6 +95,10 @@ struct RecordingBackend
 
     void quiesce(uptr root)
     {
+        if (on_quiesce)
+        {
+            std::exchange(on_quiesce, {})();
+        }
         const std::lock_guard guard(recording.lock);
         ++recording.quiesced[reinterpret_cast<const void*>(root)];
     }
@@ -394,7 +400,7 @@ void mappings()
         CHECK(table.drain([&](Table::Pending& calls, usize& at)
                           { return table.remove(other, base, base + 3 * page, calls, at); }));
         take();
-        table.fill(slot.value(), other, base, 3, &file, &object, 0, 1, false);
+        table.fill(slot.value(), base, 3, &file, &object, 0, 1, false);
         CHECK(table.statistics().areas == user::module_mapping_capacity);
         take();
         CHECK(table.add(other, 0x70000000, 1, &file, &object, 0, 1).status().code() == StatusCode::no_memory);
@@ -411,6 +417,140 @@ void mappings()
     CHECK(table.backend().pages_in_use == 0);
     CHECK(buffer.closes == closes_before + user::module_mapping_capacity);
     CHECK(recording.references.load() == 0 && table.statistics().areas == 0);
+}
+
+void shared_slots()
+{
+    Table table;
+    Buffer buffer;
+    ModuleFile file{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+    int owners[9]{};
+    constexpr uptr base = 0x40000000;
+    for (auto& owner : owners)
+    {
+        // Keep one slot in each page a full address space used.
+        for (usize i = 0; i < user::module_mapping_owner_limit; ++i)
+        {
+            CHECK(table.backend().reference(&file));
+            CHECK(table.add(&owner, base + i * page, 1, &file, &buffer, 0, 1));
+        }
+        CHECK(!table.reserve(&owner, base - page, base));
+        for (usize i = 0; i < user::module_mapping_owner_limit; i += user::module_mapping_chunk)
+        {
+            CHECK(table.drain(
+                [&](auto& calls, usize& at)
+                {
+                    return table.remove(
+                        &owner,
+                        base + (i + 1) * page,
+                        base + (i + user::module_mapping_chunk) * page,
+                        calls,
+                        at
+                    );
+                }
+            ));
+        }
+        CHECK(table.areas_of(&owner) == 16);
+    }
+    auto ticket = table.prepare(owners, base);
+    CHECK(ticket);
+    table.backend().fail_growth = true;
+    auto slot = table.reserve(child, base, base + page);
+    CHECK(slot && table.areas_of(child) == 0);
+    table.cancel(slot.value());
+    for (auto& owner : owners)
+    {
+        CHECK(table.detach(&owner));
+    }
+    CHECK(table.backend().pages_in_use == 1 && table.finish(*ticket));
+    CHECK(!table.backend().pages_in_use && !recording.references);
+}
+
+void mapping_allowances()
+{
+    Table table;
+    Buffer buffer;
+    ModuleFile file{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+    constexpr u32 uid = 1001;
+    constexpr uptr base = 0x40000000;
+    constexpr usize count = user::module_mapping_owner_limit;
+    static_assert(
+        user::module_mapping_user_limit == 2 * count && user::module_mapping_user_limit < user::module_mapping_capacity
+    );
+    const auto copy = [&](const void* owner, u32 user)
+    { return table.drain([&](auto& calls, usize& at) { return table.copy(parent, owner, calls, at, user); }); };
+    for (usize i = 0; i < count; ++i)
+    {
+        CHECK(table.backend().reference(&file));
+        CHECK(table.add(parent, base + i * 4 * page, 3, &file, &buffer, 0, 1, false, uid));
+    }
+    CHECK(copy(child, uid));
+    CHECK(!copy(other, uid) && !table.areas_of(other));
+    CHECK(!table.add(other, base, 1, &file, &buffer, 0, 1, false, uid));
+    CHECK(!table.reserve(other, base, base + page, uid));
+    auto replacement = table.reserve(child, base, base + 3 * page, uid);
+    CHECK(replacement);
+    table.cancel(replacement.value());
+    const auto cut = [&](uptr from, uptr to)
+    { return table.drain([&](auto& calls, usize& at) { return table.remove(child, from, to, calls, at); }); };
+    auto pin = table.prepare(child, base);
+    CHECK(pin && cut(base, base + 3 * page));
+    CHECK(!table.reserve(other, base, base + page, uid));
+    CHECK(table.finish(*pin));
+    auto last = table.reserve(other, base, base + page, uid);
+    CHECK(last && !cut(base + 5 * page, base + 6 * page));
+    table.cancel(last.value());
+    CHECK(cut(base + 5 * page, base + 6 * page));
+    CHECK(!table.reserve(other, base, base + page, uid));
+    int peer{}, compositor{};
+    CHECK(copy(other, uid + 1) && copy(&peer, uid + 1));
+    CHECK(!table.reserve(&compositor, base, base + page, 0));
+    // Even with ordinary slots full, a compositor can map one full scene.
+    for (usize i = 0; i < user::module_mapping_compositor_reserve; ++i)
+    {
+        CHECK(table.backend().reference(&file));
+        CHECK(table.add(&compositor, base + i * page, 1, &file, &buffer, 0, 1, true, uid, true));
+    }
+    CHECK(!table.reserve(&compositor, base - page, base, uid, true));
+    CHECK(table.detach(&compositor) && table.detach(&peer) && table.detach(other));
+    CHECK(table.detach(parent) && table.detach(child) && !recording.references);
+}
+
+void split_during_zap()
+{
+    Table table;
+    Buffer buffer;
+    ModuleFile file{&buffer, nullptr, nullptr, 226, 0, 2, 0};
+    constexpr uptr base = 0x40000000;
+    int owners[8]{};
+    const auto add = [&](const void* owner, uptr address, void* object)
+    {
+        CHECK(table.backend().reference(&file));
+        CHECK(table.add(owner, address, 3, &file, object, 0, 1));
+    };
+    for (usize i = 0; i < user::module_mapping_chunk; ++i)
+    {
+        add(parent, base + (i + 1) * 4 * page, nullptr);
+    }
+    for (auto& owner : owners)
+    {
+        add(&owner, base, &buffer);
+    }
+    add(parent, base, &buffer);
+    const auto cut = [&](uptr from, uptr to)
+    { CHECK(table.drain([&](auto& calls, usize& at) { return table.remove(parent, from, to, calls, at); })); };
+    cut(base + 4 * page, base + 7 * page);
+    CHECK(fault(table, parent, base + 2 * page) == user::ModuleCommit::installed);
+    // The first quiesce used to leave the ninth root unvisited. Its tail takes slot zero.
+    table.backend().on_quiesce = [&] { cut(base + page, base + 2 * page); };
+    CHECK(table.zap(&buffer, 0, 0).value() == 9);
+    CHECK(table.area(0) && table.area(0)->begin == base + 2 * page);
+    CHECK(!installed(parent, base + 2 * page));
+    for (auto& owner : owners)
+    {
+        CHECK(table.detach(&owner));
+    }
+    CHECK(table.detach(parent) && !recording.references);
 }
 
 void fault_pins()
@@ -618,6 +758,9 @@ int main()
 {
     device_page_cache();
     mappings();
+    shared_slots();
+    mapping_allowances();
+    split_during_zap();
     fault_pins();
 #if defined(OK_HOSTED_LOCK_MODEL)
     fault_during_last_unmap();

@@ -33,12 +33,19 @@
 namespace ok::window
 {
 inline constexpr usize buffer_page_size = 4096;
+inline constexpr usize table_entries = buffer_page_size / sizeof(uptr);
+
+constexpr usize buffer_tables(usize pages)
+{
+    return (pages + table_entries - 1) / table_entries;
+}
+
 // Opaque page offsets fit even a 32-bit byte offset.
 inline constexpr u32 buffer_offset_shift = 12;
 inline constexpr u32 last_buffer_number = 0xffff;
 // Connections one user other than root may hold open, in all roles.
 inline constexpr u32 user_connection_capacity = 224;
-inline constexpr u32 desktop_connection_capacity = 224;
+inline constexpr u32 desktop_connection_capacity = OK_WINDOW_MAX_CONNECTIONS;
 inline constexpr u32 process_connection_capacity = 64;
 inline constexpr u32 process_window_capacity = OK_WINDOW_MAX_DESKTOP_WINDOWS / 2;
 // Keys and buttons held down at the same time; a further press is ignored.
@@ -68,6 +75,7 @@ enum class BufferState : u8
     program, // The program may draw into it, present it or destroy it.
     content, // The window's picture; the service's until it is released.
     screen,  // Replaced, but the compositor's scene still shows it.
+    pending, // The create reply is still being copied.
 };
 
 // Shared by opens from one process. A picture mapping can outlive every open.
@@ -89,13 +97,13 @@ struct Buffer
     u32 height{};
     u32 format{};
     u32 pitch{};
-    usize pages{};
+    usize pages{};   // Only data pages are mapped.
     void* storage{}; // The node's: the pages themselves.
     BufferState state{BufferState::program};
     bool held{}; // Part of the compositor's scene.
     bool release_unread{};
     u32 picture{};    // Its number for the compositor; 0 for a clipboard item.
-    u32 references{}; // The window's one and one per mapping.
+    u32 references{}; // Window, pending reply and mappings.
     u32 desktop{};    // The number of the desktop it is charged to.
 };
 
@@ -318,11 +326,11 @@ public:
     Status destroy_window(Connection& connection, uptr number, Retired& retired);
     Status set_window(Connection& connection, const ok_window_set& request);
 
-    // A buffer comes in two steps, so that its pages are found and cleared
-    // without the lock: reserve charges it and describes it in `record`;
-    // attach gives it to its window, or fails and leaves the caller to cancel.
+    // Reserve charges the pages before allocation. A failed attach needs cancel.
+    // After attach, finish_buffer publishes or drops the pending buffer.
     Status reserve_buffer(Connection& connection, ok_window_buffer& request, Buffer& record);
     Status attach_buffer(Connection& connection, ok_window_buffer& request, Buffer& record);
+    Status finish_buffer(Connection& connection, Buffer& record, bool publish, Retired& retired);
     void cancel_buffer(const Buffer& record);
     Status destroy_buffer(Connection& connection, uptr number, Retired& retired);
     Status present(Connection& connection, const ok_window_present& request);

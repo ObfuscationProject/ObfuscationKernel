@@ -49,8 +49,6 @@ bool revoking{};
 constinit std::array<InputDecoder, OK_INPUT_MAX_DEVICES> decoders{};
 
 constexpr usize read_chunk = 16;
-// A buffer's storage is a table of table pages, each naming data pages.
-constexpr usize table_entries = buffer_page_size / sizeof(uptr);
 
 i64 result(const Status& status)
 {
@@ -91,7 +89,7 @@ void discard_page(uptr address)
 
 usize storage_bytes(const Buffer& buffer)
 {
-    return (buffer.pages + table_entries - 1) / table_entries * sizeof(uptr);
+    return buffer_tables(buffer.pages) * sizeof(uptr);
 }
 
 uptr& page_entry(const Buffer& buffer, usize page)
@@ -338,12 +336,9 @@ Status create_buffer(Connection& connection, const ModuleCall& call, uptr argume
         return attached;
     }
     const auto stored = store(call, argument, record);
-    if (!stored)
-    {
-        static_cast<void>(run([&](Retired& retired)
-                              { return service.destroy_buffer(connection, record.buffer, retired); }));
-    }
-    return stored;
+    const auto finished =
+        run([&](Retired& retired) { return service.finish_buffer(connection, *buffer, stored.ok(), retired); });
+    return stored ? finished : stored;
 }
 
 // Between a clipboard item's pages and the program; copy(kernel bytes, user address, size).
@@ -1020,10 +1015,9 @@ Status start_service()
     {
         return Status::unsupported("window buffers need 4 KiB pages");
     }
-    // Half of the memory may hold pictures, a quarter those of one desktop;
-    // an eighth is kept for the login screen.
+    // The revocation page shares the half-RAM allowance with picture storage.
     const usize total = frames->total_frames();
-    service.limit({total / 2, total / 4, total / 8});
+    service.limit({total / 2 ? total / 2 - 1 : 0, total / 4, total / 8});
     auto& files = fs::kernel_module_files;
     auto region =
         files.register_region(fs::kernel_file_slot, fs::window_major, fs::window_minor, 1, "window", node, nullptr);

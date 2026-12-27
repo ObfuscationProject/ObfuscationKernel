@@ -186,10 +186,10 @@ mutex.
 process's `mm` (22) and `module_maps` to find and pin its area and again
 to commit. The module's `fault` runs between, with no lock held. The
 table acquires or releases a metadata page under `module_maps` through
-`page_pool` (70) when a process needs another page or empties one.
+`page_pool` (70) when all allocated pages are full or a page loses its last pin.
 At commit, `insert_device_page` takes `arch_spaces` (64) and may
 allocate a leaf table (`page_pool`, 70). A zap (`native_module_unmap_mapping_range`) holds
-`module_maps` alone, clears translations with `clear_device_pages`
+`module_maps` across the entire scan, clears translations with `clear_device_pages`
 (`arch_spaces` inside) and runs `quiesce_root` after dropping it: it never
 takes an `mm`, so a module that zaps while holding its own mutex cannot
 deadlock against a fault that holds `mm`. `clear_device_pages` is the one
