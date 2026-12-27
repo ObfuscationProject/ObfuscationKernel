@@ -955,16 +955,16 @@ public:
         wake();
     }
 
-    bool begin_present(u32 display) override
+    Result<bool> begin_present(u32 display, u32 serial) override
     {
         const Guard guard(lock);
-        return !revoking && service.begin_present(display);
+        return revoking ? Result<bool>{false} : service.begin_present(display, serial);
     }
 
-    void presented(u32 display) override
+    void presented(u32 display, u32 serial) override
     {
         const Guard guard(lock);
-        service.presented(display);
+        service.presented(display, serial);
     }
 
     void input_lost(u32 device, u64 now_ns) override

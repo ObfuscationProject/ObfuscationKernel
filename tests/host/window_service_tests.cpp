@@ -1796,10 +1796,13 @@ void lock_and_frame()
     auto scene = sized<ok_window_scene>();
     scene.capacity = 1;
     u64 generation{};
-    CHECK(service.take_scene(desk.compositor, scene, storage, generation) && !service.begin_present(0));
+    CHECK(
+        service.take_scene(desk.compositor, scene, storage, generation)
+        && !service.begin_present(0, scene.serial).value()
+    );
     service.finish_scene(desk.compositor, scene.serial, generation, true);
-    CHECK(service.begin_present(0));
-    service.presented(0);
+    CHECK(service.begin_present(0, scene.serial).value());
+    service.presented(0, scene.serial);
     CHECK(desk.done(scene.serial) && desk.only(desk.program, OK_WINDOW_EVENT_FRAME).size() == 1);
 
     // A lock while one waits: both wait for the newer frame.
@@ -1809,8 +1812,8 @@ void lock_and_frame()
     lock();
     CHECK(desk.done(desk.scene.serial) && locked() == -1);
     static_cast<void>(desk.look());
-    CHECK(service.begin_present(0));
-    service.presented(0);
+    CHECK(service.begin_present(0, desk.scene.serial).value());
+    service.presented(0, desk.scene.serial);
     CHECK(desk.done(desk.scene.serial) && locked() == 0);
 
     // Unlocked before anything came: nothing comes.
@@ -1821,13 +1824,14 @@ void lock_and_frame()
     CHECK(desk.done(desk.scene.serial) && locked() == -1);
 
     // A flush begun before LOCK cannot confirm the new scene.
-    CHECK(service.begin_present(0));
+    const auto old = desk.scene.serial;
+    CHECK(service.begin_present(0, old).value());
     lock();
     static_cast<void>(desk.look());
-    service.presented(0);
+    service.presented(0, old);
     CHECK(desk.done(desk.scene.serial) && locked() == -1);
-    CHECK(service.begin_present(0));
-    service.presented(0);
+    CHECK(service.begin_present(0, desk.scene.serial).value());
+    service.presented(0, desk.scene.serial);
     CHECK(desk.done(desk.scene.serial) && locked() == 0);
     open();
 
@@ -1861,7 +1865,7 @@ void cover_transitions()
     u64 generation{};
     CHECK(decision && service.take_scene(desk.compositor, scene, {}, generation));
     service.finish_scene(desk.compositor, scene.serial, generation, true);
-    CHECK(!service.begin_present(0) && service.readable(desk.compositor));
+    CHECK(!service.begin_present(0, scene.serial).value() && service.readable(desk.compositor));
     CHECK(service.take_scene(desk.compositor, scene, {}, generation));
     service.confirm_cover(decision, true);
     locked(desk.desktop_number);
@@ -1881,14 +1885,14 @@ void cover_transitions()
     service.finish_scene(desk.compositor, first, generation, true);
     CHECK(service.covered() && service.readable(desk.compositor));
     static_cast<void>(desk.look());
-    CHECK(service.begin_present(0));
+    CHECK(service.begin_present(0, desk.scene.serial).value());
 
     // A second lease retires a different display. The first lock does not
     // acquire an extra dependency, and neither lock covers the next lease.
     lock(desk.desktop_number);
     CHECK(service.cover(cover_nanoseconds));
     service.seat_lost(1);
-    CHECK(!service.cover(cover_nanoseconds) && service.begin_present(1) && !service.readable(desk.manager));
+    CHECK(!service.cover(cover_nanoseconds) && service.begin_present(1, 0).value() && !service.readable(desk.manager));
     const auto other = desk.desktop(desk.manager, 1002, 0);
     lock(other);
     CHECK(service.cover(cover_nanoseconds));
@@ -2135,8 +2139,9 @@ void random_requests(u32 seed)
         auto& state = desk.service;
         const auto display = random() % 2;
         static_cast<void>(desk.look());
-        CHECK(state.begin_present(display));
-        state.presented(display);
+        const auto old = desk.scene.serial;
+        CHECK(state.begin_present(display, old).value());
+        state.presented(display, old);
         CHECK(state.lock_desktop(desk.manager, desk.desktop_number, 0));
         CHECK(code(desk.end(desk.manager, desk.desktop_number)) == StatusCode::busy);
         if (seed % 2)
@@ -2156,6 +2161,27 @@ void random_requests(u32 seed)
         desk.finish();
     }
     const auto below = [&](u32 bound) { return static_cast<u32>(random() % bound); };
+    {
+        Desk desk;
+        auto& state = desk.service;
+        static_cast<void>(desk.shown(desk.program, 100, 100));
+        static_cast<void>(desk.look());
+        const auto old = desk.scene.serial;
+        const auto display = random() % 2;
+        CHECK(state.begin_present(display, old).value());
+        state.presented(display, old);
+        CHECK(state.lock_desktop(desk.manager, desk.desktop_number, 0));
+        static_cast<void>(desk.look());
+        const auto current = desk.scene.serial;
+        CHECK(state.begin_present(display, current).value());
+        state.presented(display, current);
+        for (const auto stale : {old, 0U})
+        {
+            CHECK(code(state.begin_present(display, stale).status()) == StatusCode::would_block);
+        }
+        CHECK(desk.done(current) && desk.only(desk.manager, OK_WINDOW_EVENT_LOCKED).size() == 1);
+        desk.finish();
+    }
     Model model;
     auto& service = model.service;
     Connection manager;
@@ -3265,7 +3291,8 @@ void through_the_seat(Machine& machine)
             flags,
             now,
             [&](const display::BufferStorage&, usize)
-            { return reinterpret_cast<const std::byte*>(picture_of_desktop.data()); }
+            { return reinterpret_cast<const std::byte*>(picture_of_desktop.data()); },
+            scene.serial
         );
     };
     fake_screen.host.fill(0x123456);
@@ -3284,11 +3311,15 @@ void through_the_seat(Machine& machine)
         0,
         second,
         [&](const display::BufferStorage&, usize)
-        { return reinterpret_cast<const std::byte*>(picture_of_desktop.data()); }
+        { return reinterpret_cast<const std::byte*>(picture_of_desktop.data()); },
+        scene.serial
     ));
     now_ns = 2 * second;
     CHECK(manager.number(OK_WINDOW_IOC_LOCK, user) == 0 && manager.poll() == 0);
-    CHECK(seat.service(3 * second - 1) == 0 && flip(3 * second - 1) && fake_screen.pixels == picture_of_desktop);
+    CHECK(
+        seat.service(3 * second - 1) == 0 && code(flip(3 * second - 1).status()) == StatusCode::would_block
+        && fake_screen.pixels == picture_of_desktop
+    );
     const usize flushes = fake_screen.flushes;
     fake_screen.waiting = second_screen.waiting = &manager;
     second_screen.fail = true;
@@ -3352,7 +3383,8 @@ void through_the_seat(Machine& machine)
         0,
         second,
         [&](const display::BufferStorage&, usize)
-        { return reinterpret_cast<const std::byte*>(picture_of_desktop.data()); }
+        { return reinterpret_cast<const std::byte*>(picture_of_desktop.data()); },
+        scene.serial
     ));
     now_ns = 7 * second;
     CHECK(manager.number(OK_WINDOW_IOC_LOCK, user) == 0);
@@ -3469,6 +3501,7 @@ void through_the_seat(Machine& machine)
     auto* const good = seat.reserve_buffer(8, 1, 4, 2, OK_DISPLAY_FORMAT_XRGB8888, 0).value();
     auto* const stuck = seat.reserve_buffer(8, 0, 4, 2, OK_DISPLAY_FORMAT_XRGB8888, 0).value();
     CHECK(seat.commit_buffer(*good, {}) && seat.commit_buffer(*stuck, {}));
+    scene.serial = 0;
     const auto show_next = [&](const display::BufferRecord& record)
     {
         return seat.present(
@@ -3478,7 +3511,8 @@ void through_the_seat(Machine& machine)
             OK_DISPLAY_PRESENT_EVENT,
             second,
             [&](const display::BufferStorage&, usize)
-            { return reinterpret_cast<const std::byte*>(picture_of_desktop.data()); }
+            { return reinterpret_cast<const std::byte*>(picture_of_desktop.data()); },
+            scene.serial
         );
     };
     CHECK(code(show_next(*stuck).status()) == StatusCode::would_block);
@@ -3498,7 +3532,10 @@ void through_the_seat(Machine& machine)
     CHECK(fake_screen.stops == stops + 1 && second_screen.flushes == shown && seat.retirement_pending());
     CHECK(manager.read(events, sizeof(events)) == sizeof(events[0]) && events[0].values[1]);
     CHECK(events[0].values[0] == static_cast<i32>(user) && !manager.poll());
-    CHECK(code(show_next(*stuck).status()) == StatusCode::would_block && show_next(*good));
+    CHECK(
+        code(show_next(*stuck).status()) == StatusCode::would_block
+        && code(show_next(*good).status()) == StatusCode::would_block
+    );
     const auto flushed = fake_screen.flushes;
     CHECK(!seat.service(now_ns + second) && fake_screen.flushes == flushed);
     CHECK(second_screen.host == (std::array<u32, 8>{}));

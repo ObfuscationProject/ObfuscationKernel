@@ -195,8 +195,11 @@ A title is read apart (`GET_TITLE`), when its number in the scene changes.
 
 `LOCK` hides the desktop immediately. The first lock waiting for the current
 lease sets a one-second deadline. Overlapping locks keep that deadline.
-A fresh scene and `FRAME_DONE` can satisfy the lock once every exposed display
-has had a full successful post-lock present. A partial update or failed flush
+The compositor passes the `GET_SCENE` serial in the former reserved word
+of display `PRESENT`. The service rejects a missing or superseded serial
+with `EAGAIN` before copying pixels. While covered it substitutes black.
+A fresh scene and `FRAME_DONE` can satisfy the lock once every exposed
+display has had a full successful present of that same scene. A partial update or failed flush
 leaves the display outstanding.
 
 | State | Trigger | Result |

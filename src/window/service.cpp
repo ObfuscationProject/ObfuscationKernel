@@ -1404,6 +1404,8 @@ Status Service::take_scene(
         composing_ = window;
     }
     scene_ = {scene_.serial == ~u32{0} ? 1 : scene_.serial + 1, ScenePhase::copying};
+    // All displays must confirm the same snapshot.
+    uncovered_ = exposed_;
     compositor_->scene_unread = false;
     generation = cover_generation_;
     request.serial = scene_.serial;
@@ -1495,22 +1497,25 @@ Status Service::read_title(const Connection& compositor, ok_window_title& reques
 }
 
 // A present can race LOCK between its first pixel and the driver's flush.
-bool Service::begin_present(u32 display)
+Result<bool> Service::begin_present(u32 display, u32 serial)
 {
     if (covered())
     {
         scene_.black |= 1U << display;
         return false;
     }
+    if (compositor_ ? (!serial || serial != scene_.serial || !scene_.lock_eligible) : serial != 0)
+    {
+        return Status::would_block("present needs the current scene");
+    }
     exposed_ |= 1U << display;
     uncovered_ |= 1U << display;
-    presenting_scene_ = scene_.lock_eligible ? scene_.serial : 0;
     return true;
 }
 
-void Service::presented(u32 display)
+void Service::presented(u32 display, u32 serial)
 {
-    if (scene_.lock_eligible && presenting_scene_ == scene_.serial)
+    if (scene_.lock_eligible && serial == scene_.serial)
     {
         scene_.black &= ~(1U << display);
         uncovered_ &= ~(1U << display);

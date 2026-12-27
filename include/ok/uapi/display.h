@@ -90,10 +90,10 @@ struct ok_display_buffer_request
 
 struct ok_display_present
 {
-    uint32_t size;   /* sizeof(struct ok_display_present) */
-    uint32_t handle; /* buffer to scan out */
-    uint32_t flags;  /* OK_DISPLAY_PRESENT_* */
-    uint32_t reserved;
+    uint32_t size;     /* sizeof(struct ok_display_present) */
+    uint32_t handle;   /* buffer to scan out */
+    uint32_t flags;    /* OK_DISPLAY_PRESENT_* */
+    uint32_t scene;    /* window compositor: GET_SCENE serial, otherwise zero. Stale scene: EAGAIN. */
     uint64_t sequence; /* out: vblank sequence the flip is latched on */
 };
 

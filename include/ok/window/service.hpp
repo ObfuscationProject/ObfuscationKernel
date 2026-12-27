@@ -368,8 +368,8 @@ public:
     void seat_lost(u32 pending = 0, bool blanked = false);
     void retirement_blanked(u32 displays);
     void input_lost(u32 device, u32 milliseconds);
-    bool begin_present(u32 display);
-    void presented(u32 display);
+    Result<bool> begin_present(u32 display, u32 serial);
+    void presented(u32 display, u32 serial);
 
     // The shown desktop in stacking order. Check capacity before releasing
     // the previous scene's pictures.
@@ -613,7 +613,6 @@ private:
     u64 cover_generation_{1};
     u32 exposed_{};   // Displays that may still show a desktop.
     u32 uncovered_{}; // Those still awaiting a full post-lock present.
-    u32 presenting_scene_{};
     u32 last_picture_{};
     std::array<u64, (last_buffer_number + 1) / 64> pictures_{}; // The numbers in use.
 

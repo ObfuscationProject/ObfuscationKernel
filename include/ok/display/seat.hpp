@@ -78,8 +78,8 @@ public:
     virtual u64 blanks(u64 now_ns) = 0;
     virtual void blanked(u64 generation, bool performed) = 0;
     // False substitutes black. Report only a successful full-screen update.
-    virtual bool begin_present(u32 display) = 0;
-    virtual void presented(u32 display) = 0;
+    virtual Result<bool> begin_present(u32 display, u32 serial) = 0;
+    virtual void presented(u32 display, u32 serial) = 0;
 
 protected:
     ~InputTaker() = default;
@@ -723,7 +723,15 @@ public:
     // vblank sequence the flip is latched on (the next one). `page(storage,
     // index)` returns the kernel address of one 4 KiB page of the buffer.
     template <typename Page>
-    Result<PresentResult> present(SeatPid pid, u32 display, u32 handle, u32 flags, u64 now_ns, Page&& page)
+    Result<PresentResult> present(
+        SeatPid pid,
+        u32 display,
+        u32 handle,
+        u32 flags,
+        u64 now_ns,
+        Page&& page,
+        u32 scene = 0
+    )
     {
         if (!has_scanout(display))
         {
@@ -773,7 +781,12 @@ public:
         }
         const u32 rows = buffer.height < slot.mode.height ? buffer.height : slot.mode.height;
         const u32 row_bytes = (buffer.width < slot.mode.width ? buffer.width : slot.mode.width) * 4u;
-        const bool outdated = taker_ && !taker_->begin_present(display);
+        const auto allowed = taker_ ? taker_->begin_present(display, scene) : Result<bool>{true};
+        if (!allowed)
+        {
+            return allowed.status();
+        }
+        const bool outdated = !allowed.value();
         for (u32 row = 0; row < rows && !outdated; ++row)
         {
             usize source = usize{row} * buffer.pitch;
@@ -807,7 +820,7 @@ public:
         }
         if (taker_ && !outdated && rows == slot.mode.height && row_bytes == slot.mode.width * 4u)
         {
-            taker_->presented(display);
+            taker_->presented(display, scene);
         }
         ++slot.presents;
         PresentResult result{.sequence = sequence_at(display, now_ns) + 1, .deadline_ns = 0};
