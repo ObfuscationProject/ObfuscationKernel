@@ -1390,6 +1390,7 @@ bool display_read(
 // readable nodes on their device_read channel. Returns the sample for heap
 // expiry. While a lease is held, display_service_due() keeps the pass going.
 Result<u64> display_service(Kernel& kernel);
+void display_poll_timeout(Kernel& kernel, u64 now);
 [[nodiscard]] bool display_service_due();
 // The device_read channel a poll of a display or input node watches; 0 for
 // any other node.

@@ -108,15 +108,18 @@ never races a reader on another CPU: every reader of the lease and the queues
 holds the same lock. Devices attach only through the module loader
 (`acquire_device`, `check_bkl("module.*")`).
 
-The poll audit is exact for these waits (spec 4.10): the service pass is the
-only producer of readiness, poll readiness is read at the time of the last
-pass rather than the live clock (so a vblank deadline alone never makes a
-parked poll ready without a wake), and each wake is covered by an owed-wake
-mark from before the commit is visible (under the lock) until
-`wake_waiters` returned. Service samples the clock under the housekeeping
+The poll audit reads the last published readiness time (spec 4.10).
+A vblank deadline alone never makes a parked poll ready without a wake.
+An owed-wake mark covers each wake until `wake_waiters` returns.
+Service samples the clock under the housekeeping
 locks before draining input. After the drain it publishes vblank readiness
 and wakes readers at the same monotonic instant used to expire waits.
-A poll therefore sees a due flip before its timeout can complete.
+A channel wake can remove a poll deadline before vblank. An owner resuming
+at or past timeout advances vblank readiness through its clock sample
+under the kernel lock and wakes newly readable displays before evaluating
+the descriptors, including nested epoll sets. Polls of epoll descriptors
+also enter under the kernel lock because the set can include seat nodes.
+Input remains serviced by the device pass.
 
 Rescue chord: Ctrl+Alt+Backspace on any seat input device, seen by the
 service pass even when the holder never reads, revokes the lease: scanouts

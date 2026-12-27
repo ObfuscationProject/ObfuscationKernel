@@ -1828,8 +1828,8 @@ static i64 begin_readiness_wait(
     }
     // The console's readiness reads the console lease leader's process
     // record (another process), and seat0's is kernel lock state: a free
-    // poll of a console or a display, input or seat node runs again under
-    // the kernel lock, before anything changed (WP7a).
+    // poll of one of these nodes retries under the kernel lock. An epoll
+    // instance can acquire such a registration at any depth.
     if (smp::in_kernel_free())
     {
         for (const auto& descriptor : request.descriptors)
@@ -1838,7 +1838,7 @@ static i64 begin_readiness_wait(
             {
                 if (const auto* open = kernel.scheduler().open_description(slot->description);
                     open
-                    && (open->console || open->input_console
+                    && (open->console || open->input_console || open->desktop.kind == sched::DesktopKind::epoll
                         || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
                     && smp::request_locked_retry())
                 {
@@ -2263,8 +2263,12 @@ std::optional<i64> resume_poll(
         }
         return error(now.status());
     }
-    auto ready = poll_ready(kernel, wait);
     const bool expired = wait.timeout.armed() && now.value() >= wait.timeout.deadline();
+    if (expired)
+    {
+        display_poll_timeout(kernel, now.value());
+    }
+    auto ready = poll_ready(kernel, wait);
     if (ready && ready.value() == 0 && !expired)
     {
         auto armed = arm_poll(kernel, thread, object, wait, true);

@@ -345,10 +345,9 @@ i64 display_control(
 // pass through housekeeping, retirement through process teardown.
 //
 // Blocking reads and polls wait on the channel (device_read, node key). The
-// service pass is the only producer of readiness: poll readiness is read at
-// the time of the last pass (serviced_ns), so time alone (a vblank deadline)
-// never makes a wait ready without a wake. Each wake is covered by an owed
-// mark (spec 4.10) so that the exact poll audit tells it from a lost one.
+// service pass and a poll owner checking timeout publish readiness through
+// serviced_ns. Time alone never makes a parked wait ready without a wake.
+// The owed mark distinguishes an in-flight wake from a lost one.
 constinit u64 serviced_ns{};
 constinit std::atomic<bool> service_due{};
 
@@ -473,6 +472,27 @@ Result<u64> display_service(Kernel& kernel)
     const bool due = seat.holder() != 0;
     service_due.store(due, std::memory_order_relaxed);
     return end;
+}
+
+void display_poll_timeout(Kernel& kernel, u64 now)
+{
+    smp::check_bkl("display.poll");
+    const auto& seat = display::seat();
+    if (!seat.holder() || now <= serviced_ns)
+    {
+        return;
+    }
+    // A channel wake may have removed the poll's deadline before vblank.
+    const auto previous = serviced_ns;
+    serviced_ns = now;
+    for (u32 index = 0; index < display::max_scanouts; ++index)
+    {
+        const fs::DisplayNode node{fs::DisplayNodeKind::display, index};
+        if (!node_readable(seat.holder(), node, previous))
+        {
+            wake_node(kernel, node, false);
+        }
+    }
 }
 
 bool display_service_due()
