@@ -81,6 +81,8 @@ around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting
 - All of it is reported as user time (`utime`, the first `cpu` column); procfs
   keeps the combined total even though getrusage separates system time. The tick is 1/100 s.
 - Idle time is uptime minus busy time, so time a CPU was offline counts idle.
+- `ctxt` includes dispatches on every configured CPU, even while it is
+  offline. Only online CPUs contribute to the `cpu` and `cpuN` lines.
 - An ended process's time stays in its CPU's total. `cutime` and `cstime`
   are 0.
 

@@ -751,8 +751,22 @@ void proc_readers(Kernel& kernel)
     expect(snapshot.state == 'R' && snapshot.threads == 1 && snapshot.resident_pages == 1);
     expect(smp::lock_stat_total(smp::LockStat::mm, false) > published);
     under_task(kernel, pid, [&] { expect(source.system(source.context).running > 0); });
-    // Publish between the reader reaching the table and acquiring it.
+    // An offline CPU no longer has a cpuN line, but its switches still count.
     auto& scheduler = kernel.scheduler();
+    const auto cpus = scheduler.cpu_count();
+    const auto online = scheduler.online_cpus();
+    CHECK(scheduler.configure_cpus(2) && scheduler.set_online_cpus(3));
+    const auto switches = source.system(source.context).switches;
+    {
+        const smp::ScopedHostedCpu cpu{1};
+        CHECK(scheduler.mark_on_cpu(pid, pid, 1));
+        CHECK(scheduler.clear_on_cpu(pid, pid, 1));
+    }
+    CHECK(scheduler.offline_cpu(1));
+    const auto offline = source.system(source.context);
+    expect(!(offline.online_cpus & 2) && offline.switches == switches + 1);
+    CHECK(scheduler.configure_cpus(cpus) && scheduler.set_online_cpus(online));
+    // Publish between the reader reaching the table and acquiring it.
     activate(kernel, pid, pid);
     const auto child = scheduler.fork_process(pid, false);
     CHECK(child);

@@ -168,13 +168,13 @@ fs::ProcSystem describe_system(void* context)
             }
         }
     }
+    out.switches = scheduler.total_dispatches();
     out.online_cpus = smp::cpu_view().online;
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
         if (out.online_cpus & (u32{1} << cpu))
         {
             out.cpu_busy_ns[cpu] = scheduler.cpu_busy_ns(cpu);
-            out.switches += scheduler.cpu_slot(cpu).times.read().dispatches;
         }
     }
     return out;
