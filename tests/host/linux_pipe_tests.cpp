@@ -653,7 +653,20 @@ int main()
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
-    CHECK(native::activate_pool(&kernel));
+    // Leave enough object quota to exercise ENFILE before frame exhaustion.
+    const memory::MemoryRegion arena{
+        reinterpret_cast<uptr>(native::physical_pages.data()),
+        sizeof(native::physical_pages),
+        memory::RegionType::usable
+    };
+    CHECK(native::native_frames.initialize({&arena, 1}, hw::page_size, native::native_frame_metadata.bytes));
+    CHECK(
+        native::page_pool.activate(
+            native::native_frames,
+            native::NativePagePool::Source::linker_reserved,
+            native::hosted_page_count - 1
+        )
+    );
     kernel.scheduler().bind_pipe_pages(native::page_pool);
     const auto context = kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096});
     const auto made = kernel.scheduler().create_user_process("pipe-adapter", context);

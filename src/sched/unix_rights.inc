@@ -606,70 +606,54 @@ Status SchedulerState::collect_unix_rights()
         UnixRightsRecord detached{};
         {
             const OfdGuard table(ofd_table_);
-            std::array<bool, max_open_descriptions> marked{};
             std::array<bool, max_process_pipes> reachable{};
-            for (usize id = 0; id < max_open_descriptions; ++id)
-            {
-                const auto* open = open_description(id);
-                marked[id] = open && open->references > open->unix_queue_references;
-            }
-            bool changed{};
-            do
-            {
-                changed = false;
-                for (usize id = 0; id < max_open_descriptions; ++id)
+            descriptions_.trace(
+                [&](u16 id, auto mark)
                 {
-                    if (marked[id])
+                    if (const auto* endpoint = unix_endpoint(id);
+                        endpoint && endpoint->state == UnixEndpointState::listening)
                     {
-                        if (const auto* endpoint = unix_endpoint(static_cast<u16>(id));
-                            endpoint && endpoint->state == UnixEndpointState::listening)
+                        for (usize i = 0; i < endpoint->pending_count; ++i)
                         {
-                            for (usize index = 0; index < endpoint->pending_count; ++index)
+                            mark(endpoint->pending[i]);
+                        }
+                    }
+                    if (!canonical_unix_description(id))
+                    {
+                        return;
+                    }
+                    const auto pipe = open_description(id)->pipe;
+                    if (reachable[pipe])
+                    {
+                        return;
+                    }
+                    reachable[pipe] = true;
+                    const PipeGuard guard(pipe_locks_[pipe]);
+                    for (const auto& record : pipes_[pipe].rights)
+                    {
+                        if (record.used)
+                        {
+                            for (usize i = 0; i < record.count; ++i)
                             {
-                                if (!marked[endpoint->pending[index]])
-                                {
-                                    marked[endpoint->pending[index]] = true;
-                                    changed = true;
-                                }
+                                mark(record.descriptions[i]);
                             }
                         }
                     }
-                    if (marked[id] && canonical_unix_description(static_cast<u16>(id)))
-                    {
-                        const auto pipe = open_description(id)->pipe;
-                        reachable[pipe] = true;
-                        const PipeGuard guard(pipe_locks_[pipe]);
-                        for (const auto& record : pipes_[pipe].rights)
-                        {
-                            if (record.used)
-                            {
-                                for (usize index = 0; index < record.count; ++index)
-                                {
-                                    if (!marked[record.descriptions[index]])
-                                    {
-                                        marked[record.descriptions[index]] = true;
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            } while (changed);
-            // An unreachable listener owns its pending endpoints through queue edges,
-            // just as an unreachable stream owns rights. Detach one before callbacks.
-            for (usize id = 0; id < max_open_descriptions && pending_child == invalid_description; ++id)
-            {
-                if (!marked[id])
+                },
+                [&](u16 id)
                 {
-                    if (auto* endpoint = unix_endpoint(static_cast<u16>(id));
+                    if (pending_child != invalid_description)
+                    {
+                        return;
+                    }
+                    if (auto* endpoint = unix_endpoint(id);
                         endpoint && endpoint->state == UnixEndpointState::listening && endpoint->pending_count)
                     {
                         pending_child = endpoint->pending[--endpoint->pending_count];
                         endpoint->pending[endpoint->pending_count] = invalid_description;
                     }
                 }
-            }
+            );
             for (usize pipe = 0; pending_child == invalid_description && pipe < pipes_.size() && !detached.used; ++pipe)
             {
                 if (reachable[pipe])

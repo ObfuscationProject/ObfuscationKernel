@@ -53,7 +53,7 @@ struct Session
 // The system-wide tables of open files. The desktop with one terminal, Settings
 // and the lock screen peaks at 66 descriptions, 24 endpoints and 18 stream
 // buffers; every further client adds a connection, two of each.
-inline constexpr usize max_open_descriptions = 512;
+inline constexpr usize max_open_descriptions = 4096;
 inline constexpr u16 invalid_description = 0xffffu;
 
 inline constexpr usize max_unix_endpoints = 128;

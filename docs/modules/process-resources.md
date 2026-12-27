@@ -16,7 +16,8 @@ before reaping. Reaping a process that still owns native pages returns `busy`.
 Descriptor slots hold handles into the scheduler's open-file-description pool.
 A bootstrap page holds stdio. Further groups of eight descriptions and their
 position locks use native object frames, returned when the last slot retires.
-Ordinary and system slots have separate free lists. A provider index checks
+Of 4096 slots, 64 are reserved for system callers. Each class has a free list.
+UNIX rights tracing keeps marks and a worklist on the description pages. A provider index checks
 exclusive TCP and shared-file ownership under `ofd_table`.
 `fork` and `dup` retain those descriptions, sharing offsets and status flags while
 keeping descriptor flags and tables independent. Each description has a

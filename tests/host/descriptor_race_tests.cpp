@@ -1580,8 +1580,47 @@ void description_pages()
     CHECK(!pool.object_count() && scheduler.open_tables_usage().descriptions.used == 3);
 }
 
+void description_capacity()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    auto vfs = std::make_unique<fs::VirtualFileSystem>();
+    CHECK(vfs->create("/held", fs::NodeType::regular));
+    auto* node = vfs->lookup("/held");
+    CHECK(node);
+    Fixture f;
+    auto& s = f.scheduler;
+    for (usize i = 0; i < 10; ++i)
+    {
+        auto& resources = f.resources(f.process());
+        for (i32 fd = 3; fd < 64; ++fd)
+        {
+            auto id = s.allocate_description({.readable = true, .node = node});
+            CHECK(id && s.install_descriptor(resources, fd, id.value()));
+        }
+    }
+    CHECK(s.open_description_count() == 613);
+    CHECK(s.drain_all_resources());
+    CHECK(!s.open_description_count());
+    DescriptionStore slots;
+    for (usize i = 3; i < 4096; ++i)
+    {
+        if (i == 4032)
+        {
+            CHECK(slots.claim(nullptr, false, {}).status().code() == StatusCode::system_file_limit);
+        }
+        CHECK(slots.claim(nullptr, i >= 4032, {}));
+    }
+    CHECK(!slots.claim(nullptr, true, {}));
+    slots.retire(4095);
+    CHECK(!slots.claim(nullptr, false, {}));
+    CHECK(slots.claim(nullptr, true, {}).value() == 4095);
+    slots.retire(4000);
+    CHECK(slots.claim(nullptr, false, {}).value() == 4000);
+}
+
 int main()
 {
+    description_capacity();
     description_pages();
     detached_ticket_lifetime();
     connect_channels();

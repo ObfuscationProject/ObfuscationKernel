@@ -21,6 +21,8 @@ class DescriptionStore final : private NonCopyable
         std::array<OpenFileDescription, width> records{};
         std::array<DescriptionPositionLock, width> positions{};
         std::array<u16, width> provider_next{};
+        std::array<u16, width> pending{};
+        u32 marked{};
         FilePages* pool{};
         u16 previous{none}, next{none};
         u32 free{0xff};
@@ -124,6 +126,59 @@ public:
                 }
             }
         }
+    }
+
+    // Intrusive worklist: cycle collection must progress even with no free frames.
+    void trace(auto&& edges, auto&& unreachable)
+    {
+        u16 head = none;
+        auto mark = [&](u16 id)
+        {
+            if (!get(id))
+            {
+                return;
+            }
+            auto& page = *pages_[id / width];
+            const auto bit = 1u << (id % width);
+            if (!(page.marked & bit))
+            {
+                page.marked |= bit;
+                page.pending[id % width] = head;
+                head = id;
+            }
+        };
+        for (auto* page : pages_)
+        {
+            if (page)
+            {
+                page->marked = 0;
+            }
+        }
+        visit(
+            [&](const auto& open)
+            {
+                if (open.references > open.unix_queue_references)
+                {
+                    mark(open.slot_id);
+                }
+            }
+        );
+        while (head != none)
+        {
+            const auto id = head;
+            head = pages_[id / width]->pending[id % width];
+            edges(id, mark);
+        }
+        visit(
+            [&](const auto& open)
+            {
+                const auto id = open.slot_id;
+                if (!(pages_[id / width]->marked & (1u << (id % width))))
+                {
+                    unreachable(id);
+                }
+            }
+        );
     }
 
     usize available(bool system) const
