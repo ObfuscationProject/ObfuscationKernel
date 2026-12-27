@@ -49,8 +49,10 @@ inline constexpr usize locks_per_uid = 32;
 inline constexpr usize max_timerfd_objects = 64; // One per window: a client repeats keys with it.
 inline constexpr usize max_signalfd_objects = 16;
 inline constexpr u64 eventfd_counter_max = 0xfffffffffffffffeULL;
-// Linux EP_MAX_NESTS: an epoll instance may watch instances four deep.
+// Linux EP_MAX_NESTS: a chain of instances has at most four links. poll() of
+// its first instance evaluates one level more than epoll_wait() there.
 inline constexpr usize max_epoll_nesting = 4;
+inline constexpr usize max_epoll_depth = max_epoll_nesting + 1;
 
 // Bit 63 distinguishes a recorded edge from an unreported registration.
 inline constexpr u64 epoll_edge_valid = u64{1} << 63;

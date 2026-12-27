@@ -562,6 +562,69 @@ int main()
         }
     }
 
+    // A one-shot that left the set must not swallow the next producer's edge.
+    {
+        const auto inner = linux_call(D::epoll_create1, 0), outer = linux_call(D::epoll_create1, 0);
+        const auto once = linux_call(D::eventfd2, 0, D::nonblock), next = linux_call(D::eventfd2, 0, D::nonblock);
+        const auto id = [&](i64 fd) { return process->fd_table().entry(static_cast<i32>(fd))->description; };
+        const auto add = [&](i64 set, i64 fd, u32 events)
+        {
+            put_event(0, events, static_cast<u64>(fd));
+            CHECK(linux_call(D::epoll_ctl, set, D::epoll_ctl_add, fd, ua(0)) == 0);
+        };
+        add(inner, once, D::epollin | 0x40000000u);
+        add(inner, next, D::epollin);
+        add(outer, inner, D::epollin | D::epollet);
+        CHECK(kernel.scheduler().eventfd_write(id(once), 1, false));
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, 0) == 1);
+        CHECK(linux_call(D::epoll_wait, inner, ua(1024), 4, 0) == 1);
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, 0) == 0);
+        CHECK(kernel.scheduler().eventfd_write(id(next), 1, false));
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, 0) == 1);
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 4, 0) == 0);
+        for (auto fd : {outer, inner, once, next})
+        {
+            CHECK(kernel.posix().close(static_cast<i32>(fd)));
+        }
+    }
+
+    // A chain of four links reports to epoll_wait, poll and an outer edge
+    // alike; a fifth link is refused at either end and in the middle.
+    {
+        std::array<i64, 6> chain{};
+        for (auto& instance : chain)
+        {
+            instance = linux_call(D::epoll_create1, 0);
+        }
+        const auto source = linux_call(D::eventfd2, 1, D::nonblock);
+        const auto link = [&](usize from, i64 to)
+        {
+            put_event(0, D::epollin, 91);
+            return linux_call(D::epoll_ctl, chain[from], D::epoll_ctl_add, to, ua(0));
+        };
+        // From the top down: no target watches anything when it is added.
+        for (usize i = 0; i < 4; ++i)
+        {
+            CHECK(link(i, chain[i + 1]) == 0);
+        }
+        CHECK(link(4, chain[5]) == -40);
+        CHECK(link(5, chain[0]) == -40);
+        CHECK(link(4, chain[0]) == -40); // A loop.
+        CHECK(link(4, source) == 0);
+        CHECK(linux_call(D::epoll_wait, chain[0], ua(1024), 1, 0) == 1);
+        put<ok_pollfd>(1200, {static_cast<i32>(chain[0]), OK_POLLIN, 0});
+        CHECK(linux_call(7, ua(1200), 1, 0) == 1);
+        CHECK(kernel.posix().close(static_cast<i32>(chain[2])));
+        CHECK(link(4, chain[5]) == 0 && link(1, chain[3]) == 0); // 0-1-3-4-5 again has four.
+        chain[2] = linux_call(D::epoll_create1, 0);
+        CHECK(link(2, chain[0]) == -40 && link(5, chain[2]) == -40);
+        for (auto fd : chain)
+        {
+            CHECK(kernel.posix().close(static_cast<i32>(fd)));
+        }
+        CHECK(kernel.posix().close(static_cast<i32>(source)));
+    }
+
     // Two shared instances collect 100 sockets across two descriptor tables.
     {
         auto& scheduler = kernel.scheduler();

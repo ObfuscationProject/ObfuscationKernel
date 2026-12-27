@@ -2099,6 +2099,12 @@ InterruptedWait resume_interrupted_wait(
             fail_runtime(status);
             return InterruptedWait::failed;
         }
+        // An expiry decided the exit after this pick's delivery point: the
+        // wait stays, and the next pick applies the exit.
+        if (kernel.scheduler().pending_exit(chosen.pid))
+        {
+            return InterruptedWait::stay;
+        }
     }
 #endif
     if (probed)
@@ -3456,7 +3462,7 @@ bool resume_needs_lock(
     {
         return dispatch_policy::bkl_dispatch_forced || !kernel.scheduler().single_threaded(process);
     }
-    if (picked.probed || (thread.syscall_pending && !free_owned_wait(process, thread)))
+    if (picked.probed || (thread.syscall_pending && !free_owned_wait(thread)))
     {
         return true;
     }

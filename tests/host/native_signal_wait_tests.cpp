@@ -965,6 +965,55 @@ void backlogged_alarm(Kernel& kernel)
     retire(kernel, g);
 }
 
+// A SIGKILL timer that housekeeping had no budget for: the picked waiter
+// services it itself, and must not run on after the exit is decided.
+void backlogged_kill(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    auto& t = thread(kernel, g.pid, g.peer);
+    only_waiter(kernel, g);
+    auto& scheduler = kernel.scheduler();
+    const auto slot = scheduler.find(g.pid)->process_slot();
+    const auto deadline = mock::now + 1000000000;
+    for (usize i = 1; i <= 1000; ++i)
+    {
+        scheduler.set_process_deadline((slot + i) % sched::max_processes, deadline);
+    }
+    activate(kernel, g, g.peer);
+    // A 64-byte sigevent {value, signo 9, SIGEV_SIGNAL}, then the itimerspec.
+    for (uptr at = info_address; at < info_address + 64; at += 8)
+    {
+        put(at, 0);
+    }
+    put(info_address + 8, 9, 4);
+    expect(call(kernel, g, g.peer, lu::Operation::timer_create, {1, info_address, timeout_address}) == 0);
+    const auto id = std::to_integer<u32>(mock::memory[timeout_address - hw::user_begin]);
+    for (const auto& [offset, value] : {std::pair{0, 0}, {8, 0}, {16, 1}, {24, 0}})
+    {
+        put(info_address + offset, value);
+    }
+    expect(call(kernel, g, g.peer, lu::Operation::timer_settime, {id, 0, info_address, 0}) == 0);
+    input(mask({10}), 1);
+    expect(!begin(kernel, g, g.peer, false, true).complete);
+    mock::entry_trap = {hw::TrapKind::timer};
+    expect(native::step(kernel));
+    mock::now = deadline;
+    const auto entries = mock::entries;
+    for (usize step = 0; step < 8 && scheduler.find(g.pid)->state() != sched::ProcessState::zombie; ++step)
+    {
+        static_cast<void>(native::step(kernel));
+        expect(mock::entries == entries);
+    }
+    expect(scheduler.find(g.pid)->state() == sched::ProcessState::zombie && native::runtime_status().ok());
+    expect(!native::signal_waits.find(t));
+    native::started = true;
+    for (usize i = 1; i <= 1000; ++i)
+    {
+        scheduler.set_process_deadline((slot + i) % sched::max_processes, ~u64{0});
+    }
+    retire(kernel, g);
+}
+
 void remote_timeout(Kernel& kernel)
 {
     const auto g = create(kernel);
@@ -1771,6 +1820,7 @@ int main()
     }
     cancellation_and_wake(kernel, false, false, true);
     backlogged_alarm(kernel);
+    backlogged_kill(kernel);
     remote_timeout(kernel);
     scheduler_steps(kernel, false);
     scheduler_steps(kernel, true);

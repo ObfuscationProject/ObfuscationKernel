@@ -893,6 +893,33 @@ PollWaitIndex* lease_wait_slot(Table& table, const sched::ThreadControlBlock& th
     return nullptr;
 }
 
+// The entry `thread` armed (lease_wait_slot), found by its lease alone.
+template <class Table>
+auto* thread_wait_entry(Table& table, const sched::ThreadControlBlock& thread)
+{
+    const auto owned = [&](auto& entry) { return entry.pid == thread.owner && entry.tid == thread.tid; };
+    if (thread.entry_stack.pool && thread.entry_stack.slot < table.size())
+    {
+        auto& entry = table[thread.entry_stack.slot];
+        return owned(entry) ? &entry : nullptr;
+    }
+    for (auto& entry : table)
+    {
+        if (owned(entry))
+        {
+            return &entry;
+        }
+    }
+    return static_cast<decltype(&*table.begin())>(nullptr);
+}
+
+template <class Table>
+memory::ObjectHandle thread_wait_object(const Table& table, const sched::ThreadControlBlock& thread)
+{
+    const auto* entry = thread_wait_entry(table, thread);
+    return entry ? entry->object : memory::ObjectHandle{};
+}
+
 // Only the owner or its quiescer may read the published object.
 template <class Table, typename Wait>
 const sched::ThreadControlBlock* unlink_wait_index(
@@ -1859,7 +1886,7 @@ std::optional<i64> resume_owned_wait(
 // WAIT or a sleep. free_owned_wait: the running thread's finished wait is
 // one of them (only its own records are read); resume_free_wait settles it
 // as resume_owned_wait does, without the kernel lock.
-bool free_owned_wait(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
+bool free_owned_wait(const sched::ThreadControlBlock& thread);
 std::optional<i64> resume_free_wait(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -2255,6 +2282,24 @@ bool private_child_reap(Kernel& kernel);
 // threads parked in waits can take, then ends each job-control park of a
 // running Linux process whose interrupting signal is gone.
 bool private_jobctl_discard_stop(Kernel& kernel, const sched::ProcessControlBlock& process, u32 signal);
+
+// One group send under the signal gate and the task table: no member's
+// parent, group or session changes, so its stops ask once whether the group
+// is orphaned.
+class GroupStopScope final : private NonCopyable
+{
+public:
+    GroupStopScope();
+    ~GroupStopScope();
+
+    bool orphaned(Kernel& kernel, sched::ProcessId group);
+
+private:
+    GroupStopScope* outer_;
+    sched::ProcessId group_{};
+    bool orphaned_{};
+};
+
 void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u32 signal);
 bool private_jobctl_stop_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
 void private_jobctl_settle(Kernel& kernel);
@@ -4905,6 +4950,7 @@ bool tcp_immediate_frame(
 // Private captured receive ownership, integrated by the serialized runtime.
 [[maybe_unused]] Status linux_udp_receive_invariant(Status status);
 [[maybe_unused]] memory::ObjectHandle linux_udp_receive_object(sched::ProcessId pid, sched::ThreadId tid);
+memory::ObjectHandle linux_udp_receive_object(const sched::ThreadControlBlock& thread);
 LinuxUdpReceiveStore::Member* linux_udp_receive_member(memory::ObjectHandle object);
 SyscallOrigins::LinuxUdpReceiveBinding linux_udp_receive_binding(
     memory::ObjectHandle object,

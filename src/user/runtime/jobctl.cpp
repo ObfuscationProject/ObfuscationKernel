@@ -562,15 +562,44 @@ void jobctl_orphan_pass(
 }
 } // namespace
 
+namespace
+{
+constinit GroupStopScope* group_stop{}; // Under the signal gate.
+} // namespace
+
+GroupStopScope::GroupStopScope()
+    : outer_(group_stop)
+{
+    group_stop = this;
+}
+
+GroupStopScope::~GroupStopScope()
+{
+    group_stop = outer_;
+}
+
+bool GroupStopScope::orphaned(Kernel& kernel, sched::ProcessId group)
+{
+    if (group != group_)
+    {
+        orphaned_ = kernel.scheduler().process_group_orphaned(group);
+        group_ = group;
+    }
+    return orphaned_;
+}
+
 bool private_jobctl_discard_stop(Kernel& kernel, const sched::ProcessControlBlock& process, u32 signal)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     // Linux get_signal: TSTP, TTIN and TTOU to an orphaned group are dropped,
     // and init (SIGNAL_UNKILLABLE) never stops on a default action. The signal
     // is in the recipient's numbering: native SIGSTOP is 19, Linux MIPS is 23.
-    return process.pid() == sched::user_init_pid
-           || (signal != jobctl_numbering(process).stop
-               && kernel.scheduler().process_group_orphaned(process.process_group_id()));
+    if (process.pid() == sched::user_init_pid || signal == jobctl_numbering(process).stop)
+    {
+        return process.pid() == sched::user_init_pid;
+    }
+    const auto group = process.process_group_id();
+    return group_stop ? group_stop->orphaned(kernel, group) : kernel.scheduler().process_group_orphaned(group);
 }
 
 void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u32 signal)
@@ -1048,6 +1077,7 @@ KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId grou
     const SignalHold signal_hold; // Signal state (WP7b).
     // The group is enumerated and signalled under the task table (spec 4.7).
     const TaskTableHold table{kernel.scheduler().task_table_lock(), true};
+    GroupStopScope stops;
     // Snapshot PIDs only; each send may change the process table.
     std::array<u32, sched::max_processes> targets;
     usize count = 0;
@@ -1476,7 +1506,7 @@ struct PtyWaitAccess
         Selection& out
     )
     {
-        const auto object = pty_wait_object(process.pid(), thread.tid);
+        const auto object = thread_wait_object(pty_waits, thread);
         if (!object.pool)
         {
             return false;

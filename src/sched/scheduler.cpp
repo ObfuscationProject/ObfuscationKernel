@@ -4679,7 +4679,20 @@ u64 SchedulerState::wakes(WakeSource source) const
 void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource source)
 {
     // Channel buckets and task locks only (spec 4.3 A2).
-    wake_sequences_[wake_sequence_bucket(reason, key)].fetch_add(1, std::memory_order_acq_rel);
+    // Serials come from one counter, so a sample that shows this serial or a
+    // later one also shows the condition committed before it.
+    u32 serial{};
+    if constexpr (!smp::concurrent_locks && !__STDC_HOSTED__)
+    {
+        // One CPU, interrupts masked; i386 has no XADD.
+        serial = wake_serial_.load(std::memory_order_relaxed) + 1;
+        wake_serial_.store(serial, std::memory_order_relaxed);
+    }
+    else
+    {
+        serial = wake_serial_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    }
+    wake_sequences_[wake_sequence_bucket(reason, key)].store(serial, std::memory_order_release);
     std::array<WaitHashTicket, WaitChannels::wake_batch> batch{};
     u64 cutoff{};
     for (;;)

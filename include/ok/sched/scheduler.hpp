@@ -1869,13 +1869,23 @@ public:
     // it made true (today the kernel lock), never a task lock.
     void wake_waiters(ThreadWaitReason reason, u64 key, WakeSource source = WakeSource::thread);
 
-    // A hashed count of wake_waiters calls per channel, bumped before the
-    // channel's waiters are taken. A reader that samples it before checking a
-    // readiness condition sees it move with every later commit of that
-    // condition's producer (EPOLLET; collisions only report early).
+    // The serial of the last wake_waiters call per hashed channel, stored
+    // before the channel's waiters are taken. A reader that samples it before
+    // checking a readiness condition sees it move with every later commit of
+    // that condition's producer (EPOLLET; collisions only report early).
     [[nodiscard]] u32 wake_sequence(ThreadWaitReason reason, u64 key) const
     {
         return wake_sequences_[wake_sequence_bucket(reason, key)].load(std::memory_order_acquire);
+    }
+
+    // Whether serial `wake` is later than `last`, by their age, which the
+    // wrap of the counter does not disturb. The latest serial of a set of
+    // channels only moves forward with a wake: a channel that leaves the set
+    // can neither look like one nor hide one.
+    [[nodiscard]] bool wake_follows(u32 wake, u32 last) const
+    {
+        const u32 now = wake_serial_.load(std::memory_order_acquire);
+        return now - wake < now - last;
     }
 
     // The wakes producers owe between their commit and their wake_waiters
@@ -2752,7 +2762,8 @@ private:
         return static_cast<usize>(mixed >> 56) % wake_sequence_buckets;
     }
 
-    std::array<std::atomic<u32>, wake_sequence_buckets> wake_sequences_{}; // Lock-free counters.
+    std::atomic<u32> wake_serial_{};
+    std::array<std::atomic<u32>, wake_sequence_buckets> wake_sequences_{}; // Last serial, lock-free.
     // A description's contribution to its pipes' endpoint counts, under
     // ofd_table and the pipe locks: `delta` +1 at its first reference, -1 at
     // its last release.
