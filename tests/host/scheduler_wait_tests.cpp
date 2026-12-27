@@ -1078,8 +1078,108 @@ void test_sparse_slots()
     CHECK(visits(s.processes().indices()) == 1 && s.find(pid));
 }
 
+void test_pty_field()
+{
+    using Op = ConsoleControlOperation;
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto pid = f.create();
+    CHECK(s.activate(pid));
+    auto& owner = *s.find(pid);
+    owner.set_execution(ProcessExecution::user_process);
+    owner.leader().native_active = true;
+    auto& resources = owner.resources();
+    auto pair = s.prepare_pty_pair(pid, 0);
+    CHECK(pair && pair.value().validate());
+    const auto fds = pair.value().descriptors();
+    pair.value().publish_checked();
+    const auto master = resources.files.entry(fds[0])->description;
+    const auto slave = resources.files.entry(fds[1])->description;
+    const auto subject = s.terminal_subject(slave).value();
+    const auto endpoint = s.open_description(master)->pty_endpoint;
+    static u64 revoked{}, woken{};
+    static SchedulerState* current{};
+    current = &s;
+    const auto bind = [&](u64 generation)
+    {
+        const TtyLock::Guard tty(s.tty_lock());
+        if (!s.pty_recipient(endpoint))
+        {
+            return false;
+        }
+        s.watch_pty(
+            endpoint,
+            generation,
+            [](u64 old) -> PtyField::Wake
+            {
+                CHECK(current->tty_lock().owned_by_current_cpu());
+                revoked = old;
+                return []
+                {
+                    CHECK(!current->tty_lock().owned_by_current_cpu());
+                    ++woken;
+                };
+            }
+        );
+        return true;
+    };
+    const auto echo = [&](bool on)
+    {
+        auto mode = tty::raw_pair_termios();
+        if (on)
+        {
+            mode.lflag |= tty::lflag::echo;
+        }
+        CHECK(s.terminal_control(subject, {.operation = Op::set_now, .termios = mode}));
+    };
+    const auto group = [&](ProcessId id)
+    { CHECK(s.terminal_control(subject, {.operation = Op::set_foreground, .scalar = static_cast<i32>(id)})); };
+    echo(true);
+    CHECK(!bind(1));
+    CHECK(s.terminal_control(subject, {.operation = Op::acquire}) && bind(1));
+    group(pid);
+    echo(true);
+    CHECK(!revoked);
+    echo(false);
+    CHECK(revoked == 1 && woken == 1 && !bind(2));
+    echo(true);
+    CHECK(bind(2));
+    const auto child = s.fork_process(pid).value();
+    CHECK(s.set_process_group(pid, child, child) && revoked == 1);
+    group(child);
+    CHECK(revoked == 2 && bind(3));
+    const auto other = s.fork_process(pid).value();
+    CHECK(s.set_process_group(pid, other, child));
+    CHECK(s.exit_process(child, 0) && revoked == 2);
+    CHECK(s.create_session(other) && revoked == 3 && !bind(4));
+    // A retained zombie can reserve a number but cannot receive text.
+    group(child);
+    CHECK(!bind(4));
+    const auto moved = s.fork_process(pid).value();
+    CHECK(s.set_process_group(pid, moved, child) && bind(4));
+    CHECK(s.set_process_group(pid, moved, pid) && revoked == 4 && !bind(5));
+    CHECK(s.set_process_group(pid, moved, child) && bind(5));
+    CHECK(s.exit_thread(moved, s.find(moved)->leader().tid).value() == 0 && revoked == 5 && !bind(6));
+    group(pid);
+    CHECK(bind(6));
+    CHECK(s.terminal_control(subject, {.operation = Op::detach}) && revoked == 6 && !bind(7));
+    CHECK(s.terminal_control(subject, {.operation = Op::acquire}) && bind(7));
+    const auto last = s.fork_process(pid).value();
+    CHECK(s.set_process_group(pid, last, last));
+    group(last);
+    CHECK(revoked == 7 && bind(8));
+    CHECK(s.exit_process(last, 0) && revoked == 8 && !bind(9));
+    group(pid);
+    CHECK(bind(9));
+    CHECK(s.exit_process(moved, 0) && s.exit_process(other, 0));
+    CHECK(s.close_descriptor(resources, fds[1]) && revoked == 9 && woken == 9 && !bind(10));
+    CHECK(s.close_descriptor(resources, fds[0]) && !bind(10));
+    CHECK(s.drain_all_resources());
+}
+
 int main()
 {
+    test_pty_field();
     test_resource_visits();
     test_sparse_slots();
     test_exiting_slice();

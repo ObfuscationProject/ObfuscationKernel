@@ -504,7 +504,12 @@ Status SchedulerState::release_description(u16 id)
             const bool master = pty_endpoint.side == private_pty::Side::master;
             const auto retired_pty = [&]
             {
+                PtyNotification notice;
                 const TtyLock::Guard tty(tty_lock_);
+                if (pty_field_.active.load(std::memory_order_relaxed) && pty_transport_.open_count(pty_endpoint) == 1)
+                {
+                    revoke_pty({static_cast<u16>(pty_endpoint.slot + 1), pty_endpoint.generation}, notice);
+                }
                 auto retired = pty_transport_.retire(pty_endpoint);
                 if (retired)
                 {

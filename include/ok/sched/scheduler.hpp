@@ -1818,6 +1818,10 @@ public:
         return console_terminal_;
     }
 
+    // Check and watch in one tty hold, with the window lock inside it.
+    [[nodiscard]] bool pty_recipient(private_pty::Handle master);
+    PtyField& watch_pty(private_pty::Handle master, u64 generation, PtyField::Revoke revoke);
+
     [[nodiscard]] Result<TerminalSubject> terminal_subject(u16 description) const;
     [[nodiscard]] std::optional<TerminalRef> controlling_terminal(const ProcessControlBlock& process) const;
     [[nodiscard]] TerminalJobFacts terminal_job_facts(ProcessId pid, TerminalRef ref) const;
@@ -2446,7 +2450,11 @@ private:
     void hangup_console(u32 epoch);
     void hangup_exiting_leader(ProcessControlBlock& process);
     void remember_hangup(ProcessId leader, ProcessId foreground, u16 terminal);
-    void clear_association(TerminalRef ref, Terminal& target);
+    void clear_association(TerminalRef ref, Terminal& target, PtyNotification& notice);
+    bool live_recipient(ProcessId session, ProcessId group, ProcessId leaving = 0);
+    void leave_pty_group(const ProcessControlBlock& process, PtyNotification& notice);
+    void revoke_pty(TerminalRef ref, PtyNotification& notice);
+    PtyField pty_field_{};
     [[nodiscard]] tty::Termios console_read_termios() const;
     void wake_pty(private_pty::Handle endpoint, u8 wakes);
     // Under the tty lock: owes the channels wake_pty(endpoint, wakes) wakes.
