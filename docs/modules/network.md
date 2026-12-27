@@ -160,6 +160,9 @@ Layers:
 - TCP uses one persist timer for queued data and an unsent FIN (RFC 9293
   §3.8.6.1 and RFC 1122 §4.2.2.17). Each probe carries the current ACK.
   A pending ACK goes first because the peer may reject the probe sequence.
+  When probes cross and both advance the receive head, an out-of-window
+  empty ACK may suggest a reply sequence within the submitted flight.
+  This rate-limited correction neither accepts the ACK nor changes credit.
 
   | State and event | Action |
   |---|---|

@@ -462,6 +462,18 @@ void simultaneous_probes()
         CHECK(!a.snapshot().retransmissions && !b.snapshot().retransmissions);
         now = a.snapshot().retransmit_deadline;
     }
+    auto pa = take(a, now), pb = take(b, now);
+    std::array<std::byte, 8> read{};
+    CHECK(a.read(read).value() == 8 && b.read(read).value() == 8);
+    input(a, pb, now);
+    input(b, pa, now);
+    exchange(now);
+    // The first ACKs crossed one byte behind the new receive heads.
+    CHECK(a.snapshot().send_buffered == 1 && b.snapshot().send_buffered == 1);
+    exchange(now);
+    CHECK(!a.snapshot().send_buffered && !b.snapshot().send_buffered);
+    CHECK(!next(a, now) && !next(b, now));
+    CHECK(a.read(read).value() == 1 && b.read(read).value() == 1);
 }
 
 void persist_shrink()

@@ -720,7 +720,18 @@ private:
             static_cast<u32>(seg.payload.size()) + ((f.flags & tcp_syn) ? 1u : 0u) + ((f.flags & tcp_fin) ? 1u : 0u);
         if (!acceptable(f.sequence, length))
         {
-            if (!(f.flags & tcp_rst))
+            // Crossed probes can both advance RCV.NXT. Use the peer's hint
+            // only to sequence a reply within bytes already submitted.
+            if (!length && f.flags == tcp_ack && f.acknowledgment != snd_nxt_
+                && between(f.acknowledgment, snd_una_, snd_max_))
+            {
+                if (!challenge_seen_ || now >= challenge_deadline_)
+                {
+                    correction_ = f.acknowledgment;
+                    return challenge(now);
+                }
+            }
+            else if (!(f.flags & tcp_rst))
             {
                 pending_ack_ = true;
             }
@@ -950,53 +961,9 @@ public:
         Plan next{};
         next.active = true;
         next.destination = peer_;
-        const bool syn_outstanding = state_ == State::syn_sent || state_ == State::syn_received;
-        const u8 syn_flags = static_cast<u8>(tcp_syn | (state_ == State::syn_received ? tcp_ack : 0));
-        if (reset_pending_)
+        if (!select_output(next, now))
         {
-            next.kind = Kind::reset;
-            next.destination = reset_peer_;
-            next.fields.sequence = reset_seq_;
-            next.fields.flags = tcp_rst;
-        }
-        else if (pending_syn_)
-        {
-            next.kind = (rtx_.active && passive_) ? Kind::retry : Kind::syn;
-            next.fields.sequence = iss_;
-            next.fields.flags = syn_flags;
-        }
-        else if (rtx_.due && rtx_.persist == Persist::off)
-        {
-            next.kind = Kind::retry;
-            next.fields.sequence = snd_una_;
-            if (syn_outstanding)
-            {
-                next.fields.flags = syn_flags;
-            }
-            else if (!head(next))
-            {
-                return std::optional<PreparedPacket>{};
-            }
-        }
-        else if (retransmit_head_ && sending() && rtx_.persist == Persist::off)
-        {
-            next.kind = Kind::fast;
-            next.fields.sequence = snd_una_;
-            if (!head(next))
-            {
-                retransmit_head_ = false;
-                return std::optional<PreparedPacket>{};
-            }
-        }
-        else if (!sending() || !send_next(next, now))
-        {
-            if (!pending_ack_)
-            {
-                return std::optional<PreparedPacket>{};
-            }
-            next.kind = Kind::ack;
-            next.fields.sequence = snd_nxt_;
-            next.fields.flags = tcp_ack;
+            return std::optional<PreparedPacket>{};
         }
         next.fields.source_port = local_.port;
         next.fields.destination_port = next.destination.port;
@@ -1081,6 +1048,7 @@ public:
         if (accepted && (sent.fields.flags & tcp_ack))
         {
             advertised_ = sent.fields.window;
+            correction_.reset();
             pending_ack_ = false;
             ack_deadline_ = 0;
         }
@@ -1399,9 +1367,82 @@ private:
         return false;
     }
 
-    // New data within min(peer window, congestion window), then the FIN, then
-    // a probe of a zero window once the persist timer expired.
-    bool send_next(Plan& next, u64 now)
+    bool select_output(Plan& next, u64 now)
+    {
+        const bool syn_outstanding = state_ == State::syn_sent || state_ == State::syn_received;
+        const u8 syn_flags = static_cast<u8>(tcp_syn | (state_ == State::syn_received ? tcp_ack : 0));
+        if (reset_pending_)
+        {
+            next.kind = Kind::reset;
+            next.destination = reset_peer_;
+            next.fields.sequence = reset_seq_;
+            next.fields.flags = tcp_rst;
+        }
+        else if (pending_syn_)
+        {
+            next.kind = (rtx_.active && passive_) ? Kind::retry : Kind::syn;
+            next.fields.sequence = iss_;
+            next.fields.flags = syn_flags;
+        }
+        else if (rtx_.due && rtx_.persist == Persist::off)
+        {
+            next.kind = Kind::retry;
+            next.fields.sequence = snd_una_;
+            if (syn_outstanding)
+            {
+                next.fields.flags = syn_flags;
+            }
+            else if (!head(next))
+            {
+                return false;
+            }
+        }
+        else if (retransmit_head_ && sending() && rtx_.persist == Persist::off)
+        {
+            next.kind = Kind::fast;
+            next.fields.sequence = snd_una_;
+            if (!head(next))
+            {
+                retransmit_head_ = false;
+                return false;
+            }
+        }
+        else if (sending() && peer_window_ && send_next(next))
+        {
+            return true;
+        }
+        else
+        {
+            if (sending() && !peer_window_ && (tx_size_ || (write_shutdown_ && !fin_acknowledged_)))
+            {
+                persist(PersistEvent::blocked, now);
+            }
+            const bool probe = rtx_.persist != Persist::off && rtx_.due;
+            // A peer can reject a probe before processing its ACK.
+            if (pending_ack_ || (probe && ack_deadline_))
+            {
+                next.kind = Kind::ack;
+                next.fields.sequence = correction_.value_or(snd_nxt_);
+                next.fields.flags = tcp_ack;
+            }
+            else if (probe)
+            {
+                next.kind = Kind::probe;
+                next.payload = tx_size_ ? 1 : 0;
+                // Probe an unsent FIN with an old sequence, consuming no credit.
+                next.fields.sequence = tx_size_ ? snd_una_ : snd_una_ - 1;
+                next.fields.flags = tx_size_ ? tcp_ack | tcp_psh : tcp_ack;
+            }
+            else
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Ordinary output spends both congestion and peer credit.
+    bool send_next(Plan& next)
     {
         const usize sent = sent_data(), unsent = tx_size_ > sent ? tx_size_ - sent : 0;
         const u32 limit = cc_.window() < peer_window_ ? cc_.window() : peer_window_;
@@ -1416,31 +1457,6 @@ private:
             return true;
         }
         const bool fin_pending = !unsent && write_shutdown_ && snd_nxt_ == fin_sequence() && !fin_acknowledged_;
-        if ((unsent || fin_pending) && !peer_window_ && !outstanding())
-        {
-            persist(PersistEvent::blocked, now);
-            // A probe can be rejected before its ACK field is processed.
-            if (rtx_.due && ack_deadline_)
-            {
-                pending_ack_ = true;
-            }
-            if (!rtx_.due || pending_ack_)
-            {
-                return false;
-            }
-            next.kind = Kind::probe;
-            if (fin_pending)
-            {
-                // An old sequence elicits the current window without consuming FIN.
-                next.fields.sequence = snd_nxt_ - 1;
-                next.fields.flags = tcp_ack;
-                return true;
-            }
-            next.fields.flags = tcp_ack | tcp_psh;
-            next.offset = sent;
-            next.payload = 1;
-            return true;
-        }
         if (fin_pending && usable)
         {
             next.kind = Kind::fin;
@@ -1586,6 +1602,7 @@ private:
             peer_window_ -= min(peer_window_, ack - snd_una_);
         }
         snd_una_ = ack;
+        correction_.reset();
         if (before(snd_nxt_, snd_una_))
         {
             snd_nxt_ = snd_una_;
@@ -1830,6 +1847,7 @@ private:
         advertised_ = 0;
         receive_consumed_ = 0;
         timed_.reset();
+        correction_.reset();
         ack_deadline_ = 0;
         orphaned_ = read_shutdown_ = false;
         state_ = State::closed;
@@ -1874,6 +1892,7 @@ private:
     u64 rto_{1000}, srtt8_{}, variance4_{}, last_now_{}, next_token_{}, time_wait_deadline_{}, fin_wait_deadline_{},
         challenge_deadline_{};
     std::optional<u64> timed_{};
+    std::optional<u32> correction_{};
     usize advertised_{};
     u64 receive_consumed_{};
     u64 rtt_sent_at_{}, ack_deadline_{};
