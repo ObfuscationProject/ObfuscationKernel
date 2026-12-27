@@ -443,12 +443,20 @@ run concurrently at their blocking points). A work item is pending from
 queueing until a worker takes it; queueing a pending item does nothing.
 The item may queue itself again while it runs, on the same queue or another
 one, but it never runs twice at once: an unbound queue passes over an item
-that still runs, an ordered queue waits for it. The function may free its
-item, so the kernel keeps running items by address in a list of its own
-(`WorkRun`) and does not touch an item once its function started.
+that still runs, an ordered queue waits for it.
 
-`flush_work` waits until the item is neither pending nor running, and
-`flush_workqueue` until everything queued before has run or was cancelled.
+Every submission has a serial that is never used again, and ends when its
+function returned or when it was removed. The kernel follows submissions in
+records of its own under the work lock: `WorkRun` for a function that runs,
+`WorkWait` for a caller that waits, both by serial. It does not look at an
+item once its function started, so the function may free the item, also while
+others flush or cancel it, or use the storage for a new one. A new item
+(`WorkItem{}`) has serial 0 and is not taken for the old one. Initialize the
+storage of a live item again only while it is idle.
+
+`flush_work` waits for the latest submission of the item before the call, not
+for one the item makes meanwhile. `flush_workqueue` waits until everything
+queued before has run or was removed.
 `cancel_work_sync` removes a pending item, waits for a running one, and
 refuses to queue the item until it returns: the caller may then free it. Its
 result says whether the item was pending, also when it had to wait as well.

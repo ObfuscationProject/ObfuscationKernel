@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -896,6 +898,93 @@ void work_between_queues()
     destroy_queue(state.second);
 }
 
+// Lets the tasks run for a while; a wait that never ends shows as a task that
+// did not exit.
+bool settles(const KernelTask& task)
+{
+    for (unsigned i = 0; i < 1000 && task.state != KernelTaskState::exited; ++i)
+    {
+        static_cast<void>(tasks.run_pending(1));
+    }
+    return task.state == KernelTaskState::exited;
+}
+
+// A function that gives its item's storage away while others wait for the
+// item: they do not look at it again. What the storage holds next looks like
+// a pending item here.
+void work_freed_under_waiters()
+{
+    auto* queue = make_queue(WorkQueueKind::unbound, 2);
+
+    struct State
+    {
+        ModuleWorkQueue* queue;
+        bool requeue;
+        bool running{false};
+        WorkItem item{};
+    };
+
+    for (const bool cancel : {false, true})
+    {
+        State state{queue, cancel};
+        state.item.data = &state;
+        state.item.function = [](WorkItem* work)
+        {
+            auto& run = *static_cast<State*>(work->data);
+            CHECK(!run.running);
+            run.running = true;
+            CHECK(!run.requeue || tasks.queue_work(*run.queue, *work));
+            for (int i = 0; i < 4; ++i)
+            {
+                tasks.yield();
+            }
+            std::memset(static_cast<void*>(work), 0, sizeof(*work));
+            work->state = WorkState::pending;
+        };
+        CHECK(tasks.queue_work(*queue, state.item));
+        step([&] { return state.running; });
+        auto& waiter = spawn(
+            cancel ? [](void* data) { return tasks.cancel_work_sync(*static_cast<WorkItem*>(data)).value() ? 1 : 2; }
+                   : [](void* data) { return tasks.flush_work(*static_cast<WorkItem*>(data)).value() ? 1 : 2; },
+            &state.item
+        );
+        CHECK(tasks.wake(waiter));
+        CHECK(settles(waiter) && finish(waiter) == 1);
+    }
+    destroy_queue(queue);
+}
+
+// A function that makes a new item in the storage of its own and waits for
+// it: the new item is not the one that runs.
+void work_storage_reused()
+{
+    struct State
+    {
+        ModuleWorkQueue* other;
+        WorkItem item{};
+        Completion done{};
+        bool ran{false};
+    } state{make_queue(WorkQueueKind::ordered, 1)};
+
+    auto* queue = make_queue(WorkQueueKind::ordered, 1);
+    state.item.data = &state;
+    state.item.function = [](WorkItem* work)
+    {
+        auto& run = *static_cast<State*>(work->data);
+        auto* next = new (work) WorkItem{};
+        next->data = &run;
+        next->function = [](WorkItem* item) { tasks.complete(static_cast<State*>(item->data)->done, false); };
+        CHECK(tasks.queue_work(*run.other, *next));
+        CHECK(tasks.wait_for(run.done, WaitMode::uninterruptible, 200 * ms));
+        CHECK(tasks.cancel_work_sync(*next)); // Not a wait for itself either.
+        run.ran = true;
+    };
+    CHECK(tasks.queue_work(*queue, state.item));
+    CHECK(tasks.flush(*queue) && state.ran);
+    destroy_queue(queue);
+    destroy_queue(state.other);
+}
+
 // A queue is not stopped under a timer that still has to use it.
 void delayed_lifetime()
 {
@@ -1215,9 +1304,10 @@ struct WorkModel
                 case 7:
                     if (!item.timer)
                     {
-                        const bool active = item.pending || item.running;
+                        const auto target = item.pending ? item.pending : item.running;
                         auto flushed = tasks.flush_work(item.work.work);
-                        CHECK(flushed && flushed.value() == active && !item.running && !item.pending);
+                        CHECK(flushed && flushed.value() == (target != 0));
+                        CHECK((!item.running || item.running > target) && (!item.pending || item.pending > target));
                     }
                     break;
                 case 8:
@@ -1805,6 +1895,8 @@ int main()
     work_queues();
     work_cancellation();
     work_between_queues();
+    work_freed_under_waiters();
+    work_storage_reused();
     delayed_lifetime();
     rcu();
     CHECK(tasks.statistics().canary_failures == 0 && tasks.statistics().live == 0);

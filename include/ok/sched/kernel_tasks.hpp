@@ -111,8 +111,10 @@ enum class WorkState : u8
 // A work item: `function(item)` runs in a worker task of the queue it was
 // queued on and may sleep. It is pending from queueing until a worker takes
 // it, so it may queue itself again while it runs; it never runs twice at once.
-// The function may free the item it was called with. `queue` and `sequence`
-// belong to a pending item.
+// The function may free the item it was called with, or use its storage for a
+// new one. `sequence` is the serial of the item's latest submission, 0 in a
+// new item: with the address it tells one item from the next in its place.
+// `queue` belongs to a pending item.
 struct WorkItem
 {
     void (*function)(WorkItem* item){nullptr};
@@ -294,15 +296,32 @@ struct FifoTaskPolicy
 
 static_assert(TaskRunPolicy<FifoTaskPolicy>);
 
-// One work function a worker runs now. The function may free its item, so
-// `item` is an address to compare, never one to follow.
+// Every submission of a work item has a serial of its own, never used again.
+// It ends when its function returned or when it was removed. What follows a
+// submission are kernel records under the work lock, by serial: nothing looks
+// at an item once its function started.
+
+// One work function a worker runs now.
 struct WorkRun
 {
-    const WorkItem* item{nullptr};
+    const WorkItem* item{nullptr}; // An address to compare.
     const KernelTask* task{nullptr};
-    u64 sequence{0};
-    ModuleWorkQueue* again{nullptr}; // Holds the item's next run meanwhile.
+    ModuleWorkQueue* queue{nullptr};
+    u64 serial{0};
+    u64 latest{0};                   // The item's latest submission: this one or a later.
+    ModuleWorkQueue* again{nullptr}; // Lists that later one, passed over meanwhile.
     WorkRun* next{nullptr};
+};
+
+// A wait for submissions to end: the one with `serial`, or `remaining` ones
+// that `queue` had up to `serial`. Lives on the waiter's stack.
+struct WorkWait
+{
+    const ModuleWorkQueue* queue{nullptr};
+    u64 serial{0};
+    usize remaining{0};
+    TaskWaitQueue done{};
+    WorkWait* next{nullptr};
 };
 
 // Kernel-owned state of a work queue (allocated by the glue). Its items and
@@ -322,7 +341,6 @@ struct ModuleWorkQueue
     std::array<WorkRun, work_queue_max_active> running{};
     WorkItem* head{nullptr};
     WorkItem* tail{nullptr};
-    u64 sequence{0};
     u64 completed{0};
     TaskWaitQueue idle{}; // Workers wait here for items.
     std::array<char, kernel_task_name_capacity> name{};
@@ -889,14 +907,9 @@ public:
             return Status::denied("cannot wait in this context");
         }
         const bool cancelled = cancel_timer(timer);
-        while (running_timer_.load(std::memory_order_acquire) == &timer)
+        if (auto status = join_timer(&timer); !status)
         {
-            if (Platform::cpu() == task_cpu)
-            {
-                return Status::denied("a timer callback cannot wait for itself");
-            }
-            rcu_.state.checkpoint();
-            Platform::relax();
+            return status;
         }
         return cancelled;
     }
@@ -969,7 +982,7 @@ public:
                 if (item != nullptr)
                 {
                     static_cast<void>(unlink_work(*item));
-                    begin_run(queue.running[index], *item, queue.worker[index]);
+                    begin_run(queue, index, *item);
                 }
                 else if (queue.stopping && queue.head == nullptr)
                 {
@@ -994,16 +1007,9 @@ public:
                 continue;
             }
             item->function(item);
-            {
-                WorkQueueGuard guard(work_lock_);
-                auto* again = end_run(queue.running[index]);
-                ++queue.completed;
-                if (again != nullptr && again != &queue)
-                {
-                    wake_up(again->idle, 1); // Its workers passed the item over.
-                }
-            }
-            wake_up(work_done_, 0);
+            WorkQueueGuard guard(work_lock_);
+            end_run(queue.running[index]);
+            ++queue.completed;
         }
     }
 
@@ -1028,67 +1034,55 @@ public:
         {
             return Status::denied("cannot wait in this context");
         }
-
-        struct Flush
-        {
-            BasicKernelTasks* self;
-            ModuleWorkQueue* queue;
-            u64 target;
-        } flush{this, &queue, 0};
-
+        WorkWait pending{&queue};
         {
             WorkQueueGuard guard(work_lock_);
-            flush.target = queue.sequence;
-        }
-        return wait(
-            work_done_,
-            [](void* data)
+            pending.serial = work_serial_;
+            for (const auto* item = queue.head; item != nullptr; item = item->next)
             {
-                auto* f = static_cast<Flush*>(data);
-                WorkQueueGuard guard(f->self->work_lock_);
-                for (auto* item = f->queue->head; item != nullptr; item = item->next)
-                {
-                    if (item->sequence <= f->target)
-                    {
-                        return false;
-                    }
-                }
-                for (const auto& run : f->queue->running)
-                {
-                    if (run.item != nullptr && run.sequence <= f->target)
-                    {
-                        return false;
-                    }
-                }
-                return true;
-            },
-            &flush,
-            WaitMode::uninterruptible,
-            wait_forever
-        );
+                ++pending.remaining;
+            }
+            for (const auto& run : queue.running)
+            {
+                pending.remaining += run.item != nullptr;
+            }
+            begin_wait(pending);
+        }
+        return finish_wait(pending);
     }
 
-    // Waits until `item` is neither pending nor running. True when it had
-    // been pending or running.
+    // Waits until the item's latest submission before the call has run or was
+    // removed. True when there was one that had not ended.
     Result<bool> flush_work(WorkItem& item)
     {
         if (!wait_allowed(__func__))
         {
             return Status::denied("cannot wait in this context");
         }
+        WorkWait latest{};
         {
             WorkQueueGuard guard(work_lock_);
             const auto* run = find_run(item);
-            if (run == nullptr && item.state != WorkState::pending)
-            {
-                return false;
-            }
             if (run != nullptr && run->task == current_task())
             {
                 return Status::invalid_argument("a work item cannot wait for itself");
             }
+            if (item.state == WorkState::pending)
+            {
+                latest.serial = item.sequence;
+            }
+            else if (run != nullptr)
+            {
+                latest.serial = run->serial;
+            }
+            else
+            {
+                return false;
+            }
+            latest.remaining = 1;
+            begin_wait(latest);
         }
-        if (auto status = wait_idle(item); !status)
+        if (auto status = finish_wait(latest); !status)
         {
             return status;
         }
@@ -1163,19 +1157,12 @@ public:
     // queue_delayed. True when it was pending before.
     bool modify_delayed(ModuleWorkQueue& queue, DelayedWork& work, u64 delay_ns, u8 owner)
     {
-        bool was = false;
+        WorkQueueGuard guard(work_lock_);
+        const bool was = work.work.state == WorkState::pending;
+        if (admits(queue, work.work, delay_ns != 0))
         {
-            WorkQueueGuard guard(work_lock_);
-            was = work.work.state == WorkState::pending;
-            if (admits(queue, work.work, delay_ns != 0))
-            {
-                static_cast<void>(remove_pending(work.work, &work));
-                submit_delayed(queue, work, delay_ns, owner);
-            }
-        }
-        if (was)
-        {
-            wake_up(work_done_, 0); // A flush no longer waits for this one.
+            static_cast<void>(remove_pending(work.work, &work));
+            submit_delayed(queue, work, delay_ns, owner);
         }
         return was;
     }
@@ -1183,15 +1170,8 @@ public:
     // Disarms delayed work or removes it from its queue. True when it was pending.
     bool cancel_delayed(DelayedWork& work)
     {
-        {
-            WorkQueueGuard guard(work_lock_);
-            if (!remove_pending(work.work, &work))
-            {
-                return false;
-            }
-        }
-        wake_up(work_done_, 0);
-        return true;
+        WorkQueueGuard guard(work_lock_);
+        return remove_pending(work.work, &work);
     }
 
     Result<bool> cancel_delayed_sync(DelayedWork& work)
@@ -1430,24 +1410,26 @@ private:
 
     // ---- Work items, under work_lock_ ------------------------------------------
 
+    // The run of this item: one of an item that had the storage before has
+    // another serial.
     [[nodiscard]] WorkRun* find_run(const WorkItem& item) const
     {
         auto* run = runs_;
-        while (run != nullptr && run->item != &item)
+        while (run != nullptr && (run->item != &item || run->latest != item.sequence))
         {
             run = run->next;
         }
         return run;
     }
 
-    void begin_run(WorkRun& run, const WorkItem& item, const KernelTask* task)
+    void begin_run(ModuleWorkQueue& queue, usize index, const WorkItem& item)
     {
-        run = {&item, task, item.sequence, nullptr, runs_};
+        auto& run = queue.running[index];
+        run = {&item, queue.worker[index], &queue, item.sequence, item.sequence, nullptr, runs_};
         runs_ = &run;
     }
 
-    // Returns the queue that holds the item's next run, if any.
-    ModuleWorkQueue* end_run(WorkRun& run)
+    void end_run(WorkRun& run)
     {
         auto** link = &runs_;
         while (*link != &run)
@@ -1455,9 +1437,53 @@ private:
             link = &(*link)->next;
         }
         *link = run.next;
-        auto* again = run.again;
+        const auto ended = run;
         run = {};
-        return again;
+        if (ended.again != nullptr && ended.again != ended.queue)
+        {
+            wake_up(ended.again->idle, 1); // Its workers passed the item over.
+        }
+        end_submission(ended.queue, ended.serial);
+    }
+
+    // `queue` is null for a submission no queue listed yet.
+    void end_submission(const ModuleWorkQueue* queue, u64 serial)
+    {
+        auto** link = &waits_;
+        while (*link != nullptr)
+        {
+            auto& waiting = **link;
+            const bool ends = waiting.queue == nullptr ? waiting.serial == serial
+                                                       : waiting.queue == queue && serial <= waiting.serial;
+            if (ends && --waiting.remaining == 0)
+            {
+                *link = waiting.next;
+                wake_up(waiting.done, 0); // The waiter needs the work lock to leave.
+            }
+            else
+            {
+                link = &waiting.next;
+            }
+        }
+    }
+
+    void begin_wait(WorkWait& waiting)
+    {
+        if (waiting.remaining != 0)
+        {
+            waiting.next = waits_;
+            waits_ = &waiting;
+        }
+    }
+
+    void number(WorkItem& item)
+    {
+        auto* run = find_run(item);
+        item.sequence = ++work_serial_;
+        if (run != nullptr)
+        {
+            run->latest = item.sequence;
+        }
     }
 
     // Whether `queue` takes `item` now. A cancelled item stays out until its
@@ -1481,7 +1507,7 @@ private:
     [[nodiscard]] bool cancelling(const WorkItem& item) const
     {
         const auto* cancel = cancels_;
-        while (cancel != nullptr && cancel->item != &item)
+        while (cancel != nullptr && (cancel->item != &item || cancel->latest != item.sequence))
         {
             cancel = cancel->next;
         }
@@ -1503,9 +1529,9 @@ private:
     // Wakes a worker under the lock, so the queue cannot go away in between.
     void append_work(ModuleWorkQueue& queue, WorkItem& item)
     {
+        number(item);
         item.state = WorkState::pending;
         item.queue = &queue;
-        item.sequence = ++queue.sequence;
         item.next = nullptr;
         if (queue.tail != nullptr)
         {
@@ -1564,6 +1590,7 @@ private:
             append_work(queue, work.work);
             return;
         }
+        number(work.work);
         work.work.state = WorkState::pending; // Pending while the timer runs.
         work.work.queue = &queue;
         work.target = &queue;
@@ -1589,14 +1616,24 @@ private:
         work.work.state = WorkState::idle;
     }
 
+    // Removes a pending submission, which ends it.
     bool remove_pending(WorkItem& item, DelayedWork* delayed)
     {
+        const ModuleWorkQueue* listed = nullptr;
         if (delayed != nullptr && delayed->target != nullptr)
         {
             release_timer(*delayed);
-            return true;
         }
-        return unlink_work(item);
+        else if (unlink_work(item))
+        {
+            listed = item.queue;
+        }
+        else
+        {
+            return false;
+        }
+        end_submission(listed, item.sequence);
+        return true;
     }
 
     // A delayed item's timer: appends the item unless it was removed, or
@@ -1605,46 +1642,88 @@ private:
     {
         auto* self = static_cast<BasicKernelTasks*>(timer->data);
         auto* work = reinterpret_cast<DelayedWork*>(reinterpret_cast<std::byte*>(timer) - offsetof(DelayedWork, timer));
+        WorkQueueGuard guard(self->work_lock_);
+        auto* queue = work->target;
+        if (queue == nullptr || timer->state == TimerState::armed)
         {
-            WorkQueueGuard guard(self->work_lock_);
-            auto* queue = work->target;
-            if (queue == nullptr || timer->state == TimerState::armed)
+            return;
+        }
+        auto& item = work->work;
+        const u64 armed = item.sequence;
+        self->release_timer(*work);
+        if (self->cancelling(item))
+        {
+            self->end_submission(nullptr, armed); // cancel_work_sync() waits for it.
+            return;
+        }
+        // The queue lists it from now on, under a serial in the queue's order.
+        self->append_work(*queue, item);
+        for (auto* waiting = self->waits_; waiting != nullptr; waiting = waiting->next)
+        {
+            if (waiting->queue == nullptr && waiting->serial == armed)
             {
-                return;
-            }
-            self->release_timer(*work);
-            if (!self->cancelling(work->work))
-            {
-                self->append_work(*queue, work->work);
-                return;
+                waiting->serial = item.sequence;
             }
         }
-        // cancel_work_sync() of the item alone waits for this timer.
-        self->wake_up(self->work_done_, 0);
     }
 
     // ---- Work items, without it ------------------------------------------------
 
-    Status wait_idle(WorkItem& item)
+    Status finish_wait(WorkWait& waiting)
     {
-        struct Idle
+        struct Ended
         {
             BasicKernelTasks* self;
-            WorkItem* item;
-        } idle{this, &item};
+            WorkWait* waiting;
+        } ended{this, &waiting};
 
-        return wait(
-            work_done_,
+        auto status = wait(
+            waiting.done,
             [](void* data)
             {
-                auto* i = static_cast<Idle*>(data);
-                WorkQueueGuard guard(i->self->work_lock_);
-                return i->self->find_run(*i->item) == nullptr && i->item->state != WorkState::pending;
+                auto* e = static_cast<Ended*>(data);
+                WorkQueueGuard guard(e->self->work_lock_);
+                return e->waiting->remaining == 0;
             },
-            &idle,
+            &ended,
             WaitMode::uninterruptible,
             wait_forever
         );
+        if (!status)
+        {
+            WorkQueueGuard guard(work_lock_);
+            remove_record(waits_, waiting);
+        }
+        return status;
+    }
+
+    template <typename Record>
+    static void remove_record(Record*& head, Record& record)
+    {
+        auto** link = &head;
+        while (*link != nullptr && *link != &record)
+        {
+            link = &(*link)->next;
+        }
+        if (*link != nullptr)
+        {
+            *link = record.next;
+        }
+    }
+
+    // Waits for a timer callback that runs now; compares the address only.
+    Status join_timer(const KernelTimer* timer)
+    {
+        while (running_timer_.load(std::memory_order_acquire) == timer)
+        {
+            if (Platform::cpu() == task_cpu)
+            {
+                return Status::denied("a timer callback cannot wait for itself");
+            }
+            rcu_.state.checkpoint();
+            Platform::relax();
+        }
+        return Status::success();
     }
 
     Result<bool> cancel_sync(WorkItem& item, DelayedWork* delayed)
@@ -1653,35 +1732,46 @@ private:
         {
             return Status::denied("cannot wait in this context");
         }
+        const KernelTimer* timer = delayed != nullptr ? &delayed->timer : nullptr;
         WorkCancel cancel{&item};
+        WorkWait running{}, armed{};
         bool was = false;
         {
             WorkQueueGuard guard(work_lock_);
-            if (const auto* run = find_run(item); run != nullptr && run->task == current_task())
+            const auto* run = find_run(item);
+            if (run != nullptr && run->task == current_task())
             {
                 return Status::invalid_argument("a work item cannot wait for itself");
             }
+            was = remove_pending(item, delayed);
+            if (run != nullptr)
+            {
+                running.serial = run->serial;
+                running.remaining = 1;
+                begin_wait(running);
+            }
+            if (item.state == WorkState::pending) // With a timer this call was not told of.
+            {
+                armed.serial = item.sequence;
+                armed.remaining = 1;
+                begin_wait(armed);
+            }
+            cancel.latest = item.sequence;
             cancel.next = cancels_;
             cancels_ = &cancel;
-            was = remove_pending(item, delayed);
         }
-        if (was)
+        // The function may free the item from here on.
+        auto status = timer != nullptr ? join_timer(timer) : Status::success();
+        for (auto* waiting : std::array{&running, &armed})
         {
-            wake_up(work_done_, 0); // Flushers of the item or its queue.
-        }
-        auto status = delayed != nullptr ? cancel_timer_sync(delayed->timer).status() : Status::success();
-        if (status)
-        {
-            status = wait_idle(item);
+            if (auto ended = finish_wait(*waiting); !ended)
+            {
+                status = ended;
+            }
         }
         {
             WorkQueueGuard guard(work_lock_);
-            auto** link = &cancels_;
-            while (*link != &cancel)
-            {
-                link = &(*link)->next;
-            }
-            *link = cancel.next;
+            remove_record(cancels_, cancel);
         }
         if (!status)
         {
@@ -1862,6 +1952,7 @@ private:
     struct WorkCancel
     {
         const WorkItem* item;
+        u64 latest{0};
         WorkCancel* next{nullptr};
     };
 
@@ -1869,8 +1960,9 @@ private:
     // queue to another, and a waiter may outlive the item's queue.
     std::atomic<u32> work_lock_{0}; // module_workqueue rank.
     WorkRun* runs_{nullptr};
+    WorkWait* waits_{nullptr};
     WorkCancel* cancels_{nullptr};
-    TaskWaitQueue work_done_{};    // Flushers and cancellers wait here.
+    u64 work_serial_{0};
     TaskWaitQueue exit_waiters_{}; // Stop and join.
     mutable smp::FineLock<smp::LockRank::module_tasks> tasks_lock_{};
     mutable smp::FineLock<smp::LockRank::module_timers> timers_lock_{};
