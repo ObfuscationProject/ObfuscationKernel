@@ -135,41 +135,35 @@ private:
     return text;
 }
 
-[[nodiscard]] u32 count_bits(u32 mask)
+[[nodiscard]] u64 online_total(u32 online, const std::array<u64, smp::max_cpus>& times)
 {
-    u32 total = 0;
-    for (; mask; mask &= mask - 1)
+    u64 total = 0;
+    for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
-        ++total;
+        if (online & (u32{1} << cpu))
+        {
+            total += times[cpu];
+        }
     }
     return total;
 }
 
 void system_stat(Text& text, const ProcSystem& system)
 {
-    // All time a thread occupies a CPU counts as user time; the kernel does
-    // not split it (docs/modules/procfs.md).
-    const auto line = [&](u64 busy, u64 elapsed)
+    // Procfs reports all CPU residency in the user column.
+    const auto line = [&](u64 busy, u64 idle)
     {
-        text.put(' ').number(busy / tick_ns).put(" 0 0 ").number((elapsed > busy ? elapsed - busy : 0) / tick_ns);
+        text.put(' ').number(busy / tick_ns).put(" 0 0 ").number(idle / tick_ns);
         text.put(" 0 0 0 0 0 0\n");
     };
-    u64 busy = 0;
-    for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
-    {
-        if (system.online_cpus & (u32{1} << cpu))
-        {
-            busy += system.cpu_busy_ns[cpu];
-        }
-    }
     text.put("cpu ");
-    line(busy, system.uptime_ns * count_bits(system.online_cpus));
+    line(online_total(system.online_cpus, system.cpu_busy_ns), online_total(system.online_cpus, system.cpu_idle_ns));
     for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
         if (system.online_cpus & (u32{1} << cpu))
         {
             text.put("cpu").number(cpu);
-            line(system.cpu_busy_ns[cpu], system.uptime_ns);
+            line(system.cpu_busy_ns[cpu], system.cpu_idle_ns[cpu]);
         }
     }
     text.put("ctxt ").number(system.switches).put("\nbtime ").number(system.boot_epoch_seconds);
@@ -645,16 +639,7 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
         case Kind::uptime:
         {
             // Uptime, then the CPUs' idle time together, in seconds.
-            const u64 total = system.uptime_ns * count_bits(system.online_cpus);
-            u64 busy = 0;
-            for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
-            {
-                if (system.online_cpus & (u32{1} << cpu))
-                {
-                    busy += system.cpu_busy_ns[cpu];
-                }
-            }
-            const u64 idle = total > busy ? total - busy : 0;
+            const u64 idle = online_total(system.online_cpus, system.cpu_idle_ns);
             const auto seconds = [&](u64 value, char end)
             { text.number(value / 1000000000).put('.').number(value / 10000000 % 100, 2, '0').put(end); };
             seconds(system.uptime_ns, ' ');

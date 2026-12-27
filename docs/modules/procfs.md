@@ -67,15 +67,20 @@ it leaves (`SchedulerState::occupy_locked`, `vacate_cpu_slot`), read from the
 clock the runtime sets once monotonic time works
 (`set_accounting_clock`). Other CPUs read a CPU's times under a seqcount of
 32-bit words (`CpuTimes`), since half of the profiles lack 64-bit atomics.
-A read adds the running stretch using a clock sample inside the validated
-sequence. Closing a slice takes
-its timestamp inside the write sequence, so a reader that overlaps the
-close retries with the folded total. The runtime also samples the clock
+A read adds the running stretch and derives idle time from the same clock
+sample inside the validated sequence. Both ends of a slice take their
+timestamps inside the write sequence. A reader overlapping either update
+retries with the new state. A slice with no start timestamp contributes
+no busy time when folded, just as while it is open.
+The runtime also samples the clock
 around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting).
 
 - All of it is reported as user time (`utime`, the first `cpu` column); procfs
   keeps the combined total even though getrusage separates system time. The tick is 1/100 s.
-- Idle time is uptime minus busy time, so time a CPU was offline counts idle.
+- Each CPU's idle time is its sample time minus busy time, including time
+  spent offline. The aggregate in `stat` and the second field of `uptime`
+  sum the online CPUs' idle samples before rounding. The first field of
+  `uptime` has its own clock sample taken before collecting process data.
 - An ended process's time stays in its CPU's total. `cutime` and `cstime`
   are 0.
 

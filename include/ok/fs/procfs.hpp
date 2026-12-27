@@ -45,6 +45,7 @@ struct ProcSystem
     u32 processes{}, running{}, blocked{};
     u32 online_cpus{}; // mask
     std::array<u64, smp::max_cpus> cpu_busy_ns{};
+    std::array<u64, smp::max_cpus> cpu_idle_ns{};
 };
 
 // Where the facts come from: the kernel (kernel_proc_source), or a hosted

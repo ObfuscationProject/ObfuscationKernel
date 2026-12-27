@@ -1738,7 +1738,7 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
             [&]
             {
                 now = accounting_now();
-                ran = now > times.since_ns ? now - times.since_ns : 0;
+                ran = times.since_ns && now > times.since_ns ? now - times.since_ns : 0;
                 return CpuTimes::Sample{.busy_ns = times.busy_ns + ran};
             }
         );
@@ -1783,17 +1783,19 @@ u64 SchedulerState::process_cpu_ns(const ProcessControlBlock& process)
     return residency_ns(*this, process, nullptr, accounting_now(), false);
 }
 
-u64 SchedulerState::cpu_busy_ns(smp::CpuId cpu) const
+SchedulerState::CpuTime SchedulerState::cpu_time(smp::CpuId cpu) const
 {
     if (cpu >= cpu_slots_.size())
     {
-        return 0;
+        return {};
     }
     return cpu_slots_[cpu].times.observe(
         [&](CpuTimes::Sample times)
         {
-            const auto now = times.since_ns ? accounting_now() : 0;
-            return now > times.since_ns ? times.busy_ns + (now - times.since_ns) : times.busy_ns;
+            const auto now = accounting_now();
+            const auto ran = times.since_ns && now > times.since_ns ? now - times.since_ns : 0;
+            const auto busy = times.busy_ns + ran;
+            return CpuTime{busy, now > busy ? now - busy : 0};
         }
     );
 }
@@ -1864,7 +1866,9 @@ void SchedulerState::occupy_locked(smp::CpuId cpu, ProcessSlot& slot, ThreadCont
     current.tid = thread.tid;
     current.process = &process;
     current.thread = &thread;
-    current.times.write({.since_ns = accounting_now(), .busy_ns = current.times.read().busy_ns});
+    // A reader cannot count idle past the start of this slice.
+    const auto busy = current.times.read().busy_ns;
+    current.times.publish([&] { return CpuTimes::Sample{.since_ns = accounting_now(), .busy_ns = busy}; });
     ++current.dispatches;
     if (account_cpu)
     {

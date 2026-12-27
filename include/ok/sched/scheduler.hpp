@@ -2204,7 +2204,19 @@ public:
 
     // Everything charged to a process, and to a CPU, up to now.
     [[nodiscard]] u64 process_cpu_ns(const ProcessControlBlock& process);
-    [[nodiscard]] u64 cpu_busy_ns(smp::CpuId cpu) const;
+
+    struct CpuTime
+    {
+        u64 busy_ns{};
+        u64 idle_ns{};
+    };
+
+    [[nodiscard]] CpuTime cpu_time(smp::CpuId cpu) const;
+
+    [[nodiscard]] u64 cpu_busy_ns(smp::CpuId cpu) const
+    {
+        return cpu_time(cpu).busy_ns;
+    }
 
     [[nodiscard]] u64 created_processes() const
     {

@@ -1,6 +1,7 @@
 #include "unavailable_realtime.hpp"
 // Actual Linux adapter/common native copy boundary with hosted mappings only.
 #include "native_runtime_units.hpp"
+#include "ok/fs/procfs.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,8 @@ alignas(16) std::array<std::byte, 8192> memory{};
 uptr forbidden{};
 usize copies{};
 u64 entry_clock{1};
+u64 uptime = 3000000042;
+u64 delay{};
 } // namespace mock
 
 namespace ok::arch
@@ -37,7 +40,7 @@ Status initialize_clock()
 
 Result<u64> monotonic_nanoseconds()
 {
-    return u64{3000000042};
+    return mock::uptime;
 }
 
 u64 clock_resolution_ns()
@@ -554,6 +557,31 @@ void waitid_rv32(Kernel& kernel, sched::ProcessId pid, sched::ProcessId adopted)
     );
 }
 
+void procfs_idle(Kernel& kernel)
+{
+    kernel_procfs.attach(kernel_proc_source(kernel));
+    const auto check = [](std::string_view name, std::string_view prefix)
+    {
+        auto* node = kernel_procfs.root().lookup(name);
+        CHECK(node);
+        auto read = node->read(0, 512);
+        CHECK(read);
+        const std::string_view text{reinterpret_cast<const char*>(read.value().data.data()), read.value().size};
+        CHECK(text.starts_with(prefix));
+    };
+    mock::uptime = 100'000'000;
+    check("stat", "cpu  5 0 0 5 0 0 0 0 0 0\ncpu0 5 0 0 5 ");
+    check("uptime", "0.10 0.05\n");
+    // Collection stalls for 15 ms after reading uptime, with CPU 0 busy.
+    mock::uptime += 10'000'000;
+    mock::delay = 15'000'000;
+    check("stat", "cpu  7 0 0 5 0 0 0 0 0 0\ncpu0 7 0 0 5 ");
+    check("uptime", "0.11 0.05\n");
+    mock::delay = 0;
+    mock::uptime = 3000000042;
+    kernel.scheduler().set_accounting_clock(nullptr);
+}
+
 int main()
 {
     static Kernel kernel;
@@ -564,7 +592,11 @@ int main()
     auto earlier_child = kernel.posix().fork(first.value());
     CHECK(earlier_child);
     auto made = kernel.scheduler().create_user_process("process-adapter", context);
+    CHECK(kernel.posix().activate(0));
+    mock::uptime = 50'000'000;
+    kernel.scheduler().set_accounting_clock([]() noexcept { return mock::uptime + mock::delay; });
     CHECK(made && kernel.posix().activate(made.value()));
+    procfs_idle(kernel);
     CHECK(kernel.posix().set_identity(0x12345678, 0x76543210));
     auto pid = made.value();
     CHECK(kernel.scheduler().reparent_children(first.value(), pid));
