@@ -468,8 +468,8 @@ unless a successful new activation already superseded it.
   can pass a pending press or release its role.
 - Explicit field replacement, END with an unanswered offer, owner exit,
   destroying or minimizing the window, loss of the seat, desktop switch,
-  lock or end cancels unanswered offers. Returning to the same window never revives
-  them. Neither endpoint can validate the retired generation.
+  lock or end cancels unanswered offers. Returning to the same window
+  never revives them. Neither endpoint can validate the retired generation.
 - Either endpoint overflowing its ordered queue revokes the field before
   the service unlocks. The owner's overflow cancels pending input.
   SYNC_LOST follows surviving queued events. Clear press and repeat state,
@@ -726,7 +726,7 @@ whole number and the connection. Picture and buffer numbers use values
 
 | Admission | Bound | Charge and release |
 | --- | --- | --- |
-| Connections | 64 per opening PID, 212 per non-root opening UID, 212 programs per desktop | 220 ordinary opens system-wide including the compositor. The 256 kernel files leave two each for the manager, nine shells and eight engines. A protected open can only connect as its intended role. |
+| Connections | 64 per opening PID, 212 per non-root opening UID, 212 programs per desktop | Ordinary opens, the compositor's too, only while fewer than 220 of the 256 kernel files are open, whoever holds them. The 256 kernel files leave two each for the manager, nine shells and eight engines. A protected open can only connect as its intended role. |
 | Windows | 64 per connection, 128 per opening PID, 247 ordinary per desktop plus eight for its shell and one for its engine | One record on creation, returned on destruction, parent removal, desktop end or final file release. |
 | Buffer storage | Half of managed RAM less the shared revocation page globally, a quarter per desktop, an eighth reserved within the global allowance for the greeter | Data and table pages count together at every level. One opening PID can hold half a desktop allowance across all its connections. Clipboard storage counts against the desktop and global limits. Mapping lengths cover data only. |
 | Module mappings | 1,024 per address space, 2,048 ordinary slots per non-root effective UID, 4,096 ordinary slots system-wide, 256 additional compositor views, 34 service picture mappings and eight temporary replacement slots | Charged from reservation through the last fault pin. Split tails and fork copies take ordinary slots. See [module files](module-files.md). |
@@ -789,9 +789,9 @@ tables the shares and what they leave are, in pages:
 | 1920 × 1080 | 1,023 | 255 | 2,029 | 4,865 |
 
 One desktop may use 4,096, so its shares never cost its own programs anything.
-Four programs beside a full background at 1024 × 768 have 3,326 pages, or two
-pictures of 800 × 529 each. A second user at 1024 × 768 can still log in while the
-first desktop is full.
+Four programs beside a full background at 1024 × 768 have 3,326 pages, or
+two pictures of 800 × 529 each. A second user at 1024 × 768 can still log in
+while the first desktop is full.
 
 At 16,384 managed pages a single PID has 2,048 pages. A 1280 × 1024
 pair is too large. Each of two pictures may use 1,022 data pages on
@@ -810,9 +810,9 @@ can still prevent creation. The first direct mapping
 of a protected picture has a service slot even if ordinary mappings are
 full. Other mappings, including fork copies, use ordinary capacity.
 Two pictures per shell and engine give 2 × (9 + 8) = 34 direct mappings
-and 34 picture numbers. Adding two manager files leaves 256 − 36 = 220
-ordinary opens. Per desktop 256 − 8 − 1 = 247 windows are available to
-ordinary users. Withdrawal frees the role's windows before its successor
+and 34 picture numbers. With two manager files that makes 36 files, so
+ordinary opens end at 256 − 36 = 220 open files. Per desktop
+256 − 8 − 1 = 247 windows are available to ordinary users. Withdrawal frees the role's windows before its successor
 connects. It need not wait for a surviving mapping to release the old file.
 
 For NEXT_OPEN, have the supervised child report readiness after exec and
