@@ -700,7 +700,14 @@ bool DeviceBinding::serialized() const
         // Boot and unattached teardown hold the BKL. Playback runs outside it.
         return audio::service_gate.owned_by_current_cpu() || smp::require_bkl("audio IRQ binding");
     }
-    return kind_ == DeviceWait::transmit ? net::service_gate.owned_by_current_cpu() : gate_.owned_by_current_cpu();
+    if (kind_ == DeviceWait::transmit)
+    {
+        return net::service_gate.owned_by_current_cpu();
+    }
+    // Only DeviceIrq<Kind> constructs a binding with that kind.
+    const auto& gate = kind_ == DeviceWait::block ? static_cast<const DeviceIrq<DeviceWait::block>&>(*this).gate_
+                                                  : static_cast<const DeviceIrq<DeviceWait::entropy>&>(*this).gate_;
+    return gate.owned_by_current_cpu();
 }
 
 Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger)

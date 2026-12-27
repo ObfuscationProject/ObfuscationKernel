@@ -5,6 +5,8 @@
 #include "ok/smp/gate.hpp"
 #include "ok/time/latency_histogram.hpp"
 
+#include <type_traits>
+
 namespace ok::display
 {
 class InputDevice;
@@ -264,7 +266,7 @@ Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger)
 Status unbind_device_irq(DeviceBinding& binding);
 
 // Keep the request gate, device and completion kind together across delayed attachment.
-class DeviceBinding
+class DeviceBinding : private NonCopyable
 {
 public:
     using RequestGate = smp::ServingGate<smp::LockRank::block_request>;
@@ -301,7 +303,6 @@ private:
     const DeviceWait kind_;
     void* const device_;
     const IrqHandler handler_;
-    RequestGate gate_{};
     IrqLine line_{};
     bool bound_{};
 };
@@ -326,6 +327,16 @@ public:
     {
         return gate_;
     }
+
+private:
+    friend class DeviceBinding;
+
+    struct NoGate
+    {
+    };
+
+    [[no_unique_address]] std::
+        conditional_t<Kind == DeviceWait::block || Kind == DeviceWait::entropy, RequestGate, NoGate> gate_{};
 };
 
 struct DeviceWaitStatistics

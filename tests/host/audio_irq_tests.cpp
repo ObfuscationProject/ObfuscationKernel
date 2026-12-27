@@ -21,17 +21,26 @@ using Binding = DeviceIrq<DeviceWait::audio>;
 template <class T>
 concept HasRequestGate = requires(T& binding) { binding.request_gate(); };
 static_assert(!HasRequestGate<Binding>);
+static_assert(sizeof(Binding) < sizeof(DeviceIrq<DeviceWait::block>));
+static_assert(sizeof(Binding) < sizeof(DeviceIrq<DeviceWait::entropy>));
+static_assert(sizeof(Binding) == sizeof(DeviceIrq<DeviceWait::transmit>));
+static_assert(!HasRequestGate<DeviceIrq<DeviceWait::transmit>>);
 
 struct Device
 {
     unsigned calls{};
     bool nested{};
+    Device* peer{};
     Binding irq{*this, handle};
 
     static void handle(void* context, IrqLine)
     {
         auto& self = *static_cast<Device*>(context);
         ++self.calls;
+        if (self.peer)
+        {
+            assert(unbind_device_irq(self.peer->irq).code() == StatusCode::busy && self.peer->irq.bound());
+        }
         if (self.nested)
         {
             assert(unbind_device_irq(self.irq).code() == StatusCode::busy && self.irq.bound());
@@ -56,12 +65,14 @@ void shared_line()
     assert(platform_irq_handlers_within(reinterpret_cast<uptr>(Device::handle), 1) == 2);
     smp::arm_bkl_checks();
     sound.nested = true;
+    other.peer = &sound;
     ok_interrupt_top_half(5);
     assert(drain_platform_irqs() == 1 && sound.calls == 1 && other.calls == 1);
     {
         const smp::ServingGate<smp::LockRank::audio>::Guard guard(audio::service_gate);
         assert(guard.status() && unbind_device_irq(sound.irq) && !sound.irq.bound());
     }
+    other.peer = nullptr;
     assert(platform_irq_bound(5) && !platform_irq_handlers_within(reinterpret_cast<uptr>(&sound), sizeof(sound)));
     ok_interrupt_top_half(5);
     assert(drain_platform_irqs() == 1 && sound.calls == 1 && other.calls == 2);

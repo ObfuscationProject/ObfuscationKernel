@@ -84,8 +84,8 @@ Once checks are armed a missing lock returns denied before touching the
 router. For delayed attachment embed
 `DeviceIrq<Kind>` with the owner and handler. Call `bind_device_irq` and
 `unbind_device_irq` under the network service gate for transmit and under
-the handle's own `request_gate()` for block and entropy. Use that same
-gate for requests. Leave attachment retryable after a gate refusal.
+the handle's own `request_gate()` for block and entropy. Only these two
+bindings store a request gate. Use that same gate for requests. Leave attachment retryable after a gate refusal.
 The router matches the binding identity as well as handler and device.
 Removal refuses local snapshots and waits for remote ones. Keep the device
 and binding alive through removal.
