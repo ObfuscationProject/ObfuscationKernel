@@ -1,0 +1,475 @@
+#pragma once
+
+#include "ok/audio/device.hpp"
+#include "ok/core/fixed.hpp"
+
+namespace ok::audio
+{
+enum class State : u32
+{
+    idle,
+    acquired,
+    configured,
+    prepared,
+    running,
+    draining,
+    xrun,
+    lost,
+    shutdown,
+};
+
+struct Owner
+{
+    const void* file{};
+    u32 pid{};
+    u64 generation{};
+
+    constexpr bool operator==(const Owner&) const = default;
+};
+
+struct Progress
+{
+    u64 submitted{}, completed{}, discarded{};
+    u64 underruns{}, missed_refills{};
+
+    void consume()
+    {
+        completed += period_frames;
+    }
+};
+
+// One serialized output. Only the node holds the gate, including for snapshots.
+class Service final : NonCopyable
+{
+public:
+    Status attach(PlaybackDevice& device, std::string_view name)
+    {
+        if (device_ || state_ != State::idle)
+        {
+            return Status::busy();
+        }
+        if (name.empty() || device.capabilities() != playback_format)
+        {
+            return Status::invalid_argument();
+        }
+        if (auto status = name_.assign(name); !status)
+        {
+            return status;
+        }
+        device_ = &device;
+        return {};
+    }
+
+    [[nodiscard]] std::string_view name() const
+    {
+        return name_.view();
+    }
+
+    [[nodiscard]] State state() const
+    {
+        return state_;
+    }
+
+    [[nodiscard]] Owner owner() const
+    {
+        return owner_;
+    }
+
+    [[nodiscard]] u64 epoch() const
+    {
+        return epoch_;
+    }
+
+    [[nodiscard]] u64 changes() const
+    {
+        return changes_;
+    }
+
+    [[nodiscard]] u64 session() const
+    {
+        return session_;
+    }
+
+    [[nodiscard]] bool admitted() const
+    {
+        return admitted_;
+    }
+
+    [[nodiscard]] u32 queued() const
+    {
+        return queued_;
+    }
+
+    [[nodiscard]] Progress progress() const
+    {
+        return progress_;
+    }
+
+    [[nodiscard]] Position position() const
+    {
+        return device_->position();
+    }
+
+    [[nodiscard]] bool present() const
+    {
+        return device_ && state_ != State::lost && state_ != State::shutdown;
+    }
+
+    [[nodiscard]] bool writable() const
+    {
+        return !blocked_
+               && ((state_ == State::prepared && queued_ < periods) || (state_ == State::running && queued_ <= refill));
+    }
+
+    // A new session can never adopt PCM from its predecessor.
+    Status change_session(u64 generation, bool active)
+    {
+        if (!present())
+        {
+            return Status::no_device();
+        }
+        if (generation <= session_ || (active && generation == ~u64{}))
+        {
+            return Status::invalid_argument();
+        }
+        session_ = generation;
+        admitted_ = false;
+        if (owner_.file)
+        {
+            if (auto status = release(owner_); !status)
+            {
+                return status;
+            }
+        }
+        admitted_ = active;
+        return {};
+    }
+
+    // Copy the offer out before committing it. A competing commit invalidates it.
+    [[nodiscard]] Result<Owner> offer(const void* file, u32 pid, u64 session) const
+    {
+        if (!present())
+        {
+            return Status::no_device();
+        }
+        if (!file || !pid || !admitted_ || session != session_)
+        {
+            return Status::denied();
+        }
+        if (owner_.file)
+        {
+            return owner_.file == file && owner_.pid == pid ? Result<Owner>(owner_) : Status::busy();
+        }
+        if (generation_ == ~u64{})
+        {
+            return Status::overflow();
+        }
+        return Owner{file, pid, generation_ + 1};
+    }
+
+    Status acquire(Owner proposed, u64 session)
+    {
+        auto current = offer(proposed.file, proposed.pid, session);
+        if (!current || current.value() != proposed)
+        {
+            return Status::denied();
+        }
+        if (!owner_.file)
+        {
+            owner_ = proposed;
+            generation_ = proposed.generation;
+            progress_ = {};
+            transition(State::acquired);
+        }
+        return {};
+    }
+
+    [[nodiscard]] Status check(Owner owner) const
+    {
+        if (!present())
+        {
+            return Status::no_device();
+        }
+        return owner.file && owner == owner_ ? Status::success() : Status::denied();
+    }
+
+    Status configure(Owner owner, Format format)
+    {
+        if (auto status = check(owner); !status)
+        {
+            return status;
+        }
+        // Exact admission precedes any products or narrowing.
+        if (format != playback_format || (state_ != State::acquired && state_ != State::configured))
+        {
+            return Status::invalid_argument();
+        }
+        transition(State::configured);
+        return {};
+    }
+
+    Status prepare(Owner owner)
+    {
+        if (auto status = check(owner); !status)
+        {
+            return status;
+        }
+        if (state_ != State::configured && state_ != State::xrun)
+        {
+            return Status::invalid_argument();
+        }
+        if (!device_->configure(playback_format))
+        {
+            return lose();
+        }
+        transition(State::prepared);
+        return {};
+    }
+
+    Status write(Owner owner, u64 epoch, std::span<const std::byte> pcm)
+    {
+        if (auto status = check(owner); !status)
+        {
+            return status;
+        }
+        if (epoch != epoch_ || pcm.size() != period_bytes)
+        {
+            return Status::invalid_argument();
+        }
+        if (state_ == State::xrun)
+        {
+            return Status::broken_pipe();
+        }
+        if (state_ != State::prepared && state_ != State::running)
+        {
+            return Status::invalid_argument();
+        }
+        if (queued_ == periods || blocked_)
+        {
+            return Status::would_block();
+        }
+        for (auto& slot : slots_)
+        {
+            if (!slot.serial)
+            {
+                if (serial_ == ~u64{})
+                {
+                    return lose();
+                }
+                const Token token{epoch_, ++serial_};
+                if (auto status = device_->submit(token, pcm); !status)
+                {
+                    if (status.code() != StatusCode::would_block)
+                    {
+                        return lose();
+                    }
+                    blocked_ = true;
+                    return status;
+                }
+                slot = token;
+                ++queued_;
+                progress_.submitted += period_frames;
+                return {};
+            }
+        }
+        return lose();
+    }
+
+    Status start(Owner owner)
+    {
+        if (auto status = check(owner); !status)
+        {
+            return status;
+        }
+        if (state_ != State::prepared || queued_ < target)
+        {
+            return Status::invalid_argument();
+        }
+        if (!device_->start())
+        {
+            return lose();
+        }
+        transition(State::running);
+        return {};
+    }
+
+    Status drain(Owner owner)
+    {
+        if (auto status = check(owner); !status)
+        {
+            return status;
+        }
+        if (state_ != State::running)
+        {
+            return Status::invalid_argument();
+        }
+        transition(State::draining);
+        return {};
+    }
+
+    Status drop(Owner owner)
+    {
+        if (auto status = check(owner); !status)
+        {
+            return status;
+        }
+        if (state_ == State::acquired)
+        {
+            return Status::invalid_argument();
+        }
+        return stop(State::configured, true);
+    }
+
+    Status release(Owner owner)
+    {
+        if (auto status = check(owner); !status)
+        {
+            return status;
+        }
+        owner_ = {};
+        return stop(State::idle, true);
+    }
+
+    Status shutdown()
+    {
+        if (state_ == State::shutdown)
+        {
+            return {};
+        }
+        admitted_ = false;
+        if (state_ == State::lost)
+        {
+            return quiesced_ ? Status::success() : Status::io_error();
+        }
+        if (owner_.file && !release(owner_))
+        {
+            return Status::io_error();
+        }
+        if (device_ && !device_->reset())
+        {
+            transition(State::lost);
+            return Status::io_error();
+        }
+        transition(State::shutdown);
+        return {};
+    }
+
+    // One batch per pass. The kernel never waits for the next period.
+    Status service()
+    {
+        if (!present())
+        {
+            return Status::no_device();
+        }
+        std::array<Completion, periods> batch{};
+        const auto count = device_->reap(batch);
+        if (!count || count.value() > batch.size())
+        {
+            return lose();
+        }
+        if (blocked_ && device_->position().available)
+        {
+            blocked_ = false;
+        }
+        for (u32 i = 0; i < count.value(); ++i)
+        {
+            const auto& record = batch[i];
+            if (record.token.epoch != epoch_ || !streaming())
+            {
+                continue;
+            }
+            if (record.outcome == Outcome::underrun)
+            {
+                ++progress_.underruns;
+                return stop(State::xrun, true);
+            }
+            if (record.outcome != Outcome::consumed)
+            {
+                return lose();
+            }
+            for (auto& slot : slots_)
+            {
+                if (slot.serial && slot == record.token)
+                {
+                    if (record.frames != period_frames || state_ == State::prepared)
+                    {
+                        return lose();
+                    }
+                    slot = {};
+                    --queued_;
+                    progress_.consume();
+                    break;
+                }
+            }
+        }
+        if (!queued_ && state_ == State::draining)
+        {
+            return stop(State::configured, false);
+        }
+        if (!queued_ && state_ == State::running)
+        {
+            ++progress_.missed_refills;
+            return stop(State::xrun, true);
+        }
+        return {};
+    }
+
+private:
+    [[nodiscard]] bool streaming() const
+    {
+        return state_ == State::running || state_ == State::draining || state_ == State::prepared;
+    }
+
+    void transition(State next)
+    {
+        state_ = next;
+        ++changes_;
+        if (next != State::running && next != State::draining)
+        {
+            ++epoch_;
+        }
+    }
+
+    void forget()
+    {
+        progress_.discarded += queued_ * period_frames;
+        queued_ = 0;
+        blocked_ = false;
+        slots_ = {};
+    }
+
+    Status stop(State next, bool discard)
+    {
+        if (streaming() && !device_->stop(discard))
+        {
+            return lose();
+        }
+        forget();
+        transition(next);
+        return {};
+    }
+
+    Status lose()
+    {
+        admitted_ = false;
+        owner_ = {};
+        forget();
+        transition(State::lost);
+        // The attachment stays pinned even if reset cannot establish quiescence.
+        quiesced_ = device_->reset().ok();
+        return Status::io_error();
+    }
+
+    PlaybackDevice* device_{};
+    FixedString<48> name_{};
+    State state_{};
+    Owner owner_{};
+    Progress progress_{};
+    u64 generation_{}, session_{}, epoch_{}, serial_{}, changes_{};
+    bool admitted_{}, blocked_{}, quiesced_{};
+    std::array<Token, periods> slots_{};
+    u32 queued_{};
+};
+
+Service& playback();
+} // namespace ok::audio
