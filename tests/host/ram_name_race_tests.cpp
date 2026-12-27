@@ -590,11 +590,12 @@ struct Model
             case Kind::unlink:
             case Kind::rmdir:
             {
-                const auto expected = !found ? StatusCode::not_found
-                                      : nodes.at(found).directory != (op.kind == Kind::rmdir)
-                                          ? (op.kind == Kind::rmdir ? StatusCode::not_directory : StatusCode::is_directory)
-                                      : !nodes.at(found).entries.empty() ? StatusCode::not_empty
-                                                                         : StatusCode::ok;
+                const auto expected =
+                    !found ? StatusCode::not_found
+                    : nodes.at(found).directory != (op.kind == Kind::rmdir)
+                        ? (op.kind == Kind::rmdir ? StatusCode::not_directory : StatusCode::is_directory)
+                    : !nodes.at(found).entries.empty() ? StatusCode::not_empty
+                                                       : StatusCode::ok;
                 if (expected == StatusCode::ok)
                 {
                     remove(op.from, op.name);
@@ -932,8 +933,13 @@ void random_names_match_a_serial_order(std::string_view base, usize rounds, u64 
         Search search{.history = history};
         if (!search.run(start))
         {
-            std::fprintf(stderr, "FAIL no serial order: base %s round %zu seed %llu\n", top.c_str(), round,
-                         static_cast<unsigned long long>(seed));
+            std::fprintf(
+                stderr,
+                "FAIL no serial order: base %s round %zu seed %llu\n",
+                top.c_str(),
+                round,
+                static_cast<unsigned long long>(seed)
+            );
             for (const auto& operations : history)
             {
                 for (const auto& op : operations)

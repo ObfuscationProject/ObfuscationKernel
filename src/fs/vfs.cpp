@@ -660,6 +660,40 @@ Result<bool> RamNode::move_child(
     return true;
 }
 
+Status RamNode::rename(std::string_view old_name, Node& destination, std::string_view new_name)
+{
+    if (!owner_ || destination.filesystem_identity() != owner_)
+    {
+        return Status::cross_device("rename crosses filesystems");
+    }
+    for (;;)
+    {
+        auto source = lookup_child_retained(old_name);
+        if (!source)
+        {
+            return source.status();
+        }
+        auto target = destination.lookup_child_retained(new_name);
+        Result<bool> moved{target.status()};
+        if (target || target.status().code() == StatusCode::not_found)
+        {
+            moved = move_child(
+                old_name,
+                *source.value(),
+                static_cast<RamNode&>(destination),
+                new_name,
+                target ? target.value() : nullptr
+            );
+        }
+        const auto target_cleanup = target ? target.value()->release() : Status::success();
+        const auto cleanup = preserve_operation(target_cleanup, source.value()->release());
+        if (!moved || moved.value() || !cleanup)
+        {
+            return preserve_operation(moved.status(), cleanup);
+        }
+    }
+}
+
 Metadata RamNode::metadata() const
 {
     Metadata out{};
@@ -2581,12 +2615,9 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                     {
                         return status;
                     }
-                    auto node = parent->lookup_child_retained(resolved.leaf.view());
-                    if (!node)
-                    {
-                        return node.status();
-                    }
-                    return PathReference({node.value(), resolved.object.mount_id});
+                    // No node: another CPU may have changed the name since, and
+                    // no caller of a symlink creation wants one.
+                    return PathReference({});
                 }
                 // A provider that stores socket inodes (ext4) creates the node; the
                 // retained creation reference becomes the binding's reference.

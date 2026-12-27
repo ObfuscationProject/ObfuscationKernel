@@ -678,6 +678,8 @@ public:
     }
 
     Status link(std::string_view name, Node& target) override;
+    // Only for a tree that another VFS mounted as a provider; see move_child.
+    Status rename(std::string_view old_name, Node& new_parent, std::string_view new_name) override;
     Result<FixedString<96>> directory_path(const Node& root) const override;
     Node* lookup(std::string_view child) override;
     Result<Node*> lookup_child_retained(std::string_view child) override;
