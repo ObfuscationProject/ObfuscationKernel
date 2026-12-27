@@ -98,6 +98,12 @@ The VFS repeats the walk and checks. Both providers take the shared name
 gate before admitting any name change, including direct calls. The fifth
 attempt holds it exclusively from lookup through commit. Admission and
 cleanup failures remain errors.
+
+At commit the writer checks write and search access on the parent for
+creation (including symlinks and sockets), hard links and removal. Removal
+uses the current directory and victim owners for sticky directories. The
+mounted metadata provider makes the same checks for the creation and
+unlink operations it supports, before preparing the transaction.
 If a multi-write rename or link fails after changing metadata, the mount is
 quarantined and a later sync cannot mark it clean. Quarantine detects failure
 without providing rollback or power-loss atomicity.

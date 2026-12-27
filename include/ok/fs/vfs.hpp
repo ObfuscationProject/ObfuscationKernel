@@ -342,6 +342,11 @@ public:
         return Status::unsupported("remove unavailable");
     }
 
+    virtual Status remove_checked(std::string_view name, bool directory, const ResolveContext&)
+    {
+        return remove(name, directory);
+    }
+
     // Sets the access and modification times and the change time to now.
     // Permission follows Linux utimensat and is the caller's to check.
     virtual Status set_times(TimestampChange, TimestampChange)
@@ -465,11 +470,32 @@ public:
         return created.value();
     }
 
+    // Like create_child_retained, with the caller for a commit-time access check.
+    virtual Result<Node*> create_child_checked(
+        std::string_view name,
+        const InitialNodeAttributes& attributes,
+        const ResolveContext&
+    )
+    {
+        return create_child_retained(name, attributes);
+    }
+
     // Publish the target and ownership together; callers must not initialize an
     // already visible symlink through a later write/chown operation.
     virtual Status create_symlink(std::string_view, std::string_view, u32, u32)
     {
         return Status::unsupported("filesystem symlink creation is unavailable");
+    }
+
+    virtual Status create_symlink_checked(
+        std::string_view name,
+        std::string_view target,
+        u32 uid,
+        u32 gid,
+        const ResolveContext&
+    )
+    {
+        return create_symlink(name, target, uid, gid);
     }
 
     virtual Status chmod(u32 mode) = 0;

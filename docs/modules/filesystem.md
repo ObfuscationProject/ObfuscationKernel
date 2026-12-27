@@ -96,7 +96,11 @@ A changed entry restarts the VFS walk. After four conflicts the fifth
 attempt excludes all RAM and ext4 name changes. The mounted metadata
 provider still requires a free destination for a cross-directory move
 and returns EEXIST if the checked destination exists.
-The provider unlink interface still passes only a name and directory flag.
+
+For checked callers, ext4 also verifies parent write and search permission
+at commit for creation, hard links and removal where supported. Unlink and
+rmdir check sticky ownership against the victim found at commit. Providers
+without checked creation or removal hooks retain the VFS prechecks.
 
 AF_UNIX pathname sockets bind in the RAM namespace and, with the durable
 ext4 writer, on ext4: `bind` creates a socket inode (mode `S_IFSOCK`, directory

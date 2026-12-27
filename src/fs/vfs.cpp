@@ -2668,7 +2668,8 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
             {
                 if (type == NodeType::symlink)
                 {
-                    if (auto status = parent->create_symlink(resolved.leaf.view(), target, uid, gid); !status.ok())
+                    if (auto status = parent->create_symlink_checked(resolved.leaf.view(), target, uid, gid, context);
+                        !status.ok())
                     {
                         return status;
                     }
@@ -2678,7 +2679,7 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                 }
                 // A provider that stores socket inodes (ext4) creates the node; the
                 // retained creation reference becomes the binding's reference.
-                auto found = parent->create_child_retained(resolved.leaf.view(), {type, mode, uid, gid});
+                auto found = parent->create_child_checked(resolved.leaf.view(), {type, mode, uid, gid}, context);
                 if (!found)
                 {
                     return found.status();
@@ -3250,7 +3251,7 @@ Status VirtualFileSystem::remove_unlocked(
                             return Status::not_empty("directory is not empty");
                         }
                     }
-                    return parent->remove(resolved.leaf.view(), directory);
+                    return parent->remove_checked(resolved.leaf.view(), directory, context);
                 }
             );
         }

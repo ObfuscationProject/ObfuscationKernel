@@ -200,14 +200,19 @@ Both ext4 providers also report changed entries before any mutation. The
 VFS repeats resolution and access checks on a conflict. Provider admission,
 I/O and cleanup errors end the operation.
 
+The ext4 operation gate also covers parent permission checks for creation,
+hard links and removal, including the current sticky bit and victim owner
+on removal. The mounted metadata provider checks creation and unlink
+during update admission before preparing any writes.
+
 `openat` applies the same rule to device nodes whose slot is used again (ptys
 and module nodes): it takes the node's generation before the access check, and
 the open is refused when the slot has another one. For module nodes the
 identity captured during the walk and both answers around the access
 metadata query must agree. A second walk checks the name after the first
 generation read. The table checks the generation under `module_files`
-when it opens the file. A withdrawn module
-slot has generation zero, which cannot be used for a checked open.
+when it opens the file. A withdrawn module slot has generation zero,
+which cannot be used for a checked open.
 
 **Named shared memory.** A retained RAM node keeps its backing handle
 stable. RAM nodes release their leaf locks before entering the store,
@@ -444,7 +449,7 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | `scripts/test_smp_locks.py` | Ranks, `try_lock` and `lock_as` order checks, gates and shared gates, host-thread races |
 | `scripts/test_kernel_work.py` | The BKL checks, the mode bits, the free-work evidence and the retry request |
 | `scripts/test_owed_wakes.py` | The owed-wake marks of the exact poll audit: a producer racing an auditor is never counted while its wake is owed, the same race without marks is, and a lost wake always is |
-| `scripts/test_ext4_gate_concurrency.py` | Provider gates under host-thread races |
+| `scripts/test_ext4_gate_concurrency.py` | Provider gates, concurrent VFS replacement and permission changes before ext4 commit |
 | `scripts/test_ext4_mounted_rename.py` | The mounted ext4 provider: conflicts, access and the name gate at the commit of a rename, creation or removal |
 | `scripts/test_linux_file_io_equivalence.py` | Free and BKL file paths on ten profiles, plus hosted races over offsets, descriptor replacement, append and status flags |
 | `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |

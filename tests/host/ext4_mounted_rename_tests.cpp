@@ -152,6 +152,21 @@ int main(int argc, char** argv)
     CHECK(next_root);
     CHECK(next_root->lookup_child("text"));
     CHECK(next_root->lookup_child("seed").status().code() == StatusCode::not_found);
+    const auto prior_writes = restarted.writes;
+    CHECK(
+        next_root->create_child_checked("denied", {NodeType::regular, 0644, 1000, 1000}, user).status().code()
+        == StatusCode::denied
+    );
+    CHECK(next_root->remove_checked("text", false, user).code() == StatusCode::denied);
+    CHECK(restarted.writes == prior_writes && next_mount->report().phase == Ext4MountPhase::readable);
+    auto sticky = next_root->create_child_retained("sticky", {NodeType::directory, 01777, 0, 0});
+    CHECK(sticky);
+    auto victim = sticky.value()->create_child_retained("victim", {NodeType::regular, 0644, 2000, 2000});
+    CHECK(victim);
+    const auto before_remove = restarted.writes;
+    CHECK(sticky.value()->remove_checked("victim", false, user).code() == StatusCode::permission);
+    CHECK(restarted.writes == before_remove && victim.value()->metadata().link_count == 1);
+    CHECK(victim.value()->release() && sticky.value()->release());
     CHECK(vfs->create("/mnt/sub", NodeType::directory));
     CHECK(vfs->create("/mnt/sub/existing", NodeType::regular));
     CHECK(vfs->rename("/mnt/text", "/mnt/sub/existing").code() == StatusCode::already_exists);

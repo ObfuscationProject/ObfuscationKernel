@@ -307,6 +307,7 @@ public:
     }
 
     Status link(std::string_view name, Node& target) override;
+    Status link_checked(std::string_view name, Node& target, const ResolveContext& context) override;
     Status rename(std::string_view old_name, Node& new_parent, std::string_view new_name) override;
     Result<bool> rename_checked(
         std::string_view old_name,
@@ -319,13 +320,26 @@ public:
     Status create(std::string_view name, NodeType type) override;
     Result<Node*> create_child(std::string_view name, const InitialNodeAttributes& attributes) override;
     Result<Node*> create_child_retained(std::string_view name, const InitialNodeAttributes& attributes) override;
+    Result<Node*> create_child_checked(
+        std::string_view name,
+        const InitialNodeAttributes& attributes,
+        const ResolveContext& context
+    ) override;
     Status create_symlink(
         std::string_view name,
         std::string_view target,
         u32 uid = default_uid,
         u32 gid = default_gid
     ) override;
+    Status create_symlink_checked(
+        std::string_view name,
+        std::string_view target,
+        u32 uid,
+        u32 gid,
+        const ResolveContext& context
+    ) override;
     Status remove(std::string_view name, bool directory) override;
+    Status remove_checked(std::string_view name, bool directory, const ResolveContext& context) override;
     Status chmod(u32 mode) override;
     ModeChangeResult change_mode(u32 mode, user::Credentials caller) override;
     Status chown(u32 uid, u32 gid) override;
@@ -350,9 +364,20 @@ private:
     Status write_active(usize offset, std::span<const std::byte> data);
     Status truncate_active(usize size);
     Result<Node*> lookup_active(std::string_view child, bool retained, bool exposed);
-    Result<Node*> create_active(std::string_view name, const InitialNodeAttributes& attributes, bool retained);
-    Status create_symlink_active(std::string_view name, std::string_view target, u32 uid, u32 gid);
-    Status link_active(std::string_view name, Node& target);
+    Result<Node*> create_active(
+        std::string_view name,
+        const InitialNodeAttributes& attributes,
+        bool retained,
+        const ResolveContext& context
+    );
+    Status create_symlink_active(
+        std::string_view name,
+        std::string_view target,
+        u32 uid,
+        u32 gid,
+        const ResolveContext& context
+    );
+    Status link_active(std::string_view name, Node& target, const ResolveContext& context);
     template <typename Action>
     auto name_operation(Action action, bool retained = false) -> decltype(action());
     Result<bool> rename_active(
@@ -362,7 +387,7 @@ private:
         const RenameCheck* check = nullptr
     );
     Result<FixedString<96>> directory_path_active(const Node& root) const;
-    Status remove_active(std::string_view name, bool directory);
+    Status remove_active(std::string_view name, bool directory, const ResolveContext& context);
     Status chmod_active(u32 mode);
     ModeChangeResult change_mode_active(u32 mode, user::Credentials caller);
     Status chown_active(u32 uid, u32 gid, bool clear_set_id = false);

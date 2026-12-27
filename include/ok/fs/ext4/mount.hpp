@@ -6767,12 +6767,21 @@ class Ext4MountedMetadata final
 
         Result<Node*> create_child(std::string_view name, const InitialNodeAttributes& attributes) override
         {
-            return mount_->create_node(*this, name, attributes, false);
+            return mount_->create_node(*this, name, attributes, false, {});
         }
 
         Result<Node*> create_child_retained(std::string_view name, const InitialNodeAttributes& attributes) override
         {
-            return mount_->create_node(*this, name, attributes, true);
+            return create_child_checked(name, attributes, {});
+        }
+
+        Result<Node*> create_child_checked(
+            std::string_view name,
+            const InitialNodeAttributes& attributes,
+            const ResolveContext& context
+        ) override
+        {
+            return mount_->create_node(*this, name, attributes, true, context);
         }
 
         Status chmod(u32) override
@@ -6797,12 +6806,17 @@ class Ext4MountedMetadata final
 
         Status remove(std::string_view name, bool directory) override
         {
+            return remove_checked(name, directory, {});
+        }
+
+        Status remove_checked(std::string_view name, bool directory, const ResolveContext& context) override
+        {
             const NameCommit commit;
             if (!commit.status)
             {
                 return commit.status;
             }
-            return mount_->namespace_regular(*this, name, {}, directory, false);
+            return mount_->namespace_regular(*this, name, {}, directory, false, nullptr, context);
         }
 
         Status link(std::string_view, Node&) override
@@ -7493,7 +7507,8 @@ private:
         std::string_view new_name,
         bool directory,
         bool replace,
-        RenameAttempt* check = nullptr
+        RenameAttempt* check,
+        const ResolveContext& removal = {}
     )
     {
         if (!reclaim_workspace_)
@@ -7554,6 +7569,18 @@ private:
         if (source_metadata.value().type != NodeType::regular || source.value() < view_.first_ordinary_inode())
         {
             return reject(Status::unsupported("mounted namespace source requires ordinary regular inode"));
+        }
+        if (!replace && removal.check_search)
+        {
+            auto parent_metadata = metadata(parent.inode_);
+            if (!parent_metadata)
+            {
+                return reject(parent_metadata.status());
+            }
+            if (auto status = entry_access(removal, parent_metadata.value(), &source_metadata.value()); !status)
+            {
+                return reject(status);
+            }
         }
         u32 removed = source.value(), removed_generation = source_inode.value().generation;
         if (replace)
@@ -8660,7 +8687,8 @@ private:
         MountedNode& parent,
         std::string_view name,
         const InitialNodeAttributes& attributes,
-        bool retained_result
+        bool retained_result,
+        const ResolveContext& context
     )
     {
         const NameCommit commit;
@@ -8696,6 +8724,10 @@ private:
         if (current.value().type != NodeType::directory || !current.value().link_count)
         {
             return reject(Status::not_directory("mounted creation parent is not a live directory"));
+        }
+        if (auto status = entry_access(context, current.value()); !status)
+        {
+            return reject(status);
         }
         auto prior = view_.lookup(parent.inode_, name);
         if (prior)

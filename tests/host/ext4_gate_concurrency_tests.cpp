@@ -163,6 +163,72 @@ bool gate_open(const Ext4FileSystem& fs)
     return !fs.gate_.held() && fs.gate_.owner() == 0;
 }
 
+// Stop after the VFS checks, before provider admission. Metadata changes
+// still run while the name gate is exclusive.
+void commit_access(const Bytes& image)
+{
+    Disk disk(image);
+    auto fs = std::make_unique<Ext4FileSystem>();
+    CHECK(fs->mount(disk));
+    auto vfs = std::make_unique<VirtualFileSystem>();
+    auto* root = fs->root();
+    CHECK(vfs->create("/mnt", NodeType::directory) && vfs->mount("/mnt", *root));
+    const ResolveContext user{.credentials = {1000, 1000}, .check_search = true};
+    CHECK(root->create("file", NodeType::regular));
+    CHECK(root->create("sub", NodeType::directory));
+    auto* file = child(*root, "file");
+    const auto race = [&](auto operation, auto revoke, StatusCode expected = StatusCode::denied)
+    {
+        CHECK(root->chmod(0777));
+        CHECK(name_gate.enter_exclusive());
+        Status result{};
+        std::atomic<bool> done{};
+        std::thread other(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu(1);
+                result = operation();
+                done = true;
+            }
+        );
+        while (!(smp::cpu_mode(1) & smp::cpu_mode_spinning) && !done)
+        {
+            std::this_thread::yield();
+        }
+        CHECK(!done && gate_open(*fs));
+        CHECK(revoke());
+        name_gate.leave_exclusive();
+        other.join();
+        CHECK(result.code() == expected);
+    };
+    const auto revoke = [&] { return root->chmod(0755); };
+    race([&] { return vfs->create(user, "/mnt/new", NodeType::regular, 0644, 1000, 1000); }, revoke);
+    race([&] { return vfs->create(user, "/mnt/dir", NodeType::directory, 0755, 1000, 1000); }, revoke);
+    race([&] { return vfs->create(user, "/mnt/sym", NodeType::symlink, 0777, 1000, 1000, "file"); }, revoke);
+    race([&] { return vfs->link(user, "/mnt/file", user, "/mnt/alias"); }, revoke);
+    race([&] { return vfs->remove(user, "/mnt/file", false); }, revoke);
+    race([&] { return vfs->remove(user, "/mnt/sub", true); }, revoke);
+    race(
+        [&] { return vfs->remove(user, "/mnt/file", false); },
+        [&] { return root->chmod(01777); },
+        StatusCode::permission
+    );
+    CHECK(file->chown(1000, 1000));
+    race(
+        [&] { return vfs->remove(user, "/mnt/file", false); },
+        [&]
+        {
+            CHECK(root->chmod(01777));
+            return file->chown(2000, 2000);
+        },
+        StatusCode::permission
+    );
+    CHECK(root->lookup("file") == file && file->metadata().link_count == 1 && root->lookup("sub"));
+    CHECK(!root->lookup("new") && !root->lookup("dir") && !root->lookup("sym") && !root->lookup("alias"));
+    CHECK(file->chown(1000, 1000) && vfs->remove(user, "/mnt/file", false));
+    CHECK(file->release() && fs->sync());
+}
+
 // Each CPU owns its temporary name. Both must be able to replace config.
 void concurrent_replacement(const Bytes& image)
 {
@@ -473,6 +539,7 @@ int main(int argc, char** argv)
     CHECK(argc == 2 || argc == 3);
     testing::ext4_clock::reset();
     const auto image = load(argv[1]);
+    commit_access(image);
     concurrent_io(image);
     owner_and_waiter(image);
     deferred_release(image);
@@ -481,6 +548,7 @@ int main(int argc, char** argv)
     CHECK(testing::ext4_clock::calls() == 0);
     if (argc == 3)
     {
+        commit_access(load(argv[2]));
         concurrent_replacement(load(argv[2]));
         std::puts("PASS VFS durable ext4 replacement (model, two hosted CPUs, 3000 renames)");
     }
