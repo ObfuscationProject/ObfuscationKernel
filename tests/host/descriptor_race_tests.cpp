@@ -802,7 +802,23 @@ void two_thread_openat()
         auto description = f.scheduler.allocate_description({});
         CHECK(description);
         auto reserved = slot.value();
-        CHECK(f.scheduler.install_reserved_descriptor(resources, reserved, description.value()));
+        if (who)
+        {
+            constexpr auto transfer = sched::SchedulerState::DescriptorReference::transfer;
+            CHECK(f.scheduler.retain_description(description.value()));
+            auto stale = reserved;
+            ++stale.token;
+            CHECK(
+                f.scheduler.install_reserved_descriptor(resources, stale, description.value(), false, transfer).code()
+                == StatusCode::busy
+            );
+            CHECK(f.scheduler.open_description(description.value())->references == 1);
+            CHECK(f.scheduler.install_reserved_descriptor(resources, reserved, description.value(), false, transfer));
+        }
+        else
+        {
+            CHECK(f.scheduler.install_reserved_descriptor(resources, reserved, description.value()));
+        }
         got[who] = slot.value().fd;
     };
     std::thread second(
@@ -836,7 +852,7 @@ void two_thread_openat()
             for (const auto fd : got)
             {
                 const auto* slot = resources.files.entry(fd);
-                CHECK(slot && slot->used && !slot->reservation);
+                CHECK(slot && slot->used && !slot->reservation && slot->open->references == 1);
                 CHECK(f.scheduler.close_descriptor(resources, fd));
             }
             CHECK(f.scheduler.open_description_count() == f.baseline);

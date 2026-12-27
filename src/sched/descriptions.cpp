@@ -328,6 +328,7 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
 
 Status SchedulerState::retain_description(u16 id)
 {
+    OK_PATH_COUNT(description_retains);
     if (shutdown_admission_closed_)
     {
         return Status::denied("scheduler shutdown admission is closed");
@@ -863,7 +864,8 @@ Status SchedulerState::install_reserved_descriptor(
     ProcessResources& resources,
     DescriptorSlot& reserved,
     u16 description,
-    bool close_on_exec
+    bool close_on_exec,
+    DescriptorReference reference
 )
 {
     if (shutdown_admission_closed_)
@@ -877,14 +879,22 @@ Status SchedulerState::install_reserved_descriptor(
     }
     {
         const OfdGuard table(ofd_table_);
-        if (const auto* open = open_description(description); !open || open->reservation)
+        const auto* open = open_description(description);
+        if (!open || open->reservation)
         {
             return Status::busy("canonical description belongs to a prepared operation");
         }
+        if (reference == DescriptorReference::transfer && !open->references)
+        {
+            return Status::bad_descriptor("no open description reference to transfer");
+        }
     }
-    if (auto status = retain_description(description); !status)
+    if (reference == DescriptorReference::retain)
     {
-        return status;
+        if (auto status = retain_description(description); !status)
+        {
+            return status;
+        }
     }
     {
         const FilesGuard files(resources.files_lock.lock());
@@ -904,7 +914,10 @@ Status SchedulerState::install_reserved_descriptor(
             return Status::success();
         }
     }
-    record_resource_failure(release_description(description), reserved.fd, description, 0, false);
+    if (reference == DescriptorReference::retain)
+    {
+        record_resource_failure(release_description(description), reserved.fd, description, 0, false);
+    }
     return Status::busy("descriptor reservation was lost before publication");
 }
 

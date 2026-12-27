@@ -80,6 +80,7 @@ void walk_cost()
             path_metrics = {};
             auto opened = service->open(path, posix::o_RDONLY);
             assert(opened && path_metrics.ram_metadata == depth + 1);
+            assert(path_metrics.description_retains == 1);
             assert(path_metrics.admissions == 1 && path_metrics.credentials == 2);
             assert(!path_metrics.mount_slots && !path_metrics.wait_slots);
             assert(service->close(opened.value()));

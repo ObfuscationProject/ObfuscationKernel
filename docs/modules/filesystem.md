@@ -52,6 +52,11 @@ The resolver reads the caller's pathname view until a symlink requires
 expansion. It advances past separators once and keeps the original suffix
 for the expansion length check, including repeated and trailing slashes.
 
+A successful open transfers the pending description reference to its
+reserved descriptor slot. If publication fails the opener still owns the
+reference. Deferred truncation keeps it in the request until completion
+or cancellation.
+
 An exclusive create of an ordinary leaf uses the no-follow creation walk
 after reserving the descriptor. Special components, trailing separators and
 deferred creation retain the preliminary lookup. Rename shares the retained
