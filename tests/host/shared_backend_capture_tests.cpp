@@ -287,14 +287,17 @@ void replaced_code_retries()
     };
     for (const auto error : {Status::not_found(), Status::fault(), Status::invalid_argument()})
     {
-        for (const bool executable : {true, false})
+        // Bits: the page is executable, and it belongs to a shared file.
+        for (const u32 page : {3U, 2U, 1U, 0U})
         {
+            const bool executable = page & 1, shared = page & 2;
             Fixture<lu::Profile::x86_64> f;
             auto& process = *f.scheduler->find(f.pid);
             resources = &process.resources();
             CHECK(resources->native_pages.bind(pool));
             const u8 flags = executable ? hw::page_read | hw::page_execute : hw::page_read;
             CHECK(resources->native_pages.push_back({hw::user_begin, 0x2000, flags}));
+            resources->native_pages[0].shm = shared ? 8 : 0;
             f.thread().native_frame.pc = hw::user_begin + 32;
             native::BackendCapture backend(f.pool, miss);
             refusal = error;
@@ -304,11 +307,15 @@ void replaced_code_retries()
                 auto view = f.pool.activate_entry(f.thread().entry_stack, {f.pid, f.pid}, 0);
                 CHECK(view);
                 auto result = backend.enter(*f.scheduler, process, f.thread(), view.value());
-                const bool retry = update && executable && error.code() == StatusCode::not_found;
-                CHECK(!result && result.status().code() == (retry ? StatusCode::would_block : error.code()));
+                const bool missing = shared || error.code() == StatusCode::not_found;
+                const auto expected = !missing                 ? error.code()
+                                      : (update && executable) ? StatusCode::would_block
+                                                               : StatusCode::not_found;
+                CHECK(!result && result.status().code() == expected);
                 CHECK(f.thread().native_frame.pc == hw::user_begin + 32);
                 CHECK(f.pool.deactivate_entry(f.thread().entry_stack, {f.pid, f.pid}, 0));
             }
+            resources->native_pages[0].shm = 0;
             CHECK(resources->native_pages.clear());
         }
     }

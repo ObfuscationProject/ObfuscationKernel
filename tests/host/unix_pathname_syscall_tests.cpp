@@ -226,6 +226,26 @@ void model()
         return static_cast<u64>(fd);
     };
     auto automatic = socket();
+    constexpr bool mips = Profile == abi::linux_user::Profile::mips || Profile == abi::linux_user::Profile::mips64;
+    for (const auto option : {mips ? 0x1028u : 38u, mips ? 0x1029u : 39u})
+    {
+        const auto expected = option & 1u;
+        std::array<u64, 6> args{automatic, mips ? 0xffffu : 1u, option, 400, 300};
+        word(300, 8);
+        word(400, ~0u);
+        CHECK(call(Call::getsockopt, args) == 0 && load(300) == 4 && load(400) == expected);
+        if constexpr (abi::linux_user::SocketPairCodec<Profile>::numbers.legacy_socketcall)
+        {
+            for (usize index = 0; index < 5; ++index)
+            {
+                word(500 + index * 4, args[index]);
+            }
+            auto copied = C::socketcall_options(std::span<u8>{f.memory}.subspan(500, 20));
+            CHECK(copied && copied.value() == args);
+            word(400, ~0u);
+            CHECK(call(Call::getsockopt, copied.value()) == 0 && load(400) == expected);
+        }
+    }
     CHECK(call(Call::bind, {automatic, 100, 2}) == 0);
     word(300, 110);
     CHECK(call(Call::getsockname, {automatic, 200, 300}) == 0 && load(300) == 8 && !f.memory[202]);

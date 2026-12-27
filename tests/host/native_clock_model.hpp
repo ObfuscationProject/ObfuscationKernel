@@ -276,14 +276,40 @@ void set_return_value(UserFrame& f, i64 v)
     f.registers[0] = static_cast<uptr>(v);
 }
 
-bool user_range(const AddressSpace&, uptr address, usize size, bool write)
+std::byte* user_bytes([[maybe_unused]] const AddressSpace& space, uptr address, usize size, bool write)
 {
-    return !size
-           || (address >= user_begin && address - user_begin < mock::memory.size()
-               && size <= mock::memory.size() - (address - user_begin)
-               && (!write || !mock::write_forbidden || address > mock::write_forbidden
-                   || size <= mock::write_forbidden - address)
-               && (!mock::forbidden || address >= mock::forbidden + 1 || size <= mock::forbidden - address));
+#ifdef OK_NATIVE_POWER_MODEL
+    // Named memory tests exercise the record permissions and the actual backing.
+    if (mock::spaces_enabled)
+    {
+        if (auto* owner = native::space_owner(space))
+        {
+            for (const auto& page : owner->resources().native_pages)
+            {
+                const auto offset = address - page.virtual_address;
+                if (offset < page_size && size <= page_size - offset && (page.flags & (write ? page_write : page_read)))
+                {
+                    return reinterpret_cast<std::byte*>(page.physical_address) + offset;
+                }
+            }
+        }
+        return nullptr;
+    }
+#endif
+    if (address >= user_begin && address - user_begin < mock::memory.size()
+        && size <= mock::memory.size() - (address - user_begin)
+        && (!write || !mock::write_forbidden || address > mock::write_forbidden
+            || size <= mock::write_forbidden - address)
+        && (!mock::forbidden || address >= mock::forbidden + 1 || size <= mock::forbidden - address))
+    {
+        return mock::memory.data() + (address - user_begin);
+    }
+    return nullptr;
+}
+
+bool user_range(const AddressSpace& space, uptr address, usize size, bool write)
+{
+    return !size || user_bytes(space, address, size, write);
 }
 
 Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size)
@@ -296,13 +322,14 @@ Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size
     {
         mock::input_hook(address, size);
     }
-    if (!user_range(s, address, size, false))
+    auto* bytes = user_bytes(s, address, size, false);
+    if (size && !bytes)
     {
         return Status::fault();
     }
     if (size)
     {
-        std::memcpy(out, mock::memory.data() + address - user_begin, size);
+        std::memcpy(out, bytes, size);
     }
     return Status::success();
 }
@@ -310,18 +337,19 @@ Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size
 Status copy_to_user(const AddressSpace& s, uptr address, const void* in, usize size)
 {
     ++mock::outputs;
-    if (!user_range(s, address, size, true))
+    auto* bytes = user_bytes(s, address, size, true);
+    if (size && !bytes)
     {
         return Status::fault();
     }
     if (mock::partial_output)
     {
-        std::memcpy(mock::memory.data() + address - user_begin, in, mock::partial_output);
+        std::memcpy(bytes, in, mock::partial_output);
         return Status::fault();
     }
     if (size)
     {
-        std::memcpy(mock::memory.data() + address - user_begin, in, size);
+        std::memcpy(bytes, in, size);
     }
     return Status::success();
 }
@@ -345,10 +373,11 @@ Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
     {
         return Status::invalid_argument();
     }
-    if (!user_range(s, address, sizeof(u32), write))
+    auto* bytes = user_bytes(s, address, sizeof(u32), write);
+    if (!bytes)
     {
         return Status::fault();
     }
-    return reinterpret_cast<u32*>(mock::memory.data() + (address - user_begin));
+    return reinterpret_cast<u32*>(bytes);
 }
 } // namespace ok::arch::execution

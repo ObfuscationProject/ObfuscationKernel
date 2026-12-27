@@ -14,6 +14,7 @@
 #include "ok/sched/wait_registration.hpp"
 #include "ok/smp/gate.hpp"
 #include "ok/smp/smp.hpp"
+#include "ok/user/native_shared_file_handle.hpp"
 #include "ok/user/user.hpp"
 
 #include <array>
@@ -40,7 +41,7 @@ inline constexpr usize name_capacity = max_name_length + 1;
 // 64-entry, 31-byte page (10.5 KiB) on the 64 KiB kernel entry stacks.
 inline constexpr usize directory_listing_capacity = 32;
 // The RAM namespace's pools, shared by every RAM filesystem of one VFS.
-// Exhaustion is ENOSPC, as on tmpfs. A node takes 320 bytes on LP64: its
+// Exhaustion is ENOSPC, as on tmpfs. Each node's
 // directory entry is embedded, and only a further hard link takes one of
 // max_ram_link_entries.
 inline constexpr usize max_ram_nodes = 512;
@@ -732,6 +733,9 @@ private:
     Metadata metadata_{};
     FileBuffer* data_{nullptr};
     bool shm_{};
+    user::native::SharedFileHandle backing_{};
+    [[nodiscard]] user::native::SharedFileHandle backing() const;
+    user::native::SharedFileHandle take_backing_locked();
     std::span<const std::byte> readonly_data_{};
     bool readonly_{false};
     Child entry_{};
@@ -780,7 +784,14 @@ public:
         u32 uid = default_uid,
         u32 gid = default_gid
     );
-    Status mount_shm();
+    Status mount_shm(user::native::ShmStorage storage = {});
+
+    // The caller retains the node through use of the handle.
+    [[nodiscard]] user::native::SharedFileHandle shm_file(Node* node)
+    {
+        const auto* ram = ram_node(node);
+        return ram ? ram->backing_ : user::native::SharedFileHandle{};
+    }
 
     [[nodiscard]] bool shm_mounted() const
     {
@@ -1147,6 +1158,7 @@ private:
     // bookkeeping still exist. External provider storage must outlive the VFS.
     std::array<Mount, 8> mounts_{};
     VfsMountHandle shm_mount_{};
+    user::native::ShmStorage storage_{};
 };
 
 } // namespace ok::fs

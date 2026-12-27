@@ -334,7 +334,7 @@ void private_ppc_revoke_slot(u32 slot)
     }
     auto& record = private_ppc_states[slot];
     record.readiness.revoke();
-    record.initial = record.initial_relocation = false;
+    record.initial = record.initial_relocation = record.refused = false;
     record.image = {};
     record.lease = {};
 }
@@ -344,6 +344,16 @@ void private_ppc_revoke(const sched::ThreadControlBlock& thread)
     if (thread.entry_stack.pool)
     {
         private_ppc_revoke_slot(thread.entry_stack.slot);
+    }
+}
+
+void private_ppc_refuse(const sched::ThreadControlBlock& thread)
+{
+    if (thread.entry_stack.pool && thread.entry_stack.slot < private_ppc_states.size())
+    {
+        auto& record = private_ppc_states[thread.entry_stack.slot];
+        record.readiness.revoke();
+        record.refused = true;
     }
 }
 
@@ -470,7 +480,7 @@ bool private_ppc_capture(
     {
         return false;
     }
-    record->initial = false;
+    record->initial = record->refused = false;
     return record->readiness.capture(
         private_ppc_identity(process, thread),
         thread.native_frame,
@@ -1045,16 +1055,9 @@ bool private_signal_can_enter(const sched::ProcessControlBlock& process, const h
         return false;
     }
 #endif
-    // A sibling's fault may grow the stack, which replaces the records.
-    const sched::AddressSpaceGate::Hold hold(const_cast<sched::ProcessResources&>(process.resources()).mm);
-    for (const auto& page : process.resources().native_pages)
-    {
-        if (frame.pc >= page.virtual_address && frame.pc - page.virtual_address < hw::page_size)
-        {
-            return (page.flags & hw::page_execute) != 0;
-        }
-    }
-    return false;
+    // A handler in a page that a shrink revoked is entered like one in place:
+    // the entry restores the page or ends the process with SIGBUS.
+    return executable_address(const_cast<sched::ProcessResources&>(process.resources()), frame.pc);
 }
 
 bool private_signal_restorer(const sched::ProcessControlBlock& process, u64& address)
@@ -1305,7 +1308,8 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
                 && action->handler != sched::SignalAction::default_handler && PrivateSignalDelivery::supported(*action)
                 && !readiness->ready(identity, thread.native_frame, capability))
             {
-                if (private_ppc_initial_valid(process, thread))
+                // Both enter the present frame first; its capture admits the handler.
+                if (private_ppc_initial_valid(process, thread) || private_ppc_states[thread.entry_stack.slot].refused)
                 {
                     return !signal_waits.saved(thread);
                 }
@@ -1386,14 +1390,10 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
             [&](const hw::UserFrame& staged)
             {
 #if defined(__arm__)
-                const u64 restorer_pc = staged.registers[14] & ~u64{1};
-                bool executable = false;
-                const sched::AddressSpaceGate::Hold hold(process.resources().mm);
-                for (const auto& page : process.resources().native_pages)
-                    if (restorer_pc >= page.virtual_address && restorer_pc - page.virtual_address < hw::page_size)
-                        executable = (page.flags & hw::page_execute) != 0;
-                if (!executable)
+                if (!executable_address(process.resources(), staged.registers[14] & ~u64{1}))
+                {
                     return false;
+                }
 #endif
 #ifdef OK_PRIVATE_PPC32_SIGNAL
                 return private_signal_can_enter(process, staged)

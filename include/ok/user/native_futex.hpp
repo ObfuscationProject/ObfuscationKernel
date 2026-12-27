@@ -52,9 +52,9 @@ struct FutexRequeueRequest
 
 // Private keys contain domain, live non-reused PID and virtual word address.
 // Ordinary operations on private backing use a separate process-local domain.
-// Ordinary operations on shared anonymous backing use the allocator owner,
+// Shared anonymous, memfd and named file mappings use the allocator owner,
 // frame index, generation and aligned word offset, retained by a waiter pin.
-// File mappings and cross-process CLONE_VM need a separate backing-key service.
+// Other file mappings and cross-process CLONE_VM need a separate key service.
 // Calls run on any CPU. Waits queue on 64 hash buckets, each with its own
 // lock: WAIT compares the user word with one atomic load and queues under
 // its bucket; WAKE completes waiters in queue order and counts only those it

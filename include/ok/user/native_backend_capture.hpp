@@ -225,20 +225,21 @@ public:
         }
         if (!trap)
         {
-            // A missing PC translation can be the gap between two executable leaves.
-            // The backend checks the rest of the frame before reporting not_found.
-            if (trap.status().code() == StatusCode::not_found)
+            // A missing PC translation can be the gap between two executable leaves,
+            // or a page of a shared file that a shrink revoked. The backends that
+            // report it as not_found check the rest of the frame before; for the
+            // others a page of a shared file is taken as the reason.
+            auto& resources = process->resources();
+            const sched::AddressSpaceGate::Hold hold(resources.mm);
+            const auto* page = resources.native_pages.view().find(frame.pc);
+            if (trap.status().code() == StatusCode::not_found || (page && page->shm))
             {
-                auto& resources = process->resources();
-                const sched::AddressSpaceGate::Hold hold(resources.mm);
-                if (resources.mm.translation_sequence.load(std::memory_order_relaxed) != translations)
+                if (resources.mm.translation_sequence.load(std::memory_order_relaxed) != translations && page
+                    && (page->flags & arch::execution::page_execute))
                 {
-                    const auto* page = resources.native_pages.view().find(frame.pc);
-                    if (page && (page->flags & arch::execution::page_execute))
-                    {
-                        return Status::would_block("native entry translation changed during the entry");
-                    }
+                    return Status::would_block("native entry translation changed during the entry");
                 }
+                return Status{StatusCode::not_found, trap.status().message()};
             }
             return trap.status();
         }

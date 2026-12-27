@@ -1494,9 +1494,9 @@ i64 dispatch(
                     *request,
                     a[2] & Codec::word_mask,
                     [&](u64 address, std::span<u8> bytes)
-                    { return hw::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+                    { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
                     [&](u64 address, std::span<const u8> bytes)
-                    { return hw::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+                    { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
                 );
             }
         }
@@ -1536,6 +1536,37 @@ i64 dispatch(
             complete = false;
         }
         return result;
+    }
+    // Internet sockets took the captured TCP/UDP route. SYS_GETSOCKOPT
+    // on a Unix socket uses the same pinned operation as a direct call.
+    if (legacy_socketcall && a[0] == 15)
+    {
+        using Unix = lu::UnixPathCodec<Profile>;
+        std::array<u8, 20> bytes{};
+        if (!Unix::range(a[1], bytes.size())
+            || !uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(a[1]), bytes.size()))
+        {
+            return -14;
+        }
+        auto arguments = Unix::socketcall_options(bytes);
+        if (!arguments)
+        {
+            return -22;
+        }
+        return native::unix_pathname<Profile>(
+            kernel.posix(),
+            kernel.scheduler(),
+            *process,
+            lu::UnixPathCall::getsockopt,
+            arguments.value(),
+            [](std::array<u64, 6> copied) -> Result<std::array<u64, 6>> { return copied; },
+            [&](u64 address, std::span<u8> data)
+            { return uaccess::copy_from_user(space, data.data(), static_cast<uptr>(address), data.size()); },
+            [&](u64 address, std::span<const u8> data)
+            { return uaccess::copy_to_user(space, static_cast<uptr>(address), data.data(), data.size()); },
+            [&](u64 address, usize length)
+            { return uaccess::user_range(space, static_cast<uptr>(address), length, true); }
+        );
     }
     if (direct_message || (legacy_socketcall && (a[0] == 16 || a[0] == 17)))
     {

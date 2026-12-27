@@ -74,7 +74,8 @@ An unnamed client with SO_PASSCRED gets such a name on connect.
 Listen, connect and socketpair snapshot the kernel PID and effective UID
 and GID. SO_PEERCRED returns three target-endian 32-bit fields, or
 `(0, -1, -1)` without a peer. SO_TYPE and SO_ERROR report stream type and
-zero pending error. SO_SNDBUF and SO_RCVBUF store doubled, clamped buffer
+zero pending error. SO_DOMAIN returns AF_UNIX and SO_PROTOCOL returns zero.
+SO_SNDBUF and SO_RCVBUF store doubled, clamped buffer
 requests per open description. The transport still has a 4096-byte ring per
 direction. SO_PASSCRED causes recvmsg to put SCM_CREDENTIALS before SCM_RIGHTS.
 The kernel tracks up to 16 consecutive runs of sender PID and real UID/GID
@@ -124,8 +125,9 @@ Pathname calls that park for redispatch bind the original channel and ticket
 together, even when readiness wins before binding. The wait has no timeout.
 `SO_SNDTIMEO` and `SO_RCVTIMEO` are unsupported on these sockets.
 
-Datagrams, seqpacket, persistent socket creation, explicit user-supplied
-SCM_CREDENTIALS and legacy pathname socketcall are unsupported.
+Datagrams, seqpacket, persistent socket creation and explicit user-supplied
+SCM_CREDENTIALS are unsupported. Legacy socketcall selector 15 accepts
+getsockopt on Unix sockets. Legacy pathname operations remain unsupported.
 
 The hosted VFS, scheduler and syscall suites exercise real implementation state,
 including all ten target-endian codec profiles. The Debug kernel test point is an

@@ -89,8 +89,97 @@ void test(Function function)
     fixture.~Fixture();
 }
 
+void named_files(Fixture& f)
+{
+    using namespace posix;
+    auto& service = f.service;
+    CHECK(f.vfs.mount_shm(f.store.storage()));
+    const auto parent = f.scheduler.create_user_process(
+        "shm-owner",
+        arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0})
+    );
+    CHECK(parent && service.activate(parent.value()) && service.set_identity(1200, 1300));
+    CHECK(service.mkdir("/dev/shm/nested"));
+    constexpr auto path = "/dev/shm/data";
+    constexpr auto nested = "/dev/shm/nested/moved";
+    constexpr auto create = o_CREAT | o_EXCL | o_RDWR;
+    auto opened = service.open(path, create, 0600);
+    CHECK(opened);
+    const auto fd = opened.value();
+    CHECK(service.open(path, create, 0600).status().code() == StatusCode::already_exists);
+    CHECK(service.fcntl(fd, f_GET_SEALS, 0).value() == Store::seal_seal);
+    CHECK(service.fcntl(fd, f_ADD_SEALS, 2).status().code() == StatusCode::permission);
+    CHECK(!f.pool.user_count());
+    CHECK(service.ftruncate(fd, 8192));
+    auto stat = service.fstat(fd);
+    CHECK(stat && stat.value().size == 8192 && stat.value().blocks == 16 && stat.value().link_count == 1);
+    CHECK(stat.value().mode == (fs::mode_regular | 0600) && stat.value().uid == 1200 && stat.value().gid == 1300);
+    auto usage = service.statfs(fd, "");
+    CHECK(usage && usage.value().blocks == 32 && usage.value().free_blocks == 30);
+    CHECK(service.write(fd, bytes("one")).value() == 3);
+    CHECK(service.pwrite(fd, bytes("across"), 4093).value() == 6);
+    const auto child = service.fork();
+    CHECK(child && service.activate(child.value()));
+    CHECK(service.close(fd));
+    CHECK(service.set_identity(1201, 1300));
+    CHECK(!service.open(path, o_RDWR) && !service.unlink(path));
+    CHECK(service.set_identity(1200, 1300));
+    auto second = service.open(path, o_RDWR | o_APPEND);
+    CHECK(second);
+    CHECK(service.write(second.value(), {}).value() == 0);
+    CHECK(service.seek(second.value(), 0, SeekWhence::current).value() == 0);
+    std::array<std::byte, 6> data{};
+    CHECK(service.read(second.value(), data).value() == 6 && !std::memcmp(data.data(), "one", 3));
+    CHECK(service.pread(second.value(), data, 4093).value() == 6 && !std::memcmp(data.data(), "across", 6));
+    CHECK(service.write(second.value(), bytes("tail")).value() == 4);
+    CHECK(service.close(second.value()));
+    CHECK(service.activate(parent.value()));
+    CHECK(service.seek(fd, 0, SeekWhence::current).value() == 3);
+    CHECK(service.fstat(fd).value().size == 8196 && service.fstat(fd).value().blocks == 24);
+    CHECK(service.ftruncate(fd, 4094) && service.ftruncate(fd, 8192));
+    CHECK(
+        service.pread(fd, data, 4093).value() == 6 && data[0] == std::byte{'a'} && data[1] == std::byte{}
+        && data[3] == std::byte{}
+    );
+    CHECK(service.link(path, nested) && service.fstat(fd).value().link_count == 2);
+    auto listing = f.vfs.list("/dev/shm/nested");
+    CHECK(listing && listing.value().count == 1 && listing.value().entries[0].name.view() == "moved");
+    CHECK(listing.value().entries[0].metadata.size == 8192);
+    CHECK(service.unlink(path));
+    auto replacement = service.open(path, create, 0600);
+    CHECK(replacement && service.ftruncate(replacement.value(), 4096) && service.close(replacement.value()));
+    CHECK(service.rename(nested, path) && f.pool.user_count() == 2);
+    CHECK(service.close(fd));
+    auto reopened = service.open(path, o_RDWR | o_TRUNC);
+    CHECK(reopened && !service.fstat(reopened.value()).value().size && !f.pool.user_count());
+    CHECK(service.ftruncate(reopened.value(), 8192));
+    const auto* process = f.scheduler.find(parent.value());
+    const auto* slot = process->fd_table().entry(reopened.value());
+    auto handle = f.vfs.shm_file(f.scheduler.open_description(slot->description)->node);
+    CHECK(handle);
+    auto frame = f.store.page(handle, 1);
+    CHECK(frame && f.store.retain_alias(frame.value()));
+    reinterpret_cast<std::byte*>(frame.value().address)[1904] = std::byte{22};
+    CHECK(service.pread(reopened.value(), data, 6000).value() == 6 && data[0] == std::byte{22});
+    CHECK(service.unlink(path) && !service.open(path, o_RDWR));
+    CHECK(!service.fstat(reopened.value()).value().link_count && service.close(reopened.value()));
+    CHECK(f.store.valid(handle) && f.store.mount_usage().used == 2);
+    auto fresh = service.open(path, create, 0600);
+    CHECK(fresh && service.ftruncate(fresh.value(), 31 * 4096).code() == StatusCode::no_space);
+    CHECK(!service.fstat(fresh.value()).value().size && f.store.mount_usage().used == 2);
+    CHECK(f.store.retain_mapping(handle, 1) && f.pool.pin(frame.value()) && f.pool.pin(frame.value()));
+    CHECK(f.store.release_alias(frame.value()) && f.store.release_mapping(handle.slot) && !f.store.valid(handle));
+    CHECK(service.statfs(fresh.value(), "").value().free_blocks == 31 && f.pool.pending_count() == 1);
+    CHECK(f.pool.unpin(frame.value()));
+    CHECK(service.ftruncate(fresh.value(), 32 * 4096).code() == StatusCode::no_space);
+    CHECK(f.pool.unpin(frame.value()) && service.statfs(fresh.value(), "").value().free_blocks == 32);
+    CHECK(service.ftruncate(fresh.value(), 32 * 4096) && service.close(fresh.value()));
+    CHECK(f.vfs.detach_shm() && !f.pool.user_count() && !f.store.mount_usage().used);
+}
+
 int main()
 {
+    test(named_files);
     test(
         [](Fixture& f)
         {

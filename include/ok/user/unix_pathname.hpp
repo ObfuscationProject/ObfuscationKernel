@@ -392,7 +392,8 @@ i64 unix_pathname(
                                        : scheduler.unix_options(id, {}, doubled < 2304 ? 2304 : doubled);
             return result ? 0 : failure(result.status());
         }
-        if (!credentials && !send && !receive && !pass && option != C::so_type && option != C::so_error)
+        if (!credentials && !send && !receive && !pass && option != C::so_type && option != C::so_error
+            && option != C::so_domain && option != C::so_protocol)
         {
             return -92;
         }
@@ -455,11 +456,12 @@ i64 unix_pathname(
             const auto& values = options.value();
             C::store(
                 std::span<u8>{output}.first(4),
-                send                   ? values.send_buffer
-                : receive              ? values.receive_buffer
-                : pass                 ? values.pass_credentials
-                : option == C::so_type ? C::stream
-                                       : 0
+                send                     ? values.send_buffer
+                : receive                ? values.receive_buffer
+                : pass                   ? values.pass_credentials
+                : option == C::so_type   ? C::stream
+                : option == C::so_domain ? OK_AF_UNIX
+                                         : 0
             );
         }
         if (copied)

@@ -118,10 +118,11 @@ uses the temporary mask of `epoll_pwait` where supported.
   `ssi_utime`, `ssi_stime`, `ssi_addr` and fault fields stay zero.
 - `MREMAP_FIXED` and `MREMAP_DONTUNMAP`; growth must keep one kind of mapping
   (anonymous private, anonymous shared, or consecutive pages of one shared
-  file) and stay within the file's pages.
+  file) and stay within the file's pages. Mappings of named files under
+  /dev/shm cannot grow with `mremap`.
 - A memfd shrink that would drop a page some mapping or pin still holds is
-  refused with `EBUSY` (Linux would allow it and deliver SIGBUS later; there is
-  no file-fault path).
+  refused with `EBUSY`. Named files in /dev/shm support invalidation and
+  [SIGBUS on access past EOF](memory.md#linux-file-mappings).
 - Flagged `sendto`/`recvfrom` move at most 4096 bytes per call;
   `MSG_WAITALL` returns once some data is there rather than all of it.
 - The legacy `socketcall` forms of `sendto`/`recvfrom` on AF_UNIX sockets.

@@ -45,6 +45,8 @@ struct UnixPathCodec final
                                               : Selected == Profile::ppc                               ? 21u
                                                                                                        : 17u);
     static constexpr u32 so_type = Native ? OK_SO_TYPE : tcp_so_type[static_cast<usize>(Selected)];
+    static constexpr u32 so_domain = Native ? OK_SO_DOMAIN : tcp_so_domain[static_cast<usize>(Selected)];
+    static constexpr u32 so_protocol = Native ? OK_SO_PROTOCOL : tcp_so_protocol[static_cast<usize>(Selected)];
     static constexpr u32 so_error = Native ? OK_SO_ERROR : tcp_so_error[static_cast<usize>(Selected)];
 
     static constexpr u32 sndbuf = tcp_so_sndbuf[static_cast<usize>(Selected)],
@@ -72,6 +74,20 @@ struct UnixPathCodec final
         {
             bytes[i] = static_cast<u8>(value >> (8 * (big_endian ? bytes.size() - 1 - i : i)));
         }
+    }
+
+    static Result<std::array<u64, 6>> socketcall_options(std::span<const u8> bytes)
+    {
+        if (!SocketPairCodec<Selected>::numbers.legacy_socketcall || bytes.size() != 20)
+        {
+            return Status::invalid_argument("invalid socketcall option arguments");
+        }
+        std::array<u64, 6> arguments{};
+        for (usize index = 0; index < 5; ++index)
+        {
+            arguments[index] = load(bytes.subspan(index * 4, 4));
+        }
+        return arguments;
     }
 
     static Result<u32> decode_type(u64 type)

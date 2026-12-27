@@ -177,7 +177,7 @@ Status RamNode::configure_locked(std::string_view name, NodeType type, FileBuffe
 Status RamNode::configure_readonly(std::string_view name, std::span<const std::byte> data, u32 mode)
 {
     smp::ScopedSpinLock guard(lock_);
-    if (used_ && (references_ || metadata_.type != NodeType::regular || metadata_.link_count != 1))
+    if (used_ && (backing_ || references_ || metadata_.type != NodeType::regular || metadata_.link_count != 1))
     {
         return Status::busy("RAM readonly replacement requires an unshared closed live file");
     }
@@ -333,15 +333,52 @@ Status RamNode::retain()
 
 Status RamNode::release()
 {
-    smp::ScopedSpinLock guard(lock_);
-    if (!references_)
+    user::native::SharedFileHandle handle{};
+    const auto* owner = owner_;
     {
-        return Status::invalid_argument("RAM node reference count is zero");
+        smp::ScopedSpinLock guard(lock_);
+        if (!references_)
+        {
+            return Status::invalid_argument("RAM node reference count is zero");
+        }
+        --references_;
+        handle = take_backing_locked();
     }
-    --references_;
-    // Allocation reclaims unlinked, closed inodes while holding the VFS lock.
-    return Status::success();
+    return handle ? owner->storage_.release(*owner->storage_.owner, handle) : Status{};
 }
+
+user::native::SharedFileHandle RamNode::backing() const
+{
+    if (!shm_)
+    {
+        return {};
+    }
+    smp::ScopedSpinLock guard(lock_);
+    return backing_;
+}
+
+user::native::SharedFileHandle RamNode::take_backing_locked()
+{
+    return !references_ && !metadata_.link_count ? std::exchange(backing_, {}) : user::native::SharedFileHandle{};
+}
+
+namespace
+{
+// Unlink and replacement commit under the node locks. Retire only after unlocking.
+struct UnlinkedFile
+{
+    const user::native::ShmStorage* storage;
+    user::native::SharedFileHandle handle{};
+
+    ~UnlinkedFile()
+    {
+        if (handle)
+        {
+            static_cast<void>(storage->release(*storage->owner, handle));
+        }
+    }
+};
+} // namespace
 
 Status RamNode::expose_borrowed_identity()
 {
@@ -398,6 +435,7 @@ Status RamNode::attach_child(RamNode& child, std::string_view name)
 
 Status RamNode::detach_child(std::string_view name)
 {
+    UnlinkedFile removed{owner_ ? &owner_->storage_ : nullptr};
     const TopologyGuard topology(owner_ ? &owner_->ram_topology_ : nullptr);
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::directory)
@@ -426,9 +464,10 @@ Status RamNode::detach_child(std::string_view name)
         {
             --child.metadata_.link_count;
         }
+        unlink_child(*entry);
+        removed.handle = child.take_backing_locked();
+        return {};
     }
-    unlink_child(*entry);
-    return Status::success();
 }
 
 Status RamNode::link(std::string_view name, Node& target)
@@ -493,6 +532,7 @@ Status RamNode::rename(std::string_view old_name, Node& destination, std::string
     {
         return status;
     }
+    UnlinkedFile removed{&owner_->storage_};
     auto& new_parent = static_cast<RamNode&>(destination);
     // One ram_topology hold makes the rename atomic against every lookup and
     // entry change of this filesystem. Keep both directory locks ordered for
@@ -584,6 +624,7 @@ Status RamNode::rename(std::string_view old_name, Node& destination, std::string
             --target->metadata_.link_count;
         }
         new_parent.unlink_child(*target_entry);
+        removed.handle = target->take_backing_locked();
     }
     if (&new_parent == this)
     {
@@ -606,27 +647,57 @@ Status RamNode::rename(std::string_view old_name, Node& destination, std::string
 
 Metadata RamNode::metadata() const
 {
-    smp::ScopedSpinLock guard(lock_);
-    auto out = metadata_;
-    out.blocks = blocks_for_size(out.size);
-    if (shm_)
+    Metadata out{};
+    user::native::SharedFileHandle handle{};
     {
-        // Like devfs, this volatile mount has a fixed epoch.
-        out.block_size = max_file_data;
-        out.attributes.mark(Attribute::blocks512);
-        for (auto* time : {&out.attributes.access, &out.attributes.modification, &out.attributes.change})
+        smp::ScopedSpinLock guard(lock_);
+        out = metadata_;
+        out.blocks = blocks_for_size(out.size);
+        if (!shm_)
         {
-            time->source = TimestampSource::kernel_fixed;
+            return out;
         }
-        out.attributes.mark(Attribute::access_time);
-        out.attributes.mark(Attribute::modification_time);
-        out.attributes.mark(Attribute::change_time);
+        handle = backing_;
     }
+    if (handle)
+    {
+        const auto& storage = owner_->storage_;
+        const auto extent = storage.extent(*storage.owner, handle);
+        out.size = extent.size;
+        out.blocks = extent.pages * (max_file_data / 512);
+    }
+    // Like devfs, this volatile mount has a fixed epoch.
+    out.block_size = max_file_data;
+    out.attributes.mark(Attribute::blocks512);
+    for (auto* time : {&out.attributes.access, &out.attributes.modification, &out.attributes.change})
+    {
+        time->source = TimestampSource::kernel_fixed;
+    }
+    out.attributes.mark(Attribute::access_time);
+    out.attributes.mark(Attribute::modification_time);
+    out.attributes.mark(Attribute::change_time);
     return out;
 }
 
 Result<FileBuffer> RamNode::read(usize offset, usize count) const
 {
+    if (const auto handle = backing())
+    {
+        FileBuffer out{};
+        const auto& storage = owner_->storage_;
+        auto read = storage.read(
+            *storage.owner,
+            handle,
+            offset,
+            std::span{out.data}.first(count < max_file_data ? count : max_file_data)
+        );
+        if (!read)
+        {
+            return read.status();
+        }
+        out.size = read.value();
+        return out;
+    }
     smp::ScopedSpinLock guard(lock_);
     if (metadata_.type != NodeType::regular && metadata_.type != NodeType::device
         && metadata_.type != NodeType::symlink)
@@ -655,6 +726,11 @@ Result<FileBuffer> RamNode::read(usize offset, usize count) const
 
 Status RamNode::write(usize offset, std::span<const std::byte> data)
 {
+    if (const auto handle = backing())
+    {
+        const auto& storage = owner_->storage_;
+        return storage.write(*storage.owner, handle, offset, data);
+    }
     smp::ScopedSpinLock guard(lock_);
     return write_locked(offset, data);
 }
@@ -662,6 +738,11 @@ Status RamNode::write(usize offset, std::span<const std::byte> data)
 // The end of file and the write under one node lock hold.
 Result<usize> RamNode::append(std::span<const std::byte> data)
 {
+    if (const auto handle = backing())
+    {
+        const auto& storage = owner_->storage_;
+        return storage.append(*storage.owner, handle, data);
+    }
     smp::ScopedSpinLock guard(lock_);
     const auto offset = metadata_.size;
     if (auto status = write_locked(offset, data); !status)
@@ -713,6 +794,11 @@ Status RamNode::write_locked(usize offset, std::span<const std::byte> data)
 
 Status RamNode::truncate(usize size)
 {
+    if (const auto handle = backing())
+    {
+        const auto& storage = owner_->storage_;
+        return storage.resize(*storage.owner, handle, size);
+    }
     smp::ScopedSpinLock guard(lock_);
     if (readonly_)
     {
@@ -966,7 +1052,13 @@ Result<DirectoryListing> RamNode::list(DirectoryReadIntent intent) const
 
 Result<DirectoryListing> RamNode::list_from(usize start, DirectoryReadIntent) const
 {
-    smp::ScopedSpinLock guard(lock_);
+    // Pin the entry list without a leaf lock while querying backing files.
+    const TopologyGuard topology(shm_ ? &owner_->ram_topology_ : nullptr);
+    std::optional<smp::ScopedSpinLock> guard;
+    if (!shm_)
+    {
+        guard.emplace(lock_);
+    }
     if (metadata_.type != NodeType::directory)
     {
         return Status::invalid_argument("node is not a directory");
@@ -1017,6 +1109,7 @@ usize VirtualFileSystem::shm_buffers() const
 
 FilesystemStatistics VirtualFileSystem::ram_statistics(bool shm) const
 {
+    const auto usage = shm && storage_.owner ? storage_.usage(*storage_.owner) : user::native::ShmStorage::Usage{};
     smp::ScopedSpinLock pool(ram_pool_);
     FilesystemStatistics out{
         .type = 0x01021994,
@@ -1038,7 +1131,12 @@ FilesystemStatistics VirtualFileSystem::ram_statistics(bool shm) const
     {
         out.free_blocks += node.data_ && node.reusable();
     }
-    if (shm)
+    if (shm && storage_.owner)
+    {
+        out.blocks = usage.limit;
+        out.free_blocks = usage.limit - usage.used;
+    }
+    else if (shm)
     {
         out.blocks = max_shm_buffers;
         const auto left = max_shm_buffers - shm_buffers();
@@ -1603,7 +1701,7 @@ Result<VfsMountHandle> VirtualFileSystem::mount_owned(std::string_view path, Mou
 }
 
 // Boot selects the root and covers /dev before installing this mount.
-Status VirtualFileSystem::mount_shm()
+Status VirtualFileSystem::mount_shm(user::native::ShmStorage storage)
 {
     OperationGuard operation(*this, nullptr, OperationMode::exclusive);
     if (!operation)
@@ -1613,6 +1711,17 @@ Status VirtualFileSystem::mount_shm()
     if (shm_mount_.valid())
     {
         return Status::busy("shared memory is already mounted");
+    }
+    if (storage.owner
+        && (!storage.create || !storage.release || !storage.extent || !storage.usage || !storage.read || !storage.write
+            || !storage.append || !storage.resize))
+    {
+        return Status::invalid_argument("shared memory provider is incomplete");
+    }
+    // Open nodes can outlive detach and keep calling their original provider.
+    if (storage_.owner && (storage_.owner != storage.owner || storage_.resize != storage.resize))
+    {
+        return Status::busy("shared memory provider is already bound");
     }
     constexpr std::string_view path = "/dev/shm";
     RamNode* created_under = nullptr;
@@ -1683,6 +1792,10 @@ Status VirtualFileSystem::mount_shm()
         return mounted.status();
     }
     shm_mount_ = mounted.value();
+    if (!storage_.owner)
+    {
+        storage_ = storage;
+    }
     static_cast<RamNode*>(mounts_[shm_mount_.id() - 1].root)->shm_ = true;
     return {};
 }
@@ -2497,7 +2610,19 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                     return status;
                 }
             }
-            if (socket_reference)
+            const bool backing = ram_parent->shm_ && storage_.owner && type == NodeType::regular;
+            if (backing)
+            {
+                auto published = storage_.create(*storage_.owner, resolved.leaf.view(), uid, gid);
+                smp::ScopedSpinLock guard(node->lock_);
+                if (!published)
+                {
+                    node->metadata_.link_count = 0;
+                    return published.status();
+                }
+                node->backing_ = published.value();
+            }
+            if (socket_reference || backing)
             {
                 if (auto status = node->retain(); !status)
                 {
@@ -2507,10 +2632,16 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
                 PathReference held({node, resolved.object.mount_id});
                 if (auto status = ram_parent->attach_child(*node); !status)
                 {
-                    node->metadata_.link_count = 0;
+                    {
+                        smp::ScopedSpinLock guard(node->lock_);
+                        node->metadata_.link_count = 0;
+                    }
                     return preserve_operation(Result<PathReference>{status}, held.release());
                 }
-                add_socket_reference(held.handle());
+                if (socket_reference)
+                {
+                    add_socket_reference(held.handle());
+                }
                 return held;
             }
             auto status = ram_parent->attach_child(*node);
@@ -3754,7 +3885,8 @@ RamNode* VirtualFileSystem::allocate_node(std::string_view name, NodeType type, 
 {
     // The node and file-buffer pools (ram_pool_, a leaf; node locks nest inside).
     smp::ScopedSpinLock pool(ram_pool_);
-    if (shm && type != NodeType::directory && type != NodeType::socket && shm_buffers() >= max_shm_buffers)
+    const bool backed = shm && storage_.owner && type == NodeType::regular;
+    if (shm && !backed && type != NodeType::directory && type != NodeType::socket && shm_buffers() >= max_shm_buffers)
     {
         return nullptr;
     }
@@ -3771,8 +3903,8 @@ RamNode* VirtualFileSystem::allocate_node(std::string_view name, NodeType type, 
         }
         release_file_buffer(node.data_);
         node.data_ = nullptr;
-        auto* buffer = readonly ? nullptr : allocate_file_buffer(type);
-        if (!readonly && type != NodeType::directory && type != NodeType::socket && !buffer)
+        auto* buffer = readonly || backed ? nullptr : allocate_file_buffer(type);
+        if (!readonly && !backed && type != NodeType::directory && type != NodeType::socket && !buffer)
         {
             return nullptr;
         }

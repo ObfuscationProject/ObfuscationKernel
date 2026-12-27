@@ -60,7 +60,8 @@ template <abi::linux_user::Profile Selected>
 }
 
 // A legacy socketcall selector is a saved register value, not user-memory input.
-// Reserve TCP accept/accept4 and UNIX socketpair/sendmsg/recvmsg before UDP capture.
+// TCP capture already claimed Internet getsockopt. Leave selector 15 for
+// Unix along with socketpair and message calls.
 template <abi::linux_user::Profile Selected>
 [[nodiscard]] LinuxUdpImmediateOperation linux_udp_immediate_operation_for_frame(
     const arch::execution::UserFrame& frame
@@ -74,7 +75,7 @@ template <abi::linux_user::Profile Selected>
     const auto operation = linux_udp_immediate_operation<Selected>(raw.value().number);
     if (operation == LinuxUdpImmediateOperation::socketcall
         && (raw.value().arguments[0] == 5 || raw.value().arguments[0] == 18 || raw.value().arguments[0] == 8
-            || raw.value().arguments[0] == 16 || raw.value().arguments[0] == 17))
+            || raw.value().arguments[0] == 15 || raw.value().arguments[0] == 16 || raw.value().arguments[0] == 17))
     {
         return LinuxUdpImmediateOperation::none;
     }

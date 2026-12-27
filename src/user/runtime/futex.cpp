@@ -391,7 +391,7 @@ enum class FutexKeyAccess : u8
 namespace
 {
 Result<FutexWait::Key> resolve_futex_key(
-    const sched::ProcessControlBlock& process,
+    sched::ProcessControlBlock& process,
     uptr address,
     FutexKeyDomain domain,
     FutexKeyAccess access = FutexKeyAccess::retained_write
@@ -416,36 +416,32 @@ Result<FutexWait::Key> resolve_futex_key(
     // The page records under the process's mm: FUTEX_WAIT and WAKE run
     // without the kernel lock (WP6), and a sibling's mmap or munmap rewrites
     // them under mm (a held mm, WAKE_OP's or REQUEUE's, is reused).
-    const sched::AddressSpaceGate::Hold records(const_cast<sched::ProcessResources&>(process.resources()).mm);
-    if (!uaccess::user_range(
-            process.resources().native_space,
-            address,
-            sizeof(u32),
-            access == FutexKeyAccess::retained_write
-        ))
+    auto& resources = process.resources();
+    std::optional<sched::AddressSpaceGate::Hold> records;
+    hold_restored(records, resources, {{address, sizeof(u32)}});
+    if (!uaccess::user_range(resources.native_space, address, sizeof(u32), access == FutexKeyAccess::retained_write))
     {
         return Status::fault("ordinary futex word has invalid access");
     }
-    for (const auto& page : process.resources().native_pages)
+    for (const auto& page : resources.native_pages)
     {
         if (address < page.virtual_address || address - page.virtual_address > hw::page_size - sizeof(u32))
         {
             continue;
         }
-        const auto* frame = owned_frame(process.resources().native_pages, page);
+        const auto* frame = owned_frame(resources.native_pages, page);
         if (!frame || !frame->owner || !frame->generation || frame->address != page.physical_address)
         {
             return Status::fault("ordinary futex backing lost canonical owner");
         }
-        if (shared_pool_page(process.resources().native_pages, page))
+        if (shared_pool_page(resources.native_pages, page))
         {
             key.shared = true;
             key.frame = *frame;
             key.word_offset = address - page.virtual_address;
         }
         else if (
-            access == FutexKeyAccess::read
-            && !uaccess::user_range(process.resources().native_space, address, sizeof(u32), true)
+            access == FutexKeyAccess::read && !uaccess::user_range(resources.native_space, address, sizeof(u32), true)
         )
         {
             return Status::fault("ordinary private anonymous futex backing is read-only");
@@ -482,17 +478,28 @@ struct FutexHeldWord
 
 // WAKE_OP and REQUEUE hold the caller's mm around their resolutions and
 // both buckets (spec 4.5): no translation writer changes the words then, so
-// a failed resolution is a genuine fault and no retry is needed.
+// a failed resolution is a genuine fault and no retry is needed. The words
+// are named here because a page that a shrink revoked is restored before mm.
 class FutexMmHold final
 {
 public:
     explicit FutexMmHold(sched::ProcessControlBlock& process)
-        : hold_(process.resources().mm)
     {
+        hold_.emplace(process.resources().mm);
+    }
+
+    FutexMmHold(sched::ProcessControlBlock& process, uptr word)
+    {
+        hold_restored(hold_, process.resources(), {{word, sizeof(u32)}});
+    }
+
+    FutexMmHold(sched::ProcessControlBlock& process, uptr first, uptr second)
+    {
+        hold_restored(hold_, process.resources(), {{first, sizeof(u32)}, {second, sizeof(u32)}});
     }
 
 private:
-    sched::AddressSpaceGate::Hold hold_;
+    std::optional<sched::AddressSpaceGate::Hold> hold_;
 };
 } // namespace
 
@@ -524,7 +531,7 @@ struct RobustUserAccess
         }
         // The resolved pointer is used under the owner's mm (spec 4.11): a
         // sibling's copy-on-write fault or munmap runs without the kernel lock.
-        const FutexMmHold hold{process};
+        const FutexMmHold hold{process, pointer};
         return futex_word_load(FutexUserWords{process.resources().native_space}, pointer, big_endian);
     }
 
@@ -535,7 +542,7 @@ struct RobustUserAccess
         {
             return Status::fault("robust owner word is not writable and aligned");
         }
-        const FutexMmHold hold{process};
+        const FutexMmHold hold{process, pointer};
         return futex_word_compare_exchange(
             FutexUserWords{process.resources().native_space},
             pointer,
@@ -597,7 +604,7 @@ void clear_child_tid(Kernel& kernel, sched::ProcessControlBlock& process, sched:
         // wake below resolves the key itself, outside it.
         if (address % sizeof(u32) == 0)
         {
-            const FutexMmHold hold{process};
+            const FutexMmHold hold{process, address};
             static_cast<void>(futex_word_store(FutexUserWords{space}, address, 0, RobustUserAccess::big_endian));
         }
         else
@@ -793,7 +800,7 @@ i64 futex_wake_operation(Kernel& kernel, sched::ProcessId pid, const FutexWakeOp
         return -14;
     }
     const auto operation = lu::FutexWakeOperation::decode(request.encoded_operation);
-    const FutexMmHold mm{*process};
+    const FutexMmHold mm{*process, request.first_address, request.second_address};
     const auto first = resolve_futex_key(*process, request.first_address, request.domain);
     if (!first)
     {
@@ -898,7 +905,7 @@ i64 futex_requeue(Kernel& kernel, sched::ProcessId pid, const FutexRequeueReques
     {
         return -22;
     }
-    const FutexMmHold mm{*process};
+    const FutexMmHold mm{*process, request.source_address, request.destination_address};
     const auto source = resolve_futex_key(*process, request.source_address, request.domain, FutexKeyAccess::read);
     if (!source)
     {
@@ -1378,7 +1385,7 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
     if (outcome == FutexQueueAttempt::needs_resolve)
     {
         uaccess::detail::count(&smp::EvidenceCpu::uaccess_held);
-        const FutexMmHold mm{*process};
+        const FutexMmHold mm{*process, request.address};
         outcome = attempt();
         if (outcome == FutexQueueAttempt::needs_resolve)
         {

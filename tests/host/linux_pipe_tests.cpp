@@ -623,6 +623,21 @@ void socket_pairs(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
         CHECK(call(Sockets::numbers.legacy_socketcall, {8, 0, 0, 0}) == -14);
         CHECK(call(Sockets::numbers.legacy_socketcall, {8, input, 0, 0}) == 0);
         CHECK((fds() == std::array<i32, 2>{3, 4}));
+        route.registers[slots[0]] = 15;
+        CHECK(native::linux_udp_immediate_operation_for_frame<P>(route) == native::LinuxUdpImmediateOperation::none);
+        using Unix = lu::UnixPathCodec<P>;
+        auto word = [](usize offset) { return std::span<u8>{reinterpret_cast<u8*>(mock::memory.data()) + offset, 4}; };
+        for (auto option : {Unix::so_domain, Unix::so_protocol})
+        {
+            const std::array<u64, 5> args{3, Unix::sol_socket, option, output, output + 4};
+            for (usize i = 0; i < args.size(); ++i)
+            {
+                Unix::store(word(384 + i * 4), args[i]);
+            }
+            Unix::store(word(132), 4);
+            CHECK(call(Sockets::numbers.legacy_socketcall, {15, input, 0, 0}) == 0);
+            CHECK(Unix::load(word(128)) == (option == Unix::so_domain ? 1u : 0u) && Unix::load(word(132)) == 4);
+        }
         close();
     }
     std::printf(
