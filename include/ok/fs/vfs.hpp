@@ -114,7 +114,7 @@ inline constexpr u32 access_read = 4u;
 
 [[nodiscard]] constexpr u64 blocks_for_size(usize size)
 {
-    return static_cast<u64>((size + metadata_block_size - 1) / metadata_block_size);
+    return size / metadata_block_size + (size % metadata_block_size != 0);
 }
 
 struct Metadata

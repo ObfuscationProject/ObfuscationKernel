@@ -43,9 +43,9 @@ Their statx mask excludes timestamps. Since WT2.2 a terminal description (the bo
 reports the device node it was opened from once the attached device filesystem
 is mounted, and device nodes carry their own number in `FileAttributes::special`
 (`Attribute::special_device`, Linux `st_rdev`); see the
-[terminal contract](tty.md). Existing native block accounting remains
-unchanged and is not thereby
-qualified as Linux `st_blocks`.
+[terminal contract](tty.md). The native `blocks_for_size` helper rounds a byte
+length up to 512-byte units across the full `usize` range. A length-based
+count alone does not qualify as allocated Linux `st_blocks`.
 
 The checked active realtime service and administrative software selection are
 documented in [REALTIME_SETTING.md](../qualification/REALTIME_SETTING.md). Availability of that
