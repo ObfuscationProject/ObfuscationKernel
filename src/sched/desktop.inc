@@ -81,25 +81,66 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
     return Status::invalid_argument("unknown epoll_ctl operation");
 }
 
-Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntry> output) const
+EpollSnapshot::~EpollSnapshot()
 {
+    if (epoll_ == invalid_description)
+    {
+        return;
+    }
+    const auto drop = [&](u16 id)
+    {
+        if (auto status = owner_->release_description(id); !status)
+        {
+            owner_->record_resource_failure(status, -1, id, 0, false);
+        }
+    };
+    for (usize i = 0; i < count_; ++i)
+    {
+        drop(entries_[i].description);
+    }
+    drop(epoll_);
+}
+
+Result<usize> SchedulerState::epoll_registrations(u16 epoll, EpollSnapshot& output)
+{
+    if (output.owner_ || shutdown_admission_closed_)
+    {
+        return Status::busy("epoll snapshot unavailable");
+    }
     const OfdGuard table(ofd_table_);
-    const auto* open = open_description(epoll);
-    auto* object =
-        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
+    auto* open = open_description(epoll);
+    auto* object = open && open->references ? desktop_objects_.epoll(open->desktop) : nullptr;
     if (!object)
     {
         return Status::invalid_argument("epoll_wait descriptor is not an epoll instance");
     }
-    usize count = 0;
-    for (usize index = 0; index < object->count && count < output.size(); ++index)
+    if (open->references == ~usize{0})
     {
-        if (!object->entries[index].disabled)
-        {
-            output[count++] = object->entries[index];
-        }
+        return Status::overflow("epoll reference limit exceeded");
     }
-    return count;
+    output.owner_ = this;
+    output.epoll_ = epoll;
+    ++open->references;
+    for (usize index = 0; index < object->count; ++index)
+    {
+        const auto& entry = object->entries[index];
+        if (entry.disabled)
+        {
+            continue;
+        }
+        auto* target = open_description(entry.description);
+        if (!target || !target->references || target->reservation)
+        {
+            return Status::bad_descriptor("epoll target retired");
+        }
+        if (target->references == ~usize{0})
+        {
+            return Status::overflow("epoll target reference limit exceeded");
+        }
+        ++target->references;
+        output.entries_[output.count_++] = entry;
+    }
+    return output.count_;
 }
 
 void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp)

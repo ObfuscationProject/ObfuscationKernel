@@ -938,12 +938,54 @@ private:
     bool referenced_{};
 };
 
+// Holds the instance and its enabled targets until a wait takes ownership.
+class EpollSnapshot final
+{
+public:
+    EpollSnapshot() = default;
+    EpollSnapshot(const EpollSnapshot&) = delete;
+    EpollSnapshot& operator=(const EpollSnapshot&) = delete;
+    ~EpollSnapshot();
+
+    [[nodiscard]] const EpollEntry& operator[](usize index) const
+    {
+        return entries_[index];
+    }
+
+    [[nodiscard]] bool ready(usize count) const
+    {
+        return epoll_ != invalid_description && count_ == count;
+    }
+
+    [[nodiscard]] u16 transfer(std::span<u16> descriptions)
+    {
+        if (!ready(descriptions.size()))
+        {
+            return invalid_description;
+        }
+        for (usize i = 0; i < count_; ++i)
+        {
+            descriptions[i] = entries_[i].description;
+        }
+        count_ = 0;
+        return std::exchange(epoll_, invalid_description);
+    }
+
+private:
+    friend class SchedulerState;
+    SchedulerState* owner_{};
+    u16 epoll_{invalid_description};
+    usize count_{};
+    std::array<EpollEntry, max_epoll_entries> entries_{};
+};
+
 // Nonvirtual shared storage/mechanisms keep each policy instantiation small.
 // Construction and dispatch are protected for use by BasicScheduler.
 class SchedulerState
 {
     // Records the status of a last release it runs when it goes.
     friend class PinnedDescription;
+    friend class EpollSnapshot;
 
 protected:
     SchedulerState();
@@ -1145,7 +1187,7 @@ public:
     // EPOLL_CTL_ADD (1), DEL (2) and MOD (3) of (target, fd) in an epoll description.
     Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
     // The enabled registrations of an epoll description, in order.
-    Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output) const;
+    Result<usize> epoll_registrations(u16 epoll, EpollSnapshot& output);
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
     // EPOLLET keeps `stamp`, the target's wake stamp read before the check.
     void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp);
@@ -2420,6 +2462,7 @@ private:
     friend class UnixAccept;
     friend class DescriptorReservation;
     friend class PreparedPtyPair;
+    Result<u16> claim_description_locked(OpenFileDescription description);
     Result<u64> next_descriptor_token();
     Status validate_descriptor_reservation(const DescriptorReservation& operation);
     Status cancel_descriptor_reservation(DescriptorReservation& operation);

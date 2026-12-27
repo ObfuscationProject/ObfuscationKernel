@@ -153,6 +153,13 @@ void cancel_poll(Kernel& kernel, memory::ObjectHandle object, std::string_view r
             }
         }
     }
+    if (wait.epoll)
+    {
+        if (auto status = kernel.scheduler().release_description(wait.epoll_description); !status)
+        {
+            runtime_failure = status;
+        }
+    }
     if (auto status = poll_objects.destroy(object); !status)
     {
         runtime_failure = status;
@@ -371,7 +378,7 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
         }
         else if (handle.kind == sched::DesktopKind::epoll && depth < sched::max_epoll_nesting)
         {
-            std::array<sched::EpollEntry, sched::max_epoll_entries> entries{};
+            sched::EpollSnapshot entries{};
             if (auto listed = scheduler.epoll_registrations(id, entries); listed)
             {
                 for (usize i = 0; i < listed.value(); ++i)
@@ -948,7 +955,7 @@ u16 nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id)
     {
         return 0;
     }
-    std::array<sched::EpollEntry, sched::max_epoll_entries> entries{};
+    sched::EpollSnapshot entries{};
     auto listed = kernel.scheduler().epoll_registrations(id, entries);
     if (!listed || !listed.value())
     {
@@ -1698,12 +1705,9 @@ static i64 begin_readiness_wait(
     {
         return finish(-22);
     }
-    if (request.epoll.epoll != sched::invalid_description
-        && (request.epoll.descriptions.size() != request.descriptors.size()
-            || request.epoll.data.size() != request.descriptors.size()
-            || request.epoll.events.size() != request.descriptors.size()
-            || (!request.epoll.edges.empty() && request.epoll.edges.size() != request.descriptors.size())
-            || !request.epoll.capacity || request.epoll.record_bytes > 16
+    auto* snapshot = request.epoll.snapshot;
+    if (snapshot
+        && (!snapshot->ready(request.descriptors.size()) || !request.epoll.capacity || request.epoll.record_bytes > 16
             || request.epoll.data_offset + 8u > request.epoll.record_bytes))
     {
         return finish(-22);
@@ -1796,15 +1800,6 @@ static i64 begin_readiness_wait(
     {
         wait->sets = *sets;
     }
-    const bool epoll = request.epoll.epoll != sched::invalid_description;
-    if (epoll)
-    {
-        wait->epoll = true;
-        wait->epoll_description = request.epoll.epoll;
-        wait->epoll_capacity = request.epoll.capacity;
-        wait->epoll_record = request.epoll.record_bytes;
-        wait->epoll_data_offset = request.epoll.data_offset;
-    }
     auto done = [&](i64 result)
     {
         cancel_poll(kernel, object);
@@ -1813,13 +1808,12 @@ static i64 begin_readiness_wait(
     for (usize i = 0; i < wait->count; ++i)
     {
         wait->fds[i] = request.descriptors[i];
-        u16 description = sched::invalid_description;
-        if (epoll)
+        if (snapshot)
         {
-            description = request.epoll.descriptions[i];
-            wait->reports.epoll_data[i] = request.epoll.data[i];
-            wait->reports.epoll_events[i] = request.epoll.events[i];
-            wait->reports.epoll_edge[i] = request.epoll.edges.empty() ? 0 : request.epoll.edges[i];
+            const auto& registration = (*snapshot)[i];
+            wait->reports.epoll_data[i] = registration.data;
+            wait->reports.epoll_events[i] = registration.events;
+            wait->reports.epoll_edge[i] = registration.edge_valid ? (u64{1} << 32) | registration.edge_stamp : 0;
         }
         else
         {
@@ -1832,14 +1826,14 @@ static i64 begin_readiness_wait(
             );
             wait->descriptions[i] = pin.take_reference();
         }
-        if (description != sched::invalid_description)
-        {
-            if (auto status = kernel.scheduler().retain_description(description); !status)
-            {
-                return done(error(status));
-            }
-            wait->descriptions[i] = description;
-        }
+    }
+    if (snapshot)
+    {
+        wait->epoll = true;
+        wait->epoll_description = snapshot->transfer(std::span{wait->descriptions}.first(wait->count));
+        wait->epoll_capacity = request.epoll.capacity;
+        wait->epoll_record = request.epoll.record_bytes;
+        wait->epoll_data_offset = request.epoll.data_offset;
     }
     // A data or accept attempt already tested the stream under the same gate.
     auto ready = transfer ? Result<usize>{usize{0}} : poll_ready(kernel, *wait);

@@ -140,6 +140,12 @@ Result<u16> SchedulerState::allocate_description(OpenFileDescription description
             return Status::already_exists("TCP owner already belongs to an open description");
         }
     }
+    return claim_description_locked(description);
+}
+
+Result<u16> SchedulerState::claim_description_locked(OpenFileDescription description)
+{
+    smp::check_held(ofd_table_, "SchedulerState::claim_description_locked");
     const auto limit = claimable(descriptions_.size(), system_open_descriptions);
     for (usize i = 3; i < limit; ++i)
     {

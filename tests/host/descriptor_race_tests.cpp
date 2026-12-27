@@ -1638,6 +1638,48 @@ void shared_tcp_description()
     expect_clean_checks();
 }
 
+void watched_description_reuse()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    auto& scheduler = f.scheduler;
+    auto& files = f.resources(pid);
+    auto instance = scheduler.create_desktop_object(DesktopKind::epoll);
+    CHECK(instance);
+    auto ep = scheduler.allocate_description({.desktop = instance.value()});
+    CHECK(ep && scheduler.install_descriptor(files, 3, ep.value()));
+    auto target = scheduler.allocate_description({.readable = true});
+    CHECK(target && scheduler.install_descriptor(files, 4, target.value()));
+    CHECK(scheduler.epoll_control(ep.value(), 1, target.value(), 4, 1, 42));
+    CHECK(scheduler.epoll_control(ep.value(), 1, target.value(), 5, 1, 43));
+    // A second registration can exhaust the count partway through a snapshot.
+    auto* watched = scheduler.open_description(target.value());
+    watched->references = ~usize{0} - 1;
+    {
+        EpollSnapshot failed{};
+        CHECK(!scheduler.epoll_registrations(ep.value(), failed));
+    }
+    CHECK(watched->references == ~usize{0} - 1 && scheduler.open_description(ep.value())->references == 1);
+    watched->references = 1;
+    CHECK(scheduler.epoll_control(ep.value(), 2, target.value(), 5, 0, 0));
+    {
+        EpollSnapshot entries{};
+        CHECK(scheduler.epoll_registrations(ep.value(), entries).value() == 1);
+        CHECK(scheduler.close_descriptor(files, 4));
+        auto pending = scheduler.prepare_descriptor(pid);
+        CHECK(pending && pending.value().description() != target.value());
+        CHECK(entries[0].description == target.value() && scheduler.open_description(target.value())->readable);
+        CHECK(!scheduler.retain_description(pending.value().description()));
+        CHECK(pending.value().validate() && pending.value().cancel());
+    }
+    CHECK(!scheduler.open_description(target.value()));
+    auto reuse = scheduler.prepare_descriptor(pid);
+    CHECK(reuse && reuse.value().description() == target.value() && reuse.value().cancel());
+    CHECK(scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
 void descriptor_reservation_versus_pty()
 {
     const smp::ScopedHostedCpu cpu{0};
@@ -1683,6 +1725,7 @@ void descriptor_reservation_versus_pty()
 
 int main()
 {
+    watched_description_reuse();
     descriptor_reservation_versus_pty();
     shared_udp_description();
     shared_tcp_description();

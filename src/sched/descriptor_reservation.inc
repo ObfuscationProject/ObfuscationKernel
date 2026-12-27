@@ -60,11 +60,6 @@ Result<DescriptorReservation> SchedulerState::prepare_descriptor(u64 pid)
     {
         return token.status();
     }
-    auto id = allocate_description({});
-    if (!id)
-    {
-        return id.status();
-    }
     {
         const FilesGuard files(resources.files_lock.lock());
         for (i32 fd = 0; fd < resources.limits.descriptors(); ++fd)
@@ -74,20 +69,22 @@ Result<DescriptorReservation> SchedulerState::prepare_descriptor(u64 pid)
                 continue;
             }
             const OfdGuard table(ofd_table_);
-            auto* open = open_description(id.value());
             if (active_descriptor_reservations_ == ~usize{0} || resources.prepared_descriptor_operations == ~usize{0})
             {
-                *open = {};
                 return Status::overflow("prepared descriptor operation count exhausted");
             }
+            // No unreserved first reference can slip in before publication.
+            auto id = claim_description_locked({.reservation = token.value()});
+            if (!id)
+            {
+                return id.status();
+            }
             resources.files.entry(fd)->reservation = token.value();
-            open->reservation = token.value();
             ++resources.prepared_descriptor_operations;
             ++active_descriptor_reservations_;
             return DescriptorReservation{*this, pid, fd, id.value(), token.value()};
         }
     }
-    discard_description(id.value());
     return Status::process_file_limit("prepared descriptor table is full");
 }
 

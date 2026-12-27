@@ -84,10 +84,11 @@ instance itself, or that would nest more than four deep, is `ELOOP`.
 
 ## epoll_wait
 
-`epoll_wait` reads the instance's enabled registrations and runs the common
-readiness wait (`begin_poll`) with an `EpollOutput`: the wait retains each
-registered open description by ID (not through the caller's table), reports
-ready registrations as `epoll_event` records in registration order, at most
+`epoll_wait` pins the instance and enabled targets while copying their
+registrations under `ofd_table`. Nested readiness and wake scans keep the
+snapshot pinned through evaluation. The common readiness wait takes over
+those references until completion or cancellation. It reports ready
+registrations as `epoll_event` records in registration order, at most
 `maxevents`, and returns how many it wrote. Events are poll's bits plus
 `EPOLLRDHUP` on a hangup; `EPOLLONESHOT` disables a registration once
 reported until `EPOLL_CTL_MOD`. The timeout is milliseconds (negative:

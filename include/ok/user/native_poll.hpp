@@ -10,6 +10,11 @@
 namespace ok
 {
 class Kernel;
+
+namespace sched
+{
+class EpollSnapshot;
+} // namespace sched
 } // namespace ok
 
 namespace ok::user::native
@@ -31,23 +36,13 @@ struct PollTimeoutOutput
     PollTimeoutFormat format{PollTimeoutFormat::timespec};
 };
 
-// epoll_wait output (docs/modules/desktop-abi.md): the wait reports ready
-// registrations as struct epoll_event records instead of revents. With it,
-// `descriptions` names each descriptor's registered open description (the
-// wait retains it by ID, not through the caller's table), `data` its
-// epoll_data and `events` its Linux EPOLL* request.
+// Admission transfers the pinned snapshot to the wait before returning.
 struct EpollOutput
 {
-    u16 epoll{0xffffu};
+    sched::EpollSnapshot* snapshot{};
     u32 capacity{};
     u8 record_bytes{};
     u8 data_offset{};
-    std::span<const u16> descriptions{};
-    std::span<const u64> data{};
-    std::span<const u32> events{};
-    // EPOLLET state per registration: bit 32 valid, low 32 bits the stamp of
-    // its last report (empty: none valid).
-    std::span<const u64> edges{};
 };
 
 struct PollRequest

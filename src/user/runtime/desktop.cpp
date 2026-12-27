@@ -474,36 +474,24 @@ i64 desktop_epoll_wait(
     {
         return -14;
     }
-    std::array<sched::EpollEntry, sched::max_epoll_entries> entries{};
+    sched::EpollSnapshot entries{};
     auto count = kernel.scheduler().epoll_registrations(epoll.id, entries);
     if (!count)
     {
         return error(count.status());
     }
     std::array<ok_pollfd, sched::max_epoll_entries> descriptors{};
-    std::array<u16, sched::max_epoll_entries> descriptions{};
-    std::array<u64, sched::max_epoll_entries> data{};
-    std::array<u32, sched::max_epoll_entries> events{};
-    std::array<u64, sched::max_epoll_entries> edges{};
     for (usize index = 0; index < count.value(); ++index)
     {
         const auto& entry = entries[index];
         // EPOLLIN/PRI/OUT/RDNORM/RDBAND/WRNORM/WRBAND are poll's bits.
         descriptors[index] = {entry.fd, static_cast<i16>(entry.events & 0x3c7u), 0};
-        descriptions[index] = entry.description;
-        data[index] = entry.data;
-        events[index] = entry.events;
-        edges[index] = entry.edge_valid ? (u64{1} << 32) | entry.edge_stamp : 0;
     }
     timing.descriptors = {descriptors.data(), count.value()};
     timing.linux_events = true;
     timing.read_normal = 0x40;   // EPOLLRDNORM
     timing.write_normal = 0x100; // EPOLLWRNORM
-    layout.epoll = epoll.id;
-    layout.descriptions = {descriptions.data(), count.value()};
-    layout.data = {data.data(), count.value()};
-    layout.events = {events.data(), count.value()};
-    layout.edges = {edges.data(), count.value()};
+    layout.snapshot = &entries;
     timing.epoll = layout;
     return begin_poll(kernel, pid, timing, complete);
 }
