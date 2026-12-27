@@ -210,7 +210,15 @@ descriptor publication wait for admission. Parked calls stay outside the
 ownership queue and exec skips them on every retry. The quiescer reopens
 admission on drain completion or cancellation.
 
-When a provider arms a wait before moving any bytes, the request releases
+A captured ext4 write can also suspend inside a chunk. It keeps both
+claims and the resolved append offset. On resume the thread finishes the
+pending checkpoint before staging more input. A successful checkpoint
+advances the saved prefix and any sequential offset exactly once. A
+failure returns the earlier prefix or EIO. A call that joined another
+checkpoint before admission retries its own chunk after that generation.
+An arriving fsync then runs its own synchronization.
+
+When a provider arms an ordinary wait before moving any bytes, the request releases
 its claims. On wake it rechecks admission and reacquires the claims.
 A `writev` that staged input before this wait retries from byte zero of
 the saved vectors.

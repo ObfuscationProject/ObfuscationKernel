@@ -3252,6 +3252,8 @@ bool step(Kernel& kernel)
         emit("OK_TEST_FAIL native-clock=unavailable\n");
         return false;
     }
+    // Poll after IRQ service, before expiring retries or choosing idle.
+    file_io::poll_storage(kernel.scheduler());
     if (!housekeeping(kernel, lock, cpu, now.value()))
     {
         return false;

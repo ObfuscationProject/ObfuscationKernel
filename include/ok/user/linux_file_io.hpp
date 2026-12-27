@@ -76,7 +76,7 @@ private:
 struct Progress
 {
     usize done{}, index{}, start{};
-    bool append{};
+    bool append{}, append_known{};
 };
 
 struct Unbounded
@@ -113,8 +113,9 @@ i64 staged_rw(A& access, bool writing, i32 fd, usize requested, bool& would_bloc
         return stopped(failure(Status::invalid_argument("file descriptor does not support this transfer")));
     }
     const sched::DescriptionPositionGuard position(position_lock);
-    if (writing && !total)
+    if (writing && !slice.progress.append_known)
     {
+        slice.progress.append_known = true;
         slice.progress.append = (entry->flags & posix::o_APPEND) != 0;
     }
     const posix::FileWriteGuard writer(writing ? entry : nullptr);
@@ -251,8 +252,9 @@ i64 positioned_rw(
         return -9;
     }
     auto& total = slice.progress.done;
-    if (!total)
+    if (!slice.progress.append_known)
     {
+        slice.progress.append_known = true;
         slice.progress.append =
             writing && Policy == posix::PositionedWritePolicy::linux_append && access.posix().positioned_append(*entry);
     }

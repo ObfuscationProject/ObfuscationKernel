@@ -382,10 +382,9 @@ private:
 // most four runs); symlinks use inline bytes or one block; the volume is marked
 // unclean while dirty.
 //
-// Durable (has_journal): every operation is one JBD2 transaction in ordered
-// mode. Metadata blocks are staged in a bounded in-memory transaction, data
-// blocks reach their home before the commit block, and the transaction is
-// checkpointed before the operation returns. Mount replays committed
+// Durable (has_journal): operations share a bounded JBD2 transaction.
+// Newly allocated data reaches home before the commit block. A write
+// that closes a batch waits for its checkpoint. Mount replays committed
 // transactions (checksum v3 or none, revoke, 32/64-bit tags) and reclaims the
 // orphan list. Adds metadata_csum read and write, extent tree growth, htree
 // directories, dir_index/flex_bg/resize_inode/uninit groups.
@@ -419,9 +418,8 @@ public:
 private:
     friend class Ext4Node;
     Status begin_operation(const Ext4Node* node, bool mounting = false);
-    // Identity lock held and the gate free: this CPU owns it.
-    // A failed action aborts the durable transaction; success commits it.
-    Status finish_operation(bool succeeded = true);
+    // Drop the provider gate even when a ticket keeps the batch frozen.
+    Status finish_operation(bool succeeded = true, SyncTicket* ticket = nullptr);
     Status drain_detached();
     void detach(Ext4Node& node);
     [[nodiscard]] bool owns(const Node& node) const;
@@ -530,6 +528,7 @@ private:
     // Metadata: staged in the durable transaction, or written through (legacy).
     Status write_block(u32 block, const Block& data);
     // File contents: always written to the home block (ordered data).
+    Status check_data_write(u32 block);
     Status write_data_block(u32 block, const Block& data);
     Result<Inode> inode(u32 ino) const;
     Status save_inode(u32 ino, const Inode& data);
@@ -551,6 +550,7 @@ private:
     enum class Phase : u8
     {
         idle,
+        ordered,
         commit_flush,
         home,
         overwrites,
@@ -561,10 +561,31 @@ private:
         final_flush
     };
 
+    struct WritebackCursor
+    {
+        usize node{};
+        u64 page{};
+        u32 block{};
+        bool loaded{};
+        Inode inode{};
+    };
+
+    struct Submission
+    {
+        u64 generation{};
+        bool submitted{}, retired{};
+        Status status{};
+
+        bool poll(driver::BlockSubmission& device);
+    };
+
     struct Checkpoint
     {
         Phase phase{};
-        bool quiesce{}, submitted{};
+        bool quiesce{};
+        Submission request{};
+        WritebackCursor cursor{};
+        Block data{};
         u32 head{};
         usize home{}, count{};
         std::array<driver::BlockWrite, driver::BlockSubmission::batch_limit> writes{};
@@ -572,13 +593,16 @@ private:
     } checkpoint_{};
 
     driver::BlockSubmission* submission_{};
-    Status start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce, u32 head = 0);
+    Status prepare_journal();
+    Status start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce);
+    void bind_checkpoint(SyncTicket& ticket);
+    bool poll_submission(u64 serial, u64 request);
     Status advance_checkpoint(SyncTicket* ticket);
     Status resume_checkpoint(u64 serial, SyncTicket* ticket);
     Status finish_checkpoint(SyncTicket* ticket);
     Status empty_log();
     // Ends a successful operation: commits when the batch is due.
-    Status batch_finish();
+    Status batch_finish(SyncTicket* ticket);
     [[nodiscard]] bool batch_due() const;
     void undo_begin();
     // Whether the running operation staged or checkpointed anything.
@@ -609,11 +633,17 @@ private:
     );
     // fresh_only: write just the blocks allocated by the running batch and
     // keep the pages dirty (before a commit); otherwise write and clean all.
-    Status cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, bool fresh_only = false);
-    Status cache_writeback_all(bool fresh_only = false);
+    enum class WritebackStep : u8
+    {
+        skipped,
+        write,
+        done
+    };
+    Result<WritebackStep> cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, bool fresh_only);
+    Result<WritebackStep> next_writeback(bool fresh_only);
     Result<bool> allocated_in_batch(u32 block);
     // Commits a staged batch (which orders the data), else writes pages home.
-    Status data_flush();
+    Status data_flush(SyncTicket* ticket = nullptr);
     Status cache_truncate(Ext4Node& node, u32 ino, const Inode& inode, usize size);
     Status cache_zero_tail(Ext4Node& node, u32 ino, const Inode& inode);
     void cache_drop(Ext4Node& node);

@@ -906,7 +906,7 @@ bool Ext4FileSystem::batch_due() const
 }
 
 // Ends a successful operation inside the running batch.
-Status Ext4FileSystem::batch_finish()
+Status Ext4FileSystem::batch_finish(SyncTicket* ticket)
 {
     // An operation that only read a file or directory staged its access time.
     // That is no operation of the batch: it joins the running transaction and
@@ -931,7 +931,7 @@ Status Ext4FileSystem::batch_finish()
     }
     if ((transaction_count_ || (write_back() && report_.dirty_pages)) && batch_due())
     {
-        return data_flush();
+        return data_flush(ticket);
     }
     return Status::success();
 }
@@ -970,6 +970,16 @@ Status Ext4FileSystem::journal_commit(SyncTicket* ticket, bool quiesce)
     {
         return Status::success();
     }
+    if (failed_ || !writable_)
+    {
+        journal_abort();
+        return io_status(Status::io_error("ext4 durable transaction cannot commit"));
+    }
+    return start_checkpoint(ticket, Phase::ordered, quiesce);
+}
+
+Status Ext4FileSystem::prepare_journal()
+{
     const auto fail = [&](Status status)
     {
         if (!failed_)
@@ -980,19 +990,6 @@ Status Ext4FileSystem::journal_commit(SyncTicket* ticket, bool quiesce)
         transaction_count_ = 0;
         return status.code() == StatusCode::io_error ? status : Status::io_error(status.message());
     };
-    if (failed_ || !writable_)
-    {
-        return fail(Status::io_error("ext4 durable transaction cannot commit"));
-    }
-    // Ordered mode: the data of blocks this batch allocated reaches its home
-    // before the commit exposing it; overwrites follow the commit.
-    if (write_back())
-    {
-        if (auto status = cache_writeback_all(true); !status)
-        {
-            return fail(status);
-        }
-    }
     // Images of blocks freed inside the batch are dropped, not logged.
     usize live = 0;
     for (usize index = 0; index < transaction_count_; ++index)
@@ -1016,14 +1013,8 @@ Status Ext4FileSystem::journal_commit(SyncTicket* ticket, bool quiesce)
         batch_pending_ = 0;
         batch_clock_ = false;
         batch_freed_ = 0;
-        if (write_back())
-        {
-            if (auto status = cache_writeback_all(); !status)
-            {
-                return fail(status);
-            }
-        }
-        return quiesce ? start_checkpoint(ticket, Phase::empty_log, true) : Status::success();
+        checkpoint_.phase = Phase::overwrites;
+        return {};
     }
     const bool v3 = journal_.csum_v3 || journal_.upgrade, wide = journal_.wide;
     const usize tag_bytes = v3 ? 16 : (wide ? 12 : 8);
@@ -1168,18 +1159,13 @@ Status Ext4FileSystem::journal_commit(SyncTicket* ticket, bool quiesce)
     {
         return fail(status);
     }
-    return start_checkpoint(ticket, Phase::commit_flush, quiesce, next(position));
+    checkpoint_.head = next(position);
+    checkpoint_.phase = Phase::commit_flush;
+    return {};
 }
 
 Status Ext4FileSystem::journal_quiesce(SyncTicket* ticket)
 {
-    if (write_back() && !transaction_count_)
-    {
-        if (auto status = cache_writeback_all(); !status)
-        {
-            return status;
-        }
-    }
     if (transaction_count_)
     {
         return journal_commit(ticket, true);
@@ -1188,7 +1174,7 @@ Status Ext4FileSystem::journal_quiesce(SyncTicket* ticket)
     {
         return Status::io_error("ext4 I/O failed; offline fsck required");
     }
-    return start_checkpoint(ticket, Phase::empty_log, true);
+    return start_checkpoint(ticket, Phase::overwrites, true);
 }
 
 Status Ext4FileSystem::empty_log()
@@ -1211,7 +1197,7 @@ Status Ext4FileSystem::empty_log()
     return {};
 }
 
-Status Ext4FileSystem::start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce, u32 head)
+Status Ext4FileSystem::start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce)
 {
     auto& state = checkpoint_;
     if (state.serial == ~u64{0})
@@ -1224,71 +1210,129 @@ Status Ext4FileSystem::start_checkpoint(SyncTicket* ticket, Phase phase, bool qu
     }
     state.phase = phase;
     state.quiesce = quiesce;
-    state.head = head;
+    state.cursor = {};
+    state.request = {};
     state.home = 0;
-    auto status = advance_checkpoint(ticket);
-    if (ticket && state.phase != Phase::idle)
-    {
-        ticket->mount = this;
-        ticket->serial = state.serial;
-        ticket->advance = [](void* mount, u64 serial, SyncTicket* next)
-        { return static_cast<Ext4FileSystem*>(mount)->resume_checkpoint(serial, next); };
-    }
-    return status;
+    return advance_checkpoint(ticket);
 }
 
-// A pending write borrows only transaction_data_, frozen until home_flush.
-// No driver request owns a stack buffer, a page-cache mapping or a gate.
+void Ext4FileSystem::bind_checkpoint(SyncTicket& ticket)
+{
+    ticket.mount = this;
+    ticket.serial = checkpoint_.serial;
+    ticket.waiting = checkpoint_.request.submitted;
+    ticket.request = checkpoint_.request.generation;
+    ticket.advance = [](void* mount, u64 serial, SyncTicket* next)
+    { return static_cast<Ext4FileSystem*>(mount)->resume_checkpoint(serial, next); };
+    ticket.ready = [](void* mount, u64 serial, u64 request)
+    { return static_cast<Ext4FileSystem*>(mount)->poll_submission(serial, request); };
+}
+
+bool Ext4FileSystem::Submission::poll(driver::BlockSubmission& device)
+{
+    if (!retired)
+    {
+        auto result = device.poll();
+        status = result.status();
+        retired = !result || result.value();
+    }
+    return retired;
+}
+
+// Only the checkpoint finisher consumes the recorded result.
+bool Ext4FileSystem::poll_submission(u64 serial, u64 request)
+{
+    auto& state = checkpoint_;
+    {
+        // A stale poll must not strand a last release on an idle mount.
+        smp::ScopedSpinLock guard(identity_lock_);
+        if (!gate_.try_enter())
+        {
+            return false;
+        }
+        if (state.serial != serial || state.request.generation != request || !state.request.submitted)
+        {
+            gate_.leave();
+            return true;
+        }
+    }
+    const bool ready = state.request.poll(*submission_);
+    gate_.leave();
+    return ready;
+}
+
+// The transport borrows only the frozen transaction or a mount-owned copy.
 Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
 {
     auto& state = checkpoint_;
     const auto fail = [&](Status status)
     {
         state.phase = Phase::idle;
-        state.submitted = false;
+        state.request.submitted = false;
         journal_abort();
         return io_status(status);
     };
     bool progressed = false;
     while (state.phase != Phase::idle)
     {
-        if (state.submitted)
+        if (state.request.submitted)
         {
-            auto done = submission_->poll();
-            if (!done)
-            {
-                return fail(done.status());
-            }
-            if (!done.value())
+            if (!state.request.poll(*submission_))
             {
                 if (ticket)
                 {
-                    ticket->waiting = true;
+                    bind_checkpoint(*ticket);
                     return Status::would_block("ext4 device request in flight");
                 }
                 smp::serve_while_spinning();
                 continue;
             }
-            state.submitted = false;
+            state.request.submitted = false;
+            if (!state.request.status)
+            {
+                return fail(state.request.status);
+            }
         }
         else
         {
             if (progressed && ticket && ticket->yield && ticket->yield(ticket->started))
             {
+                bind_checkpoint(*ticket);
                 return Status::would_block("ext4 checkpoint slice");
             }
             progressed = true;
-            if (state.phase == Phase::overwrites)
+            const bool data = state.phase == Phase::ordered || state.phase == Phase::overwrites;
+            if (data)
             {
-                if (write_back())
+                const bool ordered = state.phase == Phase::ordered;
+                auto step = write_back() ? next_writeback(ordered) : Result<WritebackStep>{WritebackStep::done};
+                if (!step)
                 {
-                    if (auto status = cache_writeback_all(); !status)
-                    {
-                        return fail(status);
-                    }
+                    return fail(step.status());
                 }
-                state.phase = Phase::home_flush;
-                continue;
+                if (step.value() == WritebackStep::skipped)
+                {
+                    continue;
+                }
+                if (step.value() == WritebackStep::done)
+                {
+                    state.cursor = {};
+                    if (ordered)
+                    {
+                        if (auto status = prepare_journal(); !status)
+                        {
+                            return fail(status);
+                        }
+                    }
+                    else
+                    {
+                        state.phase = transaction_count_ ? Phase::home_flush
+                                      : state.quiesce    ? Phase::empty_log
+                                                         : Phase::idle;
+                    }
+                    continue;
+                }
+                state.count = 1;
             }
             if (state.phase == Phase::empty_log)
             {
@@ -1332,6 +1376,9 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                         {transaction_data_[index].data(), block_size_}
                     };
                 }
+            }
+            if (data || state.phase == Phase::home)
+            {
                 status = async ? async->submit_writes({state.writes.data(), state.count})
                                : device_->write_blocks(state.writes[0].first_block, state.writes[0].bytes);
             }
@@ -1345,7 +1392,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
             }
             if (async)
             {
-                state.submitted = true;
+                state.request = {.generation = state.request.generation + 1, .submitted = true};
                 continue;
             }
         }
@@ -1353,6 +1400,11 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
         // Advance only on completion, including the durable barrier.
         switch (state.phase)
         {
+            case Phase::ordered:
+            case Phase::overwrites:
+                ++state.cursor.block;
+                ++write_sequence_;
+                break;
             case Phase::commit_flush:
                 state.phase = Phase::home;
                 break;

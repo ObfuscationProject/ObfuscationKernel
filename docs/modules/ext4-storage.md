@@ -130,50 +130,55 @@ remount clears `failed_` but not the record.
 
 ## Split checkpoints on a durable mount
 
-The runtime can leave a durable ext4 checkpoint on the mount and return to
-the scheduler. This applies to file `fsync`, `fdatasync`, native persistent
-sync and the periodic age check. Direct kernel calls without a `SyncScope`,
-pressure commits inside mutations, recovery and the shutdown seal run to
-completion. A flush on a synchronous transport can still halt a CPU for
-the entire device latency. A 2 ms target between steps cannot bound that
-latency.
+A captured write that closes a batch waits for the checkpoint before it
+reports the accepted bytes. The same mount cursor serves file `fsync`,
+`fdatasync`, native persistent sync and the periodic age check. Direct
+kernel calls without a `SyncScope`, pressure commits inside mutations,
+recovery and the shutdown seal run to completion.
 
 ### What can be pending
 
-1. Under `fs_provider` the writer still prepares ordered data, the journal
-   superblock, recovery marker, descriptor and payload blocks, and the
-   commit record synchronously, with their original barriers.
-2. The mount records the next log head and starts the commit-record flush.
-   Only after that barrier completes can it issue home writes in transaction
-   order. Each submission describes at most eight blocks from the fixed
-   transaction array. Dirty overwrite pages still go home synchronously.
-   The home flush must complete before advancing the journal sequence,
-   dropping undo and transaction state or counting a commit. The periodic
-   commit ends here.
-3. Explicit sync also empties a nonempty log and flushes it, clears a set
+1. In ordered mode the mount visits dirty nodes, pages and filesystem
+   blocks in order. It saves the inode image and all three positions. It
+   classifies allocations against the committed home blocks synchronously.
+   Each fresh block goes home from an immutable mount-owned copy. The page
+   stays dirty throughout this pass.
+2. The writer still prepares the journal synchronously under `fs_provider`.
+   It updates the journal superblock, sets and flushes the recovery marker
+   when required, writes payloads and descriptors, flushes, then writes the
+   commit record.
+3. The commit-record flush must complete before home metadata writes begin.
+   Each submission describes up to eight blocks in transaction order. The
+   second data pass writes every dirty page, including fresh data again.
+   It marks a page clean only after its last required block succeeds. The
+   home flush must complete before the journal sequence advances, the mount
+   drops undo and transaction state or the commit count increases.
+   Automatic and periodic commits end here.
+4. Explicit sync also empties a nonempty log and flushes it, clears a set
    recovery marker and waits for the final device flush. Even an already
-   empty, clean journal gets that last flush. Only completion permits a
-   successful return. Submission and completion errors quarantine the mount
-   and surface as EIO. No flush is combined with another or replaced by a
-   write. The current block API has no separate FUA argument.
-4. At a pending submission or between timed steps, the operation returns
-   through the gate. Only the mount retains the outstanding batch. The
-   calling thread keeps a counted description and a generation ticket.
-   The per-CPU binding that offered the ticket ends before parking. Device
-   waits use a scheduler retry deadline of 1 ms. Time slices requeue
-   immediately. CPU 0 polls a periodic ticket on each housekeeping pass
-   and still starts new age checks at most once per second. Hook removal
-   drains its ticket before the provider can go away.
+   empty, clean journal gets that last flush. A submission or completion
+   error quarantines the mount and surfaces as EIO. The transport must
+   preserve every barrier.
 
-There is one transaction image. An arriving operation finishes the old
-checkpoint under the gate before starting its own undo record. It can
-therefore wait synchronously for a device, even on a different inode.
-This lets a path walk or mutation that already did work continue safely.
-A last release can leave a detached inode for the finisher. A late poll
-of an already completed generation never advances a newer one. A failed
-mount returns an error to late polls too. Exit drains an outstanding
-submission before dropping the pin. No caller runs another thread from a
-device wait or keeps a gate across a scheduler turn.
+One transaction image stays frozen across turns. Before touching that
+image, an arriving captured call joins the active generation. It can help
+advance the checkpoint, then retries its own operation. An arriving fsync
+must still perform the explicit sync tail. A path walk or mutation that
+cannot restart safely drains synchronously. Last release can leave a
+detached inode for the checkpoint finisher.
+
+Each pending device request has a generation within the mount checkpoint.
+The native step polls registered requests before scheduling. The mount gate
+serializes pollers and protects the retired result until a finisher consumes
+it. The runtime completes exact scheduler tickets after releasing the
+provider and device gates. It rechecks after registration and keeps a 1 ms
+retry deadline for lost interrupts. Late polls cannot advance another
+checkpoint. A failed mount also reports failure to late waiters.
+
+CPU 0 advances a periodic ticket on each housekeeping pass and starts new
+age checks at most once per second. Without a submission companion the same
+cursor can yield between synchronous writes and flushes. The 2 ms slice
+target cannot bound a synchronous device wait or journal preparation.
 
 After COMMIT, CPU 0 waits for native steps to leave, stops the age hook
 and polls its ticket through the filesystem before storage revalidation.
@@ -182,10 +187,11 @@ An error stops shutdown. The driver's deadline for each request is the only
 time limit, so a slow disk delays a shutdown and does not fail it.
 PREPARE and refused COMMIT leave housekeeping running.
 
-The other split ticket belongs to a file call. Group exit drains even a
-parked fsync before the child can be reaped. Page-cache write-back uses
-synchronous block writes. Native shared file mappings use shared memory
-and cannot map an ext4 file.
+Group exit drains a captured write or sync before releasing its original
+description and claims. A successful pending sequential write publishes
+its resolved end offset even if the caller exits. A failed commit leaves
+that chunk out of both the count and position. Native shared file mappings
+use shared memory and cannot map an ext4 file.
 
 ### Driver and SDK boundary
 
@@ -226,33 +232,23 @@ transport.
 
 ### Remaining work for fully sleeping commits
 
-- In the OS virtio-blk module, retain ring descriptors, DMA buffers and a
-  generation until the used entry is consumed. Publish completion from
-  the bottom half and wake the matching ticket after releasing the ring
-  lock. Recheck after arming to cover an early completion. Keep deadline
-  polling for lost interrupts and drain or reset DMA before timeout
-  retirement. Test CPU migration, hotplug and device removal.
-- Move the preparation cursor and every outstanding journal or superblock
-  image off the stack. Freeze ordered page contents before submission and
-  pin them until completion. Advance a phase only after all its writes and
-  required barriers succeed. Preserve any transport FUA requirements.
-- Reserve separate bounded storage for a running transaction and its undo
-  state. Keep the committing versions immutable. Charge both versions
-  before admitting a mutation. Delay reuse of freed blocks until checkpoint
-  completion. On a buffer conflict or insufficient credits, park before
-  side effects on the owning generation and revalidate on wake. Cover
-  namespace walks, faults, orphan cleanup and reclaim as well as file
-  transfers. A path that already mutated state cannot simply retry.
-- Drain both generations at shutdown and propagate failure to every
-  dependent waiter. Repeat the full power-cut matrices and compare recovery
-  with e2fsck. Measure peer latency separately with throttled guest disks.
+- Submitted reads would cover allocation classification, cache fills
+  and metadata traversal. These reads still use the synchronous device.
+- Splitting journal preparation and the explicit sync tail requires saving
+  the remaining journal and superblock images across turns.
+- Namespace walks, faults, orphan cleanup, reclaim and pressure commits
+  still need safe suspension points. A path that has already mutated
+  state cannot simply retry.
+- Measure peer latency with throttled guest disks and exercise IRQ delivery,
+  polling, migration, hotplug and device removal on the paired driver.
 
 ## Validation
 
-`python3 scripts/test_split_file_io.py` compares delayed and synchronous
-write and flush traces and final images, injects failed barriers and
-exercises an arriving writer with a two-page cache. It also checks report
-visibility during a flush and drains a periodic checkpoint before sealing.
+`python3 scripts/test_split_file_io.py` exercises automatic commits, wait
+races, concurrent pollers, competing calls, cancellation and shutdown
+drains. `python3 scripts/test_ext4_durable.py` compares synchronous and
+submitted traces and images, injects faults at each request in a small
+growth transaction and includes a submitted batch in the recovery matrix.
 These are hosted models.
 
 `python3 scripts/test_ext4_fs.py` builds a hosted file-backed block adapter,

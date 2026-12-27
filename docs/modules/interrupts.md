@@ -36,8 +36,9 @@ runtime returns through the step guards even if the router has no pending
 line. With the controller started, `service_slice_interrupts()` gives
 the CPU a bounded interrupt window on x86 or polls its controller on the
 other profiles, then drains pending bottom halves. This also covers
-lines still masked at the CPU. A pending ext4 checkpoint retains its
-retry deadline.
+lines still masked at the CPU. Before scheduling, the native step polls
+pending ext4 submissions outside interrupt context and wakes their exact
+wait tickets. The retry deadline covers missed interrupts.
 
 ### Several CPUs
 

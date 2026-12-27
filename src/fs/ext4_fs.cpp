@@ -100,6 +100,15 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
         {
             break;
         }
+        // Captured calls have not touched the mount yet. Retry admission
+        // after helping the owner, even when the arriving call is fsync.
+        if (auto* ticket = SyncScope::current(node))
+        {
+            bind_checkpoint(*ticket);
+            ticket->retry = true;
+            gate_.leave();
+            return Status::would_block("ext4 checkpoint owns the batch");
+        }
         // An operation already in progress cannot restart its path walk.
         // Help the older batch to completion before touching its buffers.
         if (auto status = finish_checkpoint(nullptr); !status)
@@ -229,7 +238,7 @@ Status Ext4FileSystem::drain_detached()
     }
 }
 
-Status Ext4FileSystem::finish_operation(bool succeeded)
+Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket)
 {
     // Publish under both locks so diagnostics never wait for the provider.
     const auto open_gate = [this]
@@ -266,9 +275,10 @@ Status Ext4FileSystem::finish_operation(bool succeeded)
         auto status = drain_detached();
         if (status && durable())
         {
-            status = batch_finish();
+            status = batch_finish(ticket);
         }
-        if (!status && durable())
+        // A suspended batch already counted this operation and owns its undo log.
+        if (!status && durable() && checkpoint_.phase == Phase::idle)
         {
             journal_abort();
         }
@@ -418,8 +428,15 @@ Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> inp
         return write_active(offset, input, &accepted);
     }();
     // A failed final commit takes precedence over a short write.
-    if (auto finished = fs_->finish_operation(action.ok()); !finished)
+    auto* ticket = action || accepted ? SyncScope::current(this) : nullptr;
+    if (auto finished = fs_->finish_operation(action.ok(), ticket); !finished)
     {
+        if (ticket && ticket->mount)
+        {
+            ticket->offset = offset;
+            ticket->accepted = action ? input.size() : accepted;
+            ticket->length = input.size();
+        }
         return finished;
     }
     if (!action && !accepted)
@@ -1096,7 +1113,7 @@ Status Ext4FileSystem::commit_due(u64 now_ns)
             {
                 return Status::success();
             }
-            return transaction_count_ ? journal_commit(SyncScope::take(nullptr)) : data_flush();
+            return data_flush(SyncScope::take(nullptr));
         }
     );
 }
@@ -1513,12 +1530,8 @@ Status Ext4FileSystem::read_block(u32 block, Block& out) const
     return io_status(device_->read_blocks(static_cast<u64>(block) * (block_size_ / 512), {out.data(), block_size_}));
 }
 
-Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
+Status Ext4FileSystem::check_data_write(u32 block)
 {
-    if (!durable())
-    {
-        return write_block(block, data);
-    }
     if (failed_)
     {
         return Status::io_error("ext4 I/O failed; further writes disabled");
@@ -1530,6 +1543,19 @@ Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
     if (!device_ || !data_block(block) || transaction_slot(block) < transaction_count_)
     {
         return io_status(corrupt());
+    }
+    return {};
+}
+
+Status Ext4FileSystem::write_data_block(u32 block, const Block& data)
+{
+    if (!durable())
+    {
+        return write_block(block, data);
+    }
+    if (auto status = check_data_write(block); !status)
+    {
+        return status;
     }
     const auto status =
         io_status(device_->write_blocks(static_cast<u64>(block) * (block_size_ / 512), {data.data(), block_size_}));

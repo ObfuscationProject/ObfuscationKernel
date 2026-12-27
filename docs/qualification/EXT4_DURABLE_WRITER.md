@@ -121,10 +121,11 @@ With `page_memory`, each regular file's 4 KiB pages are cached in kernel
 frames charged to the mount (`cache_pages`, 1024 by default). A page is filled
 from disk when it enters the cache; a write allocates the blocks it covers in
 the batch and copies its bytes into the page, marking it dirty. Dirty pages
-go home at every commit: blocks the batch allocated before the log (ordered
-mode), overwrites of blocks committed earlier after the commit block, so a
-crash never pairs new data with metadata older than the write that produced
-it. With nothing staged, sync and fsync write pages home directly. Page
+go home at every commit. Newly allocated blocks go home before the log
+in ordered mode. After the commit barrier and home metadata writes, a
+second pass writes all dirty pages, including those blocks again.
+[Split checkpoints](../modules/ext4-storage.md#split-checkpoints-on-a-durable-mount)
+can suspend a captured write between requests in both passes. With nothing staged, sync and fsync write pages home directly. Page
 account exhaustion commits and evicts clean pages; a truncation commits before
 it drops pages. Without `page_memory` data is written through; an overwrite of
 a committed block then commits the batch first, for the same guarantee.
@@ -208,7 +209,8 @@ Kept separate; none of them is physical power loss on hardware.
     older than the last batch that had committed, and pass `e2fsck -fn`. It
     runs batched with write-back, batched written through, and per operation;
     the workload includes syncs, an fsync, an overwrite and a truncate followed
-    by an extension past the partial block.
+    by an extension past the partial block. The write-back lane also includes
+    a batch closed by a captured write with delayed submissions.
   - ENOSPC inside a batch: the failing write is undone, the batch's earlier
     operations and completed pages stay, freed blocks become reusable after a
     forced commit; `e2fsck -fn` clean afterwards.
