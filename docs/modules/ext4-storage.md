@@ -135,25 +135,29 @@ staged images to forget. Writable admission checks that one such step fits.
 After the first commit the truncate has the transaction to itself, so later
 steps stop at 72 slots unless the log is too short for 96. Neighbouring
 blocks of a scattered file otherwise reach 32 slots after a few blocks each
-time. A captured walk also stops after 256 frees, even within one extent,
+time. A caller that can yield also stops after 4096 frees, even within one extent,
 plus up to three tree blocks on unwind or collapse. It yields after the
 home barrier before starting another walk, even on a synchronous device.
 It can also park at a commit barrier or home write. The mount keeps one checkpoint
 generation across the steps, so no other operation can use the batch
 between them. After each home flush the finisher reads the saved inode,
 reserves the next step and walks the remaining tree from the right.
-The last commit retires the generation. Direct truncation, recovery and
-last close run their internal commits synchronously.
+The last commit retires the generation. Direct truncation, recovery,
+last close and synchronous helpers use only the journal limits. A stat
+that drains a parked shrink can therefore finish a contiguous run in
+one more commit instead of committing at every yield point.
 
 The first split publishes the target size, any zeroed tail, the shortened
 tree and a classic orphan link in one transaction. A file unlinked while
 open stays at its existing place on the chain. Each step saves the updated
 tree, checksums, block counts and allocation state before checkpointing.
 After replay, writable mount resumes a linked regular file at its recorded
-size and frees an unlinked inode completely. Both orphan formats accept
-the Linux noatime flag on regular files during recovery. Ordinary extent
-writes still reject that flag. Writable recovery refuses an unsupported linked layout, including
-a block-mapped inode, with its chain entry or orphan-file slot intact.
+size and frees an unlinked inode completely. Both orphan formats preserve
+regular-file policy flags such as nodump, synchronous writes and noatime
+(`chattr +d`, `+S`, `+A`) during recovery. Ordinary extent writes still
+reject those flags. Writable recovery refuses block maps, huge-file block
+units, verity and other unsupported layouts with the chain entry or
+orphan-file slot intact.
 Linux or an offline recovery tool can then finish the shrink. Only the final step retires
 the marker. A cut during recovery can repeat this process. Truncates that
 fit one step need no new orphan link.
@@ -374,9 +378,9 @@ store. The node remains retained through close, unlink and replacement.
 
 munmap, MAP_FIXED replacement, exec and exit transfer dirty data to the
 writer after retiring translations. These operations do not force a
-device flush. When `commit_due` joins an older checkpoint, the next age
-check picks up the queued pages. Otherwise it transfers mapped changes
-before the batch age and pressure checks. Clean frames leave the index once
+device flush. When `commit_due` joins an older checkpoint, housekeeping
+retries it as soon as that ticket finishes. Once admitted it transfers
+mapped changes before checking batch age and pressure. Clean frames leave the index once
 their aliases and pins are gone. A failed transfer stays queued for retry
 while the file has a link, a mapping or an open description. With no
 aliases, the VM checks for zero links before checking that it holds the
@@ -436,9 +440,13 @@ example after space is freed and write-back succeeds.
 
 Detach and freeze_clean refuse live mappings, pins and unwritten pages
 while the system runs. The caller can free space and try again.
-Before closing root admission, the clean seal drains ready orphans and
-returns busy if an unlinked file still has a reference. Last close can
-then reclaim the inode before the caller retries the seal.
+Before closing root admission, the clean seal drains ready orphans. A
+remaining reference returns busy with the inode number, reference count
+and one cached name of the unlinked file. Quotes and control characters
+are replaced to keep the diagnostic on one line. The mount owns the text
+until its next such refusal or destruction. Last close can still reclaim
+the inode. The kernel permits a later seal attempt. The OS storage
+service currently treats a failed shutdown seal as final.
 
 After userland retires, shutdown first releases unlinked files with no
 other references so their blocks can satisfy the final retry. It gives
@@ -535,7 +543,11 @@ including during cancellation. Admission joiners, explicit sync waiters
 and subsequent operations still see the failure.
 
 CPU 0 advances a periodic ticket on each housekeeping pass and starts new
-age checks at most once per second. Without a submission companion the same
+age checks at most once per second. If the tick joined another checkpoint
+before it could transfer mapped stores, it retries the hook on the pass
+that finishes the join. After eight joins it drains the next checkpoint
+under the gate. Admission resets the count for the next tick.
+Without a submission companion the same
 cursor can yield between synchronous writes and flushes. The 2 ms slice
 target cannot bound a synchronous device wait or journal preparation.
 

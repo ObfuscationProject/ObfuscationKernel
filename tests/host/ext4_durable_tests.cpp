@@ -623,35 +623,49 @@ void late_mutation(const std::vector<std::byte>& image)
     }
 }
 
-void bounded(const std::vector<std::byte>& image)
+void bounded(const char* path)
 {
-    RecordingDevice disk(image);
-    fs::Ext4FileSystem volume;
-    CHECK_OK(volume.mount(disk, options(true)));
-    auto file = make(*volume.root(), "dense");
-    const auto page = pattern(4096, 8);
-    for (usize i = 0; i < 193; ++i)
+    for (bool stat : {true, false})
     {
-        CHECK_OK(file->write(i * 4096, bytes(page)));
-    }
-    CHECK_OK(volume.sync());
-    const auto before = volume.durable_report().commits;
-    fs::SyncTicket owner{};
-    {
-        const fs::SyncScope scope(file.node, owner);
-        CHECK(file->truncate(0).code() == StatusCode::would_block);
-    }
-    for (usize step = 1; step <= 4; ++step)
-    {
-        CHECK(volume.durable_report().commits == before + step);
-        if (step < 4)
+        RecordingDevice disk(load(path));
+        fs::Ext4FileSystem volume;
+        CHECK_OK(volume.mount(disk, options(true)));
+        auto file = find(*volume.root(), "dense");
+        CHECK(file && file->metadata().size == 100 * 1024 * 1024);
+        CHECK(file->metadata().blocks == 100 * 2048);
+        const auto before = volume.durable_report().commits;
+        fs::SyncTicket owner{};
         {
-            CHECK(owner.mount && !owner.waiting);
-            CHECK(owner.poll().code() == (step == 3 ? StatusCode::ok : StatusCode::would_block));
+            const fs::SyncScope scope(file.node, owner);
+            CHECK(file->truncate(0).code() == StatusCode::would_block);
+        }
+        CHECK(owner.mount && !owner.waiting && volume.durable_report().commits == before + 1);
+        if (stat)
+        {
+            // A plain caller drains the generation but has nowhere to yield.
+            CHECK(volume.root()->query_metadata());
+            const auto helped = volume.durable_report().commits - before - 1;
+            std::printf("100 MiB truncate: commits in stat = %llu\n", static_cast<unsigned long long>(helped));
+            CHECK(helped <= 1);
+            CHECK_OK(owner.poll());
+        }
+        else
+        {
+            // Each 4096-block walk ends at a home barrier, even on a synchronous disk.
+            for (usize step = 2; step <= 7; ++step)
+            {
+                CHECK(owner.mount && !owner.waiting);
+                CHECK(owner.poll().code() == (step == 7 ? StatusCode::ok : StatusCode::would_block));
+                CHECK(volume.durable_report().commits == before + step);
+            }
+        }
+        CHECK(!owner.mount && !file->metadata().blocks && !file->metadata().size);
+        CHECK_OK(volume.sync());
+        if (!stat)
+        {
+            save(path, disk.image());
         }
     }
-    CHECK(!owner.mount && !file->metadata().blocks && !file->metadata().size);
-    CHECK_OK(volume.sync());
 }
 
 void handoff(const std::vector<std::byte>& image)
@@ -1118,7 +1132,7 @@ void verify(fs::Ext4FileSystem& filesystem, u32 block_size)
 
 void append_batch(const char* path)
 {
-    RecordingDevice disk(load(path), true);
+    DelayedDisk disk(load(path), true);
     fs::Ext4FileSystem filesystem;
     CHECK_OK(filesystem.mount(disk, options(true)));
     auto file = make(*filesystem.root(), "append");
@@ -1195,11 +1209,24 @@ void append_batch(const char* path)
     CHECK(sector_of_last_append() == start + block / 512);
     write_all(*stream.node, 2 * block, "x");
     CHECK_OK(filesystem.sync());
+    disk.trace.clear();
+    const auto first = disk.log().size();
     const auto reads = disk.reads(), writes = disk.writes(), flushes = disk.flushes();
+    usize table_reads{};
     for (usize i = 0; i < 32; ++i)
     {
         auto result = stream->append(bytes("y"));
         CHECK(result && result.value() == 2 * block + 1 + i);
+        if (!i)
+        {
+            // The size lookup supplies write_active's inode. Saving it can reread the table.
+            table_reads = disk.reads() - reads;
+            CHECK(table_reads <= 2);
+        }
+        if (i < 31)
+        {
+            CHECK(disk.trace.size() == table_reads); // Staged inode and cached data until commit.
+        }
     }
     std::printf(
         "append 32 bytes: %zu reads, %zu writes, %zu flushes\n",
@@ -1207,9 +1234,17 @@ void append_batch(const char* path)
         disk.writes() - writes,
         disk.flushes() - flushes
     );
-    CHECK(disk.reads() - reads == 4); // The clean metadata cache saves one.
     CHECK(disk.writes() - writes == 7);
     CHECK(disk.flushes() - flushes == 4);
+    // The home writes end with the inode table, the overwritten page and a flush.
+    const auto table = disk.log()[disk.log().size() - 3].sector;
+    CHECK(std::all_of(disk.trace.begin(), disk.trace.begin() + table_reads, [=](u64 op) { return op == table; }));
+    // Commit reads the journal superblock and the primary superblock's recovery marker.
+    const auto journal = disk.log()[first].sector;
+    constexpr u64 primary = 1024 / 512;
+    CHECK(disk.reads() - reads == table_reads + 2);
+    CHECK(std::count(disk.trace.begin(), disk.trace.end(), journal) == 1);
+    CHECK(std::count(disk.trace.begin(), disk.trace.end(), primary) == 1);
     save(path, disk.image());
 }
 
@@ -2152,7 +2187,7 @@ int main(int argc, char** argv)
     }
     if (mode == "bounded")
     {
-        bounded(load(argv[1]));
+        bounded(argv[1]);
         return 0;
     }
     if (mode == "handoff")
@@ -2774,16 +2809,20 @@ int main(int argc, char** argv)
         }
         CHECK(filesystem.freeze_clean().code() == StatusCode::busy);
         CHECK_OK(reference.value().release());
-        auto orphan = make(*root, "open");
+        constexpr std::string_view held_name = "open\"\nfile";
+        auto orphan = make(*root, held_name);
+        const auto ino = orphan->metadata().attributes.inode;
         CHECK_OK(orphan->write(0, bytes(pattern(4096, 29))));
-        CHECK_OK(root->remove("open", false));
+        CHECK_OK(root->remove(held_name, false));
         CHECK_OK(orphan->truncate(100));
-        CHECK(filesystem.freeze_clean().code() == StatusCode::busy);
+        const auto refused = filesystem.freeze_clean();
+        CHECK(refused.code() == StatusCode::busy);
         CHECK(!filesystem.durable_report().frozen);
         auto retry = filesystem.retain_root();
         CHECK(retry && retry.value().release());
         CHECK_OK(orphan.node->release());
         orphan.node = nullptr;
+        CHECK(refused.message() == "ext4 detached inode=" + std::to_string(ino) + " refs=1 file=\"open' file\"");
         CHECK_OK(filesystem.freeze_clean());
         const auto report = filesystem.durable_report();
         CHECK(report.frozen && !report.staged_blocks && !report.dirty_pages);
@@ -2791,6 +2830,19 @@ int main(int argc, char** argv)
         auto file = find(*root, "sealed.txt");
         CHECK(file && read_all(*file.node) == pattern(block_size * 3 + 11, 21));
         CHECK(!filesystem.retain_root());
+        {
+            // An open file refuses the seal, but a disk that fails meanwhile
+            // is what the caller must learn: waiting for the file is no use.
+            RecordingDevice broken(disk.image());
+            fs::Ext4FileSystem volume;
+            CHECK_OK(volume.mount(broken, options(true)));
+            auto open = make(*volume.root(), "open");
+            CHECK_OK(open->write(0, bytes(pattern(4096, 31))));
+            CHECK_OK(volume.root()->remove("open", false));
+            broken.fail_write_after(0);
+            CHECK(volume.freeze_clean().code() == StatusCode::io_error);
+            CHECK(!volume.retain_root() && !volume.durable_report().frozen);
+        }
         std::printf("PASS durable freeze: refused while referenced, sealed clean, writes refused afterwards\n");
         save(argv[1], disk.image());
         return 0;

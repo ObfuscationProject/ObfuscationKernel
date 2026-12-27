@@ -4,6 +4,7 @@
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/memory/physical_map.hpp"
 
+#include <cstring>
 #include <string>
 
 class MappingDisk final
@@ -14,6 +15,8 @@ public:
     std::FILE* image{};
     bool fail{};
     usize flushes{};
+    std::span<const std::byte> watched{};
+    usize flushes_at_write{};
     usize descriptor_reads{};
     u64 descriptor_sector{8};
     bool pending_recovery{};
@@ -108,6 +111,11 @@ public:
         }
         CHECK(!std::fseek(image, first * 512, SEEK_SET));
         CHECK(std::fwrite(data.data(), 1, data.size(), image) == data.size());
+        if (!watched.empty() && watched.size() == data.size() && !std::memcmp(watched.data(), data.data(), data.size()))
+        {
+            watched = {};
+            flushes_at_write = flushes;
+        }
         return {};
     }
 
@@ -504,7 +512,43 @@ int main(int argc, char** argv)
         CHECK(native::native_msync(r, addr, size, 4) && !device.pending && writer.poll());
         CHECK(!file->dirty && data[1] == std::byte{44} && data[3] == std::byte{45});
 
-        const bool split = node->metadata().block_size == 1024;
+        // A new fsync wins admission before each pass that retires a joined ticket.
+        auto* log = root->create_child_retained("log", {}).value();
+        const auto block_size = node->metadata().block_size;
+        fs::set_storage_housekeeping(
+            [](void* mount, u64 now) { return static_cast<fs::Ext4FileSystem*>(mount)->commit_due(now); },
+            &volume
+        );
+        u64 now = 1;
+        CHECK(fs::run_storage_housekeeping(now));
+        for (u8 value : {61, 62})
+        {
+            put(addr, value);
+            device.watched = {data, block_size};
+            const auto tick = now + fs::storage_housekeeping_interval_ns;
+            CHECK(fs::run_storage_housekeeping(tick - 1) && file->dirty);
+            for (u32 joined = 0; joined <= fs::SyncTicket::join_limit; ++joined)
+            {
+                fs::SyncTicket other{};
+                {
+                    const fs::SyncScope scope(log, other);
+                    CHECK(log->sync().code() == StatusCode::would_block && !other.retry);
+                }
+                now = tick + joined * 100'000;
+                CHECK(fs::run_storage_housekeeping(now));
+                if (joined < fs::SyncTicket::join_limit)
+                {
+                    CHECK(device.pending && file->dirty);
+                }
+                CHECK(other.poll(true));
+            }
+            CHECK(!file->dirty && !volume.durable_report().dirty_pages && !device.pending);
+            CHECK(device.watched.empty() && device.flushes > device.flushes_at_write);
+            CHECK(!hw::user_range(r.native_space, addr, 1, true));
+        }
+        CHECK(fs::stop_storage_housekeeping() && log->release());
+
+        const bool split = block_size == 1024;
         if (split)
         {
             const std::string payload(10 * 1024 * 1024, 't');
@@ -561,6 +605,7 @@ int main(int argc, char** argv)
         CHECK(reopened.mount(device, false));
         auto* saved = reopened.root()->lookup_child_retained("db").value();
         const auto bytes = saved->read(size, 5);
+        CHECK(bytes && bytes.value().data[0] == std::byte{62});
         CHECK(bytes && bytes.value().size == 4 && bytes.value().data[1] == std::byte{48});
         CHECK(bytes.value().data[2] == std::byte{51} && bytes.value().data[3] == std::byte{50});
         CHECK(saved->release() && !mock::used_frames() && !smp::lock_violation_count(smp::current_cpu()));

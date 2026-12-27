@@ -1184,6 +1184,57 @@ Result<MountedRootReference> Ext4FileSystem::retain_root()
     return root_retention_.issue();
 }
 
+Status Ext4FileSystem::seal_admission()
+{
+    const Ext4Node* held{};
+    u32 references{};
+    {
+        smp::ScopedSpinLock guard(identity_lock_);
+        for (const auto& node : nodes_)
+        {
+            if (node.phase_ == Ext4Node::Phase::detached && node.references_)
+            {
+                held = &node;
+                references = node.references_;
+                break;
+            }
+        }
+        if (detached_ && !held)
+        {
+            return Status::busy("ext4 detached inode pending cleanup");
+        }
+    }
+    if (!held)
+    {
+        return root_retention_.begin_drain();
+    }
+    // The gate protects the name until return. Status needs a longer-lived copy.
+    auto& text = seal_refusal_;
+    const auto number = [&](u32 value)
+    {
+        char digits[10];
+        usize start = sizeof(digits);
+        do
+        {
+            digits[--start] = static_cast<char>('0' + value % 10);
+            value /= 10;
+        } while (value);
+        static_cast<void>(text.append({digits + start, sizeof(digits) - start}));
+    };
+    static_cast<void>(text.assign("ext4 detached inode="));
+    number(held->ino_);
+    static_cast<void>(text.append(" refs="));
+    number(references);
+    static_cast<void>(text.append(" file=\""));
+    for (const char c : held->name())
+    {
+        const char shown = c == '"' ? '\'' : (c > 0 && c < ' ') || c == 0x7f ? ' ' : c;
+        static_cast<void>(text.append(shown));
+    }
+    static_cast<void>(text.append('"'));
+    return Status::busy(text.view());
+}
+
 Status Ext4FileSystem::freeze_clean()
 {
     if (gate_.owned_by_current_cpu())
@@ -1208,14 +1259,8 @@ Status Ext4FileSystem::freeze_clean()
             {
                 return status;
             }
-            bool held{};
-            {
-                smp::ScopedSpinLock guard(identity_lock_);
-                held = detached_ != 0;
-            }
-            // Last close still needs writable admission. Leave root leases retryable.
-            const auto admission =
-                held ? Status::busy("ext4 detached inode still held") : root_retention_.begin_drain();
+            // Last close still needs writable admission.
+            const auto admission = seal_admission();
             auto barrier = sync_active();
             if (barrier && admission && report_.data_lost)
             {
@@ -1223,14 +1268,15 @@ Status Ext4FileSystem::freeze_clean()
                 // next mount goes through recovery, as after a power cut.
                 barrier = set_recovery_flag(true);
             }
-            if (!admission)
-            {
-                return admission;
-            }
-            if (!barrier)
+            // A failed disk is final: a file that is still open must not hide it.
+            if (!barrier && (admission || failed_))
             {
                 root_retention_.stop_admission();
                 return barrier;
+            }
+            if (!admission)
+            {
+                return admission;
             }
             writable_ = false;
             static_cast<void>(nodes_[0].cache_.clear());
@@ -1238,7 +1284,7 @@ Status Ext4FileSystem::freeze_clean()
             return Status::success();
         }
     );
-    return transfer ? sealed : transfer;
+    return transfer || sealed.code() == StatusCode::io_error ? sealed : transfer;
 }
 
 Ext4DurableReport Ext4FileSystem::durable_report() const
@@ -2194,19 +2240,22 @@ Status Ext4FileSystem::writable(const Inode& node, bool recovering) const
     }
     if (durable())
     {
+        // Recovery completes an earlier mutation. Ignore policy, never unknown layouts.
+        constexpr u32 sync = 0x8, immutable = 0x10, append = 0x20, nodump = 0x40, noatime = 0x80;
+        constexpr u32 journal_data = 0x4000, notail = 0x8000, project_inherit = 0x20000000;
+        constexpr u32 policy = sync | immutable | append | nodump | noatime | journal_data | notail | project_inherit;
+        const auto flags = r32(node.data() + 32) & ~(recovering ? policy : 0u);
         // An inline inode: metadata may change; its data converts first
         // (inline_expand) and never reaches the extent code.
         if (is_inline(node))
         {
-            if (r32(node.data() + 32) & ~inline_flag & ~0x80u)
+            if (flags & ~inline_flag & ~noatime)
             {
                 return Status::unsupported("ext4 durable write requires a plain inline inode");
             }
             return Status::success();
         }
         // Any extent tree depth; the traversal validates each block it visits.
-        // Linux noatime changes access policy only. Keep all layout checks.
-        const auto flags = r32(node.data() + 32) & ~(recovering ? 0x80u : 0u);
         const bool directory = (r16(node.data()) & mode_type_mask) == mode_directory;
         if (!(flags & extents_flag) || (flags & ~(extents_flag | (directory ? index_flag : 0u)))
             || r16(node.data() + 40) != extent_magic || r16(node.data() + 44) != 4 || r16(node.data() + 42) > 4

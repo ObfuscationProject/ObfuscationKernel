@@ -1375,7 +1375,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
             if (state.phase == Phase::prune)
             {
                 undo_begin();
-                if (auto status = continue_truncate(); !status)
+                if (auto status = continue_truncate(ticket != nullptr); !status)
                 {
                     return fail(status);
                 }
