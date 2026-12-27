@@ -380,6 +380,19 @@ void pending(Kernel& kernel)
     // publishes itself active and then sees the close, so none can start
     // after the wait looked; the refused step leaves no active flag.
     CHECK(native::steps_closed.load());
+    // CPU 1 passed its first check, then published only after the scan.
+    {
+        const smp::ScopedHostedCpu remote{1};
+        const native::RuntimeStepGuard late;
+        CHECK(native::steps_closed.load() && native::runtime_step_active[1]);
+        const smp::ScopedHostedCpu boot{0};
+        mock::clock_fail = true; // A second drain cannot make progress here.
+        CHECK(native::shutdown_outer_boundary(kernel));
+        mock::clock_fail = false;
+        CHECK(!native::shutdown_report(kernel).step_active);
+        const native::RuntimeStepGuard local;
+        CHECK(!native::shutdown_outer_boundary(kernel));
+    }
     const auto before = native::shutdown_report(kernel);
     CHECK(!before.retirement_started && before.address_spaces == 1 && before.leased_entries == 1);
     CHECK(!native::shutdown_admission_closed && !storage_seals && !mock::entries);

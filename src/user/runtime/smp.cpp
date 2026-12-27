@@ -77,6 +77,9 @@ struct RuntimeQuiesceHost
 
 static_assert(sched::QuiesceHost<RuntimeQuiesceHost>);
 
+// The shutdown coordinator owns the successful scan. Admission never reopens.
+smp::CpuId steps_drained_by{sched::no_cpu};
+
 void kick(u32 cpus)
 {
     const auto self = smp::current_cpu();
@@ -113,6 +116,12 @@ Status require_cpu_service_stack()
 
 bool any_step_active()
 {
+    // A remote guard published after the scan cannot pass admission.
+    const auto self = smp::current_cpu();
+    if (steps_drained_by == self)
+    {
+        return runtime_step_active[self].load(std::memory_order_acquire);
+    }
     for (const auto& active : runtime_step_active)
     {
         if (active.load(std::memory_order_acquire))
@@ -241,6 +250,10 @@ Status wait_other_steps(Kernel& kernel)
     // the close and leaves, or is seen active here and waited for.
     steps_closed.store(true, std::memory_order_seq_cst);
     const auto self = smp::current_cpu();
+    if (steps_drained_by == self)
+    {
+        return {};
+    }
     auto busy = [&]
     {
         for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
@@ -256,6 +269,7 @@ Status wait_other_steps(Kernel& kernel)
     };
     if (!busy())
     {
+        steps_drained_by = self;
         return {};
     }
     static_cast<void>(smp::check_class_wait("shutdown CPU-slot wait under a spin lock"));
@@ -296,6 +310,10 @@ Status wait_other_steps(Kernel& kernel)
     if (held)
     {
         host.retake_kernel_lock();
+    }
+    if (result)
+    {
+        steps_drained_by = self;
     }
     return result;
 }

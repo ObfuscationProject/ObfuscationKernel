@@ -134,7 +134,11 @@ Kernel service entries and module/driver/scheduler admission are closed once.
 Cleanup can release owners but cannot restart supervision or issue new scheduling,
 process/thread creation or descriptor acquisition. After COMMIT, secondary
 passes skip IRQ drains and runtime entry. CPU 0 closes step admission and
-allows two seconds for active steps to leave. It waits for a park acknowledgement
+allows two seconds for active steps to leave. A successful scan remains
+valid for that CPU because admission never reopens. A late remote guard
+cannot pass the close check. Later boundary and retirement checks still
+test the caller's guard and all active entries.
+CPU 0 waits for a park acknowledgement
 from each started secondary through the hotplug backend before closing local
 interrupt delivery. A timeout or missing acknowledgement fails shutdown before
 producer reset. With IRQ drains and device waits closed, the block driver must
