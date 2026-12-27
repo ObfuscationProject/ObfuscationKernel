@@ -55,7 +55,7 @@ its first kernel access.
 | displayN | `CREATE_BUFFER` / `DESTROY_BUFFER` | XRGB8888 dumb buffers up to the mode size and 1920x1080; 16 in the system. Storage is a sealed shared-memory file of the native page pool (which draws from the kernel frame allocator); pitch is width * 4, length whole pages, mmap offset handle * 16 MiB. |
 | displayN | `mmap(MAP_SHARED, offset)` | Only the creating process, only within the buffer; the memfd mapping path (aliases keep pages alive after destroy or exit). |
 | displayN | `PRESENT` | Requires the lease. The first present after acquisition activates the scanout; the buffer is copied into the driver's framebuffer and flushed; the flip latches on the next vblank sequence, returned in `sequence`. `WAIT_VBLANK` blocks until that sequence starts (deadline sleep); `EVENT` queues a VBLANK event (16 unread at most). |
-| displayN | `WAIT_VBLANK` | Blocks until the given (or next) sequence starts. |
+| displayN | `WAIT_VBLANK` | Blocks until the given sequence starts (zero selects the next). Returns `EOVERFLOW` before copying out or sleeping if the timestamp exceeds 64 bits. |
 | displayN | `read` | Whole `ok_display_event` records whose vblank has started; blocks until one is due (`EAGAIN` with `O_NONBLOCK`). A process whose lease was revoked reads one `LEASE_REVOKED`, then `EACCES`. |
 | displayN, eventN | `poll`/`select` | `POLLIN` when a read would return an event, `POLLERR` without the lease or device. |
 | eventN | `GET_INFO` | Capabilities, queue capacity (512), queued and dropped counts, name. |
@@ -121,9 +121,13 @@ rescue console), the console prints
 `OK_SEAT_REVOKE scope=hardware reason=rescue-chord pid=P rescue_input=returned|lent`,
 and the former holder's next display read returns `LEASE_REVOKED`.
 
-Software vblank: sequence N of a display starts at N * 10^12 / refresh_mhz ns
-of `CLOCK_MONOTONIC`. Neither ramfb nor 2D virtio-gpu has a vblank; the
-sequence paces presents and timestamps events, it is not a scanout signal.
+Software vblank uses `CLOCK_MONOTONIC`. Sequence N starts at
+`ceil(N * 10^12 / refresh_mhz)` ns. Rounding each boundary keeps the
+60th refresh at 60 Hz exactly one second from the clock origin.
+`PRESENT` checks the next deadline before activating or copying to the
+scanout and returns `EOVERFLOW` if it cannot represent it. Poll and flip
+events use that same deadline. On ramfb and 2D virtio-gpu the sequence
+paces presents and timestamps events without a hardware vblank signal.
 
 A process's buffers are destroyed and its lease ends when it exits (both
 teardown paths, after `release_address_space` dropped its mappings under

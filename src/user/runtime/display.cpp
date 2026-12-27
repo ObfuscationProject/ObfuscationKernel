@@ -309,12 +309,16 @@ i64 display_control(
             {
                 return error(now.status());
             }
-            const auto current = seat.sequence_at(display, now.value());
             if (!wait.sequence)
             {
-                wait.sequence = current + 1;
+                wait.sequence = seat.sequence_at(display, now.value()) + 1;
             }
-            wait.timestamp_ns = seat.deadline_of(display, wait.sequence);
+            const auto deadline = seat.deadline_of(display, wait.sequence);
+            if (!deadline)
+            {
+                return error(deadline.status());
+            }
+            wait.timestamp_ns = deadline.value();
             if (!store_display(space, argument, wait))
             {
                 return -OK_EFAULT;

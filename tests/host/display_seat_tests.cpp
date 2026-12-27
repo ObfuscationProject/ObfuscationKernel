@@ -32,8 +32,8 @@ constinit display::Seat constant_seat; // Kernel contract: no dynamic initialize
 class FakeScanout final : public display::ScanoutDevice
 {
 public:
-    FakeScanout(u32 width, u32 height, u32 pitch)
-        : mode_{width, height, pitch, 0, false}
+    FakeScanout(u32 width, u32 height, u32 pitch, u32 refresh_mhz = 0)
+        : mode_{width, height, pitch, refresh_mhz, false}
         , pixels_(pitch / 4 * height)
     {
     }
@@ -247,6 +247,27 @@ void buffers(display::Seat& seat)
     CHECK(seat.retire(12, release) && released == display::max_buffers - 1 && seat.buffer_count() == 1);
 }
 
+void vblank_limits()
+{
+    const auto check = [](u32 rate, u64 last, u64 timestamp)
+    {
+        display::Seat seat;
+        FakeScanout scanout(1, 1, 4, rate);
+        CHECK(seat.add_scanout(scanout, "limits"));
+        CHECK(seat.sequence_at(0, ~u64{0}) == last);
+        const auto deadline = seat.deadline_of(0, last);
+        CHECK(deadline && deadline.value() == timestamp);
+        CHECK(seat.sequence_at(0, timestamp - 1) == last - 1 && seat.sequence_at(0, timestamp) == last);
+        for (const u64 sequence : {last + 1, u64{1} << 63, ~u64{0}})
+        {
+            CHECK(seat.deadline_of(0, sequence).status().code() == StatusCode::overflow);
+        }
+    };
+    check(60000, 1'106'804'644'422, 18'446'744'073'700'000'000ull);
+    check(59940, 1'105'697'839'778, 18'446'744'073'707'040'374ull);
+    check(~u32{0}, 79'228'162'495'817'593, 18'446'744'073'709'551'495ull);
+}
+
 void present_and_vblank(display::Seat& seat, FakeScanout& scanout)
 {
     const auto& buffer = *seat.owned_buffer(10, 0, 1).value();
@@ -260,16 +281,18 @@ void present_and_vblank(display::Seat& seat, FakeScanout& scanout)
     CHECK(seat.acquire(10, alive_set({10})));
     CHECK(seat.present(10, 0, 1, 4, now, page_of).status().code() == StatusCode::invalid_argument);
     CHECK(seat.present(10, 0, 2, 0, now, page_of).status().code() == StatusCode::invalid_argument);
+    CHECK(seat.present(10, 0, 1, 0, ~u64{0}, page_of).status().code() == StatusCode::overflow);
+    CHECK(!scanout.activations && !scanout.flushes && !seat.presents(0));
     auto presented = seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of);
     CHECK(presented && scanout.activations == 1 && scanout.flushes == 1 && seat.active(0));
     CHECK(scanout.pixel(0, 0) == 0x00112233u && scanout.pixel(23, 10) == 0x00445566u);
     CHECK(scanout.pixel(24, 10) == 0x00778899u && scanout.pixel(99, 39) == 0x00abcdefu);
     CHECK((scanout.last_flush == std::array<u32, 4>{0, 0, 100, 40}));
-    // 60 Hz: sequence N starts at N * 16666666 ns; the flip latches on the next.
-    const auto period = seat.period_ns(0);
-    CHECK(period == 16'666'666u && seat.sequence_at(0, now) == now / period);
-    CHECK(presented.value().sequence == now / period + 1);
-    CHECK(presented.value().deadline_ns == presented.value().sequence * period);
+    // At 60 Hz the 60th boundary is exactly one second.
+    CHECK(seat.sequence_at(0, now - 1) == 59 && seat.sequence_at(0, now) == 60);
+    CHECK(presented.value().sequence == 61 && presented.value().deadline_ns == 1'016'666'667);
+    CHECK(!seat.display_readable(10, 0, 1'016'666'666));
+    CHECK(seat.next_display_deadline(0) == 1'016'666'667);
     CHECK(seat.present(10, 0, 1, 0, now, page_of) && scanout.activations == 1 && seat.presents(0) == 2);
 
     std::array<ok_display_event, 4> events{};
@@ -695,6 +718,7 @@ int main()
     FakeInput input;
     devices_and_lease(seat, scanout, input);
     buffers(seat);
+    vblank_limits();
     present_and_vblank(seat, scanout);
     input_queues(seat, input);
     readiness_and_revocation(seat, scanout, input);
