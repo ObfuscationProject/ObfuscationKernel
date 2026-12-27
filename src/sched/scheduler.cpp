@@ -1959,6 +1959,10 @@ Status SchedulerState::block_process(ProcessId pid)
     {
         auto& slot = task_slot(*process);
         TaskHold hold{slot};
+        if (group_cpus(pid, 0) & ~(1u << smp::current_cpu()))
+        {
+            return Status::busy("process is still selected on another CPU");
+        }
         for (auto& thread : process->live_threads())
         {
             thread.state = ProcessState::blocked;
@@ -1966,12 +1970,9 @@ Status SchedulerState::block_process(ProcessId pid)
             forget_queued_locked(slot, thread);
         }
     }
-    for (usize i = 0; i < cpu_slots_.size(); ++i)
+    if (own_slot(pid))
     {
-        if (cpu_slots_[i].pid == pid)
-        {
-            vacate_cpu_slot(i);
-        }
+        put_prev(smp::current_cpu());
     }
     return Status::success();
 }

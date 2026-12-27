@@ -447,8 +447,13 @@ void test_mark_on_cpu()
     // A blocked thread cannot be marked.
     CHECK(f.scheduler.block_process(rival));
     CHECK(f.scheduler.mark_on_cpu(rival, rival, 1).code() == StatusCode::invalid_argument);
-    // Blocking the owner vacates its CPU slot and record.
-    CHECK(f.scheduler.block_process(owner) && thread.on_cpu == no_cpu && f.scheduler.current_pid(2) == 0);
+    // Only the owner CPU may give up its binding.
+    CHECK(f.scheduler.block_process(owner).code() == StatusCode::busy);
+    CHECK(thread.on_cpu == 2 && f.scheduler.current_pid(2) == owner && thread.state == ProcessState::running);
+    CHECK(f.scheduler.clear_on_cpu(owner, owner, 2));
+    CHECK(f.scheduler.mark_on_cpu(owner, owner, 0));
+    CHECK(f.scheduler.block_process(owner) && thread.on_cpu == no_cpu && f.scheduler.current_pid(0) == 0);
+    CHECK(thread.state == ProcessState::blocked);
     f.check_consistent();
 }
 

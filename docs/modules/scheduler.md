@@ -137,7 +137,9 @@ valid memory for the scheduler's lifetime; what it names is checked by id.
   pin on the process slot that vacating it drops. Exit vacates only the
   calling CPU's binding. Before changing lineage it checks the group's
   placement mirrors and freezes dispatch under the task lock. A remote
-  selection makes administrative exit or exec return busy. Reap and
+  selection makes administrative exit, exec or `block_process` return
+  busy. Blocking checks placement before changing any thread and vacates
+  only the caller's slot. Reap and
   automatic detachment require all mirrors to read `no_cpu`.
   The POSIX service reads
   its caller from there (or from an explicit per-CPU binding,
