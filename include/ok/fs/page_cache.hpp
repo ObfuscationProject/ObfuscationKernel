@@ -93,12 +93,15 @@ void set_storage_page_memory(memory::MemoryManager* memory);
 // Periodic work of the storage provider (the durable ext4 root commits an
 // idle batch by age and writes dirty pages home). One hook; the kernel main
 // loop calls run_storage_housekeeping() with the monotonic time and the hook
-// runs at most once per interval. A failing hook is reported once (returned)
+// starts at most once per interval. Pending checkpoints poll on each pass.
+// A failing hook is reported once (returned)
 // and dropped: the provider has quarantined itself and its next caller sees
 // the error too. Registration and calls are serialized by the main loop.
 using StorageHousekeeping = Status (*)(void* context, u64 now_ns);
 inline constexpr u64 storage_housekeeping_interval_ns = 1'000'000'000u;
 void set_storage_housekeeping(StorageHousekeeping hook, void* context);
 [[nodiscard]] Status run_storage_housekeeping(u64 now_ns);
+// Committed shutdown only. Stop age checks and finish the current checkpoint.
+[[nodiscard]] Status stop_storage_housekeeping();
 
 } // namespace ok::fs

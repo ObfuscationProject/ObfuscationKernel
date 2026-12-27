@@ -1,0 +1,69 @@
+#pragma once
+
+#include "ok/smp/cpu.hpp"
+
+#include <array>
+#include <utility>
+
+namespace ok::fs
+{
+class Node;
+
+// The mount owns the checkpoint. A waiter only names its generation.
+// Draining is for exit, shutdown and callers which cannot park.
+struct SyncTicket
+{
+    void* mount{};
+    u64 serial{};
+    Status (*advance)(void*, u64, SyncTicket*){};
+    bool (*yield)(u64){};
+    u64 started{};
+    bool waiting{};
+
+    Status poll(bool drain = false)
+    {
+        waiting = false;
+        auto status = advance(mount, serial, drain ? nullptr : this);
+        if (status.code() != StatusCode::would_block)
+        {
+            mount = nullptr;
+        }
+        return status;
+    }
+};
+
+// Opt in only for this exact node sync, or the periodic hook (null node).
+// The binding ends on return from the provider, before any scheduler wait.
+class SyncScope final : private NonCopyable
+{
+public:
+    SyncScope(const Node* node, SyncTicket& ticket)
+        : node_(node)
+        , ticket_(ticket)
+        , previous_(std::exchange(current_[smp::current_cpu()], this))
+    {
+    }
+
+    ~SyncScope()
+    {
+        current_[smp::current_cpu()] = previous_;
+    }
+
+    static SyncTicket* take(const Node* node)
+    {
+        auto* scope = current_[smp::current_cpu()];
+        if (!scope || scope->node_ != node || std::exchange(scope->used_, true))
+        {
+            return nullptr;
+        }
+        return &scope->ticket_;
+    }
+
+private:
+    const Node* node_;
+    SyncTicket& ticket_;
+    SyncScope* previous_;
+    bool used_{};
+    inline static constinit std::array<SyncScope*, smp::max_cpus> current_{};
+};
+} // namespace ok::fs

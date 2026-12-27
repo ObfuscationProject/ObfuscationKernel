@@ -541,7 +541,10 @@ void posix_timers(Kernel& kernel)
     peer.native_signal_mask.set(41);
     service(kernel, 13082 * ms);
     expect(native::private_signal_queue(peer)->timer_queued(41, 9));
-    peer.state = sched::ProcessState::exited;
+    // Retirement of the slot decides liveness independently of dispatch state.
+    auto& timer = *native::find_posix(native::find_timers(g.pid), 9);
+    peer.slot_state = sched::ThreadSlotState::exited;
+    expect(native::target_gone(kernel, g.pid, timer) && !native::record_queued(kernel, g.pid, timer));
     const auto before_exit = native::private_timer_counters();
     service(kernel, 13083 * ms);
     service(kernel, 13200 * ms);
@@ -549,7 +552,7 @@ void posix_timers(Kernel& kernel)
         native::private_timer_counters().dequeued == before_exit.dequeued
         && native::private_timer_counters().signalled == before_exit.signalled
     );
-    peer.state = sched::ProcessState::runnable;
+    peer.slot_state = sched::ThreadSlotState::live;
     // A target that dequeued its record before exiting: the dequeue rearmed the
     // timer, and timer_getoverrun reports what that record carried.
     itimerspec(spec, 10 * ms, 1 * ms);
@@ -648,6 +651,24 @@ void realtime_timers(Kernel& kernel)
     retire(kernel, g);
 }
 
+void departed_target(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    mock::now = 29000 * ms;
+    sigevent(0, 9, 4, static_cast<u32>(g.peer));
+    expect(call(kernel, g, g.pid, Op::timer_create, {1, event, id_out}) == 0);
+    itimerspec(spec, 0, ms);
+    expect(call(kernel, g, g.pid, Op::timer_settime, {0, 0, spec, 0}) == 0);
+    auto& target = thread(kernel, g.pid, g.peer);
+    CHECK(native::retire_native_thread(target));
+    target.native_active = false;
+    CHECK(kernel.scheduler().exit_thread(g.pid, g.peer));
+    service(kernel, 29001 * ms);
+    expect(!kernel.scheduler().exit_pending(g.pid));
+    expect(native::find_posix(native::find_timers(g.pid), 0)->stalled);
+    retire(kernel, g);
+}
+
 void lifecycle(Kernel& kernel)
 {
     const auto g = create(kernel);
@@ -699,6 +720,7 @@ int main()
     itimer_real(kernel);
     posix_timers(kernel);
     realtime_timers(kernel);
+    departed_target(kernel);
     lifecycle(kernel);
     const auto counters = native::private_timer_counters();
     expect(counters.armed && counters.expired && counters.signalled && counters.dequeued && counters.retried);

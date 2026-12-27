@@ -59,6 +59,10 @@ roadmap tests and future loadable driver work. It includes:
   bounded kernel-thread records;
 - native operation interfaces for block, network, input, and display devices.
 
+The optional [block submission companion](ext4-storage.md#driver-and-sdk-boundary)
+adds write batches, flush submission and completion polling for durable ext4.
+The synchronous device virtual interface is unchanged.
+
 Linux driver adaptation is owned by ObfuscationOS under `compat/linux`. The
 existing PCI shim and its tests live there as a behavior model, consuming the
 exported native Kernel SDK. The native fake PCI driver is a test fixture under

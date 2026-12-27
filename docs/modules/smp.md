@@ -370,12 +370,12 @@ row runs the personality's ordinary dispatcher. State a free call reaches has
 its own lock ([locking](locking.md)); among them:
 
 - **Description position lock.** Each open description has an
-  `ofd_position` lock, held across every offset-dependent read, write, seek
+  `ofd_position` lock, held across each offset-dependent read or write slice, seek
   and directory read together with its provider call, and around
   `F_SETFL` for append changes. All status flag readers and writers use
   the atomic word in `DescriptionFlags`. File reads and writes, including
-  vectored calls, hold the position lock across 4 KiB chunks and the
-  copies between them. Each read
+  vectored calls, drop the lock between slices. A sleeping owner keeps
+  the position across slices even on migration. Each read
   advances the offset only after copying out the entire chunk. The
   transfer uses the original pin even if another thread replaces the fd.
   No path holds two position locks.
@@ -386,7 +386,13 @@ its own lock ([locking](locking.md)); among them:
   after a later copy fault. A fault before any progress returns `EFAULT`.
   Later faults return the completed byte count. Vector preflight can
   reject an inaccessible range before any transfer. Readers may see
-  intermediate data. The gate does not cover truncation or mapped stores.
+  intermediate data. File syscalls for `truncate`, `ftruncate` and
+  `O_TRUNC` opens on existing targets queue for the same writer claim.
+  An open waiting for that claim keeps its reserved slot and unpublished
+  description. During an exec drain, a missing `O_CREAT | O_TRUNC` target
+  is looked up again after admission, before creation. Path truncation retains
+  the resolved node, and descriptor truncation retains its original
+  description. Mapped stores remain outside this ordering.
 - **Provider gates.** One operation at a time per filesystem, across CPUs
   (ext4, journalled ext4, simplefs, FAT; rank `fs_provider`). The owning CPU
   re-entering gets `busy`; another CPU waits, marked `SPINNING` and serving

@@ -3,6 +3,7 @@
 #include "ok/arch/terminal_power.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/core/shutdown_storage.hpp"
+#include "ok/fs/page_cache.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/uapi/syscall.h"
 #include "ok/user/native_power_profile.hpp"
@@ -68,7 +69,12 @@ public:
         {
             return Status::denied("shutdown is outside the desktop outer boundary");
         }
-        return native::shutdown_outer_boundary(*kernel);
+        if (auto status = native::shutdown_outer_boundary(*kernel); !status)
+        {
+            return status;
+        }
+        // Only the committed outer loop can drain before storage revalidation.
+        return fs::stop_storage_housekeeping();
     }
 
     Status close_admission()

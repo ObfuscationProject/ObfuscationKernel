@@ -129,7 +129,7 @@ its review). The module ABI is not bumped.
   call stays pending (the parent exits at its next pick). Before the
   publication, a Linux parent whose calling thread has an unblocked pending
   signal with a terminating default (a `kill(-pgrp, SIGTERM)` queued while
-  it ran user code) is condemned (`private_fork_condemn`: `deferred_fatal`
+  it ran user code) is condemned (`private_condemn_pending`: `deferred_fatal`
   and the pending exit, as generation's fatal shortcut), so the child is
   undone (Linux `copy_process` refuses a fork with a signal pending). A
   thread can no longer join a group with a pending exit or a transition

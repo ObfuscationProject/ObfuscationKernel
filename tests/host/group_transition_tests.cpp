@@ -976,9 +976,9 @@ void sigcont_with_probe()
         Fixture f;
         const auto pid = f.process();
         f.run(0, pid, pid);
-        f.park(0, ThreadWaitReason::pipe_read, 7);
+        const auto ticket = f.park(0, ThreadWaitReason::pipe_read, 7);
         CHECK(f.scheduler.stop_process(pid, 19));
-        CHECK(f.scheduler.probe_parked(*f.scheduler.find(pid), f.thread(pid)));
+        CHECK(f.scheduler.probe_wait(ticket));
         CHECK(f.thread(pid).probe && f.entries(pid, pid) == 0);
         CHECK(!f.scheduler.pick(1));
         CHECK(f.scheduler.audit_queues() == 0); // A stopped group is not an orphan.
@@ -1006,10 +1006,7 @@ void sigcont_with_probe()
                 while (!go.load(std::memory_order_acquire))
                 {
                 }
-                probed.store(
-                    f.scheduler.probe_parked(*f.scheduler.find(pid), f.thread(pid)),
-                    std::memory_order_relaxed
-                );
+                probed.store(f.scheduler.probe_wait(ticket), std::memory_order_relaxed);
                 // Probed while stopped: no entry until the continue.
                 const auto pinned = f.scheduler.pin(pid);
                 unqueued.store(

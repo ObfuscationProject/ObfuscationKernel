@@ -226,6 +226,25 @@ public:
         return offset;
     }
 
+    // Providers that can accept a prefix report it and the resolved start.
+    virtual Result<usize> write_some(usize& offset, std::span<const std::byte> data, bool at_end)
+    {
+        if (at_end)
+        {
+            auto start = append(data);
+            if (!start)
+            {
+                return start.status();
+            }
+            offset = start.value();
+        }
+        else if (auto status = write(offset, data); !status)
+        {
+            return status;
+        }
+        return data.size();
+    }
+
     virtual Status truncate(usize)
     {
         return Status::unsupported("truncate unavailable");

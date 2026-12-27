@@ -5,6 +5,7 @@
 #include "ok/fs/ext4/layout.hpp"
 #include "ok/fs/mode_policy.hpp"
 #include "ok/smp/lock.hpp"
+#include "split_sync.hpp"
 
 namespace ok::fs
 {
@@ -89,9 +90,22 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
     // busy; a waiter spins SPINNING and serves its interrupts, since the
     // holder may wait for a device line routed to it. The identity checks
     // run once this CPU holds the gate.
-    if (!gate_.enter())
+    for (;;)
     {
-        return Status::busy("ext4 backend operation is active");
+        if (!gate_.enter())
+        {
+            return Status::busy("ext4 backend operation is active");
+        }
+        if (checkpoint_.phase == Phase::idle)
+        {
+            break;
+        }
+        // An operation already in progress cannot restart its path walk.
+        // Help the older batch to completion before touching its buffers.
+        if (auto status = finish_checkpoint(nullptr); !status)
+        {
+            return status;
+        }
     }
     Status refused{};
     {
@@ -131,6 +145,37 @@ Status Ext4FileSystem::begin_operation(const Ext4Node* node, bool mounting)
     }
     undo_begin();
     return {};
+}
+
+Status Ext4FileSystem::resume_checkpoint(u64 serial, SyncTicket* ticket)
+{
+    if (ticket)
+    {
+        if (!gate_.try_enter())
+        {
+            return Status::would_block("ext4 checkpoint in progress");
+        }
+    }
+    else if (auto status = gate_.enter(); !status)
+    {
+        return status;
+    }
+    if (checkpoint_.serial != serial || checkpoint_.phase == Phase::idle)
+    {
+        // A helper finished this generation. Even this short gate hold
+        // can owe a last release its detached-inode drain.
+        const bool failed = failed_;
+        const auto finished = finish_operation();
+        return failed ? Status::io_error("ext4 checkpoint failed") : finished;
+    }
+    return finish_checkpoint(ticket);
+}
+
+Status Ext4FileSystem::finish_checkpoint(SyncTicket* ticket)
+{
+    auto status = advance_checkpoint(ticket);
+    const auto finished = finish_operation(status.ok());
+    return status ? finished : status;
 }
 
 Status Ext4FileSystem::drain_detached()
@@ -186,10 +231,24 @@ Status Ext4FileSystem::drain_detached()
 
 Status Ext4FileSystem::finish_operation(bool succeeded)
 {
-    // Run by the owning CPU; the gate opens with the identity lock held.
-    const auto open_gate = [this] { gate_.leave(); };
-    // A failed durable action leaves no trace: the blocks it staged are
-    // restored to their state before it inside the running batch. Cleanup
+    // Publish under both locks so diagnostics never wait for the provider.
+    const auto open_gate = [this]
+    {
+        published_report_ = report_;
+        published_report_.next_sequence = journal_.sequence;
+        published_report_.write_back = cache_memory_ != nullptr;
+        published_report_.staged_blocks = static_cast<u32>(transaction_count_);
+        published_report_.cached_pages = static_cast<u32>(cache_account_.used());
+        gate_.leave();
+    };
+    if (checkpoint_.phase != Phase::idle)
+    {
+        // Undo state and detached nodes still belong to this checkpoint.
+        smp::ScopedSpinLock guard(identity_lock_);
+        open_gate();
+        return {};
+    }
+    // Undo restores staged metadata since the last checkpoint. Cleanup
     // and the batch policy then run for the operation's successful part.
     if (durable() && !succeeded)
     {
@@ -332,6 +391,42 @@ Result<usize> Ext4Node::append(std::span<const std::byte> input)
             return offset;
         }
     );
+}
+
+Result<usize> Ext4Node::write_some(usize& offset, std::span<const std::byte> input, bool at_end)
+{
+    if (!fs_)
+    {
+        return Status::not_found("ext4 node has no owner");
+    }
+    if (auto status = fs_->begin_operation(this); !status)
+    {
+        return status;
+    }
+    usize accepted{};
+    const auto action = [&]() -> Status
+    {
+        if (at_end)
+        {
+            auto current = query_metadata_active();
+            if (!current)
+            {
+                return current.status();
+            }
+            offset = current.value().size;
+        }
+        return write_active(offset, input, &accepted);
+    }();
+    // A failed final commit takes precedence over a short write.
+    if (auto finished = fs_->finish_operation(action.ok()); !finished)
+    {
+        return finished;
+    }
+    if (!action && !accepted)
+    {
+        return action;
+    }
+    return action ? input.size() : accepted;
 }
 
 Status Ext4Node::truncate(usize size)
@@ -612,6 +707,11 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
     {
         return Status::busy("ext4 already mounted");
     }
+    if (options.submission && &options.submission->device() != &device)
+    {
+        return Status::invalid_argument("ext4 submission belongs to another device");
+    }
+    submission_ = options.submission;
     timestamps_ = options.timestamps;
     const auto geometry = device.geometry();
     if (geometry.block_size != 512 || geometry.block_count < 8)
@@ -921,7 +1021,7 @@ Result<MountedRootReference> Ext4FileSystem::retain_root()
     }
     {
         smp::ScopedSpinLock guard(identity_lock_);
-        if (!mounted_ || frozen_)
+        if (!mounted_ || published_report_.frozen)
         {
             return Status::not_initialized("ext4 root is not mounted or is sealed");
         }
@@ -958,7 +1058,6 @@ Status Ext4FileSystem::freeze_clean()
                 return status;
             }
             writable_ = false;
-            frozen_ = true;
             report_.frozen = true;
             return Status::success();
         }
@@ -968,12 +1067,7 @@ Status Ext4FileSystem::freeze_clean()
 Ext4DurableReport Ext4FileSystem::durable_report() const
 {
     smp::ScopedSpinLock guard(identity_lock_);
-    auto report = report_;
-    report.next_sequence = journal_.sequence;
-    report.write_back = cache_memory_ != nullptr;
-    report.staged_blocks = static_cast<u32>(transaction_count_);
-    report.cached_pages = static_cast<u32>(cache_account_.used());
-    return report;
+    return published_report_;
 }
 
 Status Ext4FileSystem::commit_due(u64 now_ns)
@@ -1002,7 +1096,7 @@ Status Ext4FileSystem::commit_due(u64 now_ns)
             {
                 return Status::success();
             }
-            return data_flush();
+            return transaction_count_ ? journal_commit(SyncScope::take(nullptr)) : data_flush();
         }
     );
 }
@@ -1342,7 +1436,7 @@ void Ext4FileSystem::restore_dirty_marker(std::array<std::byte, 1024>& super)
     static_cast<void>(device_->flush());
 }
 
-Status Ext4FileSystem::sync_active()
+Status Ext4FileSystem::sync_active(SyncTicket* ticket)
 {
     if (auto status = drain_detached(); !status)
     {
@@ -1360,7 +1454,7 @@ Status Ext4FileSystem::sync_active()
     // is clean for offline checkers until the next transaction.
     if (durable())
     {
-        return writable_ ? journal_quiesce() : Status::success();
+        return writable_ ? journal_quiesce(ticket) : Status::success();
     }
     if (auto status = io_status(device_->flush()); !status.ok())
     {
@@ -3119,7 +3213,7 @@ Result<FileBuffer> Ext4Node::read_active(usize offset, usize count) const
     return out;
 }
 
-Status Ext4Node::write_active(usize offset, std::span<const std::byte> input)
+Status Ext4Node::write_active(usize offset, std::span<const std::byte> input, usize* accepted)
 {
     if (!fs_ || !ino_)
     {
@@ -3171,6 +3265,23 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input)
         return status;
     }
     Ext4FileSystem::NamespaceMutation mutation(*fs_, fs_->maintained());
+
+    // A lost batch cannot undo data already visible through the old inode.
+    struct Prefix
+    {
+        Ext4FileSystem& fs;
+        usize* accepted;
+        usize committed{};
+
+        ~Prefix()
+        {
+            if (accepted && fs.durable() && (fs.failed_ || fs.undo_overflow_))
+            {
+                *accepted = committed;
+            }
+        }
+    } prefix{*fs_, accepted};
+
     if (fs_->write_back())
     {
         // Write-back: blocks are allocated in the batch, bytes land in dirty
@@ -3182,7 +3293,7 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input)
                 return status;
             }
         }
-        if (auto status = fs_->cache_write(*this, ino_, node, offset, input); !status.ok())
+        if (auto status = fs_->cache_write(*this, ino_, node, offset, input, accepted); !status.ok())
         {
             return status;
         }
@@ -3244,6 +3355,11 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input)
             {
                 return status;
             }
+            // Either reservation can commit the preceding blocks.
+            if (!fs_->transaction_count_)
+            {
+                prefix.committed = done;
+            }
             auto allocation = fs_->allocate(false);
             if (!allocation)
             {
@@ -3288,18 +3404,49 @@ Status Ext4Node::write_active(usize offset, std::span<const std::byte> input)
         {
             buffer[within + i] = input[done + i];
         }
-        if (auto status = fs_->write_data_block(physical, buffer); !status.ok())
+        const auto old_size = file_size(node.data());
+        const auto end = position + length;
+        if (end > old_size)
+        {
+            w32(node.data() + 4, static_cast<u32>(end));
+        }
+        // Stage reversible metadata before an in-place overwrite. Legacy
+        // publishes the inode directly, so its data must still go first.
+        if (fs_->durable())
+        {
+            if (auto status = fs_->save_inode(ino_, node); !status)
+            {
+                return status;
+            }
+        }
+        if (auto status = fs_->write_data_block(physical, buffer); !status)
         {
             return status;
+        }
+        if (accepted && fs_->durable() && prefix.committed == done && mapped.value() && position < old_size)
+        {
+            prefix.committed += end > old_size ? old_size - position : length;
+        }
+        if (!fs_->durable())
+        {
+            if (auto status = fs_->save_inode(ino_, node); !status)
+            {
+                // Only an existing mapping inside the old EOF survived.
+                if (accepted && mapped.value() && position < old_size)
+                {
+                    *accepted = done + (end > old_size ? old_size - position : length);
+                }
+                return status;
+            }
         }
         done += length;
-        if (offset + done > file_size(node.data()))
+        if (accepted)
         {
-            w32(node.data() + 4, static_cast<u32>(offset + done));
-        }
-        if (auto status = fs_->save_inode(ino_, node); !status.ok())
-        {
-            return status;
+            if (fs_->durable())
+            {
+                fs_->undo_checkpoint();
+            }
+            *accepted = done;
         }
     }
     mutation.committed = true;
@@ -3357,7 +3504,7 @@ Status Ext4Node::sync()
     {
         return Status::not_found("ext4 node has no owner");
     }
-    return fs_->operation(this, [&] { return fs_->sync_active(); });
+    return fs_->operation(this, [&] { return fs_->sync_active(SyncScope::take(this)); });
 }
 
 Status Ext4Node::sync_persistent()
@@ -3375,7 +3522,7 @@ Status Ext4Node::sync_persistent()
     // The durable sync_active is journal_quiesce: ordered data written back,
     // the open batch committed, the log checkpointed and emptied,
     // needs_recovery cleared and a final device FLUSH, all of it checked.
-    return fs_->operation(this, [&] { return fs_->sync_active(); });
+    return fs_->operation(this, [&] { return fs_->sync_active(SyncScope::take(this)); });
 }
 
 Status Ext4Node::retain_locked()
@@ -3442,6 +3589,12 @@ Status Ext4Node::release()
         {
             return {};
         }
+    }
+    if (fs_->checkpoint_.phase != Ext4FileSystem::Phase::idle)
+    {
+        // The checkpoint finisher will drain this orphan.
+        fs_->gate_.leave();
+        return {};
     }
     // The gate was free: this inline cleanup is an operation of its own.
     fs_->undo_begin();

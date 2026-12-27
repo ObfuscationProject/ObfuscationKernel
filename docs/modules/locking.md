@@ -55,8 +55,8 @@ has them all.
 | 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
 | 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | 1 | Mount table and mount crossing; exclusive only for mount and detach |
-| 16 | `ofd_position` | B | per description | Offset and append mode across one offset-dependent I/O with its provider call |
-| 17 | `posix::file_write_rank` | B (gate) | 127 | All chunks of a file write across open descriptions |
+| 16 | `ofd_position` | B | per description | Offset and append mode during one file slice or seek |
+| 17 | `posix::file_write_rank` | B (gate) | 127 | Chunks within a file write slice across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
 | 20 | `block_request` | B | per block device | One in-flight virtio-blk or virtio-rng request (OS drivers) |
 | 21 | `shm_gate` | B (gate) | 1 | Named mapping owners, mapping publication, fork, teardown and truncate invalidation |
@@ -74,6 +74,7 @@ has them all.
 | 44 | `module_maps` | A | 1 | Driver-backed user mappings: the areas of module file mappings, their generations and zap counts (`module-files.md` row 15); inside it a file reference (`module_files`) and the backend's translation writers (`arch_spaces`, `page_pool`) |
 | 45 | `module_files` | A, leaf | 1 | Native modules' character regions, device nodes and module files: slots, generations, reference counts (`module-files.md`) |
 | 46 | `task_table` | A | 1 | Slot allocation and release, id counters, lineage (parent, children, process group, session, controlling terminal), group enumeration, snapshots, the audit |
+| 47 | `file_io::lock` | A | 1 | Sleeping position and writer owners, wait registration and removal |
 | 48 | `device` | A | per driver | Driver rings (OS); the lowest rank a bottom half takes |
 | 49 | `module_rcu` | A | 1 | Native modules' RCU grace-period state and callback lists (`module-services.md`) |
 | 50 | `wait_hash` | A | 64 buckets | Wait channel entries and free lists; the per-channel wake-sequence counters (EPOLLET, `desktop-abi.md`) are lock-free atomics `wake_waiters` bumps before it takes a bucket |
@@ -147,7 +148,10 @@ ticket and chooses the current placement under the same task lock. It queues
 a parked waiter or leaves the probe for the armed owner's `put_prev` and
 kicks a remote owner after unlocking.
 
-**Signal interruption.** Under the waiter's `task` lock, `signal_wait`
+**Signal interruption.** Generation uses signal state and a wait snapshot
+to probe a ticket. Parent notification can hold `task_table` here, so
+provider readiness checks such as UDP receive run outside generation.
+Under the waiter's `task` lock, `signal_wait`
 checks the ticket and either wins, observes a completed matching ticket,
 or rejects a stale ticket. A competing completion keeps its wake source
 and queues the thread only once. A signal path that already published
@@ -157,7 +161,10 @@ signal frame publication stay outside the task lock.
 
 **File locks.** A record grant checks the pinned description under `files`
 and holds it through the `ofd_table` update. The runtime keeps the pin
-across waits. Whole-file locks use the pinned description directly.
+across waits. When a relative lock parks on a range, free and locked
+admission use the same task-locked wait snapshot. A competing wake
+can complete the ticket while the owner prepares to park.
+Whole-file locks use the pinned description directly.
 Status flags use one atomic word, so a pipe caller takes no position
 lock into wait registration.
 
@@ -179,7 +186,21 @@ No shared file spin lock spans a translation update or wait.
 The file table reserves mount capacity under `shared_files`
 before the allocator stages new frames outside that lock.
 
-**File writes.** The descriptor lookup releases `files` and `ofd_table`
+**File writes.** A runtime transfer first claims the description position
+for sequential access and the inode or memfd for writing. A seek or
+a record lock relative to SEEK_CUR also claims the position. Record
+locks release that claim after sampling the base, before waiting on a
+range. Truncation claims the writer. The rank 47 lock protects a FIFO of
+owners and contenders. Each request acquires both claims together when
+no older request conflicts. A departing request wakes its successors.
+The lock drops before provider calls. Only the request record holds
+claims between slices.
+
+Fork checks reference capacity and retains its descriptor snapshot under
+one hold of `files` then `ofd_table`. A failed fork drops the snapshot
+outside those locks. Unpublished open reservations stay with the parent.
+
+The descriptor lookup releases `files` and `ofd_table`
 before taking any serving lock. Ordinary writes take `ofd_position` and
 then one writer gate. Linux positioned writes hold `ofd_position` only
 to sample `O_APPEND`, releasing it before taking the writer gate. Native
@@ -188,7 +209,7 @@ position lock inside that gate.
 
 The retained node address or memfd slot selects the gate. Independent
 opens of one node share it. A collision makes unrelated writes wait.
-The gate spans all chunks, including copies between provider calls.
+The gate spans the chunks of one slice, including intermediate copies.
 Each provider releases its own locks before the next user copy. Fault
 recovery can therefore take `mm` (22) and must release it before the
 next provider operation (18). A copy fault ends the request and releases
@@ -278,9 +299,15 @@ by that loop. The shutdown seal's `freeze_clean()` takes the gate under the
 BKL after every other CPU stopped. The fixed address-space slot tables
 (x86_64, aarch64, rv64) are released at shutdown retirement under
 `arch_spaces` (64) by `release_idle_tables()`, once no space is live and no
-CPU executes user code. A commit holds the gate while the CPU halts for the
-disk; `ext4-storage.md` "A commit keeps the CPU" says why that wait is no
-sleep and what would make it one.
+CPU executes user code. A pending [checkpoint](ext4-storage.md#split-checkpoints-on-a-durable-mount)
+releases the gate with the transaction frozen. An arriving operation can
+finish that generation synchronously before touching the buffers.
+
+At the end of each operation or checkpoint step the gate holder copies
+the durable report, journal sequence, staged block count and cache state
+under `identity_lock_` before releasing the gate. `durable_report()` takes
+only that leaf lock and returns the last published snapshot. A diagnostic
+can read it during a device wait without entering the gate.
 
 **Unranked.** These are outside the order and the lock-debug record:
 

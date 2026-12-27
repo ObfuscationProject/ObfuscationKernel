@@ -532,6 +532,11 @@ void init_protection(Kernel& kernel, u64 init)
     i64 result = -999;
     thread.syscall_pending = true;
     expect(native::private_signal_call(kernel, process, thread, complete, result) && !complete && result == 0);
+    const auto suspend_wait = kernel.scheduler().wait_snapshot(process, thread);
+    expect(native::private_signal_admit_blocked(kernel, process, thread, suspend_wait));
+    auto wrong = suspend_wait;
+    ++wrong.ticket.generation;
+    expect(!native::private_signal_admit_blocked(kernel, process, thread, wrong));
     expect(!native::private_signal_wait_ready(kernel, process, thread, 0));
     handle(kernel, init, 10);
     expect(linux_kill(kernel, parent, init, 10) == 0 && native::private_signal_wait_ready(kernel, process, thread, 0));
@@ -814,7 +819,11 @@ void task_locked_readers(Kernel& kernel)
             expect(!native::target_gone(kernel, pid, timer));
         }
     );
-    under_task(kernel, pid, [&] { expect(!native::private_sleep_signal_ready(kernel, process, thread)); });
+    under_task(
+        kernel,
+        pid,
+        [&] { expect(!native::private_sleep_signal_ready(kernel, process, thread, s.wait_snapshot(process, thread))); }
+    );
     auto object = native::poll_objects.create();
     CHECK(object);
     auto& wait = *native::poll_objects.resolve(object.value()).value();

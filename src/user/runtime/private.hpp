@@ -837,6 +837,9 @@ struct LockWait
 
 extern std::array<LockWait, sched::max_thread_slots> lock_waits;
 void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
+usize file_request_count();
+void cancel_file_requests(Kernel& kernel, sched::ProcessId pid);
+Status wait_for_file_requests(sched::SchedulerState& scheduler, sched::ProcessControlBlock& process, bool& complete);
 void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid);
 std::optional<i64> resume_lock(
     Kernel& kernel,
@@ -1740,7 +1743,8 @@ bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process,
 bool private_sleep_signal_ready(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 bool private_sleep_signal_complete(
     Kernel& kernel,
@@ -1883,12 +1887,19 @@ bool private_child_reap(Kernel& kernel);
 bool private_jobctl_discard_stop(Kernel& kernel, const sched::ProcessControlBlock& process, u32 signal);
 void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u32 signal);
 void private_jobctl_settle(Kernel& kernel);
+void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 void private_terminal_park_settle(Kernel& kernel);
 i64 private_signal_wait_enqueue(
     Kernel& kernel,
     sched::ProcessControlBlock& recipient,
     sched::ThreadControlBlock& target,
     sched::PendingSignalInfo info
+);
+bool private_signal_admit_blocked(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& recipient,
+    const sched::ThreadControlBlock& target,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 bool private_signal_admit_blocked(
     Kernel& kernel,
@@ -1910,7 +1921,8 @@ bool private_signal_maybe_pending(
 std::optional<bool> private_free_wait_admitted(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 // Generators use the same observation for placement and admission.
 bool private_wait_interruptible(
@@ -1930,6 +1942,7 @@ bool private_wait_signal_ready(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait,
     u64 now
 );
 // The first pending signal `thread` would take that interrupts a wait (not
@@ -2015,13 +2028,14 @@ JobSignalOutcome private_generate_signal(
     }
 }
 
+// Decide pending fatal defaults before fork publication or the next file slice.
+void private_condemn_pending(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread
+);
 // tkill/tgkill admission of a blocked target: job-control signals and stopped
 // targets reach the generation core without interrupting the wait.
-// Before fork publication: a pending fatal default `thread` can take becomes
-// the group's pending exit (spec 4.12; Linux copy_process with a signal
-// pending).
-void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
-void private_fork_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 bool private_jobctl_admit_blocked(
     Kernel& kernel,
     const sched::ProcessControlBlock& recipient,

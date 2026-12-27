@@ -7,6 +7,8 @@ journalled writer: VFS operations collect in a running JBD2 transaction
 (ordered mode) that commits in batches, and file data can be written back
 through the kernel page cache. `Ext4FileSystem::durable_report()` exposes the
 selected profile, recovery work, commits, batching and write-back counters.
+It returns the snapshot published at the last operation or checkpoint step,
+including while a later operation waits for the disk.
 
 Code: `src/fs/ext4_fs.cpp` (profile selection, I/O paths, directory walks),
 `src/fs/ext4_journal.cpp` (admission, transactions, batching and undo,
@@ -30,7 +32,7 @@ private headers `src/fs/ext4/{checksum,htree_hash,dirent}.hpp`.
 | D10 | Batched transactions: a running transaction collects operations and commits on sync/fsync, after `batch_operations` (32) mutating operations, `batch_seconds` (5) of age (D12), on journal, dirty-page or free-block pressure; a failed operation is undone inside the batch | landed |
 | D10b | Clean seal: `freeze_clean()` (commit, write back, empty journal, clear needs_recovery, refuse writes), refused while a `retain_root()` reference (owned mount) is held; the OS shutdown seal freezes its borrowed durable root in place, since the borrowed `/dev` beneath it rules out an owned-mount inventory. Proven in guests on ten profiles by `service-ctl halt` (OS `test_durable_ext4.py`) | landed |
 | D11 | Format breadth: 64-byte descriptors (`64bit`), up to 1024 groups, `uninit_bg` crc16 descriptors, EA blocks (preserved, released by refcount), `orphan_file`, `largedir`, `inline_data` (read; converted to extents on change) | landed |
-| D12 | Age driver: the kernel main loop calls the registered storage housekeeping hook (`fs::set_storage_housekeeping`) at most once a second with the monotonic time; the OS hook calls `commit_due(now_ns)`, so an idle batch commits within `batch_seconds` plus one second. A failing hook is reported once (`OK_STORAGE_HOUSEKEEPING failed=`) and dropped | landed |
+| D12 | The main loop starts an age check through `commit_due(now_ns)` at most once a second and polls a pending checkpoint on each pass. A failure during normal housekeeping is reported once (`OK_STORAGE_HOUSEKEEPING failed=`) and drops the hook. | landed |
 | D13 | Access times are not batch operations: the time a read or listing stages stays in the running transaction (`batch_finish`) without counting toward `batch_operations` or starting the batch's age; it goes home with the next commit another operation, sync, the seal or journal pressure makes. Reading alone never flushes the device: a full page cache gives up its clean pages first and commits only when it is mostly dirty | landed |
 
 OS side (`fix/mkfs-e2fsprogs`): e2fsprogs 1.47.2 host build, the journalled
@@ -136,8 +138,11 @@ entries come from the kernel allocators under their `frame` and `slab` locks
 write-back as well, and free file I/O reaches the writer without the BKL.
 The storage housekeeping driver runs in CPU 0's main loop outside the BKL
 (inside it on the `smp_unlocked=n` arm) and enters the gate through
-`commit_due()`. `freeze_clean()` runs in the shutdown seal under the BKL with
-every other CPU stopped, and takes the gate after it.
+`commit_due()`. At the committed shutdown boundary CPU 0 stops the hook
+and finishes its pending checkpoint before revalidating storage. A drain
+failure reaches the shutdown coordinator. `freeze_clean()` runs in the
+shutdown seal under the BKL with every other CPU stopped, and takes the
+gate after it.
 
 A failed write-back is an I/O error: the mount is quarantined, the call that
 triggered it (a commit at the end of an operation, sync, fsync, freeze) and
@@ -148,9 +153,10 @@ committed transaction stays consistent on disk for recovery.
 
 An operation that returns success is durable once its batch commits: on sync
 or fsync of any file (the whole batch), on `freeze_clean()`, after
-`batch_operations` mutating operations, after `batch_seconds` of age (on the
-monotonic time of the housekeeping pass, within one more second), or on
-pressure. Without a housekeeping driver only size, pressure and sync commit. A crash loses at most
+`batch_operations` mutating operations, on age or on pressure. The age
+check starts a commit once the batch reaches `batch_seconds` on the
+housekeeping clock. Without a housekeeping driver only size, pressure
+and sync commit. A crash loses at most
 the uncommitted batch, and recovery always lands on an operation boundary that
 ended a batch. `batch_operations = 1` restores one transaction per operation.
 
@@ -267,7 +273,7 @@ Kept separate; none of them is physical power loss on hardware.
 ## Known limits
 
 - The age of a batch counts from the housekeeping pass before its first
-  operation, so it can commit up to one second early; it never commits late
-  by more than one housekeeping interval while the main loop runs.
+  operation, so a commit can start up to one second early. Completion
+  also depends on device latency and subsequent polling.
 - Allocation is first fit; no reservation or locality goal.
 - 31-byte VFS names and the 128-entry node cache are VFS limits, not ext4's.

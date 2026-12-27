@@ -1437,12 +1437,28 @@ void detached_ticket_lifetime()
         CHECK(scheduler.expire_deadlines(42, due) == 0 && holds() == before + 2);
         CHECK(!scheduler.complete_wait(wait.value(), WaitCompletion::ready));
         CHECK(!scheduler.probe_wait(wait.value()));
+        CHECK(!scheduler.move_pending_wait(wait.value(), [] { CHECK(false); }));
+        CHECK(!scheduler.arm_wait_deadline(wait.value(), 43, DeadlineAction::probe));
+        CHECK(!scheduler.wait_snapshot(slot.pcb, slot.pcb.leader()).live());
         {
             const TaskGuard guard{slot};
             slot.pid.store(pid);
             slot.lifecycle.store(static_cast<u32>(ProcessLifecycle::live));
         }
         CHECK(scheduler.wait_pending(wait.value()));
+        auto& thread = slot.pcb.leader();
+        {
+            const TaskGuard guard{slot};
+            thread.slot_state = ThreadSlotState::exited;
+        }
+        CHECK(!scheduler.wait_pending(wait.value()));
+        CHECK(!scheduler.probe_wait(wait.value()));
+        CHECK(!scheduler.move_pending_wait(wait.value(), [] { CHECK(false); }));
+        CHECK(!scheduler.arm_wait_deadline(wait.value(), 43, DeadlineAction::probe));
+        {
+            const TaskGuard guard{slot};
+            thread.slot_state = ThreadSlotState::live;
+        }
         scheduler.cancel_current_wait(wait.value());
     }
     scheduler.put_prev(0);

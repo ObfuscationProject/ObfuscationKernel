@@ -172,6 +172,55 @@ another. A steal takes the entry the victim would run next and carries its lag
 over. Without an accounting clock (the hosted models) the order is plain FIFO.
 There is no weight or priority: `priority` still orders kernel records only.
 
+### File syscall continuations
+
+A regular file transfer checks elapsed monotonic time after each full
+4 KiB chunk when more is requested. After about 2 ms it yields for
+runnable work eligible here, a due deadline or service of a started
+interrupt controller. This gives even a lone caller a service boundary.
+The queue check consumes no entry or probe. One chunk can take longer.
+The normal end of the step requeues the caller. A new pick continues its
+saved cursor before another trap decode or return to user mode.
+
+Each thread slot has one request with its original counted description,
+arguments, vector descriptors, byte and vector progress, append decision
+and any wait ticket. Buffer contents are copied a chunk at a time. A
+sibling's close or dup2 cannot redirect the transfer. Conflicting writers
+and users of the shared position queue in arrival order. Each waits on
+the last older conflict and rechecks both claims on wake. Cancellation
+removes the request and wakes its successors. The claims survive the
+slice. The step unwinds the provider, user copy, descriptor binding and
+all CPU locks before another pick.
+
+Ownership, checkpoint and exec waits publish their deferred signal
+class under the task lock at arm time. Both process and directed signals
+can queue. Caught signals wait for syscall completion without a restart.
+Deferred waiters cannot take a terminating default immediately. If they
+are the only unmasked recipients in a running group, generation requests
+group exit, subject to init protection. The owner rechecks pending defaults
+when parking and before another slice. The settle pass revisits a
+shared default if the last eligible peer exits or masks the signal.
+A stop closes admission and removes queued claims. Active transfers settle the completed prefix
+before the stop report. A continued contender rejoins at the tail.
+Group retirement drops claims and references. While exec drains admitted
+requests, fresh sibling calls park with their decoded arguments and retained
+description or truncation target. If an `O_CREAT | O_TRUNC` target is
+missing, the open saves the pathname and starting directory. Creation and
+descriptor publication wait for admission. Parked calls stay outside the
+ownership queue and exec skips them on every retry. The quiescer reopens
+admission on drain completion or cancellation.
+
+When a provider arms a wait before moving any bytes, the request releases
+its claims. On wake it rechecks admission and reacquires the claims.
+A `writev` that staged input before this wait retries from byte zero of
+the saved vectors.
+Shutdown counts a published word per slot through final reference release
+or transfer to a range waiter. Detailed wait accounting runs only after
+admission closes and runtime steps have drained.
+[Durable checkpoints](ext4-storage.md#split-checkpoints-on-a-durable-mount)
+use the same thread record. `scripts/test_split_file_io.py` exercises these
+paths in a hosted model.
+
 ### Task locks and placement (smp-scaling WP4a)
 
 Every thread transition runs under its process slot's `task` lock (rank 52),
@@ -241,8 +290,11 @@ itself idle.
   probes and queues every parked poll. At its pick, `audit_probed_poll`
   (src/user/runtime/wait.cpp) first resolves the owner's poll object, then
   checks its exact ticket, reason and key together under the task lock.
-  Sleep admission likewise tests a single task-locked snapshot against the
-  deadline generation. When a poll is ready while its ticket is still
+  Sleep and relative-lock admission use the same task-locked snapshot
+  through classification. A completed channel can identify a continuation
+  but cannot authorize another park. Probes, channel links, deadline arms
+  and futex moves require a live process and thread with the exact pending
+  ticket under the task lock. When a poll is ready while its ticket is still
   pending, the audit distinguishes these cases.
   - **A wake is still owed:** the audit defers. A producer commits a
     channel's condition under the condition's lock and wakes the channel

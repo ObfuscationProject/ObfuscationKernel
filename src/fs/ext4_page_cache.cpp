@@ -163,7 +163,14 @@ Status Ext4FileSystem::cache_read(Ext4Node& node, u32 ino, const Inode& inode, u
 // Page by page: the page's missing blocks are allocated in the batch first,
 // then its bytes are copied in. A completed page stays even if a later page
 // fails (a short write); the failing page's allocations are undone.
-Status Ext4FileSystem::cache_write(Ext4Node& node, u32 ino, Inode& inode, usize offset, std::span<const std::byte> in)
+Status Ext4FileSystem::cache_write(
+    Ext4Node& node,
+    u32 ino,
+    Inode& inode,
+    usize offset,
+    std::span<const std::byte> in,
+    usize* accepted
+)
 {
     for (usize done = 0; done < in.size();)
     {
@@ -244,6 +251,10 @@ Status Ext4FileSystem::cache_write(Ext4Node& node, u32 ino, Inode& inode, usize 
         }
         // This page is part of the batch now; only later pages can be undone.
         undo_checkpoint();
+        if (accepted)
+        {
+            *accepted = done;
+        }
     }
     return Status::success();
 }

@@ -642,6 +642,62 @@ void serve_local_interrupts()
 #endif
 }
 
+void service_slice_interrupts()
+{
+    if (!platform_irqs_started())
+    {
+        return;
+    }
+    if (secondary_device_lines())
+    {
+        serve_local_interrupts();
+    }
+    else if (smp::current_cpu() == 0)
+    {
+#if defined(OK_PLATFORM_IRQ_WAIT) && (defined(__i386__) || defined(__x86_64__))
+        asm volatile("sti; nop; cli" : : : "memory");
+#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__arm__)
+        const u32 acknowledge = PlatformIrqChip::claim();
+        const u32 id = acknowledge & 0x3ff;
+        if (id >= 32 && id < 1020)
+        {
+            ok_interrupt_top_half(static_cast<IrqLine>(id));
+        }
+        else if (id < 32)
+        {
+            if (id == PlatformIrqChip::timer_ppi)
+            {
+                disarm_idle_tick();
+            }
+            PlatformIrqChip::complete(acknowledge);
+        }
+#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__riscv)
+        if (const u32 source = PlatformIrqChip::claim())
+        {
+            ok_interrupt_top_half(static_cast<IrqLine>(source));
+        }
+#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__loongarch64)
+        if (const u32 line = PlatformIrqChip::claim(); line < 32)
+        {
+            ok_interrupt_top_half(static_cast<IrqLine>(line));
+        }
+#elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__mips__)
+        u32 cause;
+        asm volatile("mfc0 %0, $13" : "=r"(cause));
+        if (cause & 0x400)
+        {
+            claim_platform_irq();
+        }
+#elif defined(OK_PLATFORM_IRQ_WAIT) && (defined(__powerpc__) || defined(__PPC__))
+        claim_platform_irq();
+#endif
+    }
+    if (platform_irq_pending())
+    {
+        static_cast<void>(drain_platform_irqs());
+    }
+}
+
 void lock_kernel_serving_interrupts()
 {
     // Only a CPU that may hold a line some kernel-lock holder waits for

@@ -343,7 +343,7 @@ void selected_runtime(Kernel& kernel, lu::Operation op)
         }
         if (mode == 4)
         {
-            expect(native::private_sleep_signal_ready(kernel, p, t));
+            expect(native::private_sleep_signal_ready(kernel, p, t, kernel.scheduler().wait_snapshot(p, t)));
             native::PrivateSignalQueue::Delivery previous;
             CHECK(queue->peek({}, previous));
             CHECK(queue->consume(previous));

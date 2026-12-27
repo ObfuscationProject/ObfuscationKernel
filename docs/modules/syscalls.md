@@ -40,7 +40,9 @@ On x86_64, aarch64 and rv64 the native runtime runs the Linux `getpid`,
 `pwrite64`, `lseek`, `fsync` and `fdatasync` on ext4 regular files, as kernel
 sections without the big kernel lock when admission accepts them; every other
 call, and every declined one, runs under the lock. See
-[SMP](smp.md#kernel-sections).
+[SMP](smp.md#kernel-sections). Long scalar, vectored and positioned file
+calls can [resume on a later pick](scheduler.md#file-syscall-continuations).
+A locked call keeps its locked dispatch policy on resume.
 
 The number table reserves common POSIX/Linux-compatible syscall IDs to make the
 future user ABI predictable. File-oriented syscalls currently route into

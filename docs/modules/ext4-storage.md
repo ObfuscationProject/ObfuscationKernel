@@ -79,13 +79,15 @@ released. Rename handles files, directories, replacement, same-inode no-ops and
 cross-parent `..` updates. VFS rejects cross-mount moves and mount-point changes;
 directory moves reject cycles and non-empty replacement targets.
 
-Every node operation passes one per-filesystem operation gate, held across its
-device I/O and the drain of detached inodes. The gate records its owning CPU:
+Every node operation passes one per-filesystem operation gate. It covers
+synchronous I/O, checkpoint transitions and the drain of detached inodes.
+A checkpoint may release it between steps as described below. The gate records its owning CPU:
 reentry from that CPU (a provider callback) returns `busy`, while another CPU
 waits for the gate, marked SPINNING, and then makes its identity checks. The
 hold is recorded at lock rank `fs_provider`, below the description position
 lock. A last release of an unlinked inode runs the drain inline only when the
-gate is free; otherwise the current owner drains it when it finishes.
+gate is free and the checkpoint idle. Otherwise the operation or checkpoint
+finisher drains it.
 `Ext4Node::concurrent_io()` reports this self-serialization; journalled mounted
 metadata, RAM, devfs, simplefs and FAT nodes do not claim it.
 
@@ -126,85 +128,132 @@ first pass after the latch, as
 control characters in the message are replaced, 96 bytes at most). A
 remount clears `failed_` but not the record.
 
-## A commit keeps the CPU
+## Split checkpoints on a durable mount
 
-A journal commit writes its blocks and flushes the disk with the CPU halted
-between two requests (`interrupt::wait_for_line`). Interrupts are served, but
-no other thread runs on that CPU until the commit ends. On one CPU, one
-program's `fsync` therefore stops every other program, the compositor and the
-pointer included. The commit that housekeeping starts after `batch_seconds`
-(5 s) and the one a full batch starts do the same.
+The runtime can leave a durable ext4 checkpoint on the mount and return to
+the scheduler. This applies to file `fsync`, `fdatasync`, native persistent
+sync and the periodic age check. Direct kernel calls without a `SyncScope`,
+pressure commits inside mutations, recovery and the shutdown seal run to
+completion. A flush on a synchronous transport can still halt a CPU for
+the entire device latency. A 2 ms target between steps cannot bound that
+latency.
 
-Measured with ObfuscationOS `tests/musl/fsync_stall_static.c` (a child appends
-4 KiB and calls `fsync`, ten times; the parent sleeps 1 ms at a time and
-records its longest gap), x86_64 debug, QEMU without KVM, writes limited with
-`throttling.iops-write`:
+### What can be pending
 
-| CPUs | Disk | mean `fsync` | longest gap of the other program |
-| --- | --- | --- | --- |
-| 1 | not limited | 5 ms | 16 ms |
-| 1 | 200 writes/s | 26 ms | 72 ms |
-| 1 | 20 writes/s | 823 ms | 1555 ms, and it was stopped for 8.2 s of 8.8 s |
-| 4 | 200 writes/s | 28 ms | 10 ms |
+1. Under `fs_provider` the writer still prepares ordered data, the journal
+   superblock, recovery marker, descriptor and payload blocks, and the
+   commit record synchronously, with their original barriers.
+2. The mount records the next log head and starts the commit-record flush.
+   Only after that barrier completes can it issue home writes in transaction
+   order. Each submission describes at most eight blocks from the fixed
+   transaction array. Dirty overwrite pages still go home synchronously.
+   The home flush must complete before advancing the journal sequence,
+   dropping undo and transaction state or counting a commit. The periodic
+   commit ends here.
+3. Explicit sync also empties a nonempty log and flushes it, clears a set
+   recovery marker and waits for the final device flush. Even an already
+   empty, clean journal gets that last flush. Only completion permits a
+   successful return. Submission and completion errors quarantine the mount
+   and surface as EIO. No flush is combined with another or replaced by a
+   write. The current block API has no separate FUA argument.
+4. At a pending submission or between timed steps, the operation returns
+   through the gate. Only the mount retains the outstanding batch. The
+   calling thread keeps a counted description and a generation ticket.
+   The per-CPU binding that offered the ticket ends before parking. Device
+   waits use a scheduler retry deadline of 1 ms. Time slices requeue
+   immediately. CPU 0 polls a periodic ticket on each housekeeping pass
+   and still starts new age checks at most once per second. Hook removal
+   drains its ticket before the provider can go away.
 
-With more than one CPU only the committing CPU stops, together with every CPU
-that enters the filesystem meanwhile: it spins at the `fs_provider` gate.
+There is one transaction image. An arriving operation finishes the old
+checkpoint under the gate before starting its own undo record. It can
+therefore wait synchronously for a device, even on a different inode.
+This lets a path walk or mutation that already did work continue safely.
+A last release can leave a detached inode for the finisher. A late poll
+of an already completed generation never advances a newer one. A failed
+mount returns an error to late polls too. Exit drains an outstanding
+submission before dropping the pin. No caller runs another thread from a
+device wait or keeps a gate across a scheduler turn.
 
-### Why the wait is not a sleep
+After COMMIT, CPU 0 waits for native steps to leave, stops the age hook
+and polls its ticket through the filesystem before storage revalidation.
+Only the filesystem can consume the completion and advance the journal.
+An error stops shutdown. The driver's deadline for each request is the only
+time limit, so a slow disk delays a shutdown and does not fail it.
+PREPARE and refused COMMIT leave housekeeping running.
 
-- Every CPU runs one kernel loop on one stack (`module-services.md`). A system
-  call runs on it, so a call that waited in the middle of a commit could not
-  be switched away: its frames would lie under those of the next thread's call.
-- The commit holds `fs_provider` (18) and `block_request` (20). A gate belongs
-  to a CPU, not to a thread. Another call on the same CPU that reaches the
-  filesystem gets `busy` for a re-entry, which is an error and no wait, and
-  `lock_debug` would keep both holds on the CPU's record while unrelated calls
-  run.
-- Running other threads from inside the wait, as a non-task wait drives kernel
-  tasks, has both problems and nests without a bound.
+The other split ticket belongs to a file call. Group exit drains even a
+parked fsync before the child can be reaped. Page-cache write-back uses
+synchronous block writes. Native shared file mappings use shared memory
+and cannot map an ext4 file.
 
-Releasing the gate around the flush is not an option by itself. Operations
-would then change `transaction_blocks_`, the undo record and the dirty pages
-of the transaction being written, which breaks the rule that a commit record
-covers exactly the blocks logged before it.
+### Driver and SDK boundary
 
-### What it would take
+`ok/block/submission.hpp` adds the optional `driver::BlockSubmission`
+companion. `Ext4MountOptions::submission` defaults to null. Its `device()`
+must identify the mounted device. The companion and device must outlive
+the mount. `submit_writes` borrows the descriptors and bytes, and
+`submit_flush` submits a barrier. Only one request may be outstanding.
+A failed submission borrows nothing. `poll` returns false while pending
+and releases all borrowing and DMA ownership on success or error. The
+driver must preserve device ordering and barrier semantics, serialize
+other device users, drop every CPU lock before returning and permit
+another CPU to poll. A synchronous drain must make progress with no
+scheduler turn, including a bounded device timeout.
 
-1. **Fewer requests, no sleep.** The driver takes 4 KiB per request and the
-   commit writes one block at a time. The descriptor and its log blocks are
-   contiguous, and nothing orders them before the first flush, so one request
-   with a scatter list can carry them; the same holds for runs of home blocks.
-   This shortens the stop, keeps every flush where it is, and is independent
-   of the rest.
-2. **A commit task.** A kernel task has its own stack and may block. `fsync`,
-   `sync` and the housekeeping commit hand the work to one task per writable
-   mount and park the calling thread on a channel, as a stream read does. Its
-   device wait blocks on a completion that the driver's bottom half gives;
-   that needs a driver interface for "wait or block", since tasks run on CPU 0
-   only and may not take the kernel lock.
-3. **A gate a task can own.** `fs_provider` needs an owner that is a task, a
-   hold that is not on the CPU's lock record while the task is blocked, and a
-   distinct answer to "held by a sleeping owner".
-4. **Admission before the call.** That answer may not surface in the middle of
-   a call: `open` with `O_CREAT`, `rename` or `exec` enter the gate several
-   times and cannot be started again. So every call that may reach the
-   filesystem, and every file page fault, must ask first and park whole while
-   the commit task owns the gate. Calls that never reach it (sockets, pipes,
-   terminals, futexes, `poll`, input, shared memory) run on; those are what a
-   desktop needs to stay responsive.
-5. **What stays synchronous.** Journal pressure and a full batch commit inside
-   an operation that has already changed state. These either keep the halt or
-   need a second, running transaction beside the committing one, as jbd2 has;
-   the undo record and the write-back order then need the same split.
-6. **Shutdown.** `freeze_clean()`, reboot, CPU hotplug of CPU 0 and a failed
-   device must wait for the task or end it, without losing the rule that a
-   failure quarantines the mount.
+The `BlockDevice` virtual interface is unchanged. Existing providers use
+synchronous methods, with possible yields between checkpoint steps.
+`Node::write_some` adds a virtual method for counted writes. Its default
+calls `write` or `append` and reports the full successful span. Ext4
+resolves append under the provider gate and returns the actual start and
+accepted byte count. Write-back records the prefix after each cache page.
+Both legacy and journalled write-through record it after each filesystem
+block, including a partial first block. If a legacy inode update fails,
+only overwritten bytes already mapped inside the old file size count.
+Journalled write-through stages the inode before overwriting data in
+place. If a later block fails and the batch is lost, the count still
+includes the contiguous prefix overwritten through committed mappings
+inside the committed file size. It stops at the first byte that needs a
+discarded allocation or size change.
+A failed batch commit takes precedence over the allocation error and
+leaves the description position unchanged for that operation. An accepted
+write can still require a later sync for durability.
+The exported mount options and filesystem layout change. Apply the
+worktree's single module ABI bump at merge and rebuild the paired
+ObfuscationOS SDK consumers. The paired OS mount passes the virtio-blk
+companion when available. The kernel RAM model does not exercise that
+transport.
 
-The order of writes and flushes inside a commit does not change in any step,
-so crash tests (`scripts/test_durable_ext4.py` in ObfuscationOS) keep their
-meaning. Steps 2 to 4 belong together; step 1 can be done alone.
+### Remaining work for fully sleeping commits
+
+- In the OS virtio-blk module, retain ring descriptors, DMA buffers and a
+  generation until the used entry is consumed. Publish completion from
+  the bottom half and wake the matching ticket after releasing the ring
+  lock. Recheck after arming to cover an early completion. Keep deadline
+  polling for lost interrupts and drain or reset DMA before timeout
+  retirement. Test CPU migration, hotplug and device removal.
+- Move the preparation cursor and every outstanding journal or superblock
+  image off the stack. Freeze ordered page contents before submission and
+  pin them until completion. Advance a phase only after all its writes and
+  required barriers succeed. Preserve any transport FUA requirements.
+- Reserve separate bounded storage for a running transaction and its undo
+  state. Keep the committing versions immutable. Charge both versions
+  before admitting a mutation. Delay reuse of freed blocks until checkpoint
+  completion. On a buffer conflict or insufficient credits, park before
+  side effects on the owning generation and revalidate on wake. Cover
+  namespace walks, faults, orphan cleanup and reclaim as well as file
+  transfers. A path that already mutated state cannot simply retry.
+- Drain both generations at shutdown and propagate failure to every
+  dependent waiter. Repeat the full power-cut matrices and compare recovery
+  with e2fsck. Measure peer latency separately with throttled guest disks.
 
 ## Validation
+
+`python3 scripts/test_split_file_io.py` compares delayed and synchronous
+write and flush traces and final images, injects failed barriers and
+exercises an arriving writer with a two-page cache. It also checks report
+visibility during a flush and drains a periodic checkpoint before sealing.
+These are hosted models.
 
 `python3 scripts/test_ext4_fs.py` builds a hosted file-backed block adapter,
 mutates/reopens images at all three block sizes and checks each with `e2fsck -fn`.

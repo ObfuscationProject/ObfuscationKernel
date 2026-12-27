@@ -45,6 +45,7 @@ struct Context
     Action action{Action::none};
     bool copy_fault{};
     usize partial{};
+    uptr expected_header{};
     uptr last_address{};
     usize last_size{};
     std::array<std::byte, 256> memory{};
@@ -120,8 +121,16 @@ Syscall syscall(const UserFrame&)
     return {};
 }
 
-bool user_range(const AddressSpace&, uptr, usize, bool)
+bool user_range(const AddressSpace& space, uptr address, usize bytes, bool write)
 {
+    // Capture prepares the socketcall header. Decode must never query a mapping.
+    if (model::context.expected_header)
+    {
+        CHECK(native::BackendCapture::same_space(space, model::context.space));
+        CHECK(!write && address == model::context.expected_header && bytes == 8);
+        model::context.expected_header = 0;
+        return true;
+    }
     ++mapping_queries;
     return false;
 }
@@ -273,8 +282,14 @@ struct Fixture
         auto view = pool.activate_entry(thread().entry_stack, {pid, pid}, 0);
         CHECK(view);
         const auto before = backend_entries;
+        const auto selector = arguments[0];
+        if (lu::UdpConstants<P>::socketcall_number() == number && arguments[1] == hw::user_begin + 128 && selector >= 1
+            && selector <= 17 && selector != 5 && selector != 8)
+        {
+            model::context.expected_header = arguments[1];
+        }
         auto observed = shared.enter(origins, vfs, process(), thread(), view.value(), *scheduler);
-        CHECK(observed);
+        CHECK(observed && !model::context.expected_header);
         CHECK(backend_entries == before + 1);
         CHECK(pool.deactivate_entry(thread().entry_stack, {pid, pid}, 0));
         thread().syscall_pending = true;

@@ -444,10 +444,10 @@ handler runs under it after the continue.
   gate (`enqueue_thread`, stealing and `mark_on_cpu` refuse a stopped process;
   `dequeue_thread` discards an entry queued before the stop), and the stop
   kicks a thread of it running on another CPU out of user mode; that thread
-  finishes a syscall it already trapped. The stop is reported to the parent
-  when it is generated, before that thread has left user mode or finished
-  its syscall (deviation 25 in section 14). The scan after SIGCONT queues it
-  again.
+  finishes a syscall it already trapped. The parent receives a report when
+  the overlay takes effect. A thread on another CPU may still be in user
+  mode or finishing its syscall (deviation 25 in section 14). The scan
+  after SIGCONT queues it again.
 - Generating SIGCONT continues the process even if SIGCONT is ignored or
   blocked, and discards pending STOP/TSTP/TTIN/TTOU. Generating any stop signal
   discards a pending SIGCONT.
@@ -456,20 +456,26 @@ handler runs under it after the continue.
   the continue (Linux `wants_signal`); a stopped native process applies its
   recorded terminating default after the continue. A process already
   condemned by a fatal signal no longer stops.
-- A stop applies when the signal is generated, if it is deliverable then: some
-  thread does not block it and no signal that thread would dequeue first is
-  pending. Otherwise it is queued and applies when delivery or the settle pass
-  reaches it.
+- A stop is decided at generation if some thread can take the signal
+  and has no earlier signal to dequeue. Otherwise it is queued until
+  delivery or the settle pass reaches it. For
+  [split file calls](scheduler.md#file-syscall-continuations),
+  the decision closes admission first. The stop overlay and parent report
+  wait until the last owner settles its prefix and drops both claims.
+  A background terminal call parks as soon as the stop is decided.
+  It retries after continue, including when an early SIGCONT cancels
+  the decision before the overlay takes effect.
 - A terminating default sent to a running Linux process none of whose
   unblocking threads can take a signal now terminates it (Linux
   `complete_signal` fatal shortcut) before any of its threads runs again,
-  also when a timer or an owed kernel signal decided it. When an armed wait
-  proves uninterruptible, its owner checks queued defaults again under the
-  signal gate. A shared signal can still go to an eligible unmasked peer.
-  The settle pass repeats the check for blocked survivors in case that peer
-  exited or masked the signal.
-  A directed signal can go only to its target. A stopped group defers the
-  decision until continue.
+  also when a timer or an owed kernel signal decided it. Deferred file
+  waiters can queue a caught signal but cannot take a default immediately.
+  When an armed wait proves uninterruptible, its owner checks queued
+  defaults again under the signal gate. A shared signal can still go to an
+  eligible unmasked peer. The settle pass repeats the check for blocked
+  survivors in case that peer exited or masked the signal. A directed
+  signal can go only to its target. A stopped group defers the decision
+  until continue.
 - TSTP/TTIN/TTOU in an orphaned group are discarded when they would apply: at
   generation when deliverable, otherwise when dequeued (a blocked one stays
   pending for `rt_sigpending` and `sigtimedwait`). SIGSTOP never is: the
@@ -490,8 +496,9 @@ handler runs under it after the continue.
 - The parent receives SIGCHLD with CLD_STOPPED (5) or CLD_CONTINUED (6),
   status = the signal in the parent's numbering, unless the parent is native,
   its SIGCHLD action is SIG_IGN, SA_NOCLDSTOP (1) is set, or SIGCHLD is neither
-  caught nor blocked. CLD_CONTINUED is queued when SIGCONT is generated. Like
-  exit notifications, a native child sends no SIGCHLD; its waits still report.
+  caught nor blocked. CLD_CONTINUED is queued when SIGCONT lifts the overlay.
+  Cancelling a pending stop before the overlay sends neither notification.
+  A native child sends no SIGCHLD. Its waits still report.
 - wait4 options are WNOHANG 1, WUNTRACED 2 and WCONTINUED 8; anything else is
   EINVAL. Selectors: pid, −1, 0 (the caller's group at call time) and −pgid;
   INT_MIN gives ESRCH. See [CPU accounting](process-resources.md#cpu-accounting) for `rusage`.
@@ -612,14 +619,19 @@ TIOCNOTTY from another member only detaches that member.
 
 - kill, tkill and tgkill accept every signal number. Init (pid 1) is
   protected as in §9.3 for every sender, timers and SIGPIPE included.
+- A thread waiting for a file claim, a checkpoint or a sibling's file
+  request during exec accepts both process and directed signals. Caught
+  signals stay queued until the syscall completes. The wait stays armed.
+  Directed timer service follows the target's thread slot lifetime
+  across file wakes.
 - A caught signal sent by a user to a running Linux process whose unblocked
-  threads are all in waits that cannot be interrupted returns EOPNOTSUPP and
-  has no effect. SIGCONT and the stop signals are the exception: their
-  discards and the continue happen at generation, so they are queued and the
-  call returns 0. The kernel's own signals in that case are retried (owed)
-  until such a wait completes and are not shown by `rt_sigpending`; owed
-  signals survive an exec in the same personality and are dropped by an exec
-  into the other one.
+  threads are all in waits that allow neither interruption nor deferred
+  delivery returns EOPNOTSUPP and has no effect. SIGCONT and stop signals
+  are exceptions. They discard opposing signals at generation and SIGCONT
+  continues the process. The signals queue and the call returns 0.
+  For waits that reject a user signal, the kernel retries its own signals
+  until the wait completes. These owed signals stay out of `rt_sigpending`
+  and survive exec only within the same personality.
 - `kill(-1)` returns EOPNOTSUPP.
 - Since S7 a Linux console read and PTY read or write blocked in its syscall
   is an interruptible wait (§9.9): a caught signal is accepted (0) and a
@@ -743,8 +755,8 @@ from 80, and the paired OS consumer declares 81 and refuses 80 and 82.
 
 | # | Deviation | Status |
 |---|---|---|
-| 1 | A stop applies at generation when deliverable. While stopped, `sigtimedwait`, `epoll_wait` and similar calls keep waiting instead of returning EINTR on continue. | landed (S2, S3) |
-| 2 | Kernel signals to threads in waits that cannot be interrupted are retried (owed) and not visible in `sigpending`; an exec into the other personality drops them. A user's caught signal other than SIGCONT and the stops gets EOPNOTSUPP in that case. | landed (S3) |
+| 1 | A deliverable stop is decided at generation. File owners settle before the report. While stopped, `sigtimedwait`, `epoll_wait` and similar calls keep waiting instead of returning EINTR on continue. | landed (S2, S3) |
+| 2 | Kernel signals to threads in waits that allow neither interruption nor deferred delivery are retried (owed) and stay out of `sigpending`. An exec into the other personality drops them. A user's caught signal other than SIGCONT and the stops gets EOPNOTSUPP in that case. | landed (S3) |
 | 3 | Native personality: SIG_DFL/SIG_IGN only, no masks, SIGCHLD SIG_IGN refused (an inherited one reverts at exec), tgkill to native refused. A native child sends no SIGCHLD. A native recipient records the first terminating default at generation instead of queueing it. | landed (S3) |
 | 4 | No ptrace stops, no `kill(-1)`, no core bit. `waitid` is RV32-only. | landed (S3) |
 | 5 | No devpts filesystem: no mount options, no `newinstance`, no `/dev/pts/ptmx`. `st_dev(/dev/pts/N) == st_dev(/dev)`. The gid policy is the opener's egid. | landed (S6) |
@@ -767,7 +779,7 @@ from 80, and the paired OS consumer declares 81 and refuses 80 and 82.
 | 22 | (withdrawn) A session leader that holds the master's last descriptor gives its foreground group SIGHUP alone at exit, as Linux does: `do_exit` runs `disassociate_ctty(1)` before `exit_task_work` runs the deferred master `__fput`, so the later `pty_close` hangup finds no session. | not a deviation (S8) |
 | 23 | A zero-length read or write of a PTY slave returns 0 before the job-control check; Linux `n_tty_read` runs the check for a zero count too. | landed (S8) |
 | 24 | The boot stdio console descriptors are job-controlled like `/dev/tty`. Linux opens init's stdio from `/dev/console`, whose reads and writes skip the check (`redirected_tty_write`); here the console is the only terminal and the boot stdio are the console itself, so a shell on them has job control. Descriptors opened from `/dev/console` skip it as on Linux. | landed (S8) |
-| 25 | With secondary CPUs online, a stop is reported to the parent (WUNTRACED, SIGCHLD) when it is generated, while a thread of the process on another CPU may still run user code until the kick IPI lands and finish a syscall it already trapped (an admitted ext4 section included). The window is bounded by one syscall: a blocking call parks in an armed wait. Linux `do_signal_stop` notifies the parent only when the last thread joins the group stop, so a WUNTRACED report there means no thread still runs. | landed (merge with feat/smp-bringup) |
+| 25 | With secondary CPUs online, the stop becomes visible to the parent through WUNTRACED and SIGCHLD when the overlay takes effect, after file claims are released. A thread on another CPU may still run user code until the kick IPI lands and finish one already trapped syscall. A blocking call parks in an armed wait. Linux `do_signal_stop` notifies the parent only when the last thread joins the group stop, so a WUNTRACED report there means no thread still runs. | landed (merge with feat/smp-bringup) |
 
 ## Tests
 

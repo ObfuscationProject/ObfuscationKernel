@@ -121,6 +121,7 @@ enum class WaitClass : u8
     unknown,
     none,
     interruptible,
+    deferred, // Queue signals without interrupting the wait.
 };
 
 struct CpuUsage
@@ -1548,7 +1549,7 @@ public:
     // (reason, key) before this returns (spec 4.3 A1), and the owner first
     // drops whatever its previous wait left linked. Tokens never identify a
     // TCB address.
-    Result<WaitTicket> register_current_wait(ThreadWaitReason reason, u64 key);
+    Result<WaitTicket> register_current_wait(ThreadWaitReason reason, u64 key, WaitClass initial = WaitClass::unknown);
 
     // The owner continues in the same syscall, even if a wake beat cancellation.
     void cancel_current_wait(WaitTicket ticket)
@@ -1650,8 +1651,7 @@ public:
         }
         auto& slot = slots_[ticket.index / max_threads_per_process];
         TaskGuard guard{slot};
-        const auto& thread = slot.pcb.threads_[ticket.index % max_threads_per_process];
-        if (thread.state != ProcessState::blocked || !thread.wait_registration.pending(ticket))
+        if (!pending_wait_locked(slot, ticket))
         {
             return false;
         }
@@ -1903,6 +1903,20 @@ public:
     // Vacates the CPU; the thread returns to runnable unless it blocked or exited.
     Status clear_on_cpu(ProcessId pid, ThreadId tid, smp::CpuId cpu);
 
+    [[nodiscard]] bool has_peer(smp::CpuId cpu) const
+    {
+        for (smp::CpuId source = 0; source < cpu_count_; ++source)
+        {
+            const auto& queue = run_queue(source);
+            if (cpu_online(source) && !queue.empty()
+                && queue.any([&](ThreadHandle handle) { return steal_eligible(handle, source, cpu); }))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     [[nodiscard]] const SchedulerRunQueue& run_queue(smp::CpuId cpu) const
     {
         return run_queues_.get(cpu);
@@ -1939,11 +1953,6 @@ public:
     // After a probed pick: whether the thread on `cpu` is runnable now (its
     // resume completed the wait); it then becomes running.
     bool resume_current(smp::CpuId cpu);
-    // Marks a parked thread whose wait a pending signal may interrupt and
-    // queues it (signal generation, spec 4.7). False when it was not parked
-    // or already probed. A stopped or frozen group keeps the probe without an
-    // entry: continue and unfreeze queue it.
-    bool probe_parked(ProcessControlBlock& process, ThreadControlBlock& thread);
     // The owner's record of its wait when it parks (spec 4.7): the
     // interruptible class, and a probe when a pending signal already
     // interrupts it (the owner check at park). The thread runs on `cpu`.
@@ -2003,15 +2012,6 @@ public:
         const ProcessControlBlock& process,
         const ThreadControlBlock& thread
     ) const;
-
-    [[nodiscard]] WaitView wait_view(const ProcessControlBlock& process, const ThreadControlBlock& thread)
-    {
-        return wait_snapshot(process, thread).view;
-    }
-
-    // Probes an armed thread (its put_prev queues it) and kicks its CPU out
-    // of user mode; false when it is not armed.
-    bool probe_armed(ProcessControlBlock& process, ThreadControlBlock& thread);
 
     // Group transitions (spec 4.8). A claim is taken under the task lock: it
     // freezes the group (pick and enqueue refuse its threads), drops every
@@ -2349,6 +2349,7 @@ private:
     bool link_wait(WaitTicket ticket, ThreadWaitReason reason, u64 key);
     void release_wait_links(u16 index);
     void publish_earliest_locked();
+    [[nodiscard]] static ThreadControlBlock* pending_wait_locked(ProcessSlot& slot, WaitTicket ticket);
     // The full ticket of the pending wait a compact one names, if still pending.
     [[nodiscard]] std::optional<WaitTicket> pending_ticket(u16 index, u32 owner, u32 thread, u32 generation);
     void count_wake(WakeSource source);

@@ -9,6 +9,7 @@
 #include "ok/user/user.hpp"
 
 #include <array>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -206,6 +207,12 @@ public:
     HeldResolveContext& operator=(const HeldResolveContext&) = delete;
     HeldResolveContext& operator=(HeldResolveContext&&) = delete;
 
+    [[nodiscard]] fs::PathHandle take_start()
+    {
+        retained_ = nullptr;
+        return std::exchange(start, {});
+    }
+
     ~HeldResolveContext()
     {
         if (retained_)
@@ -336,9 +343,32 @@ public:
     Status set_credentials(user::Credentials credentials);
     Result<Fd> open(std::string_view path, u32 flags, u32 mode = 0644);
     Result<Fd> openat(Fd dirfd, std::string_view path, u32 flags, u32 mode = 0644);
+
     // Admission policy is checked before truncation/publication. Native opens
     // have no extra size bound; a selected Linux ABI may impose MAX_NON_LFS.
-    Result<Fd> openat_limited(Fd dirfd, std::string_view path, u32 flags, u32 mode, u64 max_regular_size);
+    // An unpublished open keeps its slot and description. Path truncate
+    // needs only a node reference, even at the descriptor limit.
+    struct Truncation
+    {
+        sched::SchedulerState::DescriptorSlot slot{};
+        u16 description{sched::invalid_description};
+        fs::Node* node{};
+        u32 flags{};
+        u64 maximum{};
+        // A missing target parks with the retained start until retry or cancellation.
+        bool defer_create{};
+        std::optional<fs::PathHandle> create_from{};
+    };
+
+    Result<Fd> openat_limited(
+        Fd dirfd,
+        std::string_view path,
+        u32 flags,
+        u32 mode,
+        u64 max_regular_size,
+        Truncation* pending = nullptr
+    );
+    Result<Fd> finish_truncate(Truncation& pending, usize size);
     Result<std::array<Fd, 2>> pipe(u32 flags = 0);
     Result<std::array<Fd, 2>> unix_socketpair(u32 flags = 0);
     Result<Fd> unix_socket(u32 flags = 0);
@@ -396,6 +426,7 @@ public:
     // The caller commits a read only after the copy to user memory succeeds.
     Result<usize> read_held(const sched::OpenFileDescription& entry, std::span<std::byte> out);
     Result<usize> write_held(sched::OpenFileDescription& entry, std::span<const std::byte> in);
+    Result<usize> write_held(sched::OpenFileDescription& entry, std::span<const std::byte> in, bool append);
     Result<usize> pread(const sched::OpenFileDescription& entry, std::span<std::byte> out, usize offset);
     [[nodiscard]] bool positioned_append(const sched::OpenFileDescription& entry);
     template <PositionedWritePolicy Policy>
@@ -410,7 +441,7 @@ public:
     Status fsync(Fd fd);
     Status sync_persistent(Fd fd);
     Status ftruncate(Fd fd, usize size);
-    Status truncate(std::string_view path, usize size);
+    Status truncate(std::string_view path, usize size, Truncation* pending = nullptr);
     Result<usize> pread(Fd fd, std::span<std::byte> out, usize offset);
     Result<usize> pwrite(Fd fd, std::span<const std::byte> in, usize offset);
     template <PositionedWritePolicy Policy>
@@ -563,8 +594,8 @@ private:
     [[nodiscard]] static bool file_backed(const FileDescriptor& entry, bool writing);
     // Reads preview the current offset. Writes also commit the new offset.
     Result<usize> read_node(const FileDescriptor& entry, std::span<std::byte> out);
-    Result<usize> write_node(FileDescriptor& entry, std::span<const std::byte> in);
-    Result<usize> write_shared(FileDescriptor& entry, std::span<const std::byte> in);
+    Result<usize> write_node(FileDescriptor& entry, std::span<const std::byte> in, bool append);
+    Result<usize> write_shared(FileDescriptor& entry, std::span<const std::byte> in, bool append);
 
     struct CpuCaller
     {

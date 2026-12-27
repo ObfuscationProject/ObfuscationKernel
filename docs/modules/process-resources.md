@@ -16,15 +16,20 @@ before reaping. Reaping a process that still owns native pages returns `busy`.
 Descriptor slots hold handles into the scheduler's open-file-description pool.
 `fork` and `dup` retain those descriptions, sharing offsets and status flags while
 keeping descriptor flags and tables independent. Each description has a
-position lock (rank `ofd_position`) held across every offset-dependent read,
-write, seek and directory read together with its provider call, and around
+position lock (rank `ofd_position`) held across each offset-dependent read
+or write slice, seek and directory read together with its provider call, and around
 `F_SETFL` to serialize append changes. `DescriptionFlags` holds one atomic
 word shared by all aliases. `F_GETFL` takes one snapshot. `FIONBIO` and
 `F_SETFL` update only their mutable bits. Staged reads of nodes and memfds hold
-the position lock across all chunks and advance the offset only for chunks
-copied to the caller.
-A file transfer pins its description once. Close or replacement can
-remove the slot while the transfer finishes on the original description.
+a sleeping position claim across all slices and advance the offset only
+for chunks copied to the caller. Exec waits for admitted file requests
+and thaws the group so they can finish. New requests retain their target
+and decoded arguments before waiting for admission. For a missing
+`O_CREAT | O_TRUNC` target, the request retains the path and its starting
+directory and postpones creation and descriptor publication. A failed exec lets
+them resume. A successful exec releases them with the old image.
+Close or replacement can remove a descriptor slot while the transfer
+finishes on the original open description.
 The last reference releases it. [Locking](locking.md) describes how
 writes also serialize across independent opens.
 `exec` closes only CLOEXEC descriptors and preserves cwd/identity.

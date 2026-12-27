@@ -1457,16 +1457,24 @@ public:
         return rearm(identity, frame, record->console_binding, binding);
     }
 
-    // The module file call the record currently owns.
-    [[nodiscard]] std::optional<ModuleCallBinding> bound_module_call(const Identity& identity, const Frame& frame) const
+    // During park preparation use the owner's original observation, even if a wake won since.
+    [[nodiscard]] std::optional<ModuleCallBinding> bound_module_call(
+        const Identity& identity,
+        const Frame& frame,
+        const sched::SchedulerState::WaitSnapshot* wait = nullptr
+    ) const
     {
-        const auto* record = resolve(identity);
-        if (!record || record->kind != Kind::linux_restart || !record->bound
-            || record->terminal != Terminal::module_call || !same_frame(record->frame, frame))
+        const auto* record = resolve(identity, !wait);
+        if (!record || !record->bound || record->terminal != Terminal::module_call || !same_frame(record->frame, frame))
         {
             return std::nullopt;
         }
-        return record->module_binding;
+        const auto& binding = record->module_binding;
+        if (wait && wait->observe(binding.ticket, binding.reason, binding.key) != sched::WaitCompletion::none)
+        {
+            return std::nullopt;
+        }
+        return binding;
     }
 
     // A module file call binds every wait it arms: the first one binds, a

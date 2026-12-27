@@ -37,7 +37,7 @@ struct RecordLockCodec
         return command == get || command == 6 || command == 7 || (fcntl64 && wide_command(command));
     }
 
-    template <class Read, class Write>
+    template <class Read, class Write, class Relative = std::nullptr_t>
     static i64 run(
         sched::SchedulerState& scheduler,
         posix::PosixService& posix,
@@ -46,7 +46,10 @@ struct RecordLockCodec
         u32 command,
         bool& complete,
         Read read,
-        Write write
+        Write write,
+        Relative relative = nullptr,
+        sched::PinnedDescription* retained = nullptr,
+        i64 position_base = 0
     )
     {
         const bool query = command == get || command == get64;
@@ -88,7 +91,8 @@ struct RecordLockCodec
         {
             return -22;
         }
-        auto pin = scheduler.pin_descriptor(process.resources(), fd, true);
+        auto local = retained ? sched::PinnedDescription{} : scheduler.pin_descriptor(process.resources(), fd, true);
+        auto& pin = retained ? *retained : local;
         if (!pin)
         {
             return -9;
@@ -100,8 +104,19 @@ struct RecordLockCodec
         i64 base{};
         if (whence == 1)
         {
-            const sched::DescriptionPositionGuard position(scheduler.position_lock(pin.get()));
-            base = static_cast<i64>(pin->offset);
+            if constexpr (!std::is_same_v<Relative, std::nullptr_t>)
+            {
+                return relative(pin, data);
+            }
+            if (retained)
+            {
+                base = position_base;
+            }
+            else
+            {
+                const sched::DescriptionPositionGuard position(scheduler.position_lock(pin.get()));
+                base = static_cast<i64>(pin->offset);
+            }
         }
         else if (whence == 2)
         {
