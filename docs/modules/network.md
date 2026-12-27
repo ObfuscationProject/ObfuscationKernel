@@ -25,8 +25,8 @@ Layers:
   another device pass. Due solicitations get control slots before RX
   replies. ARP and IPv6 neighbour probes share the remaining slots.
   A full control queue defers probes without spending an attempt.
-  Administrative down discards queued controls and invalidates tentative
-  probes. Detection restarts on up. An address that failed DAD cannot
+  Down drops queued controls, held packets and tentative probes.
+  DAD restarts on up. An address that failed DAD cannot
   receive unicast traffic.
   Its IPv4 address, prefix, routes and administrative state change at run
   time (Linux devinet/FIB semantics, one address); the Linux interface and

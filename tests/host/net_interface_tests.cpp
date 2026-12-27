@@ -340,6 +340,21 @@ void duplicate_address()
     CHECK(other.stats().dad_conflicts == 1 && other.tick(2000) && !other.local(self6));
 }
 
+void down_discards_packets()
+{
+    net::EthernetInterface nic;
+    bring_up(nic);
+    CHECK(nic.ping<V4>(host4, 1, 1, payload));
+    CHECK(nic.ping<V6>(router6, 1, 1, payload));
+    CHECK(nic.arp().pending() == 1 && nic.neighbours().pending() == 1);
+    CHECK(nic.set_up(false));
+    CHECK(!nic.arp().pending() && !nic.neighbours().pending());
+    CHECK(nic.arp().stats().pending_dropped == 1 && nic.neighbours().stats().pending_dropped == 1);
+    CHECK(nic.tick(60000) && nic.set_up(true));
+    nic.receive(arp(1, wire::broadcast_mac, host_mac, host4, {}, self4), 60001);
+    CHECK(!nic.flush([](wire::Bytes) { return true; }));
+}
+
 void arp_and_routed_output()
 {
     net::EthernetInterface nic;
@@ -685,6 +700,7 @@ int main()
     configuration_and_dad();
     dad_link_change();
     duplicate_address();
+    down_discards_packets();
     arp_and_routed_output();
     ipv4_delivery_and_errors();
     expiry_before_ingress();

@@ -390,6 +390,8 @@ public:
         if (!up)
         {
             flush_routes4();
+            arp_.discard_pending();
+            nd_.discard_pending();
             // A conflict could go unheard during the administrative outage.
             control_head_ = control_count_ = 0;
             dad_needs_rx_ = false;

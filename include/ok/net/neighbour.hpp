@@ -449,6 +449,27 @@ public:
         return next;
     }
 
+    // No held packet, even one awaiting driver credit, survives link down.
+    void discard_pending()
+    {
+        for (auto& entry : entries_)
+        {
+            if (entry.used && entry.state == NeighbourState::incomplete)
+            {
+                drop(entry);
+            }
+        }
+        for (auto& packet : pending_)
+        {
+            if (packet.used)
+            {
+                packet.used = false;
+                --held_;
+                add(stats_.pending_dropped);
+            }
+        }
+    }
+
     // Offers held packets of resolved neighbours in arrival order. The sink
     // returns false to keep a packet (e.g. no transmit credit) and stop.
     template <class Sink>
