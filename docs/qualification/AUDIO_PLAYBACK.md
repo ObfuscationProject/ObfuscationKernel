@@ -14,8 +14,11 @@ stops at the kernel SDK. It supplies no hardware driver or user program.
   its fairness bound.
 - `scripts/test_devfs_terminals.py` covers checked device ownership.
   `scripts/test_module_files.py` includes runtime dispatch, poll, epoll,
-  inherited and passed files, exit, desktop transitions and shutdown.
-  `scripts/test_irq_wait_time.py` models pending events and the consumer IPI.
+  filesystem-hook attachment before init lookup, edge-triggered drain,
+  last owner close with a parked poll, exec retirement, inherited and passed
+  files, exit, desktop transitions and shutdown.
+  `scripts/test_irq_wait_time.py` models concurrent event accounting, pending
+  events and the consumer IPI.
 - `python3 -B tests/host/test_native_signal_export.py` checks SDK rejection
   and the emitted manifest with fixture inputs. The archive model is
   `python3 -B tests/host/sdk_boot_archive_receipt_tests.py --exporter tools/export_sdk.py`.
@@ -41,6 +44,14 @@ global UAPI and manifest schema. Update these together.
    consumers and modules with the matched architecture, mode and compiler.
    Consume the SDK without embedding kernel sources.
 
+Keep all four event sources when integrating the scheduler. Preserve
+per-CPU accounting and the pending-bit exchange before the driven check.
+Keep the scheduler's return-work publication before the remote wake and
+the audio busy-gate retry in CPU 0's work decision. Preserve the local
+fairness bound on refill preference. Polled playback relies on bounded
+idle maintenance wakes. Add a playback deadline if that bound increases
+or goes away.
+
 ## Target and guest checks
 
 Build and boot the standalone kernel without a driver on i386, x86_64,
@@ -53,9 +64,11 @@ SDK and separately boot its OS consumer.
 For a later optional module, budget one of 16 module slots and one of 32
 device publications. Attach before the module code synchronization check.
 Check node permissions, service ownership and silence before admission.
-Exercise refill and recovery under load, mixer exit with retained files,
-lock at the beginning of SS_LOCKING, user switch, logout, rescue, loss
-and shutdown. Verify fresh generations and empty buffers on re-entry.
+Check consumption racing refill, DRAIN and STOP, including devices without
+XRUN events. Exercise edge-triggered status, mixer close with a parked
+poll, exec with a retained descriptor, exit, lock at the beginning of
+SS_LOCKING, user switch, logout, rescue while inactive, loss and shutdown.
+Verify fresh generations and empty buffers on re-entry.
 Check the optional audio field of `OK_IRQ_EVENTS` against actual line
 delivery and polling. Measure latency and residual sound separately.
 Hosted models cannot qualify DMA, hardware interrupts or audible output.

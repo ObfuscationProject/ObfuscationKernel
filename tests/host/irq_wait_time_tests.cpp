@@ -862,6 +862,7 @@ static void check_audio_reposts()
     using interrupt::EventSource;
     constexpr usize count = 100000;
     const auto before = interrupt::event_statistics(EventSource::audio);
+    const auto polls = interrupt::event_statistics(EventSource::input).polled;
     interrupt::post_event(EventSource::audio);
     std::atomic<bool> go{};
     const auto post = [&]
@@ -869,6 +870,8 @@ static void check_audio_reposts()
         for (usize i = 0; i < count; ++i)
         {
             interrupt::post_event(EventSource::audio);
+            // Stress both CPUs' pass counters independently of the driven source.
+            CHECK(interrupt::take_event(EventSource::input));
         }
     };
     std::thread producer(
@@ -888,6 +891,7 @@ static void check_audio_reposts()
     CHECK(interrupt::take_event(EventSource::audio) && !interrupt::take_event(EventSource::audio));
     const auto after = interrupt::event_statistics(EventSource::audio);
     CHECK(after.posted - before.posted == 2 * count + 1 && after.served == before.served + 1);
+    CHECK(interrupt::event_statistics(EventSource::input).polled - polls == 2 * count);
 }
 
 struct ModelUart

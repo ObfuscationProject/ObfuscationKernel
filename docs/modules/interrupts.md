@@ -176,9 +176,10 @@ if the playback gate is busy. The optional audio counters appear in
 `OK_IRQ_EVENTS` only when driven or polled.
 
 A completion and a repost can run simultaneously on different CPUs. Each
-CPU counts its own posts. CPU 0 counts served and polled passes. The report
-sums native-width counters on read, so a live snapshot can span several
-posts. Concurrent posts still set just one pending bit per source.
+CPU counts its own posts, served passes and polls. The report sums
+native-width counters on read, so a live snapshot can span several posts.
+Concurrent posts set one pending bit per source. The consumer exchanges
+that bit before checking the driven flag to acquire a racing first post.
 
 `sched::WaitRegistration` records the `WakeSource` that completed a wait:
 another thread, a timer (every timeout), an interrupt-driven device event, or
