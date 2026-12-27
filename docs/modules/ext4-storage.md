@@ -186,6 +186,9 @@ gate before admitting any name change, including direct calls. The fifth
 attempt holds it exclusively from lookup through commit. Admission and
 cleanup failures remain errors.
 
+For VFS removal both providers compare the current entry with the retained
+victim before preparing a write. A replacement makes the VFS restart the
+walk, including type and mount protection checks.
 At commit the writer checks write and search access on the parent for
 creation (including symlinks and sockets), hard links and removal. Removal
 uses the current directory and victim owners for sticky directories. The

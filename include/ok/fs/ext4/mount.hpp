@@ -6809,14 +6809,19 @@ class Ext4MountedMetadata final
             return remove_checked(name, directory, {});
         }
 
-        Status remove_checked(std::string_view name, bool directory, const ResolveContext& context) override
+        Status remove_checked(
+            std::string_view name,
+            bool directory,
+            const ResolveContext& context,
+            RemovalCheck* check = nullptr
+        ) override
         {
             const NameCommit commit;
             if (!commit.status)
             {
                 return commit.status;
             }
-            return mount_->namespace_regular(*this, name, {}, directory, false, nullptr, context);
+            return mount_->namespace_regular(*this, name, {}, directory, false, nullptr, context, check);
         }
 
         Status link(std::string_view, Node&) override
@@ -7508,7 +7513,8 @@ private:
         bool directory,
         bool replace,
         RenameAttempt* check,
-        const ResolveContext& removal = {}
+        const ResolveContext& removal = {},
+        RemovalCheck* expected = nullptr
     )
     {
         if (!reclaim_workspace_)
@@ -7555,6 +7561,18 @@ private:
             return reject(
                 check && source.status().code() == StatusCode::not_found ? check->conflict() : source.status()
             );
+        }
+        if (expected)
+        {
+            bool matches;
+            {
+                smp::ScopedSpinLock guard(lock_);
+                matches = matches_entry_locked(&expected->victim, source.value());
+            }
+            if (!matches)
+            {
+                return reject(expected->conflict());
+            }
         }
         auto source_inode = view_.inode(source.value());
         if (!source_inode)
@@ -8940,6 +8958,18 @@ private:
 #include "ok/fs/ext4/detail/mounted_regular_move.inc"
 
     // The update owns the namespace. Only slot identity needs the mount lock.
+    [[nodiscard]] bool matches_entry_locked(const Node* expected, u32 inode)
+    {
+        for (const auto& slot : nodes_)
+        {
+            if (&slot == expected && slot.inode_ == inode)
+            {
+                return authentic_node_locked(slot).ok();
+            }
+        }
+        return !expected && !inode;
+    }
+
     [[nodiscard]] Status verify_rename(
         RenameAttempt& attempt,
         MountedNode& from,
@@ -8951,18 +8981,7 @@ private:
         const auto& check = attempt.expected;
         {
             smp::ScopedSpinLock guard(lock_);
-            const auto matches = [&](const Node* expected, u32 inode)
-            {
-                for (const auto& slot : nodes_)
-                {
-                    if (&slot == expected && slot.inode_ == inode)
-                    {
-                        return authentic_node_locked(slot).ok();
-                    }
-                }
-                return !expected && !inode;
-            };
-            if (!matches(&check.source, source) || !matches(check.target, target))
+            if (!matches_entry_locked(&check.source, source) || !matches_entry_locked(check.target, target))
             {
                 return attempt.conflict();
             }

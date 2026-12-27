@@ -36,6 +36,9 @@ FAT32 mirrors and clean flags are checked. Both exFAT boot regions, checksums,
 allocation bitmap, entry-set/name checksums and ASCII upcase mapping are checked.
 
 Retained lookup/create acquires lifetime ownership within the provider operation.
+Creation and removal take the shared VFS name gate before provider admission.
+Removal compares the retained victim with the live entry, including alias
+lookups, before changing the disk. A mismatch restarts the VFS walk.
 Unlinked files remain usable through held references and release their data on
 the final release. Unexposed, retired node slots are reusable; borrowed raw-node
 identities remain tombstones for the provider lifetime. The 128-node bound counts

@@ -203,8 +203,14 @@ struct Provider final : fs::Node
         return fs::DirectoryListing{};
     }
 
-    Status remove(std::string_view, bool) override
+    Status remove_checked(
+        std::string_view name,
+        bool,
+        const ok::fs::ResolveContext&,
+        ok::fs::RemovalCheck* check
+    ) override
     {
+        CHECK(check && lookup(name) == &check->victim);
         monitor.check('x');
         return {};
     }

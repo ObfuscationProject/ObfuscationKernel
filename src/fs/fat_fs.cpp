@@ -1926,7 +1926,7 @@ Result<Node*> FatFileSystem::create(FatNode& parent, std::string_view name, cons
     return static_cast<Node*>(&node);
 }
 
-Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_directory)
+Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_directory, RemovalCheck* check)
 {
     if (name == "." || name == "..")
     {
@@ -1938,6 +1938,10 @@ Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_dir
         return found.status();
     }
     auto& node = nodes_[found.value()];
+    if (check && &check->victim != &node)
+    {
+        return check->conflict();
+    }
     if (node.directory_ != is_directory)
     {
         return Status::invalid_argument("FAT unlink type mismatch");
@@ -2201,6 +2205,11 @@ Node* FatNode::lookup(std::string_view name)
 
 Result<Node*> FatNode::create_child(std::string_view name, const InitialNodeAttributes& attributes)
 {
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
+    }
     if (!fs_)
     {
         return Status::not_found();
@@ -2225,6 +2234,11 @@ Result<Node*> FatNode::create_child(std::string_view name, const InitialNodeAttr
 
 Result<Node*> FatNode::create_child_retained(std::string_view name, const InitialNodeAttributes& attributes)
 {
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
+    }
     if (!fs_)
     {
         return Status::not_found();
@@ -2255,6 +2269,16 @@ Status FatNode::create(std::string_view name, NodeType type)
 
 Status FatNode::remove(std::string_view name, bool directory)
 {
+    return remove_checked(name, directory, {});
+}
+
+Status FatNode::remove_checked(std::string_view name, bool directory, const ResolveContext&, RemovalCheck* check)
+{
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
+    }
     if (!fs_)
     {
         return Status::not_found();
@@ -2265,7 +2289,7 @@ Status FatNode::remove(std::string_view name, bool directory)
         return guard.status;
     }
     const auto before = fs_->write_sequence_;
-    auto result = fs_->remove(*this, name, directory);
+    auto result = fs_->remove(*this, name, directory, check);
     if (!result && fs_->write_sequence_ != before)
     {
         fs_->failed_ = true;

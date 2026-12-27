@@ -579,9 +579,14 @@ Status Ext4Node::remove(std::string_view name, bool directory)
     return remove_checked(name, directory, {});
 }
 
-Status Ext4Node::remove_checked(std::string_view name, bool directory, const ResolveContext& context)
+Status Ext4Node::remove_checked(
+    std::string_view name,
+    bool directory,
+    const ResolveContext& context,
+    RemovalCheck* check
+)
 {
-    return name_operation([&] { return remove_active(name, directory, context); });
+    return name_operation([&] { return remove_active(name, directory, context, check); });
 }
 
 Status Ext4Node::chmod(u32 mode)
@@ -5170,7 +5175,12 @@ Result<bool> Ext4Node::rename_active(
     return true;
 }
 
-Status Ext4Node::remove_active(std::string_view name, bool directory, const ResolveContext& context)
+Status Ext4Node::remove_active(
+    std::string_view name,
+    bool directory,
+    const ResolveContext& context,
+    RemovalCheck* check
+)
 {
     if (!fs_ || !ino_)
     {
@@ -5200,6 +5210,10 @@ Status Ext4Node::remove_active(std::string_view name, bool directory, const Reso
         return found_victim.status();
     }
     auto* victim = static_cast<Ext4Node*>(found_victim.value());
+    if (check && &check->victim != victim)
+    {
+        return check->conflict();
+    }
     auto data = fs_->inode(victim->ino_);
     if (!data)
     {

@@ -218,8 +218,21 @@ struct DirectoryListing
 
 class VirtualFileSystem;
 class FilePageCache;
+class Node;
 struct ResolveContext;
 struct RenameCheck;
+
+struct RemovalCheck
+{
+    const Node& victim;
+    bool changed{};
+
+    Status conflict()
+    {
+        changed = true;
+        return {};
+    }
+};
 
 // Direct calls and mounts through different VFS instances share this gate.
 OK_KERNEL_STATE smp::SharedGate<smp::LockRank::ram_names> name_gate OK_KERNEL_STATE_INIT({});
@@ -362,9 +375,15 @@ public:
         return Status::unsupported("remove unavailable");
     }
 
-    virtual Status remove_checked(std::string_view name, bool directory, const ResolveContext&)
+    // A conflict leaves the name untouched and asks the VFS to repeat its checks.
+    virtual Status remove_checked(
+        std::string_view name,
+        bool directory,
+        const ResolveContext&,
+        RemovalCheck* check = nullptr
+    )
     {
-        return remove(name, directory);
+        return check ? Status::unsupported("conditional removal unavailable") : remove(name, directory);
     }
 
     // Sets the access and modification times and the change time to now.

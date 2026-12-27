@@ -39,6 +39,12 @@ public:
     Result<Node*> create_child(std::string_view name, const InitialNodeAttributes& attributes) override;
     Result<Node*> create_child_retained(std::string_view name, const InitialNodeAttributes& attributes) override;
     Status remove(std::string_view name, bool directory) override;
+    Status remove_checked(
+        std::string_view name,
+        bool directory,
+        const ResolveContext& context,
+        RemovalCheck* check = nullptr
+    ) override;
 
     Status chmod(u32) override
     {
@@ -126,7 +132,7 @@ private:
     Status extend(FatNode& node, usize clusters);
     Status publish(FatNode& node);
     Result<Node*> create(FatNode& directory, std::string_view name, const InitialNodeAttributes& attributes);
-    Status remove(FatNode& directory, std::string_view name, bool is_directory);
+    Status remove(FatNode& directory, std::string_view name, bool is_directory, RemovalCheck* check);
     Status resize(FatNode& node, u64 size);
     Status write(FatNode& node, u64 offset, std::span<const std::byte> bytes);
     Status zero(FatNode& node, u64 begin, u64 end);

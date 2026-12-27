@@ -65,7 +65,7 @@ has them all.
 | 12 | `signal` | B (gate) | 1 | The runtime's signal state: action tables, shared and per-thread queues, masks, altstacks, signal waits, poll masks, owed kernel signals, timer tables (WP7b) |
 | 13 | `net_service` | B (gate) | 1 | UDP and TCP services, their waits, the link poller and the interface configuration (WP7a; net-config) |
 | 14 | `vfs_namespace` | B (shared gate) | per VFS | Mount table and mount crossing, exclusive for mount changes and archive import |
-| 15 | `ram_names` | B (shared gate) | 1 | Shared for RAM and ext4 name commits, exclusive for the final attempt after four conflicts |
+| 15 | `ram_names` | B (shared gate) | 1 | Shared for RAM, ext4 and FAT name commits, exclusive for the final attempt after four conflicts |
 | 16 | `ofd_position` | B | per description | Offset and append mode during one file slice or seek |
 | 17 | `posix::file_write_rank` | B (gate) | 127 | Chunks within a file write slice across open descriptions |
 | 18 | `fs_provider` | B (gate) | per filesystem | Every node operation of ext4, journalled ext4, simplefs and FAT |
@@ -207,13 +207,14 @@ Whole-file locks use the pinned description directly.
 Status flags use one atomic word, so a pipe caller takes no position
 lock into wait registration.
 
-**Names in RAM and ext4.** The shared `name_gate` (rank `ram_names`) covers
+**Names in RAM, ext4 and FAT.** The shared `name_gate` (rank `ram_names`) covers
 every name change, including direct node calls and trees mounted through
 another VFS. RAM takes it before `ram_topology` and the directory locks.
 Both ext4 providers take it before operation or update admission, including
-for creation and symlinks. After four conflicts the VFS takes the gate
+for creation and symlinks. FAT takes it before its provider gate for
+creation and removal. After four conflicts the VFS takes the gate
 exclusive for the fifth walk through commit. That commit uses the existing
-hold. Other RAM and ext4 name changes can wait across device I/O. Waiting
+hold. Other RAM, ext4 and FAT name changes can wait across device I/O. Waiting
 writers hold off new readers and waiters serve interrupts. Only the number
 of attempts is bounded.
 
@@ -250,6 +251,11 @@ uses its owner's topology lock and reports a conflict to the outer VFS.
 Both ext4 providers also report changed entries before any mutation. The
 VFS repeats resolution and access checks on a conflict. Provider admission,
 I/O and cleanup errors end the operation.
+
+A VFS removal passes the retained victim to the provider. Both ext4
+providers and FAT check the entry under their operation or update gate.
+A different victim triggers a fresh walk before the VFS can remove it.
+A provider with only a name-based removal cannot perform this operation.
 
 The ext4 operation gate also covers parent permission checks for creation,
 hard links and removal, including the current sticky bit and victim owner

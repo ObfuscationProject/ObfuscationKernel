@@ -183,6 +183,9 @@ int main(int argc, char** argv)
     auto* sub = held_sub.value().node();
     auto* existing = held_existing.value().node();
     const auto stale_writes = restarted.writes;
+    RemovalCheck wrong_file{*existing};
+    CHECK(next_root->remove_checked("text", false, {}, &wrong_file) && wrong_file.changed);
+    CHECK(restarted.writes == stale_writes && next_mount->report().phase == Ext4MountPhase::readable);
     const auto conflict = [&](std::string_view from, Node& destination, std::string_view to, const RenameCheck& check)
     {
         const auto renamed = next_root->rename_checked(from, destination, to, check);

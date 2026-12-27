@@ -344,7 +344,12 @@ public:
         const ResolveContext& context
     ) override;
     Status remove(std::string_view name, bool directory) override;
-    Status remove_checked(std::string_view name, bool directory, const ResolveContext& context) override;
+    Status remove_checked(
+        std::string_view name,
+        bool directory,
+        const ResolveContext& context,
+        RemovalCheck* check = nullptr
+    ) override;
     Status chmod(u32 mode) override;
     ModeChangeResult change_mode(u32 mode, user::Credentials caller) override;
     Status chown(u32 uid, u32 gid) override;
@@ -392,7 +397,7 @@ private:
         const RenameCheck* check = nullptr
     );
     Result<FixedString<96>> directory_path_active(const Node& root) const;
-    Status remove_active(std::string_view name, bool directory, const ResolveContext& context);
+    Status remove_active(std::string_view name, bool directory, const ResolveContext& context, RemovalCheck* check);
     Status chmod_active(u32 mode);
     ModeChangeResult change_mode_active(u32 mode, user::Credentials caller);
     Status chown_active(u32 uid, u32 gid, bool clear_set_id = false);

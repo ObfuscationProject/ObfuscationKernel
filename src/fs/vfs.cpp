@@ -3360,7 +3360,10 @@ Status VirtualFileSystem::remove_unlocked(
                             return Status::not_empty("directory is not empty");
                         }
                     }
-                    return parent->remove_checked(resolved.leaf.view(), directory, context);
+                    RemovalCheck check{*node};
+                    auto status = parent->remove_checked(resolved.leaf.view(), directory, context, &check);
+                    changed = check.changed;
+                    return status;
                 }
             );
         }

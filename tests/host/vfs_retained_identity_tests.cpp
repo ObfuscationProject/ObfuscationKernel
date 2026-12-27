@@ -149,8 +149,14 @@ public:
         return static_cast<Node*>(child);
     }
 
-    Status remove(std::string_view name, bool) override
+    Status remove_checked(
+        std::string_view name,
+        bool,
+        const ok::fs::ResolveContext&,
+        ok::fs::RemovalCheck* check
+    ) override
     {
+        CHECK(check && child == &check->victim);
         CHECK(name == "file" && child && linked);
         CHECK(!child->reuse());
         linked = false;

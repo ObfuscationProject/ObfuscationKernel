@@ -282,6 +282,25 @@ void rename_changes_the_checked_nodes()
     Fixture f;
     const auto rename = [&](std::string_view from, std::string_view to)
     { return f.vfs.rename(as_user(), from, as_user(), to); };
+    // A file cannot inherit the trailing slash check of the directory it replaces.
+    for (bool slash_on_source : {false, true})
+    {
+        CHECK(f.vfs.create("/tmp/d", NodeType::directory));
+        u64 replacement{};
+        at(move,
+           false,
+           [&]
+           {
+               CHECK(f.vfs.rmdir("/tmp/d"));
+               replacement = f.make("/tmp/d");
+           });
+        CHECK(
+            f.vfs.rename(slash_on_source ? "/tmp/d/" : "/tmp/d", slash_on_source ? "/tmp/e" : "/tmp/e/").code()
+            == StatusCode::not_directory
+        );
+        CHECK(replacement && f.inode("/tmp/d") == replacement && !f.inode("/tmp/e"));
+        CHECK(f.vfs.unlink("/tmp/d"));
+    }
     // A root file takes the source's name.
     const auto own = f.make("/tmp/a", user.uid);
     u64 foreign{};

@@ -200,14 +200,18 @@ direct, name-based `rename` returns `Status::unsupported` through the VFS,
 which the Linux syscall interface maps to ENOSYS. Both ext4
 providers verify the inodes and parent access under their own serialization.
 A changed entry restarts the VFS walk. After four conflicts the fifth
-attempt excludes all RAM and ext4 name changes. The mounted metadata
+attempt excludes all RAM, ext4 and FAT name changes. The mounted metadata
 provider still requires a free destination for a cross-directory move
 and returns EEXIST if the checked destination exists.
 
+Unlink and rmdir pass the retained victim to `Node::remove_checked` outside
+the local RAM pool. Both ext4 providers and FAT compare it with the live
+entry under provider serialization before any write. A replacement restarts
+the walk as for rename. FAT creation and removal also take the name gate.
+Providers with only name-based removal return ENOSYS through the VFS.
 For checked callers, ext4 also verifies parent write and search permission
-at commit for creation, hard links and removal where supported. Unlink and
-rmdir check sticky ownership against the victim found at commit. Providers
-without checked creation or removal hooks retain the VFS prechecks.
+at commit for creation, hard links and removal where supported. Removal
+checks sticky ownership against the current victim.
 
 AF_UNIX pathname sockets bind in the RAM namespace and, with the durable
 ext4 writer, on ext4: `bind` creates a socket inode (mode `S_IFSOCK`, directory

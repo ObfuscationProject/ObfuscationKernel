@@ -204,6 +204,9 @@ int main(int argc, char** argv)
         CHECK(held);
         const std::array<std::byte, 4> content{std::byte{'o'}, std::byte{'p'}, std::byte{'e'}, std::byte{'n'}};
         CHECK(held.value().node()->write(0, content));
+        fs::RemovalCheck stale{*deleted};
+        CHECK(root->remove_checked("VFS-OPEN.TXT", false, {}, &stale) && stale.changed);
+        CHECK(root->lookup("vfs-open.txt") == held.value().node());
         CHECK(vfs.remove({}, "/media/vfs-open.txt", false));
         CHECK(!vfs.resolve({}, "/media/vfs-open.txt"));
         auto retained_data = held.value().node()->read(0, 4);
