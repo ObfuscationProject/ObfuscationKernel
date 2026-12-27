@@ -7,6 +7,26 @@ namespace ok
 class HostedExtension : public KernelExtension
 {
 public:
+    Status shutdown_capability(Kernel&) override
+    {
+        return Status::unsupported("hosted producer");
+    }
+
+    Status shutdown_transmit_idle(Kernel&) override
+    {
+        return Status::unsupported("hosted producer");
+    }
+
+    Status shutdown_preflight(Kernel&) override
+    {
+        return Status::unsupported("hosted producer");
+    }
+
+    Status shutdown_stop_producers(Kernel&) override
+    {
+        return Status::unsupported("hosted producer");
+    }
+
     Status shutdown_storage_capability(fs::VirtualFileSystem&, SystemPowerAction) override
     {
         return Status::unsupported("hosted storage");

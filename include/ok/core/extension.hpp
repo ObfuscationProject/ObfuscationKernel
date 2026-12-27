@@ -80,28 +80,16 @@ public:
     virtual Status shutdown_storage_seal(fs::VirtualFileSystem&, const ShutdownStorageBarrier&) = 0;
 
     // PREPARE runs alongside unlocked requests, including getrandom.
-    virtual Status shutdown_capability(Kernel&)
-    {
-        return Status::unsupported("distribution shutdown capability is unqualified");
-    }
+    virtual Status shutdown_capability(Kernel&) = 0;
 
     // Sample only submitted TX. would_block requests another bounded sample.
-    virtual Status shutdown_transmit_idle(Kernel&)
-    {
-        return Status::unsupported("distribution TX drain is unqualified");
-    }
+    virtual Status shutdown_transmit_idle(Kernel&) = 0;
 
     // Revalidate the inventory and idle queues after native steps drain.
-    virtual Status shutdown_preflight(Kernel&)
-    {
-        return Status::unsupported("distribution producer retirement is unqualified");
-    }
+    virtual Status shutdown_preflight(Kernel&) = 0;
 
     // Called once after global admission closes; storage/serial stay alive.
-    virtual Status shutdown_stop_producers(Kernel&)
-    {
-        return Status::unsupported("distribution producer retirement is unqualified");
-    }
+    virtual Status shutdown_stop_producers(Kernel&) = 0;
 
     // One call transfers one complete Ethernet frame. These coarse runtime
     // device-service boundaries do not parse protocol bytes in the OS driver.
@@ -147,11 +135,6 @@ public:
     }
 };
 
-// SDK consumers can reject inherited refusal stubs at build time.
 template <class T>
-concept ShutdownExtension =
-    std::derived_from<T, KernelExtension>
-    && !std::same_as<decltype(&T::shutdown_capability), decltype(&KernelExtension::shutdown_capability)>
-    && !std::same_as<decltype(&T::shutdown_preflight), decltype(&KernelExtension::shutdown_preflight)>
-    && !std::same_as<decltype(&T::shutdown_stop_producers), decltype(&KernelExtension::shutdown_stop_producers)>;
+concept ShutdownExtension = std::derived_from<T, KernelExtension> && !std::is_abstract_v<T>;
 } // namespace ok

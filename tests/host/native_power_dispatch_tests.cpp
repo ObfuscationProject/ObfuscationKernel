@@ -186,6 +186,24 @@ public:
 
 static_assert(std::is_abstract_v<LegacyExtension>);
 static_assert(!ShutdownExtension<LegacyExtension>);
+
+struct MissingDrain : KernelExtension
+{
+    Status shutdown_storage_capability(fs::VirtualFileSystem&, SystemPowerAction) override;
+    Status shutdown_storage_preflight(fs::VirtualFileSystem&, SystemPowerAction) override;
+    Status shutdown_storage_seal(fs::VirtualFileSystem&, const ShutdownStorageBarrier&) override;
+    Status shutdown_capability(Kernel&) override;
+    Status shutdown_preflight(Kernel&) override;
+    Status shutdown_stop_producers(Kernel&) override;
+};
+
+struct HiddenDrain : MissingDrain
+{
+    using MissingDrain::shutdown_transmit_idle;
+    Status shutdown_transmit_idle(const Kernel&);
+};
+
+static_assert(!ShutdownExtension<MissingDrain> && !ShutdownExtension<HiddenDrain>);
 static_assert(ShutdownExtension<NetworkExtension>);
 NetworkExtension network;
 
