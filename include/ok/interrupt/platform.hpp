@@ -45,8 +45,47 @@ Status start_platform_irqs();
 [[nodiscard]] bool platform_irqs_supported();
 Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context);
 Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context);
-// A seat driver's bottom half reports only records it just staged for poll().
-void post_input_records(IrqLine line, const display::InputDevice& device, usize added);
+class InputIrq;
+Status bind_input_irq(InputIrq& binding, IrqLine line, IrqTrigger trigger);
+Status unbind_input_irq(InputIrq& binding);
+void post_input_records(const InputIrq& binding, usize added);
+
+// The callback reports only new records staged for this device's poll().
+class InputIrq final
+{
+public:
+    using Handler = void (*)(InputIrq&);
+
+    constexpr InputIrq(display::InputDevice& device, Handler handler)
+        : device_(device)
+        , handler_(handler)
+    {
+    }
+
+    InputIrq(const InputIrq&) = delete;
+    InputIrq& operator=(const InputIrq&) = delete;
+
+    display::InputDevice& device() const
+    {
+        return device_;
+    }
+
+    void post_records(usize added) const
+    {
+        post_input_records(*this, added);
+    }
+
+private:
+    friend Status bind_input_irq(InputIrq&, IrqLine, IrqTrigger);
+    friend Status unbind_input_irq(InputIrq&);
+    friend void post_input_records(const InputIrq&, usize);
+    static void invoke(void*, IrqLine);
+    display::InputDevice& device_;
+    const Handler handler_;
+    IrqLine line_{};
+    bool bound_{};
+};
+
 // Runs pending bottom halves on the calling CPU.
 usize drain_platform_irqs();
 // From a user-mode TrapKind::interrupt on boards whose trap path does not claim

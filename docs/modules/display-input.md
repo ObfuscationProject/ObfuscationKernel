@@ -91,11 +91,14 @@ while a revocation event remains readable. A mode change wakes from its
 ioctl. A woken read re-dispatches.
 
 While a lease is active the kernel publishes the attached input devices
-for IRQ handlers. ObfuscationOS input drivers must call
-`interrupt::post_input_records(line, device, added)` from the bottom half
-after publishing new records for `poll()`. Pass the number actually queued.
-An empty harvest, an unrelated device, or a call outside that line's
-handler on the calling CPU cannot post seat work. On the PC, while the
+for IRQ handlers. Construct an `interrupt::InputIrq` with the device and
+callback. Bind and remove it with `bind_input_irq` and `unbind_input_irq`
+under the kernel lock. Keep it alive through removal. The callback calls
+`binding.post_records(added)` after publishing records for `poll()`.
+Only the currently executing callback on this CPU can post through its
+own binding. Another handler on that line and a nested drain cannot borrow
+it. The driver still answers for the count actually staged. Zero never
+posts. On the PC, while the
 8042 is lent, the rescue handlers skip their input post. The PS/2 driver
 must share ISA IRQs 1 and 12 (resolve each with `isa_irq_line` and edge
 trigger), serialize harvesting across both lines and notify for records

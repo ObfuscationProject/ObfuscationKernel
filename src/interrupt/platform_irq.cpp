@@ -514,13 +514,13 @@ bool platform_irqs_supported()
 
 namespace
 {
-Status bind_line(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context)
+Status bind_line(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context, uptr callback = 0)
 {
     if (!platform_irqs_started())
     {
         return Status::not_initialized("platform interrupts are not started");
     }
-    return router.bind(line, trigger, handler, context, spread_target(line, ~u32{0}));
+    return router.bind(line, trigger, handler, context, spread_target(line, ~u32{0}), callback);
 }
 
 } // namespace
@@ -577,9 +577,54 @@ Status unbind_platform_irq(IrqLine line, IrqHandler handler, void* context)
     return router.unbind(line, handler, context);
 }
 
-void post_input_records(IrqLine line, const display::InputDevice& device, usize added)
+void InputIrq::invoke(void* context, IrqLine)
 {
-    if (!added || !router.running_here(line))
+    auto& binding = *static_cast<InputIrq*>(context);
+    binding.handler_(binding);
+}
+
+Status bind_input_irq(InputIrq& binding, IrqLine line, IrqTrigger trigger)
+{
+    if (!smp::require_bkl("bind_input_irq"))
+    {
+        return Status::denied("input attachment requires the kernel lock");
+    }
+    if (!binding.handler_ || binding.bound_)
+    {
+        return Status::invalid_argument("invalid input binding");
+    }
+    binding.line_ = line;
+    auto status = bind_line(line, trigger, InputIrq::invoke, &binding, reinterpret_cast<uptr>(binding.handler_));
+    binding.bound_ = status.ok();
+    return status;
+}
+
+Status unbind_input_irq(InputIrq& binding)
+{
+    if (!smp::require_bkl("unbind_input_irq"))
+    {
+        return Status::denied("input removal requires the kernel lock");
+    }
+    if (!binding.bound_)
+    {
+        return Status::not_found("input has no IRQ");
+    }
+    if (router.running_here(binding.line_))
+    {
+        return Status::busy("cannot remove an active input callback");
+    }
+    auto status = router.unbind(binding.line_, InputIrq::invoke, &binding);
+    if (status)
+    {
+        binding.bound_ = false;
+    }
+    return status;
+}
+
+void post_input_records(const InputIrq& binding, usize added)
+{
+    const auto& device = binding.device();
+    if (!added || !router.invoking(InputIrq::invoke, &binding))
     {
         return;
     }

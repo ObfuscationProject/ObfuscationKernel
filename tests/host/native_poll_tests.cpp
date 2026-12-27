@@ -254,20 +254,44 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     }
     CHECK(native::display_service(kernel, 2) && sequence() == wakes);
     CHECK(interrupt::start_platform_irqs());
-    const auto handler = +[](void* context, interrupt::IrqLine line)
-    {
-        auto& device = *static_cast<Keyboard*>(context);
-        if (device.incoming)
-        {
-            device.key_ready = true;
-        }
-        interrupt::post_input_records(line, device, device.incoming ? 1 : 0);
-    };
     static Keyboard foreign;
-    const auto unrelated = +[](void*, interrupt::IrqLine line) { interrupt::post_input_records(line, foreign, 1); };
+    static interrupt::InputIrq binding(
+        keyboard,
+        +[](interrupt::InputIrq& self)
+        {
+            auto& device = static_cast<Keyboard&>(self.device());
+            if (device.incoming)
+            {
+                device.key_ready = true;
+                ok_interrupt_top_half(6);
+                CHECK(interrupt::drain_platform_irqs() == 1);
+            }
+            self.post_records(device.incoming ? 1 : 0);
+        }
+    );
+    static interrupt::InputIrq unrelated(
+        foreign,
+        +[](interrupt::InputIrq& self)
+        {
+            const auto before = interrupt::events_posted();
+            binding.post_records(1);
+            self.post_records(1);
+            CHECK(interrupt::events_posted() == before);
+        }
+    );
+    const auto peer = +[](interrupt::InputIrq&)
+    {
+        const auto before = interrupt::events_posted();
+        binding.post_records(1);
+        CHECK(interrupt::events_posted() == before);
+    };
+    static interrupt::InputIrq shared(foreign, peer);
     const auto nic = +[](void*, interrupt::IrqLine) { interrupt::post_event(interrupt::EventSource::network); };
-    CHECK(interrupt::bind_platform_irq(6, interrupt::IrqTrigger::level, unrelated, nullptr));
-    CHECK(interrupt::bind_platform_irq(5, interrupt::IrqTrigger::level, handler, &keyboard));
+    CHECK(interrupt::bind_input_irq(unrelated, 6, interrupt::IrqTrigger::level));
+    CHECK(interrupt::bind_input_irq(shared, 5, interrupt::IrqTrigger::level));
+    CHECK(interrupt::platform_irq_handlers_within(reinterpret_cast<uptr>(peer), 1) == 1);
+    CHECK(interrupt::bind_input_irq(binding, 5, interrupt::IrqTrigger::level));
+    CHECK(!interrupt::bind_input_irq(binding, 6, interrupt::IrqTrigger::level));
     CHECK(interrupt::bind_platform_irq(7, interrupt::IrqTrigger::level, nic, nullptr));
     static usize kicks{};
     smp::detail::online.store(3);
@@ -284,7 +308,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     };
     read_input();
     CHECK(!complete && process.leader().wait_registration.active());
-    interrupt::post_input_records(5, keyboard, 1); // Outside a handler.
+    binding.post_records(1); // Outside a handler.
     CHECK(!interrupt::events_posted());
     deliver(6);
     CHECK(!kicks && !interrupt::events_posted());
@@ -322,8 +346,10 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
     smp::detail::ipi_sender = nullptr;
     smp::detail::online.store(1);
     smp::cpu_record(0).ipi_pending.store(0);
-    CHECK(interrupt::unbind_platform_irq(5, handler, &keyboard));
-    CHECK(interrupt::unbind_platform_irq(6, unrelated, nullptr));
+    CHECK(interrupt::unbind_input_irq(binding));
+    CHECK(interrupt::unbind_input_irq(shared));
+    CHECK(!interrupt::platform_irq_handlers_within(reinterpret_cast<uptr>(peer), 1));
+    CHECK(interrupt::unbind_input_irq(unrelated));
     CHECK(interrupt::unbind_platform_irq(7, nic, nullptr));
     CHECK(!native::display_service(kernel, 3) && sequence() == wakes);
     control(OK_SEAT_IOC_ACQUIRE);

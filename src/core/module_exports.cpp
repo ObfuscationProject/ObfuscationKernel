@@ -233,6 +233,8 @@ namespace
     OK_MODULE_EXPORT(interrupt::pci_intx_line);
     OK_MODULE_EXPORT(interrupt::virtio_mmio_line);
     OK_MODULE_EXPORT(interrupt::post_event);
+    OK_MODULE_EXPORT(interrupt::bind_input_irq);
+    OK_MODULE_EXPORT(interrupt::unbind_input_irq);
     OK_MODULE_EXPORT(interrupt::post_input_records);
 #if defined(OK_KERNEL_FREESTANDING) && (defined(__x86_64__) || defined(__i386__))
     OK_MODULE_EXPORT(interrupt::isa_irq_line);

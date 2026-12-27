@@ -216,7 +216,14 @@ public:
 
     // The first handler configures the line, routes it to `target` on a
     // routable chip (to CPU 0 when `target` cannot take it) and unmasks it.
-    Status bind(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context, smp::CpuId target = 0)
+    Status bind(
+        IrqLine line,
+        IrqTrigger trigger,
+        IrqHandler handler,
+        void* context,
+        smp::CpuId target = 0,
+        uptr callback = 0
+    )
     {
         if (line >= chip_.line_count() || line >= max_irq_lines || handler == nullptr)
         {
@@ -260,7 +267,7 @@ public:
                 }
             }
         }
-        entry.handlers[entry.count++] = {handler, context};
+        entry.handlers[entry.count++] = {handler, context, callback};
         if (entry.count == 1)
         {
             if (auto unmasked = chip_.unmask(line); !unmasked.ok())
@@ -421,7 +428,9 @@ public:
             {
                 const auto handler = reinterpret_cast<uptr>(entry.handlers[i].handler);
                 const auto context = reinterpret_cast<uptr>(entry.handlers[i].context);
-                if ((handler >= begin && handler - begin < size) || (context >= begin && context - begin < size))
+                const auto callback = entry.handlers[i].callback;
+                if ((handler >= begin && handler - begin < size) || (context >= begin && context - begin < size)
+                    || (callback && callback >= begin && callback - begin < size))
                 {
                     ++found;
                 }
@@ -477,7 +486,7 @@ public:
     // Bottom half: runs every pending line's handlers once and re-enables it.
     usize drain()
     {
-        if (!any_pending_.exchange(false, std::memory_order_acq_rel))
+        if (smp::current_cpu() >= smp::max_cpus || !any_pending_.exchange(false, std::memory_order_acq_rel))
         {
             return 0;
         }
@@ -526,7 +535,11 @@ public:
                 arch::synchronize_published_code();
                 for (usize i = 0; i < count; ++i)
                 {
+                    auto& current = invoking_[smp::current_cpu()];
+                    const auto previous = current;
+                    current = handlers[i];
                     handlers[i].handler(handlers[i].context, line);
+                    current = previous;
                 }
                 Guard guard(lock_);
                 bump(serviced_[line]);
@@ -552,6 +565,17 @@ public:
     [[nodiscard]] bool running(IrqLine line) const
     {
         return line < max_irq_lines && lines_[line].running.load(std::memory_order_acquire) != 0;
+    }
+
+    // Only this CPU reads its innermost callback, including during nested drains.
+    [[nodiscard]] bool invoking(IrqHandler handler, const void* context) const
+    {
+        if (smp::current_cpu() >= smp::max_cpus)
+        {
+            return false;
+        }
+        const auto& current = invoking_[smp::current_cpu()];
+        return current.handler == handler && current.context == context;
     }
 
     [[nodiscard]] bool running_here(IrqLine line) const
@@ -594,6 +618,7 @@ private:
     {
         IrqHandler handler{nullptr};
         void* context{nullptr};
+        uptr callback{}; // A module callback behind a kernel wrapper.
     };
 
     struct Line
@@ -675,6 +700,7 @@ private:
     Chip& chip_;
     mutable smp::RankedSpinLock<smp::LockRank::irq_router> lock_{};
     std::array<Line, max_irq_lines> lines_{};
+    std::array<Handler, smp::max_cpus> invoking_{};
     std::array<std::atomic<usize>, max_irq_lines> delivered_{};
     std::array<std::atomic<usize>, max_irq_lines> serviced_{};
     std::atomic<bool> any_pending_{false};
