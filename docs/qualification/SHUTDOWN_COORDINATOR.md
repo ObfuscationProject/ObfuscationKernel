@@ -110,7 +110,10 @@ substitute record deletion. Its report covers backend address-space tables,
 entry stack leases/quarantine, VM/mapping pages, shared-file references, object
 pool pages, syscall origin borrows, VFS continuations, waits and signal owners.
 Backend orphan owners and previously contained cleanup errors refuse admission.
-Shared/page ownership is verified again after scheduler resource drainage.
+After scheduler resource drainage, the runtime retries remaining
+[mapped file writes](../modules/ext4-storage.md#mapped-file-io) and runs
+their barriers before checking shared and page ownership. A continuing
+write failure stops shutdown with that status before the clean seal.
 
 Kernel service entries and module/driver/scheduler admission are closed once.
 Cleanup can release owners but cannot restart supervision or issue new scheduling,

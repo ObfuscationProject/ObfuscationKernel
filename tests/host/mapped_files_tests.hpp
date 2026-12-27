@@ -8,6 +8,7 @@ class MappingDisk final : public driver::BlockDevice
 public:
     std::FILE* image{};
     bool fail{};
+    usize flushes{};
     sched::ProcessResources* owner{};
     fs::Node* node{};
     uptr address{};
@@ -51,6 +52,7 @@ public:
 
     Status flush() override
     {
+        ++flushes;
         CHECK(!std::fflush(image));
         return {};
     }
@@ -103,6 +105,50 @@ int main(int argc, char** argv)
     CHECK(!shared(node, 0, size, 3, true));
     mock::fail_update = false;
     CHECK(mock::used_frames() == initial);
+    if (argc == 2)
+    {
+        auto* many = root->create_child_retained("many", {}).value();
+        CHECK(many->truncate(64 * size));
+        std::array<uptr, 16> ranges{};
+        auto length = [&](usize i) { return (i + 1 == ranges.size() ? 63 : 64) * size; };
+        for (usize i = 0; i < ranges.size(); ++i)
+        {
+            auto range = shared(many, 0, length(i), 3, true);
+            CHECK(range);
+            ranges[i] = range.value();
+        }
+        // A failed two-page reservation must give the first slot back.
+        CHECK(shared(node, 0, size * 2, 3, true).status().code() == StatusCode::no_memory);
+        const auto last = shared(node, 0, size, 3, true).value();
+        CHECK(shared(many, 0, size, 3, true).status().code() == StatusCode::no_memory);
+        sched::ProcessResources peer;
+        CHECK(peer.native_pages.reserve(native::page_pool, 2, true));
+        {
+            const native::ShmGate::Guard mappings(native::shm_gate);
+            const sched::AddressSpaceGate::Hold hold(r.mm);
+            for (auto at : {ranges.front(), ranges.front() + size})
+            {
+                const auto* page = mock::page(r.native_space, at);
+                CHECK(page && native::disk::inherit(peer, *page, *native::owned_frame(r.native_pages, *page)));
+            }
+            peer.native_space = native::create_page_space(peer.native_pages).value();
+        }
+        const auto before = mock::updates;
+        CHECK(many->truncate(0));
+        CHECK(mock::updates == before + 2);
+        CHECK(mock::page(r.native_space, last));
+        CHECK(!mock::page(peer.native_space, ranges.front() + size));
+        native::release_address_space(peer);
+        for (usize i = 0; i < ranges.size(); ++i)
+        {
+            CHECK(!mock::page(r.native_space, ranges[i]));
+            CHECK(!mock::page(r.native_space, ranges[i] + length(i) - size));
+            CHECK(native::native_munmap(r, ranges[i], length(i)));
+        }
+        CHECK(native::native_munmap(r, last, size));
+        CHECK(many->release() && root->remove("many", false));
+        CHECK(mock::used_frames() == initial);
+    }
     const auto base = shared(node, 0, size * 4, 3, true).value();
     const auto second = shared(linked, size, size, 1, false).value();
     const auto addr = base + size;
@@ -134,11 +180,104 @@ int main(int argc, char** argv)
     CHECK(!node->page_cache()->lookup(1));
     CHECK(pressure->release() && root->remove("pressure", false));
     CHECK(linked->read(size + 1, 1).value().data[0] == std::byte{42});
+    if (argc == 3 && std::string_view(argv[2]) == "enospc")
+    {
+        auto* other = root->create_child_retained("other", {}).value();
+        std::array<std::byte, size> block{};
+        usize end{};
+        for (;;)
+        {
+            const auto status = other->write(end, block);
+            if (!status)
+            {
+                CHECK(status.code() == StatusCode::no_space && end >= 2 * size);
+                break;
+            }
+            end += size;
+        }
+        const auto good = shared(other, 0, size, 3, true).value();
+        CHECK(good == second + size);
+        put(good, 71);
+        auto before = device.flushes;
+        CHECK(other->sync_persistent() && device.flushes > before);
+        CHECK(hw::user_range(r.native_space, addr, 1, true));
+        CHECK(!native::disk::find(*other)->dirty);
+        const auto full = [&](Status status)
+        {
+            CHECK(status.code() == StatusCode::no_space && device.flushes > before);
+            before = device.flushes;
+        };
+        before = device.flushes;
+        full(node->sync());
+        put(good, 72);
+        full(native::native_msync(r, second, 2 * size, 4));
+        CHECK(!native::disk::find(*other)->dirty);
+        put(good, 73);
+        full(volume.sync());
+        CHECK(!native::disk::find(*other)->dirty);
+        full(vfs.detach(mount.value()));
+        full(volume.freeze_clean());
+        CHECK(!volume.durable_report().frozen);
+        CHECK(volume.commit_due(1));
+        CHECK(other->sync() && root->sync());
+
+        // The first unmap must preserve the other alias even on a full disk.
+        const auto frames = mock::used_frames();
+        auto* orphan = root->create_child_retained("orphan", {}).value();
+        CHECK(orphan->truncate(size));
+        const auto first = shared(orphan, 0, size, 3, true).value();
+        const auto alias = shared(orphan, 0, size, 1, false).value();
+        CHECK(root->remove("orphan", false) && orphan->release());
+        put(first, 97);
+        CHECK(native::native_munmap(r, first, size));
+        CHECK(native::disk::find(*orphan)->dirty);
+        CHECK(*reinterpret_cast<std::byte*>(record(alias)->physical_address) == std::byte{97});
+        CHECK(native::native_munmap(r, alias, size));
+        CHECK(!native::disk::find(*orphan) && mock::used_frames() == frames);
+        CHECK(native::runtime_failure);
+
+        CHECK(other->truncate(end - size));
+        CHECK(volume.sync());
+        CHECK(!native::disk::find(*node)->dirty);
+        CHECK(other->sync());
+        before = device.flushes;
+        full(linked->sync());
+        CHECK(node->sync());
+        CHECK(node->read(size + 1, 1).value().data[0] == std::byte{42});
+
+        // Keep a second hole dirty through retirement and the final shutdown retry.
+        put(base, 81);
+        CHECK(native::native_munmap(r, good, size));
+        native::release_address_space(r);
+        CHECK(native::disk::find(*node)->dirty && mock::used_frames() == 1);
+        before = device.flushes;
+        full(native::shutdown_mapped_files());
+        full(volume.freeze_clean());
+        CHECK(!volume.durable_report().frozen);
+        CHECK(root->remove("link", false) && linked->release());
+        CHECK(native::disk::find(*node));
+        CHECK(root->remove("db", false));
+        CHECK(node->release());
+        CHECK(native::shutdown_mapped_files());
+        CHECK(!mock::used_frames() && !native::disk::find(*node) && native::runtime_failure);
+        CHECK(other->release() && vfs.detach(mount.value()) && volume.freeze_clean());
+        CHECK(!smp::lock_violation_count(smp::current_cpu()));
+        CHECK(!std::fclose(device.image));
+        std::puts("PASS mapped ENOSPC isolation, barriers, retry and shutdown");
+        return 0;
+    }
     if (argc == 3)
     {
+        auto* orphan = root->create_child_retained("orphan", {}).value();
+        CHECK(orphan->truncate(size));
+        const auto unlinked = shared(orphan, 0, size, 3, true).value();
+        CHECK(root->remove("orphan", false) && orphan->release());
         device.fail = true;
         CHECK(native::native_msync(r, addr, size, 4).code() == StatusCode::io_error);
         CHECK(node->sync().code() == StatusCode::io_error);
+        // Final release now fails while draining the orphan on the quarantined mount.
+        CHECK(native::native_munmap(r, unlinked, size));
+        CHECK(!native::disk::find(*orphan) && native::runtime_failure);
         native::release_address_space(r);
         CHECK(!std::fclose(device.image));
         std::puts("PASS mapped write-back device failure reaches msync and fsync");

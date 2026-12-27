@@ -260,18 +260,21 @@ provider reuse the hold. A provider still owns its own gate for each
 operation. Never call a provider under `shm_gate`, `mm` or `page_cache`.
 
 A write fault holds mm and takes `page_cache` only to queue its page.
-Retirement unlinks an alias under the same spin lock. The outer VM call
-drains queued file work after releasing mm. The periodic runtime pass
-also retries cleanup after a pin or quarantine held up release.
+Admission and retirement update the alias links and per-process counts
+under the same spin lock. The outer VM call drains queued file work after
+releasing mm. The periodic runtime pass also retries cleanup after a pin
+or quarantine held up release.
 
 A write-back or shrink walk holds `mapped_file` and `shm_gate`, excluding
 alias creation by mmap and fork and keeping process owners alive. It
-copies one reverse link under `page_cache`, drops the spin lock, then
-rechecks the slot and address under that owner's mm. Unmapped links
-cannot be reused during the walk. Only one mm is held at a time.
-Translation updates and quiescence finish before the provider write
-or truncate starts. Recovery of a revoked page drops mm before taking
-the file and shared-memory gates, then verifies the current record.
+cannot reuse a retired alias during the walk. Write-back snapshots one
+reverse link under `page_cache` and rechecks the slot and address under
+the owner's mm. Shrink collects affected owners under `page_cache`, then
+scans each live directory under its mm. It stages all revocations for that
+owner in a single copy. Only one mm is held at a time. Translation updates
+and quiescence finish before the provider write or truncate starts.
+Recovery of a revoked page drops mm before taking the file and
+shared-memory gates, then verifies the current record.
 
 ## Storage and other locks
 

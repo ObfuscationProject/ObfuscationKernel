@@ -31,6 +31,10 @@ def main():
             fsck_clean(image, f'mapped files/{block_size}')
             print(f'PASS hosted shared file mappings and e2fsck ({block_size})', flush=True)
             if block_size == 4096:
+                image = work / 'enospc.img'
+                mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
+                subprocess.run([binary, image, 'enospc'], check=True)
+                fsck_clean(image, 'mapped ENOSPC')
                 image = work / 'failure.img'
                 mkfs(image, block_size, BASE + ',dir_index,metadata_csum', '32M')
                 subprocess.run([binary, image, 'failure'], check=True)

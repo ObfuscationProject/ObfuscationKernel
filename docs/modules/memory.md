@@ -275,11 +275,16 @@ or later by mprotect, requires a writable description at mmap.
 The runtime keeps one native frame per retained node and aligned 4 KiB
 offset. Hard links, independent opens and fork share that frame. The
 [provider rules](ext4-storage.md#mapped-file-io) make it authoritative until
-its last alias and pin go away and write-back succeeds. A private snapshot
-reads the current contents through the same provider. The shared frame
-uses the native user quota, with one address-space charge per alias.
+its last alias and pin go away and write-back succeeds. Retirement drops
+unwritable pages once the file has neither links nor mappings. A private
+snapshot reads the current contents through the same provider. The shared
+frame uses the native user quota, with one address-space charge per alias.
+
 The fixed runtime tables hold 64 files, 1024 distinct pages and 4096
-aliases in total. All pages, including inaccessible ones, are allocated
+aliases in total. Each process can hold at most 1024 aliases across
+ordinary shared files, including staged mappings and pages beyond EOF.
+Fork charges the child separately. Retirement and rollback return the
+slots. All pages, including inaccessible ones, are allocated
 during mmap. Limits and failed staging return an error without publishing
 partial mappings. Clean unused frames are released on retirement. There is
 no eviction of live mappings or swap. mremap can shrink, but cannot
@@ -298,8 +303,9 @@ Holes inside the file read as zero. A write fault does not reserve disk
 space. A later write-back may allocate all blocks covered by the page
 up to EOF. The last partial page is zero-filled and never extends the file.
 A whole page beyond EOF takes the same SIGBUS termination path as named
-shared memory. Shrink revokes whole pages under each owner's mm and
-checks pins before calling the provider. A refusal leaves the old size
+shared memory. Shrink revokes whole pages under each owner's mm with one
+directory clone and one translation update per affected owner. It checks
+pins before calling the provider. A refusal leaves the old size
 and bytes available for fault recovery. Successful shrink clears the cut
 bytes and drops dirty entries for whole pages beyond EOF so that regrowth
 keeps those holes sparse. Growth clears the old partial tail again and
@@ -308,8 +314,10 @@ Revocation can fail under
 directory allocation pressure or with EBUSY on a pin.
 
 Linux msync accepts MS_SYNC, MS_ASYNC and MS_INVALIDATE. The two timing
-flags conflict. Both modes run synchronously and use the mount-wide
-ext4 sync barrier. The cache is coherent, so invalidate needs no reload.
+flags conflict. Both modes synchronously transfer dirty pages for each
+file selected by the range and run its mount-wide ext4 barrier. A failed
+file does not prevent the remaining syncs. The cache is coherent, so
+invalidate needs no reload.
 An unmapped page returns ENOMEM. Anonymous pages, private snapshots,
 memfds and named memory have no disk work. Driver mapping areas are
 outside this interface. See [locking](locking.md#ordinary-file-mappings)

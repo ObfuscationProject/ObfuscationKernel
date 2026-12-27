@@ -2195,7 +2195,8 @@ Status VirtualFileSystem::detach(VfsMountHandle mount)
     const mapped::Hold hold(cached);
     if (cached)
     {
-        if (auto status = mapped::flush(entry.root->filesystem_identity(), false, true); !status)
+        const auto transfer = mapped::flush(entry.root->filesystem_identity(), mapped::Flush::seal);
+        if (auto status = preserve_operation(transfer, entry.root->sync()); !status)
         {
             return status;
         }

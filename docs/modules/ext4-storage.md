@@ -141,23 +141,44 @@ expose an older disk copy. Unmapped offsets always use the storage cache.
 The VM writes dirty pages through Ext4Node::write, clipped to the current
 size. This uses the ordinary allocation, undo, journal and ordered data
 paths. The provider skips copying this write back over a concurrent mapped
-store. Only a clean, unaliased, unpinned frame can leave the index. At
-that point the storage cache or its committed backing contains the file
-bytes. The node remains retained through close, unlink and replacement.
+store. The node remains retained through close, unlink and replacement.
 
 munmap, MAP_FIXED replacement, exec and exit transfer dirty data to the
 writer after retiring translations. These operations do not force a
 device flush. Each commit_due poll also transfers mapped changes before
-the batch age and pressure checks. msync, fsync, fdatasync, persistent
-sync and filesystem sync drain mappings before the existing durability
-barrier. A failed transfer stays queued. Background and retirement errors
-are reported by the next explicit sync on the mount even after a successful
-retry. Device failures keep the existing mount quarantine. Detach and
-freeze_clean refuse outstanding mappings or pins.
+the batch age and pressure checks. Clean frames leave the index once
+their aliases and pins are gone. A failed transfer stays queued for retry
+while the file has a link or a mapping. Once both are gone, retirement
+discards any remaining dirty data and saved error. A failed final node
+release consumes the reference and remains a provider failure. It does
+not stop userland.
+
+fsync, fdatasync and persistent sync transfer mapped changes for the
+named node only. Hard links share one node. msync selects each file
+in the range once and completes all selected syncs. Filesystem sync,
+detach and freeze_clean visit the whole mount. All run the mount's
+durability barrier even after a transfer error and return the first
+failure. This commits other staged data even when a sparse page needs
+space the volume lacks. Device failures still quarantine the mount.
+
+The first pending background, retirement or mount-wide transfer error
+stays with the file until its next explicit file sync, even if a retry
+has succeeded. A mount-wide sync reports current failures without
+consuming the saved error. A fresh failed write on a later sync is a new
+failure. Clean frames can be freed while the file retains a saved error.
+
+Detach and freeze_clean refuse live mappings and pins. After userland
+retires, shutdown retries remaining files before checking native frame
+ownership. A successful final transfer and barrier supersede historical
+errors. If a linked page still cannot be written, shutdown reports the
+error, retains the page and refuses the clean seal and power action.
+A completed barrier alone never authorizes a clean seal.
 
 Run `python3 -B scripts/test_mapped_files.py` and repeat with `--eager`.
 These hosted checks use the VM mock and real ext4 code on 1, 2 and 4 KiB
-block images. They do not exercise guest faults or disk transports.
+block images. A full 4 KiB-block image exercises ENOSPC separately from
+the injected device failure. These checks do not exercise guest faults
+or disk transports.
 
 ## A commit keeps the CPU
 

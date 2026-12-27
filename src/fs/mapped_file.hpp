@@ -33,6 +33,13 @@ private:
     bool acquired_;
 };
 
+enum class Flush
+{
+    background,
+    sync,
+    seal
+};
+
 // Bound by the runtime on first use. A provider opts in by exposing its
 // page cache and observing these hooks under the gate.
 struct Operations
@@ -41,13 +48,13 @@ struct Operations
     void (*written)(Node&, usize, std::span<const std::byte>);
     Status (*shrink)(Node&, usize);
     void (*resized)(Node&, usize);
-    Status (*flush)(const void* filesystem, bool background, bool freeze);
+    Status (*flush)(const void* filesystem, Flush mode, const Node* target);
 };
 
 inline constinit const Operations* operations{};
 
-inline Status flush(const void* filesystem, bool background = false, bool freeze = false)
+inline Status flush(const void* filesystem, Flush mode, const Node* target = nullptr)
 {
-    return operations ? operations->flush(filesystem, background, freeze) : Status{};
+    return operations ? operations->flush(filesystem, mode, target) : Status{};
 }
 } // namespace ok::fs::mapped

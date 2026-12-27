@@ -284,14 +284,9 @@ Status Ext4FileSystem::sync()
         return Status::busy("ext4 backend operation is active");
     }
     const mapped::Hold hold(write_back());
-    if (write_back())
-    {
-        if (auto status = mapped::flush(this); !status)
-        {
-            return status;
-        }
-    }
-    return operation(nullptr, [&] { return sync_active(); });
+    const auto transfer = write_back() ? mapped::flush(this, mapped::Flush::sync) : Status{};
+    const auto barrier = operation(nullptr, [&] { return sync_active(); });
+    return transfer ? barrier : transfer;
 }
 
 Result<Metadata> Ext4Node::query_metadata() const
@@ -988,14 +983,8 @@ Status Ext4FileSystem::freeze_clean()
         return Status::busy("ext4 backend operation is active");
     }
     const mapped::Hold hold(write_back());
-    if (write_back())
-    {
-        if (auto status = mapped::flush(this, false, true); !status)
-        {
-            return status;
-        }
-    }
-    return operation(
+    const auto transfer = write_back() ? mapped::flush(this, mapped::Flush::seal) : Status{};
+    const auto sealed = operation(
         nullptr,
         [&]() -> Status
         {
@@ -1003,22 +992,20 @@ Status Ext4FileSystem::freeze_clean()
             {
                 return Status::unsupported("ext4 clean seal needs a writable durable mount");
             }
-            if (failed_)
+            if (!transfer || failed_)
             {
-                return Status::io_error("ext4 I/O failed; offline fsck required");
+                return sync_active();
             }
-            if (auto status = root_retention_.begin_drain(); !status)
+            const auto admission = root_retention_.begin_drain();
+            const auto barrier = sync_active();
+            if (!admission)
             {
-                return status;
+                return admission;
             }
-            if (auto status = drain_detached(); !status)
-            {
-                return status;
-            }
-            if (auto status = journal_quiesce(); !status)
+            if (!barrier)
             {
                 root_retention_.stop_admission();
-                return status;
+                return barrier;
             }
             writable_ = false;
             frozen_ = true;
@@ -1026,6 +1013,7 @@ Status Ext4FileSystem::freeze_clean()
             return Status::success();
         }
     );
+    return transfer ? sealed : transfer;
 }
 
 Ext4DurableReport Ext4FileSystem::durable_report() const
@@ -1048,7 +1036,7 @@ Status Ext4FileSystem::commit_due(u64 now_ns)
     const mapped::Hold hold(write_back());
     if (write_back())
     {
-        if (auto status = mapped::flush(this, true); !status)
+        if (auto status = mapped::flush(this, mapped::Flush::background); !status)
         {
             return status;
         }
@@ -3447,14 +3435,9 @@ Status Ext4Node::sync()
         return Status::busy("ext4 backend operation is active");
     }
     const mapped::Hold hold(cache_.bound());
-    if (cache_.bound())
-    {
-        if (auto status = mapped::flush(fs_); !status)
-        {
-            return status;
-        }
-    }
-    return fs_->operation(this, [&] { return fs_->sync_active(); });
+    const auto transfer = cache_.bound() ? mapped::flush(fs_, mapped::Flush::sync, this) : Status{};
+    const auto barrier = fs_->operation(this, [&] { return fs_->sync_active(); });
+    return transfer ? barrier : transfer;
 }
 
 Status Ext4Node::sync_persistent()

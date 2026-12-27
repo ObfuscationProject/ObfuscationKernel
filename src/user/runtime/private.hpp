@@ -1085,6 +1085,7 @@ Result<uptr> native_mmap_module(
 // marks the address space dead.
 void release_address_space(sched::ProcessResources& resources);
 void drain_mapped_files();
+Status shutdown_mapped_files();
 
 // Retirement only queues file work under mm. The outer call drains it.
 struct MappedRetirement

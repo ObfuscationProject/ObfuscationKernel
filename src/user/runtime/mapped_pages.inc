@@ -24,13 +24,20 @@ struct File
     Page* pages{};
     Page* dirty{};
     Status error{};
+    u16 aliases{};
     bool pending{};
     bool retry_reclaim{};
 };
 
+struct Owner
+{
+    sched::ProcessResources* process{};
+    u16 count{};
+};
+
 struct Alias
 {
-    sched::ProcessResources* owner{};
+    Owner* owner{};
     uptr address{};
     Page* page{};
     u16 next{};
@@ -39,6 +46,8 @@ struct Alias
 // Frame storage is charged separately, against the native user quota.
 constinit std::array<File, 64> files{};
 constinit std::array<Page, 1024> frames{};
+constexpr usize aliases_per_process = 1024;
+constinit std::array<Owner, sched::max_processes> owners{};
 constinit std::array<Alias, 4097> aliases{}; // Zero ends a list.
 constinit smp::FineLock<smp::LockRank::page_cache> lock{};
 using Guard = decltype(lock)::Guard;
@@ -79,11 +88,31 @@ std::byte* bytes(Page& page)
 Result<u16> attach(Page& page, sched::ProcessResources& owner, uptr address)
 {
     const Guard guard(lock);
+    Owner* account{};
+    for (auto& entry : owners)
+    {
+        if (entry.process == &owner)
+        {
+            account = &entry;
+            break;
+        }
+        if (!entry.process)
+        {
+            account = &entry;
+        }
+    }
+    if (!account || account->count >= aliases_per_process)
+    {
+        return Status::no_memory("process file mapping alias limit reached");
+    }
     for (u16 i = 1; i < aliases.size(); ++i)
     {
         if (!aliases[i].owner)
         {
-            aliases[i] = {&owner, address, &page, page.aliases};
+            account->process = &owner;
+            ++account->count;
+            ++page.file->aliases;
+            aliases[i] = {account, address, &page, page.aliases};
             page.aliases = i;
             return i;
         }
@@ -132,7 +161,12 @@ void detach(u16 slot)
     }
     *link = alias.next;
     // A walk may already have taken this link. Keep next until slot reuse.
+    if (!--alias.owner->count)
+    {
+        alias.owner->process = nullptr;
+    }
     alias.owner = nullptr;
+    --page.file->aliases;
     page.file->pending = true;
     pending.store(true, std::memory_order_release);
 }
@@ -156,7 +190,7 @@ void mark_alias(u16 slot)
 
 // Both mapped_file and shm_gate held: no new mmap or fork can reuse a
 // removed link. Revalidate the address under mm after a concurrent unmap.
-Status protect(Page& page, bool revoke)
+Status protect(Page& page)
 {
     u16 slot{};
     {
@@ -165,56 +199,40 @@ Status protect(Page& page, bool revoke)
     }
     while (slot)
     {
-        Alias alias;
+        sched::ProcessResources* process{};
+        uptr address{};
         const auto current = slot;
         {
             const Guard guard(lock);
-            alias = aliases[slot];
+            const auto& alias = aliases[slot];
             slot = alias.next;
+            if (!alias.owner)
+            {
+                continue;
+            }
+            process = alias.owner->process;
+            address = alias.address;
         }
-        if (!alias.owner)
-        {
-            continue;
-        }
-        auto& owner = *alias.owner;
+        auto& owner = *process;
         const sched::AddressSpaceGate::Hold hold(owner.mm);
         auto& pages = owner.native_pages;
-        const auto i = record_at(pages, alias.address);
-        if (i == pages.size() || pages[i].virtual_address != alias.address || !ordinary(pages[i])
+        const auto i = record_at(pages, address);
+        if (i == pages.size() || pages[i].virtual_address != address || !ordinary(pages[i])
             || pages[i].shm_slot != current || (pages[i].shm & shm_revoked))
         {
             continue;
         }
         auto& record = pages[i];
-        if (revoke)
-        {
-            auto cloned = Pages::clone(pages, page_pool);
-            if (!cloned)
-            {
-                return cloned.status();
-            }
-            auto& copy = cloned.value()[i];
-            copy.shm |= shm_revoked | intended_access(record);
-            copy.flags = copy.copy_on_write = 0;
-            if (auto status = hw::update_space(owner.native_space, pages.view(), cloned.value().view()); !status)
-            {
-                return status;
-            }
-            pages.swap(cloned.value());
-        }
-        else if (record.flags & hw::page_write)
-        {
-            const auto old = record;
-            settle_access(record, intended_access(old), false);
-            if (auto status = hw::remap(owner.native_space, record); !status)
-            {
-                record = old;
-                return status;
-            }
-        }
-        else
+        if (!(record.flags & hw::page_write))
         {
             continue;
+        }
+        const auto old = record;
+        settle_access(record, intended_access(old), false);
+        if (auto status = hw::remap(owner.native_space, record); !status)
+        {
+            record = old;
+            return status;
         }
         owner.mm.translations_changed();
     }
@@ -234,7 +252,7 @@ Status writeback(Page& page)
         {
             return mappings.status();
         }
-        if (auto status = protect(page, false); !status)
+        if (auto status = protect(page); !status)
         {
             return status;
         }
@@ -248,8 +266,41 @@ Status writeback(Page& page)
     return status;
 }
 
-Status flush_file(File& file, bool background)
+void discard_unlinked(File& file)
 {
+    {
+        const Guard guard(lock);
+        if (file.aliases || (!file.dirty && file.error))
+        {
+            return;
+        }
+    }
+    // Without an alias to inherit, only the mapped_file holder can add one.
+    const auto metadata = file.node->query_metadata();
+    if (!metadata || metadata.value().link_count)
+    {
+        return;
+    }
+    while (file.dirty)
+    {
+        auto& page = *file.dirty;
+        file.dirty = page.dirty_next;
+        page.dirty = false;
+        page.dirty_next = nullptr;
+    }
+    file.error = {};
+}
+
+using fs::mapped::Flush;
+
+Status flush_file(File& file, Flush mode, bool targeted = false)
+{
+    // A failed page may have lost its last name since retirement.
+    const bool retry = file.retry_reclaim || !file.error;
+    if (retry)
+    {
+        discard_unlinked(file);
+    }
     Page* batch;
     {
         const Guard guard(lock);
@@ -273,22 +324,23 @@ Status flush_file(File& file, bool background)
             }
         }
     }
-    if (background)
+    if (!targeted && !result && file.error)
     {
-        if (!result && file.error)
-        {
-            file.error = result;
-        }
-        return {};
+        file.error = result;
     }
-    if (!file.error)
+    if (!result && !retry)
     {
-        return std::exchange(file.error, Status{});
+        discard_unlinked(file);
     }
-    return result;
+    if (targeted)
+    {
+        const auto saved = std::exchange(file.error, Status{});
+        return saved ? result : saved;
+    }
+    return mode == Flush::background ? Status{} : result;
 }
 
-void reclaim(File& file)
+Status reclaim(File& file, bool seal = false)
 {
     file.retry_reclaim = false;
     auto** link = &file.pages;
@@ -296,7 +348,7 @@ void reclaim(File& file)
     {
         auto& page = **link;
         const Guard guard(lock);
-        if (!page.aliases && (page.dirty || !file.error))
+        if (!page.aliases && page.dirty)
         {
             file.retry_reclaim = true;
         }
@@ -316,38 +368,57 @@ void reclaim(File& file)
     }
     if (!file.pages)
     {
+        if (!seal && !file.error)
+        {
+            // Keep the error with its node without pinning clean frames.
+            file.retry_reclaim = true;
+            return {};
+        }
         auto* node = file.node;
         file = {};
-        if (auto status = node->release(); !status)
-        {
-            runtime_failure = status;
-        }
+        return node->release();
     }
+    return {};
 }
 
-Status flush(const void* filesystem, bool background, bool freeze)
+Status flush(const void* filesystem, Flush mode, const fs::Node* target)
 {
     Status result{};
     for (auto& file : files)
     {
-        if (!file.node || file.node->filesystem_identity() != filesystem)
+        if (!file.node || (target && file.node != target) || file.node->filesystem_identity() != filesystem)
         {
             continue;
         }
-        if (auto status = flush_file(file, background); !status && result)
+        if (auto status = flush_file(file, mode, target != nullptr); !status && result)
         {
             result = status;
         }
-        if (file.retry_reclaim || freeze)
+        if (file.retry_reclaim || mode == Flush::seal)
         {
-            reclaim(file);
+            if (auto status = reclaim(file, mode == Flush::seal); !status && result && mode != Flush::background)
+            {
+                result = status;
+            }
         }
-        if (freeze && file.node && result)
+        if (mode == Flush::seal && file.node && result)
         {
             result = Status::busy("live file mapping prevents clean seal");
         }
     }
     return result;
+}
+
+Status sync_node(fs::Node& node)
+{
+    // Concurrent unmap can make the last alias reclaimable inside sync.
+    if (auto status = node.retain(); !status)
+    {
+        return status;
+    }
+    const auto result = node.sync();
+    const auto released = node.release();
+    return result ? released : result;
 }
 
 void overlay(const fs::Node& node, usize offset, std::span<std::byte> data)
@@ -438,6 +509,49 @@ void written(fs::Node& node, usize offset, std::span<const std::byte> data)
     }
 }
 
+Status revoke(sched::ProcessResources& owner, const File& file, usize size)
+{
+    const sched::AddressSpaceGate::Hold hold(owner.mm);
+    auto& pages = owner.native_pages;
+    Pages candidate;
+    for (usize i = 0; i < pages.size(); ++i)
+    {
+        const auto& record = pages[i];
+        if (!ordinary(record) || (record.shm & shm_revoked))
+        {
+            continue;
+        }
+        const auto& page = *aliases[record.shm_slot].page;
+        if (page.file != &file || page.offset < size)
+        {
+            continue;
+        }
+        if (candidate.empty())
+        {
+            auto cloned = Pages::clone(pages, page_pool);
+            if (!cloned)
+            {
+                return cloned.status();
+            }
+            candidate = std::move(cloned.value());
+        }
+        auto& copy = candidate[i];
+        copy.shm |= shm_revoked | intended_access(record);
+        copy.flags = copy.copy_on_write = 0;
+    }
+    if (candidate.empty())
+    {
+        return {};
+    }
+    if (auto status = hw::update_space(owner.native_space, pages.view(), candidate.view()); !status)
+    {
+        return status;
+    }
+    pages.swap(candidate);
+    owner.mm.translations_changed();
+    return {};
+}
+
 Status shrink(fs::Node& node, usize size)
 {
     auto* file = find(node);
@@ -450,16 +564,35 @@ Status shrink(fs::Node& node, usize size)
     {
         return mappings.status();
     }
+    std::array<sched::ProcessResources*, owners.size()> affected{};
+    for (auto* page = file->pages; page; page = page->next)
+    {
+        if (page->offset >= size)
+        {
+            const Guard guard(lock);
+            for (auto slot = page->aliases; slot; slot = aliases[slot].next)
+            {
+                const auto* owner = aliases[slot].owner;
+                affected[owner - owners.data()] = owner->process;
+            }
+        }
+    }
     // Until the provider succeeds, faults can restore the old contents.
+    for (auto* owner : affected)
+    {
+        if (owner)
+        {
+            if (auto status = revoke(*owner, *file, size); !status)
+            {
+                return status;
+            }
+        }
+    }
     for (auto* page = file->pages; page; page = page->next)
     {
         if (page->offset < size)
         {
             continue;
-        }
-        if (auto status = protect(*page, true); !status)
-        {
-            return status;
         }
         auto pins = page_pool.pin_count(page->frame);
         if (!pins || pins.value())
@@ -582,7 +715,7 @@ Status check_mapped_dirty_queue()
     {
         return Status::fault("mapped file dirty queue lost page identity");
     }
-    if (!disk::flush_file(file, false) || file.dirty || first.dirty || second.dirty)
+    if (!disk::flush_file(file, fs::mapped::Flush::sync) || file.dirty || first.dirty || second.dirty)
     {
         return Status::fault("mapped file dirty queue retained truncated pages");
     }
@@ -607,9 +740,29 @@ void drain_mapped_files()
                 continue;
             }
         }
-        static_cast<void>(disk::flush_file(file, true));
-        disk::reclaim(file);
+        static_cast<void>(disk::flush_file(file, fs::mapped::Flush::background));
+        static_cast<void>(disk::reclaim(file));
     }
+}
+
+Status shutdown_mapped_files()
+{
+    const fs::mapped::Hold hold;
+    Status result{};
+    for (auto& file : disk::files)
+    {
+        if (file.node)
+        {
+            // All users have retired. Only the final transfer and barrier matter.
+            file.error = {};
+            file.retry_reclaim = true;
+            if (auto status = disk::sync_node(*file.node); !status && result)
+            {
+                result = status;
+            }
+        }
+    }
+    return result;
 }
 
 Status native_msync(sched::ProcessResources& resources, uptr address, usize length, uptr flags)
@@ -646,24 +799,16 @@ Status native_msync(sched::ProcessResources& resources, uptr address, usize leng
             }
         }
     }
+    Status result{};
     for (usize i = 0; i < selected.size(); ++i)
     {
         if (selected[i] && disk::files[i].node)
         {
-            // A concurrent unmap may make the last alias reclaimable
-            // inside the provider's flush.
-            auto& node = *disk::files[i].node;
-            if (auto status = node.retain(); !status)
+            if (auto status = disk::sync_node(*disk::files[i].node); !status && result)
             {
-                return status;
-            }
-            const auto result = node.sync();
-            const auto released = node.release();
-            if (!result || !released)
-            {
-                return result ? released : result;
+                result = status;
             }
         }
     }
-    return {};
+    return result;
 }
