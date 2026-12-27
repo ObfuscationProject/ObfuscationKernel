@@ -5,6 +5,7 @@
 #include "ok/driver/entropy.hpp"
 #include "ok/fs/vfs.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/smp/gate.hpp"
 #include "ok/user/user.hpp"
 
 #include <array>
@@ -216,6 +217,26 @@ private:
     fs::Node* retained_{};
 };
 
+// Keep the request gate private to file I/O, between position and provider.
+inline constexpr smp::LockRank file_write_rank{17};
+static_assert(smp::LockRank::ofd_position < file_write_rank && file_write_rank < smp::LockRank::fs_provider);
+
+class FileWriteGuard final : private NonCopyable
+{
+public:
+    explicit FileWriteGuard(const sched::OpenFileDescription* entry);
+    ~FileWriteGuard();
+
+    [[nodiscard]] Status status() const
+    {
+        return status_;
+    }
+
+private:
+    smp::ServingGate<file_write_rank>* gate_{};
+    Status status_{};
+};
+
 class PosixService final
 {
 public:
@@ -236,15 +257,22 @@ public:
     // CPU slot names. Without either, the boot fallback applies.
     void bind_cpu_caller(smp::CpuId cpu, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
     void unbind_cpu_caller(smp::CpuId cpu);
-    // A syscall dispatched without the kernel lock that pinned description
-    // `id` for `fd` binds it for this CPU's caller: until the binding ends,
-    // every lookup of `fd` (descriptor, pin) resolves to that description or
-    // to none, never to one a sibling installed meanwhile (dup2 over it). Set
-    // and cleared by the CPU itself; invalid_description for a closed fd.
-    void expect_description(Fd fd, u16 id);
-    void end_expectation();
-    // The description `fd` names for this CPU's caller, within the expectation.
-    [[nodiscard]] const sched::OpenFileDescription* expected_description(Fd fd) const;
+
+    // A nested dispatcher borrows the caller's pin, even after close or dup2.
+    class FileBinding final : private NonCopyable
+    {
+    public:
+        FileBinding(PosixService& service, Fd fd, const sched::PinnedDescription* pin);
+        ~FileBinding();
+
+    private:
+        friend class PosixService;
+        PosixService& service_;
+        Fd fd_;
+        const sched::PinnedDescription* pin_;
+        const FileBinding* previous_{};
+    };
+
     [[nodiscard]] sched::ProcessId getppid() const;
     Result<sched::ProcessId> getpgid(i32 pid = 0) const;
     Result<sched::ProcessId> getsid(i32 pid = 0) const;
@@ -360,14 +388,22 @@ public:
     Result<Fd> duplicate(Fd fd, Fd minimum = 0, u32 flags = 0);
     Result<Fd> duplicate_to(Fd fd, Fd target, u32 flags = 0);
     Result<usize> read(Fd fd, std::span<std::byte> out);
-    // A read(2) or write(2) of a file staged in several calls holds the
-    // description's position lock across all of them and moves its bytes with
-    // read_held or write_held, which neither take nor drop it, so it covers
-    // one contiguous range of the file. Null for a descriptor that is not a
-    // node-backed or shared memory file open in this direction.
-    [[nodiscard]] sched::DescriptionPositionLock* file_position_lock(Fd fd, bool writing);
-    Result<usize> read_held(Fd fd, std::span<std::byte> out);
-    Result<usize> write_held(Fd fd, std::span<const std::byte> in);
+    // The pin outlives all chunks and the locks taken for them.
+    [[nodiscard]] sched::PinnedDescription pin(Fd fd) const;
+    [[nodiscard]] sched::DescriptionPositionLock* file_position_lock(sched::OpenFileDescription* entry, bool writing);
+    // The caller commits a read only after the copy to user memory succeeds.
+    Result<usize> read_held(const sched::OpenFileDescription& entry, std::span<std::byte> out);
+    Result<usize> write_held(sched::OpenFileDescription& entry, std::span<const std::byte> in);
+    Result<usize> pread(const sched::OpenFileDescription& entry, std::span<std::byte> out, usize offset);
+    [[nodiscard]] bool positioned_append(const sched::OpenFileDescription& entry);
+    template <PositionedWritePolicy Policy>
+    Result<usize> pwrite_held(
+        const sched::OpenFileDescription& entry,
+        std::span<const std::byte> in,
+        usize offset,
+        u64 maximum_offset,
+        bool append
+    );
     Result<usize> write(Fd fd, std::span<const std::byte> in);
     Status fsync(Fd fd);
     Status sync_persistent(Fd fd);
@@ -514,9 +550,6 @@ private:
     [[nodiscard]] sched::ThreadLocalState& thread_local_state();
     [[nodiscard]] FileDescriptor* descriptor(Fd fd);
     [[nodiscard]] const FileDescriptor* descriptor(Fd fd) const;
-    // pin(fd) (spec 3.6): the description, held by a reference while the
-    // caller's process may run another thread that could close the slot.
-    [[nodiscard]] sched::PinnedDescription pin(Fd fd) const;
     [[nodiscard]] Result<Fd> allocate_fd(Fd minimum = 0);
     // A cwd read whose retain a concurrent chdir overtook is repeated this often.
     static constexpr usize cwd_retain_attempts = 8;
@@ -525,11 +558,9 @@ private:
     [[nodiscard]] Result<HeldResolveContext> cwd_context(fs::ResolveContext context = {});
     [[nodiscard]] Status copy_descriptor(Fd source, Fd target, u32 flags);
     [[nodiscard]] static bool file_backed(const FileDescriptor& entry, bool writing);
-    // Move bytes at the description's offset, or at end of file with O_APPEND,
-    // and the offset with them; the caller holds its position lock.
-    Result<usize> read_node(FileDescriptor& entry, std::span<std::byte> out);
+    // Reads preview the current offset. Writes also commit the new offset.
+    Result<usize> read_node(const FileDescriptor& entry, std::span<std::byte> out);
     Result<usize> write_node(FileDescriptor& entry, std::span<const std::byte> in);
-    Result<usize> read_shared(FileDescriptor& entry, std::span<std::byte> out);
     Result<usize> write_shared(FileDescriptor& entry, std::span<const std::byte> in);
 
     struct CpuCaller
@@ -556,16 +587,9 @@ private:
     // Each entry is written and read only by its own CPU.
     std::array<CpuCaller, smp::max_cpus> cpu_callers_{};
 
-    struct Expectation
-    {
-        Fd fd{-1};
-        u16 id{};
-    };
-
-    // Per CPU, like cpu_callers_ (expect_description).
-    std::array<Expectation, smp::max_cpus> expectations_{};
-    // Whether this CPU's expectation refuses `fd` resolving to description `id`.
-    [[nodiscard]] bool expectation_refuses(Fd fd, u16 id) const;
+    // Only the calling CPU installs and removes its binding.
+    std::array<const FileBinding*, smp::max_cpus> file_bindings_{};
+    [[nodiscard]] const FileBinding* file_binding(Fd fd) const;
 };
 
 template <DirectoryPolicy Policy, typename Consumer>

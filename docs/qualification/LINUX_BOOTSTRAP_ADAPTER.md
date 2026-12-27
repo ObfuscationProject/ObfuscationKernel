@@ -71,7 +71,9 @@ calling the shared `openat_limited` service. The service reserves both process
 and global description capacity before creation/truncation; failure releases
 the pin. This is a serialized boot-CPU guarantee, not concurrent namespace or
 I/O-failure transaction atomicity. `O_APPEND` starts reads at offset zero and
-redirects each write to current EOF. Linux 32-bit opens without `O_LARGEFILE`
+redirects writes to current EOF. The [file writer gate](../modules/locking.md)
+keeps an append together across staging chunks, including a short prefix
+reported after a copy fault. Linux 32-bit opens without `O_LARGEFILE`
 reject regular files larger than INT32_MAX before truncation; native and LP64
 opens retain their existing size policy. Paths/components remain bounded at
 255/31 bytes. `O_NOCTTY` performs no action because controlling TTY acquisition

@@ -1810,78 +1810,70 @@ i64 dispatch(
         );
         return result ? static_cast<i64>(result.value()) : -syscall::ErrnoMapper::errno_for(result.status());
     }
-    // The positioned, seek and clock bodies are shared with the free path.
-    linux_file_io::ProcessAccess file_access{kernel.posix(), kernel.scheduler(), process->resources()};
-    if (is(Operation::pwrite64))
-    {
-        if (const auto* slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
-        {
-            if (const auto* description = kernel.scheduler().open_description(slot->description);
-                description && description->writable && description->control.kind == fs::ControlNodeKind::cpu_online)
-            {
-                return native::cpu_control_write(
-                    kernel,
-                    pid,
-                    description->control.index,
-                    static_cast<uptr>(a[1] & Codec::word_mask),
-                    static_cast<usize>(a[2] & Codec::word_mask),
-                    complete
-                );
-            }
-        }
-    }
-    // A native module's file (docs/modules/module-files.md): positioned I/O
-    // and lseek go to the native calls, which ask the module (lseek is
-    // noop_llseek there).
     if (is(Operation::pread64) || is(Operation::pwrite64) || is(Operation::lseek) || is(Operation::_llseek))
     {
-        if (const auto* slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
+        const auto fd = static_cast<i32>(static_cast<u32>(a[0]));
+        const auto pinned = kernel.posix().pin(fd);
+        auto* open = pinned.get();
+        if (is(Operation::pwrite64) && open && open->writable && open->control.kind == fs::ControlNodeKind::cpu_online)
         {
-            if (const auto* open = kernel.scheduler().open_description(slot->description); open && open->module_file)
+            return native::cpu_control_write(
+                kernel,
+                pid,
+                open->control.index,
+                static_cast<uptr>(a[1] & Codec::word_mask),
+                static_cast<usize>(a[2] & Codec::word_mask),
+                complete
+            );
+        }
+        const posix::PosixService::FileBinding binding(kernel.posix(), fd, &pinned);
+        // A module handles positioned I/O through the native dispatcher.
+        if (open && open->module_file)
+        {
+            if (is(Operation::lseek) || is(Operation::_llseek))
             {
-                if (is(Operation::lseek) || is(Operation::_llseek))
-                {
-                    const u32 whence = static_cast<u32>(a[is(Operation::_llseek) ? 4 : 2]);
-                    if (whence > 2)
-                    {
-                        return -22;
-                    }
-                    if (is(Operation::_llseek))
-                    {
-                        const u64 position = 0;
-                        if (!uaccess::copy_to_user(
-                                space,
-                                static_cast<uptr>(a[3] & Codec::word_mask),
-                                &position,
-                                sizeof(position)
-                            ))
-                        {
-                            return -14;
-                        }
-                    }
-                    return 0;
-                }
-                constexpr usize first = Codec::profile.aligned_64bit_pairs ? 4 : 3;
-                const auto offset = Codec::decode_argument64(decoded.value(), first);
-                if (!offset || static_cast<i64>(offset.value()) < 0)
+                const u32 whence = static_cast<u32>(a[is(Operation::_llseek) ? 4 : 2]);
+                if (whence > 2)
                 {
                     return -22;
                 }
-                hw::Syscall call{
-                    static_cast<uptr>(is(Operation::pwrite64) ? syscall::Number::pwrite64 : syscall::Number::pread64),
-                    {static_cast<uptr>(static_cast<u32>(a[0])),
-                     static_cast<uptr>(a[1] & Codec::word_mask),
-                     static_cast<uptr>(a[2] & Codec::word_mask),
-                     static_cast<uptr>(offset.value()),
-                     0,
-                     0}
-                };
-                return native(call, complete);
+                if (is(Operation::_llseek))
+                {
+                    const u64 position = 0;
+                    if (!uaccess::copy_to_user(
+                            space,
+                            static_cast<uptr>(a[3] & Codec::word_mask),
+                            &position,
+                            sizeof(position)
+                        ))
+                    {
+                        return -14;
+                    }
+                }
+                return 0;
             }
+            constexpr usize first = Codec::profile.aligned_64bit_pairs ? 4 : 3;
+            const auto offset = Codec::decode_argument64(decoded.value(), first);
+            if (!offset || static_cast<i64>(offset.value()) < 0)
+            {
+                return -22;
+            }
+            hw::Syscall call{
+                static_cast<uptr>(is(Operation::pwrite64) ? syscall::Number::pwrite64 : syscall::Number::pread64),
+                {static_cast<uptr>(static_cast<u32>(a[0])),
+                 static_cast<uptr>(a[1] & Codec::word_mask),
+                 static_cast<uptr>(a[2] & Codec::word_mask),
+                 static_cast<uptr>(offset.value()),
+                 0,
+                 0}
+            };
+            return native(call, complete);
         }
-    }
-    if (is(Operation::pread64) || is(Operation::pwrite64))
-    {
+        linux_file_io::ProcessAccess file_access{kernel.posix(), process->resources(), fd, open};
+        if (is(Operation::lseek) || is(Operation::_llseek))
+        {
+            return linux_file_io::linux_lseek<Profile>(file_access, is(Operation::_llseek), decoded.value());
+        }
         return linux_file_io::linux_positioned_io<Profile>(file_access, is(Operation::pwrite64), decoded.value());
     }
     if (is(Operation::ftruncate) || is(Operation::ftruncate64) || is(Operation::truncate) || is(Operation::truncate64))
@@ -2208,10 +2200,6 @@ i64 dispatch(
         const posix::ClockTime target{static_cast<i64>(deadline / 1000000000), static_cast<i64>(deadline % 1000000000)};
         auto status = native::begin_sleep(kernel, pid, now.value(), target, true, complete);
         return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
-    }
-    if (is(Operation::lseek) || is(Operation::_llseek))
-    {
-        return linux_file_io::linux_lseek<Profile>(file_access, is(Operation::_llseek), decoded.value());
     }
     if (is(Operation::pipe) || is(Operation::pipe2))
     {
@@ -2735,32 +2723,21 @@ i64 dispatch(
         );
         return opened ? static_cast<i64>(opened.value()) : -syscall::ErrnoMapper::errno_for(opened.status());
     }
-    if (is(Operation::read) || is(Operation::write) || is(Operation::readv) || is(Operation::writev)
-        || is(Operation::close))
+    if (is(Operation::read) || is(Operation::write) || is(Operation::readv) || is(Operation::writev))
     {
-        const auto* slot = process->fd_table().entry(static_cast<i32>(a[0]));
-        const auto* description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-        if (!description || ((is(Operation::read) || is(Operation::readv)) && !description->readable)
-            || ((is(Operation::write) || is(Operation::writev)) && !description->writable))
+        const auto fd = static_cast<i32>(a[0]);
+        const auto pinned = kernel.posix().pin(fd);
+        const bool writing = is(Operation::write) || is(Operation::writev);
+        if (!pinned || !(writing ? pinned->writable : pinned->readable))
         {
             return -9;
         }
-    }
-    if (is(Operation::read))
-    {
-        return shared(syscall::Number::read);
-    }
-    if (is(Operation::write))
-    {
-        return shared(syscall::Number::write);
-    }
-    if (is(Operation::readv))
-    {
-        return shared(syscall::Number::readv);
-    }
-    if (is(Operation::writev))
-    {
-        return shared(syscall::Number::writev);
+        const posix::PosixService::FileBinding binding(kernel.posix(), fd, &pinned);
+        if (is(Operation::readv) || is(Operation::writev))
+        {
+            return shared(writing ? syscall::Number::writev : syscall::Number::readv);
+        }
+        return shared(writing ? syscall::Number::write : syscall::Number::read);
     }
     if (is(Operation::getrandom))
     {
@@ -2768,6 +2745,11 @@ i64 dispatch(
     }
     if (is(Operation::close))
     {
+        const auto* slot = process->fd_table().entry(static_cast<i32>(a[0]));
+        if (!slot || !slot->used || !kernel.scheduler().open_description(slot->description))
+        {
+            return -9;
+        }
         return shared(syscall::Number::close);
     }
     if (is(Operation::fsync))

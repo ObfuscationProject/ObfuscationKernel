@@ -225,6 +225,7 @@ public:
     usize size{};
     usize syncs{};
     bool concurrent{true};
+    std::function<void()> after_write;
 
     std::string_view name() const override
     {
@@ -265,6 +266,10 @@ public:
         if (offset + data.size() > size)
         {
             size = offset + data.size();
+        }
+        if (auto hook = std::exchange(after_write, nullptr))
+        {
+            hook();
         }
         return Status::success();
     }
@@ -588,7 +593,7 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
     CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, 0) && kernel.posix().fcntl(b.value(), posix::f_SETFL, 0));
     // A provider or address that fails after some bytes were stored reports
     // those bytes; the next call reports the failure.
-    constexpr usize whole = MemoryNode{}.bytes.size();
+    const usize whole = na.bytes.size();
     CHECK(seek(static_cast<i64>(whole - 4196), 0) == static_cast<i64>(whole - 4196));
     CHECK(both(O::write, {0, input, 9000}) == 4096 && seek(0, 1) == static_cast<i64>(whole - 100));
     CHECK(both(O::write, {0, input, 9000}) == -28 && seek(0, 1) == static_cast<i64>(whole - 100));
@@ -775,6 +780,190 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
             CHECK(na.size == 3 * chunk + mark.size() && !lock->owned_by_current_cpu());
             CHECK(smp::lock_violation_count(0) + smp::lock_violation_count(1) == violations);
         }
+
+        constexpr usize page = sched::pipe_capacity;
+        const auto* source = mock::memory.data() + (input - hw::user_begin);
+        // The first unread byte survives a failed second copy, also through a dup.
+        const auto memfd = kernel.posix().memfd_create("fault", 0);
+        CHECK(memfd && kernel.posix().pwrite(memfd.value(), {source, 2 * page}, 0).value() == 2 * page);
+        std::memcpy(na.bytes.data(), source, 2 * page);
+        na.size = 2 * page;
+        for (const auto fd : {a.value(), memfd.value()})
+        {
+            const auto dup = kernel.posix().duplicate(fd);
+            CHECK(dup && kernel.posix().seek(fd, 0, posix::SeekWhence::set));
+            const auto call = model.frame(O::read, {static_cast<u64>(fd), memory_end - page, 2 * page});
+            CHECK((fd == a.value() ? model.free(call) : model.locked(call)) == page);
+            CHECK(offset_of(kernel, pid, dup.value()) == page);
+            CHECK(model.locked(model.frame(O::read, {static_cast<u64>(dup.value()), output, page})) == page);
+            CHECK(!std::memcmp(mock::memory.data() + (output - hw::user_begin), source + page, page));
+            CHECK(kernel.posix().close(dup.value()));
+        }
+        CHECK(kernel.posix().close(memfd.value()));
+
+        // Independent opens of one node and a duplicate of the first open.
+        auto* other = description(b.value());
+        other->node = &na;
+        const auto dup = kernel.posix().duplicate(a.value());
+        CHECK(dup && kernel.posix().fcntl(b.value(), posix::f_SETFL, posix::o_APPEND));
+        enum class Race
+        {
+            write,
+            writev,
+            service_writev,
+            positioned,
+            duplicate,
+            clear_append,
+            set_append,
+        };
+        const auto violations = smp::lock_violation_count(0) + smp::lock_violation_count(1);
+        for (const auto race :
+             {Race::write,
+              Race::writev,
+              Race::service_writev,
+              Race::positioned,
+              Race::duplicate,
+              Race::clear_append,
+              Race::set_append})
+        {
+            const bool flags = race == Race::clear_append || race == Race::set_append;
+            const bool positioned = flags || race == Race::positioned || race == Race::duplicate;
+            const bool append = race != Race::set_append;
+            CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, append ? posix::o_APPEND : 0));
+            na.bytes.fill(std::byte{});
+            na.size = 4 * page;
+            shared->offset = 31;
+            other->offset = 47;
+            std::atomic<bool> done{false};
+            std::thread competitor;
+            const std::array mark{std::byte{'#'}};
+            auto between = [&]
+            {
+                // A fault may take mm between provider calls.
+                {
+                    const sched::AddressSpaceGate::Hold hold(process.resources().mm);
+                    CHECK(process.resources().mm.owned_by_current_cpu());
+                }
+                competitor = std::thread(
+                    [&]
+                    {
+                        const smp::ScopedHostedCpu cpu(1);
+                        kernel.posix().bind_cpu_caller(1, process, t);
+                        if (flags)
+                        {
+                            CHECK(kernel.posix().fcntl(dup.value(), posix::f_SETFL, append ? 0 : posix::o_APPEND));
+                        }
+                        else if (positioned)
+                        {
+                            const auto fd = race == Race::duplicate ? dup.value() : b.value();
+                            CHECK(
+                                kernel.posix()
+                                    .pwrite_with_policy<posix::PositionedWritePolicy::linux_append>(fd, mark, 0)
+                                    .value()
+                                == 1
+                            );
+                        }
+                        else
+                        {
+                            CHECK(kernel.posix().write(b.value(), mark).value() == 1);
+                        }
+                        kernel.posix().unbind_cpu_caller(1);
+                        done.store(true);
+                    }
+                );
+                while (!done.load() && !(smp::cpu_mode(1) & smp::cpu_mode_spinning))
+                {
+                    std::this_thread::yield();
+                }
+            };
+            i64 count{};
+            if (race == Race::service_writev)
+            {
+                na.after_write = between;
+                const auto base = reinterpret_cast<uptr>(source);
+                const posix::IoVector vectors[]{{base, page}, {base + page, page}};
+                const auto written = kernel.posix().writev(a.value(), vectors);
+                CHECK(written);
+                count = static_cast<i64>(written.value());
+            }
+            else if (race == Race::writev)
+            {
+                // The vector array itself is copied first.
+                mock::after_copy_in = [&] { mock::after_copy_in = [&] { mock::after_copy_in = between; }; };
+                const posix::IoVector vectors[]{{input, page}, {input + page, page}};
+                std::memcpy(mock::memory.data() + (record - hw::user_begin), vectors, sizeof(vectors));
+                count = model.locked(model.frame(O::writev, {fa, record, 2}));
+            }
+            else
+            {
+                mock::after_copy_in = [&] { mock::after_copy_in = between; };
+                count = model.free(model.frame(positioned ? O::pwrite64 : O::write, {fa, input, 2 * page, 0}));
+            }
+            CHECK(competitor.joinable());
+            competitor.join();
+            CHECK(count == 2 * page && shared->offset == (positioned ? 31 : 6 * page));
+            const usize end = append ? 6 * page : 4 * page;
+            CHECK(na.size == (flags ? end : end + mark.size()));
+            CHECK(!std::memcmp(na.bytes.data() + (append ? 4 * page : 0), source, 2 * page));
+            CHECK(flags || na.bytes[6 * page] == mark[0]);
+            CHECK(!positioned || other->offset == 47);
+        }
+        CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, posix::o_APPEND));
+        na.size = 0;
+        CHECK(model.free(model.frame(O::write, {fa, memory_end - page, 2 * page})) == page);
+        CHECK(na.size == page && shared->offset == page);
+        CHECK(kernel.posix().write(b.value(), {source, 1}).value() == 1 && na.size == page + 1);
+        CHECK(smp::lock_violation_count(0) + smp::lock_violation_count(1) == violations);
+        other->node = &nb;
+        CHECK(kernel.posix().fcntl(a.value(), posix::f_SETFL, 0));
+        CHECK(kernel.posix().fcntl(b.value(), posix::f_SETFL, 0));
+
+        // Replace the routed slot after one chunk. The route still owns the original.
+        const auto peer = kernel.scheduler().create_thread(pid, t.context);
+        CHECK(peer && process.live_count() == 2);
+        for (const auto op : {O::write, O::pwrite64, O::read, O::pread64, O::writev, O::readv})
+        {
+            const bool reading = op == O::read || op == O::pread64 || op == O::readv;
+            const bool positioned = op == O::pwrite64 || op == O::pread64;
+            shared->offset = 0;
+            na.size = reading ? 2 * page : 0;
+            nb.size = 0;
+            auto replace = [&]
+            {
+                const smp::ScopedHostedCpu cpu(1);
+                auto& scheduler = kernel.scheduler();
+                const auto id = process.fd_table().entry(b.value())->description;
+                CHECK(scheduler.close_descriptor(process.resources(), a.value()));
+                CHECK(scheduler.install_descriptor(process.resources(), a.value(), id));
+            };
+            const auto address = reading ? output : input;
+            if (op == O::readv || op == O::writev)
+            {
+                // The Linux access check already pinned the file before importing the array.
+                const posix::IoVector vectors[]{{address, page}, {address + page, page}};
+                std::memcpy(mock::memory.data() + (record - hw::user_begin), vectors, sizeof(vectors));
+                mock::after_copy_in = replace;
+                CHECK(model.locked(model.frame(op, {fa, record, 2})) == 2 * page);
+            }
+            else
+            {
+                if (reading)
+                {
+                    mock::after_copy_out = replace;
+                }
+                else
+                {
+                    mock::after_copy_in = [&] { mock::after_copy_in = replace; };
+                }
+                CHECK(model.free(model.frame(op, {fa, address, 2 * page, 0})) == 2 * page);
+            }
+            CHECK(description(a.value()) == other && nb.size == 0);
+            CHECK(shared->offset == (positioned ? 0 : 2 * page) && na.size == 2 * page);
+            CHECK(kernel.posix().duplicate_to(dup.value(), a.value()));
+        }
+        CHECK(smp::lock_violation_count(0) + smp::lock_violation_count(1) == violations);
+        CHECK(kernel.scheduler().exit_thread(pid, peer.value()));
+        CHECK(kernel.posix().close(dup.value()));
     }
     // Teardown: the RAM nodes return before their descriptions close.
     description(a.value())->node = ra;
@@ -802,6 +991,8 @@ int main()
     );
     CHECK(made && kernel.posix().activate(made.value()));
     const auto pid = made.value();
+    CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
+    CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
     native::started = true;
     equivalence<lu::Profile::i386>(kernel, pid, 7, {4, 6, 5, 1, 0, 2});
     equivalence<lu::Profile::x86_64>(kernel, pid, 14, {9, 10, 11, 5, 7, 6});

@@ -26,22 +26,23 @@ template <typename A>
 concept Access = requires(A& access, const A& view, i32 fd) {
     { access.posix() } -> std::same_as<posix::PosixService&>;
     { view.space() } -> std::same_as<const hw::AddressSpace&>;
-    { view.description(fd) } -> std::same_as<const sched::OpenFileDescription*>;
+    { view.description(fd) } -> std::same_as<sched::OpenFileDescription*>;
 };
 
-// The access of a caller process: its descriptors resolve in the scheduler's
-// description table (a lookup that touches no scheduler table lock).
+// Both paths borrow one description for the lifetime of the caller's pin.
 class ProcessAccess final
 {
 public:
     ProcessAccess(
         posix::PosixService& posix,
-        const sched::SchedulerState& scheduler,
-        const sched::ProcessResources& resources
+        const sched::ProcessResources& resources,
+        i32 fd,
+        sched::OpenFileDescription* pinned
     )
         : posix_(posix)
-        , scheduler_(scheduler)
-        , resources_(resources)
+        , space_(resources.native_space)
+        , fd_(fd)
+        , pinned_(pinned)
     {
     }
 
@@ -52,19 +53,19 @@ public:
 
     [[nodiscard]] const hw::AddressSpace& space() const
     {
-        return resources_.native_space;
+        return space_;
     }
 
-    [[nodiscard]] const sched::OpenFileDescription* description(i32 fd) const
+    [[nodiscard]] sched::OpenFileDescription* description(i32 fd) const
     {
-        const auto* slot = resources_.files.entry(fd);
-        return slot && slot->used ? scheduler_.open_description(slot->description) : nullptr;
+        return fd == fd_ ? pinned_ : nullptr;
     }
 
 private:
     posix::PosixService& posix_;
-    const sched::SchedulerState& scheduler_;
-    const sched::ProcessResources& resources_;
+    const hw::AddressSpace& space_;
+    i32 fd_;
+    sched::OpenFileDescription* pinned_;
 };
 
 [[nodiscard]] inline i64 failure(const Status& status)
@@ -82,9 +83,8 @@ private:
 // mm (ok/user/uaccess.hpp), which ranks above the position lock.
 //
 // As on Linux the call stops at the first short chunk, and an error or a bad
-// address after some bytes moved reports those bytes. With O_APPEND each chunk
-// goes to the end of file on its own: another description's append may come
-// between two chunks of a write longer than the buffer.
+// address after some bytes moved reports those bytes. The file's writer gate
+// keeps that prefix together across independent opens, including O_APPEND.
 // `would_block` reports a provider that asked to wait (the caller decides
 // whether its thread blocked).
 template <Access A, class Copy>
@@ -98,8 +98,18 @@ i64 staged_rw(A& access, bool writing, i32 fd, usize requested, bool& would_bloc
     {
         return -14;
     }
-    auto* const position_lock = access.posix().file_position_lock(fd, writing);
+    auto* const entry = access.description(fd);
+    auto* const position_lock = access.posix().file_position_lock(entry, writing);
+    if (!position_lock)
+    {
+        return failure(Status::invalid_argument("file descriptor does not support this transfer"));
+    }
     const sched::DescriptionPositionGuard position(position_lock);
+    const posix::FileWriteGuard writer(writing ? entry : nullptr);
+    if (!writer.status())
+    {
+        return failure(writer.status());
+    }
     usize total = 0;
     do
     {
@@ -108,10 +118,7 @@ i64 staged_rw(A& access, bool writing, i32 fd, usize requested, bool& would_bloc
         {
             break;
         }
-        const auto moved = writing
-                               ? position_lock ? access.posix().write_held(fd, chunk) : access.posix().write(fd, chunk)
-                           : position_lock ? access.posix().read_held(fd, chunk)
-                                           : access.posix().read(fd, chunk);
+        const auto moved = writing ? access.posix().write_held(*entry, chunk) : access.posix().read_held(*entry, chunk);
         if (!moved)
         {
             if (total)
@@ -126,12 +133,16 @@ i64 staged_rw(A& access, bool writing, i32 fd, usize requested, bool& would_bloc
         {
             return total ? static_cast<i64>(total) : -14;
         }
+        if (!writing)
+        {
+            entry->offset += count;
+        }
         total += count;
         if (count < chunk.size())
         {
             break;
         }
-    } while (position_lock && total < requested);
+    } while (total < requested);
     return static_cast<i64>(total);
 }
 
@@ -211,6 +222,18 @@ template <posix::PositionedWritePolicy Policy, Access A>
 i64 positioned_rw(A& access, bool writing, i32 fd, uptr address, usize requested, u64 offset, u64 limit)
 {
     const auto& space = access.space();
+    const auto* entry = access.description(fd);
+    if (!entry)
+    {
+        return -9;
+    }
+    const bool append =
+        writing && Policy == posix::PositionedWritePolicy::linux_append && access.posix().positioned_append(*entry);
+    const posix::FileWriteGuard writer(writing ? entry : nullptr);
+    if (!writer.status())
+    {
+        return failure(writer.status());
+    }
     alignas(16) std::array<std::byte, sched::pipe_capacity> buffer{};
     usize total = 0;
     do
@@ -229,11 +252,10 @@ i64 positioned_rw(A& access, bool writing, i32 fd, uptr address, usize requested
         {
             return stopped(-14);
         }
+        const std::span<std::byte> chunk{buffer.data(), wanted};
         const auto moved =
-            writing
-                ? access.posix()
-                      .template pwrite_with_policy<Policy>(fd, {buffer.data(), wanted}, static_cast<usize>(at), limit)
-                : access.posix().pread(fd, {buffer.data(), wanted}, static_cast<usize>(at));
+            writing ? access.posix().template pwrite_held<Policy>(*entry, chunk, static_cast<usize>(at), limit, append)
+                    : access.posix().pread(*entry, chunk, static_cast<usize>(at));
         if (!moved)
         {
             return stopped(failure(moved.status()));

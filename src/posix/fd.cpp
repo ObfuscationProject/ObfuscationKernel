@@ -7,6 +7,16 @@ namespace ok::posix
 namespace
 {
 
+// Retained nodes are canonical across opens and hard links. Collisions only
+// serialize unrelated writers, without allocating on the write path.
+constinit std::array<smp::ServingGate<file_write_rank>, 127> file_writers{};
+
+auto& writer_gate(const sched::OpenFileDescription& entry)
+{
+    const uptr key = entry.native_shared_file ? entry.native_shared_file.slot : reinterpret_cast<uptr>(entry.node);
+    return file_writers[key % file_writers.size()];
+}
+
 // The serialized caller pins a description before any creation/truncation.
 // Publication transfers its lifetime to a descriptor; every failure drops it.
 class PendingDescription final : private NonCopyable
@@ -929,6 +939,23 @@ Result<Fd> PosixService::duplicate_to(Fd fd, Fd target, u32 flags)
     return target;
 }
 
+FileWriteGuard::FileWriteGuard(const sched::OpenFileDescription* entry)
+{
+    if (entry)
+    {
+        gate_ = &writer_gate(*entry);
+        status_ = gate_->enter();
+    }
+}
+
+FileWriteGuard::~FileWriteGuard()
+{
+    if (gate_ && status_)
+    {
+        gate_->leave();
+    }
+}
+
 Result<usize> PosixService::read(Fd fd, std::span<std::byte> out)
 {
     // Pinned across the provider call: a sibling's close cannot retire it (spec 3.6).
@@ -937,11 +964,6 @@ Result<usize> PosixService::read(Fd fd, std::span<std::byte> out)
     if (entry == nullptr || !entry->used || !entry->readable)
     {
         return Status::invalid_argument("file descriptor is not readable");
-    }
-    if (entry->native_shared_file)
-    {
-        sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
-        return read_shared(*entry, out);
     }
     if (entry->pty_endpoint)
     {
@@ -955,13 +977,17 @@ Result<usize> PosixService::read(Fd fd, std::span<std::byte> out)
     {
         return Status::would_block("stdin has no buffered data");
     }
-    if (entry->node == nullptr)
+    if (!entry->node && !entry->native_shared_file)
     {
         return Status::invalid_argument("file descriptor has no backing node");
     }
-    // The offset is read and moved once, under the position lock.
-    sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
-    return read_node(*entry, out);
+    const sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
+    auto result = read_held(*entry, out);
+    if (result)
+    {
+        entry->offset += result.value();
+    }
+    return result;
 }
 
 bool PosixService::file_backed(const FileDescriptor& entry, bool writing)
@@ -974,47 +1000,35 @@ bool PosixService::file_backed(const FileDescriptor& entry, bool writing)
     return entry.native_shared_file || entry.node;
 }
 
-sched::DescriptionPositionLock* PosixService::file_position_lock(Fd fd, bool writing)
+sched::DescriptionPositionLock* PosixService::file_position_lock(FileDescriptor* entry, bool writing)
 {
-    auto* entry = descriptor(fd);
     return entry && file_backed(*entry, writing) ? scheduler_->position_lock(entry) : nullptr;
 }
 
-Result<usize> PosixService::read_held(Fd fd, std::span<std::byte> out)
+Result<usize> PosixService::read_held(const FileDescriptor& entry, std::span<std::byte> out)
 {
-    auto* entry = descriptor(fd);
-    auto* lock = entry && file_backed(*entry, false) ? scheduler_->position_lock(entry) : nullptr;
+    auto* lock = file_backed(entry, false) ? scheduler_->position_lock(&entry) : nullptr;
     if (!lock || !lock->owned_by_current_cpu())
     {
         return Status::denied("held read without this description's position lock");
     }
-    return entry->native_shared_file ? read_shared(*entry, out) : read_node(*entry, out);
-}
-
-Result<usize> PosixService::write_held(Fd fd, std::span<const std::byte> in)
-{
-    auto* entry = descriptor(fd);
-    auto* lock = entry && file_backed(*entry, true) ? scheduler_->position_lock(entry) : nullptr;
-    if (!lock || !lock->owned_by_current_cpu())
+    if (!entry.native_shared_file)
     {
-        return Status::denied("held write without this description's position lock");
+        return read_node(entry, out);
     }
-    return entry->native_shared_file ? write_shared(*entry, in) : write_node(*entry, in);
-}
-
-Result<usize> PosixService::read_shared(FileDescriptor& entry, std::span<std::byte> out)
-{
     auto* service = scheduler_->shared_memory_files();
-    if (!service)
+    return service ? service->read(entry.native_shared_file, entry.offset, out)
+                   : Result<usize>{Status::not_initialized("shared file owner is unavailable")};
+}
+
+Result<usize> PosixService::write_held(FileDescriptor& entry, std::span<const std::byte> in)
+{
+    auto* lock = file_position_lock(&entry, true);
+    if (!lock || !lock->owned_by_current_cpu() || !writer_gate(entry).owned_by_current_cpu())
     {
-        return Status::not_initialized("shared file owner is unavailable");
+        return Status::denied("held write without position and file locks");
     }
-    auto result = service->read(entry.native_shared_file, entry.offset, out);
-    if (result)
-    {
-        entry.offset += result.value();
-    }
-    return result;
+    return entry.native_shared_file ? write_shared(entry, in) : write_node(entry, in);
 }
 
 Result<usize> PosixService::write_shared(FileDescriptor& entry, std::span<const std::byte> in)
@@ -1046,7 +1060,7 @@ Result<usize> PosixService::write_shared(FileDescriptor& entry, std::span<const 
     return result;
 }
 
-Result<usize> PosixService::read_node(FileDescriptor& entry, std::span<std::byte> out)
+Result<usize> PosixService::read_node(const FileDescriptor& entry, std::span<std::byte> out)
 {
     // Providers return at most one FileBuffer per call. As on Linux, a read
     // fills the request until a provider returns a short chunk (end of file).
@@ -1074,7 +1088,6 @@ Result<usize> PosixService::read_node(FileDescriptor& entry, std::span<std::byte
             break;
         }
     }
-    entry.offset += count;
     return count;
 }
 
@@ -1086,11 +1099,6 @@ Result<usize> PosixService::write(Fd fd, std::span<const std::byte> in)
     if (entry == nullptr || !entry->used || !entry->writable)
     {
         return Status::invalid_argument("file descriptor is not writable");
-    }
-    if (entry->native_shared_file)
-    {
-        sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
-        return write_shared(*entry, in);
     }
     if (entry->pty_endpoint)
     {
@@ -1114,14 +1122,13 @@ Result<usize> PosixService::write(Fd fd, std::span<const std::byte> in)
         }
         return in.size();
     }
-    if (entry->node == nullptr)
+    if (!entry->node && !entry->native_shared_file)
     {
         return Status::invalid_argument("file descriptor has no backing node");
     }
-    // The offset, or end of file with O_APPEND, stays this write's until the
-    // offset moves past the written bytes.
-    sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
-    return write_node(*entry, in);
+    const sched::DescriptionPositionGuard position(scheduler_->position_lock(entry));
+    const FileWriteGuard writer(entry);
+    return writer.status() ? write_held(*entry, in) : Result<usize>{writer.status()};
 }
 
 Result<usize> PosixService::write_node(FileDescriptor& entry, std::span<const std::byte> in)
@@ -1262,26 +1269,31 @@ Result<usize> PosixService::pread(Fd fd, std::span<std::byte> out, usize offset)
     {
         return Status::bad_descriptor("bad file descriptor");
     }
-    if (entry->native_shared_file)
+    return pread(*entry, out, offset);
+}
+
+Result<usize> PosixService::pread(const FileDescriptor& entry, std::span<std::byte> out, usize offset)
+{
+    if (entry.native_shared_file)
     {
-        if (!entry->readable)
+        if (!entry.readable)
         {
             return Status::bad_descriptor("shared file descriptor is not readable");
         }
         auto* service = scheduler_->shared_memory_files();
-        return service ? service->read(entry->native_shared_file, offset, out)
+        return service ? service->read(entry.native_shared_file, offset, out)
                        : Result<usize>{Status::not_initialized("shared file owner is unavailable")};
     }
-    if (entry->pty_endpoint || !entry->node || entry->pipe != sched::invalid_description || entry->input_console
-        || entry->console)
+    if (entry.pty_endpoint || !entry.node || entry.pipe != sched::invalid_description || entry.input_console
+        || entry.console)
     {
         return Status::not_seekable("file descriptor is not seekable");
     }
-    if (!entry->readable)
+    if (!entry.readable)
     {
         return Status::bad_descriptor("file descriptor is not readable");
     }
-    auto metadata = entry->node->query_metadata();
+    auto metadata = entry.node->query_metadata();
     if (!metadata)
     {
         return metadata.status();
@@ -1294,7 +1306,7 @@ Result<usize> PosixService::pread(Fd fd, std::span<std::byte> out, usize offset)
     {
         return usize{0};
     }
-    auto result = entry->node->read(offset, out.size());
+    auto result = entry.node->read(offset, out.size());
     if (!result)
     {
         return result.status();
@@ -1312,6 +1324,12 @@ Result<usize> PosixService::pwrite(Fd fd, std::span<const std::byte> in, usize o
     return pwrite_with_policy<PositionedWritePolicy::native>(fd, in, offset);
 }
 
+bool PosixService::positioned_append(const FileDescriptor& entry)
+{
+    const sched::DescriptionPositionGuard position(scheduler_->position_lock(&entry));
+    return (entry.flags & o_APPEND) != 0;
+}
+
 template <PositionedWritePolicy Policy>
 Result<usize> PosixService::pwrite_with_policy(Fd fd, std::span<const std::byte> in, usize offset, u64 maximum_offset)
 {
@@ -1322,9 +1340,31 @@ Result<usize> PosixService::pwrite_with_policy(Fd fd, std::span<const std::byte>
     {
         return Status::bad_descriptor("bad file descriptor");
     }
-    if (entry->native_shared_file)
+    const bool append = Policy == PositionedWritePolicy::linux_append && positioned_append(*entry);
+    const FileWriteGuard writer(entry);
+    if (!writer.status())
     {
-        if (!entry->writable)
+        return writer.status();
+    }
+    return pwrite_held<Policy>(*entry, in, offset, maximum_offset, append);
+}
+
+template <PositionedWritePolicy Policy>
+Result<usize> PosixService::pwrite_held(
+    const FileDescriptor& entry,
+    std::span<const std::byte> in,
+    usize offset,
+    u64 maximum_offset,
+    bool append
+)
+{
+    if (!writer_gate(entry).owned_by_current_cpu())
+    {
+        return Status::denied("positioned write without file lock");
+    }
+    if (entry.native_shared_file)
+    {
+        if (!entry.writable)
         {
             return Status::bad_descriptor("shared file descriptor is not writable");
         }
@@ -1337,37 +1377,30 @@ Result<usize> PosixService::pwrite_with_policy(Fd fd, std::span<const std::byte>
         {
             return usize{0};
         }
-        if (auto status = service->check_write(entry->native_shared_file, in.size()); !status)
+        if (auto status = service->check_write(entry.native_shared_file, in.size()); !status)
         {
             return status;
         }
-        // O_APPEND is read, and an append resolves end of file and writes,
-        // under the position lock.
-        sched::DescriptionPositionGuard position(
-            Policy == PositionedWritePolicy::linux_append ? scheduler_->position_lock(entry) : nullptr
-        );
         if constexpr (Policy == PositionedWritePolicy::linux_append)
         {
-            const bool append = (entry->flags & o_APPEND) != 0;
             if (append)
             {
-                auto appended = service->append(entry->native_shared_file, in, static_cast<usize>(maximum_offset));
+                auto appended = service->append(entry.native_shared_file, in, static_cast<usize>(maximum_offset));
                 return appended ? Result<usize>{appended.value().count} : Result<usize>{appended.status()};
             }
-            position.release();
             if (offset > maximum_offset || in.size() > maximum_offset - offset)
             {
                 return Status::overflow("positioned shared file write exceeds native offset capacity");
             }
         }
-        return service->write(entry->native_shared_file, offset, in);
+        return service->write(entry.native_shared_file, offset, in);
     }
-    if (entry->pty_endpoint || !entry->node || entry->pipe != sched::invalid_description || entry->console
-        || entry->input_console)
+    if (entry.pty_endpoint || !entry.node || entry.pipe != sched::invalid_description || entry.console
+        || entry.input_console)
     {
         return Status::not_seekable("file descriptor is not seekable");
     }
-    if (!entry->writable)
+    if (!entry.writable)
     {
         return Status::bad_descriptor("file descriptor is not writable");
     }
@@ -1375,25 +1408,12 @@ Result<usize> PosixService::pwrite_with_policy(Fd fd, std::span<const std::byte>
     {
         return usize{0};
     }
-    sched::DescriptionPositionGuard position(
-        Policy == PositionedWritePolicy::linux_append ? scheduler_->position_lock(entry) : nullptr
-    );
     if constexpr (Policy == PositionedWritePolicy::linux_append)
     {
-        // Linux's positional writes honor O_APPEND without changing f_pos;
-        // an append keeps the position lock until it has written.
-        const bool append = (entry->flags & o_APPEND) != 0;
-        if (!append)
-        {
-            position.release();
-        }
         if (append)
         {
-            // The size bounds the capacity check only. The write itself is
-            // the provider's atomic append (Node::append, spec 4.13), as
-            // write()'s: another description's append, on another CPU
-            // without the kernel lock, may move the end meanwhile.
-            auto metadata = entry->node->query_metadata();
+            // Check the limit here and let the provider resolve EOF atomically.
+            auto metadata = entry.node->query_metadata();
             if (!metadata)
             {
                 return metadata.status();
@@ -1403,7 +1423,7 @@ Result<usize> PosixService::pwrite_with_policy(Fd fd, std::span<const std::byte>
             {
                 return Status::overflow("positioned write exceeds native offset capacity");
             }
-            if (auto appended = entry->node->append(in); !appended)
+            if (auto appended = entry.node->append(in); !appended)
             {
                 return appended.status();
             }
@@ -1418,12 +1438,22 @@ Result<usize> PosixService::pwrite_with_policy(Fd fd, std::span<const std::byte>
     {
         return Status::overflow("positioned write offset overflow");
     }
-    if (auto status = entry->node->write(offset, in); !status.ok())
+    if (auto status = entry.node->write(offset, in); !status.ok())
     {
         return status;
     }
     return in.size();
 }
+
+template Result<usize> PosixService::pwrite_held<
+    PositionedWritePolicy::native>(const sched::OpenFileDescription&, std::span<const std::byte>, usize, u64, bool);
+template Result<usize> PosixService::pwrite_held<PositionedWritePolicy::linux_append>(
+    const sched::OpenFileDescription&,
+    std::span<const std::byte>,
+    usize,
+    u64,
+    bool
+);
 
 template Result<usize> PosixService::pwrite_with_policy<PositionedWritePolicy::native>(
     Fd,
@@ -1440,8 +1470,8 @@ template Result<usize> PosixService::pwrite_with_policy<PositionedWritePolicy::l
 
 Result<usize> PosixService::readv(Fd fd, std::span<const IoVector> vectors)
 {
-    // Pinned across every read below (each read pins again).
     const auto pinned = pin(fd);
+    const FileBinding binding(*this, fd, &pinned);
     const auto* stream = pinned.get();
     if (stream && stream->used && stream->readable && stream->unix_write_pipe != sched::invalid_description)
     {
@@ -1553,6 +1583,7 @@ Result<usize> PosixService::writev(Fd fd, std::span<const IoVector> vectors)
 {
     // Pinned across the provider call: a sibling's close cannot retire it (spec 3.6).
     auto pinned = pin(fd);
+    const FileBinding binding(*this, fd, &pinned);
     auto* entry = pinned.get();
     if (entry && entry->used && entry->native_shared_file)
     {
@@ -1621,6 +1652,13 @@ Result<usize> PosixService::writev(Fd fd, std::span<const IoVector> vectors)
         }
         return write(fd, {gathered.data(), size});
     }
+    auto* lock = file_position_lock(entry, true);
+    const sched::DescriptionPositionGuard position(lock);
+    const FileWriteGuard writer(lock ? entry : nullptr);
+    if (!writer.status())
+    {
+        return writer.status();
+    }
     usize total = 0;
     for (const auto& vector : vectors)
     {
@@ -1628,8 +1666,8 @@ Result<usize> PosixService::writev(Fd fd, std::span<const IoVector> vectors)
         {
             return total == 0 ? Result<usize>{Status::invalid_argument("writev buffer is null")} : Result<usize>{total};
         }
-        auto result =
-            write(fd, std::span<const std::byte>{reinterpret_cast<const std::byte*>(vector.base), vector.length});
+        const std::span<const std::byte> bytes{reinterpret_cast<const std::byte*>(vector.base), vector.length};
+        auto result = lock ? write_held(*entry, bytes) : write(fd, bytes);
         if (!result)
         {
             return total == 0 ? result : Result<usize>{total};

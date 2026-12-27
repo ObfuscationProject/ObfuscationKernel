@@ -368,12 +368,19 @@ its own lock ([locking](locking.md)); among them:
 - **Description position lock.** Each open description has an
   `ofd_position` lock, held across every offset-dependent read, write, seek
   and directory read together with its provider call, and around
-  `F_GETFL`/`F_SETFL`. A `read(2)` or `write(2)` of a file, staged in
-  4 KiB chunks, holds it across every chunk and the copies between them
-  (`PosixService::read_held`, `write_held`), so it covers one contiguous range
-  while other CPUs use the description. With `O_APPEND` each chunk goes to the
-  end of file on its own, so another description's append may come between two
-  chunks of a longer write. No path holds two.
+  `F_GETFL`/`F_SETFL`. File reads and writes, including vectored calls,
+  hold it across 4 KiB chunks and the copies between them. Each read
+  advances the offset only after copying out the entire chunk. The
+  transfer uses the original pin even if another thread replaces the fd.
+  No path holds two position locks.
+- **File writer gates.** `write`, `writev` and `pwrite64` serialize on the
+  underlying node or memfd across duplicates and independent opens.
+  Linux `pwrite64` samples `O_APPEND` once and leaves the position alone.
+  Other writers cannot split an append, including the prefix reported
+  after a later copy fault. A fault before any progress returns `EFAULT`.
+  Later faults return the completed byte count. Vector preflight can
+  reject an inaccessible range before any transfer. Readers may see
+  intermediate data. The gate does not cover truncation or mapped stores.
 - **Provider gates.** One operation at a time per filesystem, across CPUs
   (ext4, journalled ext4, simplefs, FAT; rank `fs_provider`). The owning CPU
   re-entering gets `busy`; another CPU waits, marked `SPINNING` and serving

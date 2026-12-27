@@ -18,9 +18,13 @@ Descriptor slots hold handles into the scheduler's open-file-description pool.
 keeping descriptor flags and tables independent. Each description has a
 position lock (rank `ofd_position`) held across every offset-dependent read,
 write, seek and directory read together with its provider call, and around
-`F_GETFL`/`F_SETFL`; a node-backed `read(2)` staged in 4 KiB chunks holds it
-across all of them. No path holds two. Last close releases the open
-description. `exec` closes only CLOEXEC descriptors and preserves cwd/identity.
+`F_GETFL`/`F_SETFL`. Staged reads of nodes and memfds hold it across all
+chunks and advance the offset only for chunks copied to the caller.
+A file transfer pins its description once. Close or replacement can
+remove the slot while the transfer finishes on the original description.
+The last reference releases it. [Locking](locking.md) describes how
+writes also serialize across independent opens.
+`exec` closes only CLOEXEC descriptors and preserves cwd/identity.
 Legacy descriptor-table metadata helpers reject copying or closing live
 descriptions; those operations must go through the scheduler to maintain counts.
 ELF/map validation completes before any existing image is replaced. Exit records
