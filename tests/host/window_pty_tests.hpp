@@ -4,6 +4,9 @@
 struct PtyDesk
 {
     using Op = sched::ConsoleControlOperation;
+    // How a program reads: a line, a hidden password, or drawing its own input.
+    static constexpr u32 echoed = tty::lflag::echo, hidden = tty::lflag::icanon, line = hidden | echoed, drawn = 0;
+    static constexpr std::array open_modes{line, drawn, echoed};
     std::unique_ptr<sched::Scheduler> scheduler{std::make_unique<sched::Scheduler>()};
     sched::Scheduler& s{*scheduler};
     u32 pid{static_cast<u32>(s.create_user_process("terminal", {}).value())};
@@ -80,13 +83,10 @@ struct PtyDesk
         CHECK(s.terminal_control(slave, {.operation = Op::acquire}));
     }
 
-    void echo(bool on, Op op = Op::set_now)
+    void mode(u32 flags, Op op = Op::set_now)
     {
         auto attributes = tty::raw_pair_termios();
-        if (on)
-        {
-            attributes.lflag |= tty::lflag::echo;
-        }
+        attributes.lflag |= flags;
         CHECK(s.terminal_control(slave, {.operation = op, .termios = attributes}));
     }
 
@@ -141,6 +141,7 @@ struct PtyDesk
 void pty_fields(Machine& machine)
 {
     PtyDesk d(machine);
+    d.mode(d.hidden);
     CHECK(d.begin() == -OK_ENXIO);
 #if defined(OK_LOCK_DEBUG)
     const auto tty_holds = [] { return smp::lock_stat_total(smp::LockStat::tty, false); };
@@ -150,7 +151,23 @@ void pty_fields(Machine& machine)
     d.type(42);
     CHECK(d.drain(d.program).size() == 2 && tty_holds() == idle);
 #endif
-    d.echo(true);
+    // Every step to another way of reading ends the field, also between two
+    // that both allow one. Setting the same again does not.
+    for (const auto from : d.open_modes)
+    {
+        for (const auto to : {d.line, d.drawn, d.echoed, d.hidden})
+        {
+            d.mode(from);
+            CHECK(!d.begin() && d.valid());
+            d.mode(to);
+            CHECK(d.valid() == (from == to));
+            CHECK(d.begin() == (to == d.hidden ? -OK_ENXIO : 0));
+        }
+    }
+    CHECK(!d.valid());
+    d.drain(d.engine);
+    d.drain(d.program);
+    d.mode(d.line);
     auto bad = d.field;
     bad.version++;
     CHECK(d.program(OK_WINDOW_IOC_BEGIN_PTY_FIELD, bad) == -OK_EINVAL);
@@ -166,8 +183,8 @@ void pty_fields(Machine& machine)
     CHECK(d.begin() == -OK_EFAULT && !d.engine.poll());
     during_copy = [&]
     {
-        d.echo(false);
-        d.echo(true);
+        d.mode(d.hidden);
+        d.mode(d.line);
     };
     CHECK(d.begin() == -OK_ENXIO && !d.valid() && !d.engine.poll());
     CHECK(!d.begin() && d.valid());
@@ -184,10 +201,10 @@ void pty_fields(Machine& machine)
     CHECK(d.s.set_process_group(d.pid, d.child, d.child) && d.valid());
 #endif
     const auto before = wakes.load();
-    d.echo(false);
+    d.mode(d.hidden);
     CHECK(wakes.load() > before && !d.valid());
     d.type(32);
-    d.echo(true);
+    d.mode(d.line);
     const auto reset = d.drain(d.engine);
     CHECK(reset.size() == 1 && reset[0].type == OK_WINDOW_EVENT_TEXT_FIELD && !reset[0].field);
     const auto direct = d.drain(d.program);
@@ -203,7 +220,6 @@ void pty_fields(Machine& machine)
     CHECK(d.s.close_descriptor(d.files, d.slave_fd));
     const auto old = d.slave.terminal;
     d.pair();
-    d.echo(true);
     CHECK(old.index == d.slave.terminal.index && old.generation != d.slave.terminal.generation && !d.valid());
     CHECK(!d.begin());
     CHECK(d.s.close_descriptor(d.files, d.slave_fd) && !d.valid());
@@ -219,24 +235,28 @@ void random_pty_fields(Machine& machine)
         std::mt19937 random(seed);
         for (unsigned round = 0; round < 128; ++round)
         {
-            d.echo(true);
+            const auto before = d.open_modes[random() % d.open_modes.size()];
+            const auto after = std::array{d.line, d.drawn, d.echoed, d.hidden}[random() % 4];
+            d.mode(before);
             const auto cut = random() % 10;
-            const auto change = random() % 6;
+            auto change = random() % 6;
+            change += change == 0 && before == after;
             const bool consume = random() & 1;
             const auto transition = [&](unsigned step)
             {
                 if (step != cut)
                 {
+                    d.mode(before); // No change.
                     return;
                 }
                 switch (change)
                 {
                     case 0:
                     case 1:
-                        d.echo(false, change ? Op::set_flush : Op::set_drain);
+                        d.mode(change ? before ^ d.hidden : after, change ? Op::set_flush : Op::set_drain);
                         if (change)
                         {
-                            d.echo(true);
+                            d.mode(before);
                         }
                         break;
                     case 2:
@@ -251,7 +271,6 @@ void random_pty_fields(Machine& machine)
                         CHECK(d.s.close_descriptor(d.files, change == 4 ? d.slave_fd : d.field.master_fd));
                         CHECK(d.s.close_descriptor(d.files, change == 4 ? d.field.master_fd : d.slave_fd));
                         d.pair();
-                        d.echo(true);
                         break;
                 }
             };
@@ -343,14 +362,14 @@ void race_pty_fields(Machine& machine)
             for (unsigned i = 0; i < rounds; ++i)
             {
                 sync.arrive_and_wait();
-                d.echo(false);
+                d.mode(d.hidden);
                 sync.arrive_and_wait();
             }
         }
     );
     for (unsigned i = 0; i < rounds; ++i)
     {
-        d.echo(true);
+        d.mode(i % 2 ? d.echoed : d.drawn);
         CHECK(!d.begin());
         if (i % 3 == 2)
         {
@@ -412,7 +431,7 @@ void race_pty_fields(Machine& machine)
     change.join();
 
     // Race admission with the only member leaving, then reuse its group.
-    d.echo(true);
+    d.mode(d.line);
     d.foreground(d.child);
     std::thread leave(
         [&]
@@ -452,7 +471,7 @@ void race_pty_fields(Machine& machine)
 void pty_conversions(Machine& machine)
 {
     PtyDesk d(machine);
-    d.echo(true);
+    d.mode(d.echoed);
     CHECK(!d.begin());
     auto text = sized<ok_window_pty_text>();
     text.version = OK_WINDOW_PTY_FIELD_VERSION;
@@ -501,8 +520,8 @@ void pty_conversions(Machine& machine)
     CHECK(commit() == -OK_ENXIO && !buffered());
     CHECK(!d.begin() && commit() == -OK_ENXIO);
     text.field = d.field.field;
-    d.echo(false);
-    d.echo(true);
+    d.mode(d.hidden);
+    d.mode(d.echoed);
     CHECK(commit() == -OK_ENXIO && !buffered());
     ++text.field;
     during_copy = [&] { CHECK(commit() == -OK_ENXIO); };
@@ -519,7 +538,6 @@ void pty_conversions(Machine& machine)
     CHECK(d.s.close_descriptor(d.files, d.field.master_fd));
     CHECK(commit() == -OK_EBADF && d.s.close_descriptor(d.files, d.slave_fd));
     d.pair();
-    d.echo(true);
     CHECK(d.field.master_fd == text.master_fd && !d.begin() && commit() == -OK_ENXIO && !buffered());
     auto ordinary = sized<ok_window_text_field>();
     ordinary.window = d.field.window;

@@ -337,7 +337,11 @@ struct ok_window_text_field
     struct ok_window_rectangle caret; /* BEGIN and UPDATE only, content coordinates */
 };
 
-/* BEGIN with a guarded recipient. Use SET_TEXT_FIELD for CHECK, UPDATE and END. */
+/* BEGIN with a guarded recipient. Use SET_TEXT_FIELD for CHECK, UPDATE and END.
+ * ENXIO while the terminal hides a line (ICANON without ECHO), the way of
+ * getpass and login to read a password. Every change of ICANON, ECHO, the
+ * foreground group or the session ends the field. A password read without
+ * ICANON, or on a remote host, is not recognized. */
 #define OK_WINDOW_PTY_FIELD_VERSION 1U
 
 struct ok_window_pty_field

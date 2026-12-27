@@ -408,23 +408,49 @@ Check for `OK_WINDOW_PTY_FIELD_VERSION == 1` and set
 `version` in both records to that constant. Fall back to direct typing
 if the extension is missing, the terminal is private or activation fails.
 Never substitute ordinary FIELD_BEGIN or decide eligibility by polling
-termios. An application that asks for secrets with ECHO still enabled
-needs an explicit private mode.
+termios.
+
+The line discipline tells the kernel how the program reads:
+
+| ICANON | ECHO | Meaning | Field |
+| --- | --- | --- | --- |
+| on | on | a line, shown while it is typed | allowed |
+| off | either | the program draws its own input: shells with line editing, editors, full-screen programs | allowed |
+| on | off | a hidden password: getpass, login, su, ssh asking on this terminal | refused, keys go to the program directly |
+
+This is a convention of programs, not proof of a secret. Two cases look
+like any program that draws its own input, and the kernel offers their
+keys to the engine:
+
+- a program that reads a password with ICANON and ECHO both off, for
+  example to draw a star for every letter (sudo with pwfeedback, Python's
+  getpass with echo_char)
+- a password prompt on the far side of ssh, telnet, a serial line or a
+  terminal multiplexer. The local terminal stays raw the whole time and
+  the remote mode is not visible here.
+
+For these the user switches the input method off. A terminal program
+offers that as a private mode which ENDs the field and does not BEGIN
+until it is left, and programs may ask for the same mode. Letters typed
+before a program turns ECHO off were typed into a visible line and may
+have reached the engine.
 
 1. Set `window`, `master_fd` and `caret` in `ok_window_pty_field`, leaving
    `field` zero. BEGIN_PTY_FIELD has the same focus, identity, ordering
    and reply rules as FIELD_BEGIN. The kernel resolves a writable master
    in the calling opener's descriptor table. Both raw and ptmx pairs
-   need an open slave, ECHO, a session and a positive foreground group
-   with a live thread in that session. A zombie alone cannot qualify.
+   need an open slave that does not hide its line, a session and a
+   positive foreground group with a live thread in that session. A zombie
+   alone cannot qualify.
 2. Use the returned field for CHECK, UPDATE, END, peer authentication,
    decisions, dispatch and candidate windows as above. This single
    never-reused generation also names the terminal input binding. It
    identifies the pair by slot and lifetime generation, plus its session
    and foreground group. The binding keeps neither endpoint open.
-3. An ECHO transition, a different foreground group or session, loss of
-   the last live group member, hangup or last close of either endpoint
-   invalidates even a pending activation. Restoring the old state or
+3. Every change of ICANON or ECHO, also between two modes that both allow
+   a field, a different foreground group or session, loss of the last live
+   group member, hangup or last close of either endpoint invalidates even
+   a pending activation. Restoring the old state or
    reopening a slave cannot restore the field. The kernel dismisses the
    candidate, withdraws unread offers and actions, rejects late replies
    and forwards undecided input in order. The program gets a reset
@@ -1010,9 +1036,9 @@ outside the terminal and window locks.
   scheduler wait model checks retirement on exec, exit and UID change.
   These models supply identities. They do not run a session or a socket.
 - `window_pty_tests.hpp` runs the node against scheduler descriptors and
-  PTYs. Twenty seeds of 128 exchanges vary ECHO, foreground, session,
+  PTYs. Twenty seeds of 128 exchanges vary ICANON and ECHO, foreground, session,
   endpoint close and reuse from activation copy through dispatch. The
-  threaded pass races ECHO-off against initial offers, delayed offers
+  threaded pass races a password prompt against initial offers, delayed offers
   and conditional writes. It also races activation against the last member
   leaving a group and checks that unrelated group changes and key offers
   take no terminal lock. The PTY owner and scheduler wait models cover
@@ -1020,8 +1046,8 @@ outside the terminal and window locks.
 - Guest checks belong to the paired ObfuscationOS `tests/native/window_steps.h`
   in the module-files gate. Exercise both personalities and the window
   compositor on all ten profiles. Check the locked scene, engine fallback,
-  output changes, client frames and focus with real input. Switch ECHO
-  without producing output, delay engine decisions and PTY writes, change
+  output changes, client frames and focus with real input. Switch ICANON
+  and ECHO without producing output, delay engine decisions and PTY writes, change
   foreground twice and reuse descriptors. Verify that private keys stay
   direct and stale writes leave the slave untouched. Hosted layout and
   state checks do not demonstrate execution or isolation.

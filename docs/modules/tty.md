@@ -122,10 +122,10 @@ focused input field with a PTY master. The scheduler keeps a single
 `PtyField` (48 bytes in the x86_64 model). No terminal object grows.
 An active generation covers both the reservation and the published
 field. Its end clears the watch. A new activation always gets a fresh
-generation, including after an ECHO or foreground round trip.
+generation, including after a mode or foreground round trip.
 
 Both master and slave TCSETS, TCSETSW and TCSETSF revoke on a change of
-ECHO. TIOCSPGRP revokes on a changed group. Session acquisition or
+ICANON or ECHO. TIOCSPGRP revokes on a changed group. Session acquisition or
 disassociation, last live member departure and the last open of either
 side closing also revoke. This includes a ptmx slave becoming dormant
 even though the transport keeps its session and input. Closing a
@@ -133,7 +133,9 @@ duplicate descriptor leaves an open endpoint intact. The console and
 ordinary PTY reads and writes do no window work.
 
 A conditional master write checks the live field, pair generation,
-session, foreground group and ECHO under the locks that cover enqueue.
+session, foreground group and mode under the locks that cover enqueue.
+`tty::hides_line` is the one test for a hidden password: ICANON on and
+ECHO off. It cannot see a password read in raw mode or on a remote host.
 `NTty::check_text` admits only bytes that can all be stored literally.
 It excludes special characters under the current settings and high
 bytes under ISTRIP, and keeps a canonical delimiter slot free even

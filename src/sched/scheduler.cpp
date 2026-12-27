@@ -4428,7 +4428,7 @@ bool SchedulerState::pty_recipient(private_pty::Handle master)
     const auto* target = pty_transport_.terminal(master.slot, master.generation);
     const private_pty::Handle slave{master.slot, master.generation, private_pty::Side::slave};
     return master.side == private_pty::Side::master && target && !target->hung_up && pty_transport_.open_count(master)
-           && pty_transport_.open_count(slave) && (target->termios.lflag & tty::lflag::echo) && target->session
+           && pty_transport_.open_count(slave) && !tty::hides_line(target->termios) && target->session
            && target->foreground && live_recipient(target->session, target->foreground);
 }
 

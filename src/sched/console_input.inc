@@ -404,7 +404,8 @@ Result<TerminalReply> SchedulerState::terminal_control(const TerminalSubject &su
     const TtyLock::Guard guard(tty_lock_);
     const auto set_attributes = [&] {
         const auto old = tty.termios;
-        if ((old.lflag ^ request.termios.lflag) & tty::lflag::echo)
+        // Another way of reading is another question to the user.
+        if ((old.lflag ^ request.termios.lflag) & (tty::lflag::icanon | tty::lflag::echo))
         {
             revoke_pty(subject.terminal, notice);
         }

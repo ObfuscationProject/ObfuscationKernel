@@ -1123,26 +1123,24 @@ void test_pty_field()
                )
                != nullptr;
     };
-    const auto echo = [&](bool on)
+    constexpr u32 hidden = tty::lflag::icanon, line = hidden | tty::lflag::echo, drawn = 0;
+    const auto read_as = [&](u32 flags)
     {
         auto mode = tty::raw_pair_termios();
-        if (on)
-        {
-            mode.lflag |= tty::lflag::echo;
-        }
+        mode.lflag |= flags;
         CHECK(s.terminal_control(subject, {.operation = Op::set_now, .termios = mode}));
     };
     const auto group = [&](ProcessId id)
     { CHECK(s.terminal_control(subject, {.operation = Op::set_foreground, .scalar = static_cast<i32>(id)})); };
-    echo(true);
     CHECK(!bind(1));
+    read_as(line);
     CHECK(s.terminal_control(subject, {.operation = Op::acquire}) && bind(1));
     group(pid);
-    echo(true);
+    read_as(line);
     CHECK(!revoked);
-    echo(false);
+    read_as(hidden);
     CHECK(revoked == 1 && woken == 1 && !bind(2));
-    echo(true);
+    read_as(drawn);
     CHECK(bind(2));
     const auto child = s.fork_process(pid).value();
     CHECK(s.set_process_group(pid, child, child) && revoked == 1);
