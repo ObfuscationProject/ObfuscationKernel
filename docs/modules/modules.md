@@ -118,7 +118,8 @@ dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 The [audio service](audio.md) adds `ModuleDeviceClass::audio`, the
 `ok.audio.playback.v1` driver interface, an interrupt event source and
 the independently versioned `ok/uapi/audio.h`. The exporter checks the
-device class, interface name, request values and C records. Each SDK
+device class, interface name, completion records and flags, request values
+and C records. Each SDK
 includes the headers, their hashes and `native_audio_profile` in its
 manifest. Presence of the profile says nothing about attached hardware.
 

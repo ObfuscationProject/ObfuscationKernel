@@ -480,6 +480,7 @@ NATIVE_AUDIO_DEFINES = {
     "OK_AUDIO_PERIODS": "6U", "OK_AUDIO_TARGET": "5U", "OK_AUDIO_REFILL": "3U",
     "OK_AUDIO_ACQUIRED": "1U", "OK_AUDIO_CONFIGURED": "2U", "OK_AUDIO_PREPARED": "3U",
     "OK_AUDIO_RUNNING": "4U", "OK_AUDIO_DRAINING": "5U", "OK_AUDIO_XRUN": "6U",
+    "OK_AUDIO_POSITION_UNCERTAIN": "1U",
     "OK_AUDIO_IOC_GET_INFO": "0x6f410001U", "OK_AUDIO_IOC_ACQUIRE": "0x6f410002U",
     "OK_AUDIO_IOC_CONFIGURE": "0x6f410003U", "OK_AUDIO_IOC_PREPARE": "0x6f410004U",
     "OK_AUDIO_IOC_START": "0x6f410005U", "OK_AUDIO_IOC_GET_STATUS": "0x6f410006U",
@@ -498,7 +499,7 @@ NATIVE_AUDIO_RECORDS = {
                        "uint64_t submitted_frames; uint64_t completed_frames; uint64_t discarded_frames; "
                        "uint64_t underruns; uint64_t missed_refills; uint64_t timestamp_ns; uint32_t state; "
                        "uint32_t queued_periods; uint32_t available_periods; uint32_t latency_frames; "
-                       "uint32_t error; uint32_t reserved; }",
+                       "uint32_t error; uint32_t flags; }",
 }
 
 
@@ -511,6 +512,13 @@ def validate_native_audio_profile(headers: Path) -> None:
     interface = re.findall(r'constexpr\s+std::string_view\s+playback_interface\{"([^"]+)"\};', device)
     if interface != [NATIVE_AUDIO_PROFILE] or "class PlaybackDevice" not in device:
         raise ValueError("kernel SDK audio playback interface mismatch")
+    compact = " ".join(device.split())
+    for declaration in ("constexpr u32 position_uncertain = 1;", "constexpr u32 position_underrun = 2;",
+                        "enum class Outcome : u32 { consumed, underrun, lost, missed_refill, };",
+                        "struct Position { u64 submitted; u64 completed; u64 timestamp_ns; u32 available; "
+                        "u32 latency_frames; u32 flags{}; };"):
+        if compact.count(declaration) != 1:
+            raise ValueError("kernel SDK audio completion contract mismatch")
     abi = (headers / "ok/core/module_abi.hpp").read_text()
     classes = re.findall(r'enum class ModuleDeviceClass\s*:\s*u8\s*\{([^{}]+)\}', abi)
     if len(classes) != 1 or re.findall(r'\w+', classes[0]) != [

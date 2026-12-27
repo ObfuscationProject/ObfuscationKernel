@@ -694,6 +694,11 @@ class NativeSignalProfile(unittest.TestCase):
             validate = export_sdk.validate_native_audio_profile
             validate(headers)
             for name, old, new in (
+                    ('ok/uapi/audio.h', 'OK_AUDIO_POSITION_UNCERTAIN 1U', 'OK_AUDIO_POSITION_UNCERTAIN 2U'),
+                    ('ok/uapi/audio.h', 'uint32_t flags;', 'uint32_t reserved;'),
+                    ('ok/audio/device.hpp', 'u32 flags{};', ''),
+                    ('ok/audio/device.hpp', 'position_underrun = 2', 'position_underrun = 1'),
+                    ('ok/audio/device.hpp', 'missed_refill,', ''),
                     ('ok/uapi/audio.h', '48000U', '44100U'),
                     ('ok/uapi/audio.h', 'uint64_t epoch;', 'uint32_t epoch;'),
                     ('ok/uapi/audio.h', '0x6f41000aU', '0x6f410001U'),
