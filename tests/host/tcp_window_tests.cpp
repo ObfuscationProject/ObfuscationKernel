@@ -1132,9 +1132,39 @@ void persist_recovery()
     CHECK(cursor == iss + 1201);
 }
 
+void probe_window()
+{
+    Connection<16384, 16384, 1460> c;
+    establish(c, 0);
+    auto data = pattern(16384);
+    u32 seq = irs + 1;
+    const auto send = [&](u32 n)
+    {
+        input(c, peer({0, 0, seq, iss + 1, tcp_ack, 0}, Bytes{data}.first(n)), 101);
+        seq += n;
+    };
+    for (int i = 0; i < 10; ++i)
+    {
+        send(1460);
+    }
+    send(324);
+    CHECK(seen(take(c, 101)).fields.window == 1460);
+    CHECK(c.read(std::span{data}.first(1460)).value() == 1460);
+    CHECK(c.write(pattern(1)) && !next(c, 101));
+    auto probe = seen(take(c, 1101));
+    CHECK(probe.payload.size() == 1 && probe.fields.window == 2920);
+    for (u32 size : {1000, 1000, 920})
+    {
+        input(c, peer({0, 0, seq, iss + 1, tcp_ack, 0}, Bytes{data}.first(size)), 1102);
+        seq += size;
+        CHECK(c.snapshot().receive_next == seq);
+    }
+}
+
 int main()
 {
     persist_recovery();
+    probe_window();
     acknowledgments();
     wrapped_copy();
     slow_start_and_peer_window();

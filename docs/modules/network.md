@@ -145,8 +145,9 @@ Layers:
   §3.8.6.2.2). Until then even an immediate ACK holds that edge fixed.
   A blocking peek returns its contiguous prefix if the window stays
   closed. Reads request a standalone update when the old window is
-  small or half a buffer has opened. Only a successful
-  submission advances the advertised edge and cancels the delay.
+  small or half a buffer has opened. Every successfully submitted ACK,
+  including a probe, commits its window. Only a non-probe ACK cancels
+  the delay.
   A neighbour queue can accept a packet for later transmission. A
   definite routing failure leaves ACKs and probes pending for the next
   pass. Ordinary data continues through loss recovery.

@@ -1035,6 +1035,11 @@ public:
             reset_pending_ = false;
             return Status::success();
         }
+        // Even a probe commits the advertised edge, but cannot retire an ACK.
+        if (accepted && (sent.fields.flags & tcp_ack))
+        {
+            advertised_ = sent.fields.window;
+        }
         if (sent.kind == Kind::probe)
         {
             // SND.MAX accepts an advancing ACK. Keep SND.NXT usable for replies.
@@ -1047,7 +1052,6 @@ public:
         }
         if (accepted && (sent.fields.flags & tcp_ack))
         {
-            advertised_ = sent.fields.window;
             correction_.reset();
             pending_ack_ = false;
             ack_deadline_ = 0;
