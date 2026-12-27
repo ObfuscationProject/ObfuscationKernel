@@ -199,6 +199,35 @@ CASES.update({
 })
 
 
+def bus(child, ranges, address=1, size=1):
+    return ('bus', [('#address-cells', cells(address)), ('#size-cells', cells(size)),
+                    ('ranges', cells(*ranges))], [child])
+
+
+def ls7a(*reg):
+    return ('rtc', [('compatible', text('loongson,ls7a-rtc')), ('reg', cells(*reg))], [])
+
+
+TOY = NO_POWER + ' ls7a=0x100d0100'
+CASES.update({
+    'ds1338-reg-wrap32': (root(e500_rtc(offset=0xfffffff0, ranges=(0xfffffff0, 0xf, 0xe0003000, 0x100))), NO_POWER),
+    'ds1338-child-wrap32': (root(e500_rtc(offset=0xffffff00, ranges=(0xffffff00, 0xf, 0xe0003000, 0x101))), NO_POWER),
+    'ds1338-child-end32': (root(e500_rtc(offset=0xffffffec, ranges=(0xffffffec, 0xf, 0xe0003000, 0x14))),
+                           NO_POWER + ' ds1338=0xe0003000'),
+    'toy-two-size-cells': (root(bus(ls7a(0, 0, 0x100), (0, 0, 0x100d0100, 1, 1), size=2)), NO_POWER),
+    'toy-end64': (root(bus(ls7a(0xffffffff, 0xffffff00, 0x100),
+                           (0xffffffff, 0xffffff00, 0, 0x100d0100, 0x100), address=2)), TOY),
+    'toy-parent-wrap32': (root(bus(bus(ls7a(0, 0x100), (0, 0xffffff00, 0x101)),
+                                   (0xffffff00, 0, 0x100d0100, 0x100))), NO_POWER),
+    'toy-parent-end32': (root(bus(bus(ls7a(0, 0x100), (0, 0xffffff00, 0x100)),
+                                  (0xffffff00, 0, 0x100d0100, 0x100))), TOY),
+    'toy-identity-narrow': (root(bus(bus(ls7a(1, 0, 0x100), (), address=2),
+                                     (0, 0, 0x100d0100, 1, 0x100), size=2)), NO_POWER),
+    'toy-identity-end32': (root(bus(bus(ls7a(0, 0xffffff00, 0x100), (), address=2),
+                                    (0xffffff00, 0, 0x100d0100, 0x100))), TOY),
+})
+
+
 BOARDS = {
     'aarch64': ('aarch64-elf', 'qemu-system-aarch64', ['-M', 'virt', '-cpu', 'cortex-a57', '-m', '512M'],
                 'psci=hvc poweroff=none reboot=none gpio=none guts=none'),
@@ -230,6 +259,7 @@ def main():
                         *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []),
                         '-I', str(ROOT / 'include'), str(ROOT / 'tests/host/fdt_power_tests.cpp'),
                         str(ROOT / 'src/boot/fdt.cpp'), '-o', str(binary)], check=True)
+        subprocess.run([str(binary)], check=True)
         files, expected = [], {}
         for case, (tree, want) in CASES.items():
             path = work / f'{case}.dtb'

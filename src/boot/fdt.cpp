@@ -1300,6 +1300,13 @@ private:
         return Status::unsupported("FDT address with more than two cells");
     }
 
+    static bool fits(PhysicalRange range, u32 address_cells)
+    {
+        const u64 maximum = address_cells == 1 ? 0xffffffffu : ~u64{0};
+        return (address_cells == 1 || address_cells == 2) && range.size && range.address <= maximum
+               && range.size - 1 <= maximum - range.address;
+    }
+
     static bool intersects(PhysicalRange a, PhysicalRange b)
     {
         return a.size && b.size
@@ -1321,6 +1328,10 @@ private:
         }
         if (ranges.empty())
         {
+            if (whole_block && !fits(reg, parent_cells))
+            {
+                return Status::overflow("FDT identity mapping exceeds parent bus");
+            }
             return reg.address;
         }
         const usize entry = 4 * (child_cells + parent_cells + size_cells);
@@ -1345,7 +1356,9 @@ private:
             {
                 continue;
             }
-            if (!validate_range(window) || !validate_range({host.value(), window.size}))
+            const PhysicalRange mapped{host.value(), window.size};
+            if (whole_block ? !fits(window, child_cells) || !fits(mapped, parent_cells)
+                            : !validate_range(window) || !validate_range(mapped))
             {
                 return Status::overflow("FDT bus range wraps");
             }
@@ -1421,7 +1434,7 @@ private:
                 return malformed();
             }
             auto size = cells(blob_.data() + node.reg_offset + 4 * parent.address_cells, parent.size_cells);
-            if (!size || size.value() < required || !validate_range({value, size.value()}))
+            if (!size || size.value() < required || !fits({value, size.value()}, parent.address_cells))
             {
                 return Status::invalid_argument("invalid RTC register span");
             }

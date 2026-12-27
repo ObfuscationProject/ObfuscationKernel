@@ -85,7 +85,10 @@ Calling `read_epoch_source` before discovery refuses without touching the device
 
 At each bus with nonempty `ranges`, one window must cover the entire block.
 Every window touching even one byte of the block must agree on its mapping.
-Reordering windows cannot select a different clock.
+Reordering windows cannot select a different clock. The last byte of the
+register block and both sides of each overlapping window must fit their
+respective address cells. Empty `ranges` preserve the address only if the
+whole block fits the parent bus.
 
 - The `loongson,ls7a-rtc` node supplies a word-aligned `reg` in the virt I/O
   window (normally `0x100d0100`, length `0x100`). Direct `-kernel` boot
@@ -187,6 +190,8 @@ during retries, leap days and the signed 32-bit seconds boundary.
 LS7A also crosses the unsigned 32-bit boundary in 2106.
 `scripts/test_platform_power.py` checks discovery with synthetic trees,
 including relocated devices, disabled ancestors and invalid register spans.
+It also compares generated bus hierarchies with a 128-bit interval model
+before applying the board-specific mapping checks.
 See [QEMU testing](../testing/qemu.md#boot-clocks) for guest acceptance.
 The ppc legacy time call should report overflow in 2040 while the 64-bit
 record still carries the date.
