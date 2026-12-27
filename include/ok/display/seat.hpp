@@ -63,9 +63,10 @@ class InputTaker
 public:
     // Queried at delivery, since CONNECT need not wait for a seat pass.
     virtual bool takes() = 0;
-    virtual void seat_lost(bool cleared) = 0;
+    virtual void seat_lost(bool cleared, bool blanked) = 0;
     // The absolute x and y ranges are empty for a device without them.
-    virtual void input(u32 device, std::span<const ok_input_event> events, const std::array<InputAxis, 2>& axes) = 0;
+    // False leaves this batch in the raw queue.
+    virtual bool input(u32 device, std::span<const ok_input_event> events, const std::array<InputAxis, 2>& axes) = 0;
     // Confirm a decision only once all the screens are black.
     virtual u64 blanks(u64 now_ns) = 0;
     virtual void blanked(u64 generation) = 0;
@@ -364,6 +365,18 @@ public:
         return 0;
     }
 
+    [[nodiscard]] bool blank_pending() const
+    {
+        for (const auto& slot : scanouts_)
+        {
+            if (slot.retry_blank)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void set_input_taker(InputTaker& taker)
     {
         taker_ = &taker;
@@ -433,13 +446,19 @@ public:
 
     // Process exit: the lease ends and every buffer the process owned is
     // destroyed; `release_storage(const BufferStorage &)` frees each one.
+    // A failed blank stays with the seat for retry after the process is gone.
     template <typename Release>
-    Status retire(SeatPid pid, Release&& release_storage)
+    Status retire(SeatPid pid, Release&& release_storage, Status* deferred_blank = nullptr)
     {
         Status result{};
         if (pid && holder_ == pid)
         {
-            result = end_lease();
+            Status blank_status{};
+            result = end_lease(&blank_status);
+            if (deferred_blank)
+            {
+                *deferred_blank = blank_status;
+            }
         }
         for (auto& buffer : buffers_)
         {
@@ -646,6 +665,10 @@ public:
         }
         const auto& buffer = *owned.value();
         auto& slot = scanouts_[display];
+        if ((flags & OK_DISPLAY_PRESENT_EVENT) && slot.pending_count == slot.pending.size())
+        {
+            return Status::would_block("too many unread flip events");
+        }
         if (!slot.active)
         {
             // Push black into retained host resources before attaching them.
@@ -709,10 +732,6 @@ public:
         result.deadline_ns = deadline_of(display, result.sequence);
         if (flags & OK_DISPLAY_PRESENT_EVENT)
         {
-            if (slot.pending_count == slot.pending.size())
-            {
-                return Status::would_block("too many unread flip events");
-            }
             slot.pending[slot.pending_count++] = {result.sequence, handle};
         }
         return result;
@@ -1080,16 +1099,20 @@ private:
         {
             const usize until_end = slot.queue.size() - slot.head;
             const usize count = slot.count < until_end ? slot.count : until_end;
-            taker_->input(index, {slot.queue.data() + slot.head, count}, axes);
+            if (!taker_->input(index, {slot.queue.data() + slot.head, count}, axes))
+            {
+                return;
+            }
             slot.head = (slot.head + count) % slot.queue.size();
             slot.count -= static_cast<decltype(slot.count)>(count);
             slot.delivered += static_cast<decltype(slot.delivered)>(count);
         }
     }
 
-    Status end_lease()
+    Status end_lease(Status* deferred_blank = nullptr)
     {
         Status result{};
+        bool blanked = false;
         bool cleared = true;
         for (auto& slot : scanouts_)
         {
@@ -1098,9 +1121,11 @@ private:
                 // Some devices keep scanning their memory after deactivate.
                 const auto black = blank(slot);
                 slot.retry_blank = !black;
-                if (!black && result)
+                blanked |= black.ok();
+                auto& failure = deferred_blank ? *deferred_blank : result;
+                if (!black && failure)
                 {
-                    result = black;
+                    failure = black;
                 }
                 if (auto status = slot.device->deactivate(); !status && result)
                 {
@@ -1130,7 +1155,7 @@ private:
         recent_holder_.store(0, std::memory_order_relaxed);
         if (taker_)
         {
-            taker_->seat_lost(cleared);
+            taker_->seat_lost(cleared, blanked);
         }
         return result;
     }

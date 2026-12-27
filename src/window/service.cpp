@@ -491,7 +491,7 @@ Status Service::show_desktop(const Connection& manager, uptr number)
     return Status::success();
 }
 
-Status Service::lock_desktop(const Connection& manager, uptr number)
+Status Service::lock_desktop(const Connection& manager, uptr number, u64 nanoseconds)
 {
     if (manager_ != &manager)
     {
@@ -520,7 +520,7 @@ Status Service::lock_desktop(const Connection& manager, uptr number)
     }
     if (!lock_waits())
     {
-        cover_nanoseconds_ = 0;
+        cover_nanoseconds_ = nanoseconds > ~u64{0} - cover_nanoseconds ? ~u64{0} : nanoseconds + cover_nanoseconds;
     }
     // Even a desktop hidden before may be on the screen until the next frame.
     desktop->cover_wanted = true;
@@ -1017,15 +1017,20 @@ void Service::dismiss_popup(Window& popup)
 
 // ---- The scene ---------------------------------------------------------------
 
-Status Service::take_scene(
-    const Connection& compositor,
-    ok_window_scene& request,
-    std::span<ok_window_scene_window> windows
-)
+Status Service::check_compositor(const Connection& connection) const
 {
-    if (compositor_ != &compositor)
+    if (connection.ended)
     {
-        return Status::permission("not the compositor");
+        return Status::no_device("connection ended");
+    }
+    return compositor_ == &connection ? Status::success() : Status::permission("not the compositor");
+}
+
+Status Service::take_scene(const Connection& compositor, ok_window_scene& request, const SceneWindows& windows)
+{
+    if (auto status = check_compositor(compositor); !status)
+    {
+        return status;
     }
     if (!zero(request.reserved))
     {
@@ -1038,9 +1043,16 @@ Status Service::take_scene(
     {
         count += visible(*window);
     }
-    if (count > windows.size())
+    if (count > request.capacity)
     {
         return Status::no_space("the scene's room");
+    }
+    for (usize i = 0; i * SceneWindows::per_page < count; ++i)
+    {
+        if (!windows.pages[i])
+        {
+            return Status::no_space("missing scene page");
+        }
     }
     let_go(true);
     count = 0;
@@ -1093,15 +1105,16 @@ Status Service::take_scene(
 
 Status Service::frame_done(const Connection& compositor, const ok_window_frame& request)
 {
-    if (compositor_ != &compositor)
+    if (auto status = check_compositor(compositor); !status)
     {
-        return Status::permission("not the compositor");
+        return status;
     }
     if (request.reserved || !request.serial || request.serial != scene_)
     {
         return Status::invalid_argument("not the newest scene");
     }
-    let_go(false);
+    // A vblank for black still ends the scene, but cannot pace its windows.
+    let_go(covered_ || blanking_);
     for (auto& desktop : desktops_)
     {
         for (auto* window = desktop.bottom; window; window = window->above)
@@ -1124,9 +1137,9 @@ Status Service::frame_done(const Connection& compositor, const ok_window_frame& 
 
 Status Service::read_title(const Connection& compositor, ok_window_title& request)
 {
-    if (compositor_ != &compositor)
+    if (auto status = check_compositor(compositor); !status)
     {
-        return Status::permission("not the compositor");
+        return status;
     }
     const auto* window = find_window(request.window);
     if (!window || window->connection->desktop->number != shown_)
@@ -1173,10 +1186,6 @@ u64 Service::cover(u64 nanoseconds)
         if (!lock_waits())
         {
             return 0;
-        }
-        if (!cover_nanoseconds_)
-        {
-            cover_nanoseconds_ = nanoseconds + cover_nanoseconds;
         }
         if (compositor_ && nanoseconds < cover_nanoseconds_)
         {
@@ -1343,9 +1352,9 @@ u32 Service::next_picture()
 
 Status Service::set_screen(const Connection& compositor, const ok_window_screen& request)
 {
-    if (compositor_ != &compositor)
+    if (auto status = check_compositor(compositor); !status)
     {
-        return Status::permission("not the compositor");
+        return status;
     }
     constexpr u32 far = 256;
     if (!edge(request.width) || !edge(request.height) || request.reserved || request.title > far || request.button > far
@@ -1381,7 +1390,7 @@ Status Service::set_screen(const Connection& compositor, const ok_window_screen&
     return Status::success();
 }
 
-void Service::seat_lost(bool cleared)
+void Service::seat_lost(bool cleared, bool blanked)
 {
     if (compositor_)
     {
@@ -1395,7 +1404,7 @@ void Service::seat_lost(bool cleared)
     if (cleared)
     {
         exposed_ = uncovered_ = 0;
-        complete_lock(false);
+        complete_lock(blanked);
     }
 }
 
@@ -1417,9 +1426,10 @@ void Service::drop_input()
     grab_ = {};
 }
 
-void Service::key(u32 code, bool pressed, u32 milliseconds)
+void Service::key(u32 code, bool pressed, u32 milliseconds, u32 device)
 {
-    if (!compositor_ || !code || is_other_button(code))
+    static_assert(OK_INPUT_MAX_DEVICES <= 32);
+    if (device >= OK_INPUT_MAX_DEVICES || !compositor_ || !code || is_other_button(code))
     {
         return;
     }
@@ -1432,12 +1442,22 @@ void Service::key(u32 code, bool pressed, u32 milliseconds)
             found = &entry;
         }
     }
+    const u32 bit = 1U << device;
     if (pressed && !found)
     {
-        press(code, milliseconds);
+        press(code, milliseconds, bit);
     }
-    else if (!pressed && found)
+    else if (pressed)
     {
+        found->devices |= bit;
+    }
+    else if (found)
+    {
+        found->devices &= ~bit;
+        if (found->devices)
+        {
+            return;
+        }
         release(*found, milliseconds);
         if (is_button(code) && !button_down())
         {
@@ -1448,7 +1468,7 @@ void Service::key(u32 code, bool pressed, u32 milliseconds)
     settle();
 }
 
-void Service::press(u32 code, u32 milliseconds)
+void Service::press(u32 code, u32 milliseconds, u32 devices)
 {
     Pressed* slot{};
     for (auto& entry : pressed_)
@@ -1473,7 +1493,7 @@ void Service::press(u32 code, u32 milliseconds)
     {
         ++desktop->input_serial;
     }
-    *slot = {code, 0, shown_, desktop->input_serial};
+    *slot = {code, devices, 0, shown_, desktop->input_serial};
     desktop->caps_lock ^= code == key_caps_lock;
     desktop->num_lock ^= code == key_num_lock;
     if (is_button(code))
@@ -1664,7 +1684,10 @@ void Service::wheel(i32 up, i32 right, u32 milliseconds)
     window->wheel_up = bounded(i64{window->wheel_up} + up, -far, far);
     window->wheel_right = bounded(i64{window->wheel_right} + right, -far, far);
     window->wheel_modifiers = modifiers(*window->connection->desktop);
-    window->pointer_time = milliseconds;
+    const auto area = content_area(*window);
+    window->wheel_x = pointer_x_ - area.x;
+    window->wheel_y = pointer_y_ - area.y;
+    window->wheel_time = milliseconds;
     notify(*window->connection);
 }
 
@@ -2273,6 +2296,14 @@ void Service::forget(const Window& window)
         }
     }
     connection.queue_count = kept;
+    // Suppress repeats until every device releases the physical code.
+    for (auto& down : pressed_)
+    {
+        if (down.window == window.number)
+        {
+            down.window = down.desktop = 0;
+        }
+    }
     if (grab_.window == &window)
     {
         grab_ = {};
@@ -2396,8 +2427,9 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event> o
             event.modifiers = window->wheel_modifiers;
             event.values[0] = window->wheel_up;
             event.values[1] = window->wheel_right;
-            event.values[2] = window->pointer_x;
-            event.values[3] = window->pointer_y;
+            event.milliseconds = window->wheel_time;
+            event.values[2] = window->wheel_x;
+            event.values[3] = window->wheel_y;
             put(turned, event);
             if (!turned)
             {
@@ -2445,24 +2477,6 @@ bool Service::readable(const Connection& connection) const
         }
     }
     return false;
-}
-
-Connection* Service::take_wake()
-{
-    if (!wake_)
-    {
-        return nullptr;
-    }
-    for (auto* connection = connections_; connection; connection = connection->next)
-    {
-        if (connection->wake)
-        {
-            connection->wake = false;
-            return connection;
-        }
-    }
-    wake_ = false;
-    return nullptr;
 }
 
 const Desktop* Service::desktop(uptr number) const

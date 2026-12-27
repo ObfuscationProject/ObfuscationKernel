@@ -29,14 +29,17 @@
  * read() returns whole events: with O_NONBLOCK EAGAIN when none is due,
  * otherwise it blocks. KEY, BUTTON and FOCUS come in the order they happened,
  * from a queue of OK_WINDOW_MAX_QUEUED. The others describe the window's present
- * state: an unread one is updated in place and none is ever lost.
+ * state and are updated in place until taken. For read() and GET_SCENE the
+ * node checks the destinations first, then takes the events or scene once.
+ * If a thread withdraws a destination during the copy, EFAULT can lose
+ * only that connection's answer. The node neither restores it nor retries.
  *
  * Press serials are local to the desktop. A request that takes the
  * user's attention needs the serial of the newest one, which only the program
  * that received it may use. Switching desktops ends that permission.
  *
  * Errors: EPERM a role or uid the caller does not have; ENXIO no such desktop,
- * window or buffer, or the desktop has ended; EBUSY a role that is taken or a
+ * window or buffer, or the connection has ended; EBUSY a role that is taken or a
  * buffer in use; EINVAL a malformed record; ENOSPC a limit below; ENOMEM no
  * memory; EACCES a writable mapping of a picture by the compositor.
  */
@@ -187,8 +190,9 @@ struct ok_window_present
 #define OK_WINDOW_EVENT_SYNC_LOST 11U
 #define OK_WINDOW_EVENT_CLIPBOARD 12U /* window 0; there is another item, for the program with the focus */
 
-/* The picture last presented is on the screen: the time to draw the next one.
- * milliseconds: since when. None comes while the window is hidden. */
+/* Draw the next picture. A scene with this window's picture was shown
+ * or its turn passed. FRAME does not prove the picture was visible.
+ * A scene replaced with black leaves the request for a later scene. */
 #define OK_WINDOW_EVENT_FRAME 13U
 #define OK_WINDOW_EVENT_SCENE 14U  /* compositor, window 0: GET_SCENE has something new */
 #define OK_WINDOW_EVENT_LOCKED 15U /* manager, window 0; values: the desktop, 1 when the kernel blanked the screen */
@@ -286,8 +290,10 @@ struct ok_window_scene_window
 
 /* The compositor's view of the shown desktop, bottom to top. The pictures of a
  * scene stay as they are until its FRAME_DONE or the next GET_SCENE: their
- * programs get them back only then. A failed GET_SCENE takes nothing.
- * Losing the lease revokes picture mappings, including forked copies. */
+ * programs get them back only then. Both the array and the header must
+ * pass the initial write checks. A later copy fault loses the answer.
+ * On lease loss existing read-only picture mappings, including forked
+ * copies, read as zero. Scene and frame requests then return ENXIO. */
 struct ok_window_scene
 {
     uint32_t size;     /* sizeof(struct ok_window_scene) */
@@ -302,12 +308,12 @@ struct ok_window_scene
     uint32_t reserved[2];
 };
 
-/* The newest scene is on the screen, all of it. */
+/* The newest scene was shown or its turn passed. */
 struct ok_window_frame
 {
     uint32_t size;         /* sizeof(struct ok_window_frame) */
     uint32_t serial;       /* of the scene */
-    uint32_t milliseconds; /* since when, on the clock of the display's events */
+    uint32_t milliseconds; /* completion time on the clock of the display events */
     uint32_t reserved;
 };
 
@@ -338,9 +344,9 @@ struct ok_window_title
 #define OK_WINDOW_IOC_SET_SCREEN 0x6f57000cU
 /* Manager. LOCK hides the desktop at once and shows the greeter's (ENXIO without
  * one); it cannot be shown again before UNLOCK, which does not show it. The LOCKED
- * event follows once its last picture has left every display. After a second
- * or on compositor loss the kernel blanks any remaining image and retries
- * failed flushes. A blank requests a fresh scene. */
+ * event follows once its last picture has left every display. One second
+ * after the first pending LOCK, or on compositor loss, the kernel requests
+ * black and retries failed flushes. A blank requests a fresh scene. */
 #define OK_WINDOW_IOC_LOCK 0x6f57000dU
 #define OK_WINDOW_IOC_UNLOCK 0x6f57000eU
 #define OK_WINDOW_IOC_SET_CLIPBOARD 0x6f57000fU

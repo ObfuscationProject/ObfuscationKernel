@@ -11,13 +11,13 @@
 // Every call runs under that lock.
 //
 // Most events are facts about a window that its program has not read yet, kept
-// in the window itself: a newer one replaces an unread one and none is lost.
+// in the window itself. A newer one replaces an unread one.
 // Keys, buttons and the focus are a history, so they wait in the connection's
 // bounded queue, in their order.
 //
-// The compositor reads the shown desktop as a scene and says when it is on the
-// screen. A program gets a picture back only when no scene shows it any more, and
-// a lock is complete only with a frame composed after it.
+// The compositor takes a scene and reports completion. A replaced picture
+// goes back to its program when the scene lets go of it. A lock waits for
+// a new frame or a confirmed blank.
 //
 // Input comes from the seat's devices while a compositor is connected. It goes to
 // the shown desktop only: keys to the window with the focus, the pointer to the
@@ -136,6 +136,9 @@ struct Window
     u32 pointer_time{};
     u8 pointer_modifiers{};
     u8 wheel_modifiers{};
+    i32 wheel_x{};
+    i32 wheel_y{};
+    u32 wheel_time{};
     bool frame_unread{};
     u32 frame_time{};
     i32 wheel_up{}; // Steps, both 0: read.
@@ -184,6 +187,20 @@ struct QueuedEvent
     u8 modifiers{};
 };
 
+// One snapshot in page-sized pieces. The node lends it to one call at a time.
+struct SceneWindows
+{
+    static constexpr usize per_page = buffer_page_size / sizeof(ok_window_scene_window);
+    static constexpr usize page_count = (OK_WINDOW_MAX_DESKTOP_WINDOWS + per_page - 1) / per_page;
+    using Page = std::array<ok_window_scene_window, per_page>;
+    std::array<Page*, page_count> pages{};
+
+    ok_window_scene_window& operator[](usize index) const
+    {
+        return (*pages[index / per_page])[index % per_page];
+    }
+};
+
 struct Connection
 {
     Connection* next{};
@@ -200,7 +217,8 @@ struct Connection
     u32 last_serial{};    // The newest press it was sent.
     u32 clipboard_item{}; // The newest item it set or was told of.
     bool clipboard_unread{};
-    bool scene_unread{}; // The compositor's.
+    bool scene_unread{};     // The compositor's.
+    SceneWindows snapshot{}; // The node's spare storage.
 
     std::array<QueuedEvent, OK_WINDOW_MAX_QUEUED> queue{};
     u32 queue_head{};
@@ -242,7 +260,7 @@ public:
     Status create_desktop(const Connection& manager, ok_window_desktop& request);
     Status end_desktop(const Connection& manager, uptr number, Retired& retired);
     Status show_desktop(const Connection& manager, uptr number);
-    Status lock_desktop(const Connection& manager, uptr number);
+    Status lock_desktop(const Connection& manager, uptr number, u64 nanoseconds);
     Status unlock_desktop(const Connection& manager, uptr number);
 
     // `record`: value-initialized; the service's from success until it is retired.
@@ -284,19 +302,16 @@ public:
     Result<Buffer*> read_clipboard(const Connection& connection, ok_window_clipboard& request);
 
     // The compositor's screen, and the input of the seat while it is connected.
+    [[nodiscard]] Status check_compositor(const Connection& connection) const;
     Status set_screen(const Connection& compositor, const ok_window_screen& request);
     // The compositor lost the seat: its connection ends.
-    void seat_lost(bool cleared = true);
+    void seat_lost(bool cleared = true, bool blanked = false);
     bool begin_present(u32 display);
     void presented(u32 display);
 
-    // The shown desktop into `request` and `windows`, which has room for
-    // request.capacity; no_space when that is too little.
-    Status take_scene(
-        const Connection& compositor,
-        ok_window_scene& request,
-        std::span<ok_window_scene_window> windows
-    );
+    // The shown desktop in stacking order. Check capacity before releasing
+    // the previous scene's pictures.
+    Status take_scene(const Connection& compositor, ok_window_scene& request, const SceneWindows& windows);
     Status frame_done(const Connection& compositor, const ok_window_frame& request);
     Status read_title(const Connection& compositor, ok_window_title& request);
     // The seat confirms the same decision only after every flush succeeds.
@@ -314,7 +329,7 @@ public:
     }
 
     // A key or a pointer button (evdev codes).
-    void key(u32 code, bool pressed, u32 milliseconds);
+    void key(u32 code, bool pressed, u32 milliseconds, u32 device = 0);
     void move_pointer(i32 right, i32 down, u32 milliseconds);
     // From an absolute device: 0 .. 65535 across the screen.
     void place_pointer(u32 x, u32 y, u32 milliseconds);
@@ -328,8 +343,25 @@ public:
     // Whole events, as many as fit; would_block when none is due.
     Result<usize> read(Connection& connection, std::span<ok_window_event> out);
     [[nodiscard]] bool readable(const Connection& connection) const;
-    // The next connection with news, once per change.
-    Connection* take_wake();
+
+    // A single pass under the lock. Later changes belong to their producers.
+    template <typename Collect>
+    void take_wakes(Collect&& collect)
+    {
+        if (!wake_)
+        {
+            return;
+        }
+        wake_ = false;
+        for (auto* connection = connections_; connection; connection = connection->next)
+        {
+            if (connection->wake)
+            {
+                connection->wake = false;
+                collect(*connection);
+            }
+        }
+    }
 
     [[nodiscard]] const Desktop* desktop(uptr number) const;
 
@@ -396,6 +428,7 @@ private:
     struct Pressed
     {
         u32 code{}; // 0: free; no device sends it.
+        u32 devices{};
         u32 window{};
         u32 desktop{};
         u32 serial{};
@@ -412,7 +445,7 @@ private:
     [[nodiscard]] static bool visible(const Window& window);
     [[nodiscard]] static Area content_area(const Window& window);
     [[nodiscard]] Hit hit() const;
-    void press(u32 code, u32 milliseconds);
+    void press(u32 code, u32 milliseconds, u32 devices);
     void press_button(Pressed& pressed, bool first, u32 milliseconds);
     void release(Pressed& pressed, u32 milliseconds);
     void release_frame();
@@ -476,7 +509,7 @@ private:
 
     u32 scene_{};             // The newest scene the compositor took.
     bool lock_scene_{};       // It took one since the last LOCK.
-    u64 cover_nanoseconds_{}; // When a waiting LOCK blanks the screen; 0: not known yet.
+    u64 cover_nanoseconds_{}; // Deadline of the first outstanding LOCK.
     bool covered_{};
     bool blanking_{};
     u64 cover_generation_{1};

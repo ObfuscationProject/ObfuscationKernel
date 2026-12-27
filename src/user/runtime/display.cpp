@@ -433,8 +433,8 @@ bool display_service(Kernel& kernel, u64 now)
     wake_nodes(kernel, revoked != 0);
     // A lease holder's readers wait for input from polled controllers
     // (xHCI, PS/2 without a line) and for vblank deadlines: the step keeps
-    // its pass going while one is held.
-    const bool due = seat.holder() != 0 || seat.revoked() != 0;
+    // its pass going while one is held or a failed blank needs retrying.
+    const bool due = seat.holder() != 0 || seat.revoked() != 0 || seat.blank_pending();
     service_due.store(due, std::memory_order_relaxed);
     return due;
 }
@@ -717,7 +717,17 @@ bool display_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const std
 Status retire_display_owner(sched::ProcessId pid)
 {
     smp::check_bkl("display.retire");
-    const auto status = display::seat().retire(pid, release_storage);
+    Status deferred{};
+    const auto status = display::seat().retire(pid, release_storage, &deferred);
+    if (!deferred)
+    {
+        service_due.store(true, std::memory_order_relaxed);
+        emit("OK_SEAT_BLANK_RETRY pid=");
+        emit_number(pid);
+        emit(" status=");
+        emit_number(static_cast<u32>(deferred.code()));
+        emit("\n");
+    }
     display::reclaim_rescue_console();
     return status;
 }

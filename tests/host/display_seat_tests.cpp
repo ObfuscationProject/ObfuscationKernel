@@ -58,7 +58,7 @@ public:
     {
         ++flushes;
         last_flush = {x, y, width, height};
-        return {};
+        return flush_status;
     }
 
     Status deactivate() override
@@ -75,6 +75,7 @@ public:
     usize activations{}, flushes{}, deactivations{};
     std::array<u32, 4> last_flush{};
     Status activate_status{};
+    Status flush_status{};
 
 private:
     display::ScanoutMode mode_;
@@ -288,7 +289,11 @@ void present_and_vblank(display::Seat& seat, FakeScanout& scanout)
     {
         CHECK(seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of));
     }
+    const auto flushes = scanout.flushes;
+    const auto presents = seat.presents(0);
+    put(buffer, 0, 0, 0x00ffffff);
     CHECK(seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of).status().code() == StatusCode::would_block);
+    CHECK(scanout.pixel(0, 0) == 0x00112233u && scanout.flushes == flushes && seat.presents(0) == presents);
 
     // Ending the lease deactivates the scanout and asks for the rescue console.
     CHECK(seat.release(10) && scanout.deactivations == 1 && !seat.active(0) && seat.take_reclaim());
@@ -473,6 +478,24 @@ void readiness_and_revocation(display::Seat& seat, FakeScanout& scanout, FakeInp
     input.pending.push_back({OK_INPUT_TYPE_KEY, display::chord_key, 1});
     CHECK(seat.service(now) == 0 && seat.holds(32));
     CHECK(seat.retire(32, release) && seat.retire(30, release));
+
+    // A deferred blank must not hide a failure to release storage.
+    CHECK(seat.acquire(33, alive_set({33})));
+    auto last = seat.reserve_buffer(33, 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0);
+    CHECK(last && seat.commit_buffer(*last.value(), allocate(last.value()->length).value()));
+    CHECK(seat.present(33, 0, last.value()->handle, 0, now, page_of));
+    scanout.flush_status = Status::io_error("blank");
+    CHECK(seat.release(33).code() == StatusCode::io_error && !seat.holder() && seat.blank_pending());
+    scanout.flush_status = {};
+    CHECK(!seat.service(now) && !seat.blank_pending());
+    CHECK(seat.acquire(33, alive_set({33})));
+    CHECK(seat.present(33, 0, last.value()->handle, 0, now, page_of));
+    scanout.flush_status = Status::io_error("blank");
+    Status deferred{};
+    const auto retired = seat.retire(33, [](const auto&) { return Status::fault("storage"); }, &deferred);
+    CHECK(retired.code() == StatusCode::fault && deferred.code() == StatusCode::io_error);
+    scanout.flush_status = {};
+    CHECK(!seat.service(now) && !seat.blank_pending());
 }
 
 // An absolute device: two axes with their own ranges, one the driver got wrong.
@@ -508,6 +531,63 @@ public:
 
     u32 kinds{(1u << OK_INPUT_TYPE_SYN) | (1u << OK_INPUT_TYPE_ABS)};
 };
+
+// The compositor leaves between readiness and delivery.
+struct Leaving final : display::InputTaker
+{
+    bool connected{true};
+
+    bool takes() override
+    {
+        return connected;
+    }
+
+    bool input(u32, std::span<const ok_input_event>, const std::array<display::InputAxis, 2>&) override
+    {
+        connected = false;
+        return false;
+    }
+
+    void seat_lost(bool, bool) override
+    {
+    }
+
+    u64 blanks(u64) override
+    {
+        return 0;
+    }
+
+    void blanked(u64) override
+    {
+    }
+
+    bool begin_present(u32) override
+    {
+        return true;
+    }
+
+    void presented(u32) override
+    {
+    }
+};
+
+void declined_input()
+{
+    display::Seat seat;
+    FakeInput input;
+    Leaving taker;
+    CHECK(seat.add_input(input, "keys") && seat.acquire(42, alive_set({42})));
+    seat.set_input_taker(taker);
+    input.key(30, 1);
+    CHECK(!seat.service(123) && !taker.connected);
+    CHECK(seat.input_readable(42, 0) && seat.input_info(0).value().queued == 2);
+    std::array<ok_input_event, 2> raw{};
+    CHECK(seat.read_input(42, 0, 124, raw).value() == 2 && raw[0].code == 30 && raw[0].timestamp_ns == 123);
+    taker.connected = true;
+    input.key(30, 0);
+    CHECK(seat.read_input(42, 0, 125, raw).value() == 2 && raw[0].value == 0 && !taker.connected);
+    CHECK(seat.release(42));
+}
 
 void axes()
 {
@@ -699,6 +779,7 @@ int main()
     input_queues(seat, input);
     readiness_and_revocation(seat, scanout, input);
     modes();
+    declined_input();
     axes();
     FakeScanout second(64, 32, 256);
     FakeInput keyboard;

@@ -381,6 +381,64 @@ struct Device final : ModuleFileOperations
     }
 } device;
 
+// A failed exit flush belongs to seat housekeeping, even with no lease left.
+struct ExitScreen final : display::ScanoutDevice
+{
+    u32 pixel{};
+    bool fail{};
+
+    display::ScanoutMode mode() const override
+    {
+        return {1, 1, 4};
+    }
+
+    u32* framebuffer() override
+    {
+        return &pixel;
+    }
+
+    Status activate() override
+    {
+        return {};
+    }
+
+    Status deactivate() override
+    {
+        return {};
+    }
+
+    Status flush(u32, u32, u32, u32) override
+    {
+        return fail ? Status::io_error("exit flush") : Status::success();
+    }
+};
+
+void display_exit(Kernel& kernel)
+{
+    auto created = kernel.scheduler().create_user_process(
+        "display-exit",
+        kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
+    );
+    CHECK(created);
+    const auto owner = created.value();
+    static ExitScreen screen;
+    auto& seat = display::seat();
+    CHECK(seat.add_scanout(screen, "test") && seat.acquire(owner, [](display::SeatPid) { return true; }));
+    auto buffer = seat.reserve_buffer(owner, 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0);
+    CHECK(buffer);
+    auto storage = native::allocate_storage(buffer.value()->length, 0, 0);
+    CHECK(storage && seat.commit_buffer(*buffer.value(), storage.value()));
+    CHECK(seat.present(owner, 0, buffer.value()->handle, 0, mock::now, native::storage_page));
+    screen.fail = true;
+    native::release_process(kernel, owner);
+    CHECK(native::runtime_failure && !seat.holder() && !seat.buffer_count());
+    CHECK(kernel.scheduler().exit_process(owner, 0));
+    CHECK(native::display_service_due() && native::display_service(kernel, mock::now));
+    screen.fail = false;
+    CHECK(!native::display_service(kernel, mock::now) && !seat.blank_pending());
+    std::puts("PASS hosted display exit with deferred blank");
+}
+
 constexpr i64 at_fdcwd = -100;
 constexpr u64 o_rdwr = 2, o_nonblock = 0x800, o_cloexec = 0x80000;
 } // namespace
@@ -687,4 +745,5 @@ int main()
     std::puts(
         "PASS hosted module file lifetime: busy region and unload, exit releases each file once, nodes withdrawn"
     );
+    display_exit(kernel);
 }

@@ -14,7 +14,7 @@ class InputDecoder final
 {
 public:
     // `axes`: the range of the device's absolute x and y; empty when it has none.
-    void feed(Service& service, const ok_input_event& event, const std::array<display::InputAxis, 2>& axes)
+    void feed(Service& service, const ok_input_event& event, const std::array<display::InputAxis, 2>& axes, u32 device)
     {
         const auto milliseconds = static_cast<u32>(event.timestamp_ns / 1'000'000);
         switch (event.type)
@@ -37,7 +37,7 @@ public:
                 flush(service, milliseconds);
                 if (event.value != OK_INPUT_KEY_REPEATED)
                 {
-                    service.key(event.code, event.value == OK_INPUT_KEY_PRESSED, milliseconds);
+                    service.key(event.code, event.value == OK_INPUT_KEY_PRESSED, milliseconds, device);
                 }
                 break;
             case OK_INPUT_TYPE_SYN:
