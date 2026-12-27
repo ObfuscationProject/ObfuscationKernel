@@ -165,7 +165,7 @@ void shell_node(Machine& machine)
     auto& seat = display::seat();
     CHECK(seat.acquire(7, [](display::SeatPid) { return true; }));
     Program manager(machine, 0), compositor(machine, 71, 7), shell(machine, 1000, 4), program(machine, 1000, 5),
-        method(machine, 1000, 6);
+        original(machine, 1000, 6);
     auto join = role(OK_WINDOW_ROLE_MANAGER);
     auto desktop = sized<ok_window_desktop>();
     desktop.uid = 1000;
@@ -181,13 +181,13 @@ void shell_node(Machine& machine)
     auto grant = sized<ok_window_input_method>();
     grant.desktop = desktop.desktop;
     grant.pid = 6;
-    CHECK(method(OK_WINDOW_IOC_CONNECT, join) == -OK_EPERM);
+    CHECK(original(OK_WINDOW_IOC_CONNECT, join) == -OK_EPERM);
     CHECK(program(OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD, grant) == -OK_EPERM);
     CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD, grant));
-    method.call.pid = 8;
-    CHECK(method(OK_WINDOW_IOC_CONNECT, join) == -OK_EPERM);
-    method.call.pid = grant.pid;
-    CHECK(!method(OK_WINDOW_IOC_CONNECT, join));
+    original.call.pid = 8;
+    CHECK(original(OK_WINDOW_IOC_CONNECT, join) == -OK_EPERM);
+    original.call.pid = grant.pid;
+    CHECK(!original(OK_WINDOW_IOC_CONNECT, join));
     join.role = OK_WINDOW_ROLE_PROGRAM;
     CHECK(!program(OK_WINDOW_IOC_CONNECT, join));
     auto output = sized<ok_window_output>();
@@ -221,11 +221,46 @@ void shell_node(Machine& machine)
     CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_EPERM);
     program.call.pid = 5;
     read_only_record = reinterpret_cast<uptr>(&field);
-    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_EFAULT && !method.poll());
+    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_EFAULT && !original.poll());
     read_only_record = 0;
     stores_until_fault = 0;
-    during_copy = [&] { CHECK(!method.poll()); };
-    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_EFAULT && !method.poll());
+    during_copy = [&] { CHECK(!original.poll()); };
+    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_EFAULT && !original.poll());
+    // Revocation during the store must also cancel an unpublished generation.
+    Program successor(machine, 1000, 16);
+    during_copy = [&]
+    {
+        grant.pid = 16;
+        CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD, grant));
+        CHECK(original.poll() == module_poll_hup);
+    };
+    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_ENXIO && field.field);
+    field.field = 0;
+    original.close();
+    Program method(machine, 1000, 6);
+    grant.pid = 6;
+    CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD, grant));
+    successor.close();
+    join.role = OK_WINDOW_ROLE_INPUT_METHOD;
+    CHECK(!method(OK_WINDOW_IOC_CONNECT, join) && !method.poll());
+    auto newer = field;
+    during_copy = [&]
+    {
+        CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, newer));
+        stores_until_fault = 0;
+    };
+    CHECK(program(OK_WINDOW_IOC_SET_TEXT_FIELD, field) == -OK_EFAULT && newer.field);
+    auto live = newer;
+    live.action = OK_WINDOW_FIELD_CHECK;
+    live.peer_pid = grant.pid;
+    CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, live));
+    live.action = OK_WINDOW_FIELD_END;
+    live.peer_pid = 0;
+    CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, live));
+    ok_window_event reset{};
+    CHECK(
+        method.read(&reset, sizeof(reset)) == sizeof(reset) && reset.type == OK_WINDOW_EVENT_TEXT_FIELD && !reset.field
+    );
     auto next = field;
     during_copy = [&]
     {

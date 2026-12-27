@@ -2027,6 +2027,7 @@ void Service::input_lost(u32 device, u32 milliseconds)
             }
         }
     }
+    check_method();
     if (!button_down())
     {
         grab_ = {}; // Unplugging must not click a frame button.
@@ -2097,6 +2098,7 @@ void Service::key(u32 code, bool pressed, u32 milliseconds, u32 device)
             grab_ = {};
         }
     }
+    check_method();
     settle();
 }
 

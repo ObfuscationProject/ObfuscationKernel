@@ -578,8 +578,43 @@ void field_peers()
     absent.finish_typing();
 }
 
+void lost_field()
+{
+    Typing desk;
+    desk.enable();
+    auto menu = toplevel(70, 40);
+    menu.kind = OK_WINDOW_KIND_CANDIDATE;
+    menu.field = desk.field.field;
+    const auto id = desk.window(desk.engine, menu).value();
+    desk.paint(desk.engine, id);
+    desk.press(30);
+    for (u32 i = 0; i < OK_WINDOW_MAX_QUEUED / 2; ++i)
+    {
+        desk.click(65, 95);
+    }
+    CHECK(desk.engine.queue_lost);
+    CHECK(desk.only(desk.engine, OK_WINDOW_EVENT_SYNC_LOST).size() == 1);
+    CHECK(!desk.operation(desk.program, OK_WINDOW_FIELD_CHECK, 19));
+    CHECK(desk.engine.windows->dismissed && !desk.engine.queue_lost);
+    desk.release(30);
+    CHECK(desk.only(desk.program, OK_WINDOW_EVENT_KEY).size() == 2);
+    desk.enable();
+    for (u32 i = 0; i <= OK_WINDOW_MAX_QUEUED / 2; ++i)
+    {
+        desk.press(31);
+        desk.release(31);
+        const auto keys = desk.only(desk.engine, OK_WINDOW_EVENT_KEY);
+        CHECK(keys.size() == 2 && desk.answer(keys[0].serial));
+    }
+    CHECK(desk.program.queue_lost && desk.only(desk.program, OK_WINDOW_EVENT_SYNC_LOST).size() == 1);
+    CHECK(!desk.operation(desk.engine, OK_WINDOW_FIELD_CHECK, 17));
+    desk.enable();
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    lost_field();
     field_peers();
     engine_lifetime();
     opening_identity();

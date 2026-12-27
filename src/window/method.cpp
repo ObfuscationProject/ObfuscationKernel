@@ -285,11 +285,15 @@ Status Service::return_key(Connection& method, const ok_window_return_key& reque
 
 void Service::check_method()
 {
-    if (field_
-        && (field_->connection->queue_lost
-            || (key_count_ && static_cast<u32>(milliseconds_) - intercepted_[first_key_].event.queued_ms >= 1000)))
+    if (!field_ && !field_pending_)
     {
-        end_field(!field_->connection->queue_lost);
+        return;
+    }
+    const auto& owner = *focused_->connection;
+    if (owner.queue_lost || owner.desktop->method->queue_lost
+        || (key_count_ && static_cast<u32>(milliseconds_) - intercepted_[first_key_].event.queued_ms >= 1000))
+    {
+        end_field(!owner.queue_lost);
     }
 }
 

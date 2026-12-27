@@ -210,6 +210,9 @@ Interception begins only after the reply succeeds and is still current.
 A failed reply leaves direct input. A focus change or a newer activation
 during copyout makes the older call fail. Ignore its returned generation.
 Only BEGIN copies an answer.
+Either endpoint losing queue sync revokes the field before the service
+unlocks. Draining SYNC_LOST cannot restore it. Drain both endpoints before
+retrying. Engine loss recovers pending keys. Owner loss cancels them.
 
 The engine reads KEY with the generation in field. Answer each press
 once with `RETURN_KEY` in read order, choosing FORWARD or CONSUME. A return
