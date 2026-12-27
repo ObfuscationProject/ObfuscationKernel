@@ -89,7 +89,8 @@ Removal and rename also use the current owners and sticky bits. See
 The VFS passes both retained entries (including an absent destination) and
 both resolution contexts to `Node::rename_checked`. Providers must verify
 the entries and permissions while committing. A provider with only the
-direct, name-based `rename` returns EOPNOTSUPP through the VFS. Both ext4
+direct, name-based `rename` returns `Status::unsupported` through the VFS,
+which the Linux syscall interface maps to ENOSYS. Both ext4
 providers verify the inodes and parent access under their own serialization.
 A changed entry restarts the VFS walk. After four conflicts the fifth
 attempt excludes all RAM and ext4 name changes. The mounted metadata

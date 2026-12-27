@@ -1,6 +1,7 @@
 // Hosted fallible VFS boundary tests; no guest CPU or device transport.
 #include "ok/fs/module_file_table.hpp"
 #include "ok/posix/posix.hpp"
+#include "ok/syscall/linux.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -395,6 +396,7 @@ void namespace_errors()
     // A provider with only a name-based rename cannot verify the entries.
     renamed = f->vfs.rename("/file", "/missing");
     CHECK(renamed.code() == StatusCode::unsupported && f->root.mutations == 0);
+    CHECK(syscall::ErrnoMapper::errno_for(renamed) == syscall::linux_ENOSYS);
     linked = f->vfs.link("/file", "/file");
     CHECK(!linked && linked.code() == StatusCode::already_exists && f->root.mutations == 0);
     linked = f->vfs.link("/file", "/missing");
