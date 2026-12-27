@@ -213,9 +213,10 @@ inline Status check_shutdown_refusal_model(Kernel& kernel)
     }
     // Fresh scheduler: irreversible admission closure still permits owner drain.
     static sched::Scheduler scheduler;
-    if (auto status = tests::give_task_frames(scheduler); !status)
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
     {
-        return status;
+        return scheduler_tasks.status();
     }
     auto context = kernel.arch().make_kernel_context(0x1000, 0x8000);
     auto process = scheduler.create_process("shutdown-barrier-model", context);

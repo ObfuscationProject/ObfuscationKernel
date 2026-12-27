@@ -105,9 +105,10 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel& kernel)
     }
 
     static sched::Scheduler scheduler;
-    if (auto status = tests::give_task_frames(scheduler); !status)
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
     {
-        return status;
+        return scheduler_tasks.status();
     }
     if (auto status = scheduler.configure_cpus(4); !status.ok())
     {
@@ -163,9 +164,10 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel& kernel)
     }
 
     static sched::Scheduler advanced;
-    if (auto status = tests::give_task_frames(advanced); !status)
+    const auto advanced_tasks = tests::give_task_frames(advanced);
+    if (!advanced_tasks)
     {
-        return status;
+        return advanced_tasks.status();
     }
     if (auto status = advanced.configure_cpus(2); !status.ok())
     {
@@ -235,9 +237,10 @@ Status test_smp_topology_and_per_cpu_scheduling(Kernel& kernel)
     }
 
     static sched::Scheduler accounting;
-    if (auto status = tests::give_task_frames(accounting); !status)
+    const auto accounting_tasks = tests::give_task_frames(accounting);
+    if (!accounting_tasks)
     {
-        return status;
+        return accounting_tasks.status();
     }
     if (auto status = accounting.configure_cpus(1); !status.ok())
     {
@@ -399,9 +402,10 @@ Status test_preemption()
     auto& ops = arch::arch_operations(arch::configured_architecture());
 
     static sched::Scheduler idle_scheduler;
-    if (auto status = tests::give_task_frames(idle_scheduler); !status)
+    const auto idle_scheduler_tasks = tests::give_task_frames(idle_scheduler);
+    if (!idle_scheduler_tasks)
     {
-        return status;
+        return idle_scheduler_tasks.status();
     }
     if (auto status = idle_scheduler.configure_cpus(1); !status.ok())
     {
@@ -423,9 +427,10 @@ Status test_preemption()
     }
 
     static sched::Scheduler scheduler;
-    if (auto status = tests::give_task_frames(scheduler); !status)
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
     {
-        return status;
+        return scheduler_tasks.status();
     }
     if (auto status = scheduler.configure_cpus(1); !status.ok())
     {

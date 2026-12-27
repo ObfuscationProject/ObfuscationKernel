@@ -521,9 +521,10 @@ Status test_kernel_process_backed_module()
 {
     auto& ops = arch::arch_operations(arch::configured_architecture());
     static sched::Scheduler scheduler;
-    if (auto status = tests::give_task_frames(scheduler); !status)
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
     {
-        return status;
+        return scheduler_tasks.status();
     }
     if (auto status = scheduler.configure_cpus(4); !status.ok())
     {

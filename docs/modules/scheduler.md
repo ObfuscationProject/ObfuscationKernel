@@ -98,6 +98,10 @@ Only the anchors in `include/ok/sched/task_table.hpp` are permanent.
 A PCB and its eight TCBs stay at one address from preparation through last
 unpin. Their address can change when a slot is reused.
 
+Debug scheduler fixtures borrow the boot frame allocator. A scope guard
+vacates their simulated CPUs, exits remaining processes and reaps their
+slots on every return, including early test failures.
+
 - 1,024 `ProcessSlot` anchors hold the task lock, identity, lifecycle, pins,
   group transition state and placement and affinity mirrors. A next-fit
   bitmap reserves an embryo before allocation. The PCB and the process's

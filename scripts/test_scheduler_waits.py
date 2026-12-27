@@ -58,6 +58,7 @@ def main():
         files.update(path for path in (root / 'include').rglob('*') if path.is_file())
         files.update((root / 'src').rglob('*.hpp'))
         files.update((root / 'src').rglob('*.inc'))
+        files.add(root / 'tests/kernel/model/task_frames.hpp')
         files.add(Path(__file__).resolve())
         for path in sorted(files):
             relative = str(path.relative_to(root))

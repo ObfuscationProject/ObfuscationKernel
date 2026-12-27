@@ -277,9 +277,10 @@ Status test_scheduler(TestPointRunner& runner)
         return status;
     }
     static sched::Scheduler scheduler;
-    if (auto status = tests::give_task_frames(scheduler); !status)
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
     {
-        return status;
+        return scheduler_tasks.status();
     }
     if (auto status = runner.check_status("sched", "configure-cpus", scheduler.configure_cpus(2)); !status.ok())
     {

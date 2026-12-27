@@ -176,9 +176,10 @@ arch::Architecture different_architecture(arch::Architecture architecture)
 Status verify_scheduler_runs_two(arch::Architecture architecture)
 {
     static sched::Scheduler scheduler;
-    if (auto status = tests::give_task_frames(scheduler); !status)
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
     {
-        return status;
+        return scheduler_tasks.status();
     }
     if (auto status = scheduler.configure_cpus(1); !status.ok())
     {
@@ -871,9 +872,10 @@ Status run_process_roadmap_tests(Kernel& kernel, KernelTestReport& report)
 {
     auto elf = make_test_elf(kernel.arch().architecture());
     static sched::Scheduler process_owner;
-    if (auto status = tests::give_task_frames(process_owner); !status)
+    const auto process_owner_tasks = tests::give_task_frames(process_owner);
+    if (!process_owner_tasks)
     {
-        return status;
+        return process_owner_tasks.status();
     }
     sched::ProcessManager processes(process_owner);
 

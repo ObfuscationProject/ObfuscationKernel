@@ -1,3 +1,4 @@
+#include "../kernel/model/task_frames.hpp"
 #include "ok/sched/scheduler.hpp"
 
 #include <array>
@@ -1135,8 +1136,51 @@ void test_sparse_slots()
     CHECK(visits(s.processes().indices()) == 1 && s.find(pid));
 }
 
+void test_model_teardown()
+{
+    constexpr usize pages = 128;
+    alignas(4096) static std::array<std::byte, pages * 4096> ram;
+    static memory::FrameMetadataStorage<pages> metadata;
+    memory::FrameAllocator frames;
+    const memory::MemoryRegion region{reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    tests::task_frames = &frames;
+    for (bool early : {false, true})
+    {
+        Fixture fixture;
+        auto& scheduler = fixture.scheduler;
+        const auto run = [&]
+        {
+            const auto bound = tests::give_task_frames(scheduler);
+            CHECK(bound);
+            CHECK(scheduler.configure_cpus(4));
+            for (usize i = 0; i < 4; ++i)
+            {
+                fixture.create();
+            }
+            for (smp::CpuId cpu = 0; cpu < 4; ++cpu)
+            {
+                CHECK(scheduler.schedule_next_on_cpu(cpu));
+                if (early && cpu == 1)
+                {
+                    return;
+                }
+            }
+            CHECK(frames.free_frames() < pages);
+        };
+        run();
+        CHECK(frames.free_frames() == pages && !scheduler.process_count());
+        for (smp::CpuId cpu = 0; cpu < 4; ++cpu)
+        {
+            CHECK(!scheduler.current_pid(cpu));
+        }
+    }
+    tests::task_frames = nullptr;
+}
+
 int main()
 {
+    test_model_teardown();
     test_resource_visits();
     test_sparse_slots();
     test_exiting_slice();
