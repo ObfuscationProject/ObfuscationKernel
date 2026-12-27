@@ -421,8 +421,7 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal)
         release_process_memory(*process);
         if (!runtime_failure)
             return runtime_failure;
-        emit_pool_stats();
-        emit_entry_stack_stats();
+        report_exit();
         for (auto& thread : process->thread_records())
         {
             thread.native_deadline.cancel();

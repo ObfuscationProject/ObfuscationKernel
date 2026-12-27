@@ -409,6 +409,23 @@ admission digest and identity shadow (`SMP_SCALING_WP7C.md`).
 
 ### Evidence lines
 
+Configure the kernel and its SDK with `--native_exit_reports=y` for guest
+qualification that reads snapshots after a probe exits. This option defaults
+to off in debug and release. It adds the frame, shared-file, COW, entry-stack
+and interrupt reports at process completion. Counters, startup and explicit
+reports, open-table refusals, the first ext4 latch, failed checks and hotplug
+failures remain available without it. Private signal diagnostics have their
+own fixture switch.
+
+The kernel's `scripts/qemu_test.py` checks hotplug cycles when present.
+Use the option for the paired OS scripts that consume these families,
+including `test_smp_stress`, `test_cpu_sysfs`, `test_futex_smp_atomic`,
+`test_futex_lanes`, `test_linux_timers`, `test_native_udp_socket`,
+`test_halt_after_udp`, `test_display_input`, `test_desktop_clipboard`,
+`test_module_files`, `test_durable_ext4`, `test_musl_userland`,
+`test_shared_files` and `observe_shared_write_seal_qemu`. Select the
+option explicitly even when qualifying release SDKs.
+
 Once the runtime armed its checks, the interrupt report prints on every
 profile, with one CPU too:
 

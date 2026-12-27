@@ -6,8 +6,53 @@
 #include "native_child_exit_runtime_fixture.hpp"
 #include "native_pending_exit.hpp"
 
+static char serial[8192];
+static size_t written;
+
+extern "C" void ok_platform_console_write_char(char value)
+{
+    if (written < sizeof(serial))
+    {
+        serial[written++] = value;
+    }
+}
+
 namespace
 {
+void exit_reports(Kernel& kernel)
+{
+    const auto parent = create(kernel);
+    for (bool failure : {false, true})
+    {
+        const auto child = fork(kernel, parent);
+        const auto before = native::entry_stacks.accounting().releases;
+        const net::TcpWaitStats full{.unqueued = 1};
+        const auto* saved = native::tcp_wait_stats;
+        if (failure)
+        {
+            native::tcp_wait_stats = &full;
+            fs::ext4_detail::latch_record.note("test", "failed");
+        }
+        written = 0;
+        raw_exit(kernel, child, child, 0, true);
+        expect(native::entry_stacks.accounting().releases == before + 1);
+        // The private signal fixture has its own independent child record.
+        const auto report =
+            std::string_view{serial, written}.substr(0, std::string_view{serial, written}.find("OK_NATIVE_CHILD_EXIT"));
+        std::printf("exit bytes=%zu failure=%d\n", report.size(), failure);
+        native::tcp_wait_stats = saved;
+        expect(report.contains("OK_EXT4_LATCH") == failure);
+        expect(report.contains("tcp_unqueued=1") == failure);
+#ifdef OK_NATIVE_EXIT_REPORTS
+        expect(report.contains("OK_NATIVE_FRAMES") && report.contains("OK_ENTRY_STACKS"));
+#else
+        expect(failure || report.empty());
+#endif
+        CHECK(kernel.scheduler().wait_process(parent, child));
+    }
+    release(kernel, parent);
+}
+
 void actual_matrix(Kernel& kernel)
 {
     for (u64 disposition : {u64{0}, u64{1}, handler})
@@ -259,6 +304,7 @@ int main()
     static Kernel kernel;
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
+    exit_reports(kernel);
     actual_matrix(kernel);
     actual_threads(kernel);
     actual_waits_and_rollback(kernel);

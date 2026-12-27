@@ -202,18 +202,19 @@ void emit_pool_stats()
         emit_number(copy_on_write_stats.reused.load(std::memory_order_relaxed));
         emit("\n");
     }
+    report_open_refusals();
+}
+
+void report_open_refusals()
+{
     // Only after a refusal (ENFILE): a session that fits prints nothing new.
     static usize reported{};
-    if (!runtime_kernel)
+    if (!runtime_kernel || runtime_kernel->scheduler().open_table_refusals() == reported)
     {
         return;
     }
     const auto tables = runtime_kernel->scheduler().open_tables_usage();
     const auto refused = tables.descriptions.refused + tables.unix_endpoints.refused + tables.pipes.refused;
-    if (refused == reported)
-    {
-        return;
-    }
     reported = refused;
     const auto table = [](std::string_view name, const sched::SchedulerState::OpenTableUsage& usage)
     {

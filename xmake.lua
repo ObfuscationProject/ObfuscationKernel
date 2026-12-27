@@ -22,6 +22,12 @@ option("native_qemu_piix4_poweroff")
     set_description("Opt in to the bounded x86_64 QEMU PIIX4 PM terminal poweroff backend")
 option_end()
 
+option("native_exit_reports")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Print per-process exit accounting for guest qualification")
+option_end()
+
 option("native_cow_fork")
     set_default(true)
     set_showmenu(true)
@@ -375,6 +381,9 @@ target("okernel")
     add_ok_terminal_reboot_policy()
     add_ok_terminal_poweroff_policy()
     add_ok_native_fork_policy()
+    if get_config("native_exit_reports") then
+        add_defines("OK_NATIVE_EXIT_REPORTS")
+    end
     add_ok_tsc_skew_test()
     add_ok_smp_hotplug_test()
     add_ok_debug_test_points()
@@ -460,6 +469,9 @@ target("okernel_image")
     add_ok_terminal_reboot_policy()
     add_ok_terminal_poweroff_policy()
     add_ok_native_fork_policy()
+    if get_config("native_exit_reports") then
+        add_defines("OK_NATIVE_EXIT_REPORTS")
+    end
     add_ok_tsc_skew_test()
     add_ok_smp_hotplug_test()
     add_ok_debug_test_points()

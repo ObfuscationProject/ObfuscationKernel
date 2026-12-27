@@ -1084,6 +1084,8 @@ void emit_number(u64 value);
 [[maybe_unused]] void emit_hex(u64 value);
 void emit_entry_stack_stats();
 void emit_pool_stats();
+void report_open_refusals();
+void report_exit();
 Status activate_pool(Kernel* kernel);
 #ifdef OK_ENABLE_TEST_POINTS
 Status check_runtime_objects();
