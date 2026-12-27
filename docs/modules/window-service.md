@@ -323,25 +323,25 @@ headers and page fragmentation. Nested arrays are included in their
 enclosing record. Pointer and native word sizes vary by profile. The
 page size is 4,096 bytes on all ten. Only the v1 wire sizes are portable.
 Together, the service and empty mapping table dropped from 27,504 to
-14,496 B in this model. The desktop index and mapping pages are extra
+14,528 B in this model. The desktop index and mapping pages are extra
 only while allocated.
 
 | Service storage (`ok/window/service.hpp`, `src/window/node.cpp`) | Entries and bytes |
 | --- | --- |
-| Service | 12,712 B resident, formerly 10,504. Includes nine desktop slots of 160 B (1,440 B), one manager and one compositor pointer. |
+| Service | 12,744 B resident, formerly 10,504. Includes nine desktop slots of 160 B (1,440 B), one manager and one compositor pointer. |
 | Desktop index | One 4,032 B object per created desktop, freed on desktop end. 256 pointers (2,048 B) and eight 248 B blocks for geometry, visibility, focus and stacking rank. |
-| Connection and account | One 7,496 B record per open (formerly 7,424 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
+| Connection and account | One 7,528 B record per open (formerly 7,424 B), charged as two pages. One 32 B account per distinct opening PID with live charges. No preallocated client array. |
 | Ordered and coalesced events | 256 × 28 B = 7,168 B per connection for keys, buttons and focus, plus two 32 B modifier validity masks. Other events are fields in live records. A read stages 16 × 48 B = 768 B. A wake batch holds 256 file pointers (2,048 B). |
 | Input | 32 simultaneous press records × 24 B = 768 B. Eight device decoders × 36 B = 288 B. |
 | Native windows and surfaces | One 1,024 B record per window (formerly 1,000 B), including two 260 B text records, three buffer pointers (24 B) and 16 × 16 B damage rectangles. A native surface is the presented buffer. No separate surface pool. |
-| Buffer records and pictures | Each buffer is 72 B (formerly 64 B), a 128 B slab charge. A compositor view is 32 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. A full bitmap refuses attachment. The current scene uses 256 picture bucket heads (2,048 B). |
+| Buffer records and pictures | Each buffer is 72 B (formerly 64 B), a 128 B slab charge. A compositor view is 16 B, shared on fork. The picture bitmap has 1,024 × 8 B = 8,192 B for 65,535 usable numbers. A full bitmap refuses attachment. The current scene uses 256 picture bucket heads (2,048 B). |
 | Buffer pages | At most 8,192 × 8,192 × 4 B = 256 MiB each. For P data pages and W bytes per pointer, allocate T = ceil(P / (4,096 / W)) table pages and T × W bytes for their pointers. At maximum, 128 tables and 1,024 B on 64-bit, 64 tables and 256 B on 32-bit. One shared zero page for revoked views. |
 | Clipboard | One item per desktop, at most 1 MiB of data and a 64 B media type. Same page layout as buffers. |
 | Scene snapshot | 256 × 336 B = 86,016 B payload. Each connection has 22 page pointers (176 B). The compositor grows its snapshot by one page of 12 records at a time, at most 90,112 B cached. Concurrent copies borrow separate pages. |
 
 | Other bounds | Entries and bytes |
 | --- | --- |
-| Module mappings (`ok/user/module_mappings.hpp`) | 1,784 B fixed, including 69 directory entries × 24 B with owner and UID summaries. Up to 69 shared pages (276 KiB), each holding 64 areas of 64 B. A pending batch of 16 calls and eight roots is 472 B. A zap collects up to 64 roots in 544 B. Commit indexes the pinned slot directly. |
+| Module mappings (`ok/user/module_mappings.hpp`) | 1,784 B fixed, including 69 directory entries × 24 B with owner and UID summaries. Up to 69 shared pages (276 KiB), each holding 64 areas of 64 B. A pending batch of 16 calls and eight roots is 472 B. A zap collects up to 64 roots in 544 B. A placement pass sorts up to 32 areas in 512 B. Commit indexes the pinned slot directly. |
 | Translation cache (`ok/arch/execution_spaces.hpp`) | Where used, 256 × 32 B plus counters = 8,208 B. Eviction causes a refault and frees no area. |
 | Module files (`ok/fs/module_file_table.hpp`) | 256 kernel and 128 module slots × 72 B = 27,648 B. One window node uses one of 16 node records (80 B each) and one of eight regions (120 B each). |
 | Scheduler (`ok/sched/resources.hpp`, `scheduler.hpp`) | 64 process slots × 19,680 B. Each descriptor table has 64 × 32 B = 2,048 B. The 512 shared open descriptions use 512 × 336 B = 172,032 B. The ordinary VM area limit does not count module mappings. |
@@ -394,7 +394,11 @@ report RCU checkpoints for each data page outside the service lock.
 - The hosted model in `scripts/test_window_service.py` runs 20 random
   request sequences, each step checked against the counts, charges and links, and
   against a scene the test derives by itself. Nothing on the screen may change
-  without `SCENE`. Node tests use the real file table and page runs, including
+  without `SCENE`. Three devices report in parts and get lost, two displays show
+  scenes of any age, reads are short, and the manager and the compositor come
+  and go. `LOCKED` may only be told once no display shows an older scene, and
+  whoever has something new to read is woken. Before each sequence, the orders
+  that went wrong once run with random details. Node tests use the real file table and page runs, including
   memory that runs out inside a buffer, a failed create reply with a sibling
   attempting to use the buffer, and a window closed during copyout. On 64 MiB
   of modeled RAM it fills the ordinary allowance and allocates the full
