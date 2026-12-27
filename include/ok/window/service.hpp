@@ -300,6 +300,7 @@ struct Connection
     u32 role{};
     Desktop* desktop{};
     Window* windows{};
+    Window* reservations{};
     u32 window_count{};
     u32 last_buffer{};
 
@@ -703,6 +704,7 @@ private:
     Window* find_window(u32 number);
     void remove_window(Window& window, Retired& retired);
     void remove_all(Connection& connection, Retired& retired);
+    void hang_up(Connection& connection, Retired& retired);
     void drop_buffer(Buffer& buffer, Retired& retired);
     void release_account(Account& account, Retired& retired);
     Status charge(Desktop& desktop, usize pages, Buffer& record);

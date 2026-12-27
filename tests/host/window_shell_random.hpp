@@ -583,6 +583,11 @@ void shell_node(Machine& machine)
     CHECK(replacement(OK_WINDOW_IOC_CONNECT, join) == -OK_EPERM);
     CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD, grant));
     CHECK(!replacement(OK_WINDOW_IOC_CONNECT, join));
+    field.field = 0;
+    CHECK(!program(OK_WINDOW_IOC_SET_TEXT_FIELD, field));
+    retire_process(program.call.pid);
+    program.call.pid = 9;
+    CHECK(program.poll() == module_poll_hup && program.read(events, sizeof(events)) == -OK_ENXIO);
     grant.pid = 0;
     CHECK(!manager(OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD, grant));
     CHECK(replacement.poll() == module_poll_hup);

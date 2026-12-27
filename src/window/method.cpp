@@ -59,17 +59,7 @@ void Service::revoke_method(Desktop& desktop, Retired& retired)
         end_field(true);
     }
     desktop.method = nullptr;
-    remove_all(*method, retired);
-    detach_observer(*method);
-    --desktop.connections;
-    method->desktop = nullptr;
-    method->ended = true;
-    method->field_unread = false;
-    method->queue_count = 0;
-    method->queue_lost = false;
-    watch_queue(*method);
-    notify(*method);
-    settle();
+    hang_up(*method, retired);
 }
 
 void Service::field_changed(Connection& connection)

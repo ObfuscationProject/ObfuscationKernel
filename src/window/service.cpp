@@ -535,11 +535,11 @@ void Service::retire_process(u32 pid, Retired& retired)
         if (at->account && at->account->pid == pid)
         {
             at->opener_retired = true;
+            if (at->desktop && at->role == OK_WINDOW_ROLE_PROGRAM && private_input(*at))
+            {
+                hang_up(*at, retired);
+            }
         }
-    }
-    if (focused_ && focused_->connection->opener_retired)
-    {
-        end_field(false);
     }
     for (auto& desktop : desktops_)
     {
@@ -548,6 +548,30 @@ void Service::retire_process(u32 pid, Retired& retired)
             revoke_method(desktop, retired);
         }
     }
+}
+
+// Keep the open file, mappings and their charges until the last reference.
+void Service::hang_up(Connection& connection, Retired& retired)
+{
+    auto& desktop = *connection.desktop;
+    remove_all(connection, retired);
+    // A pending copy still owns its record and opening PID charge.
+    for (auto* at = connection.reservations; at; at = at->next)
+    {
+        desktop.index->slots[slot_of(at->number)] = nullptr;
+        --desktop.windows;
+    }
+    detach_observer(connection);
+    --desktop.connections;
+    connection.desktop = nullptr;
+    connection.ended = true;
+    connection.field_unread = connection.list_unread = connection.clipboard_unread = false;
+    connection.queue_count = 0;
+    connection.queue_lost = false;
+    connection.pass = {};
+    watch_queue(connection);
+    notify(connection);
+    settle();
 }
 
 void Service::close(Connection& connection, Retired& retired)
@@ -1045,6 +1069,8 @@ Status Service::reserve_window(Connection& connection, ok_window_create& request
     }
     // A slot without a connection reserves the number but cannot be used.
     desktop.index->slots[slot_of(record.number)] = &record;
+    record.next = connection.reservations;
+    connection.reservations = &record;
     ++connection.window_count;
     ++desktop.windows;
     request.window = record.number;
@@ -1053,6 +1079,12 @@ Status Service::reserve_window(Connection& connection, ok_window_create& request
 
 Status Service::finish_window(Connection& connection, const ok_window_create& request, Window& record, bool publish)
 {
+    auto** link = &connection.reservations;
+    while (*link != &record)
+    {
+        link = &(*link)->next;
+    }
+    *link = record.next;
     auto* desktop = connection.desktop;
     Layer* available{};
     if (desktop)

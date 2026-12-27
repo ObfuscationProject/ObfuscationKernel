@@ -603,6 +603,7 @@ void field_peers()
     desk.enable();
     Retired retired{};
     s.retire_process(desk.client.pid, retired);
+    desk.collect(retired);
     CHECK(!verified());
     f.field = 0;
     CHECK(!s.set_text_field(p, f));
@@ -996,8 +997,44 @@ void candidate_barrier()
     desk.finish_typing();
 }
 
+void private_retirement()
+{
+    for (bool reset : {false, true})
+    {
+        Typing desk;
+        auto& p = desk.program;
+        auto& s = desk.service;
+        desk.enable();
+        auto request = toplevel();
+        Window pending{};
+        CHECK(s.reserve_window(p, request, pending));
+        auto& picture = *p.windows->content;
+        const auto pages = p.account->pages;
+        Service::duplicate_mapping(picture);
+        desk.press(30);
+        const auto offer = desk.only(desk.engine, OK_WINDOW_EVENT_KEY).front();
+        CHECK(desk.answer(offer.serial));
+        if (reset)
+        {
+            CHECK(desk.operation(p, OK_WINDOW_FIELD_END));
+        }
+        Retired retired{};
+        s.retire_process(17, retired);
+        desk.collect(retired);
+        CHECK(p.ended && !s.readable(p) && !p.windows && !p.desktop && !s.focused());
+        CHECK(!s.finish_window(p, request, pending, true));
+        CHECK(!s.desktop(desk.desktop_number)->windows && !p.account->windows);
+        CHECK(pages && p.account->pages == pages);
+        s.unmap_buffer(picture, retired);
+        desk.collect(retired);
+        CHECK(!p.account->pages);
+        desk.finish_typing();
+    }
+}
+
 void shell_tests()
 {
+    private_retirement();
     candidate_barrier();
     stop_repeat();
     release_fields();
