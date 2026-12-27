@@ -2382,7 +2382,7 @@ Status Kernel::register_builtin_interrupts(driver::TimerDriver& timer)
     );
 }
 
-Status Kernel::shutdown_preflight_producers()
+Status Kernel::shutdown_preflight_producers(bool revalidating)
 {
     if (!booted_)
     {
@@ -2444,7 +2444,12 @@ Status Kernel::shutdown_preflight_producers()
     }
     // The extension inspects link state that the unlocked poller can change.
     const net::ServiceScope net_service;
-    return extension() ? extension()->shutdown_preflight(*this) : Status{};
+    auto* active = extension();
+    if (!active)
+    {
+        return {};
+    }
+    return revalidating ? active->shutdown_preflight(*this) : active->shutdown_capability(*this);
 }
 
 Status Kernel::shutdown_close_admission()

@@ -48,7 +48,7 @@ struct Request
     }
 };
 
-Request block;
+Request block, rng;
 Status storage_status{};
 usize storage_preflights{}, storage_seals{};
 SystemPowerAction sealed_action{};
@@ -105,7 +105,14 @@ public:
         return Status::would_block();
     }
 
-    Status shutdown_preflight(Kernel&) override
+    Status shutdown_preflight(Kernel& kernel) override
+    {
+        CHECK(rng.available == rng.used);
+        ++revalidations;
+        return shutdown_capability(kernel);
+    }
+
+    Status shutdown_capability(Kernel&) override
     {
         CHECK(net::service_gate.owned_by_current_cpu());
         ++preflights;
@@ -118,7 +125,7 @@ public:
         return {};
     }
 
-    usize links{}, submissions{}, preflights{}, stops{};
+    usize links{}, submissions{}, preflights{}, revalidations{}, stops{};
     Status transmit{}, during_poll{};
     StatusCode poll_failure{StatusCode::ok};
     bool probe_during_poll{};
@@ -934,8 +941,10 @@ void udp_closed(Kernel& kernel)
     CHECK(kernel.posix().close(fd) && kernel.native_udp().active_sockets() == 0);
     CHECK(kernel.poll_network() && kernel.native_udp_executor().activated());
     CHECK(kernel.shutdown_preflight_producers());
-    CHECK(prepare(kernel) == 1 && network.preflights == 2);
+    rng.during([&] { CHECK(prepare(kernel) == 1); });
+    CHECK(network.preflights == 2 && !network.revalidations);
     network_halt(kernel);
+    CHECK(network.revalidations == 1);
 }
 
 // An idle endpoint of the original init is closed by native retirement and

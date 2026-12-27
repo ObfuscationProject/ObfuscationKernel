@@ -54,7 +54,7 @@ public:
                 return status;
             }
         }
-        if (auto status = kernel->shutdown_preflight_producers(); !status)
+        if (auto status = kernel->shutdown_preflight_producers(revalidating); !status)
         {
             return status;
         }

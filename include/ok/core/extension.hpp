@@ -70,7 +70,13 @@ public:
         return Status::success();
     }
 
-    // Read-only admission for the exact distribution producer inventory.
+    // PREPARE runs alongside unlocked requests, including getrandom.
+    virtual Status shutdown_capability(Kernel&)
+    {
+        return Status::unsupported("distribution shutdown capability is unqualified");
+    }
+
+    // Revalidate the inventory and idle queues after native steps drain.
     virtual Status shutdown_preflight(Kernel&)
     {
         return Status::unsupported("distribution producer retirement is unqualified");

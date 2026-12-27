@@ -76,7 +76,14 @@ and must remain sticky. Persistent sync alone does not clear recovery state.
 The block transport stays usable until the seal's final checked FLUSH, then
 closes request admission and performs a checked one-shot reset. Static DMA
 storage remains retained even after a failed reset. Entropy is revoked and its
-original singleton reset during producer retirement. Kernel network work in
+original singleton reset during producer retirement.
+ObfuscationOS must implement `KernelExtension::shutdown_capability` for
+PREPARE. Check the producer inventory and original entropy source without
+requiring an idle RNG. The network gate protects the NIC only. Use the RNG
+request gate for any mutable entropy state. Repeat the checks and require
+idle queues in `shutdown_preflight` after the native step drain.
+
+Kernel network work in
 flight (the link poller's pass, datagrams still queued for the NIC, TCP owners,
 a retired link) and undeclared GUI/module/driver owners refuse before
 quiescence; a configured link with idle or closed UDP sockets does not, and the

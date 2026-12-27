@@ -202,7 +202,7 @@ public:
     Status supervise_daemons();
     Status load_external_kernel_module(std::string_view path);
     Status request_power_action(SystemPowerAction action);
-    Status shutdown_preflight_producers();
+    Status shutdown_preflight_producers(bool revalidating = false);
     Status shutdown_close_admission();
     Status shutdown_stop_producers();
     [[nodiscard]] Status shutdown_verify_producers_stopped() const;
