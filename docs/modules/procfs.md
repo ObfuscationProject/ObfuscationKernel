@@ -77,11 +77,19 @@ clock the runtime sets once monotonic time works
 32-bit words (`CpuTimes`), since half of the profiles lack 64-bit atomics. A read adds the running stretch. The runtime also samples the clock
 around user entry for [Linux CPU accounting](process-resources.md#cpu-accounting).
 
-- All of it is reported as user time (`utime`, the first `cpu` column); procfs
-  keeps the combined total even though getrusage separates system time. The tick is 1/100 s.
-- Idle time is uptime minus busy time, so time a CPU was offline counts idle.
-- An ended process's time stays in its CPU's total. `cutime` and `cstime`
-  are 0.
+- `PID/stat` still reports the combined slot time in `utime`. The process
+  counters exclude the intervals between slots. `cutime` and `cstime` are zero.
+- `/proc/stat` uses separate CPU counters in 1/100 s ticks. User time spans
+  user entry to trap return. Idle spans only the CPU 0 scheduler halt or
+  the secondary loop's local wait, including an ongoing wait. The scheduler
+  idle flag merely advertises availability. Polling, device waits inside
+  syscalls, bottom halves, module work and all remaining online time count
+  as system. The scheduler's fair clock still measures slot time alone.
+- CPU 0 starts at boot. Secondaries accumulate online intervals across
+  restarts. The aggregate adds the online CPUs before rounding and
+  `/proc/uptime` sums the same idle intervals. A read can straddle a
+  remote transition, so the source bounds each split by the sampled
+  elapsed time. Ending a process does not erase its CPU's history.
 
 ## Tests
 

@@ -3,6 +3,7 @@
 // modes and owners through the actual PosixService as root and uid 1000,
 // descriptors that outlive their process, more processes than one listing,
 // and CPU time on a stepped clock. Hosted model only; no guest claim.
+#include "../../src/smp/cpu_time.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/posix/posix.hpp"
 
@@ -45,7 +46,7 @@ struct Model
         .processes = 3,
         .running = 1,
         .online_cpus = 0b101,
-        .cpu_busy_ns = {2'000'000'000, 5, 340'000'000}
+        .times = {{{1'500'000'000, 500'000'000, 10'340'000'000}, {5, 5, 5}, {300'000'000, 40'000'000, 12'000'000'000}}}
     };
 
     fs::ProcProcess& add(u64 pid, std::string_view name, u32 uid)
@@ -158,8 +159,8 @@ void tree()
     constant.attach(model.source());
     CHECK(text(at(constant, "stat"))
               .starts_with(
-                  "cpu  234 0 0 2234 0 0 0 0 0 0\n"
-                  "cpu0 200 0 0 1034 0 0 0 0 0 0\ncpu2 34 0 0 1200 0 0 0 0 0 0\n"
+                  "cpu  180 0 54 2234 0 0 0 0 0 0\n"
+                  "cpu0 150 0 50 1034 0 0 0 0 0 0\ncpu2 30 0 4 1200 0 0 0 0 0 0\n"
               ));
     CHECK(has(text(at(constant, "stat")), "\nctxt 99\nbtime 1700000000\nprocesses 7\nprocs_running 1\n"));
     CHECK(text(at(constant, "meminfo")).starts_with("MemTotal:          65536 kB\nMemFree:           40960 kB\n"));
@@ -349,10 +350,32 @@ void accounting()
     CHECK(pa.start_ns() == 1000 && scheduler->process_cpu_ns(pa) == 0);
     CHECK(scheduler->set_runnable(a.value()) && scheduler->set_runnable(b.value()));
     CHECK(scheduler->mark_on_cpu(a.value(), a.value(), 0));
+    clock_now = 1100;
+    scheduler->account_user_mode(true);
+    auto& cpu = smp::cpu_time[0];
+    CHECK(cpu.user.total(1200) == 100);
+    clock_now = 1400;
+    scheduler->account_user_mode(false);
     clock_now = 1500;
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 0 && scheduler->cpu_busy_ns(0) == 500);
     CHECK(scheduler->clear_on_cpu(a.value(), a.value(), 0));
-    clock_now = 1700; // idle
+    // An empty slot still runs system work. Only the actual wait is idle.
+    cpu.idle.mark(true, 1550);
+    fs::ProcSystem::Times sample;
+    sample.sample(1600, cpu.user.total(1600), cpu.idle.total(1600));
+    CHECK(sample.user == 300 && sample.system == 1250 && sample.idle == 50);
+    cpu.idle.mark(false, 1650);
+    clock_now = 1700;
+    sample.sample(clock_now, cpu.user.total(clock_now), cpu.idle.total(clock_now));
+    CHECK(sample.user == 300 && sample.system == 1300 && sample.idle == 100);
+    CHECK(scheduler->cpu_usage(pa, 0).system == 200);
+    sample.sample(10, 20, 11);
+    CHECK(sample.idle == 10 && sample.system == 0 && sample.user == 0);
+    smp::CpuInterval online;
+    online.mark(true, 100);
+    online.mark(false, 200);
+    online.mark(true, 500);
+    CHECK(online.total(600) == 200);
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 500 && scheduler->cpu_busy_ns(0) == 500);
     CHECK(scheduler->mark_on_cpu(b.value(), b.value(), 0));
     clock_now = 1800;

@@ -44,7 +44,21 @@ struct ProcSystem
     u64 switches{}, created_processes{}, last_pid{};
     u32 processes{}, running{}, blocked{};
     u32 online_cpus{}; // mask
-    std::array<u64, smp::max_cpus> cpu_busy_ns{};
+
+    struct Times
+    {
+        u64 user{}, system{}, idle{};
+
+        void sample(u64 elapsed, u64 user_ns, u64 idle_ns)
+        {
+            // A remote CPU may already have passed the uptime sample.
+            idle = idle_ns < elapsed ? idle_ns : elapsed;
+            user = user_ns < elapsed - idle ? user_ns : elapsed - idle;
+            system = elapsed - idle - user;
+        }
+    };
+
+    std::array<Times, smp::max_cpus> times{};
 };
 
 // Where the facts come from: the kernel (kernel_proc_source), or a hosted

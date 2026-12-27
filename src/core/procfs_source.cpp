@@ -3,6 +3,7 @@
 // run without it: every process is looked up and read under the task table,
 // which keeps its record. Names, credentials and sizes are bounded words that
 // an execve or a mapping change on another CPU may replace meanwhile.
+#include "../smp/cpu_time.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/core/kernel.hpp"
@@ -172,7 +173,9 @@ fs::ProcSystem describe_system(void* context)
     {
         if (out.online_cpus & (u32{1} << cpu))
         {
-            out.cpu_busy_ns[cpu] = scheduler.cpu_busy_ns(cpu);
+            const auto& time = smp::cpu_time[cpu];
+            const auto now = out.uptime_ns;
+            out.times[cpu].sample(cpu == 0 ? now : time.online.total(now), time.user.total(now), time.idle.total(now));
             out.switches += scheduler.cpu_stats(cpu).dispatches;
         }
     }

@@ -1,6 +1,7 @@
 #include "ok/smp/bringup.hpp"
 
 #include "../arch/tlb_tags.hpp"
+#include "cpu_time.hpp"
 #include "ok/arch/arch.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution.hpp"
@@ -267,6 +268,7 @@ bool start_answered(CpuId cpu)
     // follow() can place a line here once the lines move away below. A
     // follow() that routed one here before still ran under that lock, ahead
     // of the move.
+    cpu_time[cpu].online.mark_now(false);
     detail::online.fetch_and(~(u32{1} << cpu), std::memory_order_seq_cst);
     static_cast<void>(interrupt::retarget_platform_irqs_away(cpu));
     // What reached it before the others saw it leave, then nothing more.
@@ -780,6 +782,7 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
         rcu_checkpoint();
         ok::arch::ArchOperations::spin_pause();
     }
+    cpu_time[cpu].online.mark_now(true);
     for (;;)
     {
         // Hotplug: between steps, so outside user code and holding nothing.
@@ -806,8 +809,10 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
         }
         if (rcu_enter(RcuMode::idle))
         {
+            cpu_time[cpu].idle.mark_now(true);
             ok::arch::smp::wait_local();
             rcu_resume();
+            cpu_time[cpu].idle.mark_now(false);
         }
     }
 #else

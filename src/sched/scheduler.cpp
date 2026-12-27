@@ -8,6 +8,7 @@
 #include "ok/fs/vfs.hpp"
 #include "ok/smp/bringup.hpp"
 #include "resource_drain.hpp"
+#include "../smp/cpu_time.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)
 #include "../user/signals/private_signal_scheduler_relocation.hpp"
 #endif
@@ -1320,6 +1321,7 @@ void SchedulerState::account_user_mode(bool entering)
     TaskHold hold{task_slot(*current.process)};
     auto& thread = *current.thread;
     const auto now = accounting_now();
+    smp::cpu_time[smp::current_cpu()].user.mark(entering, now);
     if (entering)
     {
         thread.user_since_ns = now;

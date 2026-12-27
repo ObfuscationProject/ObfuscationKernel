@@ -1,3 +1,4 @@
+#include "../smp/cpu_time.hpp"
 #include "isa_irq.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -788,8 +789,21 @@ bool wait_here(u32 waits)
             self.waiting_line.store(0, std::memory_order_relaxed);
             return false;
         }
+        // A device wait inside a syscall still belongs to its caller.
+#if defined(OK_PLATFORM_IRQ_WAIT)
+        if (!waits)
+        {
+            smp::cpu_time[smp::current_cpu()].idle.mark_now(true);
+        }
+#endif
         halt_until_interrupt();
         smp::rcu_resume();
+#if defined(OK_PLATFORM_IRQ_WAIT)
+        if (!waits)
+        {
+            smp::cpu_time[smp::current_cpu()].idle.mark_now(false);
+        }
+#endif
     }
     self.waiting_line.store(0, std::memory_order_relaxed);
     return true;

@@ -8,6 +8,8 @@ out=Path(args.output).resolve();out.mkdir(parents=True,exist_ok=False);src=out/'
 sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
 tool_pins={str(Path(shutil.which(name)).resolve()):sha(Path(shutil.which(name)).resolve()) for name in ('xmake','g++')}
 files=list((root/'include').rglob('*.hpp'))+[root/'src/user/native_syscall_origin.hpp',root/'src/user/native_syscall_restart_publication.hpp',root/'src/sched/scheduler.cpp',root/'src/sched/descriptions.cpp',root/'src/sched/resource_drain.hpp',root/'src/sched/process.cpp']
+files += [root/'src/smp/cpu_time.hpp', root/'src/user/linux_udp_immediate_operation.hpp',
+          root/'src/user/tcp_immediate_operation.hpp', root/'src/user/tcp_socketcall.hpp']
 files += [root/('tests/host/'+n) for n in ('native_pipe_vector_publication_tests.cpp',)]
 files += [root/('tests/fixtures/signals/'+n) for n in ('linux_ppc32_layout.hpp','linux_mips64_n64_layout.hpp')]
 record={'runner_sha256':sha(Path(__file__)), 'tools':tool_pins, 'targets':args.targets,'scope':'Hosted owned-table and backend observation models; no native OS execution','status':'preparing','inputs':{},'commands':[]}
