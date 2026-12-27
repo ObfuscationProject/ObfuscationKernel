@@ -902,8 +902,36 @@ void ordered_close()
     desk.finish_typing();
 }
 
+void release_fields()
+{
+    Typing desk;
+    desk.enable();
+    for (bool early : {true, false})
+    {
+        desk.press(32);
+        const auto key = desk.only(desk.engine, OK_WINDOW_EVENT_KEY).front();
+        if (early)
+        {
+            desk.service.input_lost(0, 1);
+        }
+        CHECK(desk.answer(key.serial));
+        if (!early)
+        {
+            desk.service.input_lost(0, 2);
+        }
+        const auto engine = desk.only(desk.engine, OK_WINDOW_EVENT_KEY);
+        CHECK(engine.size() == 1 && engine[0].field == key.field && engine[0].flags == OK_WINDOW_RELEASE_CANCELLED);
+        const auto pair = desk.only(desk.program, OK_WINDOW_EVENT_KEY);
+        CHECK(pair.size() == 2 && pair[0].field == key.field && pair[1].serial == key.serial);
+        CHECK(!pair[1].field && pair[1].flags == OK_WINDOW_RELEASE_CANCELLED);
+        CHECK(desk.dispatched(key.serial));
+    }
+    desk.finish_typing();
+}
+
 void shell_tests()
 {
+    release_fields();
     ordered_close();
     publication_and_cancellation();
     field_admission();

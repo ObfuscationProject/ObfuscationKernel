@@ -366,7 +366,8 @@ unless a successful new activation already superseded it.
    Presses that were never offered are direct and carry field zero.
    Never route a tagged event to a different widget, even when already
    copied into a user-space batch. Track releases by press serial.
-   Only forwarded or direct keys get program releases.
+   Only forwarded or direct keys get program releases. These always carry
+   field zero, including cancelled releases. Engine releases keep the field.
 5. After processing either decision, if still in that field, the program
    calls RETURN_KEY with KEY_DISPATCHED and the same field and serial.
    This acknowledges dispatch, without selecting a different key outcome.

@@ -3500,7 +3500,10 @@ Result<usize> Service::read(Connection& connection, std::span<ok_window_event_v2
                 event.values[1] = queued.on;
                 if (queued.type == OK_WINDOW_EVENT_KEY || queued.decided)
                 {
-                    event.field = static_cast<u32>(queued.x) | (u64{static_cast<u32>(queued.y)} << 32);
+                    if (queued.on || queued.decided || connection.role == OK_WINDOW_ROLE_INPUT_METHOD)
+                    {
+                        event.field = static_cast<u32>(queued.x) | (u64{static_cast<u32>(queued.y)} << 32);
+                    }
                     if (connection.role == OK_WINDOW_ROLE_INPUT_METHOD && queued.on)
                     {
                         offer_read_ = true;
