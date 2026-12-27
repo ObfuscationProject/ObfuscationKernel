@@ -204,6 +204,16 @@ and fatal stubs with synthetic frames. Actual trap entry, idle wake, CPU
 parking and restart, the module fixture and the SMP grace period require
 guest qualification.
 
+After secondary bring-up the debug SMP test point runs a 1.6 second
+publication loop with a 64-object pool. Every CPU checks the published
+sequence inside a reader. CPU 0 replaces it, checks FIFO callback order,
+poisons each retired sequence with zero and checks a timed barrier before
+reuse. One secondary parks and rejoins with work outstanding. All CPUs
+must observe replacements before and after the cycle. The final barrier
+covers removal of the last pointer. `OK_SMP_RCU_STRESS` reports periods,
+callbacks and the maximum time from sampling to completion in microseconds
+(rounded up), including the hotplug interval. Normal barriers remain untimed.
+
 ## What can keep its current ownership
 
 An independent atomic word, a retryable seqcount over atomic words, a

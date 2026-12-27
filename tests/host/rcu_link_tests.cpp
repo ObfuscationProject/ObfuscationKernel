@@ -1,6 +1,7 @@
 // Include the defining unit for counter exhaustion and membership injection.
 #include "../../src/core/module_tasks.cpp"
 #include "../../src/smp/rcu_lifecycle.hpp"
+#include "../kernel/points/rcu_stress.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/sched/resources.hpp"
 #include "rcu_trap.hpp"
@@ -45,6 +46,25 @@ void setup_local(ok::smp::CpuId) noexcept
 
 namespace
 {
+void stress_checks()
+{
+    namespace stress = ok::test::rcu_stress;
+    auto& version = stress::pool.front();
+    version.sequence.store(1);
+    rcu_publish(stress::root, &version);
+    stress::start(1);
+    assert(stress::read(0) && stress::covered(1, 1) && !stress::covered(3, 1));
+    assert(!stress::failed.load());
+    // Deliberately poison a still-published version.
+    stress::poison(&version.head);
+    assert(!stress::failed.load() && stress::read(0) && stress::failed.exchange(false));
+    version.sequence.store(3);
+    stress::poison(&version.head);
+    assert(stress::failed.load() && stress::callbacks == 2);
+    stress::start(0);
+    rcu_publish(stress::root, nullptr);
+}
+
 void check_reader()
 {
     assert(rcu_state.cpus[1].nesting == 1 && !rcu_state.cpus[0].nesting);
@@ -368,6 +388,7 @@ void exhaustion()
 
 int main()
 {
+    stress_checks();
     mixed_clients();
     const BklGuard guard;
     submissions();

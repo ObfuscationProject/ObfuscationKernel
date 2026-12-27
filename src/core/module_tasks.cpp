@@ -953,6 +953,18 @@ void smp_emit_number(u64 value)
 }
 } // namespace
 
+#if defined(OK_LOCK_DEBUG) && defined(OK_ARCH_SMP_START)
+u64 take_longest_period_ns()
+{
+    return rcu.take_longest_period_ns();
+}
+
+Status stress_barrier(u64 timeout_ns)
+{
+    return tasks_instance.rcu_barrier(timeout_ns);
+}
+#endif
+
 // After secondary bring-up (debug SMP boots): a grace period that every
 // online CPU passes (the secondaries idle in their loops, an extended
 // quiescent state), and on the window profiles a kernel window shootdown

@@ -208,6 +208,8 @@ void boundaries()
         serve_while_spinning();
     }
     assert(rcu.poll_grace_period() && rcu.run_callbacks(invoke) && reclaimed);
+    assert(rcu.take_longest_period_ns() == 2'000'000'000);
+    assert(rcu.take_longest_period_ns() == 0);
 #endif
     for (const auto mode : {RcuMode::idle, RcuMode::user})
     {

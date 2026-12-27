@@ -1314,7 +1314,7 @@ public:
     }
 
     // Waits until every callback queued before the call has run.
-    Status rcu_barrier()
+    Status rcu_barrier(u64 timeout_ns = wait_forever)
     {
         if (Platform::cpu() == task_cpu && atomic_depth_ != 0)
         {
@@ -1343,7 +1343,7 @@ public:
             },
             &barrier,
             WaitMode::uninterruptible,
-            wait_forever
+            timeout_ns
         );
     }
 

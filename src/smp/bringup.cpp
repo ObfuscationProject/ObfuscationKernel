@@ -16,6 +16,9 @@
 #include "ok/smp/rcu.hpp"
 #if defined(OK_ARCH_SMP_START)
 #include "rcu_lifecycle.hpp"
+#if defined(OK_ENABLE_TEST_POINTS) && defined(OK_LOCK_DEBUG)
+#include "../../tests/kernel/points/rcu_stress.hpp"
+#endif
 #endif
 
 #include <array>
@@ -414,6 +417,12 @@ Status start_secondary_cpus(Kernel& kernel)
                                                  : std::string_view{"single-cpu"};
         report.method = "unsupported";
         emit_report();
+#if defined(OK_ENABLE_TEST_POINTS) && defined(OK_ARCH_SMP_START) && defined(OK_LOCK_DEBUG)
+        if (!arch::initialize_clock() || !ok::test::rcu_stress::run(kernel, console, console_number))
+        {
+            return Status::fault("RCU stress failed");
+        }
+#endif
         return Status::success();
     }
     report.discovered = map.count;
@@ -508,6 +517,12 @@ Status start_secondary_cpus(Kernel& kernel)
     code_sync_check();
     ok::test::module_services_smp_check();
     ok::test::module_files_smp_check();
+#if defined(OK_LOCK_DEBUG)
+    if (!ok::test::rcu_stress::run(kernel, console, console_number))
+    {
+        return Status::fault("RCU stress failed");
+    }
+#endif
 #endif
     return Status::success();
 }
@@ -774,7 +789,12 @@ extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu)
         }
         rcu_report();
 #if defined(OK_ENABLE_TEST_POINTS)
-        // The debug SMP module-files race (module_files_smp_check) runs a share here.
+#if defined(OK_LOCK_DEBUG)
+        if (ok::test::rcu_stress::read(cpu))
+        {
+            continue;
+        }
+#endif
         if (ok::test::secondary_test_work(cpu))
         {
             continue;

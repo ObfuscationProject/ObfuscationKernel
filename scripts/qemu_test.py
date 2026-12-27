@@ -495,6 +495,19 @@ def smp_module_services_problem(arch: str, lines: list[str], cpus: int) -> str |
     return "OK_SMP_MODULE_SERVICES did not pass: " + ",".join(wrong) if wrong else None
 
 
+def smp_rcu_stress_problem(lines: list[str], cpus: int) -> str | None:
+    reports = [parse_fields(line) for line in lines if line.startswith("OK_SMP_RCU_STRESS ")]
+    if len(reports) != 1:
+        return "expected one OK_SMP_RCU_STRESS report"
+    fields = reports[0]
+    if (fields.get("scope") != "hardware" or fields.get("cpus") != str(cpus)
+            or fields.get("result") != "pass"
+            or any(not fields.get(key, "").isdecimal() or int(fields[key]) <= minimum
+                   for key, minimum in (("grace_periods", 3), ("callbacks", 0), ("longest_us", 0)))):
+        return "OK_SMP_RCU_STRESS did not pass"
+    return None
+
+
 def smp_module_files_problem(lines: list[str], cpus: int) -> str | None:
     """Every online CPU raced over one module file table (GPU plan K2, docs/modules/module-files.md)."""
     found = [line for line in lines if line.startswith("OK_SMP_MODULE_FILES ")]
@@ -523,7 +536,8 @@ def validate_smp(arch: str, lines: list[str], cpus: int, tsc_skew_test: bool = F
         print(f"debug kernel SMP report mismatch for -smp {cpus}: expected {wanted}, got {reported}", file=sys.stderr)
         return 14
     if arch in SMP_QEMU_ARCHES:
-        problem = smp_module_services_problem(arch, lines, cpus) or smp_module_files_problem(lines, cpus)
+        problem = (smp_module_services_problem(arch, lines, cpus) or smp_module_files_problem(lines, cpus)
+                   or smp_rcu_stress_problem(lines, cpus))
         if problem:
             print(f"debug kernel module services for -smp {cpus}: {problem}", file=sys.stderr)
             return 14
@@ -813,6 +827,9 @@ def validate_output(arch: str, output: str, returncode: int, accept_debug_exit: 
     print(f"OK_QEMU_NET_TEST arch={arch} udp=pass tcp=pass")
     if cpus > 1:
         return validate_smp(arch, lines, cpus, tsc_skew_test)
+    if arch in SMP_QEMU_ARCHES and (problem := smp_rcu_stress_problem(lines, cpus)):
+        print(f"debug kernel {problem}", file=sys.stderr)
+        return 14
     return 0
 
 
