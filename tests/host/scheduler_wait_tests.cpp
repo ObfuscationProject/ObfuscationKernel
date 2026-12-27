@@ -416,6 +416,27 @@ void test_fork_and_live_adoption()
 
 void test_explicit_reparent()
 {
+    for (bool direct : {true, false})
+    {
+        Fixture f;
+        auto& s = f.scheduler;
+        const auto from = f.create();
+        CHECK(s.activate(from));
+        const auto sibling = s.fork_process(from);
+        const auto child = s.fork_process(from);
+        CHECK(sibling && child && s.activate(child.value()));
+        const auto grandchild = s.fork_process(child.value());
+        CHECK(grandchild);
+        const auto to = direct ? child.value() : grandchild.value();
+        const auto ticket = f.wait(from, ThreadWaitReason::child, 0);
+        CHECK(s.reparent_children(from, to).code() == StatusCode::invalid_argument);
+        CHECK(s.find(from)->leader().wait_registration.pending(ticket));
+        CHECK(s.find(from)->children().size() == 2 && s.find(sibling.value())->parent_pid() == from);
+        CHECK(s.find(child.value())->parent_pid() == from && s.find(child.value())->children().size() == 1);
+        CHECK(
+            s.find(grandchild.value())->parent_pid() == child.value() && s.find(grandchild.value())->children().empty()
+        );
+    }
     for (unsigned selector = 0; selector < 3; ++selector)
     {
         Fixture f;

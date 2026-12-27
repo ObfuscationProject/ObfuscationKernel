@@ -367,7 +367,10 @@ The scheduler hashes the parent's PID together with the child selector
 matching waiters of that parent. A group change by setpgid or setsid
 wakes the parent's old group channel to recheck eligibility and the new
 one if the child carries an exit, stop or continue report. Unchanged
-membership leaves both channels alone. Explicit reparenting wakes the former
+membership leaves both channels alone. Explicit reparenting checks the
+destination's ancestry under the task table. A transfer to the source or
+one of its descendants fails before links or waits change. A successful
+transfer wakes the former
 parent's matching waiters to recheck eligibility. Both explicit transfer
 and adoption by init notify the new parent of a departed child or a
 pending stop or continue report. This check uses the stored lifecycle

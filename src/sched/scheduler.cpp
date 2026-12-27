@@ -3410,17 +3410,26 @@ Status SchedulerState::reparent_children(ProcessId from, ProcessId to)
     {
         return Status::invalid_argument("cannot reparent to the same process");
     }
+    const TableHold table{task_table_};
     auto* target = find(to);
     auto* source = find(from);
     if (source == nullptr || (to != 0 && target == nullptr))
     {
         return Status::not_found("reparent process not found");
     }
+    // Reject descendants before waking any waiter or moving the first child.
+    usize depth = 0;
+    for (const auto* ancestor = target; ancestor; ancestor = find(ancestor->parent_pid()))
+    {
+        if (ancestor == source || ++depth > max_processes)
+        {
+            return Status::invalid_argument("reparent would cycle the process tree");
+        }
+    }
     if (target != nullptr && target->children().size() + source->children().size() > max_process_children)
     {
         return Status::overflow("reparent child table full");
     }
-    const TableHold table{task_table_};
     for (const auto child : source->children())
     {
         auto* process = find(child);
