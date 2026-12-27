@@ -475,8 +475,9 @@ have reached the engine.
    conversion, retag it or replay a rejected conversion as direct input.
    ENXIO means an unavailable recipient or stale field, EBADF a missing
    or unwritable descriptor and ENOTTY a descriptor other than a master.
-   EINVAL covers malformed records and text the current line discipline
-   would interpret as commands or transform. Send physical editing keys
+   EINVAL covers malformed records, control characters in every mode and
+   text the current line discipline would interpret as commands or
+   transform. Send physical editing keys
    and line delimiters through the ordinary terminal path. The program
    remains responsible for text encoding and proposal order.
 

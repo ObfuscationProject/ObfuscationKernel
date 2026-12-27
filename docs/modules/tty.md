@@ -138,8 +138,8 @@ and this generation, under the locks that cover the enqueue.
 `tty::hides_line` is the one test for a hidden password: ICANON on and
 ECHO off. It cannot see a password read in raw mode or on a remote host.
 `NTty::check_text` admits only bytes that can all be stored literally.
-It excludes special characters under the current settings and high
-bytes under ISTRIP, and keeps a canonical delimiter slot free even
+It excludes control characters, special characters under the current
+settings and high bytes under ISTRIP, and keeps a canonical delimiter slot free even
 on a line where ordinary writes would overwrite the final byte.
 Failure changes no queue, echo, outbox or read revision. Success uses
 the usual input and echo paths and wakes the corresponding waiters.

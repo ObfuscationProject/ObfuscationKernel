@@ -352,7 +352,8 @@ struct ok_window_pty_field
     struct ok_window_rectangle caret;
 };
 
-/* Literal conversion, one enqueue. Retry EAGAIN with the same field. */
+/* Literal conversion without control characters, one enqueue. Retry EAGAIN
+ * with the same field. */
 #define OK_WINDOW_MAX_PTY_TEXT 256U
 
 struct ok_window_pty_text

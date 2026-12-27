@@ -930,6 +930,16 @@ void atomic_text()
     CHECK(result.value().change.wakes == (wake_slave_read | wake_master_read));
     CHECK(drain(table, pair.slave) == "\xe4\xb8\xad" && drain(table, pair.master) == "\xe4\xb8\xad");
 
+    // Raw mode interprets nothing itself, the program there does.
+    mode = tty::raw_pair_termios();
+    for (const std::string_view command : {"a\r", "\n", "\tb", "\x1b[A", "\x7f"})
+    {
+        CHECK(
+            table.write_text(pair.master, std::as_bytes(std::span{command})).status().code()
+            == StatusCode::invalid_argument
+        );
+    }
+    CHECK(!terminal.ldisc.buffered());
     mode = tty::linux_pty_termios();
     mode[tty::Cc::intr] = 'z';
     CHECK(table.write_text(pair.master, text("abz")).status().code() == StatusCode::invalid_argument);

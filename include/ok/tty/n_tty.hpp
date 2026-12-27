@@ -419,14 +419,16 @@ public:
         return used + 1 < ReadCapacity ? ReadCapacity - 1 - used : 0;
     }
 
-    // Preflight literal text under the same hold as receive(). Keep the
-    // canonical delimiter slot even when room() allows overwriting it.
+    // Preflight literal text under the same hold as receive(). A control
+    // character is a command even where only the program interprets it: a
+    // carriage return runs the line of a shell that edits in raw mode. Keep
+    // the canonical delimiter slot even when room() allows overwriting it.
     [[nodiscard]] constexpr Status check_text(const Termios& termios, std::span<const std::byte> text) const
     {
         for (auto byte : text)
         {
             const auto value = static_cast<u8>(byte);
-            if (((termios.iflag & iflag::istrip) && value >= 128) || special(termios, value))
+            if (control(value) || ((termios.iflag & iflag::istrip) && value >= 128) || special(termios, value))
             {
                 return Status::invalid_argument("terminal would interpret converted text");
             }
