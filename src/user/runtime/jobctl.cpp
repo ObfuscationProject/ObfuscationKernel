@@ -870,6 +870,7 @@ KernelSignalSend send_kernel_process_signal(Kernel& kernel, sched::ProcessId pid
         case JobSignalOutcome::retry:
             if (const auto* state = private_signal_find(pid); state && jobctl_owe(*state, translated))
             {
+                smp::return_work[0].post();
                 return KernelSignalSend::owed;
             }
             return KernelSignalSend::departed;
