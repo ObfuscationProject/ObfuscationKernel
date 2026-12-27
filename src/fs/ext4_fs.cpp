@@ -282,6 +282,11 @@ Status Ext4FileSystem::finish_operation(bool succeeded, SyncTicket* ticket)
     }
     for (;;)
     {
+        // A suspended batch already counted its writer. Last-close cleanup starts fresh.
+        if (durable() && !undo_active_)
+        {
+            undo_begin();
+        }
         auto status = drain_detached();
         if (status && durable())
         {

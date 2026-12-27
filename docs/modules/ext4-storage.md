@@ -165,7 +165,9 @@ image, an arriving captured call joins the active generation. It can help
 advance the checkpoint, then retries its own operation. An arriving fsync
 must still perform the explicit sync tail. A path walk or mutation that
 cannot restart safely drains synchronously. Last release can leave a
-detached inode for the checkpoint finisher.
+detached inode for the checkpoint finisher. Reclaiming it after the
+checkpoint counts as a new mutation and starts the next batch's age
+clock even when no dirty file pages remain.
 
 Each pending device request has a generation within the mount checkpoint.
 The native step polls registered requests before scheduling. The mount gate

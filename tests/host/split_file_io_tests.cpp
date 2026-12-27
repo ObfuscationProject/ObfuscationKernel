@@ -1525,6 +1525,37 @@ void stopped_truncation(Kernel& kernel, const std::vector<std::byte>& image, mem
     }
 }
 
+void deferred_cleanup(const std::vector<std::byte>& image, memory::MemoryManager& memory)
+{
+    Disk disk(image);
+    auto volume = std::make_unique<fs::Ext4FileSystem>();
+    CHECK(
+        volume->mount(disk, fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = 2, .submission = &disk})
+    );
+    auto* root = volume->root();
+    CHECK(root->create("live", fs::NodeType::regular) && root->create("orphan", fs::NodeType::regular));
+    auto* live = root->lookup("live");
+    auto orphan = root->lookup_child_retained("orphan");
+    CHECK(live && orphan && orphan.value()->write(0, {user(input), page}) && volume->sync());
+    CHECK(volume->commit_due(1) && root->remove("orphan", false));
+    const auto before = volume->durable_report();
+    fs::SyncTicket writer{};
+    {
+        const fs::SyncScope scope(live, writer);
+        usize offset{};
+        CHECK(!live->write_some(offset, {user(input), page}, false) && writer.waiting);
+    }
+    CHECK(orphan.value()->release() && disk.active && writer.poll(true));
+    const auto pending = volume->durable_report();
+    CHECK(pending.commits == before.commits + 1 && pending.batched_operations == before.batched_operations + 2);
+    CHECK(pending.staged_blocks && !pending.dirty_pages);
+    CHECK(volume->commit_due(5'000'000'000) && volume->durable_report().staged_blocks);
+    CHECK(volume->commit_due(5'000'000'001));
+    const auto after = volume->durable_report();
+    CHECK(!after.staged_blocks && after.commits == pending.commits + 1);
+    CHECK(after.batched_operations == pending.batched_operations + 1);
+}
+
 void checkpoint_helpers(const std::vector<std::byte>& image, memory::MemoryManager& memory)
 {
     Disk disk(image);
@@ -1845,6 +1876,7 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
     automatic_writes(kernel, image, memory);
     competing_calls(kernel, image, memory);
     stopped_truncation(kernel, image, memory);
+    deferred_cleanup(image, memory);
     checkpoint_helpers(image, memory);
     for (const bool failure : {false, true})
     {
