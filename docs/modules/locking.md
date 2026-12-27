@@ -102,7 +102,7 @@ has them all.
 | 86 | `affinity_report` | A, leaf | 1 | The scheduler's broken-affinity ring (WP7b) |
 | 88 | `hotplug_request` | A, leaf | 1 | The CPU hotplug request records |
 | 90 | `console` | A | 1 | The runtime's console writer |
-| 92 | `runtime_status` | A, leaf | 1 | Runtime failure snapshots and publication, including network release errors |
+| 92 | `runtime_status` | A, leaf | 1 | Runtime failure snapshots and publication, including network release errors; whether the runtime failed is an atomic flag |
 | 94 | `driver_abi` | A, leaf | 1 | Driver ABI wait queue and slab internals |
 
 Two deviations from the specification's table are in force. The signal state

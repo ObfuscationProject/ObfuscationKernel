@@ -230,7 +230,9 @@ void publish_quarantine(QuarantinedSpace& saved, const hw::AddressSpace& space, 
 void unclaim_quarantine(QuarantinedSpace& saved);
 void set_quarantine_state(QuarantinedSpace& saved, bool table_retired, bool pin_complete);
 [[nodiscard]] bool space_quarantined(const hw::AddressSpace& space);
-// Status includes a string view. Copy all its words under the leaf lock.
+// Status includes a string view. Copy all its words under the leaf lock. Every
+// step on every CPU asks only whether the runtime failed: a flag answers that,
+// so that healthy CPUs do not queue for one lock.
 extern smp::RankedSpinLock<smp::LockRank::runtime_status> runtime_status_lock;
 
 class RuntimeFailure final
@@ -240,6 +242,7 @@ public:
 
     RuntimeFailure(const RuntimeFailure& other)
         : value_(other.snapshot())
+        , failed_(!value_)
     {
     }
 
@@ -267,10 +270,15 @@ public:
     void store_locked(const Status& value)
     {
         value_ = value;
+        failed_.store(!value, std::memory_order_release);
     }
 
     [[nodiscard]] Status snapshot() const
     {
+        if (ok())
+        {
+            return {};
+        }
         const decltype(runtime_status_lock)::Guard guard(runtime_status_lock);
         return value_;
     }
@@ -285,7 +293,7 @@ public:
         const decltype(runtime_status_lock)::Guard guard(runtime_status_lock);
         if (value_ && !status)
         {
-            value_ = status;
+            store_locked(status);
         }
     }
 
@@ -298,7 +306,7 @@ public:
 
     [[nodiscard]] bool ok() const
     {
-        return snapshot().ok();
+        return !failed_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] StatusCode code() const
@@ -313,11 +321,12 @@ public:
 
     [[nodiscard]] explicit operator bool() const
     {
-        return snapshot().ok();
+        return ok();
     }
 
 private:
     Status value_{};
+    std::atomic<bool> failed_{};
 };
 
 class RuntimeFlag final

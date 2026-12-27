@@ -5,6 +5,9 @@
 #define OK_ENABLE_TEST_POINTS 1
 #include "native_clock_model.hpp"
 
+#include <chrono>
+#include <future>
+#include <mutex>
 #include <string_view>
 
 namespace ok::user::native
@@ -228,6 +231,21 @@ int main(int argc, char** argv)
         }
         CHECK(native::runtime_failure.code() == fault.code());
         native::runtime_failure = Status{};
+        {
+            // A healthy step asks without the lock another CPU may hold.
+            std::unique_lock held(native::runtime_status_lock);
+            auto asked = std::async(
+                std::launch::async,
+                []
+                {
+                    const smp::ScopedHostedCpu peer{1};
+                    return native::runtime_failure.ok() && native::runtime_failure.snapshot();
+                }
+            );
+            const bool waited = asked.wait_for(std::chrono::seconds(5)) != std::future_status::ready;
+            held.unlock();
+            CHECK(asked.get() && !waited);
+        }
         std::thread writer(
             [&]
             {
