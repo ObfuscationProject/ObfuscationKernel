@@ -155,7 +155,14 @@ Status load(const ModuleCall& call, uptr argument, Record& record)
     {
         return Status::invalid_argument();
     }
-    if constexpr (std::is_array_v<decltype(record.reserved)>)
+    if constexpr (std::is_same_v<Record, ok_audio_status>)
+    {
+        if (record.flags & ~OK_AUDIO_POSITION_UNCERTAIN)
+        {
+            return Status::invalid_argument();
+        }
+    }
+    else if constexpr (std::is_array_v<decltype(record.reserved)>)
     {
         if (record.reserved[0] || record.reserved[1])
         {
@@ -260,6 +267,7 @@ Status snapshot(Open& open, const ModuleCall& call, uptr address)
         const auto position = s.position();
         changes = s.changes();
         record.epoch = s.epoch();
+        record.flags = 0;
         record.submitted_frames = progress.submitted;
         record.completed_frames = progress.completed;
         record.discarded_frames = progress.discarded;

@@ -9,6 +9,41 @@ There is no hot detach, recording, kernel mixer or built-in hardware driver.
 
 ## Driver contract
 
+Progress and exhaustion refer to device-published completions. No speaker
+position, continuity or physical underrun can be inferred from an unpublished
+period. A refill can succeed while the last old completion is delayed. DRAIN
+can start in that interval and finish when that completion arrives. A silent
+device must still time out. Bound all device waits even with a stopped clock.
+
+The v1 driver changes are an appended `u32 Position::flags{}` and
+`Outcome::missed_refill` for a publication race inferred by the driver.
+Keep `stop(bool discard)` returning Status. On success read these independent
+bits in the final position, stable until configure. Configure clears both.
+
+- `ok::audio::position_uncertain` (1) on a discarding stop means
+  `completed` is a lower bound. Credit only published consumption. Leave
+  every unresolved period out of both completed and discarded. For a
+  running Virtio stream take the TX snapshot at STOP. If heads remain,
+  set this flag. Returns during RELEASE alone prove neither outcome.
+  Unstarted prefill can be discarded exactly.
+- `ok::audio::position_underrun` (2) reports an explicit XRUN of the
+  stopping stream, including one discovered during STOP or RELEASE.
+  Check terminal events after the TX snapshot in reap and again through
+  the stop fence. Preserve the old epoch through this check. Resolve an
+  explicit XRUN before drain success or inferred exhaustion, counting it
+  once even if also reaped. Fence old events before the next configure.
+
+Use the SMP desktop module interfaces for integration. Register
+`native_module_register_shutdown` during initialization, including before
+probe can leave live DMA. Keep capability and preflight read-only. Stop
+must be idempotent after service reset and cover unattached devices.
+Use `interrupt::DeviceIrq<interrupt::DeviceWait::audio>` with
+`bind_device_irq(binding, line, trigger)` and `unbind_device_irq(binding)`.
+Audio serializes control with its own gate. No block request gate is
+needed. Mask the function's interrupt source and verify before removal.
+Keep an acknowledgement path pinned if masking and reset both fail.
+Use `ok/arch/pci_config.hpp` for serialized configuration access.
+
 The single output accepts 48,000 frames/s, stereo interleaved left then right,
 signed 16-bit little-endian PCM on every profile. Each period holds 960 frames
 (3,840 bytes, 20 ms). The six slots hold 120 ms. Start with five periods
@@ -38,26 +73,24 @@ returns EPIPE and requires recovery.
 A refill must preserve exhaustion racing the poll and publication. Check
 through publication even without hardware XRUN support. Return
 `Status::broken_pipe()` without accepting data on a missed refill, or
-latch a current-epoch underrun for the next reap and repost if driven.
-Never clear that indication on submit. If continuity is uncertain, report
-the gap conservatively. A pending terminal error takes precedence.
+latch a current-epoch `Outcome::missed_refill` for the next reap and repost if driven.
+Never clear that indication on submit. Base the decision on
+published progress. A pending terminal error takes precedence.
 
 After configure the service samples `position().completed` as a baseline.
 Count frames in whole consumed periods modulo 2^64 from that point.
 On successful stop leave the final value stable until the next configure.
-Include unreaped consumption through the stop fence. For Virtio, account
-for consumption through STOP before RELEASE returns the discarded buffers.
-If final consumption cannot be established, fail stop. The service credits
-only the unreported difference and discards the remainder. An impossible
-delta retires the device.
+Include unreaped published consumption through the stop fence. The service
+credits only the unreported difference. It discards the remainder only
+when the position is exact. An impossible delta retires the device.
 
-For a future Virtio driver, negotiate a matching output and use charged
+For a Virtio driver, negotiate a matching output and use charged
 coherent DMA with the device mask. Convert wire fields explicitly, order DMA
 reads after observing progress, validate descriptor identity, lengths and
 status, and recycle event buffers. Synchronize interrupts before reset and
-retain every reachable allocation on uncertain acknowledgement. A failed
-control call retires the output even if reset succeeds. Completion means
-device consumption. Downstream latency and an audible tail may remain.
+keep DMA charged and listed for shutdown until acknowledged reset. Never
+free or reuse that allocation while reset is uncertain. A failed
+control call retires the output even if reset succeeds. Downstream latency and an audible tail may remain.
 
 ## Stream model
 
@@ -68,14 +101,14 @@ the same acquisition preserves the lease. Configuration admits only the
 fixed tuple before doing arithmetic. Prepare commits it to hardware. Submit
 accepts a full period or nothing. Start requires at least five. Drain closes
 submission and finishes asynchronously at zero with a non-discarding stop.
-Drop discards only unconsumed frames. Both return to configured. Release
+Drop stops synchronously. Both normally return to configured. Release
 gives up the lease, and shutdown resets the device.
 
 Stream epochs fence late completions and stale writes. A unique serial names
 each submission. A duplicate cannot return a second credit. Frame counters
 wrap modulo 2^64 under serialization and never determine occupancy. An
 exhausted running queue increments missed refills. An explicit device XRUN
-increments confirmed underruns. Both discard outstanding data and require
+increments confirmed underruns. Both stop the stream and require
 prepare and fresh PCM. No finite prefill guarantees continuity during a
 synchronous storage stall.
 
@@ -107,8 +140,17 @@ or a negative errno. Disregard output on failure.
 | START | ok_audio_lease | Start the prepared stream |
 | GET_STATUS | ok_audio_status | Snapshot counters, occupancy, device timestamp, latency and error. Acknowledge only that snapshot after successful copy. |
 | DRAIN | ok_audio_lease | Begin asynchronous drain. Watch for configured or error. |
-| DROP | ok_audio_lease | Synchronously stop and discard pending frames |
+| DROP | ok_audio_lease | Stop and report any uncertain position |
 | RELEASE | ok_audio_lease | Drop and relinquish ownership |
+
+The last word of `ok_audio_status` is now `flags`. The layout remains 104
+bytes. `OK_AUDIO_POSITION_UNCERTAIN` (1) marks the completed lower bound
+after a discarding stop. With zero queued periods the difference between
+submitted and the sum of completed and discarded is unresolved. The flag
+persists through repeated DROP and configuration. The next successful
+PREPARE after uncertainty starts exact with fresh frame totals. Otherwise
+frame totals accumulate over the lease. Underrun and missed refill counts
+always span the lease.
 
 Each session change hangs up all older writable opens. Open afresh after
 admission. Automatic revocation advances the generation even when inactive.

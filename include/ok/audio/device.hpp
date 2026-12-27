@@ -37,6 +37,7 @@ enum class Outcome : u32
     consumed,
     underrun,
     lost,
+    missed_refill, // Published exhaustion racing submission, without explicit XRUN.
 };
 
 struct Completion
@@ -46,34 +47,40 @@ struct Completion
     Outcome outcome;
 };
 
+// Stop results, stable until configure. RELEASE alone does not prove consumption.
+constexpr u32 position_uncertain = 1; // Discarding stop, remaining periods unresolved.
+constexpr u32 position_underrun = 2;  // Explicit XRUN through the stop fence.
+
 struct Position
 {
     u64 submitted;
-    u64 completed; // Consumed frames in whole periods, modulo 2^64.
+    u64 completed; // Published whole periods in frames, modulo 2^64.
     u64 timestamp_ns;
     u32 available;
     u32 latency_frames; // ~0U if unknown.
+    u32 flags{};
 };
 
 // Published under ModuleDeviceClass::audio. The driver owns all DMA storage.
-// Calls are serialized outside IRQ context. Control waits must have a deadline.
+// Calls are serialized outside IRQ context. Bound waits even if the clock stalls.
 class PlaybackDevice
 {
 public:
     [[nodiscard]] virtual Format capabilities() const = 0;
     virtual Status configure(Format format) = 0;
     // Copy before returning. Would-block and broken-pipe accept nothing.
-    // If running dry at publication, return broken-pipe or latch and post an underrun.
+    // If running dry at publication, return broken-pipe or latch and post missed_refill.
     virtual Status submit(Token token, std::span<const std::byte> pcm) = 0;
     virtual Status start() = 0;
     // Poll the transport without blocking. Tag terminal events with the epoch and zero frames.
     // Report all current consumption as of the poll unless returning a terminal event.
-    // Report pending loss before XRUN and both before any overflow of the batch.
+    // Check events after TX. Report loss even while idle, then XRUN, before batch overflow.
     virtual Result<u32> reap(std::span<Completion> completions) = 0;
     [[nodiscard]] virtual Position position() const = 0;
     // Success fences the old stream and leaves position().completed final until configure.
-    // Count only consumed periods, including any racing stop. Retain storage on failure.
+    // Flag unresolved periods and late XRUN. Fence old events before the next configure.
     virtual Status stop(bool discard) = 0;
+    // Keep DMA charged and listed for shutdown until reset is acknowledged.
     virtual Status reset() = 0;
 
 protected:

@@ -75,6 +75,11 @@ struct ok_audio_config
     uint32_t reserved;
 };
 
+/* Published consumption only. With this flag completed_frames is a lower
+ * bound. Unresolved frames are excluded from discarded_frames too.
+ * The next PREPARE starts exact with fresh frame totals. */
+#define OK_AUDIO_POSITION_UNCERTAIN 1U
+
 struct ok_audio_status
 {
     uint32_t size;
@@ -93,7 +98,7 @@ struct ok_audio_status
     uint32_t available_periods;
     uint32_t latency_frames; /* UINT32_MAX if unknown */
     uint32_t error;          /* positive errno, 0 if healthy */
-    uint32_t reserved;
+    uint32_t flags;          /* output, OK_AUDIO_POSITION_UNCERTAIN */
 };
 
 #define OK_AUDIO_IOC_GET_INFO 0x6f410001U
