@@ -60,8 +60,9 @@ std::span<const std::byte> bytes(const std::string& text)
 template <class T>
 std::string echo_of(T& tty)
 {
-    std::string result(tty.echo_pending(), '\0');
-    tty.take_echo({reinterpret_cast<std::byte*>(result.data()), result.size()});
+    // A pending entry is written as at most 8 bytes.
+    std::string result(tty.echo_pending() * 8, '\0');
+    result.resize(tty.take_echo({reinterpret_cast<std::byte*>(result.data()), result.size()}));
     return result;
 }
 
@@ -621,6 +622,88 @@ bool echo_columns()
     return true;
 }
 
+// A line typed while a program writes: its echo is written after the output,
+// so tabs and tab erases meet another column than when they were typed. The
+// screen shows whether erasing the line touches the program's output.
+bool echo_after_output()
+{
+    struct Screen
+    {
+        usize column{}, lowest{};
+        bool touched{};
+
+        usize put(std::span<const std::byte> part)
+        {
+            // An odd prefix, so that tabs and erases are also taken in pieces.
+            const usize take = part.size() < 3 ? part.size() : 3;
+            for (const auto byte : part.first(take))
+            {
+                const char value = static_cast<char>(byte);
+                if (value == '\b')
+                {
+                    touched = touched || column <= lowest;
+                    column -= column ? 1 : 0;
+                }
+                else
+                {
+                    column += value == '\t' ? 8 - (column & 7) : 1;
+                }
+            }
+            return take;
+        }
+    };
+
+    for (const bool expand : {false, true})
+    {
+        Termios termios = linux_std_termios();
+        termios.oflag |= expand ? oflag::xtabs : 0;
+        u32 random = 1;
+        const auto next = [&](u32 limit)
+        {
+            random = random * 1103515245U + 12345U;
+            return (random >> 16) % limit;
+        };
+        for (usize round = 0; round < 4000; ++round)
+        {
+            Tty tty{};
+            Screen screen{};
+            std::array<std::byte, 64> out{};
+            const auto write = [&](usize count)
+            {
+                const std::string text(count, 'P');
+                const auto moved = tty.process_output(termios, bytes(text), out);
+                CHECK(moved.consumed == count && moved.produced == count);
+                screen.column += count;
+                return true;
+            };
+            const auto type = [&](bool erase)
+            {
+                const std::string key(1, erase ? '\x7f' : next(2) ? '\t' : 'a');
+                CHECK(tty.receive(termios, bytes(key), 1, false).consumed == 1);
+                return true;
+            };
+            CHECK(write(next(12)));
+            for (u32 step = next(10); step; --step)
+            {
+                CHECK(next(3) ? type(!next(4)) : write(next(12)));
+            }
+            screen.lowest = screen.column;
+            while (tty.drain_echo(screen))
+            {
+            }
+            CHECK(!tty.echo_pending() && tty.column() == screen.column);
+            CHECK(tty.receive(termios, bytes("\x15"), 1, false).consumed == 1);
+            while (tty.drain_echo(screen))
+            {
+            }
+            CHECK(!tty.buffered() && !tty.echo_pending());
+            CHECK(!screen.touched && screen.column == screen.lowest && tty.column() == screen.column);
+            CHECK(tty.cleared_outside_live_bytes());
+        }
+    }
+    return true;
+}
+
 // Independent reference for canonical input with ASCII (no tab) data under
 // OPOST|ONLCR|ICRNL, with randomly chosen echo, ISIG and IEXTEN flags.
 struct Reference
@@ -1031,8 +1114,8 @@ int main()
     {
         return 1;
     }
-    if (!switching_and_capacity() || !echo_ring_and_sink() || !echo_columns() || !differential(steps)
-        || !raw_equivalence(steps))
+    if (!switching_and_capacity() || !echo_ring_and_sink() || !echo_columns() || !echo_after_output()
+        || !differential(steps) || !raw_equivalence(steps))
     {
         return 1;
     }

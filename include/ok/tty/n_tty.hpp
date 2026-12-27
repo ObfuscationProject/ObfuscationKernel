@@ -135,17 +135,23 @@ public:
 
     constexpr usize take_echo(std::span<std::byte> out)
     {
-        usize count = 0;
-        for (; count < out.size() && echo_size_; ++count)
+        struct Copy
         {
-            out[count] = echo_[echo_head_];
-            write_echo_byte();
-        }
-        if (!echo_size_)
-        {
-            settle_echo();
-        }
-        return count;
+            std::span<std::byte> out;
+
+            constexpr usize put(std::span<const std::byte> bytes)
+            {
+                const usize count = bytes.size() < out.size() ? bytes.size() : out.size();
+                for (usize index = 0; index < count; ++index)
+                {
+                    out[index] = bytes[index];
+                }
+                out = out.subspan(count);
+                return count;
+            }
+        } sink{out};
+
+        return drain_echo(sink);
     }
 
     template <EchoSink Sink>
@@ -154,15 +160,45 @@ public:
         usize total = 0;
         while (echo_size_)
         {
-            const usize run = echo_head_ + echo_size_ <= EchoCapacity ? echo_size_ : EchoCapacity - echo_head_;
-            usize taken = sink.put(std::span<const std::byte>{echo_.data() + echo_head_, run});
-            taken = taken < run ? taken : run;
-            for (usize index = 0; index < taken; ++index)
+            std::array<std::byte, 8> text{};
+            std::span<const std::byte> run{};
+            const bool deferred = (echo_effect_[echo_head_] & echo_move) == echo_late;
+            const auto late =
+                deferred ? late_echo(static_cast<u8>(echo_[echo_head_]), written_column_, written_canon_column_)
+                         : LateEcho{};
+            if (deferred)
             {
-                write_echo_byte();
+                for (usize index = 0; index < late.count; ++index)
+                {
+                    text[index] = std::byte{late.byte};
+                }
+                run = {text.data(), late.count};
+            }
+            else
+            {
+                const usize limit = echo_head_ + echo_size_ <= EchoCapacity ? echo_size_ : EchoCapacity - echo_head_;
+                usize count = 1;
+                while (count < limit && (echo_effect_[echo_head_ + count] & echo_move) != echo_late)
+                {
+                    ++count;
+                }
+                run = {echo_.data() + echo_head_, count};
+            }
+            const usize put = sink.put(run);
+            const usize taken = put < run.size() ? put : run.size();
+            if (deferred && taken < run.size())
+            {
+                write_late_echo(late, static_cast<u32>(taken));
+            }
+            else
+            {
+                for (usize index = 0; index < (deferred ? 1 : taken); ++index)
+                {
+                    write_echo_byte();
+                }
             }
             total += taken;
-            if (taken < run)
+            if (taken < run.size())
             {
                 break;
             }
@@ -174,6 +210,7 @@ public:
         return total;
     }
 
+    // Ring entries; a tab or a tab erase is one entry however wide it is written.
     [[nodiscard]] constexpr usize echo_pending() const
     {
         return echo_size_;
@@ -658,7 +695,40 @@ private:
     // the bytes the owner takes; echo that is discarded (ISIG flush) or
     // dropped (ring overflow) never moves the cursor. Each echo byte records
     // how it moves the columns so a partial take stays exact.
-    static constexpr u8 echo_plain = 0, echo_inert = 1, echo_home = 2, echo_set_canon = 4;
+    static constexpr u8 echo_plain = 0, echo_inert = 1, echo_home = 2, echo_late = 3, echo_move = 3, echo_set_canon = 4;
+
+    // A late entry has a width that depends on where the cursor stands when it
+    // is written, which output written before it moves (Linux keeps such echo
+    // as operations). Its value is a tab to expand to spaces (XTABS), a tab to
+    // erase with the columns typed before it modulo 8, or the backspaces left
+    // of a partly taken erase.
+    static constexpr u8 late_rest = 0x20, late_erase = 0x40, late_after_tab = 0x80;
+
+    struct LateEcho
+    {
+        u8 byte{};
+        u32 count{};
+    };
+
+    [[nodiscard]] static constexpr LateEcho late_echo(u8 value, u32 column, u32 canon)
+    {
+        if (value == '\t')
+        {
+            return {' ', 8 - (column & 7)};
+        }
+        if (value & late_rest)
+        {
+            return {'\b', value & 15U};
+        }
+        // After another tab the line start does not matter: tabs end at a stop.
+        const u32 columns = (value & 7U) + (value & late_after_tab ? 0 : canon);
+        return {'\b', 8 - (columns & 7)};
+    }
+
+    static constexpr void move_late(u32& column, u8 byte, u32 count)
+    {
+        column = byte == ' ' ? column + count : column > count ? column - count : 0;
+    }
 
     // The column effect of one written echo byte (do_output_char, replayed).
     static constexpr void advance(u32& column, u32& canon, u8 value, u8 effect)
@@ -667,13 +737,19 @@ private:
         {
             canon = column;
         }
-        if ((effect & 3) == echo_inert)
+        if ((effect & echo_move) == echo_inert)
         {
             return;
         }
-        if ((effect & 3) == echo_home)
+        if ((effect & echo_move) == echo_home)
         {
             column = canon = 0;
+            return;
+        }
+        if ((effect & echo_move) == echo_late)
+        {
+            const auto late = late_echo(value, column, canon);
+            move_late(column, late.byte, late.count);
             return;
         }
         switch (value)
@@ -735,6 +811,26 @@ private:
         --echo_size_;
     }
 
+    // The owner took only `taken` bytes of the oldest entry, a late one.
+    constexpr void write_late_echo(LateEcho late, u32 taken)
+    {
+        if (!taken)
+        {
+            return;
+        }
+        auto& effect = echo_effect_[echo_head_];
+        if (effect & echo_set_canon)
+        {
+            written_canon_column_ = written_column_;
+            effect = echo_late;
+        }
+        move_late(written_column_, late.byte, taken);
+        if (late.byte == '\b')
+        {
+            echo_[echo_head_] = std::byte{static_cast<u8>(late_rest | (late.count - taken))};
+        }
+    }
+
     constexpr void settle_echo()
     {
         echo_head_ = 0;
@@ -779,9 +875,21 @@ private:
         canon_column_ = written_canon_column_;
     }
 
+    constexpr void push_late(u8 value)
+    {
+        const auto late = late_echo(value, column_, canon_column_);
+        push_echo(value, echo_late);
+        move_late(column_, late.byte, late.count);
+    }
+
     constexpr void echo_raw(const Termios& termios, u8 value)
     {
         const u32 out = termios.oflag;
+        if (value == '\t' && (out & oflag::opost) && (out & oflag::tabdly) == oflag::xtabs)
+        {
+            push_late('\t');
+            return;
+        }
         output_char(
             termios,
             value,
@@ -921,19 +1029,7 @@ private:
 
     constexpr void echo_erase_tab(u32 columns, bool after_tab)
     {
-        columns &= 7;
-        if (!after_tab)
-        {
-            columns += canon_column_;
-        }
-        for (u32 count = 8 - (columns & 7); count; --count)
-        {
-            push_echo('\b');
-            if (column_)
-            {
-                --column_;
-            }
-        }
+        push_late(static_cast<u8>(late_erase | (after_tab ? late_after_tab : 0) | (columns & 7)));
     }
 
     // n_tty eraser() for VERASE, VWERASE and VKILL (ECHOPRT is not acted on).

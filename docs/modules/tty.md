@@ -355,11 +355,13 @@ password.
   expiry completes the wait as timed out; the read then retries with the
   timer expired. The console treats VTIME as 0 (§14).
 - Echo goes through OPOST; its ring holds 512 bytes and drops (and counts) the
-  oldest bytes on overflow. A terminal write first flushes pending echo; echo
-  that arrives during a console write follows it, and its columns count from
-  where the output ends. As in Linux, the output column moves only for echo
-  that is written (taken by the terminal): echo discarded by an ISIG flush or
-  dropped on overflow leaves it where it was.
+  oldest bytes on overflow. An XTABS tab and the erase of a tab take one byte
+  there and get their width when they are written, so output that went out
+  before them never makes an erase reach into it. A terminal write first
+  flushes pending echo; echo that arrives during a console write follows it,
+  and its columns count from where the output ends. As in Linux, the output
+  column moves only for echo that is written (taken by the terminal): echo
+  discarded by an ISIG flush or dropped on overflow leaves it where it was.
 - ISIG: VINTR → SIGINT, VQUIT → SIGQUIT, VSUSP → SIGTSTP, to the foreground
   group. Unless NOFLSH is set, input and the peer's queued output are flushed.
   With no foreground group nothing is sent.
@@ -755,7 +757,7 @@ from 80, and the paired OS consumer declares 81 and refuses 80 and 82.
 | 6 | 8 PTYs, shared with raw pairs. | landed (S5, S6) |
 | 7 | No console vhangup. VTIME on the console is treated as 0 (PTY slaves run it, S7). IXON output stop works on PTY slaves only. | VTIME landed (S4, S7); IXON landed (S5); hangup landed (S8) |
 | 8 | VMIN reads are admitted atomically, and a blocked read re-reads VMIN when woken (a TCSETS that lowers VMIN can complete it; Linux keeps the VMIN of the read's start). Signal consequence: item 21. | landed (S1) |
-| 9 | Echo overflow and console overrun drop bytes and are counted. Echo kept after a drop, or held back by a console write, keeps the OPOST expansion (XTABS, tab-erase width) computed when it was generated. | landed (S1, S4) |
+| 9 | Echo overflow and console overrun drop bytes and are counted. The ring holds an XTABS tab and a tab erase as one entry each and gives them their width when they are written, as Linux does. | landed (S1, S4) |
 | 10 | A PTY master cannot be a controlling terminal. | landed (S5) |
 | 11 | Native `stat` has no rdev, and there is no `ttyname` (no `/proc`). Linux `stat` reports `st_rdev`; the OS names a slave by the path it opened or by TIOCGPTN. | landed (S6) |
 | 12 | After a hangup and a later re-acquire by the leader, members forked earlier see the new ctty (a member that detached itself with TIOCNOTTY does not). | landed (S8) |

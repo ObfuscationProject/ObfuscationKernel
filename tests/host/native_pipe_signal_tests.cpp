@@ -13,7 +13,7 @@ namespace
 {
 std::string console_bytes;
 bool recording{};
-std::atomic<bool> between_copies{}, peer_finished{};
+std::atomic<bool> between_copies{}, peer_finished{}, writer_waits{};
 uptr boundary{};
 } // namespace
 
@@ -769,6 +769,7 @@ void console_write_page_wait(Kernel& kernel, Group group, Group other)
     boundary = output + 256;
     between_copies = false;
     peer_finished = false;
+    writer_waits = false;
     console_bytes.clear();
     recording = true;
     mock::before_input = [](uptr address)
@@ -777,6 +778,15 @@ void console_write_page_wait(Kernel& kernel, Group group, Group other)
         {
             mock::forbidden = boundary;
             between_copies.store(true);
+        }
+    };
+    // CPU 1 spins only for the page. Announced from there, its failed copies
+    // are over when the peer starts.
+    smp::spin_service = []()
+    {
+        if (smp::current_cpu() == 1 && between_copies.load())
+        {
+            writer_waits.store(true);
         }
     };
     const native::PipeVector part{output, request.size()}, mark{output + 600, 1};
@@ -789,11 +799,7 @@ void console_write_page_wait(Kernel& kernel, Group group, Group other)
             smp::ScopedHostedCpu cpu(2);
             const sched::AddressSpaceGate::Hold hold(first.resources().mm);
             page_held.store(true);
-            while (!between_copies.load())
-            {
-                std::this_thread::yield();
-            }
-            while (!(smp::cpu_mode(1) & smp::cpu_mode_spinning))
+            while (!writer_waits.load())
             {
                 std::this_thread::yield();
             }
@@ -816,7 +822,7 @@ void console_write_page_wait(Kernel& kernel, Group group, Group other)
         },
         [&]
         {
-            while (!between_copies.load())
+            while (!writer_waits.load())
             {
                 std::this_thread::yield();
             }
@@ -826,6 +832,7 @@ void console_write_page_wait(Kernel& kernel, Group group, Group other)
         }
     );
     provider.join();
+    smp::spin_service = nullptr;
     recording = false;
     mock::before_input = nullptr;
     CHECK(returned);
