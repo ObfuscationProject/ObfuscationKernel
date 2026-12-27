@@ -228,6 +228,33 @@ CASES.update({
 })
 
 
+def peer(*reg, status='okay'):
+    return ('other', [('reg', cells(*reg)), ('status', text(status))], [])
+
+
+serial = peer(0x4500, 0x100)
+soc = e500_rtc(offset=0x44f8)
+soc[2].append(serial)
+family = toy()
+family[1].extend([('#address-cells', cells(1)), ('#size-cells', cells(1)), ('ranges', b'')])
+family[2].append(bus(peer(0x100d0100, 4), ()))
+container = bus(family, (), address=2, size=2)
+container[1].append(('reg', cells(0, 0x100d0000, 0, 0x1000)))
+disabled = bus(peer(0, 1), (0, 0, 0x100d0100, 1))
+disabled[1].append(('status', text('disabled')))
+CASES.update({
+    'ds1338-serial': (root(soc), NO_POWER),
+    'ds1338-root-peer': (root(peer(0xf, 0xe0003013, 0, 1), e500_rtc()), NO_POWER),
+    'ds1338-adjacent-peer': (root(e500_rtc(), peer(0xf, 0xe0003014, 0, 1)), NO_POWER + ' ds1338=0xe0003000'),
+    'toy-peer-first-byte': (root(peer(0, 0x100d00ff, 0, 2), toy()), NO_POWER),
+    'toy-peer-second-block': (root(toy(), peer(0, 0x100d0000, 0, 4, 0, 0x100d01ff, 0, 1)), NO_POWER),
+    'toy-peer-other-bus': (root(toy(), bus(peer(0x20, 4), (0, 0, 0x100d0100, 0x100))), NO_POWER),
+    'toy-peer-disabled': (root(toy(), peer(0, 0x100d0108, 0, 4, status='disabled'), disabled), TOY),
+    'toy-peer-unmapped': (root(toy(), bus(peer(0x100d0100, 4), (0, 0, 0, 4))), TOY),
+    'toy-family': (root(container), TOY),
+})
+
+
 BOARDS = {
     'aarch64': ('aarch64-elf', 'qemu-system-aarch64', ['-M', 'virt', '-cpu', 'cortex-a57', '-m', '512M'],
                 'psci=hvc poweroff=none reboot=none gpio=none guts=none'),

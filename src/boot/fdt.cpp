@@ -1271,7 +1271,12 @@ public:
         {
             return Status::unsupported("no enabled RTC in device tree");
         }
-        return register_range(target, device == FdtRtc::ls7a ? toy_bytes : mpc_i2c_bytes);
+        auto range = register_range(nodes_[target], device == FdtRtc::ls7a ? toy_bytes : mpc_i2c_bytes);
+        if (range && claimed_by_peer(target, range.value()))
+        {
+            return Status::invalid_argument("RTC registers overlap another device");
+        }
+        return range;
     }
 
 private:
@@ -1285,6 +1290,48 @@ private:
             }
         }
         return true;
+    }
+
+    bool contains_node(usize ancestor, usize index) const
+    {
+        for (i32 at = static_cast<i32>(index); at >= 0; at = nodes_[at].parent)
+        {
+            if (static_cast<usize>(at) == ancestor)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool claimed_by_peer(usize target, PhysicalRange range) const
+    {
+        for (usize index = 1; index < count_; ++index)
+        {
+            const auto& node = nodes_[index];
+            if (!node.reg_size || !enabled(index) || contains_node(index, target) || contains_node(target, index))
+            {
+                continue;
+            }
+            const auto& bus = nodes_[node.parent];
+            if (!bus.address_cells || bus.address_cells > 2 || !bus.size_cells || bus.size_cells > 2)
+            {
+                continue;
+            }
+            // Only translated MMIO blocks can establish a physical conflict.
+            auto block = node;
+            block.reg_size = 4 * (bus.address_cells + bus.size_cells);
+            const usize end = node.reg_offset + node.reg_size;
+            for (; block.reg_offset + block.reg_size <= end; block.reg_offset += block.reg_size)
+            {
+                auto other = register_range(block, 1);
+                if (other && intersects(range, other.value()))
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     Result<u64> cells(const std::byte* data, u32 count) const
@@ -1399,7 +1446,7 @@ private:
 
     Result<u64> register_address(usize index) const
     {
-        auto range = register_range(index, 0);
+        auto range = register_range(nodes_[index], 0);
         if (!range)
         {
             return range.status();
@@ -1408,9 +1455,8 @@ private:
     }
 
     // Power controls need the first address. An RTC needs one complete register block.
-    Result<PhysicalRange> register_range(usize index, u32 required) const
+    Result<PhysicalRange> register_range(const PowerNode& node, u32 required) const
     {
-        const auto& node = nodes_[index];
         if (!node.reg_seen || node.parent < 0)
         {
             return Status::invalid_argument("FDT register node has no reg");

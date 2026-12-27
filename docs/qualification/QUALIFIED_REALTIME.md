@@ -90,6 +90,12 @@ register block and both sides of each overlapping window must fit their
 respective address cells. Empty `ranges` preserve the address only if the
 whole block fits the parent bus.
 
+Discovery refuses a clock if its MMIO block overlaps any translatable
+`reg` block of another enabled device in the same tree. It compares physical
+addresses and excludes the register owner's ancestors and descendants.
+For the DS1338 the owner is the I2C controller. Firmware must still identify
+devices correctly. An absent or untranslatable peer cannot reveal a conflict.
+
 - The `loongson,ls7a-rtc` node supplies a word-aligned `reg` in the virt I/O
   window (normally `0x100d0100`, length `0x100`). Direct `-kernel` boot
   leaves the LS7A calendar disabled. The kernel sets
