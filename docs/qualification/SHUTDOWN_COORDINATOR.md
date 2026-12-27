@@ -155,7 +155,8 @@ running PCB/TCB; native personality, original leader, one live thread and all si
 root IDs are checked again. PREPARE checks the caller's entry and the
 platform, producer and storage capabilities while services may still execute.
 COMMIT checks for reaped children and departed groups before checking for
-a remaining display seat lease and inspecting backend frames, quarantine and
+a remaining display seat lease, pending device retirement or compositor
+revocation and inspecting backend frames, quarantine and
 continuation ownership. The adapter rechecks that quiescence at the outer
 boundary before closing admission. A seat lease must be released even when
 PID 1 owns it. Producer verification checks the rescue console descriptor

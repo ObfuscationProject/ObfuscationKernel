@@ -8,7 +8,10 @@
 #include "native_power_backend_model.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/core/shutdown_storage.hpp"
+#include "ok/fs/devfs.hpp"
 #include "ok/fs/page_cache.hpp"
+#include "ok/uapi/window.h"
+#include "ok/window/node.hpp"
 
 #include <chrono>
 #include <csetjmp>
@@ -470,7 +473,7 @@ void preflight(Kernel& kernel)
     fs::set_storage_housekeeping(nullptr, nullptr);
 }
 
-void periodic_shutdown(Kernel& kernel, std::string_view mode)
+void periodic_shutdown(Kernel& kernel, std::string_view mode, display::Seat* retiring = nullptr)
 {
     const bool stalled = mode == "periodic-timeout";
     Status completion = stalled                      ? Status::io_error("periodic request timed out")
@@ -497,6 +500,12 @@ void periodic_shutdown(Kernel& kernel, std::string_view mode)
     );
     CHECK(prepare(kernel) == 1 && commit(kernel, 2) == -22);
     CHECK(fs::run_storage_housekeeping(1) && storage_pending);
+    if (retiring)
+    {
+        CHECK(commit(kernel) == -16 && !native_shutdown_pending());
+        CHECK(storage_pending && kernel.transmit_backlog().pending == 1 && !network.tx_samples);
+        CHECK(!retiring->service(2) && !retiring->retirement_pending());
+    }
     CHECK(commit(kernel) == 0 && storage_pending);
     advance(kernel);
     CHECK(storage_pending == stalled);
@@ -1499,6 +1508,68 @@ int main(int argc, char** argv)
     else if (mode == "reboot-preflight")
     {
         reboot_preflight(kernel);
+    }
+    else if (mode == "window-checkpoint")
+    {
+        struct Keyboard final : display::InputDevice
+        {
+            u32 capabilities() const override
+            {
+                return 1U << OK_INPUT_TYPE_KEY;
+            }
+
+            usize poll(std::span<display::InputSample>) override
+            {
+                return 0;
+            }
+
+            Status deactivate() override
+            {
+                return ++attempts == 1 ? Status::busy("keyboard still active") : Status{};
+            }
+
+            usize attempts{};
+        };
+
+        static Keyboard keyboard;
+        static fs::DeviceFileSystem devices;
+        CHECK(kernel.vfs().mount("/dev", devices.root()));
+        constexpr usize pages = 512;
+        alignas(65536) static std::byte ram[pages * 4096];
+        static memory::FrameMetadataStorage<pages> metadata;
+        static memory::FrameAllocator frames;
+        static memory::SlabAllocator slab;
+        const memory::MemoryRegion region{reinterpret_cast<uptr>(ram), sizeof(ram), memory::RegionType::usable};
+        CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes) && slab.initialize(frames, 128, 0));
+        CHECK(native_module_loader().module_memory().bind(frames, &slab, 0));
+        CHECK(window::start_service());
+        auto& seat = display::seat();
+        CHECK(seat.add_input(keyboard, "input") && seat.acquire(1, [](display::SeatPid) { return true; }));
+        const auto window = kernel.posix().open("/dev/windows", posix::o_RDWR);
+        CHECK(window);
+        const ok_window_connect
+            request{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_COMPOSITOR, 0, {}};
+        std::memcpy(mock::memory.data(), &request, sizeof(request));
+        CHECK(
+            call(
+                kernel,
+                syscall::Number::ioctl,
+                {static_cast<uptr>(window.value()), OK_WINDOW_IOC_CONNECT, hw::user_begin}
+            )
+            == 0
+        );
+        CHECK(seat.release(1).code() == StatusCode::busy && !seat.holder() && seat.retirement_pending());
+        static_cast<void>(udp_socket(kernel));
+        network.transmit = Status::would_block();
+        network.release_credit = true;
+        network.busy_samples = 2;
+        const std::array<std::byte, 64> frame{};
+        CHECK(kernel.transmit_datagram(frame) && kernel.transmit_backlog().pending == 1);
+        CHECK(fs::kernel_module_files.statistics().files == 1);
+        periodic_shutdown(kernel, mode, &seat);
+        CHECK(keyboard.attempts == 2 && !fs::kernel_module_files.statistics().files);
+        CHECK(!kernel.native_udp().active_sockets() && kernel.network_statistics().flushed == 1);
+        CHECK(network.stops == 1 && !storage_pending && !native_shutdown_loss().frames);
     }
     else if (mode == "udp-closed")
     {

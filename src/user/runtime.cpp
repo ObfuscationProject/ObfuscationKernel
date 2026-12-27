@@ -632,9 +632,9 @@ Status shutdown_check_commit(Kernel& kernel, ShutdownOwner owner)
         return status;
     }
     // Releasing a lease during native retirement could restart scanout DMA.
-    if (display::seat().holder())
+    if (display::seat().holder() || display::seat().retirement_pending())
     {
-        return Status::busy("native shutdown requires release of the display seat");
+        return Status::busy("native shutdown requires completed display seat retirement");
     }
     // Only the single init leader remains. A live service could be changing
     // its backend frame or wait records without the kernel lock.

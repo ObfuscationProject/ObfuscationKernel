@@ -27,6 +27,8 @@ def main():
  save()
  try:
   sources=['tests/host/native_power_dispatch_tests.cpp' if args.power else 'tests/host/native_shutdown_runtime_tests.cpp']
+  if args.power:
+   sources.extend(['src/window/node.cpp','src/window/service.cpp'])
   for directory in DIRECTORIES:
    sources.extend(str(p.relative_to(root)) for p in sorted((root/'src'/directory).rglob('*.cpp')) if p.name not in ('entry.cpp','kernel_main.cpp','runtime.cpp') and p.parent.name != 'runtime')
   sources.extend(['src/arch/arch.cpp', 'tests/host/native_power_backend_model.cpp' if args.power else 'src/arch/terminal_power.cpp'])
@@ -51,7 +53,7 @@ def main():
   for arch in arches:
    run([xmake,'build','-P',source,'-j2','-v','native-shutdown-runtime-'+arch],arch+'-build')
    binary=source/'bin'/('native-shutdown-runtime-'+arch)
-   for mode in (('wire','policy','preflight','pending','periodic','periodic-failure','periodic-timeout','console','control','reservations','halt','revoked','reboot','reboot-preflight','display-refused','display-stuck','display-late','display-seal','udp-closed','udp-open','udp-neighbours','udp-gate','udp-inflight','udp-stuck','udp-fault','udp-submit-fault','udp-late','udp-giveup','udp-secondary','module-unknown','module-stop','module-failure','tcp-owner','link-retired') if args.power else ('clean','shared','mapped','mapped-mixed','mapped-unsupported','mapped-unsupported-mixed','mapped-leak','borrow','table-failure','orphan')):
+   for mode in (('wire','policy','preflight','pending','periodic','periodic-failure','periodic-timeout','window-checkpoint','console','control','reservations','halt','revoked','reboot','reboot-preflight','display-refused','display-stuck','display-late','display-seal','udp-closed','udp-open','udp-neighbours','udp-gate','udp-inflight','udp-stuck','udp-fault','udp-submit-fault','udp-late','udp-giveup','udp-secondary','module-unknown','module-stop','module-failure','tcp-owner','link-retired') if args.power else ('clean','shared','mapped','mapped-mixed','mapped-unsupported','mapped-unsupported-mixed','mapped-leak','borrow','table-failure','orphan')):
     output=run([binary,mode],arch+'-'+mode+'-run')
     expected=('NATIVE_POWER_DISPATCH_PASS' if args.power else 'NATIVE_SHUTDOWN_RUNTIME_PASS')+' mode='+mode+' hosted=1 backend_mock=1 guest=0 isolation=0'
     if expected not in output:raise ValueError('missing exact shutdown runtime marker')
