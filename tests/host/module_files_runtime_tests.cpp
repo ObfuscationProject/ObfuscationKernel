@@ -470,6 +470,17 @@ int main()
     CHECK(process->state() != sched::ProcessState::blocked);
     process->leader().state = sched::ProcessState::running; // The scheduler would run it again.
     CHECK(linux_call(O::read, fd, ua(256), 16) == 5 && done && std::memcmp(mock::memory.data() + 256, "hello", 5) == 0);
+    const native::PipeVector vectors[]{{0, 0}, {ua(256), 1}};
+    put(320, vectors);
+    CHECK(linux_call(O::readv, other, ua(320), 2) == -OK_EAGAIN && done);
+    CHECK(linux_call(O::readv, fd, ua(320), 2) == -OK_EAGAIN && !done);
+    CHECK(process->state() == sched::ProcessState::blocked);
+    device.queue[0] = 'v';
+    device.queued = 1;
+    native_module_file_wake(device.opened[0]);
+    CHECK(process->state() != sched::ProcessState::blocked);
+    process->leader().state = sched::ProcessState::running;
+    CHECK(linux_call(O::readv, fd, ua(320), 2) == 1 && done && get<char>(256) == 'v');
     // A write through the other descriptor wakes the file it names.
     put_string(512, "hey");
     {

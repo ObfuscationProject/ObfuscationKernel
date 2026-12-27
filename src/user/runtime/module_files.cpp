@@ -458,9 +458,8 @@ bool module_file_io(
 // read, write, pread64, pwrite64, readv and writev (module-files.md). Each
 // segment is one call of the module's read or write, as Linux's
 // do_loop_readv_writev; the position starts at the pread/pwrite offset (0
-// for the stream calls) and advances by what the module transferred. Only
-// the first segment of a blocking read parks the caller; a later -EAGAIN or
-// short transfer ends the call with what was transferred.
+// for the stream calls) and advances by what the module transferred. A
+// blocking read can park until the first byte moves, even after empty vectors.
 bool module_file_vector_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -511,7 +510,7 @@ bool module_file_vector_io(
             continue;
         }
         i64 moved = transfer(vectors[index]);
-        if (index == 0 && park && moved == eagain)
+        if (total == 0 && park && moved == eagain)
         {
             // Link the wait, then ask again: a wake between the module's first
             // -EAGAIN and the link is seen by the second read (spec 4.3 A3).
