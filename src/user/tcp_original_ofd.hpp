@@ -59,6 +59,12 @@ public:
         }
         if (!open->native_tcp_handle)
         {
+            if (open->native_udp_handle)
+            {
+                // Socket options share this route. Keep the exact fallback provider.
+                udp_ = open->native_udp_handle;
+                description_ = pin.take_reference();
+            }
             return TcpDescriptionKind::not_socket;
         }
         if (!pure(*open) || !service_.valid(open->native_tcp_handle))
@@ -104,10 +110,9 @@ public:
         {
             return false;
         }
-        const auto* slot = process->fd_table().entry(fd_);
         const auto* open = scheduler_.open_description(description_);
-        return slot && slot->used && slot->description == description_ && slot->installation == installation_ && open
-               && pure(*open) && open->native_tcp_handle == handle_ && service_.valid(handle_);
+        return process->resources().installed(fd_, description_, installation_) && open && pure(*open)
+               && open->native_tcp_handle == handle_ && service_.valid(handle_);
     }
 
     [[nodiscard]] bool matches(u64 pid, i32 fd) const
@@ -118,6 +123,11 @@ public:
     [[nodiscard]] net::TcpStreamHandle handle() const
     {
         return handle_;
+    }
+
+    [[nodiscard]] u32 udp_socket() const
+    {
+        return udp_;
     }
 
     [[nodiscard]] u32 flags() const
@@ -157,7 +167,7 @@ private:
     i32 fd_{};
     u16 description_{sched::invalid_description};
     net::TcpStreamHandle handle_{};
-    u32 flags_{};
+    u32 flags_{}, udp_{};
     bool attempted_{}, observed_{}, cancelled_{};
 };
 } // namespace ok::user::native

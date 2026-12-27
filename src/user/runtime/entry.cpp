@@ -2291,8 +2291,8 @@ bool route_module_file(Kernel& kernel, sched::ProcessControlBlock& process, i32 
     {
         return false;
     }
-    const auto* slot = process.fd_table().entry(fd);
-    const auto* open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+    const auto pin = kernel.scheduler().pin_descriptor(process.resources(), fd, true);
+    const auto* open = pin.get();
     if (!open || !open->module_file)
     {
         return false;

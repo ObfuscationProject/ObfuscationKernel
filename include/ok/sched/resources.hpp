@@ -544,7 +544,15 @@ struct ProcessResources
     u32 file_mode_mask{0022};
     ResourceLimits limits{};
     AddressSpaceGate mm{};
-    FilesLock files_lock{};
+    mutable FilesLock files_lock{};
+
+    // The operation already pins the description. Check the installation as one unit.
+    [[nodiscard]] bool installed(i32 fd, u16 description, u64 token) const
+    {
+        const FilesLock::Lock::Guard guard(files_lock.lock());
+        const auto* slot = files.entry(fd);
+        return slot && slot->used && slot->description == description && slot->installation == token;
+    }
 };
 
 // The effective change of one of the process's own limits under the lock its

@@ -83,13 +83,12 @@ public:
         {
             return false;
         }
-        const auto* slot = process->fd_table().entry(listener_fd_);
         const auto* open = scheduler_->open_description(listener_description_);
-        return slot && slot->used && slot->description == listener_description_ && slot->installation == installation_
-               && open && !open->reservation && open->native_tcp_handle == stream_.listener
-               && service_->valid(stream_.listener) && !open->native_udp_handle && !open->native_shared_file
-               && !open->node && open->pipe == sched::invalid_description
-               && open->unix_write_pipe == sched::invalid_description && !open->console && !open->input_console;
+        return process->resources().installed(listener_fd_, listener_description_, installation_) && open
+               && !open->reservation && open->native_tcp_handle == stream_.listener && service_->valid(stream_.listener)
+               && !open->native_udp_handle && !open->native_shared_file && !open->node
+               && open->pipe == sched::invalid_description && open->unix_write_pipe == sched::invalid_description
+               && !open->console && !open->input_console;
     }
 
     Result<i32> commit()

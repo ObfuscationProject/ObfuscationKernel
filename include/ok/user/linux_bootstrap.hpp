@@ -1051,10 +1051,7 @@ i64 dispatch(
             {
                 if (request.direct_fd || (path.empty() && request.fd != posix::at_FDCWD))
                 {
-                    const auto* slot = process->fd_table().entry(request.fd);
-                    const auto* description =
-                        slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-                    if (!description || !description->used)
+                    if (!kernel.scheduler().pin_descriptor(process->resources(), request.fd, true))
                     {
                         return Status::bad_descriptor("Linux fstat descriptor is not live");
                     }
@@ -1418,9 +1415,11 @@ i64 dispatch(
         // the same for both personalities; the native route answers.
         // A native module's file (docs/modules/module-files.md) takes the raw
         // request and argument word the same way; the module interprets them.
-        if (const auto* slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(a[0]))); slot && slot->used)
+        auto pin =
+            kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(static_cast<u32>(a[0])), true);
+        if (pin)
         {
-            if (const auto* open = kernel.scheduler().open_description(slot->description);
+            if (const auto* open = pin.get();
                 open
                 && (open->module_file || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none)))
             {
@@ -1440,7 +1439,6 @@ i64 dispatch(
         const auto request_number = static_cast<u32>(a[1]);
         if (request_number == Pipe::fionbio || request_number == Pipe::fionread)
         {
-            auto pin = kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(a[0]), true);
             if (!pin)
             {
                 return -9;
@@ -1477,16 +1475,13 @@ i64 dispatch(
         // descriptor they fall through to the terminal path (ENOTTY).
         if (const auto request = lu::interface_ioctl(a[1]))
         {
-            const auto* slot = process->fd_table().entry(Ioctl::scalar_argument(a[0]));
-            const auto* description =
-                slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+            const auto* description = pin.get();
             // The interface is network service state: the request runs under
             // the network service gate (rank 13, class B: it copies user
             // memory), which a free ioctl does not hold otherwise (its family
             // is fd), as the link poller and the socket services do.
             const net::ServiceScope net_service;
-            if (description && description->references
-                && (description->native_udp_handle || description->native_tcp_handle))
+            if (description && (description->native_udp_handle || description->native_tcp_handle))
             {
                 return native::linux_interface_ioctl<Profile>(
                     kernel.network_interface(),
@@ -2370,8 +2365,8 @@ i64 dispatch(
         {
             return -22;
         }
-        const auto* slot = process->resources().files.entry(fd);
-        const auto* description = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
+        const auto pinned = kernel.scheduler().pin_descriptor(process->resources(), fd, true);
+        const auto* description = pinned.get();
         if (!description)
         {
             return -9;
@@ -2898,8 +2893,7 @@ i64 dispatch(
     }
     if (is(Operation::close))
     {
-        const auto* slot = process->fd_table().entry(static_cast<i32>(a[0]));
-        if (!slot || !slot->used || !kernel.scheduler().open_description(slot->description))
+        if (!kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(a[0]), true))
         {
             return -9;
         }

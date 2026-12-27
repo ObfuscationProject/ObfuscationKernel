@@ -205,8 +205,7 @@ void cancel_poll(Kernel& kernel, sched::ProcessId pid)
 
 static bool tcp_installed(const sched::ProcessControlBlock& process, const PollWait& wait)
 {
-    const auto* slot = process.fd_table().entry(wait.fds[0].fd);
-    return slot && slot->used && slot->description == wait.descriptions[0] && slot->installation == wait.installation;
+    return process.resources().installed(wait.fds[0].fd, wait.descriptions[0], wait.installation);
 }
 
 // Ownership only, like the pipe and PTY prunes: drops a poll whose owner is
@@ -1724,9 +1723,9 @@ static i64 begin_readiness_wait(
     {
         for (const auto& descriptor : request.descriptors)
         {
-            if (const auto* slot = process->fd_table().entry(descriptor.fd); slot && slot->used)
+            if (auto pin = kernel.scheduler().pin_descriptor(process->resources(), descriptor.fd, true); pin)
             {
-                if (const auto* open = kernel.scheduler().open_description(slot->description);
+                if (const auto* open = pin.get();
                     open
                     && (open->console || open->input_console
                         || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
@@ -1822,13 +1821,16 @@ static i64 begin_readiness_wait(
             wait->reports.epoll_events[i] = request.epoll.events[i];
             wait->reports.epoll_edge[i] = request.epoll.edges.empty() ? 0 : request.epoll.edges[i];
         }
-        else if (const auto* slot = process->fd_table().entry(wait->fds[i].fd); slot && slot->used)
+        else
         {
-            description = slot->description;
-            if (connect.generation)
-            {
-                wait->installation = slot->installation;
-            }
+            auto pin = kernel.scheduler().pin_descriptor(
+                process->resources(),
+                wait->fds[i].fd,
+                true,
+                {},
+                connect.generation ? &wait->installation : nullptr
+            );
+            wait->descriptions[i] = pin.take_reference();
         }
         if (description != sched::invalid_description)
         {
@@ -2009,8 +2011,7 @@ i64 begin_select(Kernel& kernel, sched::ProcessId pid, const SelectRequest& requ
         {
             continue;
         }
-        const auto* slot = process->fd_table().entry(static_cast<i32>(fd));
-        if (!slot || !slot->used)
+        if (!kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(fd), true))
         {
             return finish(-9);
         }

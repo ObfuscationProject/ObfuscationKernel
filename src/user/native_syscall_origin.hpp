@@ -2462,9 +2462,8 @@ private:
 
     [[nodiscard]] static bool pure_linux_udp(const sched::OpenFileDescription* description, u32 endpoint)
     {
-        return description && description->references && description->readable && endpoint
-               && description->native_udp_handle == endpoint && !description->native_tcp_handle
-               && !description->native_shared_file && !description->unix_endpoint
+        return description && description->readable && endpoint && description->native_udp_handle == endpoint
+               && !description->native_tcp_handle && !description->native_shared_file && !description->unix_endpoint
                && description->unix_write_pipe == sched::invalid_description && !description->node
                && description->pipe == sched::invalid_description && !description->console
                && !description->input_console;
@@ -2494,7 +2493,7 @@ private:
             || !same_space(process->resources().native_space, identity.space)
             || !same_frame(thread->native_frame, record.frame)
             || !pure_linux_udp(
-                record.scheduler->open_description(record.linux_udp_receive_binding.description),
+                record.scheduler->referenced_description(record.linux_udp_receive_binding.description),
                 record.linux_udp_receive_binding.endpoint
             ))
         {
@@ -2681,9 +2680,9 @@ private:
         NativeUdpWaitState state
     )
     {
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
-        if (!description || !description->references || !description->readable
-            || description->native_udp_handle != binding.endpoint)
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
+        if (!description || !description->readable || description->native_udp_handle != binding.endpoint)
         {
             return false;
         }
@@ -2726,9 +2725,10 @@ private:
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
         if (!thread || !thread->syscall_pending || !description || !description->readable
-            || description->pipe != binding.pipe || !description->references)
+            || description->pipe != binding.pipe)
         {
             return false;
         }
@@ -2747,12 +2747,12 @@ private:
     {
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
         if (!thread || !thread->syscall_pending || !description || !description->writable
             || (description->unix_write_pipe != sched::invalid_description ? description->unix_write_pipe
                                                                            : description->pipe)
-                   != binding.pipe
-            || !description->references)
+                   != binding.pipe)
         {
             return false;
         }
@@ -2819,9 +2819,9 @@ private:
         constexpr bool writing = std::same_as<Binding, PtyWriteBinding>;
         const auto* thread =
             record.scheduler ? record.scheduler->find_thread(record.identity.pid, record.identity.tid) : nullptr;
-        const auto* description = record.scheduler ? record.scheduler->open_description(binding.description) : nullptr;
-        if (!thread || !thread->syscall_pending || !description || !description->references
-            || description->pty_endpoint != binding.endpoint
+        const auto* description =
+            record.scheduler ? record.scheduler->referenced_description(binding.description) : nullptr;
+        if (!thread || !thread->syscall_pending || !description || description->pty_endpoint != binding.endpoint
             || !(writing ? description->writable : description->readable))
         {
             return false;

@@ -481,6 +481,10 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
     CHECK(fd);
     const auto& files = scheduler.find(g.pid)->fd_table();
     const auto id = files.entry(fd.value())->description;
+    {
+        const auto target = native::desktop_target(kernel, *scheduler.find(g.pid), g.fd);
+        CHECK(target.description && target.description->references == 2);
+    }
     CHECK(scheduler.epoll_control(id, 1, files.entry(g.fd)->description, g.fd, 0x100, 0));
     u64 returns = observer.state().credit_sequence;
     CHECK(observer.observe_shared_link(0, 0, 0, returns));

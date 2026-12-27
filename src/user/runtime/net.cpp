@@ -423,15 +423,15 @@ i64 begin_native_udp_receive(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
-    u16 description_id,
+    sched::PinnedDescription& pin,
     const SyscallOrigins::NativeUdpReceiveRequest& operation,
     bool& complete
 )
 {
     // Network service state (net/service_gate.hpp).
     const net::ServiceScope net_service;
-    const auto* description = kernel.scheduler().open_description(description_id);
-    if (!description || !description->references || !description->readable || !description->native_udp_handle)
+    const auto* description = pin.get();
+    if (!description || !description->readable || !description->native_udp_handle)
     {
         return -9;
     }
@@ -484,17 +484,6 @@ i64 begin_native_udp_receive(
         retire_native_udp_receive(kernel, object);
         return error(status);
     };
-    if (auto status = kernel.scheduler().retain_description(description_id); !status)
-    {
-        return fail(status);
-    }
-    wait.retained_description = description_id;
-    description = kernel.scheduler().open_description(description_id);
-    if (!description || !description->readable || !description->references
-        || description->native_udp_handle != endpoint)
-    {
-        return fail(Status::bad_descriptor("retained UDP receive endpoint changed"));
-    }
     const auto snapshot = kernel.native_udp_executor().readiness(kernel.native_udp(), endpoint);
     if (!snapshot)
     {
@@ -512,6 +501,7 @@ i64 begin_native_udp_receive(
         const auto received = copy_native_udp_datagram(kernel, process.resources().native_space, endpoint, operation);
         return received ? static_cast<i64>(received.value()) : error(received.status());
     }
+    wait.retained_description = pin.take_reference();
     const auto registration = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::udp_receive, endpoint);
     if (!registration)
     {
@@ -1344,9 +1334,7 @@ Status complete_linux_udp_receive(Kernel& kernel, memory::ObjectHandle object, i
 bool linux_udp_installed(Kernel& kernel, const LinuxUdpReceiveWait& wait)
 {
     const auto* process = kernel.scheduler().find(wait.pid);
-    const auto* slot = process ? process->fd_table().entry(wait.operation.fd) : nullptr;
-    return slot && slot->used && slot->description == wait.retained_description
-           && slot->installation == wait.installation;
+    return process && process->resources().installed(wait.operation.fd, wait.retained_description, wait.installation);
 }
 
 Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wait)
@@ -1866,20 +1854,6 @@ i64 native_udp_call(
         return -38;
     }
     static_assert(sizeof(ok_sockaddr_in) == 16 && sizeof(ok_sockaddr_in6) == 28);
-    auto socket_description = [&](u64 descriptor) -> Result<u16>
-    {
-        if (descriptor > static_cast<u64>(__INT32_MAX__))
-        {
-            return Status::bad_descriptor("native UDP descriptor is out of range");
-        }
-        const auto* slot = process->fd_table().entry(static_cast<i32>(descriptor));
-        const auto* open = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-        if (!open || !open->native_udp_handle)
-        {
-            return Status::bad_descriptor("descriptor is not a native UDP socket");
-        }
-        return slot->description;
-    };
     auto address_from_user = [&](u64 pointer, u64 length) -> Result<ok_sockaddr_in>
     {
         if (length != sizeof(ok_sockaddr_in))
@@ -1979,12 +1953,16 @@ i64 native_udp_call(
         }
         return fd.value();
     }
-    const auto description_id = socket_description(a[0]);
-    if (!description_id)
+    if (a[0] > static_cast<u64>(__INT32_MAX__))
     {
-        return error(description_id.status());
+        return -9;
     }
-    const Result<u32> handle = kernel.scheduler().open_description(description_id.value())->native_udp_handle;
+    auto pin = kernel.scheduler().pin_descriptor(process->resources(), static_cast<i32>(a[0]), true);
+    if (!pin || !pin->native_udp_handle)
+    {
+        return -9;
+    }
+    const Result<u32> handle = pin->native_udp_handle;
     const bool ipv6 = handle && native_udp_ipv6(kernel, handle.value());
     // Ports below 1024 are euid 0's (Linux CAP_NET_BIND_SERVICE).
     const bool privileged = process->credentials().euid == 0;
@@ -2120,7 +2098,7 @@ i64 native_udp_call(
     }
     const SyscallOrigins::NativeUdpReceiveRequest
         request{static_cast<i32>(a[0]), a[1], a[2], a[3], a[4], a[5], address_capacity};
-    return begin_native_udp_receive(kernel, *process, *caller, description_id.value(), request, complete);
+    return begin_native_udp_receive(kernel, *process, *caller, pin, request, complete);
 }
 } // namespace runtime_detail
 } // namespace ok::user::native

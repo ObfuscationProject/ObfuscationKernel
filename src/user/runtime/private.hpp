@@ -2310,7 +2310,7 @@ public:
                     if (selected.value() == TcpDescriptionKind::not_socket
                         && (access.operation() == Call::getsockopt || access.operation() == Call::setsockopt))
                     {
-                        if (const u32 udp = udp_socket(kernel, *current, original_fd))
+                        if (const u32 udp = original.udp_socket())
                         {
                             auto request = decode(saved_frame, access);
                             if (!request)
@@ -3059,18 +3059,6 @@ private:
             return selected.status();
         }
         return copy_socket_option(access, request, length.value(), selected.value());
-    }
-
-    // The UDP endpoint of a descriptor, or 0.
-    static u32 udp_socket(Kernel& kernel, const sched::ProcessControlBlock& process, i32 fd)
-    {
-        const auto* slot = process.fd_table().entry(fd);
-        if (!slot || !slot->used)
-        {
-            return 0;
-        }
-        const auto* description = kernel.scheduler().open_description(slot->description);
-        return description ? description->native_udp_handle : 0;
     }
 
     static Result<usize> get_timeout(

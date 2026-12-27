@@ -17,25 +17,17 @@ struct DesktopTarget
 {
     u16 id{sched::invalid_description};
     const sched::OpenFileDescription* description{};
+    sched::PinnedDescription pin{};
 };
 
-DesktopTarget desktop_target(Kernel& kernel, const sched::ProcessControlBlock& process, i64 fd)
+DesktopTarget desktop_target(Kernel& kernel, sched::ProcessControlBlock& process, i64 fd)
 {
     if (fd < 0 || fd >= static_cast<i64>(sched::max_process_fds))
     {
         return {};
     }
-    const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    if (!slot || !slot->used)
-    {
-        return {};
-    }
-    const auto* description = kernel.scheduler().open_description(slot->description);
-    if (!description || !description->used || !description->references)
-    {
-        return {};
-    }
-    return {slot->description, description};
+    auto pin = kernel.scheduler().pin_descriptor(process.resources(), static_cast<i32>(fd), true);
+    return {pin.id(), pin.get(), std::move(pin)};
 }
 
 } // namespace
@@ -50,8 +42,8 @@ constexpr u64 signalfd_retry_ns = 10'000'000;
 // epoll instance is wait.cpp's (nested_epoll_events).
 bool desktop_poll_events(Kernel& kernel, const PollWait& wait, u16 description_id, u16& events)
 {
-    const auto* description = kernel.scheduler().open_description(description_id);
-    if (!description || !description->references || !description->desktop)
+    const auto* description = kernel.scheduler().referenced_description(description_id);
+    if (!description || !description->desktop)
     {
         return false;
     }

@@ -100,10 +100,10 @@ Layers:
   route. The capture identifies the call, including vectored I/O.
   The signal gate precedes the network gate for wait setup and SIGPIPE.
   Sibling threads, retained traps and wait resumes keep the kernel lock.
-  A shared TCP description is pinned under the files and description
-  table locks, including for a prepared listener. A retained operation
-  checks the installation and stream identity without sampling the
-  shared reference count.
+  TCP, UDP, interface ioctls and poll pin shared descriptions under the
+  files and description table locks. A prepared listener has its own pin.
+  A retained operation checks the installation and stream identity
+  without sampling the shared reference count.
 - Linux blocking TCP connect waits for the retained endpoint's handshake
   to finish, even if another writer fills the send buffer. A nonzero
   `SO_SNDTIMEO` limits this wait. The deadline saturates at the maximum

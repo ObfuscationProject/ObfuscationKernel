@@ -11,9 +11,11 @@
 // count bkl_asserts, and the fine locks alone must keep them correct. WP7a
 // adds a poll arm (watch_channel) against a wake and the last PTY read
 // attempt keeping its input on a bad destination.
+#include "../../src/user/linux_udp_original_ofd.hpp"
 #include "../../src/user/tcp_immediate_operation.hpp"
 #include "../../src/user/tcp_original_ofd.hpp"
 #include "ok/fs/vfs.hpp"
+#include "ok/net/native_udp.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/net/tcp_stream_checked.hpp"
 #include "ok/sched/scheduler.hpp"
@@ -1546,6 +1548,32 @@ void connect_channels()
     expect_clean_checks();
 }
 
+void shared_udp_description()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    auto& scheduler = f.scheduler;
+    const auto pid = f.process();
+    auto& process = *scheduler.find(pid);
+    auto udp = std::make_unique<net::NativeUdpService>();
+    CHECK(udp->configure({{2, 0, 0, 0, 0, 1}, {2, 0, 0, 0, 0, 2}, {10, 0, 0, 1}, {10, 0, 0, 2}}));
+    CHECK(scheduler.set_native_udp_service(*udp));
+    auto opened = udp->open();
+    CHECK(opened);
+    auto id = scheduler.allocate_description({.readable = true, .writable = true, .native_udp_handle = opened.value()});
+    CHECK(id && scheduler.install_descriptor(process.resources(), 3, id.value()));
+    Status failure{};
+    user::native::linux_udp::OriginalUdpDescription original{scheduler, failure};
+    const auto& files = smp::lock_stat_cpus[0].acquired[static_cast<usize>(smp::LockStat::files)];
+    auto before = files.load();
+    CHECK(original.acquire(process, 3) && original.held());
+    CHECK(files.load() > before);
+    CHECK(scheduler.close_descriptor(process.resources(), 3));
+    CHECK(udp->binding(opened.value()) && original.release() && failure);
+    CHECK(!udp->active_sockets() && scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
 void shared_tcp_description()
 {
     const smp::ScopedHostedCpu cpu{0};
@@ -1644,6 +1672,7 @@ void descriptor_reservation_versus_pty()
 int main()
 {
     descriptor_reservation_versus_pty();
+    shared_udp_description();
     shared_tcp_description();
     detached_ticket_lifetime();
     connect_channels();
