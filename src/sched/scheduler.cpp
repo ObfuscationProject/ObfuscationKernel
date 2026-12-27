@@ -971,7 +971,8 @@ ThreadControlBlock* SchedulerState::find_thread_by_tid(ThreadId tid)
     }
     for (auto& process : process_range())
     {
-        if (process.state() == ProcessState::zombie || process.state() == ProcessState::exited)
+        TaskHold hold{task_slot(process)};
+        if (process.departed())
         {
             continue;
         }

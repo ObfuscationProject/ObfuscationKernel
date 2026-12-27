@@ -137,6 +137,8 @@ A losing waiter links a new ticket under the same gates.
 **Lineage lookup.** With `task_table` (46) held, a PID miss in getpgid
 or getsid tests live TIDs under each candidate's `task` (52), one at a
 time. The table protects lineage while the task lock protects retirement.
+Affinity lookup by TID also holds one task lock at a time. The kernel
+lock keeps the returned thread record in place.
 
 **Wait observation.** `wait_snapshot` takes the task lock once for thread
 state, placement, class, ticket, channel and result. A completed ticket

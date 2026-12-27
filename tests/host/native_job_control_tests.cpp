@@ -779,6 +779,7 @@ void task_locked_readers(Kernel& kernel)
     auto& s = kernel.scheduler();
     auto& process = *s.find(pid);
     auto& thread = process.leader();
+    under_task(kernel, pid, [&] { expect(s.find_thread_by_tid(pid) == &thread); });
     thread.syscall_pending = true;
     const auto udp = s.register_current_wait(sched::ThreadWaitReason::udp_receive, 1);
     CHECK(udp);
