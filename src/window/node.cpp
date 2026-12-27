@@ -1089,6 +1089,17 @@ private:
 constinit SeatInput seat_input{};
 } // namespace
 
+void retire_process(u64 pid)
+{
+    static_cast<void>(run(
+        [&](Retired& retired)
+        {
+            service.retire_process(static_cast<u32>(pid), retired);
+            return Status::success();
+        }
+    ));
+}
+
 Status start_service()
 {
     const auto* frames = kernel_memory().frames();

@@ -83,6 +83,7 @@ struct Account
 {
     Account* next{};
     u32 pid{};
+    bool retired{};
     u32 connections{};
     u32 windows{};
     usize pages{};
@@ -354,6 +355,7 @@ public:
     // caller holds the seat lease.
     // The node lends a fresh account. Only the first open retains it.
     Status open(Connection& connection, u32 uid, void* file, Account* candidate = nullptr);
+    void retire_process(u32 pid, Retired& retired);
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 

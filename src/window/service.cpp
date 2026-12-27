@@ -485,7 +485,7 @@ Status Service::open(Connection& connection, u32 uid, void* file, Account* candi
     if (candidate)
     {
         auto* account = accounts_;
-        while (account && account->pid != candidate->pid)
+        while (account && (account->retired || account->pid != candidate->pid))
         {
             account = account->next;
         }
@@ -507,6 +507,22 @@ Status Service::open(Connection& connection, u32 uid, void* file, Account* candi
     connection.next = connections_;
     connections_ = &connection;
     return Status::success();
+}
+
+void Service::retire_process(u32 pid, Retired&)
+{
+    for (auto* account = accounts_; account; account = account->next)
+    {
+        if (account->pid == pid && !account->retired)
+        {
+            account->retired = true;
+            if (focused_ && focused_->connection->account == account)
+            {
+                end_field(false);
+            }
+            return;
+        }
+    }
 }
 
 void Service::close(Connection& connection, Retired& retired)

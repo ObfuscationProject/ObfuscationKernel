@@ -114,6 +114,21 @@ void test_identity_rearm_and_completion_order()
     CHECK(!thread->wait_registration.pending(administrative));
 }
 
+void test_identity_retirement()
+{
+    Fixture f;
+    static ProcessId retired;
+    f.scheduler.set_identity_retirement([](ProcessId pid) { retired = pid; });
+    const auto owner = f.create();
+    CHECK(f.scheduler.set_credentials(owner, user::default_user_credentials()));
+    CHECK(!retired);
+    CHECK(f.scheduler.set_credentials(owner, user::root_credentials()) && retired == owner);
+    retired = 0;
+    CHECK(f.scheduler.replace_image(owner, f.context, {}) && retired == owner);
+    retired = 0;
+    CHECK(f.scheduler.terminate_process(owner, 9) && retired == owner);
+}
+
 void test_stable_slots_and_lifecycle()
 {
     Fixture f;
@@ -1074,6 +1089,7 @@ int main()
     test_queue_path_exec_from_sibling();
     test_signal_termination_range();
     test_identity_rearm_and_completion_order();
+    test_identity_retirement();
     test_stable_slots_and_lifecycle();
     test_current_thread_exec_and_fork();
     test_pipe_readiness_and_peer_exit();

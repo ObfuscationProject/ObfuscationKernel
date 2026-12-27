@@ -39,6 +39,12 @@ keeps the file and buffer alive until the fault finishes (`module-files.md`).
 Mode 0666: anyone may open it. What a connection may do depends on the role it
 takes, and the kernel decides that from the caller's effective uid.
 
+For input-method authorization the opening process account identifies one
+live image. Userland startup binds the scheduler's retirement callback.
+Exit, successful exec and a change of effective UID retire that identity
+under the window lock. Passed files and mappings can retain the account
+and its charges. A new image or a reused PID gets a different account.
+
 ## Rules
 
 - **Desktops.** Only the manager (root, one at a time) makes, ends and shows

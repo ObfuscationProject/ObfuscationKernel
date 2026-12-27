@@ -313,7 +313,7 @@ extern "C" [[noreturn]] void kernel_main()
     }
     if (status.ok() && ok_boot_archive != nullptr)
     {
-        auto native = ok::ok_start_userland(ok_boot_archive());
+        auto native = ok::ok_start_userland(ok_boot_archive(), ok::window::retire_process);
         if (!native.ok())
         {
             platform_write("OK_NATIVE startup=");

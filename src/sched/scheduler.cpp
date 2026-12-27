@@ -263,6 +263,7 @@ Result<ProcessSlot*> SchedulerState::prepare_process(
     auto& process = slot->pcb;
     process = ProcessControlBlock{pid, validated_name.view()};
     process.task_lock_ = &slot->task;
+    process.retirement_ = retirement_;
     process.process_slot_ = static_cast<u16>(slot - slots_.data());
     process.start_ns_ = accounting_now();
     process.threads_[0] = ThreadControlBlock{
@@ -424,6 +425,7 @@ Result<usize> SchedulerState::exit_thread(ProcessId pid, ThreadId tid, smp::CpuI
     // before the lease retires, as in finish_process.
     if (!live)
     {
+        process->retire_identity();
         hangup_exiting_leader(*process);
         retire_console_process(pid);
     }
@@ -3080,6 +3082,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
         const net::ServiceScope net;
         native_tcp_service_->cancel_process(pid);
     }
+    process->retire_identity();
     // The native exec claimer closes these after retiring the old VM's futex words.
     if (transition(pid) != GroupTransition::exec)
     {
@@ -3224,6 +3227,7 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
     {
         return status;
     }
+    process->retire_identity();
     // The terminal hangup is queued before the lease retires (its signals are
     // drained before the orphan pass of the exit commit, as in Linux do_exit).
     hangup_exiting_leader(*process);

@@ -462,8 +462,24 @@ void candidate_popup()
     desk.finish_typing();
 }
 
+void opening_identity()
+{
+    Model desk;
+    Account old{.pid = 9}, next{.pid = 9};
+    Connection passed{}, fresh{};
+    CHECK(desk.service.open(passed, 1000, nullptr, &old));
+    Retired retired{};
+    desk.service.retire_process(9, retired);
+    CHECK(old.retired);
+    CHECK(desk.service.open(fresh, 1000, nullptr, &next));
+    CHECK(fresh.account == &next && !fresh.account->retired);
+    desk.close(passed);
+    desk.close(fresh);
+}
+
 void shell_tests()
 {
+    opening_identity();
     candidate_popup();
     input_method();
     menus();

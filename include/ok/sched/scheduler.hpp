@@ -237,6 +237,8 @@ struct ScheduleRequest
     ProcessCpuAccounting cpu_accounting{ProcessCpuAccounting::accounted};
 };
 
+using IdentityRetirement = void (*)(ProcessId);
+
 class ProcessControlBlock
 {
 public:
@@ -456,6 +458,10 @@ public:
     // lock, replaces them.
     void set_credentials(user::Credentials credentials)
     {
+        if (credentials.euid != credentials_.euid && !credentials_.kernel_space)
+        {
+            retire_identity();
+        }
         __atomic_store_n(&credentials_.uid, credentials.uid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.gid, credentials.gid, __ATOMIC_RELAXED);
         __atomic_store_n(&credentials_.euid, credentials.euid, __ATOMIC_RELAXED);
@@ -670,6 +676,16 @@ public:
 private:
     friend class SchedulerState;
     friend struct ProcessTestAccess; // Hosted tests only.
+    IdentityRetirement retirement_{};
+
+    void retire_identity() const
+    {
+        if (retirement_)
+        {
+            retirement_(pid_);
+        }
+    }
+
     ProcessId pid_{0};
     u32 console_epoch_{}; // Only the scheduler may issue or inherit membership.
     ProcessId parent_pid_{0};
@@ -1118,6 +1134,13 @@ public:
     [[nodiscard]] DescriptionPositionLock* position_lock(const OpenFileDescription* description);
     // The process whose resources these are; 0 for the boot resources.
     [[nodiscard]] ProcessId resources_owner(const ProcessResources& resources) const;
+
+    // Bound once before starting userland. Descriptors can outlive their opener.
+    void set_identity_retirement(IdentityRetirement retirement)
+    {
+        retirement_ = retirement;
+    }
+
     // Rebinding is allowed only after every UDP description, including an
     // unpublished zero-reference reservation, has been retired.
     Status set_native_udp_service(net::NativeUdpService& service);
@@ -2584,6 +2607,7 @@ private:
     usize active_unix_receives_{};   // Shutdown admission waits for prepared resource owners.
     usize active_descriptor_reservations_{};
     bool collecting_unix_rights_{};
+    IdentityRetirement retirement_{};
     net::NativeUdpService* native_udp_service_{};
     net::NativeTcpStreamService* native_tcp_service_{};
     user::native::SharedMemoryFiles* shared_memory_files_{};

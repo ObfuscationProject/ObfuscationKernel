@@ -522,8 +522,9 @@ Status ok_start_boot_extension()
     return kernel_instance().start_extension();
 }
 
-Status ok_start_userland(fs::BootArchive archive)
+Status ok_start_userland(fs::BootArchive archive, sched::IdentityRetirement retirement)
 {
+    kernel_instance().scheduler().set_identity_retirement(retirement);
     return user::native::start(kernel_instance(), archive);
 }
 
