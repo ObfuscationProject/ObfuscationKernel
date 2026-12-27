@@ -455,7 +455,11 @@ Status SchedulerState::release_description(u16 id)
             last = true;
             // Linux drops a released file from every epoll set and releases
             // its flock locks; its own epoll instance or eventfd goes too.
-            unlocked = desktop_objects_.purge_description(id, descriptions_.watches(id), unlocked_keys);
+            if (auto& watches = descriptions_.watches(id); watches || desktop_objects_.flock_count())
+            {
+                OK_PATH_COUNT(desktop_purges);
+                unlocked = desktop_objects_.purge_description(id, watches, unlocked_keys);
+            }
             descriptions_.retire(id);
             for (usize index = 0; index < unlocked; ++index)
             {

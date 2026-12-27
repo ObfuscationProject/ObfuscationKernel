@@ -12,7 +12,7 @@ struct PathMetrics
     unsigned metadata{}, hits{}, evictions{}, crc_bytes{};
     unsigned ram_metadata{}, credentials{}, admissions{}, wait_slots{}, mount_slots{};
     unsigned path_copies{}, separators{}, output_bytes{};
-    unsigned description_retains{};
+    unsigned description_retains{}, desktop_purges{};
     unsigned node_locks{}, directory_searches{}, cache_bytes{}, time_decodes{};
 };
 

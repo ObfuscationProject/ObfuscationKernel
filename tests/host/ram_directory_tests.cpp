@@ -84,6 +84,7 @@ void walk_cost()
             assert(path_metrics.admissions == 1 && path_metrics.credentials == 2);
             assert(!path_metrics.mount_slots && !path_metrics.wait_slots);
             assert(service->close(opened.value()));
+            assert(!path_metrics.desktop_purges);
         }
         std::printf("RAM stat/open depth=%zu metadata=%zu per call\n", depth, depth + 1);
     }
