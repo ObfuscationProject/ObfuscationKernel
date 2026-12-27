@@ -1,4 +1,5 @@
 #include <ok/net/native_tcp_stream.hpp>
+#include "tcp_test_storage.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -252,6 +253,7 @@ void readiness_and_operation_limits()
 void stream_slot_reservations()
 {
     NativeTcpStreamService service{{107}, {~u64{0}, 2}};
+    HostedTcpStorage storage{service};
     Iss iss;
     auto listener = service.open().value();
     check(bool(service.bind(listener, server)) && bool(service.listen(listener, 1)), "stream listener established");
@@ -308,6 +310,7 @@ void stream_slot_reservations()
 void stream_listener_reuse()
 {
     NativeTcpStreamService service{{108}, {~u64{0}, 2}};
+    HostedTcpStorage storage{service};
     Iss iss;
     auto listener = service.open().value();
     check(bool(service.bind(listener, server)) && bool(service.listen(listener, 1)), "reuse listener established");

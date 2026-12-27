@@ -1,6 +1,7 @@
 #include <ok/net/native_tcp_ethernet.hpp>
 #include <ok/net/tcp_stream_checked.hpp>
 #include "../../src/user/tcp_immediate_operation.hpp"
+#include "tcp_test_storage.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -161,6 +162,7 @@ struct Fixture
 {
     sched::Scheduler scheduler{};
     NativeTcpStreamService service{tcp::TableIdentity{next_identity++}};
+    HostedTcpStorage storage{service};
     TcpStreamWaits waits{scheduler, service};
     TcpStreamOperations operations{scheduler, service};
     EthernetInterface nic{};

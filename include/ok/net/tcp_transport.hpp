@@ -268,6 +268,7 @@ public:
         {
             return Status::busy("complete prepared TCP packet before abort");
         }
+        rx_size_ = 0; // Explicit teardown leaves the control block reusable.
         terminate(reason);
         return Status::success();
     }
@@ -304,7 +305,7 @@ public:
     }
 
     // A serialized checked copy can preflight/copy output before consuming bytes.
-    Result<usize> peek(std::span<std::byte> output) const
+    Result<usize> peek(std::span<std::byte> output, usize offset = 0) const
     {
         if (plan_.active)
         {
@@ -314,7 +315,7 @@ public:
         {
             return Status::invalid_argument("TCP peek aliases control-block storage");
         }
-        if (failure_ != Failure::none)
+        if (!rx_size_ && failure_ != Failure::none)
         {
             return Status::fault("TCP stream failed");
         }
@@ -322,15 +323,15 @@ public:
         {
             return usize{0};
         }
-        if (!rx_size_)
+        if (offset >= rx_size_)
         {
             return (eof_ || read_shutdown_) ? Result<usize>{usize{0}}
                                             : Result<usize>{Status::would_block("TCP receive buffer is empty")};
         }
-        const usize count = min(output.size(), rx_size_);
+        const usize count = min(output.size(), rx_size_ - offset);
         for (usize i = 0; i < count; ++i)
         {
-            output[i] = rx_[(rx_head_ + i) % ReceiveCapacity];
+            output[i] = rx_[(rx_head_ + offset + i) % ReceiveCapacity];
         }
         return count;
     }
@@ -345,7 +346,7 @@ public:
         {
             return Status::invalid_argument("TCP read aliases control-block storage");
         }
-        if (failure_ != Failure::none)
+        if (!rx_size_ && failure_ != Failure::none)
         {
             return Status::fault("TCP stream failed");
         }
@@ -841,11 +842,12 @@ public:
         {
             payload[i] = tx_[(tx_head_ + next.offset + i) % SendCapacity];
         }
+        const auto advertised = local_mss();
         const std::array<std::byte, 4> mss{
             std::byte{2},
             std::byte{4},
-            std::byte{static_cast<u8>(SegmentCapacity >> 8)},
-            std::byte{static_cast<u8>(SegmentCapacity)}
+            std::byte{static_cast<u8>(advertised >> 8)},
+            std::byte{static_cast<u8>(advertised)}
         };
         const Bytes options = (next.fields.flags & tcp_syn) ? Bytes{mss} : Bytes{}, data{payload.data(), next.payload};
         auto built = local_.address.v6() ? wire::build_tcp<wire::Ipv6Family>(
@@ -1068,7 +1070,7 @@ private:
 
     u32 segment() const
     {
-        return static_cast<u32>(min(SegmentCapacity, peer_mss_));
+        return static_cast<u32>(min(local_mss(), peer_mss_));
     }
 
     u32 outstanding() const
@@ -1227,6 +1229,11 @@ private:
         reset_pending_ = true;
         reset_peer_ = destination;
         reset_seq_ = seq;
+    }
+
+    [[nodiscard]] usize local_mss() const
+    {
+        return local_.address.v6() ? min(SegmentCapacity, 1440) : SegmentCapacity;
     }
 
     void negotiate_mss(const wire::Tcp& seg)
@@ -1526,7 +1533,7 @@ private:
         state_ = State::closed;
         failure_ = reason;
         error_reported_ = false;
-        tx_size_ = rx_size_ = 0;
+        tx_size_ = 0; // Deliver in-order bytes before the pending error.
         ooo_count_ = 0;
         rtx_ = {};
         pending_syn_ = pending_ack_ = reset_pending_ = retransmit_head_ = false;

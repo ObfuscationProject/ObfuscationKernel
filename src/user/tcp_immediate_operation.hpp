@@ -12,6 +12,14 @@
 
 namespace ok::user::native
 {
+[[nodiscard]] constexpr bool tcp_can_wait(abi::linux_user::TcpCall call)
+{
+    using Call = abi::linux_user::TcpCall;
+    return call == Call::connect || call == Call::accept || call == Call::accept4 || call == Call::read
+           || call == Call::write || call == Call::readv || call == Call::writev || call == Call::sendto
+           || call == Call::recvfrom || call == Call::sendmsg || call == Call::recvmsg;
+}
+
 [[nodiscard]] inline bool canonical_tcp_fd(
     const sched::SchedulerState& scheduler,
     const sched::ProcessControlBlock& process,
@@ -142,7 +150,7 @@ requires abi::linux_user::SupportedProfile<Selected>
     if (operation == Call::bind || operation == Call::connect || operation == Call::getsockname
         || operation == Call::getpeername || operation == Call::read || operation == Call::write
         || operation == Call::readv || operation == Call::writev || operation == Call::sendto
-        || operation == Call::recvfrom)
+        || operation == Call::recvfrom || operation == Call::sendmsg || operation == Call::recvmsg)
     {
         return canonical_tcp_fd(scheduler, process, call.arguments[0]) ? operation : Call::none;
     }

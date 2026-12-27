@@ -75,12 +75,13 @@ struct NativeUdpPeerSnapshot
 };
 
 // Per-socket options (Linux SO_BROADCAST, SO_REUSEADDR, SO_KEEPALIVE and
-// SO_BINDTODEVICE to the one interface). Only `broadcast` changes behaviour:
-// sending to (or connecting to) a broadcast address needs it. Ports are never
+// SO_BINDTODEVICE to the one interface). The runtime applies the receive timeout.
+// Sending or connecting to a broadcast address needs `broadcast`. Ports are never
 // shared, so `reuse_address` is remembered and reported only.
 struct NativeUdpOptions
 {
     bool broadcast{}, reuse_address{}, keep_alive{}, bound_device{};
+    u64 receive_timeout_us{};
     [[nodiscard]] bool operator==(const NativeUdpOptions&) const = default;
 };
 

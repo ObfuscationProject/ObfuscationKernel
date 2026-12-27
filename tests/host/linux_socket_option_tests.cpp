@@ -49,6 +49,10 @@ void profile(usize& mips_profiles)
     const auto old = Timeout::size(want.sol_socket, renumbered ? 0x1005 : P == lu::Profile::ppc ? 19 : 21);
     CHECK(old == lu::Codec<P>::profile.word_bytes * 2);
     CHECK(Timeout::size(want.sol_socket, 67) == 16);
+    const auto receive = renumbered ? 0x1006 : P == lu::Profile::ppc ? 18 : 20;
+    CHECK(Timeout::receive(receive) && Timeout::size(want.sol_socket, receive) == old);
+    CHECK(Timeout::receive(66) && Timeout::size(want.sol_socket, 66) == 16);
+    CHECK(!Timeout::receive(67) && !Timeout::receive(Timeout::legacy));
     for (usize size : {old, usize{16}})
     {
         std::array<std::byte, 16> bytes{};

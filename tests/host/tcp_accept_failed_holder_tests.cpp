@@ -1,4 +1,5 @@
 #include <ok/net/tcp_stream_checked.hpp>
+#include "tcp_test_storage.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +55,7 @@ struct Fixture
 {
     sched::Scheduler scheduler{};
     NativeTcpStreamService service{tcp::TableIdentity{61990}};
+    HostedTcpStorage storage{service};
     TcpStreamOperations operations{scheduler, service};
     std::optional<PreparedTcpAccept> operation{};
 };

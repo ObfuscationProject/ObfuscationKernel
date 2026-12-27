@@ -741,7 +741,7 @@ public:
         return result;
     }
 
-    [[nodiscard]] Result<usize> peek(Handle handle, std::span<std::byte> bytes) const
+    [[nodiscard]] Result<usize> peek(Handle handle, std::span<std::byte> bytes, usize offset = 0) const
     {
         if (callback_)
         {
@@ -764,7 +764,7 @@ public:
         {
             return Status::io_error("TCP endpoint readiness is terminal");
         }
-        return slot->core->peek(bytes);
+        return slot->core->peek(bytes, offset);
     }
 
     Result<usize> read(Handle handle, std::span<std::byte> bytes)
@@ -1408,7 +1408,7 @@ private:
         }
         if (!storage_)
         {
-            return Status::no_memory("TCP overflow storage unavailable");
+            return Status::no_memory("TCP connection storage unavailable");
         }
         auto memory = acquire_(storage_, charge_);
         if (!memory)
@@ -1695,9 +1695,12 @@ private:
         }
         // Discard application-unowned receive bytes to avoid flow-control
         // deadlock while the peer completes its orderly close.
-        if (slot.core->snapshot().receive_buffered)
+        while (slot.core->snapshot().receive_buffered)
         {
-            static_cast<void>(slot.core->read(discarded_));
+            if (!slot.core->read(discarded_))
+            {
+                break;
+            }
         }
     }
 
@@ -1707,11 +1710,11 @@ private:
     void* storage_{};
     Result<void*> (*acquire_)(void*, memory::ChargeAccount&){};
     Status (*release_)(void*, Core*, memory::ChargeAccount&){};
-    memory::ChargeAccount charge_{Connections * 4096};
+    memory::ChargeAccount charge_{Connections * ((sizeof(Core) + 4095) / 4096) * 4096};
     std::array<ConnectionSlot, Connections> connections_{};
     std::array<ListenerSlot, Listeners> listeners_{};
     // Executor-owned scratch scales with configured storage, never call stack.
-    std::array<std::byte, ReceiveBytes> discarded_{};
+    std::array<std::byte, (ReceiveBytes < 1024 ? ReceiveBytes : 1024)> discarded_{};
     u64 now_{}, transmit_serial_{}, accept_serial_{}, accept_operation_serial_{};
     usize round_robin_{}, local_count_{};
     TransmitTicket ticket_{};

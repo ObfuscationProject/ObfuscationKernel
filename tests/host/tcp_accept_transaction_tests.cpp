@@ -1,5 +1,6 @@
 #include <ok/net/tcp_accept_copied.hpp>
 #include "../../src/user/tcp_original_ofd.hpp"
+#include "tcp_test_storage.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -79,6 +80,7 @@ struct Fixture
 {
     sched::Scheduler scheduler{};
     NativeTcpStreamService service;
+    HostedTcpStorage storage{service};
     TcpStreamOperations operations{scheduler, service};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(4096, 32768)};
     Status failure{};
@@ -501,7 +503,7 @@ void malformed_controls_and_empty_queue()
     Original blocking_original{e.scheduler, e.service, e.failure};
     e.capture(blocking_original);
     auto blocking = empty_adapter.prepare(e.pid, e.fd, 0, 0, 0, false, true, copy, blocking_original);
-    CHECK(!blocking && blocking.status().code() == StatusCode::unsupported);
+    CHECK(!blocking && blocking.status().code() == StatusCode::would_block);
     CHECK(blocking_original.release());
 }
 

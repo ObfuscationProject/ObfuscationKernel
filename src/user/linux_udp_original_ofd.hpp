@@ -105,6 +105,7 @@ private:
         }
         // Retain does not call a provider for an already descriptor-owned OFD.
         description_ = selected;
+        installation_ = slot->installation;
         return DescriptionSelection{
             udp ? DescriptionKind::retained_udp : DescriptionKind::not_socket,
             open->native_udp_handle,
@@ -139,6 +140,7 @@ private:
     sched::SchedulerState& scheduler_;
     Status& failure_;
     u16 description_{sched::invalid_description};
+    u64 installation_{};
     bool attempted_{};
 };
 

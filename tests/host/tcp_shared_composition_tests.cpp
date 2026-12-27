@@ -3,6 +3,7 @@
 #include <ok/user/native_shared_files.hpp>
 #include "tcp_immediate_operation.hpp"
 #include "tcp_original_ofd.hpp"
+#include "tcp_test_storage.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -71,6 +72,7 @@ struct Fixture
     native::SharedMemoryFiles store;
     std::unique_ptr<sched::Scheduler> scheduler{std::make_unique<sched::Scheduler>()};
     NativeTcpStreamService tcp{tcp::TableIdentity{identity++}};
+    HostedTcpStorage storage{tcp};
     TcpStreamOperations operations{*scheduler, tcp};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(4096, 32768)};
     u64 pid{};

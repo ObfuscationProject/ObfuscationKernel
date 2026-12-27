@@ -118,10 +118,13 @@ queue directly. TCP completes the transmit ticket before processing the
 segment at its peer. Each reply waits for another iteration, with at most
 32 sends per pass. Socket calls can advance both ends on one CPU and the
 network poller continues any remaining work. There is no second socket
-lock or recursive dispatch. Overflow TCP buffers use the object allocator
-under the service gate. A blocking connect follows the signal then network
-gate order, retains the open description, links its poll wait and rechecks
-readiness. Dispatch drops both gates before the thread sleeps.
+lock or recursive dispatch. TCP connections use the object allocator
+under the service gate. Blocking TCP calls take the signal gate before
+the network gate, retain the open description, link the poll wait and
+recheck readiness. Dispatch drops both gates before sleeping. The owner
+checks the descriptor installation, endpoint generation and exact wait
+ticket before continuing. Accept holds no child reservation across a sleep.
+A losing waiter links a new ticket under the same gates.
 
 **File writes.** The descriptor lookup releases `files` and `ofd_table`
 before taking any serving lock. Ordinary writes take `ofd_position` and

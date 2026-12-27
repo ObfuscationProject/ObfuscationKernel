@@ -97,6 +97,7 @@
 #include "../tcp_captured_accept.hpp"
 #include "../tcp_immediate_access.hpp"
 #include "../tcp_timeout.hpp"
+#include "../tcp_transfer.hpp"
 #include "ok/abi/linux_dynamic_exec.hpp"
 #include "ok/abi/linux_exec.hpp"
 #include "ok/arch/clock.hpp"
@@ -559,9 +560,8 @@ Status retire_native_thread(
 );
 Status prepare_native_thread(sched::ThreadControlBlock& thread);
 
-// Registrations retain open descriptions and a copied request until completion.
-// Only the serialized boot-CPU runtime owns these records; no user pointers are
-// dereferenced after blocking except for the validated completion destination.
+// Poll retains descriptions and copied requests. The owner rechecks every user
+// range on completion, including payloads that could not yet be queued.
 struct PollWait
 {
     u64 syscall{};
@@ -580,18 +580,36 @@ struct PollWait
     u16 read_normal{}, write_normal{};
     bool linux_events{};
     bool select_sets{};
-    net::tcp::Handle connect{};
+    net::tcp::Handle tcp_endpoint{};
+    u64 installation{};
     // epoll_wait: records to `output`, at most epoll_capacity (EpollOutput).
     bool epoll{};
     u16 epoll_description{};
     u32 epoll_capacity{};
     u8 epoll_record{}, epoll_data_offset{};
-    std::array<u64, sched::max_process_fds> epoll_data{};
-    std::array<u32, sched::max_process_fds> epoll_events{};
-    // EPOLLET: bit 32 marks a valid stamp of the last report (epoll_edge) or
-    // a target no stamp follows (epoll_stamp_now, sampled by poll_ready).
-    std::array<u64, sched::max_process_fds> epoll_edge{};
-    std::array<u64, sched::max_process_fds> epoll_stamp_now{};
+
+    // Keep nested epoll stack usage and the object pool page budget unchanged.
+    struct Reports
+    {
+        std::array<u64, sched::max_process_fds> epoll_data{};
+        std::array<u32, sched::max_process_fds> epoll_events{};
+        // EPOLLET: bit 32 marks a valid stamp of the last report (epoll_edge) or
+        // a target no stamp follows (epoll_stamp_now, sampled by poll_ready).
+        std::array<u64, sched::max_process_fds> epoll_edge{};
+        std::array<u64, sched::max_process_fds> epoll_stamp_now{};
+    };
+
+    union
+    {
+        Reports reports;
+        TcpTransfer transfer;
+    };
+
+    PollWait() noexcept
+        : reports{}
+    {
+    }
+
     // An epoll instance's registrations evaluated as a descriptor: depth.
     u8 nesting{};
     SelectSets sets{};
@@ -937,18 +955,19 @@ Status prepare_cancel_futex(sched::ProcessId pid);
 
 [[maybe_unused]] memory::ObjectHandle poll_object(sched::ProcessId pid, sched::ThreadId tid);
 u64 poll_syscall_number(const hw::UserFrame& frame, const PollWait& wait);
-Status begin_tcp_connect(
+Status begin_tcp_wait(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
     i32 fd,
     net::tcp::Handle endpoint,
-    u64 timeout
+    u64 timeout,
+    const TcpTransfer* transfer = nullptr
 );
-bool publish_connect_restart(
+bool publish_tcp_restart(
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
-    const SyscallOrigins::ConnectBinding& binding
+    const SyscallOrigins::TcpBinding& binding
 );
 void cancel_poll(Kernel& kernel, memory::ObjectHandle object, std::string_view reason = "cancelled", i64 result = -4);
 
@@ -2040,12 +2059,7 @@ class TcpImmediateRuntime final
     using AcceptCall = lu::TcpAcceptCall<lu::configured_native_profile()>;
     static constexpr usize profile = static_cast<usize>(lu::configured_native_profile());
 
-    struct Request
-    {
-        Call operation{};
-        bool linux{};
-        std::array<u64, 6> arguments{};
-    };
+    using Request = TcpRequest;
 
 public:
     Status dispatch(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
@@ -2140,8 +2154,7 @@ public:
                     return publish(kernel, access, {0, number});
                 }
                 const Request request{captured.value().operation, captured.value().linux, captured.value().arguments};
-                auto result = execute(kernel, pid, access, original, request);
-                return result ? publish(kernel, access, result.value()) : result.status();
+                return start_transfer(kernel, process, thread, access, original, request);
             }
             i32 original_fd{};
             if (access.operation() != Call::socket)
@@ -2211,6 +2224,15 @@ public:
             {
                 return publish(kernel, access, {0, mapped_error(access, request.status())});
             }
+            // A legacy argument array can change after the descriptor was pinned.
+            if (route.socketcall && access.operation() != Call::socket)
+            {
+                request.value().arguments[0] = static_cast<u32>(original_fd);
+            }
+            if (tcp_can_wait(request.value().operation) && request.value().operation != Call::connect)
+            {
+                return start_transfer(kernel, process, thread, access, original, request.value());
+            }
             auto result = execute(kernel, pid, access, original, request.value());
             if (result && request.value().operation == Call::connect
                 && !(original.flags() & net::TcpStreamOperations::nonblock)
@@ -2225,12 +2247,9 @@ public:
                 {
                     return publish(kernel, access, result.value());
                 }
-                if (!stream.value().options.send_timeout_us)
-                {
-                    syscall_origins.defer_connect(thread);
-                }
+                syscall_origins.defer_tcp(thread);
                 access.reset();
-                return begin_tcp_connect(
+                return begin_tcp_wait(
                     kernel,
                     process,
                     thread,
@@ -2238,29 +2257,6 @@ public:
                     *stream.value().endpoint,
                     stream.value().options.send_timeout_us
                 );
-            }
-            const bool raises =
-                request.value().operation == Call::write
-                || (request.value().operation == Call::sendto
-                    && !(
-                        static_cast<u32>(request.value().arguments[3]) & *Constants::message(lu::UdpMessage::nosignal)
-                    ));
-            if (result && raises && request.value().linux && result.value().error == lu::tcp_errno_epipe[profile])
-            {
-                if (!access.live())
-                {
-                    return Status::denied("TCP SIGPIPE lost captured image/descriptor");
-                }
-                auto* current = kernel.scheduler().find(pid);
-                if (!current)
-                {
-                    return Status::denied("TCP SIGPIPE captured process disappeared");
-                }
-                queue_pipe_sigpipe(kernel, *current, access.tid());
-                if (!runtime_failure)
-                {
-                    return runtime_failure;
-                }
             }
             return result ? publish(kernel, access, result.value()) : result.status();
         }();
@@ -2570,7 +2566,7 @@ public:
         const auto handle = description->native_tcp_handle;
         auto stream = service.snapshot(handle);
         const Request request{Call::connect, linux};
-        if (!stream || stream.value().endpoint != wait.connect)
+        if (!stream || stream.value().endpoint != wait.tcp_endpoint)
         {
             return -static_cast<i64>(tcp_error(request, lu::tcp_errno_econnaborted, 103));
         }
@@ -2578,7 +2574,7 @@ public:
         {
             return -static_cast<i64>(tcp_error(request, lu::tcp_errno_einprogress, 115));
         }
-        auto protocol = service.endpoints().state(wait.connect);
+        auto protocol = service.endpoints().state(wait.tcp_endpoint);
         if (!protocol || protocol.value().terminal)
         {
             return -5;
@@ -2941,6 +2937,66 @@ private:
         return description && description->references ? description->native_udp_handle : 0;
     }
 
+    static Result<usize> get_timeout(
+        Access& access,
+        const Request& request,
+        usize size,
+        u64 micros,
+        u32& semantic_error
+    )
+    {
+        const auto& a = request.arguments;
+        auto length = socket_option_length(access, request, semantic_error);
+        if (!length)
+        {
+            return length.status();
+        }
+        std::array<std::byte, 16> bytes{};
+        Timeout::encode(std::span{bytes}.first(size), micros);
+        const auto copied = static_cast<usize>(length.value()) < size ? static_cast<usize>(length.value()) : size;
+        if (copied)
+        {
+            if (auto status = access.write(a[3], std::span{bytes}.first(copied)); !status)
+            {
+                return status;
+            }
+        }
+        std::array<u8, 4> raw{};
+        if (auto status = lu::UdpWire<lu::configured_native_profile()>::encode_socklen(raw, static_cast<u32>(copied));
+            !status)
+        {
+            return status;
+        }
+        if (auto status = access.write(a[4], std::as_bytes(std::span{raw})); !status)
+        {
+            return status;
+        }
+        return usize{0};
+    }
+
+    static Result<u64> read_timeout(Access& access, const Request& request, usize size, u32& semantic_error)
+    {
+        const auto& a = request.arguments;
+        if (static_cast<i32>(a[4]) < static_cast<i32>(size))
+        {
+            return Status::invalid_argument("TCP timeout length");
+        }
+        std::array<std::byte, 16> bytes{};
+        auto view = std::span{bytes}.first(size);
+        if (auto status = access.read(a[3], view); !status)
+        {
+            return status;
+        }
+        auto micros = Timeout::decode(view);
+        if (!micros)
+        {
+            semantic_error = 33; // EDOM
+            return micros.status();
+        }
+
+        return micros;
+    }
+
     // getsockopt on a UDP socket: SO_ERROR takes a pending ICMP refusal
     // (reported once, like a receive or send would), SO_TYPE is SOCK_DGRAM.
     // The buffers are the fixed receive queue and one datagram; the flags
@@ -2960,6 +3016,11 @@ private:
             if (!stored)
             {
                 return stored.status();
+            }
+            const auto& a = request.arguments;
+            if (const auto size = request.linux && Timeout::receive(a[2]) ? Timeout::size(a[1], a[2]) : 0)
+            {
+                return get_timeout(access, request, size, stored.value().receive_timeout_us, semantic);
             }
             const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
             if (name.level == OptionLevel::known && name.option == SocketOption::bind_device)
@@ -3081,7 +3142,7 @@ private:
     // (__sys_setsockopt). SOL_SOCKET is sk_setsockopt: SO_BINDTODEVICE copies
     // at most IFNAMSIZ - 1 name bytes ("" or a zero length unbinds, another
     // name than the interface's is ENODEV, rebinding without euid 0 is
-    // EPERM); every other option needs an int (EINVAL, then EFAULT) and then
+    // EPERM). SO_RCVTIMEO takes a timeval. Other options need an int, then
     // SO_BROADCAST, SO_REUSEADDR and SO_KEEPALIVE are stored, SO_SNDBUF and
     // SO_RCVBUF accepted for the fixed queue, and the rest ENOPROTOOPT.
     // SOL_UDP reads the int too (udp_lib_setsockopt) and names nothing;
@@ -3115,6 +3176,21 @@ private:
                 return Status::fault();
             }
             const u32 level = static_cast<u32>(request.arguments[1]);
+            const auto option = static_cast<u32>(request.arguments[2]);
+            if (const auto size = request.linux && Timeout::receive(option) ? Timeout::size(level, option) : 0)
+            {
+                auto micros = read_timeout(access, request, size, semantic);
+                if (!micros)
+                {
+                    return micros.status();
+                }
+                options.value().receive_timeout_us = micros.value();
+                if (auto status = kernel.native_udp().set_options(udp, options.value()); !status)
+                {
+                    return status;
+                }
+                return usize{0};
+            }
             const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
             const bool socket_level = level == (request.linux ? lu::tcp_sol_socket[profile] : OK_SOL_SOCKET);
             if (!socket_level && level != (request.linux ? lu::tcp_sol_udp : OK_IPPROTO_UDP))
@@ -3310,6 +3386,367 @@ private:
         return net::tcp::Endpoint{endpoint.value().address, endpoint.value().port};
     }
 
+    using Message = lu::UnixMessageCodec<lu::configured_native_profile()>;
+
+    static Status receive_output(Access& access, const Request& request, u32& semantic)
+    {
+        const auto& a = request.arguments;
+        std::array<std::byte, 8> zero{};
+        const auto four = std::span{zero}.first(4);
+        if (request.operation == Call::recvmsg)
+        {
+            if (auto status = access.write(a[1] + Message::name_length_offset, four); !status)
+            {
+                return status;
+            }
+            if (auto status =
+                    access.write(a[1] + Message::control_length_offset, std::span{zero}.first(Message::word_bytes));
+                !status)
+            {
+                return status;
+            }
+            return access.write(a[1] + Message::flags_offset, four);
+        }
+        if (request.operation == Call::recvfrom && a[4])
+        {
+            // TCP reports no source. Linux checks the length after the data.
+            auto copy = request;
+            copy.arguments[4] = a[5];
+            auto length = socket_option_length(access, copy, semantic);
+            if (!length)
+            {
+                return length.status();
+            }
+            return access.write(a[5], four);
+        }
+        return {};
+    }
+
+    Result<lu::Return> transfer(Kernel& kernel, Access& access, TcpOriginalDescription& original, TcpTransfer& io)
+    {
+        const auto& request = io.request;
+        if (io.accepting())
+        {
+            return execute(kernel, access.pid(), access, original, request);
+        }
+        auto& service = kernel.native_tcp();
+        const auto handle = original.handle();
+        auto stream = service.snapshot(handle);
+        if (!stream)
+        {
+            return translated(access, stream.status());
+        }
+        if (!stream.value().endpoint || stream.value().endpoint->kind != net::tcp::HandleKind::connection)
+        {
+            return lu::Return{
+                0,
+                io.send ? tcp_error(request, lu::tcp_errno_epipe, 32) : tcp_error(request, lu::tcp_errno_enotconn, 107)
+            };
+        }
+        const auto endpoint = *stream.value().endpoint;
+        auto pump = [&]() -> Status
+        {
+            auto iss = [&](net::tcp::Endpoint local, net::tcp::Endpoint peer)
+            { return kernel.native_tcp_iss(local, peer); };
+            return service.endpoints().loopback(service.now(), iss);
+        };
+        if (auto status = pump(); !status)
+        {
+            return translated(access, status);
+        }
+        u32 semantic{};
+        auto move = [&]() -> Result<usize>
+        {
+            while (io.index < io.count)
+            {
+                const auto vector = io.vectors[io.index];
+                if (io.offset == vector.length)
+                {
+                    ++io.index;
+                    io.offset = 0;
+                    continue;
+                }
+                const auto protocol = service.endpoints().state(endpoint);
+                if (!protocol)
+                {
+                    return protocol.status();
+                }
+                if (protocol.value().terminal)
+                {
+                    return Status::io_error("TCP endpoint retired");
+                }
+                const auto& t = protocol.value().transport;
+                const usize skipped = io.peek ? io.done : 0;
+                if (t.error_pending && (io.send || t.receive_buffered <= skipped))
+                {
+                    if (io.done)
+                    {
+                        break;
+                    }
+                    auto failure = service.take_error(handle);
+                    if (!failure)
+                    {
+                        return failure.status();
+                    }
+                    semantic = tcp_failure_errno(request, failure.value());
+                    return Status::fault();
+                }
+                using State = net::tcp::State;
+                if (t.state == State::syn_sent || t.state == State::syn_received)
+                {
+                    return Status::would_block("TCP handshake pending");
+                }
+                const auto remaining = vector.length - io.offset;
+                const auto size = remaining < payload_.size() ? remaining : payload_.size();
+                const auto address = vector.base + io.offset;
+                if (address < vector.base)
+                {
+                    return Status::fault("TCP payload wraps");
+                }
+                usize moved{};
+                if (io.send)
+                {
+                    if (t.write_shutdown || (t.state != State::established && t.state != State::close_wait))
+                    {
+                        semantic = tcp_error(request, lu::tcp_errno_epipe, 32);
+                        return Status::fault();
+                    }
+                    const auto room = net::NativeTcpStreamService::Table::send_bytes - t.send_buffered;
+                    if (!room)
+                    {
+                        return Status::would_block("TCP send buffer full");
+                    }
+                    auto bytes = std::span{payload_}.first(size < room ? size : room);
+                    if (auto status = access.read(address, bytes); !status)
+                    {
+                        return status;
+                    }
+                    const auto queued = service.write(handle, bytes);
+                    if (!queued)
+                    {
+                        return queued.status();
+                    }
+                    moved = queued.value();
+                }
+                else
+                {
+                    if (t.receive_buffered <= skipped)
+                    {
+                        if (t.eof || t.state == State::closed || t.state == State::time_wait
+                            || (io.done && !io.wait_all)
+                            || skipped == net::NativeTcpStreamService::Table::receive_bytes)
+                        {
+                            break;
+                        }
+                        return Status::would_block("TCP receive needs more bytes");
+                    }
+                    auto bytes = std::span{payload_}.first(size);
+                    auto preview = service.peek(handle, bytes, skipped);
+                    if (!preview)
+                    {
+                        return preview.status();
+                    }
+                    moved = preview.value();
+                    if (auto status = access.write(address, bytes.first(moved)); !status)
+                    {
+                        return status;
+                    }
+                    if (!io.peek)
+                    {
+                        auto consumed = service.read(handle, bytes.first(moved));
+                        if (!consumed || consumed.value() != moved)
+                        {
+                            return Status::fault("TCP receive changed during copy");
+                        }
+                    }
+                }
+                if (!moved)
+                {
+                    break;
+                }
+                io.offset += moved;
+                io.done += moved;
+                if (protocol.value().local.address.loopback() && !io.peek)
+                {
+                    if (auto status = pump(); !status)
+                    {
+                        return status;
+                    }
+                }
+            }
+            return io.done;
+        };
+        auto result = move();
+        if (!access.live())
+        {
+            return Status::denied("TCP transfer lost its captured image");
+        }
+        if (!io.send && (result || io.done))
+        {
+            if (auto status = receive_output(access, request, semantic); !status)
+            {
+                return lu::Return{0, semantic ? semantic : mapped_error(access, status)};
+            }
+        }
+        if (!result && result.status().code() == StatusCode::would_block)
+        {
+            return translated(access, result);
+        }
+        if (io.done)
+        {
+            return lu::Return{io.done, 0};
+        }
+        return semantic ? Result<lu::Return>{lu::Return{0, semantic}} : translated(access, result);
+    }
+
+    static Status signal_pipe(Kernel& kernel, Access& access, const TcpTransfer& io, lu::Return result)
+    {
+        if (io.send && io.request.linux && !io.no_signal && result.error == lu::tcp_errno_epipe[profile])
+        {
+            auto* process = kernel.scheduler().find(access.pid());
+            if (!process || !access.live())
+            {
+                return Status::denied("TCP SIGPIPE lost its owner");
+            }
+            queue_pipe_sigpipe(kernel, *process, access.tid());
+            if (!runtime_failure)
+            {
+                return runtime_failure;
+            }
+        }
+        return {};
+    }
+
+    Status start_transfer(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        Access& access,
+        TcpOriginalDescription& original,
+        const Request& request
+    )
+    {
+        auto& io = transfer_;
+        io = {};
+        io.request = request;
+        if (auto status = import_tcp_transfer<lu::configured_native_profile()>(access, io); !status)
+        {
+            return publish(kernel, access, {0, mapped_error(access, status)});
+        }
+        auto result = transfer(kernel, access, original, io);
+        if (!result)
+        {
+            return result.status();
+        }
+        if (auto status = signal_pipe(kernel, access, io, result.value()); !status)
+        {
+            return status;
+        }
+        if (result.value().error == error(request, lu::UdpErrno::e_again, 11))
+        {
+            auto stream = kernel.native_tcp().snapshot(original.handle());
+            if (!stream || !stream.value().endpoint || !access.live())
+            {
+                return Status::denied("TCP transfer lost its stream");
+            }
+            const auto& options = stream.value().options;
+            const auto timeout = io.send ? options.send_timeout_us : options.receive_timeout_us;
+            if (request.linux && !io.dont_wait && !(original.flags() & net::TcpStreamOperations::nonblock)
+                && timeout != Timeout::immediate)
+            {
+                syscall_origins.defer_tcp(thread);
+                access.reset();
+                return begin_tcp_wait(
+                    kernel,
+                    process,
+                    thread,
+                    static_cast<i32>(request.arguments[0]),
+                    *stream.value().endpoint,
+                    timeout,
+                    &io
+                );
+            }
+            if (io.done)
+            {
+                return publish(kernel, access, {io.done, 0});
+            }
+        }
+        return publish(kernel, access, result.value());
+    }
+
+public:
+    // Called with the network gate held. No child reservation survives a retry.
+    std::optional<i64> resume_transfer(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        memory::ObjectHandle object,
+        PollWait& wait
+    )
+    {
+        auto& io = wait.transfer;
+        if (busy_ || !syscall_origins.resume_tcp(process, thread, {object, wait.ticket, wait.tcp_endpoint}))
+        {
+            return -5;
+        }
+        auto admitted = Access::acquire(syscall_origins, process, thread);
+        if (!admitted || admitted.value().operation() != io.request.operation)
+        {
+            return -5;
+        }
+        auto& access = admitted.value();
+        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), runtime_failure.net_sink()};
+        const auto fd = wait.fds[0].fd;
+        const auto selected = original.acquire(process, fd);
+        if (!selected || selected.value() != TcpDescriptionKind::retained_tcp || !access.bind_original(original, fd))
+        {
+            return -9;
+        }
+        const auto stream = kernel.native_tcp().snapshot(original.handle());
+        if (!stream || stream.value().endpoint != wait.tcp_endpoint)
+        {
+            return -static_cast<i64>(tcp_error(io.request, lu::tcp_errno_econnaborted, 103));
+        }
+        busy_ = true;
+        auto result = transfer(kernel, access, original, io);
+        busy_ = false;
+        const bool valid = result && signal_pipe(kernel, access, io, result.value());
+        const bool retry = valid && result.value().error == *Constants::errno_number(lu::UdpErrno::e_again);
+        if (retry)
+        {
+            syscall_origins.defer_tcp(thread);
+        }
+        else if (valid)
+        {
+            // Keep the copied accept transaction and its original pin until publication.
+            if (auto status = publish(kernel, access, result.value()); !status)
+            {
+                runtime_failure = status;
+            }
+        }
+        access.reset();
+        if (prepared_accept_)
+        {
+            const auto retired = prepared_accept_->retire();
+            prepared_accept_.reset();
+            if (!retired)
+            {
+                runtime_failure = retired;
+                return -5;
+            }
+        }
+        if (!original.release() || !valid)
+        {
+            return -5;
+        }
+        if (retry)
+        {
+            return std::nullopt;
+        }
+        return result.value().error ? -static_cast<i64>(result.value().error) : static_cast<i64>(result.value().value);
+    }
+
+private:
     Result<lu::Return> execute(
         Kernel& kernel,
         u64 pid,
@@ -3654,34 +4091,13 @@ private:
                 const auto& current = stream.value();
                 if (const auto size = request.linux ? Timeout::size(a[1], a[2]) : 0)
                 {
-                    auto length = socket_option_length(access, request, semantic_error);
-                    if (!length)
-                    {
-                        return length.status();
-                    }
-                    std::array<std::byte, 16> bytes{};
-                    Timeout::encode(std::span{bytes}.first(size), current.options.send_timeout_us);
-                    const auto copied =
-                        static_cast<usize>(length.value()) < size ? static_cast<usize>(length.value()) : size;
-                    if (copied)
-                    {
-                        if (auto status = access.write(a[3], std::span{bytes}.first(copied)); !status)
-                        {
-                            return status;
-                        }
-                    }
-                    std::array<u8, 4> raw{};
-                    if (auto status =
-                            lu::UdpWire<lu::configured_native_profile()>::encode_socklen(raw, static_cast<u32>(copied));
-                        !status)
-                    {
-                        return status;
-                    }
-                    if (auto status = access.write(a[4], std::as_bytes(std::span{raw})); !status)
-                    {
-                        return status;
-                    }
-                    return usize{0};
+                    return get_timeout(
+                        access,
+                        request,
+                        size,
+                        Timeout::receive(a[2]) ? current.options.receive_timeout_us : current.options.send_timeout_us,
+                        semantic_error
+                    );
                 }
                 return get_option(
                     access,
@@ -3747,24 +4163,13 @@ private:
                 const u32 level = static_cast<u32>(a[1]);
                 if (const auto size = request.linux ? Timeout::size(level, a[2]) : 0)
                 {
-                    if (static_cast<i32>(a[4]) < static_cast<i32>(size))
-                    {
-                        return Status::invalid_argument("TCP timeout length");
-                    }
-                    std::array<std::byte, 16> bytes{};
-                    auto view = std::span{bytes}.first(size);
-                    if (auto status = access.read(a[3], view); !status)
-                    {
-                        return status;
-                    }
-                    auto micros = Timeout::decode(view);
+                    auto micros = read_timeout(access, request, size, semantic_error);
                     if (!micros)
                     {
-                        semantic_error = 33; // EDOM
                         return micros.status();
                     }
                     auto options = stream.value().options;
-                    options.send_timeout_us = micros.value();
+                    (Timeout::receive(a[2]) ? options.receive_timeout_us : options.send_timeout_us) = micros.value();
                     if (auto status = service.set_options(handle, options); !status)
                     {
                         return status;
@@ -3831,55 +4236,18 @@ private:
                 }
                 return usize{0};
             }
-            // Defer unsupported operations before touching connection-only state;
-            // a listener is a valid stream but not a connection handle.
-            const bool sendto = request.operation == Call::sendto, recvfrom = request.operation == Call::recvfrom;
-            if (request.operation != Call::shutdown && request.operation != Call::read
-                && request.operation != Call::write && !sendto && !recvfrom)
+            if (request.operation != Call::shutdown)
             {
-                return Status::unsupported("TCP operation requires the next checked continuation slice");
-            }
-            // sendto/recvfrom are write/read with flags (tcp_sendmsg, tcp_recvmsg).
-            // MSG_DONTWAIT is already the immediate behaviour; MSG_NOSIGNAL
-            // suppresses SIGPIPE and MSG_PEEK leaves the bytes queued.
-            const u32 flags = sendto || recvfrom ? static_cast<u32>(a[3]) : 0;
-            const u32 dontwait = request.linux ? *Constants::message(lu::UdpMessage::dontwait) : OK_MSG_DONTWAIT;
-            const u32 peek = request.linux ? *Constants::message(lu::UdpMessage::peek) : OK_MSG_PEEK;
-            const u32 nosignal = request.linux ? *Constants::message(lu::UdpMessage::nosignal) : OK_MSG_NOSIGNAL;
-            if ((sendto && (flags & ~(dontwait | nosignal))) || (recvfrom && (flags & ~(dontwait | peek))))
-            {
-                return Status::unsupported("TCP message flag is outside DONTWAIT, NOSIGNAL and PEEK");
-            }
-            // __sys_sendto copies a destination before sending; TCP then ignores it.
-            if (sendto && a[4])
-            {
-                const i32 length = static_cast<i32>(static_cast<u32>(a[5]));
-                if (length < 0 || length > 128)
-                {
-                    semantic_error = error(request, lu::UdpErrno::e_inval, 22);
-                    return Status::fault();
-                }
-                std::array<std::byte, 128> ignored{};
-                if (length)
-                {
-                    if (auto status = access.read(a[4], std::span{ignored}.first(static_cast<usize>(length))); !status)
-                    {
-                        return status;
-                    }
-                }
+                return Status::unsupported("unknown TCP operation");
             }
             auto stream = service.snapshot(handle);
             if (!stream)
             {
                 return stream.status();
             }
-            // Without a connection a send is EPIPE (sk_stream_wait_connect, for
-            // a listener too) and a read or shutdown is ENOTCONN.
             if (!stream.value().endpoint || stream.value().endpoint->kind != net::tcp::HandleKind::connection)
             {
-                semantic_error = request.operation == Call::write || sendto
-                                     ? tcp_error(request, lu::tcp_errno_epipe, 32)
-                                     : tcp_error(request, lu::tcp_errno_enotconn, 107);
+                semantic_error = tcp_error(request, lu::tcp_errno_enotconn, 107);
                 return Status::fault();
             }
             auto protocol = service.endpoints().state(*stream.value().endpoint);
@@ -3900,137 +4268,33 @@ private:
                 semantic_error = tcp_failure_errno(request, taken.value());
                 return Status::fault();
             }
-            if (request.operation == Call::shutdown)
+            const u32 how = static_cast<u32>(a[1]);
+            if (how > 2)
             {
-                const u32 how = static_cast<u32>(a[1]);
-                if (how > 2)
-                {
-                    return Status::invalid_argument("invalid TCP shutdown direction");
-                }
-                if (how != OK_SHUT_WR)
-                {
-                    if (auto status = service.endpoints().shutdown(*stream.value().endpoint, true); !status)
-                    {
-                        return status;
-                    }
-                }
-                if (how && !state.write_shutdown)
-                {
-                    if (auto status = service.shutdown_write(handle); !status)
-                    {
-                        return status;
-                    }
-                }
-                if (protocol.value().local.address.loopback())
-                {
-                    if (auto status = local_pass(); !status)
-                    {
-                        return status;
-                    }
-                }
-                return usize{0};
+                return Status::invalid_argument("invalid TCP shutdown direction");
             }
-            const u64 ssize_max =
-                request.linux ? (lu::Codec<lu::configured_native_profile()>::word_mask >> 1) : (~uptr{0} >> 1);
-            if (a[2] > ssize_max)
+            if (how != OK_SHUT_WR)
             {
-                return Status::invalid_argument("TCP I/O count exceeds target ssize range");
-            }
-            if (!a[2])
-            {
-                return usize{0};
-            }
-            const usize size = a[2] < payload_.size() ? static_cast<usize>(a[2]) : payload_.size();
-            if (state.state == net::tcp::State::syn_sent || state.state == net::tcp::State::syn_received)
-            {
-                return Status::would_block("TCP handshake is not complete");
-            }
-            if (request.operation == Call::read || recvfrom)
-            {
-                auto received = [&]() -> Result<usize>
-                {
-                    // A failed connection whose error was reported reads EOF (tcp_recvmsg, SOCK_DONE).
-                    if (state.failure != net::tcp::Failure::none)
-                    {
-                        return usize{0};
-                    }
-                    auto preview = service.peek(handle, std::span{payload_}.first(size));
-                    if (!preview)
-                    {
-                        return preview.status();
-                    }
-                    if (preview.value())
-                    {
-                        if (auto status = access.write(a[1], {payload_.data(), preview.value()}); !status)
-                        {
-                            return status;
-                        }
-                    }
-                    if (flags & peek)
-                    {
-                        return preview;
-                    }
-                    auto consumed = service.read(handle, std::span{payload_}.first(preview.value()));
-                    if (!consumed || consumed.value() != preview.value())
-                    {
-                        return Status::fault("TCP bytes changed after checked output");
-                    }
-                    return consumed;
-                }();
-                if (!received || !recvfrom || !a[4])
-                {
-                    return received;
-                }
-                // TCP names no source (msg_namelen 0): __sys_recvfrom writes a
-                // zero length after the data, so a bad length fails after it.
-                // socket_option_length reads the length word named by argument 4.
-                auto length = socket_option_length(
-                    access,
-                    Request{request.operation, request.linux, {a[0], a[1], a[2], a[3], a[5], a[5]}},
-                    semantic_error
-                );
-                if (!length)
-                {
-                    return length.status();
-                }
-                std::array<u8, 4> raw{};
-                if (request.linux)
-                {
-                    if (auto status = lu::UdpWire<lu::configured_native_profile()>::encode_socklen(raw, 0); !status)
-                    {
-                        return status;
-                    }
-                }
-                std::array<std::byte, 4> zero{};
-                for (usize i = 0; i < raw.size(); ++i)
-                {
-                    zero[i] = std::byte{raw[i]};
-                }
-                if (auto status = access.write(a[5], zero); !status)
+                if (auto status = service.endpoints().shutdown(*stream.value().endpoint, true); !status)
                 {
                     return status;
                 }
-                return received;
             }
-            if (state.write_shutdown
-                || (state.state != net::tcp::State::established && state.state != net::tcp::State::close_wait))
+            if (how && !state.write_shutdown)
             {
-                semantic_error = tcp_error(request, lu::tcp_errno_epipe, 32);
-                return Status::fault();
+                if (auto status = service.shutdown_write(handle); !status)
+                {
+                    return status;
+                }
             }
-            if (auto status = access.read(a[1], std::span{payload_}.first(size)); !status)
-            {
-                return status;
-            }
-            auto sent = service.write(handle, {payload_.data(), size});
-            if (sent && protocol.value().local.address.loopback())
+            if (protocol.value().local.address.loopback())
             {
                 if (auto status = local_pass(); !status)
                 {
                     return status;
                 }
             }
-            return sent;
+            return usize{0};
         }();
         if (!access.live())
         {
@@ -4062,7 +4326,8 @@ private:
     }
 
     std::optional<net::PreparedTcpAccept> prepared_accept_{};
-    std::array<std::byte, 1024> payload_{};
+    TcpTransfer transfer_{};
+    std::array<std::byte, 4096> payload_{};
     bool busy_{};
 };
 

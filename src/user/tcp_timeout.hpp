@@ -12,6 +12,16 @@ struct TcpTimeout
     static constexpr u32 legacy = Target == Profile::mips || Target == Profile::mips64 ? 0x1005
                                   : Target == Profile::ppc                             ? 19
                                                                                        : 21;
+    static constexpr u32 receive_legacy = Target == Profile::mips || Target == Profile::mips64 ? 0x1006
+                                          : Target == Profile::ppc                             ? 18
+                                                                                               : 20;
+    static constexpr u32 receive_time64 = 66;
+
+    static constexpr bool receive(u32 option)
+    {
+        return option == receive_legacy || option == receive_time64;
+    }
+
     static constexpr u32 time64 = 67;
     static constexpr u64 immediate = ~u64{0};
 
@@ -21,7 +31,9 @@ struct TcpTimeout
         {
             return 0;
         }
-        return option == time64 ? 16 : option == legacy ? 2 * Codec::profile.word_bytes : 0;
+        return option == time64 || option == receive_time64   ? 16
+               : option == legacy || option == receive_legacy ? 2 * Codec::profile.word_bytes
+                                                              : 0;
     }
 
     static Result<u64> decode(std::span<const std::byte> bytes)

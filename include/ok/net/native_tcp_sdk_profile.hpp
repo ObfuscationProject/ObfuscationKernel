@@ -24,9 +24,9 @@ inline constexpr usize native_tcp_stream_capacity = 192;
 inline constexpr usize native_tcp_connection_capacity = 160;
 inline constexpr usize native_tcp_listener_capacity = 32;
 inline constexpr usize native_tcp_backlog_capacity = 64;
-inline constexpr usize native_tcp_send_capacity = 1024;
-inline constexpr usize native_tcp_receive_capacity = 1024;
-inline constexpr usize native_tcp_segment_capacity = 536;
+inline constexpr usize native_tcp_send_capacity = 16384;
+inline constexpr usize native_tcp_receive_capacity = 16384;
+inline constexpr usize native_tcp_segment_capacity = 1460;
 inline constexpr usize native_tcp_poll_budget = 8;
 
 static_assert(kernel_module_abi_version == native_tcp_module_abi);
@@ -40,7 +40,7 @@ static_assert(std::is_same_v<
                   native_tcp_send_capacity,
                   native_tcp_receive_capacity,
                   native_tcp_segment_capacity,
-                  8>>);
+                  0>>);
 static_assert(NativeTcpEthernetExecutor::budget == native_tcp_poll_budget);
 static_assert(!std::is_copy_constructible_v<NativeTcpStreamService>);
 static_assert(!std::is_move_constructible_v<NativeTcpStreamService>);

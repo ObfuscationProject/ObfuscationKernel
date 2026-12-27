@@ -37,7 +37,7 @@ enum class TcpSocketState : u8
 struct TcpSocketOptions
 {
     bool reuse_address{}, keep_alive{}, no_delay{};
-    u64 send_timeout_us{};
+    u64 send_timeout_us{}, receive_timeout_us{};
     friend constexpr bool operator==(const TcpSocketOptions&, const TcpSocketOptions&) = default;
 };
 
@@ -67,7 +67,7 @@ struct TcpWaitObserver
 class NativeTcpStreamService final
 {
 public:
-    using Table = tcp::EndpointTable<160, 32, 64, 1024, 1024, 536, 8>;
+    using Table = tcp::EndpointTable<160, 32, 64, 16384, 16384, 1460, 0>;
     static constexpr usize stream_capacity = 192, user_streams = 128;
 
     explicit NativeTcpStreamService(
@@ -543,14 +543,14 @@ public:
         return table_.take_error(endpoint.value(), soft);
     }
 
-    [[nodiscard]] Result<usize> peek(TcpStreamHandle handle, std::span<std::byte> bytes) const
+    [[nodiscard]] Result<usize> peek(TcpStreamHandle handle, std::span<std::byte> bytes, usize offset = 0) const
     {
         if (aliases({bytes.data(), bytes.size()}))
         {
             return Status::invalid_argument("TCP stream peek aliases its owner");
         }
         auto endpoint = endpoint_handle(handle);
-        return endpoint ? table_.peek(endpoint.value(), bytes) : Result<usize>{endpoint.status()};
+        return endpoint ? table_.peek(endpoint.value(), bytes, offset) : Result<usize>{endpoint.status()};
     }
 
     Result<usize> read(TcpStreamHandle handle, std::span<std::byte> bytes)

@@ -11,7 +11,9 @@ socketcall, TCP sendto/recvfrom, connect without bind. Follow-up
 `net-socket-options`: Linux connect states and socket options. Follow-up
 `net-config`: run-time interface configuration and the DHCP transport.
 The network gaps follow-up adds IPv4 loopback, blocking connect, socket
-limits and signal interruption of epoll waits.
+limits and signal interruption of epoll waits. Linux stream calls and accept
+now wait through the same captured continuation as connect. UDP recvfrom
+also honours the receive timeout.
 
 ## Design
 
@@ -194,7 +196,7 @@ limits and signal interruption of epoll waits.
   - At capture, one copied head of the array decides the owner:
     - socket, for `SOCK_STREAM`;
     - the descriptor calls, for a TCP descriptor;
-    - getsockopt, for a TCP or a UDP descriptor.
+    - getsockopt and setsockopt, for a TCP or a UDP descriptor.
 
     Everything else stays with the UDP and UNIX paths. The runtime reads the
     descriptor and every argument from the array.
@@ -202,9 +204,12 @@ limits and signal interruption of epoll waits.
     ENOSYS. This matters for libcs that call socketcall directly.
 - sendto and recvfrom on a TCP stream run as write and read with flags. They
   used to be refused with EOPNOTSUPP, which broke musl send() and recv().
-  - Flags: `MSG_DONTWAIT` is the immediate behaviour, `MSG_NOSIGNAL`
-    suppresses SIGPIPE and `MSG_PEEK` leaves the bytes queued. Other flags
-    are EOPNOTSUPP.
+  - `MSG_DONTWAIT` skips the wait, `MSG_NOSIGNAL` suppresses SIGPIPE on
+    EPIPE, `MSG_PEEK` leaves bytes queued and `MSG_WAITALL` waits for the
+    full receive length. A peek stops at a full receive buffer.
+  - sendmsg and recvmsg use the same stream path, including socketcall
+    selectors 16 and 17. The runtime copies the target msghdr and iovecs
+    before waiting. recvmsg reports no address or ancillary data.
   - sendto copies and validates a destination, then ignores it.
   - recvfrom names no source. It writes a zero source length after the data,
     as `__sys_recvfrom` does.
@@ -230,14 +235,39 @@ limits and signal interruption of epoll waits.
 - The global limits are 192 streams, 160 protocol connections, 32 listeners
   and 64 children per listener. The creating effective UID owns the stream
   and the listener owns its children through acceptance. Each UID can hold
-  128 streams, 128 connections and 16 listeners. The first eight protocol
-  buffers are inline. Further connections charge the kernel allocator on
-  demand and return storage at reclamation. The 64 descriptors per process
-  include the listener, standard descriptors and other files.
+  128 streams, 128 connections and 16 listeners. Every connection charges
+  the kernel allocator on demand for its control block and two 16 KiB
+  buffers. The charge rounds up to whole pages and lasts through closing
+  until reclamation. TCP advertises MSS 1460 for IPv4 and 1440 for IPv6.
+  The 64 descriptors per process include the listener, standard
+  descriptors and other files.
 - The TCP table, service and wait layouts, UDP readiness, restart family
   and TCP SDK capacity markers change exported C++ headers. The module ABI
   number stays at 100 in this worktree pending the paired SDK update at
   merge. Rebuild consumers against the matching SDK.
+
+## Blocking Linux socket calls
+
+- read, readv, recvfrom and recvmsg wait for data or EOF. write, writev,
+  sendto and sendmsg queue the whole request, waiting for space as needed.
+  Nonblocking calls return available progress or EAGAIN. A reset preserves
+  in-order receive bytes before ECONNRESET. Reading the pending error
+  through a socket call or SO_ERROR consumes it.
+- accept and accept4 wait on the listener. A wake is a chance to retry the
+  checked accept transaction. Only one caller can take a child. A losing
+  caller waits again without reserving a descriptor or child.
+- The connect continuation also owns these waits. The bounded poll object
+  stores copied vectors and progress in the space used for epoll reports.
+  Each retry checks the captured image, ticket, descriptor installation
+  and endpoint. Each payload copy uses the current address space. A closed
+  or replaced descriptor ends a parked call with EBADF or its partial count.
+  Another descriptor for the same open file remains usable.
+- TCP sends use the send timeout. TCP receives, accept and UDP recvfrom
+  use the receive timeout. One deadline covers retries. Expiry gives EAGAIN
+  and a caught handler gives EINTR, with SA_RESTART available only without
+  a timeout. After progress a signal, expiry or stream error returns the
+  byte count. UDP keeps its existing captured receive owner and checks
+  for a datagram on the original socket before expiry or EBADF.
 
 ## Connect states and socket options
 
@@ -270,8 +300,9 @@ limits and signal interruption of epoll waits.
   | --- | --- | --- |
   | `SO_TYPE`, `SO_ERROR` | as before | as before |
   | `SO_REUSEADDR`, `SO_KEEPALIVE` | stored flag | 0 |
-  | `SO_SNDBUF`, `SO_RCVBUF` | 1024, 1024 (fixed buffers) | 1472, 2944 |
-  | `SO_SNDTIMEO` | Linux connect timeout, legacy or time64 timeval | - |
+  | `SO_SNDBUF`, `SO_RCVBUF` | 16384, 16384 (fixed buffers) | 1472, 2944 |
+  | `SO_SNDTIMEO` | Linux connect and send timeout | - |
+  | `SO_RCVTIMEO` | Linux receive and accept timeout | Linux receive timeout |
   | `SO_ACCEPTCONN` | 1 on a listener | 0 |
   | `SO_PROTOCOL`, `SO_DOMAIN` | 6, the family | 17, the family |
   | `TCP_NODELAY` | stored flag | - |
@@ -281,7 +312,7 @@ limits and signal interruption of epoll waits.
     ENOPROTOOPT. Any other level is EOPNOTSUPP on IPv4 (`do_ip_getsockopt`)
     and ENOPROTOOPT on IPv6 (`ipv6_getsockopt`). Before, everything except
     `SO_ERROR` and `SO_TYPE` was EOPNOTSUPP.
-  - Linux setsockopt accepts a timeval for `SO_SNDTIMEO`. Zero disables the
+  - Linux setsockopt accepts legacy and time64 timevals. Zero disables the
     deadline and out-of-range microseconds give EDOM. The native ABI has
     no setsockopt. For integer values Linux setsockopt sets
     `SO_REUSEADDR`, `SO_KEEPALIVE` and `TCP_NODELAY` on a TCP stream and
@@ -413,15 +444,15 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
 
 - An ICMP error is not checked against the packet's original destination
   beyond the quoted endpoints. There is no `IP_RECVERR` error queue.
-- Socket options: no IP-level options, no `SO_LINGER` or receive timeouts.
+- Socket options: no IP-level options, no `SO_LINGER`.
   `SO_KEEPALIVE` sends no probes and `SO_REUSEADDR` does not relax bind or
   share a UDP port. Native UDP has no `SO_BROADCAST`. Shutdown of a listener
   is ENOTCONN where Linux returns 0.
 - Interface configuration: one IPv4 address per interface (no secondary
   addresses or alias labels), no route listing, no MTU or hardware address
   changes, no rtnetlink; taking the interface down keeps IPv6 state.
-- TCP read and write still return EAGAIN when they would sleep. An empty
-  blocking accept returns EOPNOTSUPP. The mmsg calls and socketcall
+- TCP vector I/O accepts up to 64 entries. TCP sendmsg with ancillary
+  data is unsupported. The mmsg calls and socketcall
   recvmmsg/sendmmsg (19, 20) are not served.
 - The OS's default image keeps the static link (gateway as a permanent
   neighbour); only its `net_probe` and net-services images use the routed
@@ -501,12 +532,19 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
     socketcall against the scripted peer. It passes on i386, mips and ppc.
 - The hosted `tcp_immediate_runtime_tests` model covers no-link local TCP
   and UDP in one and two process records, refusal, shutdown, crossed closes,
-  parked listener and data waits, 48 accepts in one process, slab
-  exhaustion and reclamation, UID limits and blocking
-  connect success and timeout. `native_poll_signal_tests` models caught
-  signals during connect and epoll waits. `net_service_gate_tests` exercises
-  four loopback pairs with eight host threads and lock-order checks. These
-  checks run no guests.
+  parked listener and data waits, 48 accepts in one process, slab exhaustion
+  and reclamation, UID limits and blocking connect success and timeout.
+  It also checks the eight Linux stream calls across wakes, receive and
+  send deadlines, peeking, reset ordering,
+  accept, descriptor reuse and UDP receive expiry. `native_poll_signal_tests`
+  models competing acceptors, thread retirement, cleanup at exec, caught
+  signals, restart, partial progress, SIGPIPE and its suppression.
+  `tcp_socketcall_tests` imports message layouts for ten profiles.
+  `linux_udp_receive_ownership_tests` and
+  `linux_udp_restart_runtime_tests` check close and timed interruption.
+  `net_service_gate_tests` exercises four loopback pairs with eight host
+  threads and lock-order checks. Guest checks for the new waits and buffer
+  sizes remain outstanding.
 - Connect states and options:
   - `tcp_streams_tests` covers the stream states, disconnect with an
     explicit and an automatic binding, a second attempt from the same

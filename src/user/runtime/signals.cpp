@@ -2710,11 +2710,13 @@ bool private_poll_signal_complete(
     }
     // Poll writes only revents on EINTR; select leaves the supplied sets intact.
     // Neither family restarts for a caught handler, even with SA_RESTART.
-    const bool connect = wait.connect.generation != 0;
-    const bool restart = connect && !wait.timeout.armed() && (selected.action.flags & 0x10000000)
-                         && publish_connect_restart(process, thread, {selected.object, ticket, wait.connect});
-    const i64 result =
-        !connect && !select_sets && !wait.epoll && !poll_output(process.resources().native_space, wait) ? -14 : -4;
+    const bool tcp = wait.tcp_endpoint.generation != 0;
+    const bool restart = tcp && !wait.transfer.done && !wait.timeout.armed() && (selected.action.flags & 0x10000000)
+                         && publish_tcp_restart(process, thread, {selected.object, ticket, wait.tcp_endpoint});
+    const i64 result = tcp && wait.transfer.done ? static_cast<i64>(wait.transfer.done)
+                       : !tcp && !select_sets && !wait.epoll && !poll_output(process.resources().native_space, wait)
+                           ? -14
+                           : -4;
     finish_poll_timeout(process.resources().native_space, wait.timeout_output, selected.now);
     const auto published = restart ? Status{} : set_result(process, thread.native_frame, result);
     thread.syscall_pending = false;
@@ -4432,6 +4434,7 @@ struct PrivateLinuxUdpSignal
 {
     memory::ObjectHandle object{};
     SyscallOrigins::LinuxUdpReceiveBinding binding{};
+    u64 deadline{};
     PrivateSignalView::Delivery pending{};
     sched::SignalAction action{};
 };
@@ -4488,6 +4491,7 @@ bool private_linux_udp_signal_owned(
     }
     out.object = object;
     out.binding = *wait.binding;
+    out.deadline = wait.deadline;
     return true;
 }
 
@@ -4513,6 +4517,14 @@ bool private_linux_udp_signal_select(
     if (!private_linux_udp_signal_owned(kernel, process, thread, out))
     {
         return false;
+    }
+    if (out.deadline)
+    {
+        const auto now = arch::monotonic_nanoseconds();
+        if (!now || now.value() >= out.deadline)
+        {
+            return false;
+        }
     }
     const auto ready = kernel.native_udp_executor().readiness(kernel.native_udp(), out.binding.endpoint);
     const auto* description = kernel.scheduler().open_description(out.binding.description);
@@ -4600,7 +4612,7 @@ bool private_linux_udp_signal_complete(
     constexpr u64 sa_restart = 0x10000000;
     // Only a valid exact record with absent opcode qualification can use the
     // compatibility EINTR fallback. Stale authority never selects this branch.
-    const bool restart = (selected.action.flags & sa_restart) && qualified.value();
+    const bool restart = !wait.deadline && (selected.action.flags & sa_restart) && qualified.value();
     // Diagnostic scalars are never publication authority. A failed lookup
     // leaves zeros and cannot alter the original completion decision.
     u64 trace_capture{}, trace_epoch{}, trace_image{}, trace_stack_generation{};

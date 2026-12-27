@@ -1,9 +1,9 @@
 # Network
 
 The kernel network stack is freestanding and bounded. It uses the kernel
-object allocator for TCP connections beyond the first eight. The OS owns
-the NIC driver and passes Ethernet frames across the extension's network
-calls. IPv4 loopback works before any link is configured.
+object allocator for every TCP connection. The OS owns the NIC driver and
+passes Ethernet frames across the extension's network calls. IPv4 loopback
+works before any link is configured.
 
 Layers:
 
@@ -46,11 +46,27 @@ Layers:
 - Linux blocking TCP connect waits on the retained socket. A nonzero
   `SO_SNDTIMEO` limits this wait. Expiry returns `EINPROGRESS` and leaves
   the attempt observable with poll or epoll and `SO_ERROR`. A caught signal
-  interrupts the wait. Only untimed connects can restart with `SA_RESTART`.
+  interrupts the wait.
+- Linux TCP reads, including vector and message receives, wait for bytes,
+  EOF or an error. `MSG_WAITALL` asks for the full length. `MSG_PEEK` leaves
+  bytes queued and a peek stops at the receive window. Writes wait until
+  all bytes are queued. `MSG_NOSIGNAL` suppresses SIGPIPE on EPIPE.
+  `O_NONBLOCK` and `MSG_DONTWAIT` skip the wait. The vector limit is 64.
+- A blocking Linux accept or accept4 waits for a child. Only the winner
+  takes it. Other waiters retry with their original deadlines. The flags
+  passed to accept4 apply to the child.
+- `SO_RCVTIMEO` limits Linux TCP receives, accept and UDP recvfrom.
+  `SO_SNDTIMEO` also limits TCP sends. Zero disables the deadline.
+  With no progress, expiry gives EAGAIN and a caught signal gives EINTR.
+  Only untimed calls can restart with `SA_RESTART`. A signal, timeout or
+  stream error after progress returns the count. A reset leaves queued
+  data readable before the pending error is reported once.
 - TCP has 192 stream slots, 160 connection slots, 32 listeners and up to
   64 queued children per listener. An effective UID can hold 128 streams,
   128 connections and 16 listeners. The process descriptor limit remains
   64 including standard I/O, the listener and any other open files.
+  Each connection takes 16 KiB per direction on demand. TCP advertises
+  a 1460-byte MSS for IPv4 and 1440 for IPv6 on a 1500-byte MTU.
 - `NetworkStack`/`SocketTable` (`net.hpp`) remain the loopback debug stack of
   the rescue shell and task manager.
 - Shutdown (`Kernel::shutdown_preflight_producers`): a configured link, an

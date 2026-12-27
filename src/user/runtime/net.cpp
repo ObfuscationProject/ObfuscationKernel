@@ -1273,16 +1273,35 @@ Status complete_linux_udp_receive(Kernel& kernel, memory::ObjectHandle object, i
     return !published ? published : retired;
 }
 
+bool linux_udp_installed(Kernel& kernel, const LinuxUdpReceiveWait& wait)
+{
+    const auto* process = kernel.scheduler().find(wait.pid);
+    const auto* slot = process ? process->fd_table().entry(wait.operation.fd) : nullptr;
+    return slot && slot->used && slot->description == wait.retained_description
+           && slot->installation == wait.installation;
+}
+
 Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wait)
 {
     const auto ready = kernel.native_udp_executor().readiness(kernel.native_udp(), wait.endpoint);
     const auto* description = kernel.scheduler().open_description(wait.retained_description);
-    if (!ready || !description || (description->flags & posix::o_NONBLOCK)
+    if (!ready || !description || !linux_udp_installed(kernel, wait) || (description->flags & posix::o_NONBLOCK)
         || !ready.value().may_wait(wait.observed_receive, wait.observed_executor))
     {
         if (!kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready, udp_wake_source(ready)))
         {
             return linux_udp_receive_invariant(Status::fault("Linux UDP receive post-arm lost exact ticket"));
+        }
+        return {};
+    }
+    // A retry uses the ordinary ready borrow, so queued data wins at expiry.
+    if (wait.deadline
+        && !kernel.scheduler().arm_wait_deadline(wait.ticket, wait.deadline, sched::DeadlineAction::retry))
+    {
+        const auto* owner = kernel.scheduler().find_thread(wait.pid, wait.tid);
+        if (!owner || owner->wait_registration.pending(wait.ticket))
+        {
+            return Status::fault("Linux UDP receive deadline lost its ticket");
         }
         return {};
     }
@@ -1394,6 +1413,24 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
     {
         return finish(linux_udp_receive_errno<profile>(lu::UdpErrno::e_again));
     }
+    const auto options = kernel.native_udp().options(wait.endpoint);
+    if (!options)
+    {
+        return finish(linux_udp_receive_status<profile>(options.status()));
+    }
+    if (const auto timeout = options.value().receive_timeout_us)
+    {
+        if (timeout == TcpTimeout<profile>::immediate)
+        {
+            return finish(linux_udp_receive_errno<profile>(lu::UdpErrno::e_again));
+        }
+        auto now = arch::monotonic_nanoseconds();
+        if (!now)
+        {
+            return finish(linux_udp_receive_status<profile>(now.status()));
+        }
+        wait.deadline = timeout > (~u64{0} - now.value()) / 1000 ? ~u64{0} : now.value() + timeout * 1000;
+    }
     const auto ready = kernel.native_udp_executor().readiness(kernel.native_udp(), wait.endpoint);
     if (!ready)
     {
@@ -1492,6 +1529,18 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
     {
         return complete_linux_udp_receive(kernel, object, linux_udp_receive_errno<profile>(lu::UdpErrno::e_again));
     }
+    if (!linux_udp_installed(kernel, wait))
+    {
+        return complete_linux_udp_receive(kernel, object, linux_udp_receive_errno<profile>(lu::UdpErrno::e_badf));
+    }
+    if (wait.deadline)
+    {
+        auto now = arch::monotonic_nanoseconds();
+        if (!now || now.value() >= wait.deadline)
+        {
+            return complete_linux_udp_receive(kernel, object, linux_udp_receive_errno<profile>(lu::UdpErrno::e_again));
+        }
+    }
     const auto ready = kernel.native_udp_executor().readiness(kernel.native_udp(), wait.endpoint);
     if (!ready || !ready.value().may_wait(ready.value().receive.sequence, ready.value().executor.readiness_sequence))
     {
@@ -1584,7 +1633,8 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
             // Readiness is the queue's business (notify_udp_receives); a pass
             // still notices a description that became nonblocking or closed.
             const auto* description = kernel.scheduler().open_description(wait.retained_description);
-            if (udp_receive_rescan || !description || (description->flags & posix::o_NONBLOCK))
+            if (udp_receive_rescan || !description || !linux_udp_installed(kernel, wait)
+                || (description->flags & posix::o_NONBLOCK))
             {
                 if (auto status = linux_udp_receive_post_arm(kernel, wait); !status)
                 {

@@ -454,12 +454,12 @@ public:
         [[nodiscard]] constexpr bool operator==(const FutexBinding&) const = default;
     };
 
-    struct ConnectBinding
+    struct TcpBinding
     {
         memory::ObjectHandle object{};
         sched::WaitTicket ticket{};
         net::tcp::Handle endpoint{};
-        bool operator==(const ConnectBinding&) const = default;
+        bool operator==(const TcpBinding&) const = default;
     };
 
     struct ChildBinding
@@ -549,7 +549,7 @@ public:
     static constexpr bool supported_binding =
         std::same_as<Binding, PipeBinding> || std::same_as<Binding, PipeWriteBinding>
         || std::same_as<Binding, FutexBinding> || std::same_as<Binding, ChildBinding>
-        || std::same_as<Binding, ConnectBinding> || std::same_as<Binding, LinuxUdpReceiveBinding>
+        || std::same_as<Binding, TcpBinding> || std::same_as<Binding, LinuxUdpReceiveBinding>
         || terminal_binding<Binding>;
 
     template <typename Binding>
@@ -950,7 +950,7 @@ public:
         if (raw_call && tcp_operation != abi::linux_user::TcpCall::none && Adapter::syscall_trap(observation.trap()))
         {
             record->site = {};
-            if (tcp_operation == abi::linux_user::TcpCall::connect)
+            if (tcp_can_wait(tcp_operation))
             {
                 capture_restart(
                     *record,
@@ -1199,9 +1199,9 @@ public:
                 return false;
             }
         }
-        else if constexpr (std::same_as<Binding, ConnectBinding>)
+        else if constexpr (std::same_as<Binding, TcpBinding>)
         {
-            if (!record->tcp_linux || record->tcp_operation != abi::linux_user::TcpCall::connect)
+            if (!record->tcp_linux || !tcp_can_wait(record->tcp_operation))
             {
                 return false;
             }
@@ -1266,7 +1266,7 @@ public:
     template <typename Binding>
     requires(
         std::same_as<Binding, PipeBinding> || std::same_as<Binding, PipeWriteBinding>
-        || std::same_as<Binding, ChildBinding> || std::same_as<Binding, ConnectBinding> || terminal_binding<Binding>
+        || std::same_as<Binding, ChildBinding> || std::same_as<Binding, TcpBinding> || terminal_binding<Binding>
     )
     bool rearm(const Identity& identity, const Frame& frame, const Binding& before, const Binding& after)
     {
@@ -1584,19 +1584,46 @@ public:
         return capture;
     }
 
-    // Only a live immediate connect may transfer its original instruction
-    // to the poll wait. The immediate capture then has no publication rights.
-    void defer_connect(const sched::ThreadControlBlock& thread)
+    // Transfer the frame, even if the opcode could not qualify for restart.
+    void defer_tcp(const sched::ThreadControlBlock& thread)
     {
         auto* record = owned(thread);
         if (record && record->kind == Kind::tcp_immediate && record->bound && record->live && record->tcp_linux
-            && record->tcp_operation == abi::linux_user::TcpCall::connect && record->site.bytes)
+            && tcp_can_wait(record->tcp_operation))
         {
             record->kind = Kind::linux_restart;
             record->family = Adapter::Family::tcp_connect;
             record->terminal = Terminal::none;
             record->bound = false;
         }
+    }
+
+    // Only the completed poll owner can borrow the original copy authority again.
+    bool resume_tcp(
+        const sched::ProcessControlBlock& process,
+        const sched::ThreadControlBlock& thread,
+        const TcpBinding& binding
+    )
+    {
+        auto* record = resolve(identity(process, thread), false);
+        if (!record || !record->bound || record->family != Adapter::Family::tcp_connect
+            || record->tcp_binding != binding || thread.wait_registration.ticket() != binding.ticket
+            || thread.wait_registration.active() || !thread.syscall_pending
+            || (thread.wait_registration.completion() != sched::WaitCompletion::ready
+                && thread.wait_registration.completion() != sched::WaitCompletion::timeout))
+        {
+            return false;
+        }
+        record->kind = Kind::tcp_immediate;
+        record->bound = false;
+        record->tcp_wait = binding.ticket;
+        record->tcp_dispatch = thread.dispatch_count;
+        return true;
+    }
+
+    void retire_tcp(sched::ProcessId pid, sched::ThreadId tid, const TcpBinding& binding)
+    {
+        retire_binding(pid, tid, binding);
     }
 
     [[nodiscard]] bool has_tcp_immediate(const sched::ThreadControlBlock& thread) const
@@ -1922,7 +1949,7 @@ private:
         PipeWriteBinding write_binding{};
         FutexBinding futex_binding{};
         ChildBinding child_binding{};
-        ConnectBinding connect_binding{};
+        TcpBinding tcp_binding{};
         NativeUdpReceiveBinding native_udp_binding{};
         LinuxUdpReceiveBinding linux_udp_receive_binding{};
         PtyReadBinding pty_read_binding{};
@@ -2091,7 +2118,7 @@ private:
         }
         else
         {
-            if constexpr (std::same_as<Binding, ConnectBinding>)
+            if constexpr (std::same_as<Binding, TcpBinding>)
             {
                 return Adapter::Family::tcp_connect;
             }
@@ -2139,9 +2166,9 @@ private:
         {
             return record.linux_udp_receive_binding;
         }
-        else if constexpr (std::same_as<Binding, ConnectBinding>)
+        else if constexpr (std::same_as<Binding, TcpBinding>)
         {
-            return record.connect_binding;
+            return record.tcp_binding;
         }
         else
         {
@@ -2218,7 +2245,7 @@ private:
             case Adapter::Family::futex_wait:
                 return current_wait(record, record.futex_binding);
             case Adapter::Family::tcp_connect:
-                return current_wait(record, record.connect_binding);
+                return current_wait(record, record.tcp_binding);
             case Adapter::Family::child_wait:
                 return current_wait(record, record.child_binding);
             default:
@@ -2883,13 +2910,13 @@ private:
         return (raw < limit ? raw : limit) == count;
     }
 
-    static bool valid_binding(const Identity& identity, const ConnectBinding& binding)
+    static bool valid_binding(const Identity& identity, const TcpBinding& binding)
     {
         return binding.object.pool && binding.ticket.generation && binding.ticket.owner == identity.pid
                && binding.ticket.thread == identity.tid && binding.endpoint.generation;
     }
 
-    static bool current_wait(const Record& record, const ConnectBinding& binding)
+    static bool current_wait(const Record& record, const TcpBinding& binding)
     {
         const auto* thread = record.scheduler->find_thread(record.identity.pid, record.identity.tid);
         return thread && thread->syscall_pending && thread->wait_registration.ticket() == binding.ticket

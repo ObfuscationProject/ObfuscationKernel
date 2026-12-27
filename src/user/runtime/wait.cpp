@@ -53,15 +53,17 @@ u64 poll_syscall_number(const hw::UserFrame& frame, const PollWait& wait)
                    ? number
                    : 0;
     }
-    if (wait.connect.generation)
+    if (wait.tcp_endpoint.generation)
     {
         using Socketcall = TcpSocketcall<lu::configured_native_profile()>;
-        const auto route = Socketcall::route(Bridge::snapshot(frame));
-        return route.call == lu::TcpCall::connect
-                       || call.value().number
-                              == lu::tcp_connect_numbers[static_cast<usize>(lu::configured_native_profile())]
-                   ? call.value().number
-                   : 0;
+        const auto frame_copy = Bridge::snapshot(frame);
+        const auto route = Socketcall::route(frame_copy);
+        const auto operation = route.call != lu::TcpCall::none
+                                   ? route.call
+                                   : lu::TcpAcceptCall<lu::configured_native_profile()>::route(frame_copy).operation;
+        // x86_64 read needs a nonzero tag because zero means no signal route.
+        const u64 tag = call.value().number ? call.value().number : u64{1} << 32;
+        return operation == wait.transfer.request.operation ? tag : 0;
     }
     const bool matches = wait.select_sets
                              ? is(lu::Operation::select) || is(lu::Operation::_newselect) || is(lu::Operation::pselect6)
@@ -113,6 +115,10 @@ void cancel_poll(Kernel& kernel, memory::ObjectHandle object, std::string_view r
         return;
     }
     const auto wait = *found.value();
+    if (wait.tcp_endpoint.generation)
+    {
+        syscall_origins.retire_tcp(wait.pid, wait.tid, {object, wait.ticket, wait.tcp_endpoint});
+    }
 #ifdef OK_PRIVATE_POLL_MASK
     if (auto* owner = kernel.scheduler().find_thread(wait.pid, wait.tid))
     {
@@ -200,6 +206,12 @@ void cancel_poll(Kernel& kernel, sched::ProcessId pid)
     }
 }
 
+static bool tcp_installed(const sched::ProcessControlBlock& process, const PollWait& wait)
+{
+    const auto* slot = process.fd_table().entry(wait.fds[0].fd);
+    return slot && slot->used && slot->description == wait.descriptions[0] && slot->installation == wait.installation;
+}
+
 // Ownership only, like the pipe and PTY prunes: drops a poll whose owner is
 // gone or whose wait was replaced. Readiness and timeouts are not evaluated
 // here; wakes and deadlines complete a poll and its owner settles it.
@@ -229,6 +241,11 @@ void prune_poll_waits(Kernel& kernel)
                     || thread->wait_reason != sched::ThreadWaitReason::poll)))
         {
             cancel_poll(kernel, object);
+        }
+        else if (wait.tcp_endpoint.generation && thread->wait_registration.active() && !tcp_installed(*process, wait))
+        {
+            // A pin keeps the stream alive, but a close need not change its readiness.
+            static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready));
         }
     }
 }
@@ -472,7 +489,8 @@ Result<usize> arm_poll(
     sched::ThreadControlBlock& thread,
     memory::ObjectHandle object,
     PollWait& wait,
-    bool rearm
+    bool rearm,
+    bool resumed = false
 )
 {
     const SignalHold signal_hold; // Signal state (WP7b).
@@ -484,26 +502,21 @@ Result<usize> arm_poll(
     }
     const auto previous = wait.ticket;
     wait.ticket = registration.value();
-    if (wait.connect.generation && !wait.timeout.armed())
+    if (wait.tcp_endpoint.generation && wait.transfer.request.linux)
     {
         const auto* process = scheduler.find(wait.pid);
         const auto origin = syscall_origins.identity(*process, thread);
-        if (origin.capture)
+        const SyscallOrigins::TcpBinding binding{object, wait.ticket, wait.tcp_endpoint};
+        const bool bound = rearm && !resumed ? syscall_origins.rearm(
+                                                   origin,
+                                                   thread.native_frame,
+                                                   SyscallOrigins::TcpBinding{object, previous, wait.tcp_endpoint},
+                                                   binding
+                                               )
+                                             : syscall_origins.bind(origin, thread.native_frame, binding);
+        if (!bound)
         {
-            const SyscallOrigins::ConnectBinding binding{object, wait.ticket, wait.connect};
-            if (rearm)
-            {
-                static_cast<void>(syscall_origins.rearm(
-                    origin,
-                    thread.native_frame,
-                    SyscallOrigins::ConnectBinding{object, previous, wait.connect},
-                    binding
-                ));
-            }
-            else
-            {
-                static_cast<void>(syscall_origins.bind(origin, thread.native_frame, binding));
-            }
+            return Status::fault("TCP wait lost its syscall capture");
         }
     }
 #ifdef OK_PRIVATE_POLL_MASK
@@ -614,6 +627,41 @@ bool desktop_readiness(Kernel& kernel, const PollWait& wait, u16 id, u16& events
 
 Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
 {
+    if (wait.tcp_endpoint.generation && wait.transfer.request.operation != lu::TcpCall::connect)
+    {
+        const net::ServiceScope net;
+        const auto* process = kernel.scheduler().find(wait.pid);
+        if (!process || !tcp_installed(*process, wait))
+        {
+            return usize{1};
+        }
+        const auto ready = kernel.native_tcp().endpoints().readiness(wait.tcp_endpoint);
+        if (!ready || ready.value().error)
+        {
+            return usize{1};
+        }
+        const auto& io = wait.transfer;
+        if (io.accepting())
+        {
+            return usize{ready.value().accept_count != 0};
+        }
+        const auto state = kernel.native_tcp().endpoints().state(wait.tcp_endpoint);
+        if (!state)
+        {
+            return usize{1};
+        }
+        const auto& t = state.value().transport;
+        if (t.state == net::tcp::State::closed || t.state == net::tcp::State::time_wait)
+        {
+            return usize{1};
+        }
+        if (io.send)
+        {
+            return usize{t.write_shutdown || ready.value().writable_bytes != 0};
+        }
+        // PEEK leaves the prefix queued. Only new bytes can advance WAITALL.
+        return usize{t.eof || t.receive_buffered > (io.peek ? io.done : 0)};
+    }
     usize count = 0;
     wait.ready_sets = {};
     // EPOLLET stamps are sampled before any readiness check (edge_stamp).
@@ -621,10 +669,10 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
     {
         for (usize i = 0; i < wait.count; ++i)
         {
-            wait.epoll_stamp_now[i] = (wait.epoll_events[i] & 0x80000000u) && wait.fds[i].fd >= 0
-                                              && wait.descriptions[i] != sched::invalid_description
-                                          ? edge_stamp(kernel, wait, i)
-                                          : u64{1} << 32;
+            wait.reports.epoll_stamp_now[i] = (wait.reports.epoll_events[i] & 0x80000000u) && wait.fds[i].fd >= 0
+                                                      && wait.descriptions[i] != sched::invalid_description
+                                                  ? edge_stamp(kernel, wait, i)
+                                                  : u64{1} << 32;
         }
     }
     wait.ready_source = sched::WakeSource::thread;
@@ -844,9 +892,9 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
     {
         for (usize i = 0; i < wait.count; ++i)
         {
-            if ((wait.epoll_events[i] & 0x80000000u) && wait.fds[i].revents && !(wait.epoll_stamp_now[i] >> 32)
-                && (wait.epoll_edge[i] >> 32)
-                && static_cast<u32>(wait.epoll_edge[i]) == static_cast<u32>(wait.epoll_stamp_now[i]))
+            if ((wait.reports.epoll_events[i] & 0x80000000u) && wait.fds[i].revents
+                && !(wait.reports.epoll_stamp_now[i] >> 32) && (wait.reports.epoll_edge[i] >> 32)
+                && static_cast<u32>(wait.reports.epoll_edge[i]) == static_cast<u32>(wait.reports.epoll_stamp_now[i]))
             {
                 wait.fds[i].revents = 0;
                 --count;
@@ -890,8 +938,8 @@ u16 nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id)
     {
         inner.fds[i] = {entries[i].fd, static_cast<i16>(entries[i].events & 0x3c7u), 0};
         inner.descriptions[i] = entries[i].description;
-        inner.epoll_events[i] = entries[i].events;
-        inner.epoll_edge[i] = entries[i].edge_valid ? (u64{1} << 32) | entries[i].edge_stamp : 0;
+        inner.reports.epoll_events[i] = entries[i].events;
+        inner.reports.epoll_edge[i] = entries[i].edge_valid ? (u64{1} << 32) | entries[i].edge_stamp : 0;
     }
     auto ready = poll_ready(kernel, inner);
     return ready && ready.value() ? static_cast<u16>(OK_POLLIN) : u16{0};
@@ -903,7 +951,7 @@ u32 epoll_events(const PollWait& wait, usize index)
 {
     const auto revents = static_cast<u16>(wait.fds[index].revents);
     u32 events = revents & ~u32{OK_POLLNVAL};
-    if ((revents & OK_POLLHUP) && (wait.epoll_events[index] & 0x2000u))
+    if ((revents & OK_POLLHUP) && (wait.reports.epoll_events[index] & 0x2000u))
     {
         events |= 0x2000u;
     }
@@ -937,8 +985,8 @@ void epoll_reported(Kernel& kernel, const PollWait& wait)
         if (epoll_events(wait, i))
         {
             ++written;
-            const bool oneshot = (wait.epoll_events[i] & 0x40000000u) != 0;
-            const bool edge = (wait.epoll_events[i] & 0x80000000u) && !(wait.epoll_stamp_now[i] >> 32);
+            const bool oneshot = (wait.reports.epoll_events[i] & 0x40000000u) != 0;
+            const bool edge = (wait.reports.epoll_events[i] & 0x80000000u) && !(wait.reports.epoll_stamp_now[i] >> 32);
             if (oneshot || edge)
             {
                 kernel.scheduler().epoll_reported_entry(
@@ -947,7 +995,7 @@ void epoll_reported(Kernel& kernel, const PollWait& wait)
                     wait.fds[i].fd,
                     oneshot,
                     edge,
-                    static_cast<u32>(wait.epoll_stamp_now[i])
+                    static_cast<u32>(wait.reports.epoll_stamp_now[i])
                 );
             }
         }
@@ -975,7 +1023,7 @@ bool poll_output(const hw::AddressSpace& space, const PollWait& wait)
                 }
             };
             store(0, events, 4);
-            store(wait.epoll_data_offset, wait.epoll_data[i], 8);
+            store(wait.epoll_data_offset, wait.reports.epoll_data[i], 8);
             if (!uaccess::copy_to_user(
                     space,
                     wait.output + written * wait.epoll_record,
@@ -1572,7 +1620,8 @@ static i64 begin_readiness_wait(
     const PollRequest& request,
     bool& complete,
     const SelectSets* sets = nullptr,
-    net::tcp::Handle connect = {}
+    net::tcp::Handle connect = {},
+    const TcpTransfer* transfer = nullptr
 )
 {
     auto* process = kernel.scheduler().find(pid);
@@ -1679,7 +1728,19 @@ static i64 begin_readiness_wait(
     wait->write_normal = request.write_normal;
     wait->linux_events = request.linux_events;
     wait->select_sets = sets != nullptr;
-    wait->connect = connect;
+    wait->tcp_endpoint = connect;
+    if (connect.generation)
+    {
+        if (transfer)
+        {
+            ::new (&wait->transfer) TcpTransfer(*transfer);
+        }
+        else
+        {
+            ::new (&wait->transfer)
+                TcpTransfer{{lu::TcpCall::connect, process->resources().personality == Personality::linux}};
+        }
+    }
     if (sets)
     {
         wait->sets = *sets;
@@ -1705,13 +1766,17 @@ static i64 begin_readiness_wait(
         if (epoll)
         {
             description = request.epoll.descriptions[i];
-            wait->epoll_data[i] = request.epoll.data[i];
-            wait->epoll_events[i] = request.epoll.events[i];
-            wait->epoll_edge[i] = request.epoll.edges.empty() ? 0 : request.epoll.edges[i];
+            wait->reports.epoll_data[i] = request.epoll.data[i];
+            wait->reports.epoll_events[i] = request.epoll.events[i];
+            wait->reports.epoll_edge[i] = request.epoll.edges.empty() ? 0 : request.epoll.edges[i];
         }
         else if (const auto* slot = process->fd_table().entry(wait->fds[i].fd); slot && slot->used)
         {
             description = slot->description;
+            if (connect.generation)
+            {
+                wait->installation = slot->installation;
+            }
         }
         if (description != sched::invalid_description)
         {
@@ -1722,13 +1787,18 @@ static i64 begin_readiness_wait(
             wait->descriptions[i] = description;
         }
     }
-    auto ready = poll_ready(kernel, *wait);
+    // A data or accept attempt already tested the stream under the same gate.
+    auto ready = transfer ? Result<usize>{usize{0}} : poll_ready(kernel, *wait);
     if (!ready)
     {
         return done(error(ready.status()));
     }
     auto output = [&](i64 failure_free)
     {
+        if (transfer)
+        {
+            return transfer->done ? static_cast<i64>(transfer->done) : i64{-11};
+        }
         if (connect.generation)
         {
             return TcpImmediateRuntime::complete_connect(
@@ -1773,7 +1843,11 @@ static i64 begin_readiness_wait(
         return done(armed.status().code() == StatusCode::invalid_argument ? -22 : error(armed.status()));
     }
     // Ready between the first check and the links: complete now.
-    if (armed.value())
+    if (armed.value() && transfer)
+    {
+        static_cast<void>(kernel.scheduler().complete_wait(wait->ticket, sched::WaitCompletion::ready));
+    }
+    else if (armed.value())
     {
         return done(output(poll_result(*wait, armed.value())));
     }
@@ -1794,30 +1868,34 @@ static i64 begin_readiness_wait(
     return 0;
 }
 
-Status runtime_detail::begin_tcp_connect(
+Status runtime_detail::begin_tcp_wait(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
     i32 fd,
     net::tcp::Handle endpoint,
-    u64 timeout
+    u64 timeout,
+    const TcpTransfer* transfer
 )
 {
-    const ok_pollfd entry{fd, OK_POLLOUT, 0};
+    const ok_pollfd entry{fd, static_cast<i16>(transfer && !transfer->send ? OK_POLLIN : OK_POLLOUT), 0};
     PollRequest request{};
     request.descriptors = {&entry, 1};
     request.linux_events = true;
     request.timed = timeout != 0;
     request.timeout = {static_cast<i64>(timeout / 1000000), static_cast<i64>((timeout % 1000000) * 1000)};
     bool complete = true;
-    const auto result = begin_readiness_wait(kernel, process.pid(), request, complete, nullptr, endpoint);
+    const auto result = begin_readiness_wait(kernel, process.pid(), request, complete, nullptr, endpoint, transfer);
     if (!complete)
     {
         return {};
     }
+    // Admission can fail before there is a poll object to retire the capture.
+    syscall_origins.revoke(thread);
     thread.syscall_pending = false;
+    const auto value = transfer && transfer->done ? static_cast<i64>(transfer->done) : result;
     return process.resources().personality == Personality::linux
-               ? set_linux_udp_result(process, thread.native_frame, result)
+               ? set_linux_udp_result(process, thread.native_frame, value)
                : set_result(process, thread.native_frame, result);
 }
 
@@ -1917,17 +1995,101 @@ std::optional<i64> resume_poll(
     auto& wait = *resolved.value();
     const auto completion = thread.wait_registration.completion();
     if (wait.pid != process.pid() || wait.tid != thread.tid || thread.wait_registration.active()
-        || thread.wait_registration.ticket() != wait.ticket
-        || (completion != sched::WaitCompletion::ready && completion != sched::WaitCompletion::timeout))
+        || thread.wait_registration.ticket() != wait.ticket)
     {
         cancel_poll(kernel, object);
         return std::nullopt;
     }
     auto& space = process.resources().native_space;
     const auto now = arch::monotonic_nanoseconds();
-    if (!now)
+    const bool interrupted = completion != sched::WaitCompletion::ready && completion != sched::WaitCompletion::timeout;
+    if (wait.tcp_endpoint.generation)
+    {
+        const SignalHold signals;
+        const net::ServiceScope net;
+        auto finish = [&](i64 result) -> std::optional<i64>
+        {
+            if (result < 0 && wait.transfer.done)
+            {
+                result = static_cast<i64>(wait.transfer.done);
+            }
+            if (wait.transfer.request.linux)
+            {
+                // A resumed copy publishes under its original guard. Timeouts,
+                // connect and cancellations have no active copy guard.
+                if (thread.syscall_pending)
+                {
+                    thread.syscall_pending = false;
+                    if (auto status = set_linux_udp_result(process, thread.native_frame, result); !status)
+                    {
+                        runtime_failure = status;
+                    }
+                }
+                complete = false;
+            }
+            cancel_poll(kernel, object, "socket", result);
+            return result;
+        };
+        if (interrupted)
+        {
+            return finish(-4);
+        }
+        if (!now)
+        {
+            return finish(error(now.status()));
+        }
+        if (!tcp_installed(process, wait))
+        {
+            return finish(-9);
+        }
+        const auto ready = poll_ready(kernel, wait);
+        if (!ready)
+        {
+            return finish(error(ready.status()));
+        }
+        const bool expired = wait.timeout.armed() && now.value() >= wait.timeout.deadline();
+        const bool connect = wait.transfer.request.operation == lu::TcpCall::connect;
+        bool resumed = false;
+        if (connect && (ready.value() || expired))
+        {
+            return finish(
+                TcpImmediateRuntime::complete_connect(kernel, wait, ready.value(), wait.transfer.request.linux)
+            );
+        }
+        if (!connect && ready.value())
+        {
+            auto result = tcp_immediate_runtime.resume_transfer(kernel, process, thread, object, wait);
+            if (result)
+            {
+                return finish(*result);
+            }
+            resumed = true;
+        }
+        if (expired)
+        {
+            return finish(-11);
+        }
+        // The gate covers the attempt and link. A competing accept may have
+        // taken the only child before this thread ran, so rearm the loser.
+        auto armed = arm_poll(kernel, thread, object, wait, true, resumed);
+        if (!armed)
+        {
+            return finish(error(armed.status()));
+        }
+        if (armed.value())
+        {
+            static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready));
+        }
+        complete = false;
+        return 0;
+    }
+    if (interrupted || !now)
     {
         cancel_poll(kernel, object);
+        if (interrupted)
+        {
+            return std::nullopt;
+        }
         return error(now.status());
     }
     auto ready = poll_ready(kernel, wait);
@@ -1949,16 +2111,7 @@ std::optional<i64> resume_poll(
         ready = armed.value();
     }
     i64 result = ready ? poll_result(wait, ready.value()) : error(ready.status());
-    if (ready && wait.connect.generation)
-    {
-        result = TcpImmediateRuntime::complete_connect(
-            kernel,
-            wait,
-            ready.value() != 0,
-            process.resources().personality == Personality::linux
-        );
-    }
-    else if (ready && !poll_output(space, wait))
+    if (ready && !poll_output(space, wait))
     {
         result = -14;
     }
