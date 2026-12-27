@@ -1150,9 +1150,10 @@ public:
     Status epoll_control(u16 epoll, u32 operation, u16 target, i32 fd, u32 events, u64 data);
     // The enabled registrations of an epoll description, in order.
     Result<usize> epoll_registrations(u16 epoll, std::span<EpollEntry> output) const;
+    [[nodiscard]] u32 epoll_revision(u16 epoll) const;
     // A registration reported: EPOLLONESHOT disables it until EPOLL_CTL_MOD;
-    // EPOLLET keeps `stamp`, the target's wake stamp read before the check.
-    void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp);
+    // EPOLLET keeps the stamp of the reported readiness sample.
+    void epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u64 stamp);
     // Whether `target` is, or (four instances deep at most) watches, the
     // epoll description `epoll`: Linux refuses such an EPOLL_CTL_ADD (ELOOP).
     [[nodiscard]] bool epoll_reaches(u16 target, u16 epoll) const;

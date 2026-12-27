@@ -85,7 +85,7 @@ bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& event
                 wait.watch_timer(ready.value().next);
                 if (wait.epoll)
                 {
-                    wait.reports.epoll_stamp_now[index] = static_cast<u32>(ready.value().stamp);
+                    wait.reports.epoll_stamp_now[index] = ready.value().stamp & ~sched::epoll_edge_valid;
                 }
                 events = ready.value().readable ? OK_POLLIN : 0;
             }
@@ -507,7 +507,7 @@ i64 desktop_epoll_wait(
         descriptions[index] = entry.description;
         data[index] = entry.data;
         events[index] = entry.events;
-        edges[index] = entry.edge_valid ? (u64{1} << 32) | entry.edge_stamp : 0;
+        edges[index] = entry.edge;
     }
     timing.descriptors = {descriptors.data(), count.value()};
     timing.linux_events = true;

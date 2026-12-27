@@ -747,6 +747,39 @@ int main()
             const auto resumed = native::resume_owned_wait(kernel, *process, process->leader(), complete);
             CHECK(resumed && *resumed == 1 && complete);
         }
+        // A level-triggered leaf must produce a new outer edge on every period.
+        const auto middle = linux_call(D::epoll_create1, 0);
+        const auto outer = linux_call(D::epoll_create1, 0);
+        put_event(0, D::epollin, 0x73);
+        CHECK(linux_call(D::epoll_ctl, middle, D::epoll_ctl_add, nested_timer, ua(0)) == 0);
+        put_event(0, D::epollin | D::epollet, 0x74);
+        CHECK(linux_call(D::epoll_ctl, outer, D::epoll_ctl_add, middle, ua(0)) == 0);
+        for (int period = 0; period < 3; ++period)
+        {
+            if (period)
+            {
+                mock::now += 1000000;
+            }
+            if (period == 2)
+            {
+                CHECK(linux_call(D::timerfd_gettime, tfd, ua(1500)) == 0);
+            }
+            CHECK(linux_call(D::epoll_wait, outer, ua(1024), 1, 0) == 1 && get<u64>(1028) == 0x74);
+            CHECK(linux_call(D::epoll_wait, outer, ua(1024), 1, 0) == 0);
+            CHECK(linux_call(0, tfd, ua(256), 8) == 8 && get<u64>(256) == 1);
+        }
+        CHECK(linux_call(D::epoll_wait, outer, ua(1024), 1, -1) == 0 && !done);
+        mock::now += 1000000;
+        CHECK(kernel.scheduler().earliest_deadline() == mock::now);
+        std::array<u16, sched::max_processes> due{};
+        CHECK(kernel.scheduler().expire_deadlines(mock::now, due) == 0);
+        CHECK(process->state() != sched::ProcessState::blocked);
+        process->leader().state = sched::ProcessState::running;
+        bool complete = true;
+        CHECK(native::resume_owned_wait(kernel, *process, process->leader(), complete) == 1 && complete);
+        CHECK(get<u64>(1028) == 0x74);
+        CHECK(kernel.posix().close(static_cast<i32>(outer)));
+        CHECK(kernel.posix().close(static_cast<i32>(middle)));
         CHECK(kernel.scheduler().timerfd_settime(timer_id, mock::now, 0, 0));
         CHECK(kernel.posix().close(static_cast<i32>(nested_timer)));
         put_spec(1540, 500000000, 1000000000);

@@ -47,6 +47,7 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
             return Status::not_found("epoll_ctl target is not registered");
         }
         DesktopObjects::remove_entry(*object, index);
+        desktop_objects_.changed(*object);
         return {};
     }
     if (operation == 1)
@@ -63,7 +64,9 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
         {
             return Status{StatusCode::too_many_symlinks, "epoll_ctl would close a loop or nest too deep"};
         }
-        object->entries[object->count++] = {target, fd, events, data, false, false, 0};
+        object->description = epoll;
+        object->entries[object->count++] = {.description = target, .fd = fd, .events = events, .data = data};
+        desktop_objects_.changed(*object);
         return {};
     }
     if (operation == 3)
@@ -75,7 +78,8 @@ Status SchedulerState::epoll_control(u16 epoll, u32 operation, u16 target, i32 f
         object->entries[index].events = events;
         object->entries[index].data = data;
         object->entries[index].disabled = false;
-        object->entries[index].edge_valid = false; // Linux re-checks and reports a ready target.
+        object->entries[index].edge = 0;
+        desktop_objects_.changed(*object);
         return {};
     }
     return Status::invalid_argument("unknown epoll_ctl operation");
@@ -102,7 +106,16 @@ Result<usize> SchedulerState::epoll_registrations(u16 epoll, std::span<EpollEntr
     return count;
 }
 
-void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u32 stamp)
+u32 SchedulerState::epoll_revision(u16 epoll) const
+{
+    const OfdGuard table(ofd_table_);
+    const auto* open = open_description(epoll);
+    const auto* object =
+        open && open->references ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
+    return object ? object->revision : 0;
+}
+
+void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool oneshot, bool edge, u64 stamp)
 {
     const OfdGuard table(ofd_table_);
     const auto* open = open_description(epoll);
@@ -121,8 +134,7 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
             }
             if (edge)
             {
-                object->entries[index].edge_valid = true;
-                object->entries[index].edge_stamp = stamp;
+                object->entries[index].edge = epoll_edge_valid | stamp;
             }
         }
     }
@@ -180,14 +192,14 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_settime(u16 descrip
             return Status::bad_descriptor("descriptor is not a timerfd");
         }
         key = timerfd_wait_key(open->desktop);
-        timer->expire(now);
+        desktop_objects_.expire(description, *timer, now);
         previous = {timer->next ? timer->next - now : 0, timer->interval};
         owed.owe(static_cast<u8>(desktop_wait), key);
         // Linux timerfd_setup: a new setting drops unread expirations.
         timer->expirations = 0;
         timer->next = next;
         timer->interval = next ? interval : 0;
-        timer->expire(now);
+        desktop_objects_.expire(description, *timer, now);
     }
     wake_waiters(desktop_wait, key);
     return previous;
@@ -202,7 +214,7 @@ Result<SchedulerState::TimerSetting> SchedulerState::timerfd_gettime(u16 descrip
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    timer->expire(now);
+    desktop_objects_.expire(description, *timer, now);
     return TimerSetting{timer->next ? timer->next - now : 0, timer->interval};
 }
 
@@ -215,7 +227,7 @@ Result<u64> SchedulerState::timerfd_read(u16 description, u64 now, bool park, u6
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    timer->expire(now);
+    desktop_objects_.expire(description, *timer, now);
     wake_at = timer->next;
     if (!timer->expirations)
     {
@@ -244,7 +256,7 @@ Result<SchedulerState::TimerfdReadiness> SchedulerState::timerfd_readiness(u16 d
     {
         return Status::bad_descriptor("descriptor is not a timerfd");
     }
-    timer->expire(now);
+    desktop_objects_.expire(description, *timer, now);
     return TimerfdReadiness{timer->expirations != 0, timer->next, timer->total};
 }
 

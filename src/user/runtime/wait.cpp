@@ -448,7 +448,7 @@ usize poll_channels(Kernel& kernel, const PollWait& wait, ChannelScan& scan)
 }
 
 // EPOLLET: the wake stamp of a registration's target, sampled before its
-// readiness check. Bit 32 marks a target whose readiness no channel covers;
+// readiness check. Bit 63 marks a target whose readiness no channel covers;
 // such an entry reports while ready (level), as a stamp cannot follow it.
 u64 edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
 {
@@ -456,18 +456,18 @@ u64 edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
     const auto* description = kernel.scheduler().open_description(id);
     if (!description || !description->references)
     {
-        return u64{1} << 32;
+        return sched::epoll_edge_valid;
     }
     if (description->desktop.kind == sched::DesktopKind::timerfd)
     {
         // The readiness sample supplies both the expiration stamp and the retry.
-        return u64{1} << 32;
+        return sched::epoll_edge_valid;
     }
     ChannelScan scan{};
     description_channels(kernel, wait, id, static_cast<u16>(wait.fds[index].events), scan, wait.nesting);
     if (scan.unwatched || !scan.count)
     {
-        return u64{1} << 32;
+        return sched::epoll_edge_valid;
     }
     u32 stamp = 0;
     for (usize i = 0; i < scan.count; ++i)
@@ -629,6 +629,13 @@ bool desktop_readiness(Kernel& kernel, PollWait& wait, usize index, u16& events,
     if (description->desktop.kind == sched::DesktopKind::epoll)
     {
         events = nested_epoll_events(kernel, wait, id, timer);
+        // The nested check may have accounted a lazy expiry. Keep channel
+        // counters separate so a removed channel cannot cancel a revision.
+        if (wait.epoll && !(wait.reports.epoll_stamp_now[index] & sched::epoll_edge_valid))
+        {
+            const u64 revision = kernel.scheduler().epoll_revision(id);
+            wait.reports.epoll_stamp_now[index] |= (revision & 0x7fffffffu) << 32;
+        }
         return true;
     }
     timer = description->desktop.kind == sched::DesktopKind::timerfd;
@@ -702,7 +709,7 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
             wait.reports.epoll_stamp_now[i] = (wait.reports.epoll_events[i] & 0x80000000u) && wait.fds[i].fd >= 0
                                                       && wait.descriptions[i] != sched::invalid_description
                                                   ? edge_stamp(kernel, wait, i)
-                                                  : u64{1} << 32;
+                                                  : sched::epoll_edge_valid;
         }
     }
     wait.ready_source = sched::WakeSource::thread;
@@ -929,8 +936,8 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
         for (usize i = 0; i < wait.count; ++i)
         {
             if ((wait.reports.epoll_events[i] & 0x80000000u) && wait.fds[i].revents
-                && !(wait.reports.epoll_stamp_now[i] >> 32) && (wait.reports.epoll_edge[i] >> 32)
-                && static_cast<u32>(wait.reports.epoll_edge[i]) == static_cast<u32>(wait.reports.epoll_stamp_now[i]))
+                && !(wait.reports.epoll_stamp_now[i] & sched::epoll_edge_valid)
+                && wait.reports.epoll_edge[i] == (sched::epoll_edge_valid | wait.reports.epoll_stamp_now[i]))
             {
                 wait.fds[i].revents = 0;
                 --count;
@@ -981,7 +988,7 @@ u16 nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id, bool& timer)
         inner.fds[i] = {entries[i].fd, static_cast<i16>(entries[i].events & 0x3c7u), 0};
         inner.descriptions[i] = entries[i].description;
         inner.reports.epoll_events[i] = entries[i].events;
-        inner.reports.epoll_edge[i] = entries[i].edge_valid ? (u64{1} << 32) | entries[i].edge_stamp : 0;
+        inner.reports.epoll_edge[i] = entries[i].edge;
     }
     auto ready = poll_ready(kernel, inner);
     outer.watch_timer(inner.timer_deadline);
@@ -1030,7 +1037,8 @@ void epoll_reported(Kernel& kernel, const PollWait& wait)
         {
             ++written;
             const bool oneshot = (wait.reports.epoll_events[i] & 0x40000000u) != 0;
-            const bool edge = (wait.reports.epoll_events[i] & 0x80000000u) && !(wait.reports.epoll_stamp_now[i] >> 32);
+            const bool edge = (wait.reports.epoll_events[i] & 0x80000000u)
+                              && !(wait.reports.epoll_stamp_now[i] & sched::epoll_edge_valid);
             if (oneshot || edge)
             {
                 kernel.scheduler().epoll_reported_entry(
@@ -1039,7 +1047,7 @@ void epoll_reported(Kernel& kernel, const PollWait& wait)
                     wait.fds[i].fd,
                     oneshot,
                     edge,
-                    static_cast<u32>(wait.reports.epoll_stamp_now[i])
+                    wait.reports.epoll_stamp_now[i]
                 );
             }
         }

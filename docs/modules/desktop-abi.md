@@ -84,7 +84,12 @@ stored stamp, so a ready target reports once more.
 An epoll descriptor polled, or watched by another instance, evaluates its
 own registrations one level deeper (Linux `ep_eventpoll_poll`) and is
 readable while one would report; its waits link the channels of everything
-it watches. `EPOLL_CTL_ADD` of an epoll target that is, or watches, the
+it watches. Each instance has a readiness generation. A registration edit
+or a timer expiration advances it and each enabled ancestor once under
+`ofd_table`, including expirations accounted by a read or gettime. A nested
+edge combines the channel counters with that generation after evaluating
+the children. Removing a channel cannot cancel a generation change.
+`EPOLL_CTL_ADD` of an epoll target that is, or watches, the
 instance itself, or that would nest more than four deep, is `ELOOP`.
 
 ## epoll_wait

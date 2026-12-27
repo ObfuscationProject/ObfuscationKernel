@@ -602,7 +602,7 @@ struct PollWait
     {
         std::array<u64, sched::max_process_fds> epoll_data{};
         std::array<u32, sched::max_process_fds> epoll_events{};
-        // EPOLLET: bit 32 marks a valid stamp of the last report (epoll_edge) or
+        // EPOLLET: bit 63 marks a valid stamp of the last report (epoll_edge) or
         // a target no stamp follows (epoll_stamp_now, sampled by poll_ready).
         std::array<u64, sched::max_process_fds> epoll_edge{};
         std::array<u64, sched::max_process_fds> epoll_stamp_now{};
