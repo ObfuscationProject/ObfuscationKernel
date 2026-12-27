@@ -587,6 +587,10 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         }
         manager_ = &connection;
         connection.role = request.role;
+        if (readable(connection))
+        {
+            notify(connection); // A LOCKED the manager before it has not read; somebody may poll already.
+        }
         return Status::success();
     }
     if (request.role == OK_WINDOW_ROLE_COMPOSITOR)

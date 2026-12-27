@@ -2546,6 +2546,22 @@ void random_requests(u32 seed)
         desk.finish();
     }
     {
+        // The lock ends without a manager. The next one polls before it connects.
+        Desk desk;
+        auto& state = desk.service;
+        CHECK(state.lock_desktop(desk.manager, desk.desktop_number, 0));
+        desk.close(desk.manager);
+        desk.manager = {};
+        static_cast<void>(desk.look());
+        CHECK(desk.done(desk.scene.serial) && state.open(desk.manager, 0, nullptr) && !state.readable(desk.manager));
+        state.take_wakes([](Connection&) {});
+        CHECK(state.connect(desk.manager, 0, role(OK_WINDOW_ROLE_MANAGER)) && state.readable(desk.manager));
+        bool woken = false;
+        state.take_wakes([&](Connection& connection) { woken |= &connection == &desk.manager; });
+        CHECK(woken && desk.only(desk.manager, OK_WINDOW_EVENT_LOCKED).size() == 1);
+        desk.finish();
+    }
+    {
         // Whatever a connection asks after its end, the answer is the same.
         Desk desk;
         auto& state = desk.service;

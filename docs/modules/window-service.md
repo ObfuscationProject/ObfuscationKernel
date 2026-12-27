@@ -252,7 +252,8 @@ With no compositor or remaining image the manager can read `LOCKED` immediately.
 Its second value is 1 if the kernel actually blanked an active display for
 the lock, including on a retirement retry. With no display to blank it is 0.
 A confirmed blank suffices even if deactivation is still pending.
-`END_DESKTOP` returns `EBUSY` while the lock still awaits a frame or
+The next manager gets a `LOCKED` that the last one left unread, and a poll
+that began before it connected wakes. `END_DESKTOP` returns `EBUSY` while the lock still awaits a frame or
 retirement blank. Retry after `LOCKED`. Ending another desktop has no
 effect on the deadline.
 
