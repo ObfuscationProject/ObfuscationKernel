@@ -267,7 +267,8 @@ struct Connection
     u32 last_buffer{};
     bool ended{}; // Its desktop is gone.
     bool ended_unread{};
-    bool wake{};          // Something became readable since the node last looked.
+    bool wake{}; // Something became readable since the node last looked; with:
+    Connection* wake_next{};
     u32 last_serial{};    // The newest press it was sent.
     u32 clipboard_item{}; // The newest item it set or read.
     bool clipboard_unread{};
@@ -427,22 +428,16 @@ public:
     Result<usize> read(Connection& connection, std::span<ok_window_event> out);
     [[nodiscard]] bool readable(const Connection& connection) const;
 
-    // A single pass under the lock. Later changes belong to their producers.
+    // A single pass under the lock, over those with news alone: input wakes one
+    // of hundreds. Later changes belong to their producers.
     template <typename Collect>
     void take_wakes(Collect&& collect)
     {
-        if (!wake_)
+        while (auto* connection = wakes_)
         {
-            return;
-        }
-        wake_ = false;
-        for (auto* connection = connections_; connection; connection = connection->next)
-        {
-            if (connection->wake)
-            {
-                connection->wake = false;
-                collect(*connection);
-            }
+            wakes_ = connection->wake_next;
+            connection->wake = false;
+            collect(*connection);
         }
     }
 
@@ -604,7 +599,7 @@ private:
     u32 input_generation_{};
     u32 last_desktop_{};
     u32 last_window_{};
-    bool wake_{};
+    Connection* wakes_{}; // Each once, newest first.
     usize pages_{};
     usize ordinary_pages_{};
     PageLimits limits_{};

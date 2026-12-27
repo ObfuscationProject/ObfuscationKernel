@@ -534,6 +534,14 @@ void Service::close(Connection& connection, Retired& retired)
         link = &(*link)->next;
     }
     *link = connection.next;
+    if (connection.wake)
+    {
+        for (link = &wakes_; *link != &connection;)
+        {
+            link = &(*link)->wake_next;
+        }
+        *link = connection.wake_next;
+    }
     if (connection.account)
     {
         --connection.account->connections;
@@ -3233,7 +3241,11 @@ void Service::configure(Window& window, u32 width, u32 height)
 
 void Service::notify(Connection& connection)
 {
-    connection.wake = true;
-    wake_ = true;
+    if (!connection.wake)
+    {
+        connection.wake = true;
+        connection.wake_next = wakes_;
+        wakes_ = &connection;
+    }
 }
 } // namespace ok::window

@@ -2585,6 +2585,50 @@ void random_requests(u32 seed)
         }
     }
     {
+        // Closed in any order, a connection leaves the list of wakes; the others stay, each once.
+        Desk desk;
+        auto& state = desk.service;
+        static_cast<void>(desk.shown(desk.program, 100, 100));
+        std::vector<std::unique_ptr<Connection>> clients;
+        std::set<const Connection*> due;
+        state.take_wakes([](Connection&) {});
+        for (u32 i = 0; i < 12; ++i)
+        {
+            auto& client = *clients.emplace_back(std::make_unique<Connection>());
+            CHECK(state.open(client, 1000, nullptr));
+            CHECK(state.connect(client, 1000, role(OK_WINDOW_ROLE_PROGRAM, desk.desktop_number)));
+            if (random() % 2)
+            {
+                CHECK(desk.window(client, toplevel()) && desk.window(client, toplevel()));
+                due.insert(&client);
+            }
+        }
+        std::shuffle(clients.begin(), clients.end(), random);
+        while (clients.size() > 6)
+        {
+            due.erase(clients.back().get());
+            desk.close(*clients.back());
+            clients.pop_back();
+        }
+        usize told = 0;
+        state.take_wakes(
+            [&](Connection& connection)
+            {
+                ++told;
+                CHECK(due.erase(&connection) == 1);
+            }
+        );
+        CHECK(due.empty());
+        desk.press(30);
+        state.take_wakes([&](Connection& connection) { CHECK(&connection == &desk.program && ++told); });
+        desk.release(30);
+        for (auto& client : clients)
+        {
+            desk.close(*client);
+        }
+        desk.finish();
+    }
+    {
         // The lock ends without a manager. The next one polls before it connects.
         Desk desk;
         auto& state = desk.service;

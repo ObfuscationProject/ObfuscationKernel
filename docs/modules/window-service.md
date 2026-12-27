@@ -369,8 +369,8 @@ Destroying a member unlinks it before its storage goes away.
 One lock, `window` (rank 41), guards the state. Under it no memory is
 allocated, cleared or freed, nothing is copied from or to a program and nobody
 is woken. It takes `module_files` for file references and samples the clock
-for `LOCK`. One pass collects references for all pending wakes, at most one
-per connection. The node wakes that batch outside the lock. Later changes
+for `LOCK`. One pass over the connections with news, each listed once, collects
+their file references. The node wakes that batch outside the lock. Later changes
 belong to the calls that made them. Creating a window reserves its number
 and quota privately. Only after a successful reply and a fresh check of the
 desktop and popup parent does the node publish the window and its initial
