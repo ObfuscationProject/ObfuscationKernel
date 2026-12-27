@@ -1214,6 +1214,30 @@ Status FatFileSystem::persist_fat_hints()
     return {};
 }
 
+Status FatFileSystem::reclaim_orphan(FatNode& node)
+{
+    if (node.references_)
+    {
+        return Status::busy("FAT retained unlinked data prevents clean publication");
+    }
+    if (auto status = start_write(); !status)
+    {
+        return status;
+    }
+    const auto before = write_sequence_;
+    auto status = free_chain(node.first_, node.contiguous_, node.size_);
+    if (status)
+    {
+        node.first_ = 0;
+    }
+    else if (write_sequence_ != before)
+    {
+        // A partially freed chain cannot be walked again.
+        failed_ = true;
+    }
+    return status;
+}
+
 Status FatFileSystem::sync()
 {
     Guard guard(*this);
@@ -1231,9 +1255,14 @@ Status FatFileSystem::sync()
     }
     for (usize i = 1; i < used_; ++i)
     {
-        if (!nodes_[i].live_ && nodes_[i].references_ && nodes_[i].first_)
+        // An allocated orphan keeps its slot until reclamation succeeds.
+        auto& node = nodes_[i];
+        if (!node.live_ && node.first_)
         {
-            return Status::busy("FAT retained unlinked data prevents clean publication");
+            if (auto status = reclaim_orphan(node); !status)
+            {
+                return status;
+            }
         }
     }
     if (auto st = persist_fat_hints(); !st)
@@ -2109,21 +2138,7 @@ Status FatNode::release()
     --references_;
     if (!references_ && !live_ && first_)
     {
-        const auto before = fs_->write_sequence_;
-        auto status = fs_->start_write();
-        if (status)
-        {
-            status = fs_->free_chain(first_, contiguous_, size_);
-        }
-        if (status)
-        {
-            first_ = 0;
-        }
-        else if (fs_->write_sequence_ != before)
-        {
-            fs_->failed_ = true;
-        }
-        return status;
+        return fs_->reclaim_orphan(*this);
     }
     return {};
 }

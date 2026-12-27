@@ -65,7 +65,7 @@ private:
 
 // Serialized, bounded FAT32/exFAT provider. 512-byte sectors, ASCII names up to
 // the VFS component limit, 128 live/retained/borrowed identities and 262144 data clusters.
-// Nonjournalled media: I/O failure leaves the volume dirty and disables writes.
+// Nonjournalled media: partial mutation failures disable writes.
 class FatFileSystem final
 {
 public:
@@ -114,6 +114,7 @@ private:
     Result<bool> allocated(u32 cluster) const;
     Status set_allocated(u32 cluster, bool allocated);
     Result<u32> allocate_cluster();
+    Status reclaim_orphan(FatNode& node);
     Status free_chain(u32 first, bool contiguous, u64 bytes);
     Result<u64> cluster_sector(u32 cluster) const;
     Status entry(const FatNode& directory, u32 slot, Entry& out) const;

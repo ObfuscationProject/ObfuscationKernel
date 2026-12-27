@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 
 #include <unistd.h>
 using namespace ok;
@@ -26,7 +27,8 @@ class Disk final : public driver::BlockDevice
     u64 size_{};
 
 public:
-    usize writes{}, fail_at{};
+    usize writes{}, fail_at{}, fail_read{};
+    bool model{};
 
     explicit Disk(const char* path)
     {
@@ -51,6 +53,10 @@ public:
         if (sector >= size_ / 512 || bytes.size() % 512 || bytes.size() > size_ - sector * 512)
         {
             return Status::invalid_argument();
+        }
+        if (fail_read && !--fail_read)
+        {
+            return Status::io_error("injected read failure");
         }
         return !std::fseek(file_, static_cast<long>(sector * 512), SEEK_SET)
                        && std::fread(bytes.data(), 1, bytes.size(), file_) == bytes.size()
@@ -77,9 +83,136 @@ public:
 
     Status flush() override
     {
-        return !std::fflush(file_) && !::fsync(::fileno(file_)) ? Status{} : Status::io_error();
+        return !std::fflush(file_) && (model || !::fsync(::fileno(file_))) ? Status{} : Status::io_error();
     }
 };
+
+// The plain model tracks file bytes and the number of occupied data clusters.
+static void check_table(Disk& disk, const fs::FatMountInfo& info, usize clusters, bool clean)
+{
+    std::array<std::byte, 512> table{}, other{};
+    CHECK(disk.read_blocks(info.fat_offset, table));
+    CHECK(disk.read_blocks(info.fat_offset + info.sectors_per_fat, other));
+    CHECK(table == other);
+    CHECK(bool(std::to_integer<u8>(table[7]) & 8) == clean);
+    usize allocated = 0;
+    for (usize at = 12; at < table.size(); at += 4)
+    {
+        if (table[at] != std::byte{} || table[at + 1] != std::byte{} || table[at + 2] != std::byte{}
+            || table[at + 3] != std::byte{})
+        {
+            ++allocated;
+        }
+    }
+    CHECK(allocated == clusters);
+}
+
+static void orphan_model(Disk& disk, fs::FatFileSystem& volume, unsigned seed)
+{
+    auto* root = volume.root();
+    const auto& info = volume.info();
+    CHECK(info.variant == fs::FatVariant::fat32 && info.sectors_per_cluster == 1 && info.fat_count == 2);
+    disk.model = true;
+    const bool partial = seed != 0;
+    std::mt19937 random(seed);
+    constexpr fs::InitialNodeAttributes file{fs::NodeType::regular, 0644, 0, 0};
+    for (usize iteration = 0; iteration < fs::FatFileSystem::max_nodes + 1; ++iteration)
+    {
+        std::array<std::byte, 4096> data{};
+        const usize size = 513 + random() % (data.size() - 512);
+        for (auto& byte : data)
+        {
+            byte = std::byte(random());
+        }
+        const usize clusters = (size + 511) / 512;
+        auto old = root->create_child_retained("orphan.txt", file);
+        CHECK(old && old.value()->write(0, {data.data(), size}));
+        CHECK(root->remove("orphan.txt", false));
+        CHECK(volume.sync().code() == StatusCode::busy);
+        auto fresh = root->create_child_retained("orphan.txt", file);
+        CHECK(fresh && fresh.value() != old.value());
+        std::array<std::byte, 512> replacement{};
+        const usize kept = 1 + random() % replacement.size();
+        const usize gap = random() % kept;
+        std::memcpy(replacement.data() + gap, data.data() + 512, kept - gap);
+        CHECK(fresh.value()->write(gap, {data.data() + 512, kept - gap}));
+        auto held = old.value()->read(0, size);
+        CHECK(held && held.value().size == size && !std::memcmp(held.value().data.data(), data.data(), size));
+        check_table(disk, info, clusters + 1, false);
+        auto writes = disk.writes;
+        disk.fail_read = iteration ? 1 + random() % (2 * clusters) : 1;
+        CHECK(old.value()->release().code() == StatusCode::io_error);
+        CHECK(!disk.fail_read && disk.writes == writes);
+        CHECK(!old.value()->retain());
+        if (partial)
+        {
+            // Fail a mirror write or the read of the next mirror after an update.
+            if (seed % 2)
+            {
+                disk.fail_at = writes + 1 + random() % (2 * clusters);
+            }
+            else
+            {
+                disk.fail_read = 2 * clusters + 2 + random() % (2 * clusters - 1);
+            }
+            CHECK(volume.sync().code() == StatusCode::io_error && disk.writes > writes);
+            writes = disk.writes;
+            CHECK(!volume.sync() && disk.writes == writes);
+            for (u32 copy = 0; copy < 2; ++copy)
+            {
+                std::array<std::byte, 512> table{};
+                CHECK(disk.read_blocks(info.fat_offset + copy * info.sectors_per_fat, table));
+                CHECK(!(std::to_integer<u8>(table[7]) & 8));
+            }
+            CHECK(fresh.value()->release());
+            return;
+        }
+        if (iteration)
+        {
+            disk.fail_read = 1 + random() % (2 * clusters);
+            CHECK(volume.sync().code() == StatusCode::io_error);
+            CHECK(!disk.fail_read && disk.writes == writes);
+            check_table(disk, info, clusters + 1, false);
+        }
+        // Keep several failed releases pending while reusing the same directory entry.
+        usize pending = clusters;
+        for (usize left = random() % 4; left; --left)
+        {
+            const usize length = 1 + random() % data.size();
+            auto extra = root->create_child_retained("extra", file);
+            CHECK(extra && extra.value()->write(0, {data.data(), length}));
+            CHECK(root->remove("extra", false));
+            const usize count = (length + 511) / 512;
+            disk.fail_read = 1 + random() % (2 * count);
+            CHECK(extra.value()->release().code() == StatusCode::io_error && !disk.fail_read);
+            pending += count;
+        }
+        check_table(disk, info, pending + 1, false);
+        CHECK(volume.sync());
+        check_table(disk, info, 1, true);
+        auto current = fresh.value()->read(0, kept);
+        CHECK(
+            current && current.value().size == kept
+            && !std::memcmp(current.value().data.data(), replacement.data(), kept)
+        );
+        CHECK(fresh.value()->release());
+        if (iteration == fs::FatFileSystem::max_nodes)
+        {
+            fs::FatFileSystem remounted;
+            CHECK(remounted.mount(disk));
+            auto* survivor = remounted.root()->lookup("orphan.txt");
+            CHECK(survivor);
+            auto bytes = survivor->read(0, replacement.size());
+            CHECK(
+                bytes && bytes.value().size == kept && !std::memcmp(bytes.value().data.data(), replacement.data(), kept)
+            );
+            return;
+        }
+        CHECK(root->remove("orphan.txt", false));
+        CHECK(volume.sync());
+        check_table(disk, info, 0, true);
+    }
+}
 
 int main(int argc, char** argv)
 {
@@ -106,6 +239,11 @@ int main(int argc, char** argv)
     }
     auto* root = volume.root();
     CHECK(root);
+    if (std::strcmp(argv[2], "orphans") == 0 || std::strcmp(argv[2], "partial") == 0)
+    {
+        orphan_model(disk, volume, argc == 4 ? std::strtoul(argv[3], nullptr, 10) : 0);
+        return 0;
+    }
     if (std::strcmp(argv[2], "fault") == 0)
     {
         CHECK(argc == 4);
