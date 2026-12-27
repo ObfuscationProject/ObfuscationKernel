@@ -144,6 +144,31 @@ void transitions()
     assert(s.shutdown() && s.shutdown() && !s.change_session(3, true));
 }
 
+void running_progress()
+{
+    for (unsigned path = 0; path < 3; ++path)
+    {
+        Fixture f;
+        f.run();
+        auto& d = f.device;
+        assert(d.consume() && d.consume() && f.s.service() && f.s.queued() == refill);
+        d.consume_on_submit = path == 2;
+        while (d.depth > (d.consume_on_submit ? 1U : 0U))
+        {
+            assert(d.consume());
+        }
+        const auto status = path == 1 ? f.s.drain(f.owner) : f.write();
+        assert(status.code() == StatusCode::broken_pipe && f.s.state() == State::xrun);
+        const auto p = f.s.progress();
+        assert(p.submitted == target * period_frames && p.completed == p.submitted && !p.discarded);
+        assert(p.missed_refills == 1 && !p.underruns && d.stops == 1 && d.last_discard);
+    }
+    Fixture f;
+    f.run();
+    assert(f.device.consume() && f.write() && f.s.queued() == target);
+    assert(f.device.consume() && f.s.drain(f.owner) && f.s.queued() == target - 1);
+}
+
 void stop_position()
 {
     for (bool race : {false, true})
@@ -390,6 +415,7 @@ int main()
     p.consume();
     assert(!p.completed);
     transitions();
+    running_progress();
     stop_position();
     terminal_batches();
     failures();

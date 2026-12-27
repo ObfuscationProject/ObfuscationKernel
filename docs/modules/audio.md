@@ -29,6 +29,19 @@ work, recheck after enabling notifications and return without waiting on
 control commands or waking files under a driver lock. Control waits must
 be bounded and independent of user dispatch and worker tasks.
 
+Running writes and DRAIN reap before committing, under the same gate.
+Return all current consumption as of that poll unless reporting a terminal
+event. Six unique tokens fit. Stale or duplicate records must never crowd
+out current progress. The poll is the drain cutoff. Prior exhaustion
+returns EPIPE and requires recovery.
+
+A refill must preserve exhaustion racing the poll and publication. Check
+through publication even without hardware XRUN support. Return
+`Status::broken_pipe()` without accepting data on a missed refill, or
+latch a current-epoch underrun for the next reap and repost if driven.
+Never clear that indication on submit. If continuity is uncertain, report
+the gap conservatively. A pending terminal error takes precedence.
+
 After configure the service samples `position().completed` as a baseline.
 Count frames in whole consumed periods modulo 2^64 from that point.
 On successful stop leave the final value stable until the next configure.

@@ -246,6 +246,13 @@ public:
         {
             return Status::invalid_argument();
         }
+        if (state_ == State::running)
+        {
+            if (auto status = update_running(); !status)
+            {
+                return status;
+            }
+        }
         if (queued_ == periods || blocked_)
         {
             return Status::would_block();
@@ -261,6 +268,11 @@ public:
                 const Token token{epoch_, serial_ + 1};
                 if (auto status = device_->submit(token, pcm); !status)
                 {
+                    if (state_ == State::running && status.code() == StatusCode::broken_pipe)
+                    {
+                        auto stopped = missed_refill();
+                        return stopped ? status : stopped;
+                    }
                     if (status.code() != StatusCode::would_block)
                     {
                         return lose();
@@ -305,6 +317,10 @@ public:
         if (state_ != State::running)
         {
             return Status::invalid_argument();
+        }
+        if (auto status = update_running(); !status)
+        {
+            return status;
         }
         transition(State::draining);
         return {};
@@ -422,13 +438,25 @@ public:
         }
         if (!queued_ && state_ == State::running)
         {
-            ++progress_.missed_refills;
-            return stop(State::xrun, true);
+            return missed_refill();
         }
         return {};
     }
 
 private:
+    // Resolve exhaustion while it still belongs to the running stream.
+    Status update_running()
+    {
+        auto status = service();
+        return state_ == State::xrun ? Status::broken_pipe() : status;
+    }
+
+    Status missed_refill()
+    {
+        ++progress_.missed_refills;
+        return stop(State::xrun, true);
+    }
+
     [[nodiscard]] bool streaming() const
     {
         return state_ == State::running || state_ == State::draining || state_ == State::prepared;

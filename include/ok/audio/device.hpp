@@ -62,10 +62,12 @@ class PlaybackDevice
 public:
     [[nodiscard]] virtual Format capabilities() const = 0;
     virtual Status configure(Format format) = 0;
-    // Copy before returning. Would-block accepts nothing.
+    // Copy before returning. Would-block and broken-pipe accept nothing.
+    // If running dry at publication, return broken-pipe or latch and post an underrun.
     virtual Status submit(Token token, std::span<const std::byte> pcm) = 0;
     virtual Status start() = 0;
     // Poll the transport without blocking. Tag terminal events with the epoch and zero frames.
+    // Report all current consumption as of the poll unless returning a terminal event.
     // Report pending loss before XRUN and both before any overflow of the batch.
     virtual Result<u32> reap(std::span<Completion> completions) = 0;
     [[nodiscard]] virtual Position position() const = 0;

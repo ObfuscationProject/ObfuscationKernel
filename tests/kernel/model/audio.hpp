@@ -29,6 +29,14 @@ public:
         {
             return Status::io_error();
         }
+        if (consume_on_submit && !consume())
+        {
+            return Status::io_error();
+        }
+        if (running && !depth)
+        {
+            return Status::broken_pipe();
+        }
         if (blocked || depth == periods)
         {
             return Status::would_block();
@@ -133,7 +141,7 @@ public:
 
     Format format{playback_format};
     bool configured{}, running{}, blocked{}, lost{}, last_discard{}, oversize{};
-    bool consume_on_stop{};
+    bool consume_on_stop{}, consume_on_submit{};
     bool fail_configure{}, fail_start{}, fail_submit{}, fail_stop{}, fail_reset{};
     u32 head{}, depth{}, pending{}, stops{}, resets{};
     u64 timestamp{}, submitted{}, completed{};
