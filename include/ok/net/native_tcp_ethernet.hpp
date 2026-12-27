@@ -150,9 +150,11 @@ public:
             credit_ = reaped.value().credit;
         }
         usize remaining = budget;
+        std::array<bool, NativeTcpStreamService::Table::connection_slots> skipped{};
         const auto transmit = [&](std::optional<usize> reply) -> Result<bool>
         {
-            auto prepared = tcp.endpoints().prepare_packet(std::span{outgoing_}.subspan(14), now, false, false, reply);
+            auto prepared =
+                tcp.endpoints().prepare_packet(std::span{outgoing_}.subspan(14), now, false, false, reply, skipped);
             if (!prepared)
             {
                 return retire(tcp, waits, prepared.status());
@@ -167,15 +169,21 @@ public:
             auto framed = nic->output(outgoing_, packet.length, true);
             if (!framed || !framed.value())
             {
-                if (auto committed = tcp.endpoints().complete(packet.ticket, bool(framed), now, !framed); !committed)
+                bool route_failed = false;
+                if (!framed)
+                {
+                    // Local failure costs one attempt, never the reserved turn.
+                    skipped[packet.ticket.slot] = true;
+                    const auto code = framed.status().code();
+                    route_failed = code != StatusCode::would_block && code != StatusCode::no_memory
+                                   && code != StatusCode::no_space;
+                }
+                if (auto committed = tcp.endpoints().complete(packet.ticket, bool(framed), now, route_failed);
+                    !committed)
                 {
                     return retire(tcp, waits, committed);
                 }
-                if (!framed)
-                {
-                    remaining = 0;
-                }
-                return bool(framed);
+                return true;
             }
             auto copied = transport.try_transmit({outgoing_.data(), framed.value()});
             auto committed = tcp.endpoints().complete(packet.ticket, bool(copied), now);

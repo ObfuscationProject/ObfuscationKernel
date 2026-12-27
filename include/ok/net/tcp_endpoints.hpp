@@ -1227,7 +1227,8 @@ private:
         u64 now,
         std::optional<bool> local,
         bool advance_timers,
-        std::optional<usize> reply = {}
+        std::optional<usize> reply = {},
+        std::span<const bool> skipped = {}
     )
     {
         if (auto s = command_time(now); !s)
@@ -1263,8 +1264,8 @@ private:
         {
             const usize i = reply ? *reply : (cursor + checked) % Connections;
             auto& slot = connections_[i];
-            if (!slot.used || slot.terminal || (local && slot.core->peer().address.loopback() != *local)
-                || !ensure_connection(i))
+            if ((!skipped.empty() && skipped[i]) || !slot.used || slot.terminal
+                || (local && slot.core->peer().address.loopback() != *local) || !ensure_connection(i))
             {
                 continue;
             }

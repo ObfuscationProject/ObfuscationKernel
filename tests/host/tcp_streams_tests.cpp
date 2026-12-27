@@ -970,6 +970,36 @@ void ethernet_reply_fairness()
     }
 }
 
+void ethernet_missing_route()
+{
+    auto owner = fixture();
+    auto& f = *owner;
+    const auto good = f.connected();
+    const tcp::Endpoint other{local.address, 32002}, remote{{198, 51, 100, 1}, 8080};
+    auto fd = f.operations.open(f.pid);
+    CHECK(fd && f.operations.bind(f.pid, fd.value(), other));
+    CHECK(f.operations.connect(f.pid, fd.value(), remote, 300, 1));
+    f.take(1);
+    f.ingress(packet(remote, other, 400, 301, tcp_syn | tcp_ack), 2);
+    f.take(2);
+    CHECK(f.nic.remove_route4({}, 0, {}, {}));
+    std::array<std::byte, 1> byte{};
+    Device device;
+    device.credit = 2;
+    for (u32 pass = 0; pass < 3; ++pass)
+    {
+        CHECK(f.service.write(f.stream(good), byte));
+        device.push(ethernet(packet(remote, other, 401 + pass, 301, tcp_ack, byte)));
+        device.push(ethernet(packet(remote, other, 401 + pass, 301, tcp_ack, byte)));
+        CHECK(f.executor.poll(f.service, f.udp, f.waits, device, f.iss, 3 + pass * 2000));
+        CHECK(f.nic.stats().no_route == pass + 1);
+        CHECK(device.sent == pass + 1);
+        auto ip = wire::ipv4(device.outgoing[pass].view().subspan(14));
+        CHECK(ip && ip.value().destination == peer.address.ipv4());
+        f.ingress(packet(peer, local, 201, 102 + pass, tcp_ack), 3 + pass * 2000);
+    }
+}
+
 void ethernet_unsent_ack()
 {
     auto owner = fixture();
@@ -1360,6 +1390,7 @@ int main()
     ipv6_accept();
     socket_state_and_options();
     ethernet_reply_fairness();
+    ethernet_missing_route();
     ethernet_unsent_ack();
     dad_receive_backlog();
     ethernet_ack_batch();

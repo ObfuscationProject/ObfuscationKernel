@@ -158,7 +158,8 @@ Layers:
   retains its normal deadline. Unroutable resets are discarded.
   In a receive batch, targeted replies leave the last credit and packet
   attempt for interface controls, resolved frames and round-robin TCP.
-  Neither a targeted reply nor loopback moves the Ethernet TCP cursor.
+  Failed output costs one attempt and skips that slot for the pass.
+  Targeted replies and loopback leave the Ethernet TCP cursor alone.
   All transmissions depend on credit. Attempts at the same millisecond
   reuse the connection's timer decisions.
 - An advancing ACK consumes send credit. Only a fresh window report
