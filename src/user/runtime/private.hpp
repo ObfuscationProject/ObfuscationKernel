@@ -1567,9 +1567,9 @@ extern const net::TcpWaitStats* tcp_wait_stats;
 extern const net::TransmitBacklog<>* transmit_backlog_stats;
 void report_network_waits();
 
-// A UDP socket's poll channel (udp_receive, its slot): the receive-change
-// pass wakes it for each socket whose readiness moved, and every socket when
-// the executor's did (transmit credit, link failure).
+// Output watches also link this channel for shared device credit.
+inline constexpr u64 udp_credit_channel = ~u64{0};
+
 [[nodiscard]] constexpr u64 udp_poll_channel(u32 endpoint)
 {
     return endpoint & 0xffu;
@@ -1609,10 +1609,8 @@ std::optional<i64> resume_futex(
 // The poll audit's probed waiter (spec 4.10): readiness no wake reported
 // completes its wait and counts poll_audit_ready.
 void audit_probed_poll(Kernel& kernel, sched::ThreadRef chosen);
-// Under the network service gate: whether the UDP executor's readiness moved
-// (transmit credit, link failure) since notify_udp_receives last woke every
-// socket's channel, a wake every UDP poll is still owed (spec 4.10).
-[[nodiscard]] bool udp_executor_wake_owed(Kernel& kernel);
+// The poll audit checks credit only for output watches.
+[[nodiscard]] bool udp_executor_wake_owed(Kernel& kernel, bool credit = false);
 // Installs the lock-violation recorder and arms require_bkl; once,
 // just before secondary CPUs are admitted (src/user/runtime/interrupts.cpp).
 void arm_kernel_checks();

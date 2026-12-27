@@ -393,7 +393,7 @@ sched::WakeSource udp_wake_source(const Result<net::NativeUdpReceiveReadiness>& 
 Status native_udp_receive_post_arm(Kernel& kernel, const NativeUdpReceiveWait& wait)
 {
     const auto ready = kernel.native_udp_executor().readiness(kernel.native_udp(), wait.endpoint);
-    if (!ready || !ready.value().may_wait(wait.observed_receive, wait.observed_executor))
+    if (!ready || !ready.value().may_receive_wait(wait.observed_receive))
     {
         if (!kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready, udp_wake_source(ready)))
         {
@@ -412,7 +412,7 @@ Result<bool> evaluate_native_udp_receive(Kernel& kernel, const NativeUdpReceiveW
     const auto ready = kernel.native_udp_executor().readiness(kernel.native_udp(), wait.endpoint);
     const auto* description = kernel.scheduler().open_description(wait.retained_description);
     if (ready && description && !(description->flags & posix::o_NONBLOCK)
-        && ready.value().may_wait(wait.observed_receive, wait.observed_executor))
+        && ready.value().may_receive_wait(wait.observed_receive))
     {
         return false;
     }
@@ -504,7 +504,7 @@ i64 begin_native_udp_receive(
     }
     wait.observed_receive = snapshot.value().receive.sequence;
     wait.observed_executor = snapshot.value().executor.readiness_sequence;
-    if (!snapshot.value().may_wait(wait.observed_receive, wait.observed_executor))
+    if (!snapshot.value().may_receive_wait(wait.observed_receive))
     {
         retire_native_udp_receive(kernel, object);
         if (!runtime_failure)
@@ -601,7 +601,7 @@ i64 resume_native_udp_receive(
     }
     wait.observed_receive = snapshot.value().receive.sequence;
     wait.observed_executor = snapshot.value().executor.readiness_sequence;
-    if (!snapshot.value().may_wait(wait.observed_receive, wait.observed_executor))
+    if (!snapshot.value().may_receive_wait(wait.observed_receive))
     {
         return finish_result(-5);
     }
@@ -1357,7 +1357,7 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
     const auto ready = kernel.native_udp_executor().readiness(kernel.native_udp(), wait.endpoint);
     const auto* description = kernel.scheduler().open_description(wait.retained_description);
     if (!ready || !description || !linux_udp_installed(kernel, wait) || (description->flags & posix::o_NONBLOCK)
-        || !ready.value().may_wait(wait.observed_receive, wait.observed_executor))
+        || !ready.value().may_receive_wait(wait.observed_receive))
     {
         // An expiry can claim the same retry before the packet wake.
         if (!scheduler.complete_wait(wait.ticket, sched::WaitCompletion::ready, udp_wake_source(ready))
@@ -1509,7 +1509,7 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
     }
     wait.observed_receive = ready.value().receive.sequence;
     wait.observed_executor = ready.value().executor.readiness_sequence;
-    if (!ready.value().may_wait(wait.observed_receive, wait.observed_executor))
+    if (!ready.value().may_receive_wait(wait.observed_receive))
     {
         return finish(linux_udp_receive_errno<profile>(lu::UdpErrno::e_io));
     }
@@ -1712,24 +1712,23 @@ Status linux_udp_receive_post_arm(Kernel& kernel, const LinuxUdpReceiveWait& wai
     return {};
 }
 
-// Re-evaluates the receive waiters of UDP sockets whose readiness moved since
-// the previous pass, or of every socket once the executor's own readiness
-// moved (a link failure ends every wait).
-bool udp_executor_wake_owed(Kernel& kernel)
+bool udp_executor_wake_owed(Kernel& kernel, bool credit)
 {
     const auto state = kernel.native_udp_executor().state();
-    return state.readiness_sequence != udp_executor_seen || state.failed != udp_executor_failed_seen;
+    const bool failed = state.failed || !kernel.native_udp().status();
+    return failed != udp_executor_failed_seen
+           || (credit && state.transmit_credit && state.readiness_sequence != udp_executor_seen);
 }
 
 Status notify_udp_receives(Kernel& kernel)
 {
-    // Network service state (net/service_gate.hpp).
     const net::ServiceScope net_service;
-    // A failed executor ends every wait without advancing its sequence.
     const auto state = kernel.native_udp_executor().state();
-    const bool all = state.readiness_sequence != udp_executor_seen || state.failed != udp_executor_failed_seen;
+    const bool failed = state.failed || !kernel.native_udp().status();
+    const bool all = failed != udp_executor_failed_seen;
+    const bool credit = state.transmit_credit && state.readiness_sequence != udp_executor_seen;
     udp_executor_seen = state.readiness_sequence;
-    udp_executor_failed_seen = state.failed;
+    udp_executor_failed_seen = failed;
     Status failure{};
     const auto evaluate = [&](sched::WaitTicket ticket) -> bool
     {
@@ -1788,9 +1787,7 @@ Status notify_udp_receives(Kernel& kernel)
         // Not a receive wait (none other enlists here): drop it.
         return true;
     };
-    // The UDP wake sites of poll (spec 4.3): each socket whose readiness
-    // moved wakes its poll channel; a move of the executor's readiness
-    // (transmit credit, link failure) wakes every socket's.
+    // Every poll watches its socket for errors, including output-only polls.
     auto& scheduler = kernel.scheduler();
     const auto source = interrupt::event_wake_source(interrupt::EventSource::network);
     kernel.native_udp().take_changed(
@@ -1799,8 +1796,8 @@ Status notify_udp_receives(Kernel& kernel)
             if (!all)
             {
                 udp_receive_queue(handle).notify(scheduler, evaluate);
+                scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_poll_channel(handle), source);
             }
-            scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_poll_channel(handle), source);
         }
     );
     if (all)
@@ -1813,6 +1810,10 @@ Status notify_udp_receives(Kernel& kernel)
         {
             scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_poll_channel(slot), source);
         }
+    }
+    else if (credit)
+    {
+        scheduler.wake_waiters(sched::ThreadWaitReason::udp_receive, udp_credit_channel, source);
     }
     if (udp_receive_rescan)
     {

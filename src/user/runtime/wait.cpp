@@ -289,8 +289,8 @@ void add_channel(PollChannels& channels, usize& count, bool& unwatched, sched::T
 // The channels whose wakes cover every readiness source poll_ready consults
 // for the watched descriptors: pipe and UNIX stream buffers (read side,
 // write side, their peers' closes), a UNIX listener's accept queue, PTY
-// endpoints, the console input, UDP sockets (the receive-change pass, which
-// also follows transmit credit), TCP streams (their wait pass), eventfd
+// endpoints, the console input, UDP sockets and shared transmit credit,
+// TCP streams (their wait pass), eventfd
 // counters, timerfd settings (plus the timer's next expiration as a
 // deadline) and, for an epoll instance, the channels of what it watches.
 // Regular files, memfds and console output are always ready and need none.
@@ -332,6 +332,10 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
     else if (description->native_udp_handle)
     {
         add_channel(channels, count, unwatched, Reason::udp_receive, udp_poll_channel(description->native_udp_handle));
+        if (output && description->writable)
+        {
+            add_channel(channels, count, unwatched, Reason::udp_receive, udp_credit_channel);
+        }
     }
     else if (description->pty_endpoint)
     {
@@ -2284,7 +2288,8 @@ bool poll_wake_owed(Kernel& kernel, const PollWait& wait)
         if (channel.reason == Reason::udp_receive)
         {
             const net::ServiceScope net;
-            if (kernel.native_udp().changed_slot(static_cast<usize>(channel.key)) || udp_executor_wake_owed(kernel))
+            if (kernel.native_udp().changed_slot(static_cast<usize>(channel.key))
+                || udp_executor_wake_owed(kernel, channel.key == udp_credit_channel))
             {
                 return true;
             }

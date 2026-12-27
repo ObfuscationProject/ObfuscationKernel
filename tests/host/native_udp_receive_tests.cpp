@@ -417,8 +417,7 @@ void icmp_refusal_wakes_receiver(Kernel& kernel)
 
 // A blocking poll over UDP sockets sleeps on its socket's wait channel
 // (spec 4.3): an idle pass does not complete it, and a datagram wakes the
-// channel so the next pass completes it. Asking for POLLOUT watches the same
-// channel, which the executor's readiness moves (transmit credit) also wake.
+// channel so the next pass completes it. POLLOUT additionally watches shared credit.
 usize udp_poll_links(Kernel& kernel, u32 endpoint)
 {
     return kernel.scheduler().wait_channels().linked(
@@ -468,7 +467,13 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
         mock::entry_trap = {hw::TrapKind::timer};
         return poll_wait(g.pid);
     };
+    auto& observer = const_cast<net::NativeUdpExecutor&>(kernel.native_udp_executor());
     auto* wait = arm_poll(OK_POLLIN);
+    CHECK(observer.observe_shared_link(8, 0, 0));
+    CHECK(native::notify_udp_receives(kernel));
+    expect(caller.wait_registration.active());
+    CHECK(observer.observe_shared_link(0, 0, 0));
+    CHECK(native::notify_udp_receives(kernel));
     expect(wait && udp_poll_links(kernel, g.endpoint) == 1);
     for (usize pass = 0; pass < 3; ++pass)
     {
@@ -493,6 +498,30 @@ void poll_sleeps_on_socket_queue(Kernel& kernel)
     expect(native::step(kernel));
     expect(!caller.syscall_pending && result(kernel, g) == 1);
     CHECK(kernel.native_udp().consume(g.endpoint));
+    wait = arm_poll(OK_POLLOUT);
+    CHECK(wait);
+    CHECK(observer.observe_shared_link(1, 0, 0));
+    expect(native::udp_executor_wake_owed(kernel, true) && !native::udp_executor_wake_owed(kernel));
+    expect(native::step(kernel));
+    expect(!caller.syscall_pending && result(kernel, g) == 1);
+    std::memcpy(&entry, mock::memory.data() + 896, sizeof(entry));
+    expect(entry.revents == OK_POLLOUT);
+    CHECK(observer.observe_shared_link(0, 0, 0));
+    CHECK(native::notify_udp_receives(kernel));
+    const auto owner = arm(kernel, g);
+    const auto before = native::udp_wait_statistics();
+    for (usize left = 65536; left;)
+    {
+        CHECK(observer.observe_shared_link(1, 0, 0));
+        CHECK(native::notify_udp_receives(kernel));
+        CHECK(observer.observe_shared_link(0, 0, 0));
+        CHECK(native::notify_udp_receives(kernel));
+        left -= left < 1460 ? left : 1460;
+    }
+    expect(native::udp_wait_statistics().evaluated == before.evaluated);
+    expect(caller.wait_registration.active() && native::native_udp_receive_objects.resolve(owner));
+    packet(kernel, g.port, payload);
+    resume(kernel, g, 3);
     // The poll audit (spec 4.10): a datagram whose wake is lost (its change
     // taken without waking the channel, as a missing wake site would) leaves
     // the poll parked until an audit probes it. The probed pick evaluates it

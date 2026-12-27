@@ -32,10 +32,14 @@ struct NativeUdpReceiveReadiness
     NativeUdpReadiness receive{};
     NativeUdpExecutorState executor{};
 
+    [[nodiscard]] bool may_receive_wait(u64 observed_receive) const
+    {
+        return receive.may_wait(observed_receive) && !executor.failed;
+    }
+
     [[nodiscard]] bool may_wait(u64 observed_receive, u64 observed_executor) const
     {
-        return receive.may_wait(observed_receive) && !executor.failed
-               && executor.readiness_sequence == observed_executor;
+        return may_receive_wait(observed_receive) && executor.readiness_sequence == observed_executor;
     }
 };
 

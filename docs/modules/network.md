@@ -54,7 +54,9 @@ Layers:
   wildcard covers every address in that family even while connected.
   Distinct specific addresses can share a port. Delivery chooses the most
   specific matching local address and peer. Changes in local writability
-  wake poll waiters even when the NIC has no transmit credit.
+  wake poll waiters even when the NIC has no transmit credit. Only output
+  watches link the shared transmit-credit channel. Link failure wakes
+  all socket polls and blocked receivers.
 - The 16 UDP sockets share 64 datagram slots. Each socket retains two
   guaranteed slots (the SDK queue capacity) and can hold eight in total
   (11,776 payload bytes reported by SO_RCVBUF). Of 32 extra slots, up to
