@@ -29,6 +29,8 @@
 #include "ok/fs/ext4/layout.hpp"
 #undef private
 
+#include "ok/fs/fat_fs.hpp"
+
 using namespace ok;
 using namespace ok::fs;
 using Bytes = std::vector<std::byte>;
@@ -60,7 +62,7 @@ public:
     {
         enter();
         leave();
-        return {bytes.size() / 512, 512, true};
+        return {bytes.size() / 512, 512, !read_only};
     }
 
     Status read_blocks(u64 first, std::span<std::byte> output) override
@@ -75,6 +77,11 @@ public:
     Status write_blocks(u64 first, std::span<const std::byte> input) override
     {
         enter();
+        if (read_only)
+        {
+            leave();
+            return Status::io_error("disk became read-only");
+        }
         CHECK(first * 512 + input.size() <= bytes.size());
         std::memcpy(bytes.data() + first * 512, input.data(), input.size());
         writes.fetch_add(1);
@@ -91,6 +98,7 @@ public:
     }
 
     Bytes bytes;
+    bool read_only{};
     std::atomic<int> inside{0};
     std::atomic<bool> overlap{false};
     std::atomic<usize> writes{0}, flushes{0};
@@ -329,6 +337,62 @@ void concurrent_replacement(const Bytes& image)
     }
     CHECK(vfs->lookup("/mnt/config") && !vfs->lookup("/mnt/t0") && !vfs->lookup("/mnt/t1"));
     CHECK(fs->sync() && !disk.overlap && gate_open(*fs));
+}
+
+// A failed checkpoint must not block changes on a separately mounted volume.
+void mixed_volumes(const Bytes& image, const char* fat_image)
+{
+    Disk disk(image);
+    Disk media(load(fat_image));
+    auto fs = std::make_unique<Ext4FileSystem>();
+    auto fat = std::make_unique<FatFileSystem>();
+    CHECK(fs->mount(disk) && fs->durable() && fat->mount(media));
+    auto vfs = std::make_unique<VirtualFileSystem>();
+    CHECK(vfs->create("/store", NodeType::directory) && vfs->mount("/store", *fs->root()));
+    CHECK(vfs->create("/media", NodeType::directory) && vfs->mount("/media", *fat->root()));
+    CHECK(vfs->create("/store/cover", NodeType::directory));
+    CHECK(vfs->mount("/store/cover", *fat->root()));
+    CHECK(vfs->create("/media/Folder", NodeType::directory));
+    CHECK(vfs->mount_ram_owned("/store/cover/Folder"));
+    CHECK(vfs->create("/media/file", NodeType::regular));
+    CHECK(vfs->create("/store/active", NodeType::regular));
+    CHECK(vfs->rename("/store/active", "/media/file").code() == StatusCode::cross_device);
+    CHECK(vfs->link("/store/active", "/media/other").code() == StatusCode::cross_device);
+    CHECK(vfs->rmdir("/media/F0000001.DAT").code() == StatusCode::busy);
+
+    disk.inside_hook = [](Disk& self) { self.read_only = true; };
+    disk.hold_cpu = 3 + 1;
+    std::thread writer(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu(3);
+            CHECK(fs->sync().code() == StatusCode::io_error);
+        }
+    );
+    wait_for(disk.held);
+    std::atomic<bool> done{};
+    std::thread lookup(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu(4);
+            CHECK(fs->root()->lookup_child_retained("active").status().code() == StatusCode::io_error);
+            done = true;
+        }
+    );
+    while (!(smp::cpu_mode(4) & smp::cpu_mode_spinning) && !done)
+    {
+        std::this_thread::yield();
+    }
+    CHECK(!done);
+    disk.go = true;
+    writer.join();
+    lookup.join();
+    CHECK(gate_open(*fs) && !disk.overlap && fs->failed_);
+    CHECK(vfs->stat("/store/active").status().code() == StatusCode::io_error);
+    CHECK(vfs->unlink("/store/active").code() == StatusCode::io_error);
+    CHECK(vfs->unlink("/media/FILE"));
+    CHECK(vfs->rmdir("/media/folder").code() == StatusCode::busy);
+    CHECK(fat->sync());
 }
 
 // Two CPUs write, read back and fsync their own files and a shared one; every
@@ -585,7 +649,7 @@ void recorded_rank(const Bytes& image)
 
 int main(int argc, char** argv)
 {
-    CHECK(argc == 2 || argc == 3);
+    CHECK(argc >= 2 && argc <= 4);
     testing::ext4_clock::reset();
     const auto image = load(argv[1]);
     commit_access(image);
@@ -596,7 +660,11 @@ int main(int argc, char** argv)
     inline_release(image);
     recorded_rank(image);
     CHECK(testing::ext4_clock::calls() == 0);
-    if (argc == 3)
+    if (argc == 4)
+    {
+        mixed_volumes(load(argv[2]), argv[3]);
+    }
+    if (argc >= 3)
     {
         commit_access(load(argv[2]));
         concurrent_replacement(load(argv[2]));

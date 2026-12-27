@@ -4181,13 +4181,25 @@ Result<bool> VirtualFileSystem::protects_mount(Node& node)
         }
     }
     OK_PATH_COUNT(sweeps);
+    const auto* provider = node.filesystem_identity();
     for (const auto& mount : mounts_)
     {
         if (!mount.attached())
         {
             continue;
         }
+        if (mount.root == &node || mount.covered == &node)
+        {
+            return true;
+        }
+        // Each outer mount has its own entry. Stay in the covering directory's filesystem.
+        const auto* owner = mount.covered->filesystem_identity();
+        if (provider && owner && provider != owner)
+        {
+            continue;
+        }
         auto current = PathHandle{mount.covered, mount.covered_mount_id};
+        const PathHandle root{current.mount_id ? mounts_[current.mount_id - 1].root : root_, current.mount_id};
         if (auto status = current.node->retain(); !status)
         {
             return status;
@@ -4198,11 +4210,11 @@ Result<bool> VirtualFileSystem::protects_mount(Node& node)
         {
             for (usize depth = 0; depth < max_ram_nodes; ++depth)
             {
-                if (current.node == &node || mount.root == &node)
+                if (current.node == &node)
                 {
                     return true;
                 }
-                auto parent = parent_reference(current, root_handle());
+                auto parent = parent_reference(current, root);
                 if (!parent)
                 {
                     return parent.status();

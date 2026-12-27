@@ -17,6 +17,10 @@ covered node in its parent mount, so `/mount/../tmp` resolves through the
 parent namespace. Borrowed, owned and RAM mounts reject an attached path or a
 resolved mount root with `busy`. This includes FAT case variants and 8.3
 aliases. The same provider can still be mounted at distinct points.
+Removal and rename protect covered directories and their ancestors through
+every alias. Each mount supplies its own ancestor walk up to the local
+root. A quarantined ext4 volume does not prevent changes on a separate
+FAT volume, even when one attachment of that volume is under ext4.
 
 The VFS registers a provider device number when it publishes the first
 mount of that provider. Failed attempts consume neither registry capacity

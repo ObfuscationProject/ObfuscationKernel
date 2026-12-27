@@ -16,6 +16,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from test_fat_fs import sparse_fat32
+
 TESTS = (
     ("ext4-gate-concurrency", "tests/host/ext4_gate_concurrency_tests.cpp"),
     ("vfs-ext4-callback-lock-control", "tests/host/vfs_ext4_callback_lock_control.cpp"),
@@ -55,6 +57,8 @@ def main():
         subprocess.run(["mke2fs", "-q", "-t", "ext4", "-b", "4096", "-I", "256",
                         "-O", "none,has_journal,extent,filetype,sparse_super,large_file,metadata_csum,dir_index",
                         "-E", "lazy_itable_init=0,lazy_journal_init=0", "-m", "0", str(journal), "8M"], check=True)
+        fat = directory / "fat.img"
+        sparse_fat32(fat)
         for label, defines in (("debug", ["-DOK_LOCK_DEBUG"]), ("release", [])):
             for name, test in TESTS:
                 replacement = name == "ext4-gate-concurrency"
@@ -64,11 +68,12 @@ def main():
                     "-fno-exceptions", "-pthread", "-DOK_ARCH_TARGET_X86_64", "-DOK_EXT4_GATE_MODEL", *flags, *defines,
                     *(["-DOK_HOSTED_LOCK_MODEL"] if replacement else []),
                     f"-I{root / 'include'}", str(root / test), *(str(root / source) for source in SOURCES),
+                    *([str(root / "src/fs/fat.cpp"), str(root / "src/fs/fat_fs.cpp")] if replacement else []),
                     "-o", str(binary)], check=True)
                 # ThreadSanitizer needs a fixed address layout.
                 launcher = ["setarch", "-R"] if args.tsan else []
                 for image in images:
-                    extra = [str(journal)] if replacement and image == images[0] else []
+                    extra = [str(journal), str(fat)] if replacement and image == images[0] else []
                     subprocess.run([*launcher, str(binary), str(image), *extra], check=True,
                                    env=dict(os.environ, TSAN_OPTIONS="halt_on_error=1") if args.tsan else None)
                 print(f"PASS {name} ({label}): {len(images)} images; model scope, hosted CPUs", flush=True)
