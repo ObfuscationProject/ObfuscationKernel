@@ -305,8 +305,8 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
     auto& channels = scan.channels;
     auto& count = scan.count;
     auto& unwatched = scan.unwatched;
-    const auto* description = scheduler.open_description(id);
-    if (!description || !description->references)
+    const auto* description = scheduler.referenced_description(id);
+    if (!description)
     {
         return;
     }
@@ -467,8 +467,8 @@ usize poll_channels(Kernel& kernel, const PollWait& wait, ChannelScan& scan)
 u64 edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
 {
     const auto id = wait.descriptions[index];
-    const auto* description = kernel.scheduler().open_description(id);
-    if (!description || !description->references)
+    const auto* description = kernel.scheduler().referenced_description(id);
+    if (!description)
     {
         return u64{1} << 32;
     }
@@ -603,8 +603,8 @@ Result<usize> arm_poll(
 template <posix::ReadinessPolicy Policy>
 Result<posix::DescriptorReadiness> retained_description_readiness(Kernel& kernel, u16 id, posix::ReadyEvents requested)
 {
-    const auto* description = kernel.scheduler().open_description(id);
-    if (!description || !description->references)
+    const auto* description = kernel.scheduler().referenced_description(id);
+    if (!description)
     {
         return posix::DescriptorReadiness{.events = posix::ReadyEvents::invalid};
     }
@@ -630,8 +630,8 @@ u16 nested_epoll_events(Kernel& kernel, const PollWait& outer, u16 id);
 // (nested_epoll_events), the others by desktop.cpp.
 bool desktop_readiness(Kernel& kernel, const PollWait& wait, u16 id, u16& events)
 {
-    const auto* description = kernel.scheduler().open_description(id);
-    if (!description || !description->references || !description->desktop)
+    const auto* description = kernel.scheduler().referenced_description(id);
+    if (!description || !description->desktop)
     {
         return false;
     }

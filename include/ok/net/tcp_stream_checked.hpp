@@ -78,21 +78,18 @@ public:
         {
             return Return{Status::denied("TCP process/service is not canonical")};
         }
-        const auto* slot = process->fd_table().entry(fd);
-        const auto* open = slot && slot->used ? scheduler_.open_description(slot->description) : nullptr;
-        if (!open || !open->references || !open->native_tcp_handle || open->native_shared_file
-            || !service_.valid(open->native_tcp_handle))
+        if (scheduler_.shutdown_admission_closed())
+        {
+            return Return{Status::denied("scheduler shutdown admission is closed")};
+        }
+        auto pin = scheduler_.pin_descriptor(process->resources(), fd, true);
+        const auto* open = pin.get();
+        if (!open || !open->native_tcp_handle || open->native_shared_file || !service_.valid(open->native_tcp_handle))
         {
             return Return{Status::bad_descriptor("TCP operation descriptor is unavailable")};
         }
-        const auto id = slot->description;
-        const auto handle = open->native_tcp_handle;
-        if (auto status = scheduler_.retain_description(id); !status)
-        {
-            return Return{status};
-        }
-        auto result = action(handle);
-        const auto release = scheduler_.release_description(id);
+        auto result = action(open->native_tcp_handle);
+        const auto release = pin.reset();
         if (!release && failure_)
         {
             failure_ = release;
@@ -185,46 +182,34 @@ public:
             }
         } admission{mutating_};
 
-        const auto* process = canonical(pid);
+        auto* process = canonical(pid);
         if (!process)
         {
             return Status::denied("TCP process/service is not canonical");
         }
-        const auto* slot = process->fd_table().entry(listener);
-        const auto* open = slot && slot->used ? scheduler_.open_description(slot->description) : nullptr;
-        if (!open || !slot->installation || !open->references || open->reservation || !open->native_tcp_handle
+        if (scheduler_.shutdown_admission_closed())
+        {
+            return Status::denied("scheduler shutdown admission is closed");
+        }
+        u64 installation{};
+        auto pin = scheduler_.pin_descriptor(process->resources(), listener, true, {}, &installation);
+        const auto* open = pin.get();
+        if (!open || !installation || open->reservation || !open->native_tcp_handle
             || !service_.valid(open->native_tcp_handle) || open->node || open->native_udp_handle
             || open->native_shared_file || open->pipe != sched::invalid_description
             || open->unix_write_pipe != sched::invalid_description || open->console || open->input_console)
         {
             return Status::bad_descriptor("TCP prepared listener is not canonical");
         }
-        const auto id = slot->description;
-        const auto installation = slot->installation;
         const auto handle = open->native_tcp_handle;
         auto state = service_.snapshot(handle);
         if (!state || !state.value().endpoint || state.value().endpoint->kind != tcp::HandleKind::listener)
         {
             return Status::invalid_argument("TCP accept requires a listening stream");
         }
-        if (auto status = scheduler_.retain_description(id); !status)
-        {
-            return status;
-        }
-        auto retire_original = [&]
-        {
-            mutating_ = false;
-            admission.armed = false;
-            const auto status = scheduler_.release_description(id);
-            if (!status && failure_)
-            {
-                failure_ = status;
-            }
-        };
         auto descriptor = scheduler_.prepare_descriptor(pid);
         if (!descriptor)
         {
-            retire_original();
             return descriptor.status();
         }
         admission.armed = false;
@@ -235,7 +220,7 @@ public:
             TcpAcceptReservation{.listener = handle},
             pid,
             listener,
-            id,
+            pin.take_reference(),
             installation,
             nonblocking,
             close_on_exec,

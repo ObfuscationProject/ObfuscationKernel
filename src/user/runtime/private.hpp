@@ -3070,7 +3070,7 @@ private:
             return 0;
         }
         const auto* description = kernel.scheduler().open_description(slot->description);
-        return description && description->references ? description->native_udp_handle : 0;
+        return description ? description->native_udp_handle : 0;
     }
 
     static Result<usize> get_timeout(

@@ -1098,6 +1098,8 @@ public:
 
     [[nodiscard]] OpenFileDescription* open_description(u16 id);
     [[nodiscard]] const OpenFileDescription* open_description(u16 id) const;
+    // The caller keeps the slot or pin alive while using the result.
+    [[nodiscard]] const OpenFileDescription* referenced_description(u16 id) const;
     // The position lock of a description in this table; null for any other.
     [[nodiscard]] DescriptionPositionLock* position_lock(const OpenFileDescription* description);
     // The process whose resources these are; 0 for the boot resources.
@@ -1392,11 +1394,13 @@ public:
     // the description before the pin goes. A single-threaded caller skips it:
     // only its own thread closes its slots. `required`: pin only that
     // description (an expectation's), taking no reference on another one.
+    // Return the installation token from the same files-lock hold if requested.
     [[nodiscard]] PinnedDescription pin_descriptor(
         ProcessResources& resources,
         i32 fd,
         bool shared,
-        std::optional<u16> required = std::nullopt
+        std::optional<u16> required = std::nullopt,
+        u64* installation = nullptr
     );
 
     // A slot reserved under the files lock between an open's path walk and its

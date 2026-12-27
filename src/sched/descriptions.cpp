@@ -786,11 +786,19 @@ Status SchedulerState::close_on_exec_descriptors(ProcessResources& resources)
     );
 }
 
+const OpenFileDescription* SchedulerState::referenced_description(u16 id) const
+{
+    const OfdGuard table(ofd_table_);
+    const auto* open = open_description(id);
+    return open && open->references ? open : nullptr;
+}
+
 PinnedDescription SchedulerState::pin_descriptor(
     ProcessResources& resources,
     i32 fd,
     bool shared,
-    std::optional<u16> required
+    std::optional<u16> required,
+    u64* installation
 )
 {
     u16 id = invalid_description;
@@ -807,6 +815,10 @@ PinnedDescription SchedulerState::pin_descriptor(
         if (required && id != *required)
         {
             return {};
+        }
+        if (installation)
+        {
+            *installation = slot->installation;
         }
         if (!shared)
         {

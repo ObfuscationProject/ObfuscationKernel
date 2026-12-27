@@ -41,14 +41,19 @@ public:
             return Status::busy("TCP original description has already been selected");
         }
         attempted_ = true;
-        if (scheduler_.native_tcp_service() != &service_ || scheduler_.find(process.pid()) != &process
+        auto* current = scheduler_.find(process.pid());
+        if (scheduler_.native_tcp_service() != &service_ || current != &process
             || process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited)
         {
             return Status::denied("TCP original process/service is not canonical");
         }
-        const auto* slot = process.fd_table().entry(fd);
-        const auto* open = slot && slot->used ? scheduler_.open_description(slot->description) : nullptr;
-        if (!open || !open->references)
+        if (scheduler_.shutdown_admission_closed())
+        {
+            return Status::denied("scheduler shutdown admission is closed");
+        }
+        auto pin = scheduler_.pin_descriptor(current->resources(), fd, true, {}, &installation_);
+        const auto* open = pin.get();
+        if (!open)
         {
             return TcpDescriptionKind::bad_fd;
         }
@@ -60,15 +65,9 @@ public:
         {
             return Status::io_error("TCP original description has an invalid provider shape");
         }
-        const auto selected = slot->description;
-        if (auto status = scheduler_.retain_description(selected); !status)
-        {
-            return status;
-        }
         pid_ = process.pid();
         fd_ = fd;
-        description_ = selected;
-        installation_ = slot->installation;
+        description_ = pin.take_reference();
         handle_ = open->native_tcp_handle;
         flags_ = open->flags;
         const auto bound = service_.bind_original_operation(
@@ -108,7 +107,7 @@ public:
         const auto* slot = process->fd_table().entry(fd_);
         const auto* open = scheduler_.open_description(description_);
         return slot && slot->used && slot->description == description_ && slot->installation == installation_ && open
-               && open->references && pure(*open) && open->native_tcp_handle == handle_ && service_.valid(handle_);
+               && pure(*open) && open->native_tcp_handle == handle_ && service_.valid(handle_);
     }
 
     [[nodiscard]] bool matches(u64 pid, i32 fd) const

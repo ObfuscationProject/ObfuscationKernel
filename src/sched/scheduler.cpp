@@ -2639,24 +2639,28 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     {
         return Status::would_block("fork process or child table capacity exceeded");
     }
-    // Preflight every duplicated OFD edge before publishing or retaining child state.
-    for (const auto& slot : source->fd_table().entries())
+    // Fork can share an OFD with a free syscall in another process.
     {
-        if (slot.used)
+        const FilesLock::Lock::Guard files(source->resources().files_lock.lock());
+        const OfdTableLock::Guard table(ofd_table_);
+        for (const auto& slot : source->fd_table().entries())
         {
-            const auto* open = open_description(slot.description);
-            if (!open || !open->references)
+            if (slot.used)
             {
-                return Status::bad_descriptor("fork found a stale open description");
-            }
-            usize increment{};
-            for (const auto& other : source->fd_table().entries())
-            {
-                increment += other.used && other.description == slot.description;
-            }
-            if (open->references > ~usize{0} - increment)
-            {
-                return Status::overflow("fork open description references would overflow");
+                const auto* open = open_description(slot.description);
+                if (!open || !open->references)
+                {
+                    return Status::bad_descriptor("fork found a stale open description");
+                }
+                usize increment{};
+                for (const auto& other : source->fd_table().entries())
+                {
+                    increment += other.used && other.description == slot.description;
+                }
+                if (open->references > ~usize{0} - increment)
+                {
+                    return Status::overflow("fork open description references would overflow");
+                }
             }
         }
     }

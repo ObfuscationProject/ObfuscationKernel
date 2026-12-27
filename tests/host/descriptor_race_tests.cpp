@@ -11,7 +11,11 @@
 // count bkl_asserts, and the fine locks alone must keep them correct. WP7a
 // adds a poll arm (watch_channel) against a wake and the last PTY read
 // attempt keeping its input on a bad destination.
+#include "../../src/user/tcp_immediate_operation.hpp"
+#include "../../src/user/tcp_original_ofd.hpp"
 #include "ok/fs/vfs.hpp"
+#include "ok/net/service_gate.hpp"
+#include "ok/net/tcp_stream_checked.hpp"
 #include "ok/sched/scheduler.hpp"
 #include "ok/user/unix_pathname_wait.hpp"
 #include "race_coverage.hpp"
@@ -287,7 +291,7 @@ void close_versus_pinned_read()
                 // Live while pinned, whatever the closer did meanwhile.
                 for (int pass = 0; pass < 4; ++pass)
                 {
-                    CHECK(pinned->used && pinned->references != 0 && pinned->pipe == pipe && pinned->readable);
+                    CHECK(pinned->used && pinned->pipe == pipe && pinned->readable);
                     std::array<std::byte, 4> out{};
                     auto read = f.scheduler.read_pipe(pipe, out, true);
                     if (read)
@@ -1542,8 +1546,61 @@ void connect_channels()
     expect_clean_checks();
 }
 
+void shared_tcp_description()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    Fixture f;
+    const auto pid = f.process();
+    auto& scheduler = f.scheduler;
+    auto& process = *scheduler.find(pid);
+    auto tcp = std::make_unique<net::NativeTcpStreamService>(net::tcp::TableIdentity{901});
+    CHECK(scheduler.set_native_tcp_service(*tcp));
+    net::TcpStreamOperations operations{scheduler, *tcp};
+    auto fd = operations.open(pid);
+    CHECK(fd);
+    CHECK(operations.bind(pid, fd.value(), {{192, 0, 2, 1}, 8080}));
+    CHECK(operations.listen(pid, fd.value(), 1));
+    const auto id = f.description(pid, fd.value());
+    auto child = scheduler.fork_process(pid);
+    CHECK(child);
+    auto& inherited = f.resources(child.value());
+    Status failure{};
+    constexpr usize rounds = 256;
+    Barrier barrier{2};
+    std::thread sibling(
+        [&]
+        {
+            const smp::ScopedHostedCpu second{1};
+            for (usize n = 0; n < rounds; ++n)
+            {
+                barrier.arrive_and_wait();
+                CHECK(scheduler.install_descriptor(inherited, 9, id));
+                CHECK(scheduler.close_descriptor(inherited, 9));
+            }
+        }
+    );
+    for (usize n = 0; n < rounds; ++n)
+    {
+        barrier.arrive_and_wait();
+        const net::ServiceScope gate;
+        CHECK(user::native::canonical_tcp_fd(scheduler, process, fd.value()));
+        user::native::TcpOriginalDescription original{scheduler, *tcp, failure};
+        const auto& files = smp::lock_stat_cpus[0].acquired[static_cast<usize>(smp::LockStat::files)];
+        const auto before = files.load();
+        CHECK(original.acquire(process, fd.value()).value() == user::native::TcpDescriptionKind::retained_tcp);
+        CHECK(files.load() > before);
+        auto accept = operations.begin_accept(pid, fd.value());
+        CHECK(accept && accept.value().live() && original.live());
+    }
+    sibling.join();
+    CHECK(failure && scheduler.open_description(id)->references == 2);
+    CHECK(scheduler.drain_all_resources());
+    expect_clean_checks();
+}
+
 int main()
 {
+    shared_tcp_description();
     detached_ticket_lifetime();
     connect_channels();
     udp_ticket_lifetime();

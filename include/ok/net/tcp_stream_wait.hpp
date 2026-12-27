@@ -161,9 +161,13 @@ public:
         {
             return Status::no_memory("TCP wait record pool is full");
         }
-        const auto* slot = process->fd_table().entry(fd);
-        const auto* open = slot && slot->used ? scheduler_.open_description(slot->description) : nullptr;
-        if (!open || !open->references || !open->native_tcp_handle)
+        if (scheduler_.shutdown_admission_closed())
+        {
+            return Status::denied("scheduler shutdown admission is closed");
+        }
+        auto pin = scheduler_.pin_descriptor(process->resources(), fd, true);
+        const auto* open = pin.get();
+        if (!open || !open->native_tcp_handle)
         {
             return Status::bad_descriptor("TCP wait descriptor is unavailable");
         }
@@ -184,12 +188,8 @@ public:
         {
             return Status::would_block("TCP wait condition is already ready");
         }
-        const auto id = slot->description;
         const auto stream = open->native_tcp_handle;
-        if (auto status = scheduler_.retain_description(id); !status)
-        {
-            return status;
-        }
+        const auto id = pin.take_reference();
         auto ticket = scheduler_.register_current_wait(sched::ThreadWaitReason::tcp_stream, stream.generation);
         if (!ticket)
         {
