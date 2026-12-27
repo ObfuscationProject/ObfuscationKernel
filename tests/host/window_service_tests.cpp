@@ -2594,6 +2594,21 @@ void random_requests(u32 seed)
         }
     }
     {
+        // Another compositor, a mouse at rest: the program under it knows.
+        Desk desk;
+        auto& state = desk.service;
+        static_cast<void>(desk.shown(desk.program, 100, 100));
+        desk.go(110, 120);
+        desk.close(desk.compositor);
+        desk.compositor = {};
+        desk.drain();
+        CHECK(state.open(desk.compositor, 71, nullptr));
+        CHECK(state.connect(desk.compositor, 71, role(OK_WINDOW_ROLE_COMPOSITOR), true));
+        const auto told = desk.only(desk.program, OK_WINDOW_EVENT_POINTER);
+        CHECK(told.size() == 1 && told[0].values[0] == 10 && told[0].values[1] == 20 && told[0].values[2] == 1);
+        desk.finish();
+    }
+    {
         // A window takes a chain of menus with it, each to its own place.
         Desk desk;
         auto& state = desk.service;

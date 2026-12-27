@@ -625,6 +625,7 @@ Status Service::connect(Connection& connection, u32 uid, const ok_window_connect
         compositor_ = &connection;
         connection.role = request.role;
         scene_changed();
+        settle(); // The pointer rests on something, and nobody may move it.
         return Status::success();
     }
     if (request.role != OK_WINDOW_ROLE_PROGRAM)
