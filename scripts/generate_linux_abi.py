@@ -46,6 +46,7 @@ OPERATIONS += ['getitimer', 'setitimer', 'alarm', 'timer_create', 'timer_settime
 OPERATIONS += ['sched_getaffinity', 'sched_setaffinity', 'getcpu']
 OPERATIONS += ['pause']
 OPERATIONS += ['prlimit64', 'getrlimit', 'ugetrlimit', 'setrlimit']
+OPERATIONS += ['sched_yield', 'getgroups', 'setgroups', 'getgroups32', 'setgroups32']
 ERRORS += ['ESRCH']
 ERRORS += ['ENOTTY']
 CONSOLE_IOCTLS = ['TIOCSCTTY', 'TIOCGSID', 'TIOCGPGRP', 'TIOCSPGRP']

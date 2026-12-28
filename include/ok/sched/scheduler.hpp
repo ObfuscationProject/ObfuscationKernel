@@ -511,6 +511,17 @@ public:
         return credentials_;
     }
 
+    // Read by the process's own calls; replaced while it has one thread.
+    [[nodiscard]] const user::GroupList& groups() const
+    {
+        return groups_;
+    }
+
+    void set_groups(const user::GroupList& groups)
+    {
+        groups_ = groups;
+    }
+
     // Word stores: the process's own threads read single ids without the
     // kernel lock (credential_word, WP7b) while a sibling's setuid, under the
     // lock, replaces them.
@@ -796,6 +807,7 @@ private:
     u64 address_space_id_{0};
     ProcessCharges* charges_{};
     user::Credentials credentials_{user::kernel_credentials()};
+    user::GroupList groups_{};
     u8 priority_{scheduler_default_priority};
     u16 cpu_affinity_mask_{cpu_affinity_any};
     u64 dispatch_count_{0};

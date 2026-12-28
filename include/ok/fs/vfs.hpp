@@ -134,6 +134,8 @@ struct Credentials
 {
     u32 uid{default_uid};
     u32 gid{default_gid};
+    // The calling process's own list, which outlives the call; may be null.
+    const user::GroupList* groups{};
 };
 
 // Final attributes of a new node, before publication.
@@ -165,7 +167,7 @@ struct InitialNodeAttributes
     {
         shift = 6;
     }
-    else if (credentials.gid == metadata.gid)
+    else if (credentials.gid == metadata.gid || (credentials.groups && credentials.groups->contains(metadata.gid)))
     {
         shift = 3;
     }
@@ -1110,7 +1112,8 @@ public:
         const ResolveContext& source_context,
         std::string_view source,
         const ResolveContext& target_context,
-        std::string_view target
+        std::string_view target,
+        FinalComponent policy = FinalComponent::no_follow
     );
     // With no_replace an existing target is refused, and one another CPU
     // creates meanwhile is never replaced either.

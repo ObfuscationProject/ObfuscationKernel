@@ -3,6 +3,8 @@
 #include "ok/abi/linux_native.hpp"
 #include "ok/abi/linux_udp_connected_data.hpp"
 #include "ok/abi/linux_udp_name_data.hpp"
+#include "ok/abi/linux_unix_rights_data.hpp"
+#include "ok/sched/scheduler.hpp"
 
 namespace ok::user::native
 {
@@ -16,7 +18,9 @@ enum class LinuxUdpImmediateOperation : u8
     socketcall,
     getsockname,
     connect,
-    getpeername
+    getpeername,
+    sendmsg,
+    recvmsg
 };
 
 // Numeric classification from the pinned Linux/musl inventory; no IO authority.
@@ -35,6 +39,11 @@ template <abi::linux_user::Profile Selected>
     if (number == abi::linux_user::udp_getpeername_numbers[static_cast<usize>(Selected)])
     {
         return LinuxUdpImmediateOperation::getpeername;
+    }
+    constexpr auto messages = abi::linux_user::unix_message_numbers[static_cast<usize>(Selected)];
+    if (number == messages.sendmsg || number == messages.recvmsg)
+    {
+        return number == messages.sendmsg ? LinuxUdpImmediateOperation::sendmsg : LinuxUdpImmediateOperation::recvmsg;
     }
     constexpr std::array<std::array<u32, 5>, 10> numbers{{
         {359, 361, 369, 371, 102},                                     // i386
@@ -79,6 +88,41 @@ template <abi::linux_user::Profile Selected>
     {
         return LinuxUdpImmediateOperation::none;
     }
+    // The number alone does not name the socket of a message call.
+    if (operation == LinuxUdpImmediateOperation::sendmsg || operation == LinuxUdpImmediateOperation::recvmsg)
+    {
+        return LinuxUdpImmediateOperation::none;
+    }
     return operation;
+}
+
+// The same with the caller's descriptors at hand: sendmsg and recvmsg belong to
+// UDP when their descriptor does. A legacy socketcall keeps its message
+// selectors with Unix, since its descriptor is in user memory; musl calls
+// sendmsg and recvmsg by their own numbers everywhere.
+template <abi::linux_user::Profile Selected>
+[[nodiscard]] LinuxUdpImmediateOperation linux_udp_immediate_operation_for_call(
+    const arch::execution::UserFrame& frame,
+    const sched::SchedulerState& scheduler,
+    const sched::ProcessControlBlock& process
+)
+{
+    const auto operation = linux_udp_immediate_operation_for_frame<Selected>(frame);
+    const auto raw = abi::linux_user::NativeBridge<Selected>::decode_call(frame, 1);
+    if (operation != LinuxUdpImmediateOperation::none || !raw)
+    {
+        return operation;
+    }
+    const auto message = linux_udp_immediate_operation<Selected>(raw.value().number);
+    if (message != LinuxUdpImmediateOperation::sendmsg && message != LinuxUdpImmediateOperation::recvmsg)
+    {
+        return LinuxUdpImmediateOperation::none;
+    }
+    const u64 fd = raw.value().arguments[0];
+    return fd <= static_cast<u64>(__INT32_MAX__)
+                   && scheduler.socket_provider(process.resources(), static_cast<i32>(fd))
+                          == sched::SchedulerState::SocketProvider::udp
+               ? message
+               : LinuxUdpImmediateOperation::none;
 }
 } // namespace ok::user::native

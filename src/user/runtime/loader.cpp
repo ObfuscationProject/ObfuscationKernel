@@ -723,9 +723,7 @@ struct Executable
         {
             return Status::denied("file is not executable");
         }
-        if (auto status =
-                fs::require_access(metadata, {kernel.posix().euid(), kernel.posix().egid()}, fs::access_execute);
-            !status)
+        if (auto status = fs::require_access(metadata, kernel.posix().credentials(), fs::access_execute); !status)
         {
             return status;
         }

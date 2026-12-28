@@ -271,6 +271,76 @@ void profile(
         }
         return result;
     };
+    for (usize version = 0; version < (old16 ? 2U : 1U); ++version)
+    {
+        const O set = version ? O::setgroups32 : O::setgroups, get = version ? O::getgroups32 : O::getgroups;
+        const usize width = old16 && !version ? 2 : 4;
+        const u64 address = hw::user_begin + 129;
+        const auto put = [&](usize slot, u32 id)
+        {
+            for (usize i = 0; i < width; ++i)
+            {
+                mock::memory[129 + slot * width + i] =
+                    static_cast<std::byte>(id >> (8 * (C::profile.big_endian ? width - i - 1 : i)));
+            }
+        };
+        const auto groups = [&] { return process->groups(); };
+        process->set_credentials(user::root_credentials());
+        process->set_groups({});
+        CHECK(call(get, {0, 0}) == 0 && call(get, {5, 1}) == 0);
+        put(0, 42);
+        put(1, 65535);
+        CHECK(call(set, {2, address}) == 0);
+        CHECK(groups().count == 2 && groups().contains(42) && groups().contains(65535) && !groups().contains(0));
+        // Only root replaces the list, and only while no sibling can read it.
+        process->set_credentials({.uid = 17, .gid = 27, .euid = 18, .egid = 28});
+        CHECK(call(set, {0, 0}) == -1 && groups().count == 2);
+        process->set_credentials(user::root_credentials());
+        const auto peer = kernel.scheduler().create_thread(pid, process->leader().context);
+        CHECK(peer && call(set, {0, 0}) == -95 && groups().count == 2);
+        CHECK(kernel.scheduler().exit_thread(pid, peer.value()));
+        CHECK(call(set, {33, address}) == -22 && call(set, {~u64{}, address}) == -22);
+        CHECK(call(set, {1, 0}) == -14 && groups().count == 2);
+        if (width == 4)
+        {
+            put(0, keep);
+            CHECK(call(set, {1, address}) == -22 && groups().count == 2);
+        }
+        CHECK(call(get, {1, address}) == -22 && call(get, {~u64{}, address}) == -22);
+        CHECK(call(get, {2, 0}) == -14);
+        user::GroupList large{.count = 2};
+        large.ids[0] = 70000;
+        large.ids[1] = 7;
+        process->set_groups(large);
+        const auto listed = [&](usize size)
+        {
+            hw::UserFrame frame{};
+            frame.registers[number_slot] = *C::syscall_number(get);
+            frame.registers[slots[0]] = size;
+            frame.registers[slots[1]] = address;
+            bool done = true;
+            return user::linux_bootstrap::dispatch<P>(
+                kernel,
+                pid,
+                frame,
+                done,
+                [&](hw::Syscall request, bool& complete) { return native::dispatch(kernel, pid, request, complete); }
+            );
+        };
+        CHECK(listed(0) == 2 && listed(2) == 2 && listed(9) == 2);
+        CHECK(read(129, width) == (width == 2 ? 65534 : 70000) && read(129 + width, width) == 7);
+        fs::Metadata file{};
+        file.uid = 1;
+        file.gid = 7;
+        file.mode = 0040;
+        const fs::Credentials member{.uid = 2, .gid = 3, .groups = &process->groups()};
+        CHECK(fs::has_access(file, member, fs::access_read) && !fs::has_access(file, member, fs::access_write));
+        CHECK(!fs::has_access(file, {.uid = 2, .gid = 3}, fs::access_read));
+        // The group's denial stands even where others are allowed.
+        file.mode = 0004;
+        CHECK(!fs::has_access(file, member, fs::access_read));
+        CHECK(call(set, {0, 0}) == 0 && groups().count == 0);
+    }
     for (usize index = 0; index < 8; ++index)
     {
         CHECK(C::syscall_number(old[index]) && *C::syscall_number(old[index]) == expected[index]);

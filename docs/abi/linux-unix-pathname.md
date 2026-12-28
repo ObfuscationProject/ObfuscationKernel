@@ -77,7 +77,9 @@ and GID. SO_PEERCRED returns three target-endian 32-bit fields, or
 zero pending error. SO_DOMAIN returns AF_UNIX and SO_PROTOCOL returns zero.
 SO_SNDBUF and SO_RCVBUF store doubled, clamped buffer
 requests per open description. The transport still has a 4096-byte ring per
-direction. SO_PASSCRED causes recvmsg to put SCM_CREDENTIALS before SCM_RIGHTS.
+direction. A blocking sendmsg or recvmsg waits like
+send and recv, and recvmsg reports the peer's name. A name given to sendmsg on
+a stream returns EISCONN. SO_PASSCRED causes recvmsg to put SCM_CREDENTIALS before SCM_RIGHTS.
 The kernel tracks up to 16 consecutive runs of sender PID and real UID/GID
 per ring. A full table applies backpressure. A receive reporting credentials
 stops at a change of sender. Short control buffers set MSG_CTRUNC.

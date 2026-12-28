@@ -3108,6 +3108,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     child->console_epoch_ = console_input_.inherit(source->console_epoch_);
     child->ctty_detached_ = source->ctty_detached_;
     child->set_credentials(source->credentials());
+    child->set_groups(source->groups());
     child->set_execution(source->execution());
     child->set_address_space_id(next_address_space_id_++);
     child->set_background(source->background());

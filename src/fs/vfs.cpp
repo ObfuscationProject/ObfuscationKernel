@@ -3156,7 +3156,8 @@ Status VirtualFileSystem::link(
     const ResolveContext& source_context,
     std::string_view oldpath,
     const ResolveContext& target_context,
-    std::string_view newpath
+    std::string_view newpath,
+    FinalComponent policy
 )
 {
     OperationGuard operation(*this);
@@ -3166,7 +3167,7 @@ Status VirtualFileSystem::link(
     }
     auto source_walk = source_context;
     source_walk.for_change = true;
-    auto source = resolve_unlocked(source_walk, oldpath, FinalComponent::no_follow);
+    auto source = resolve_unlocked(source_walk, oldpath, policy);
     if (!source)
     {
         return source.status();

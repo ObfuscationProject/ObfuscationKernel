@@ -82,10 +82,6 @@ public:
             load(bytes.subspan(control_offset, word_bytes)),
             load(bytes.subspan(control_length_offset, word_bytes))
         };
-        if (header.name || header.name_length)
-        {
-            return Status::unsupported("UNIX socketpair messages have no destination name");
-        }
         if (header.vector_count > max_vectors)
         {
             return Status::message_size("UNIX message vector bound exceeded");
@@ -185,9 +181,15 @@ public:
         return count;
     }
 
-    static void encode_result(std::span<u8> header, usize control_length, bool truncated, bool close_on_exec)
+    static void encode_result(
+        std::span<u8> header,
+        usize name_length,
+        usize control_length,
+        bool truncated,
+        bool close_on_exec
+    )
     {
-        store(header.subspan(name_length_offset, 4), 0);
+        store(header.subspan(name_length_offset, 4), name_length);
         store(header.subspan(control_length_offset, word_bytes), control_length);
         store(
             header.subspan(flags_offset, 4),

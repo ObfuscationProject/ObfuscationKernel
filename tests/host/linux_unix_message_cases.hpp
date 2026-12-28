@@ -174,6 +174,21 @@ void unix_messages(Kernel& kernel, sched::ProcessId pid, usize number_slot, std:
     word(vector_at, C::maximum_address - 1);
     word(vector_at + C::word_bytes, 4);
     CHECK(call(true) == -14);
+    if constexpr (!Native)
+    {
+        // A stream takes no address, and the peer of a pair has none to give.
+        constexpr usize name_at = 1100;
+        initialize(0);
+        word(header_at, hw::user_begin + name_at);
+        word(header_at + C::name_length_offset, 16, 4);
+        CHECK(call(false) == -106);
+        CHECK(call(true) == -11);
+        CHECK(kernel.posix().write(pair.value()[0], short_data).value() == 1);
+        CHECK(call(true) == 1 && C::load(memory(header_at + C::name_length_offset, 4)) == 0);
+        CHECK(mock::memory[name_at] == std::byte{} && mock::memory[data_at] == std::byte{'s'});
+        word(header_at + C::name_length_offset, 0x80000000U, 4);
+        CHECK(call(true) == -22);
+    }
     std::array<u8, C::max_control_bytes> encoded{};
     std::array<i32, 1> fd_values{3};
     CHECK(!C::encode_rights({encoded.data(), 1}, fd_values, C::max_control_bytes));

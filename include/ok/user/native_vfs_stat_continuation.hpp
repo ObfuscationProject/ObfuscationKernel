@@ -292,7 +292,7 @@ public:
             return terminal(*record, -95);
         }
         const auto* process = scheduler.find(pid);
-        request.credentials = {process->credentials().euid, process->credentials().egid};
+        request.credentials = {process->credentials().euid, process->credentials().egid, &process->groups()};
         if (requests_.exhausted())
         {
             return terminal(*record, -75);

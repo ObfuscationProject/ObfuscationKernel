@@ -518,6 +518,31 @@ i64 dispatch(
         }
         return result;
     };
+    const auto unix_message = [&](bool receive, u64 fd, u64 header, u64 flags)
+    {
+        return native::unix_message<Profile>(
+            kernel.posix(),
+            receive,
+            fd,
+            header,
+            flags,
+            [&](u64 address, std::span<u8> bytes)
+            { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+            [&](u64 address, std::span<const u8> bytes)
+            { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
+            [&](u64 address, usize length)
+            { return uaccess::user_range(space, static_cast<uptr>(address), length, true); },
+            [&]() -> Result<sched::UnixName>
+            {
+                const auto* slot = process->fd_table().entry(static_cast<i32>(static_cast<u32>(fd)));
+                if (!slot || !slot->used)
+                {
+                    return Status::bad_descriptor("the receiving socket was closed");
+                }
+                return kernel.scheduler().unix_name(slot->description, true);
+            }
+        );
+    };
     const auto unix_operation = native::linux_unix_path_call<Profile>(frame, kernel.scheduler(), *process);
     if (unix_operation != lu::UnixPathCall::none)
     {
@@ -530,6 +555,21 @@ i64 dispatch(
         if (!first)
         {
             return -14;
+        }
+        if (unix_operation == lu::UnixPathCall::sendmsg || unix_operation == lu::UnixPathCall::recvmsg)
+        {
+            const bool receive = unix_operation == lu::UnixPathCall::recvmsg;
+            const auto& m = first.value().arguments;
+            const auto result = native::run_unix_path_call(
+                kernel.scheduler(),
+                *process,
+                unix_operation,
+                m[0],
+                (m[2] & lu::UnixMessageCodec<Profile>::dontwait) != 0,
+                complete,
+                [&](u64&) { return unix_message(receive, m[0], m[1], m[2]); }
+            );
+            return receive ? result : send_result(result, m[2]);
         }
         const bool transfer =
             unix_operation == lu::UnixPathCall::sendto || unix_operation == lu::UnixPathCall::recvfrom;
@@ -1364,7 +1404,14 @@ i64 dispatch(
     {
         count = 3;
     }
-    else if (is(Operation::link) || is(Operation::symlink))
+    else if (is(Operation::sched_yield))
+    {
+        count = 0;
+    }
+    else if (
+        is(Operation::link) || is(Operation::symlink) || is(Operation::getgroups) || is(Operation::setgroups)
+        || is(Operation::getgroups32) || is(Operation::setgroups32)
+    )
     {
         count = 2;
     }
@@ -1588,19 +1635,7 @@ i64 dispatch(
                 arguments[index] = a[index];
             }
         }
-        const auto result = native::unix_message<Profile>(
-            kernel.posix(),
-            receive,
-            arguments[0],
-            arguments[1],
-            arguments[2],
-            [&](u64 address, std::span<u8> bytes)
-            { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
-            [&](u64 address, std::span<const u8> bytes)
-            { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); },
-            [&](u64 address, usize length)
-            { return uaccess::user_range(space, static_cast<uptr>(address), length, true); }
-        );
+        const auto result = unix_message(receive, arguments[0], arguments[1], arguments[2]);
         return receive ? result : send_result(result, arguments[2]);
     }
     if (memfd_create)
@@ -1686,6 +1721,18 @@ i64 dispatch(
             [&](u64 address, std::span<const u8> bytes)
             { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
         );
+    }
+    if (const auto groups = linux_credentials::groups<Profile>(
+            *process,
+            number,
+            a,
+            [&](u64 address, std::span<u8> bytes)
+            { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+            [&](u64 address, std::span<const u8> bytes)
+            { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+        ))
+    {
+        return *groups;
     }
     if (is(Operation::rt_sigprocmask))
     {
@@ -1840,6 +1887,10 @@ i64 dispatch(
             [&](lu::AccessRequest request, std::string_view path) -> Status
             { return kernel.posix().faccessat(request.fd, path, request.mode, request.flags); }
         );
+    }
+    if (is(Operation::sched_yield))
+    {
+        return shared(syscall::Number::sched_yield);
     }
     if (is(Operation::umask))
     {

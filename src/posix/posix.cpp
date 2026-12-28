@@ -209,6 +209,16 @@ user::Credentials PosixService::user_credentials() const
     return process == nullptr ? boot_credentials_ : process->credentials();
 }
 
+const user::GroupList* PosixService::groups() const
+{
+    if (const auto bound = caller(); bound.process)
+    {
+        return &bound.process->groups();
+    }
+    const auto* process = scheduler_ == nullptr ? nullptr : scheduler_->find(getpid());
+    return process ? &process->groups() : nullptr;
+}
+
 Status PosixService::set_identity(u32 uid, u32 gid)
 {
     return set_credentials(

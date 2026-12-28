@@ -452,7 +452,8 @@ void message_copy_faults()
                         return {};
                     },
                     [&](u64 address, usize length)
-                    { return ++writable_calls != failed_writable && range(address, length); }
+                    { return ++writable_calls != failed_writable && range(address, length); },
+                    []() -> Result<sched::UnixName> { return Status::not_found(); }
                 );
             };
             for (usize phase = 1; phase <= 6; ++phase)

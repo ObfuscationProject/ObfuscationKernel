@@ -4,6 +4,7 @@
 #include "ok/abi/linux_udp_connected_data.hpp"
 #include "ok/abi/linux_udp_data.hpp"
 #include "ok/abi/linux_udp_name_data.hpp"
+#include "ok/abi/linux_unix_rights.hpp"
 
 namespace ok::abi::linux_user
 {
@@ -29,6 +30,10 @@ struct UdpRequest
     u64 address{};
     i32 address_length{};
     u64 source_length{}; // In/out socklen pointer for receive or name queries.
+    // sendmsg and recvmsg are a sendto or recvfrom whose bytes lie in vectors;
+    // `count` is their total and `payload` stays 0. `message` is the header.
+    u64 message{}, vectors{};
+    u32 vector_count{};
     [[nodiscard]] bool operator==(const UdpRequest&) const = default;
 };
 
@@ -123,6 +128,8 @@ public:
                 return errno_number(UdpErrno::e_opnotsupp);
             case StatusCode::not_found:
                 return errno_number(UdpErrno::e_nosys);
+            case StatusCode::message_size:
+                return errno_number(UdpErrno::e_msgsize);
             default:
                 return std::nullopt;
         }
@@ -237,6 +244,101 @@ public:
             );
         }
         return normalize(call, decoded);
+    }
+
+    // Linux's UIO_MAXIOV.
+    static constexpr u32 maximum_vectors = 1024;
+
+    // sendmsg or recvmsg on a UDP endpoint. The header and the vectors are read
+    // here for the total; the vectors are read again when the bytes move.
+    template <UdpArgumentCopy Copy>
+    [[nodiscard]] static Result<UdpRequest> decode_message(const RegisterFile& frame, bool receive, Copy& copy)
+    {
+        using Message = UnixMessageCodec<Selected>;
+        const auto raw = Target::decode_call(frame, 3);
+        if (!raw)
+        {
+            return raw.status();
+        }
+        if (auto status = validate_words(raw.value(), 3); !status)
+        {
+            return status;
+        }
+        const auto& a = raw.value().arguments;
+        if (!Message::range(a[1], Message::header_bytes))
+        {
+            return Status::fault("Linux UDP message header is null or wraps");
+        }
+        std::array<u8, Message::header_bytes> header{};
+        if (auto status = copy(a[1], std::span<u8>{header}); !status)
+        {
+            return status;
+        }
+        const auto field = [&](usize at, usize size = Message::word_bytes)
+        { return Message::load(std::span<const u8>{header}.subspan(at, size)); };
+        UdpRequest result{.call = receive ? UdpCall::recvfrom : UdpCall::sendto};
+        result.fd = signed32(a[0]);
+        result.flags = static_cast<u32>(a[2]);
+        result.message = a[1];
+        result.address = field(0);
+        const i32 name_length = signed32(field(Message::name_length_offset, 4));
+        if (receive)
+        {
+            // No control data ever arrives, so none has a flag to carry.
+            result.flags &= ~Message::cmsg_cloexec;
+            result.source_length = a[1] + Message::name_length_offset;
+        }
+        else
+        {
+            if (field(Message::control_length_offset))
+            {
+                return Status::unsupported("Linux UDP messages carry no control data");
+            }
+            // Linux cuts a longer name to its sockaddr_storage.
+            constexpr auto sockaddr_limit = static_cast<i32>(udp_sockaddr_input_limit);
+            result.address_length = name_length > sockaddr_limit ? sockaddr_limit : name_length;
+        }
+        if (name_length < 0)
+        {
+            return Status::invalid_argument("Linux UDP message name length is negative");
+        }
+        const u64 vectors = field(Message::vector_count_offset);
+        if (vectors > maximum_vectors)
+        {
+            return Status::message_size("Linux UDP message has too many vectors");
+        }
+        result.vectors = field(Message::vectors_offset);
+        result.vector_count = static_cast<u32>(vectors);
+        if (!Message::range(result.vectors, vectors * 2 * Message::word_bytes))
+        {
+            return Status::fault("Linux UDP message vectors are null or wrap");
+        }
+        for (u32 index = 0; index < result.vector_count; ++index)
+        {
+            const auto vector = message_vector(result.vectors, index, copy);
+            if (!vector)
+            {
+                return vector.status();
+            }
+            if (vector.value().length > (Target::word_mask >> 1) - result.count)
+            {
+                return Status::invalid_argument("Linux UDP message total exceeds the target ssize range");
+            }
+            result.count += vector.value().length;
+        }
+        return result;
+    }
+
+    template <UdpArgumentCopy Copy>
+    [[nodiscard]] static Result<UnixMessageVector> message_vector(u64 vectors, u32 index, Copy& copy)
+    {
+        using Message = UnixMessageCodec<Selected>;
+        std::array<u8, 2 * Message::word_bytes> bytes{};
+        if (auto status = copy(vectors + index * bytes.size(), std::span<u8>{bytes}); !status)
+        {
+            return status;
+        }
+        return Message::decode_vector(bytes);
     }
 
     template <UdpArgumentCopy Copy>

@@ -173,7 +173,9 @@ The common [resolver](PATH_RESOLUTION.md) supports 255-byte paths and up to
 are implemented, while ext4 link representation remains outstanding.
 
 Rename requires write/search access to both parents and honors sticky-directory
-ownership. Both naming calls check search permission on every traversed directory,
-starting at root for absolute paths or the held cwd/dirfd for relative paths. `linkat` currently accepts only flags zero; symlink-follow and empty-path
-extensions are rejected with `EINVAL`. The native acceptance covers these calls
+ownership. Access checks count the process's supplementary groups: `setgroups`
+(root with a single thread) stores up to 32, fork and exec keep them. chmod by a
+member of only a supplementary group still loses the setgid bit. Both naming calls check search permission on every traversed directory,
+starting at root for absolute paths or the held cwd/dirfd for relative paths. `linkat` accepts
+`AT_SYMLINK_FOLLOW`; the empty-path extension is rejected with `EINVAL`. The native acceptance covers these calls
 on all profiles, with hosted tests for permissions and failure semantics.

@@ -757,9 +757,13 @@ Status set_linux_udp_result(const sched::ProcessControlBlock& process, hw::UserF
 #endif
 }
 
-bool linux_udp_frame(const hw::UserFrame& frame)
+bool linux_udp_frame(Kernel& kernel, const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
 {
-    return linux_udp_immediate_operation_for_frame<lu::configured_native_profile()>(frame)
+    return linux_udp_immediate_operation_for_call<lu::configured_native_profile()>(
+               thread.native_frame,
+               kernel.scheduler(),
+               process
+           )
            != LinuxUdpImmediateOperation::none;
 }
 
@@ -1308,7 +1312,10 @@ Result<usize> copy_linux_udp_received(Kernel& kernel, memory::ObjectHandle objec
          .count = operation.count,
          .source = operation.address,
          .source_length = operation.source_length,
-         .flags = operation.flags}
+         .flags = operation.flags,
+         .message = operation.message,
+         .vectors = operation.vectors,
+         .vector_count = operation.vector_count}
     );
     return access.live() ? received : Result<usize>{Status::denied("Linux UDP receive lost borrowed completion")};
 } // The access destructor runs here, before any result/origin/object/OFD retirement.

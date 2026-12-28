@@ -124,6 +124,12 @@ abi::linux_user::UnixPathCall linux_unix_path_call(
         case T::recvfrom:
             selected = C::recvfrom;
             break;
+        case T::sendmsg:
+            selected = C::sendmsg;
+            break;
+        case T::recvmsg:
+            selected = C::recvmsg;
+            break;
         default:
             return C::none;
     }

@@ -299,6 +299,10 @@ inline constexpr std::array converted_families{
         case O::setresgid32:
         case O::getresuid32:
         case O::getresgid32:
+        case O::getgroups:
+        case O::setgroups:
+        case O::getgroups32:
+        case O::setgroups32:
         case O::set_thread_area:
         case O::arch_prctl:
         case O::arm_set_tls:
@@ -309,6 +313,7 @@ inline constexpr std::array converted_families{
         case O::sched_getaffinity:
         case O::sched_setaffinity:
         case O::getcpu:
+        case O::sched_yield:
             return Family::affinity;
         default:
             return Family::other;
@@ -356,6 +361,7 @@ inline constexpr std::array converted_families{
         case O::sched_getaffinity:
         case O::sched_setaffinity:
         case O::getcpu:
+        case O::sched_yield:
         case O::getrandom:
         case O::getppid:
         case O::getpgid:

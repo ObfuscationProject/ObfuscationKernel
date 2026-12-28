@@ -213,6 +213,8 @@ private:
                     return immediate(error<Target>(Error::e_opnotsupp));
                 case StatusCode::not_found:
                     return immediate(error<Target>(Error::e_nosys));
+                case StatusCode::message_size:
+                    return immediate(error<Target>(Error::e_msgsize));
                 default:
                     return failed(decoded.status());
             }
@@ -465,6 +467,11 @@ private:
     template <abi::linux_user::Profile Target, OperationAccess Access>
     static Status payload_range(Access& access, const abi::linux_user::UdpRequest& request)
     {
+        // A message's vectors are checked as the bytes move.
+        if (request.message)
+        {
+            return {};
+        }
         constexpr u64 mask = abi::linux_user::Codec<Target>::word_mask;
         if (request.payload > mask || request.count > mask || request.payload > ~uptr{0} || request.count > ~usize{0}
             || request.count > mask - request.payload)
@@ -941,7 +948,17 @@ private:
                 return error<Target>(Error::e_io);
             }
             const usize count = static_cast<usize>(request.count);
-            if (auto status = access.read(request.payload, {payload_.data(), count}); !status)
+            const std::span<std::byte> bytes{payload_.data(), count};
+            const auto gathered = request.message ? each_vector<Target>(
+                                                        access,
+                                                        request.vectors,
+                                                        request.vector_count,
+                                                        bytes,
+                                                        [&](u64 address, std::span<std::byte> piece)
+                                                        { return access.read(address, piece); }
+                                                    )
+                                                  : access.read(request.payload, bytes);
+            if (auto status = gathered; !status)
             {
                 return status_error<Target>(status);
             }
@@ -996,7 +1013,10 @@ private:
                  .count = request.count,
                  .source = request.address,
                  .source_length = request.source_length,
-                 .flags = request.flags}
+                 .flags = request.flags,
+                 .message = request.message,
+                 .vectors = request.vectors,
+                 .vector_count = request.vector_count}
             );
             if (received)
             {

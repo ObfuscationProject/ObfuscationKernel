@@ -42,12 +42,14 @@ inline UnixWaitChannel unix_wait_channel(
         case Call::connect:
             return connect_key ? UnixWaitChannel{Reason::pipe_write, connect_key} : UnixWaitChannel{};
         case Call::recvfrom:
+        case Call::recvmsg:
             if (open->pipe != sched::invalid_description)
             {
                 return {Reason::pipe_read, open->pipe};
             }
             return {};
         case Call::sendto:
+        case Call::sendmsg:
             if (open->unix_write_pipe != sched::invalid_description)
             {
                 return {Reason::pipe_write, open->unix_write_pipe};

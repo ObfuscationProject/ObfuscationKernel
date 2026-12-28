@@ -2655,7 +2655,11 @@ bool linux_udp_delay_slot_excluded(const hw::Trap& trap)
     }
 }
 
-bool linux_udp_frame(const hw::UserFrame& frame);
+bool linux_udp_frame(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread
+);
 
 Status dispatch_linux_udp(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
 

@@ -47,6 +47,6 @@ its classification remains a kernel namespace test. Native OS acceptance is a
 separate SDK consumer gate.
 
 Remaining P08 work includes general dentry/mount
-lifetimes and unmount, supplementary groups and full credential rules, concurrent
+lifetimes and unmount, full credential rules (fsuid, capabilities), concurrent
 chmod versus namespace operations, per-filesystem lock ordering, larger paths and
 pools, timestamps, inode/device IDs, and remaining filesystem/descriptor options.

@@ -1,4 +1,5 @@
 #pragma once
+#include "ok/abi/linux_unix_pathname.hpp"
 #include "ok/abi/linux_unix_rights.hpp"
 #include "ok/posix/posix.hpp"
 #include "ok/syscall/linux.hpp"
@@ -6,8 +7,15 @@
 namespace ok::user::native
 {
 // Immediate bounded message operation. All user-copy happens while a move-only
-// receive owns the stream preview and exact descriptor reservations.
-template <abi::linux_user::Profile Profile, bool Native = false, typename CopyIn, typename CopyOut, typename Writable>
+// receive owns the stream preview and exact descriptor reservations. A receive
+// with a name buffer gets the name that `peer` returns, if any.
+template <
+    abi::linux_user::Profile Profile,
+    bool Native = false,
+    typename CopyIn,
+    typename CopyOut,
+    typename Writable,
+    typename Peer>
 i64 unix_message(
     posix::PosixService& posix,
     bool receive,
@@ -16,7 +24,8 @@ i64 unix_message(
     u64 flags,
     CopyIn&& copy_in,
     CopyOut&& copy_out,
-    Writable&& writable
+    Writable&& writable,
+    Peer&& peer
 )
 {
     using C = abi::linux_user::UnixMessageCodec<Profile, Native>;
@@ -45,6 +54,18 @@ i64 unix_message(
         return error(decoded.status());
     }
     const auto header = decoded.value();
+    if (Native && (header.name || header.name_length))
+    {
+        return error(Status::unsupported("native UNIX messages have no name"));
+    }
+    if (header.name_length > 0x7fffffffU)
+    {
+        return -22;
+    }
+    if (!receive && header.name && header.name_length)
+    {
+        return -106; // EISCONN: a stream takes no address.
+    }
     std::array<abi::linux_user::UnixMessageVector, C::max_vectors> vectors{};
     std::array<u8, C::max_vectors * C::word_bytes * 2> vector_bytes{};
     const auto vector_length = static_cast<usize>(header.vector_count * C::word_bytes * 2);
@@ -208,7 +229,21 @@ i64 unix_message(
             return error(status);
         }
     }
-    C::encode_result(header_bytes, output_length, truncated, (flags & C::cmsg_cloexec) != 0);
+    // As Linux reports it: the whole length, of which the buffer may hold less.
+    usize name_length{};
+    if (const Result<sched::UnixName> name = header.name ? peer() : Status::not_found("no name wanted");
+        name && !name.value().view().empty())
+    {
+        using Address = abi::linux_user::UnixPathCodec<Profile>;
+        std::array<u8, Address::address_capacity + 1> bytes{};
+        name_length = Address::encode_address(bytes, name.value().view());
+        const usize count = header.name_length < name_length ? static_cast<usize>(header.name_length) : name_length;
+        if (count && (!C::range(header.name, count) || !copy_out(header.name, std::span<const u8>{bytes}.first(count))))
+        {
+            return -14;
+        }
+    }
+    C::encode_result(header_bytes, name_length, output_length, truncated, (flags & C::cmsg_cloexec) != 0);
     if (auto status = copy_out(address, std::span<const u8>{header_bytes}); !status)
     {
         return error(status);

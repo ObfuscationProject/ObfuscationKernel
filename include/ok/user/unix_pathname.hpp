@@ -99,13 +99,7 @@ i64 unix_pathname(
             return -22;
         }
         std::array<u8, C::address_capacity + 1> bytes{};
-        C::store(std::span<u8>{bytes}.first(2), 1);
-        const auto path = name.value().view();
-        for (usize i = 0; i < path.size(); ++i)
-        {
-            bytes[2 + i] = static_cast<u8>(path[i]);
-        }
-        const usize size = 2 + path.size() + (!path.empty() && path.front() != 0);
+        const usize size = C::encode_address(bytes, name.value().view());
         const usize count = capacity < size ? capacity : size;
         if (!writable(length, 4) || (count && (!C::range(address, count) || !writable(address, count))))
         {
