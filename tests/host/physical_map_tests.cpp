@@ -125,7 +125,10 @@ static void check_contiguous()
     CHECK(frames.allocate_contiguous(4, account).status().code() == StatusCode::no_memory && account.used() == 7);
     CHECK(frames.allocate_contiguous(0, account).status().code() == StatusCode::invalid_argument);
     auto pair = frames.allocate_contiguous(2, account);
-    CHECK(pair && pair.value().address == 0x2000 && frames.handle_at(pair.value().index + 1).value().address == 0x3000);
+    // The search goes on after the last run.
+    CHECK(
+        pair && pair.value().address == 0x16000 && frames.handle_at(pair.value().index + 1).value().address == 0x17000
+    );
     CHECK(account.used() == 9);
     ChargeAccount tight{1};
     CHECK(frames.allocate_contiguous(2, tight).status().code() == StatusCode::no_memory && tight.used() == 0);
