@@ -183,7 +183,9 @@ struct LastModuleDescriptor
 {
     ModuleFileHandle file{};
 
-    void removed(const SchedulerState& scheduler, const ProcessResources& resources, u16 description)
+    // `at` is the descriptor's old place: closing a run of them finds the next
+    // name of the same file right behind it.
+    void removed(const SchedulerState& scheduler, const ProcessResources& resources, i32 at, u16 description)
     {
         if (!audio::lifecycle.last_close)
         {
@@ -194,15 +196,22 @@ struct LastModuleDescriptor
         {
             return;
         }
-        for (auto fd = resources.files.next_open(0); fd >= 0; fd = resources.files.next_open(fd + 1))
+        const auto named = [&](i32 from, i32 end)
         {
-            const auto* other = scheduler.open_description(resources.files.entry(fd)->description);
-            if (other && other->module_file == open->module_file)
+            for (auto fd = resources.files.next_open(from); fd >= 0 && fd < end; fd = resources.files.next_open(fd + 1))
             {
-                return;
+                const auto* other = scheduler.open_description(resources.files.entry(fd)->description);
+                if (other && other->module_file == open->module_file)
+                {
+                    return true;
+                }
             }
+            return false;
+        };
+        if (!named(at, static_cast<i32>(max_process_fds)) && !named(0, at))
+        {
+            file = open->module_file;
         }
-        file = open->module_file;
     }
 
     void retire(const ProcessResources& resources) const
@@ -380,7 +389,7 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
             );
             if (previous.used)
             {
-                closed.removed(*this, resources, previous.description);
+                closed.removed(*this, resources, fd, previous.description);
             }
         }
     }
@@ -496,7 +505,9 @@ Status SchedulerState::release_description(u16 id)
         }
         --open->references;
         // With a reference outside the queues left, everything it reaches stays.
-        collect = open->references <= open->unix_queue_references;
+        // Only a socket reaches anything.
+        collect = open->references <= open->unix_queue_references
+                  && (open->unix_endpoint || open->unix_write_pipe != invalid_description);
         // Only a last reference changes what the pipes' peers see (their
         // endpoint counts): a pin or a duplicate going wakes nobody.
         if (!open->references)
@@ -838,7 +849,7 @@ Status SchedulerState::close_descriptor(ProcessResources& resources, i32 fd)
         }
         description = slot->description;
         resources.files.assign(fd, {});
-        closed.removed(*this, resources, description);
+        closed.removed(*this, resources, fd, description);
     }
     closed.retire(resources);
     return retire_closed_slot(resources, fd, description);
@@ -870,7 +881,7 @@ Status SchedulerState::close_descriptors(ProcessResources& resources, i32 first,
                 }
                 const auto description = resources.files.entry(fd)->description;
                 resources.files.assign(fd, {});
-                batch.closed[batch.count].removed(*this, resources, description);
+                batch.closed[batch.count].removed(*this, resources, fd, description);
                 batch.push(fd, description);
                 cursor = fd + 1;
             }

@@ -1312,18 +1312,20 @@ uptr first_fit(const sched::ProcessResources& resources, usize size)
                 break;
             }
         }
-        if (const uptr past = module_mappings.past(&resources, address, size); past > address && past > next)
-        {
-            next = past;
-        }
         if (address < resources.stack_end && address + size > stack_floor(resources) - stack_gap
             && resources.stack_end > next)
         {
             next = resources.stack_end;
         }
+        // The module table is walked whole, so only for a place that is free
+        // otherwise.
         if (!next)
         {
-            return address;
+            next = module_mappings.past(&resources, address, size);
+            if (next <= address)
+            {
+                return address;
+            }
         }
         address = next;
     }
@@ -1683,8 +1685,17 @@ private:
 // and only translations that differ change (hw::update_space), so what names
 // the space (a parked call, a private signal frame, a module's mapping) is not
 // concerned. On success `candidate` holds the previous records, whose frames no
-// CPU reaches any more; a refusal changes nothing.
-Status replace_native_pages(sched::ProcessResources& resources, Pages& candidate, uptr begin, uptr end)
+// CPU reaches any more; a refusal changes nothing, except that `over_modules`
+// (MAP_FIXED) may already have removed the module file mappings of the range:
+// their translations must go before the page tables are updated, and that
+// update can still run out of memory.
+Status replace_native_pages(
+    sched::ProcessResources& resources,
+    Pages& candidate,
+    uptr begin,
+    uptr end,
+    bool over_modules = false
+)
 {
     smp::check_held(resources.mm, "replace_native_pages");
     check_translation_writer(resources, "replace_native_pages");
@@ -1700,6 +1711,13 @@ Status replace_native_pages(sched::ProcessResources& resources, Pages& candidate
     if (auto status = updated_memory_map(resources.memory, candidate, begin, end, memory); !status)
     {
         return status;
+    }
+    if (over_modules)
+    {
+        if (auto status = remove_module_range(resources, begin, end); !status)
+        {
+            return status;
+        }
     }
     if (auto status = hw::update_space(resources.native_space, resources.native_pages.view(), candidate.view());
         !status)
@@ -1718,10 +1736,8 @@ namespace
 {
 // Puts the staged frames at [address, address + size) in place of the `removed`
 // records from `first` on, which are all the records of that range. The caller
-// holds mm. A refusal gives the frames back and changes nothing, except that
-// `over_modules` (MAP_FIXED) may already have removed the range's module file
-// mappings: their translations must go before the page tables are updated, and
-// that update can still run out of memory.
+// holds mm. A refusal gives the frames back and changes nothing but, with
+// `over_modules`, what replace_native_pages names.
 Status install_range(
     sched::ProcessResources& resources,
     StagedRange& staged,
@@ -1751,13 +1767,9 @@ Status install_range(
     {
         status = candidate.append(pages, first + removed, pages.size());
     }
-    if (status && over_modules)
-    {
-        status = remove_module_range(resources, address, address + size);
-    }
     if (status)
     {
-        status = replace_native_pages(resources, candidate, address, address + size);
+        status = replace_native_pages(resources, candidate, address, address + size, over_modules);
     }
     // After a success the candidate holds the previous records: the replaced
     // frames stayed owned until no CPU reached them any more.

@@ -115,8 +115,7 @@ bool describe(void* context, u64 pid, fs::ProcProcess& out)
         .kernel = process->execution() == sched::ProcessExecution::kernel_thread,
         .credentials = process->credentials()
     };
-    const auto name = process->command_name().empty() ? process->name() : process->command_name();
-    static_cast<void>(out.name.assign(name.substr(0, 15)));
+    static_cast<void>(out.name.assign(process->shown_name()));
     out.threads = static_cast<u32>(process->live_count());
     out.processor = static_cast<u32>(process->last_cpu());
     out.cpu_ns = scheduler.process_cpu_ns(*process);

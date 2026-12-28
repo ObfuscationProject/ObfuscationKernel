@@ -524,6 +524,7 @@ private:
     // The first area that begins above `address`.
     [[nodiscard]] usize above(uptr address) const;
     [[nodiscard]] const memory::VmArea* containing(uptr address, usize length) const;
+    [[nodiscard]] const memory::VmArea* ending_at(uptr address) const;
 
     FileBuffer<memory::VmArea, max_memory_areas, local> areas_{};
     usize count_{};

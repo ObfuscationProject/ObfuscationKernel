@@ -653,6 +653,27 @@ Result<u64> edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
     return stamp;
 }
 
+// The stamp an earlier edge-triggered registration of the same nested epoll
+// instance took in this pass. Taking one walks every registration of that
+// instance, and it depends on nothing of the watching one.
+std::optional<u64> nested_stamp(Kernel& kernel, const PollWait& wait, usize index)
+{
+    const auto id = wait.descriptions[index];
+    const auto* description = kernel.scheduler().referenced_description(id);
+    if (!description || description->desktop.kind != sched::DesktopKind::epoll)
+    {
+        return {};
+    }
+    for (usize i = 0; i < index; ++i)
+    {
+        if (wait.descriptions[i] == id && (wait.reports[i].events & 0x80000000u) && wait.fds[i].fd >= 0)
+        {
+            return wait.reports[i].stamp_now;
+        }
+    }
+    return {};
+}
+
 // How soon a poll some of whose sources have no channel re-evaluates.
 constexpr u64 poll_retry_ns = 10'000'000;
 
@@ -964,6 +985,11 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
             if ((wait.reports[i].events & 0x80000000u) && wait.fds[i].fd >= 0
                 && wait.descriptions[i] != sched::invalid_description)
             {
+                if (const auto same = nested_stamp(kernel, wait, i); same)
+                {
+                    wait.reports[i].stamp_now = *same;
+                    continue;
+                }
                 auto stamp = edge_stamp(kernel, wait, i);
                 if (!stamp)
                 {

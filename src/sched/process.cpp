@@ -321,15 +321,25 @@ const memory::VmArea* MemoryMap::containing(uptr address, usize length) const
     return position && areas_[position - 1].contains(address, length) ? &areas_[position - 1] : nullptr;
 }
 
+// An empty range at the end of an area belongs to that area, too.
+const memory::VmArea* MemoryMap::ending_at(uptr address) const
+{
+    const auto position = above(address);
+    return position > 1 && areas_[position - 2].contains(address, 0) ? &areas_[position - 2] : nullptr;
+}
+
 bool MemoryMap::contains(uptr address, usize length) const
 {
-    return containing(address, length) != nullptr;
+    return containing(address, length) || (!length && ending_at(address));
 }
 
 bool MemoryMap::allows_user_access(uptr address, usize length, usize permissions) const
 {
-    const auto* area = containing(address, length);
-    return area && (area->permissions & memory::page_user) != 0 && (area->permissions & permissions) == permissions;
+    const auto allows = [&](const memory::VmArea* area)
+    {
+        return area && (area->permissions & memory::page_user) != 0 && (area->permissions & permissions) == permissions;
+    };
+    return allows(containing(address, length)) || (!length && allows(ending_at(address)));
 }
 
 Status MemoryMap::require_user_access(uptr address, usize length, usize permissions) const
@@ -401,6 +411,7 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
     state_ = TaskState::created;
     exit_code_ = 0;
     termination_signal_ = 0;
+    command_named_ = false;
     return name_.assign(name);
 }
 

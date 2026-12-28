@@ -639,6 +639,11 @@ void test_memory_map_areas()
     CHECK(moved.area_count() == 1 && moved.contains(base(3), 1) && !moved.contains(base(4), 1));
     map = std::move(moved);
     CHECK(map.area_count() == 1 && map.add_area({base(1), 0x1000, readable}) && map.area(0)->base == base(1));
+    // An empty range where two areas meet belongs to both.
+    CHECK(map.add_area({base(1) - 0x1000, 0x1000, readable | memory::page_write}));
+    CHECK(map.allows_user_access(base(1), 0, memory::page_write) && map.allows_user_access(base(1), 0, readable));
+    CHECK(!map.allows_user_access(base(1), 1, memory::page_write));
+    CHECK(map.contains(base(1) + 0x1000, 0) && !map.contains(base(1) + 0x1001, 0));
 }
 
 void test_exec_metadata_and_rollback()

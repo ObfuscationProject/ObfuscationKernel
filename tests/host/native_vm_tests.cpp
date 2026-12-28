@@ -2445,6 +2445,20 @@ void check_fixed_map_keeps_modules_on_refusal()
     resources.limits.address_space.current = 0;
     CHECK(!native::native_mmap(resources, address, hw::page_size, 3, 0x32, ~uptr{0}, 0));
     CHECK(areas.areas_of(&resources) == 1);
+    // Nor when the new memory map has no room for one more area.
+    resources.limits.address_space.current = resources.limits.address_space.maximum;
+    for (usize i = 0; resources.memory.area_count() < sched::max_memory_areas; ++i)
+    {
+        CHECK(resources.memory.add_area(
+            {address + (i + 1) * 2 * hw::page_size, hw::page_size, memory::page_read | memory::page_user}
+        ));
+    }
+    CHECK(
+        native::native_mmap(resources, address, hw::page_size, 3, 0x32, ~uptr{0}, 0).status().code()
+        == StatusCode::no_memory
+    );
+    CHECK(areas.areas_of(&resources) == 1);
+    CHECK(native::page_memory_map(resources.native_pages, resources.memory = sched::MemoryMap{&native::page_pool}));
     CHECK(!areas.detach(&resources) && !areas.areas_of(&resources));
 }
 

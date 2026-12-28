@@ -304,7 +304,13 @@ void profile(
         CHECK(kernel.scheduler().activate_thread(pid, process->leader().tid));
         named("a-name-of-twent");
         rename("");
-        named("saved-ids-model");
+        named("");
+        CHECK(kernel.scheduler().activate_thread(pid, peer.value()));
+        rename("");
+        named("");
+        CHECK(kernel.scheduler().activate_thread(pid, process->leader().tid));
+        rename("back");
+        named("back");
         CHECK(kernel.scheduler().exit_thread(pid, peer.value()));
         CHECK(call(O::prctl, {15, 1}) == -14 && call(O::prctl, {16, 1}) == -14 && call(O::prctl, {1, 9}) == -22);
     }

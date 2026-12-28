@@ -3136,9 +3136,13 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
         }
     }
     MemoryMap memory;
-    if (auto status = memory.clone_from(source->resources().memory); !status)
     {
-        return status;
+        // Another thread's fault may grow the stack and replace the map.
+        const AddressSpaceGate::Hold hold(source->resources().mm);
+        if (auto status = memory.clone_from(source->resources().memory); !status)
+        {
+            return status;
+        }
     }
     if (source->resources().cwd_node)
     {
@@ -3158,7 +3162,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     }
     ++next_task_id_;
     auto* child = &slot.value()->block();
-    static_cast<void>(child->command_name_.assign(source->thread_name(*calling_thread)));
+    child->name_thread(child->leader(), source->thread_name(*calling_thread));
     child->command_line_ = source->command_line_;
     child->command_line_size_ = source->command_line_size_;
     // Native runtime materializes distinct mappings and tables before it makes

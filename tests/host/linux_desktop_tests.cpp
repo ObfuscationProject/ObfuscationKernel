@@ -486,6 +486,10 @@ int main()
         CHECK(mode_of(unbound) == (fs::mode_socket | 0777u));
         for (const i64 fd : {counter, timer, left, right, copy, unbound})
         {
+            // faccessat2 with AT_EMPTY_PATH: the shown mode grants nothing.
+            put(record, u64{0});
+            CHECK(linux_call(439, static_cast<u64>(fd), ua(record), 1, 0x1000) == -38);
+            CHECK(linux_call(439, static_cast<u64>(fd), ua(record), 0, 0x1000) == 0);
             CHECK(kernel.posix().close(static_cast<i32>(fd)));
         }
     }
