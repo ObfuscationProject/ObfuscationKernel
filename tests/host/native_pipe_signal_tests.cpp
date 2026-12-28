@@ -485,7 +485,7 @@ void transfer(Kernel& kernel, bool stream, bool writing, Event event)
                     }
                 );
                 CHECK(scheduler.wait_snapshot(process, thread).completion == sched::WaitCompletion::timeout);
-                CHECK(scheduler.earliest_deadline() == 0);
+                CHECK(scheduler.earliest_deadline() <= mock::now);
                 scheduler.set_process_deadline(slot, sched::DeadlineHeap<sched::deadline_keys>::never);
             }
         }

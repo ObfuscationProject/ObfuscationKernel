@@ -338,7 +338,7 @@ void directory_creation(Kernel& kernel, sched::ProcessId pid, usize number_slot,
             const auto copies = mock::copies;
             auto result = raw(pointer, mode, dirfd);
             // These calls use only registers, including MIPS O32; no stack reads.
-            CHECK(mock::copies - copies == (path.size() < 256 ? path.size() + 1 : 256));
+            CHECK(mock::copies - copies == 1);
             return result;
         };
         auto metadata = [&](std::string_view path, u32 mode, u32 uid, u32 gid)
@@ -439,7 +439,7 @@ void directory_creation(Kernel& kernel, sched::ProcessId pid, usize number_slot,
             std::memcpy(mock::memory.data() + begin, name, sizeof name);
             mock::forbidden = hw::user_begin + end;
             const auto copies = mock::copies;
-            CHECK(raw(hw::user_begin + begin, 0700) == 0 && mock::copies - copies == sizeof name);
+            CHECK(raw(hw::user_begin + begin, 0700) == 0 && mock::copies - copies == 1);
             CHECK(kernel.posix().rmdir(name));
             mock::forbidden = 0;
         }

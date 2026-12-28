@@ -341,14 +341,6 @@ void profile(
                 CHECK(kernel.scheduler().exit_thread(pid, peer.value()));
                 process->set_credentials(user::root_credentials());
                 CHECK(call(operation, {71, 72, 73}) == 0);
-                // Retired thread slots are removed so this fixture can reuse capacity.
-                for (usize i = process->record_count(); i > 1; --i)
-                {
-                    if (process->thread_slot(i - 1).state == sched::ProcessState::exited)
-                    {
-                        process->thread_slot(i - 1) = sched::ThreadControlBlock{};
-                    }
-                }
             }
             else
             {
