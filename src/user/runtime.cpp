@@ -1,6 +1,5 @@
 // Native runtime service state, its reports, thread retirement, result encoding,
 // process completion and shutdown. The units are mapped in src/user/README.md.
-#include "ok/display/seat.hpp"
 #include "runtime/private.hpp"
 
 namespace ok::user::native
@@ -186,56 +185,6 @@ Status prepare_native_thread(sched::ThreadControlBlock& thread)
     }
 #endif
     return status;
-}
-
-bool emit_entry_stack_stats()
-{
-    const auto stats = entry_stacks.accounting();
-    if (!stats.backing_bytes)
-    {
-        return false; // Early scheduler diagnostics precede arena activation.
-    }
-    static memory::KernelEntryStackAccounting previous{};
-    static bool emitted{};
-    if (emitted && stats.reservations == previous.reservations && stats.releases == previous.releases
-        && stats.activations == previous.activations && stats.quarantined_slots == previous.quarantined_slots
-        && stats.active_slots == previous.active_slots)
-    {
-        return false;
-    }
-    previous = stats;
-    emitted = true;
-    emit("\nOK_ENTRY_STACKS version=1 scope=actual-user cpu=0 capacity=");
-    emit_number(memory::KernelEntryStackPool::capacity);
-    emit(" usable_bytes=");
-    emit_number(memory::KernelEntryStackPool::usable_bytes);
-    emit(" backing_bytes=");
-    emit_number(stats.backing_bytes);
-    emit(" leased=");
-    emit_number(stats.leased_slots);
-    emit(" active=");
-    emit_number(stats.active_slots);
-    emit(" quarantine=");
-    emit_number(stats.quarantined_slots);
-    emit(" peak=");
-    emit_number(stats.peak_slots);
-    emit(" reservations=");
-    emit_number(stats.reservations);
-    emit(" releases=");
-    emit_number(stats.releases);
-    emit(" activations=");
-    emit_number(stats.activations);
-    emit(" syscalls=");
-    emit_number(entry_total(&EntryCpu::syscalls));
-    emit(" timers=");
-    emit_number(entry_total(&EntryCpu::timers));
-    emit(" faults=");
-    emit_number(entry_total(&EntryCpu::faults));
-    emit(" rejected=");
-    emit_number(entry_total(&EntryCpu::rejections));
-    emit(" guards=mapped-canaries smp=0\n");
-    report_interrupts();
-    return true;
 }
 
 namespace

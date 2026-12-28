@@ -6,6 +6,7 @@
 #include "../signals/private_signal_scheduler_relocation.hpp"
 #include "futex_buckets.hpp"
 #include "ok/core/native_shutdown.hpp"
+#include "ok/display/seat.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/bringup.hpp"

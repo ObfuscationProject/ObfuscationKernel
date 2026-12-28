@@ -11,8 +11,8 @@ lock helpers.
 
 | Unit | Responsibility |
 | --- | --- |
-| `runtime.cpp` | Service state (entry-stack pool, syscall origins, VFS continuations, failure and shutdown state), the pool and entry-stack reports, native thread preparation and retirement, syscall result encoding, process completion, shutdown, termination and release |
-| `runtime/diagnostics.cpp` | Diagnostics output: `emit`, `emit_line`, `emit_number`, `emit_hex` and `flush_emit`, each CPU's line staging and the console writes, a whole line per console hold |
+| `runtime.cpp` | Service state (entry-stack pool, syscall origins, VFS continuations, failure and shutdown state), the pool report, native thread preparation and retirement, syscall result encoding, process completion, shutdown, termination and release |
+| `runtime/diagnostics.cpp` | Diagnostics output: `emit`, `emit_line`, `emit_number`, `emit_hex` and `flush_emit`, each CPU's line staging and the console writes, a whole line per console hold; the entry-stack report |
 | `runtime/loader.cpp` | ELF admission, the initial stack (argv/envp/auxv), image installation, `/init` installation and `execve` |
 | `runtime/vm.cpp` | Native page pool and backend table storage, address-space quarantine and retirement, an exiting process's memory teardown (with its seat0 retirement), mmap/mprotect/munmap/brk, fork page sharing and copies |
 | `runtime/wait.cpp` | poll/select readiness waits and wait4 child waits |
