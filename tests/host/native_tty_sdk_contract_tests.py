@@ -1,4 +1,4 @@
-"""SDK103 producer/consumer terminal and job-control admission models (UAPI 0.17); no target execution."""
+"""SDK104 producer/consumer terminal and job-control admission models (UAPI 0.17); no target execution."""
 from pathlib import Path
 import hashlib
 import importlib.util
@@ -195,7 +195,7 @@ class NativeTtySdkContract(unittest.TestCase):
             for version in (84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 105):
                 module.write_text(good_module.replace('= 104;', f'= {version};'))
                 with self.subTest(validator=validator, module_abi=version):
-                    self.refused(validator, 'ABI103')
+                    self.refused(validator, 'ABI104')
             module.write_text(good_module)
             for version in (19, 20, 21, 22, 24):
                 uapi.write_text(good_uapi.replace('MINOR 23', f'MINOR {version}'))

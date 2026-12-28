@@ -91,7 +91,8 @@ struct Fixture
     explicit Fixture(Bytes image)
         : disk(std::move(image))
     {
-        CHECK(fs.mount(disk, fs::Ext4MountOptions{true, fs::Ext4TimestampPolicy::unqualified}));
+        ok::testing::ext4_clock::set({{1700000000, 0}, {200, 1}, 1, time::RealtimeOrigin::administrator_software});
+        CHECK(fs.mount(disk, fs::Ext4MountOptions{true, fs::Ext4TimestampPolicy::maintained}));
         CHECK(fs.durable_report().profile == fs::Ext4WriterProfile::durable);
         CHECK(vfs.mount("/", *fs.root()));
         CHECK(console.start());
@@ -242,6 +243,9 @@ void mutate(Fixture& f)
     auto stat = s.stat("wayland-0");
     CHECK(stat && stat.value().type == fs::NodeType::socket && stat.value().size == 0);
     CHECK((stat.value().mode & fs::mode_type_mask) == fs::mode_socket);
+    // A server narrows its address after bind, as multiprocessing does.
+    CHECK(s.change_mode_at(posix::at_FDCWD, "wayland-0", 0600).ok());
+    CHECK(s.stat("wayland-0").value().mode == (fs::mode_socket | 0600));
     CHECK(!s.open("wayland-0", posix::o_RDONLY));
     auto second = s.unix_socket(0);
     CHECK(second);
@@ -318,6 +322,7 @@ void verify(Fixture& f)
     {
         auto stat = s.stat(name);
         CHECK(stat && stat.value().type == fs::NodeType::socket);
+        CHECK(name != "wayland-0" || stat.value().mode == (fs::mode_socket | 0600));
     }
     // A new listener on a path whose socket inode remains: unlink, then bind.
     CHECK(s.unlink("wayland-0"));

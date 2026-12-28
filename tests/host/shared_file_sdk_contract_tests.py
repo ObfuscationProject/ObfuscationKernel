@@ -80,7 +80,7 @@ class SharedFileProducerTests(unittest.TestCase):
                        "inline constexpr u32 unrelated = 59;\n"]:
             header.write_text(source)
             with patch.object(exporter, "native_signal_profile", return_value="bounded-bootcpu-v1"), \
-                    self.subTest(source=source), self.assertRaisesRegex(ValueError, "ABI103 header"):
+                    self.subTest(source=source), self.assertRaisesRegex(ValueError, "ABI104 header"):
                 exporter.export(args)
 
 

@@ -5773,7 +5773,7 @@ ModeChangeResult Ext4Node::change_mode_active(u32 mode, user::Credentials caller
                                                                : ModeChangeResult::failure(data.status());
     }
     const auto type = r16(data.value().data()) & mode_type_mask;
-    if (type != mode_regular && type != mode_directory)
+    if (type != mode_regular && type != mode_directory && type != mode_socket)
     {
         return ModeChangeResult::unavailable();
     }
