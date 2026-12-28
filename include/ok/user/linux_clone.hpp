@@ -109,6 +109,7 @@ i64 clone_thread(
         {
             child.native_frame = frame;
             child.native_signal_mask = caller->native_signal_mask;
+            static_cast<void>(child.name.assign(process->thread_name(*caller)));
             child.native_active = true;
             child.tls.fs_base = frame.fs_base;
             child.tls.gs_base = frame.gs_base;

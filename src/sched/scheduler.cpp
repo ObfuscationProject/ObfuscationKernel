@@ -1892,6 +1892,12 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     notify_cpu(placed);
 }
 
+void SchedulerState::name_thread(ProcessControlBlock& process, ThreadControlBlock& thread, std::string_view name)
+{
+    TaskHold hold{task_slot(process)};
+    process.name_thread(thread, name);
+}
+
 u64 SchedulerState::process_cpu_ns(const ProcessControlBlock& process)
 {
     if (!in_table(process))
@@ -3152,7 +3158,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     }
     ++next_task_id_;
     auto* child = &slot.value()->block();
-    child->command_name_ = source->command_name_;
+    static_cast<void>(child->command_name_.assign(source->thread_name(*calling_thread)));
     child->command_line_ = source->command_line_;
     child->command_line_size_ = source->command_line_size_;
     // Native runtime materializes distinct mappings and tables before it makes

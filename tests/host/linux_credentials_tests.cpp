@@ -271,6 +271,43 @@ void profile(
         }
         return result;
     };
+    // prctl names the calling thread: 15 bytes at most, and the leader's name
+    // is the process's.
+    {
+        const auto named = [&](std::string_view name)
+        {
+            constexpr usize place = 300, size = sched::max_command_name;
+            std::fill_n(mock::memory.begin() + place, size, std::byte{0xa5});
+            CHECK(call(O::prctl, {16, hw::user_begin + place}) == 0);
+            for (usize i = 0; i < size; ++i)
+            {
+                CHECK(mock::memory[place + i] == static_cast<std::byte>(i < name.size() ? name[i] : '\0'));
+            }
+        };
+        const auto rename = [&](std::string_view name)
+        {
+            for (usize i = 0; i <= name.size(); ++i)
+            {
+                mock::memory[200 + i] = static_cast<std::byte>(i < name.size() ? name[i] : '\0');
+            }
+            CHECK(call(O::prctl, {15, hw::user_begin + 200}) == 0);
+        };
+        rename("a-name-of-twenty-one");
+        named("a-name-of-twent");
+        CHECK(process->command_name() == "a-name-of-twent");
+        const auto peer = kernel.scheduler().create_thread(pid, process->leader().context);
+        CHECK(peer && kernel.scheduler().activate_thread(pid, peer.value()));
+        named("a-name-of-twent");
+        rename("worker");
+        named("worker");
+        CHECK(process->command_name() == "a-name-of-twent");
+        CHECK(kernel.scheduler().activate_thread(pid, process->leader().tid));
+        named("a-name-of-twent");
+        rename("");
+        named("saved-ids-model");
+        CHECK(kernel.scheduler().exit_thread(pid, peer.value()));
+        CHECK(call(O::prctl, {15, 1}) == -14 && call(O::prctl, {16, 1}) == -14 && call(O::prctl, {1, 9}) == -22);
+    }
     for (usize version = 0; version < (old16 ? 2U : 1U); ++version)
     {
         const O set = version ? O::setgroups32 : O::setgroups, get = version ? O::getgroups32 : O::getgroups;

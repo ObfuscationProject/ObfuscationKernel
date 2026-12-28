@@ -195,6 +195,8 @@ struct ThreadControlBlock
     ThreadId tid{0};
     ProcessId owner{0};
     ProcessState state{ProcessState::created};
+    // Linux comm. The leader's is the process's (ProcessControlBlock::command_name).
+    FixedString<max_command_name> name{};
     arch::CpuContext context{};
     arch::execution::UserFrame native_frame{};
     bool native_active{false};
@@ -431,6 +433,21 @@ public:
     [[nodiscard]] std::string_view command_name() const
     {
         return command_name_.view();
+    }
+
+    // The leader's name, or the process's name before the first exec.
+    [[nodiscard]] std::string_view thread_name(const ThreadControlBlock& thread) const
+    {
+        const auto shown = &thread != &leader() && !thread.name.empty() ? thread.name.view()
+                           : command_name_.empty()                      ? name_.view()
+                                                                        : command_name_.view();
+        return shown.substr(0, max_command_name - 1);
+    }
+
+    void name_thread(ThreadControlBlock& thread, std::string_view name)
+    {
+        auto& target = &thread == &leader() ? command_name_ : thread.name;
+        static_cast<void>(target.assign(name.substr(0, max_command_name - 1)));
     }
 
     [[nodiscard]] std::string_view command_line() const
@@ -2506,6 +2523,8 @@ public:
 
     // Everything charged to a process, and to a CPU, up to now.
     [[nodiscard]] u64 process_cpu_ns(const ProcessControlBlock& process);
+    // Under the task's lock, as procfs reads the leader's name without the kernel lock.
+    void name_thread(ProcessControlBlock& process, ThreadControlBlock& thread, std::string_view name);
 
     struct CpuTime
     {

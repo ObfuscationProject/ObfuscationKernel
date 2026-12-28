@@ -1370,7 +1370,7 @@ i64 dispatch(
         count = 1;
     }
     else if (
-        is(Operation::munmap) || is(Operation::arch_prctl) || is(Operation::clock_gettime)
+        is(Operation::munmap) || is(Operation::arch_prctl) || is(Operation::prctl) || is(Operation::clock_gettime)
         || is(Operation::clock_gettime32) || is(Operation::clock_gettime64)
     )
     {
@@ -3175,6 +3175,43 @@ i64 dispatch(
         );
     }
 
+    if (is(Operation::prctl))
+    {
+        // PR_SET_NAME and PR_GET_NAME: the calling thread's comm.
+        constexpr u64 set_name = 15, get_name = 16;
+        auto* thread = kernel.scheduler().current_thread();
+        auto* process = kernel.scheduler().find(pid);
+        const auto option = static_cast<u32>(a[0]);
+        if (!process || !thread || thread->owner != pid || (option != set_name && option != get_name))
+        {
+            return -22;
+        }
+        std::array<char, sched::max_command_name> name{};
+        if (option == get_name)
+        {
+            const auto shown = process->thread_name(*thread);
+            for (usize i = 0; i < shown.size(); ++i)
+            {
+                name[i] = shown[i];
+            }
+            return uaccess::copy_to_user(space, static_cast<uptr>(a[1]), name.data(), name.size()) ? 0 : -14;
+        }
+        usize size = 0;
+        for (; size < name.size() - 1; ++size)
+        {
+            // Byte by byte: the string may end just below an unmapped page.
+            if (!uaccess::copy_from_user(space, &name[size], static_cast<uptr>(a[1]) + size, 1))
+            {
+                return -14;
+            }
+            if (!name[size])
+            {
+                break;
+            }
+        }
+        kernel.scheduler().name_thread(*process, *thread, {name.data(), size});
+        return 0;
+    }
     if (is(Operation::set_tid_address))
     {
         // Linux records the caller's pointer without accessing its mapping.

@@ -463,7 +463,8 @@
         "setgroups32": 206,
         "sendfile": 187,
         "sendfile64": 239,
-        "copy_file_range": 377
+        "copy_file_range": 377,
+        "prctl": 172
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1023,7 +1024,8 @@
         "setgroups32",
         "sendfile",
         "sendfile64",
-        "copy_file_range"
+        "copy_file_range",
+        "prctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1265,7 +1267,8 @@
         "setgroups32": null,
         "sendfile": 40,
         "sendfile64": null,
-        "copy_file_range": 326
+        "copy_file_range": 326,
+        "prctl": 157
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1785,7 +1788,8 @@
         "getgroups",
         "setgroups",
         "sendfile",
-        "copy_file_range"
+        "copy_file_range",
+        "prctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2027,7 +2031,8 @@
         "setgroups32": null,
         "sendfile": 71,
         "sendfile64": null,
-        "copy_file_range": 285
+        "copy_file_range": 285,
+        "prctl": 167
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2520,7 +2525,8 @@
         "getgroups",
         "setgroups",
         "sendfile",
-        "copy_file_range"
+        "copy_file_range",
+        "prctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2762,7 +2768,8 @@
         "setgroups32": 206,
         "sendfile": 187,
         "sendfile64": 239,
-        "copy_file_range": 391
+        "copy_file_range": 391,
+        "prctl": 172
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3317,7 +3324,8 @@
         "setgroups32",
         "sendfile",
         "sendfile64",
-        "copy_file_range"
+        "copy_file_range",
+        "prctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -3559,7 +3567,8 @@
         "setgroups32": null,
         "sendfile": 71,
         "sendfile64": null,
-        "copy_file_range": 285
+        "copy_file_range": 285,
+        "prctl": 167
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4051,7 +4060,8 @@
         "getgroups",
         "setgroups",
         "sendfile",
-        "copy_file_range"
+        "copy_file_range",
+        "prctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4293,7 +4303,8 @@
         "setgroups32": null,
         "sendfile": null,
         "sendfile64": 71,
-        "copy_file_range": 285
+        "copy_file_range": 285,
+        "prctl": 167
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4781,7 +4792,8 @@
         "getgroups",
         "setgroups",
         "sendfile64",
-        "copy_file_range"
+        "copy_file_range",
+        "prctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5023,7 +5035,8 @@
         "setgroups32": null,
         "sendfile": 71,
         "sendfile64": null,
-        "copy_file_range": 285
+        "copy_file_range": 285,
+        "prctl": 167
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5511,7 +5524,8 @@
         "getgroups",
         "setgroups",
         "sendfile",
-        "copy_file_range"
+        "copy_file_range",
+        "prctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5753,7 +5767,8 @@
         "setgroups32": null,
         "sendfile": 4207,
         "sendfile64": 4237,
-        "copy_file_range": 4360
+        "copy_file_range": 4360,
+        "prctl": 4192
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6296,7 +6311,8 @@
         "setgroups",
         "sendfile",
         "sendfile64",
-        "copy_file_range"
+        "copy_file_range",
+        "prctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6538,7 +6554,8 @@
         "setgroups32": null,
         "sendfile": 5039,
         "sendfile64": null,
-        "copy_file_range": 5320
+        "copy_file_range": 5320,
+        "prctl": 5153
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7060,7 +7077,8 @@
         "getgroups",
         "setgroups",
         "sendfile",
-        "copy_file_range"
+        "copy_file_range",
+        "prctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -7302,7 +7320,8 @@
         "setgroups32": null,
         "sendfile": 186,
         "sendfile64": 226,
-        "copy_file_range": 379
+        "copy_file_range": 379,
+        "prctl": 171
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7843,7 +7862,8 @@
         "setgroups",
         "sendfile",
         "sendfile64",
-        "copy_file_range"
+        "copy_file_range",
+        "prctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
