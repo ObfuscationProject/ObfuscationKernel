@@ -17,12 +17,15 @@ enum class Attribute : u32
     special_device = 64, // A device node's own number (st_rdev).
 };
 // kernel_fixed: a kernel-defined node (devfs) with constant epoch timestamps.
+// maintained_ram: a RAM filesystem's node, from the VFS's clock; zero before
+// the kernel has one.
 enum class TimestampSource : u8
 {
     unavailable,
     readonly_ext4,
     maintained_ext4,
-    kernel_fixed
+    kernel_fixed,
+    maintained_ram
 };
 
 struct EpochTimestamp
@@ -31,6 +34,10 @@ struct EpochTimestamp
     u32 nanoseconds{};
     TimestampSource source{TimestampSource::unavailable};
 };
+
+// The current epoch time for RAM nodes. False without a usable clock. Called
+// under node locks: it may take the realtime clock's lock and nothing else.
+using EpochClock = bool (*)(EpochTimestamp& now);
 
 struct FilesystemDevice
 {

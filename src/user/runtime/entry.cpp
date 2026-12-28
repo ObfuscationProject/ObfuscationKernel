@@ -2082,6 +2082,19 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     // A missing RTC does not prevent boot. The first anchor attempt is terminal
     // for this boot, and fork/exec never repeat it or substitute monotonic time.
     const auto realtime_status = arch::initialize_realtime();
+    kernel.vfs().set_ram_clock(
+        [](fs::EpochTimestamp& now)
+        {
+            const auto time = arch::realtime();
+            if (!time)
+            {
+                return false;
+            }
+            now.seconds = time.value().seconds;
+            now.nanoseconds = time.value().nanoseconds;
+            return true;
+        }
+    );
     const auto realtime_info = arch::realtime_info();
     emit("OK_REALTIME scope=runtime state=");
     emit_number(static_cast<u32>(realtime_info.state));

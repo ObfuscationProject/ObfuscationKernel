@@ -245,7 +245,8 @@ private:
         {
             if (time->source != fs::TimestampSource::readonly_ext4
                 && time->source != fs::TimestampSource::maintained_ext4
-                && time->source != fs::TimestampSource::kernel_fixed)
+                && time->source != fs::TimestampSource::kernel_fixed
+                && time->source != fs::TimestampSource::maintained_ram)
             {
                 return Status::unsupported("Linux stat epoch provenance unavailable");
             }
