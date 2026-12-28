@@ -7,6 +7,10 @@
 namespace ok::arch::detail
 {
 
+// Idle comparators need the exact counter used for the conversion.
+Result<u64> monotonic_at_counter(u64& counter);
+u64 read_clock_counter();
+
 // Shared integer conversion, independently testable without privileged reads.
 // A narrow counter must be sampled at least once per hardware wrap. Retaining
 // the fractional numerator prevents frequent reads from discarding elapsed time.
@@ -30,6 +34,11 @@ public:
     }
 
     Result<u64> sample(u64 counter)
+    {
+        return at_counter(counter);
+    }
+
+    Result<u64> at_counter(u64 counter)
     {
         if (!initialized())
         {
@@ -111,18 +120,18 @@ public:
         return Status::success();
     }
 
-    Result<u64> sample(u64 counter)
+    // A comparator needs this counter's time even if a peer is ahead.
+    Result<u64> at_counter(u64 counter) const
     {
         if (!initialized())
         {
             return Status::not_initialized("platform clock is not initialized");
         }
-        auto floor = floor_.load(std::memory_order_acquire);
         const auto delta = counter - base_;
         // Past half the range is a counter behind the epoch, not a wrap.
         if (delta > max_value / 2)
         {
-            return floor;
+            return u64{0};
         }
         const auto seconds = delta / frequency_;
         const auto partial = delta % frequency_ * nanoseconds_per_second / frequency_;
@@ -130,7 +139,18 @@ public:
         {
             return Status::overflow("platform monotonic clock exhausted");
         }
-        const auto value = seconds * nanoseconds_per_second + partial;
+        return seconds * nanoseconds_per_second + partial;
+    }
+
+    Result<u64> sample(u64 counter)
+    {
+        const auto converted = at_counter(counter);
+        if (!converted)
+        {
+            return converted.status();
+        }
+        const auto value = converted.value();
+        auto floor = floor_.load(std::memory_order_acquire);
         while (floor < value
                && !floor_.compare_exchange_weak(floor, value, std::memory_order_acq_rel, std::memory_order_acquire))
         {

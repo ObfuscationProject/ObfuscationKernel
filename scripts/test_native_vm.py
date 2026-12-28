@@ -43,14 +43,14 @@ def main():
             output = Path(directory) / f"{name}-{arch}"
             subprocess.run([
                 *shlex.split(args.cxx), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
-                "-fno-exceptions", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", *flags,
+                "-DOK_ENABLE_TEST_POINTS", "-fno-exceptions", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", *flags,
                 f"-DOK_ARCH_TARGET_{arch.upper()}", *defines, f"-I{root / 'include'}",
                 str(root / "tests/host/native_vm_tests.cpp"), str(root / "src/sched/process.cpp"),
                 str(root / "src/memory/memory.cpp"), "-o", str(output),
             ], check=True)
             runs = [subprocess.run([str(output), *extra], env=environment, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True)
-                    for extra in ([], ["--modeled-qualified-pool"])]
+                    for extra in ([], ["--modeled-qualified-pool"], ["--large-revocation"])]
             return runs
 
         variants = (("native-vm", ["-DOK_NATIVE_COW_FORK"]), ("native-vm-eager", []))

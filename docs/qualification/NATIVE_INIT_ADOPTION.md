@@ -8,20 +8,23 @@ the prior `designated-pid1-adoption-v1` export is rejected by the current consum
 When a published user process exits, its user children move to the live,
 published designated user PID 1. Native and Linux personalities participate.
 This includes already-completed children, which remain waitable. Live children
-also acquire the adopter's signal-owner epoch and named thread identity before
-another user task can run. A live child subsequently observes `getppid()==1`,
-and its later exit uses the new parent lineage. Native PID 1 retains its polling
-wait contract and receives no Linux SIGCHLD.
+also acquire the adopter's signal-owner epoch and named thread identity
+in the serialized exit transaction. The scheduler can dispatch live children
+concurrently. Adoption checks stored lifecycle flags and selects the lowest
+live native TID under the adopter's task lock. A live child subsequently observes `getppid()==1`,
+and its later exit uses the new parent lineage. Native PID 1 receives no
+SIGCHLD. It can now poll a [child event descriptor](../modules/process-resources.md#native-child-events)
+and collect adopted children with wait4.
 
 The ordinary exit, deferred native TERM/KILL and checked kernel administrative
 termination paths use the same adoption transaction. Administrative native
 termination preserves immediate reaping of the terminated parent, after its
 children have been rebound. Linux administrative termination remains waitable.
 Unpublished processes cannot select an adopter. Childless exit does not require
-adoption signal-owner state, preserving partial fork rollback. Without a live
-designated init, existing orphan/reaper behavior remains in effect.
+adoption signal-owner state. Without a live designated init, existing
+orphan/reaper behavior remains in effect.
 
-This mechanism is serialized on the boot CPU. It does not synthesize Linux
+The original qualification covered serialized boot-CPU execution. It does not synthesize Linux
 SIGCHLD or apply an adopting Linux parent's SIG_IGN/SA_NOCLDWAIT policy to an
 already-zombie orphan. Full Linux orphan notification, subreapers, native
 signal handlers, synchronized shutdown and SMP remain open. Process-group job

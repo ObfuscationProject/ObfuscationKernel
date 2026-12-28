@@ -51,7 +51,7 @@ def main():
   for arch in arches:
    run([xmake,'build','-P',source,'-j2','-v','private-futex-'+arch],arch+'-build')
    binary=source/'bin'/('private-futex-'+arch);output=run([binary],arch+'-run')
-   expected='PASS hosted private futex: profiles=10 registrations=64 overflow=ENOMEM destructions=65'
+   expected='PASS hosted private futex: profiles=10 registrations=1024 overflow=ENOMEM destructions=8193'
    if expected not in output or 'guest=0 hardware_isolation=0 smp=0' not in output:raise ValueError('missing exact runtime pressure success marker')
    record['rows'].append(dict(architecture=arch,status='passed',binary_sha256=sha(binary),output=output.strip()));save();print('PASS',arch,'hosted private futex runtime',flush=True)
   for name,digest in record['source_sha256'].items():

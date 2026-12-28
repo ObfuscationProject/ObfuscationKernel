@@ -182,17 +182,24 @@ void endpoint_publication()
     CHECK(engine.readiness(first.value()).value().sequence == 2);
     auto published_again = engine.ingest({frame.data(), built.value()}, reply);
     CHECK(published_again.ok() && engine.readiness(first.value()).value().sequence == 3);
-    CHECK(engine.ingest({frame.data(), built.value()}, reply).ok());
-    CHECK(engine.readiness(first.value()).value().sequence == 4);
+    constexpr auto capacity = NativeUdpService::burst_capacity;
+    for (usize i = 1; i < capacity; ++i)
+    {
+        CHECK(engine.ingest({frame.data(), built.value()}, reply).value().kind == NativeUdpFrameKind::udp_queued);
+    }
+    CHECK(engine.readiness(first.value()).value().sequence == 2 + capacity);
     CHECK(engine.ingest({frame.data(), built.value()}, reply).value().kind == NativeUdpFrameKind::dropped);
-    CHECK(engine.readiness(first.value()).value().sequence == 4);
-    CHECK(engine.consume(first.value()).ok() && engine.consume(first.value()).ok());
-    CHECK(engine.readiness(first.value()).value().sequence == 6);
+    CHECK(engine.readiness(first.value()).value().sequence == 2 + capacity);
+    for (usize i = 0; i < capacity; ++i)
+    {
+        CHECK(engine.consume(first.value()));
+    }
+    CHECK(engine.readiness(first.value()).value().sequence == 2 + 2 * capacity);
     CHECK(engine.close(first.value()).ok());
     CHECK(!executor.readiness(engine, first.value()));
     auto reopened = engine.open();
     CHECK(reopened.ok() && reopened.value() != first.value());
-    CHECK(engine.readiness(reopened.value()).value().sequence == 6);
+    CHECK(engine.readiness(reopened.value()).value().sequence == 2 + 2 * capacity);
     CHECK(engine.close(reopened.value()).ok() && engine.close(second.value()).ok());
     CHECK(peer.close(sender.value()).ok());
 }
@@ -373,6 +380,21 @@ void ordinary_executor_exhaustion()
     CHECK(coincident.state().failure_cause == StatusCode::fault);
 }
 
+void shared_control_capacity()
+{
+    NativeUdpExecutor observer;
+    CHECK(observer.use_shared_link());
+    for (usize queued = 1; queued <= EthernetInterface::control_capacity; ++queued)
+    {
+        CHECK(observer.observe_shared_link(0, queued, 0, 0));
+        CHECK(observer.state().pending_control == queued);
+    }
+    CHECK(observer.observe_shared_link(8, 0, 0, 1));
+    CHECK(!observer.state().failed && observer.state().transmit_credit == 8);
+    CHECK(!observer.observe_shared_link(0, EthernetInterface::control_capacity + 1, 0, 1));
+    CHECK(observer.state().failed);
+}
+
 void control_diagnostics_and_cached_credit()
 {
     NativeUdpService engine;
@@ -410,6 +432,7 @@ int main()
     executor_changes_and_terminal_drain();
     ordinary_service_exhaustion();
     ordinary_executor_exhaustion();
+    shared_control_capacity();
     control_diagnostics_and_cached_credit();
     std::printf("NATIVE_UDP_READINESS_SEQUENCE_MODEL_PASS checks=%zu\n", checks);
 }

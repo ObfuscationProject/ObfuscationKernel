@@ -3,6 +3,7 @@
 // ext4 layout module: ext4 superblock and inode layout, timestamps, block accounting, the
 // checked read-only view and the VFS filesystem.
 
+#include "ok/block/submission.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/types.hpp"
 #include "ok/driver/driver.hpp"
@@ -215,7 +216,7 @@ struct Ext4MountOptions
     Ext4TimestampPolicy timestamps{Ext4TimestampPolicy::unqualified};
     // Durable profile only. A memory manager enables write-back of file data
     // through per-node FilePageCache pages (at most `cache_pages` frames);
-    // null keeps file data write-through.
+    // Missing memory or a short journal keeps file data write-through.
     memory::MemoryManager* page_memory{nullptr};
     u32 cache_pages{1024};
     // Batching: the running transaction commits after this many mutating
@@ -227,6 +228,8 @@ struct Ext4MountOptions
     // the running transaction until one of these commits it (lazytime).
     u32 batch_operations{32};
     u32 batch_seconds{5};
+    // Optional, for the same device and lifetime as the mount.
+    driver::BlockSubmission* submission{};
 };
 
 // Which writer a mount selected. `legacy` is the bounded non-journalled subset;
@@ -262,9 +265,12 @@ struct Ext4DurableReport
     u32 dirty_pages{0};
     u32 staged_blocks{0}; // Blocks in the running, uncommitted batch.
     bool write_back{false};
-    bool frozen{false}; // freeze_clean() sealed the volume clean.
+    bool frozen{false}; // freeze_clean() ended the mount: later writes fail.
+    // Shutdown dropped mapped data. Later barriers must keep needs_recovery set.
+    bool data_lost{false};
 };
 
+struct SyncTicket;
 class Ext4FileSystem;
 
 class Ext4Node final : public Node
@@ -286,10 +292,13 @@ public:
     Result<Node*> lookup_child(std::string_view child) override;
     Result<Node*> lookup_child_retained(std::string_view child) override;
     Result<FileBuffer> read(usize offset, usize count) const override;
+    Status read_image(usize offset, ImageBuffers buffers) const override;
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
+    Result<usize> write_some(usize& offset, std::span<const std::byte> data, bool at_end) override;
     Status truncate(usize size) override;
     Status sync() override;
+    FilePageCache* page_cache() override;
     // OK_SYS_SYNC_PERSISTENT: only a writable durable volume admits it. The
     // barrier is the clean-seal path (journal commit, checkpoint, empty log,
     // device FLUSH); other ext4 profiles keep the VFS refusal.
@@ -307,19 +316,44 @@ public:
     }
 
     Status link(std::string_view name, Node& target) override;
+    Status link_checked(std::string_view name, Node& target, const ResolveContext& context) override;
     Status rename(std::string_view old_name, Node& new_parent, std::string_view new_name) override;
+    Result<bool> rename_checked(
+        std::string_view old_name,
+        Node& new_parent,
+        std::string_view new_name,
+        const RenameCheck& check
+    ) override;
     Result<FixedString<96>> directory_path(const Node& root) const override;
     Node* lookup(std::string_view child) override;
     Status create(std::string_view name, NodeType type) override;
     Result<Node*> create_child(std::string_view name, const InitialNodeAttributes& attributes) override;
     Result<Node*> create_child_retained(std::string_view name, const InitialNodeAttributes& attributes) override;
+    Result<Node*> create_child_checked(
+        std::string_view name,
+        const InitialNodeAttributes& attributes,
+        const ResolveContext& context
+    ) override;
     Status create_symlink(
         std::string_view name,
         std::string_view target,
         u32 uid = default_uid,
         u32 gid = default_gid
     ) override;
+    Status create_symlink_checked(
+        std::string_view name,
+        std::string_view target,
+        u32 uid,
+        u32 gid,
+        const ResolveContext& context
+    ) override;
     Status remove(std::string_view name, bool directory) override;
+    Status remove_checked(
+        std::string_view name,
+        bool directory,
+        const ResolveContext& context,
+        RemovalCheck* check = nullptr
+    ) override;
     Status chmod(u32 mode) override;
     ModeChangeResult change_mode(u32 mode, user::Credentials caller) override;
     Status chown(u32 uid, u32 gid) override;
@@ -341,15 +375,49 @@ private:
     };
     Result<Metadata> query_metadata_active() const;
     Result<FileBuffer> read_active(usize offset, usize count) const;
-    Status write_active(usize offset, std::span<const std::byte> data);
+
+    struct WritePrefix
+    {
+        usize accepted{}, committed{}, visible{};
+        u64 commits{};
+
+        void observe(u64 count)
+        {
+            if (commits != count)
+            {
+                committed = visible = accepted;
+                commits = count;
+            }
+        }
+    };
+
+    Status write_active(usize offset, std::span<const std::byte> data, WritePrefix* prefix = nullptr);
     Status truncate_active(usize size);
     Result<Node*> lookup_active(std::string_view child, bool retained, bool exposed);
-    Result<Node*> create_active(std::string_view name, const InitialNodeAttributes& attributes, bool retained);
-    Status create_symlink_active(std::string_view name, std::string_view target, u32 uid, u32 gid);
-    Status link_active(std::string_view name, Node& target);
-    Status rename_active(std::string_view old_name, Node& new_parent, std::string_view new_name);
+    Result<Node*> create_active(
+        std::string_view name,
+        const InitialNodeAttributes& attributes,
+        bool retained,
+        const ResolveContext& context
+    );
+    Status create_symlink_active(
+        std::string_view name,
+        std::string_view target,
+        u32 uid,
+        u32 gid,
+        const ResolveContext& context
+    );
+    Status link_active(std::string_view name, Node& target, const ResolveContext& context);
+    template <typename Action>
+    auto name_operation(Action action, bool retained = false) -> decltype(action());
+    Result<bool> rename_active(
+        std::string_view old_name,
+        Node& new_parent,
+        std::string_view new_name,
+        const RenameCheck* check = nullptr
+    );
     Result<FixedString<96>> directory_path_active(const Node& root) const;
-    Status remove_active(std::string_view name, bool directory);
+    Status remove_active(std::string_view name, bool directory, const ResolveContext& context, RemovalCheck* check);
     Status chmod_active(u32 mode);
     ModeChangeResult change_mode_active(u32 mode, user::Credentials caller);
     Status chown_active(u32 uid, u32 gid, bool clear_set_id = false);
@@ -357,6 +425,10 @@ private:
     Result<DirectoryListing> list_active(DirectoryReadIntent intent, usize start = 0, bool paged = false) const;
     Status retain_locked();
     Status expose_locked();
+    // mapped::Provider (src/fs/mapped_file.hpp): only ext4 nodes are mapped.
+    static bool sole_reference(const Node& node);
+    static Result<u32> mapped_data_lost(Node& node);
+    static Status check_mapping_write(Node& node, usize offset, usize size);
     Ext4FileSystem* fs_{nullptr};
     u32 ino_{0};
     u32 references_{0};
@@ -377,16 +449,15 @@ private:
 // most four runs); symlinks use inline bytes or one block; the volume is marked
 // unclean while dirty.
 //
-// Durable (has_journal): every operation is one JBD2 transaction in ordered
-// mode. Metadata blocks are staged in a bounded in-memory transaction, data
-// blocks reach their home before the commit block, and the transaction is
-// checkpointed before the operation returns. Mount replays committed
+// Durable (has_journal): operations share a bounded JBD2 transaction.
+// Newly allocated data reaches home before the commit block. A write
+// that closes a batch waits for its checkpoint. Mount replays committed
 // transactions (checksum v3 or none, revoke, 32/64-bit tags) and reclaims the
 // orphan list. Adds metadata_csum read and write, extent tree growth, htree
 // directories, dir_index/flex_bg/resize_inode/uninit groups.
 //
 // Operation gate: one operation at a time per filesystem, across CPUs. It is
-// held across all device I/O and drains detached nodes before it opens. The
+// released between checkpoint steps with the batch frozen. The
 // owning CPU re-entering it (a provider callback) gets busy; another CPU
 // waits, marked SPINNING, outside the identity lock. The hold is recorded at
 // lock rank fs_provider, so it nests inside ofd_position and the kernel lock.
@@ -398,6 +469,7 @@ public:
     [[nodiscard]] Node* root();
     Status sync();
     [[nodiscard]] Result<FilesystemStatistics> statistics() const;
+    // Last operation or checkpoint step, even while the provider waits for I/O.
     [[nodiscard]] Ext4DurableReport durable_report() const;
     // The periodic driver (fs::run_storage_housekeeping): commits the running
     // batch, or writes dirty pages home, once it is due by age on the
@@ -408,15 +480,19 @@ public:
     // Clean seal for shutdown: once every root reference is released (the
     // owned mount detached), commits the batch, writes every page home,
     // empties the journal, clears needs_recovery and refuses later writes.
+    // After shutdown gave up mapped data (Ext4DurableReport::data_lost) the
+    // same steps run, but needs_recovery is left set.
+    // A held orphan's diagnostic lasts until the next such refusal or unmount.
     Status freeze_clean();
 
 private:
     friend class Ext4Node;
+    Status prepare_mapped(const Ext4Node* node);
     Status begin_operation(const Ext4Node* node, bool mounting = false);
-    // Identity lock held and the gate free: this CPU owns it.
-    // A failed action aborts the durable transaction; success commits it.
-    Status finish_operation(bool succeeded = true);
+    // Drop the provider gate even when a ticket keeps the batch frozen.
+    Status finish_operation(bool succeeded = true, SyncTicket* ticket = nullptr, bool keep_gate = false);
     Status drain_detached();
+    Status seal_admission();
     void detach(Ext4Node& node);
     [[nodiscard]] bool owns(const Node& node) const;
 
@@ -468,7 +544,7 @@ private:
     }
 
     Status mount_active(driver::BlockDevice& device, Ext4MountOptions options);
-    Status sync_active();
+    Status sync_active(SyncTicket* ticket = nullptr);
     using Block = std::array<std::byte, 4096>;
     using Inode = std::array<std::byte, 256>;
 
@@ -490,11 +566,12 @@ private:
         return timestamps_ == Ext4TimestampPolicy::maintained;
     }
 
-    Status validate_times(const Inode& record) const;
+    Status validate_times(const Inode& record, FileAttributes* times = nullptr) const;
     Status prepare_event(TimestampEvent& event, std::span<const TimestampTarget> targets);
     Status apply_event(const TimestampEvent& event, Inode& record, Ext4TimestampFields fields) const;
     Status apply_mode(u32 ino, Inode& record, u32 mode);
     Status access_event(u32 ino, Inode& record);
+    Status read_regular(Ext4Node& node, const Inode& record, usize offset, std::span<std::byte> out);
     Result<u32> available_number(bool inode, u32 after = 0) const;
     Result<u32> preflight_insert(const Inode& directory, std::string_view name, u32 after = 0);
     Status preflight_write(const Inode& record, usize offset, usize count);
@@ -524,11 +601,12 @@ private:
     // Metadata: staged in the durable transaction, or written through (legacy).
     Status write_block(u32 block, const Block& data);
     // File contents: always written to the home block (ordered data).
+    Status check_data_write(u32 block);
     Status write_data_block(u32 block, const Block& data);
-    Result<Inode> inode(u32 ino) const;
+    Result<Inode> inode(u32 ino, FileAttributes* times = nullptr) const;
     Status save_inode(u32 ino, const Inode& data);
     // A nonzero owner verifies extent block checksums with its inode seed.
-    Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0) const;
+    Result<u32> map(const Inode& inode, u32 logical, u32 owner = 0, bool writing = false) const;
     Status append(Inode& inode, u32 logical, u32 physical);
 
     // Durable profile (src/fs/ext4_journal.cpp, ext4_extent_tree.cpp, ext4_htree.cpp).
@@ -541,9 +619,73 @@ private:
     Status load_journal();
     Status recover_journal();
     Status reclaim_orphans();
-    Status journal_commit();
+    Status journal_commit(SyncTicket* ticket = nullptr, bool quiesce = false);
+    enum class Phase : u8
+    {
+        idle,
+        ordered,
+        commit_flush,
+        home,
+        overwrites,
+        home_flush,
+        prune,
+        empty_log,
+        empty_flush,
+        clear_recovery,
+        final_flush
+    };
+
+    struct WritebackCursor
+    {
+        usize node{};
+        u64 page{};
+        u32 block{};
+        bool loaded{};
+        Inode inode{};
+    };
+
+    struct Submission
+    {
+        u64 generation{};
+        bool submitted{}, retired{};
+        Status status{};
+
+        bool poll(driver::BlockSubmission& device);
+    };
+
+    struct HomeBitmap
+    {
+        Block data{};
+        u32 group{~u32{0}};
+        bool uninitialized{};
+    };
+
+    struct Checkpoint
+    {
+        Phase phase{};
+        bool quiesce{};
+        Submission request{};
+        WritebackCursor cursor{};
+        HomeBitmap bitmap{};
+        Block data{};
+        u32 head{};
+        u32 truncate_ino{};
+        usize home{}, count{};
+        std::array<driver::BlockWrite, driver::BlockSubmission::batch_limit> writes{};
+        u64 serial{};
+    } checkpoint_{};
+
+    driver::BlockSubmission* submission_{};
+    Status prepare_journal();
+    Status start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce);
+    void bind_checkpoint(SyncTicket& ticket);
+    bool poll_submission(u64 serial, u64 request);
+    Status advance_checkpoint(SyncTicket* ticket);
+    Status resume_checkpoint(u64 serial, SyncTicket* ticket);
+    Status finish_checkpoint(SyncTicket* ticket);
+    Status empty_log();
     // Ends a successful operation: commits when the batch is due.
-    Status batch_finish();
+    Status batch_finish(SyncTicket* ticket);
     [[nodiscard]] bool batch_due() const;
     void undo_begin();
     // Whether the running operation staged or checkpointed anything.
@@ -564,21 +706,34 @@ private:
     Status cache_bind(memory::MemoryManager* memory, u32 pages);
     Result<memory::PhysicalFrame> cache_page(Ext4Node& node, u32 ino, const Inode& inode, u64 index, bool fill);
     Status cache_read(Ext4Node& node, u32 ino, const Inode& inode, usize offset, std::span<std::byte> out);
-    Status cache_write(Ext4Node& node, u32 ino, Inode& inode, usize offset, std::span<const std::byte> in);
-    // fresh_only: write just the blocks allocated by the running batch and
-    // keep the pages dirty (before a commit); otherwise write and clean all.
-    Status cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, bool fresh_only = false);
-    Status cache_writeback_all(bool fresh_only = false);
+    Status cache_write(
+        Ext4Node& node,
+        u32 ino,
+        Inode& inode,
+        usize offset,
+        std::span<const std::byte> in,
+        Ext4Node::WritePrefix* prefix
+    );
+
+    // The overwrite pass retires fresh whole pages without a second write.
+    enum class WritebackStep : u8
+    {
+        skipped,
+        write,
+        done
+    };
+    Result<WritebackStep> cache_writeback(Ext4Node& node, u32 ino, const Inode& inode, bool fresh_only);
+    Result<WritebackStep> next_writeback(bool fresh_only);
     Result<bool> allocated_in_batch(u32 block);
     // Commits a staged batch (which orders the data), else writes pages home.
-    Status data_flush();
+    Status data_flush(SyncTicket* ticket = nullptr);
     Status cache_truncate(Ext4Node& node, u32 ino, const Inode& inode, usize size);
     Status cache_zero_tail(Ext4Node& node, u32 ino, const Inode& inode);
     void cache_drop(Ext4Node& node);
     Status cache_reclaim();
-    Status journal_quiesce();
+    Status journal_quiesce(SyncTicket* ticket = nullptr);
     void journal_abort();
-    Status journal_reserve(usize blocks);
+    Status journal_reserve(usize blocks, u32 allocations = 0);
     // Blocks freed by the batch are reusable only after it commits: commits
     // first when only they could satisfy `count` more allocations.
     Status reserve_blocks(u32 count);
@@ -588,7 +743,7 @@ private:
     Status journal_read(u32 logical, Block& out) const;
     Status journal_write(u32 logical, const Block& data);
     Result<u32> journal_physical(u32 logical) const;
-    Status set_recovery_flag(bool on);
+    Status set_recovery_flag(bool on, bool defer_flush = false);
     [[nodiscard]] usize transaction_slot(u32 block) const; // transaction_capacity when absent
     Status update_group(u32 group, bool inode, const Block* bitmap, int delta, bool directory, u32 used_index);
     Status initialize_group(u32 group, bool inode);
@@ -599,7 +754,9 @@ private:
     Status verify_directory_block(u32 ino, const Inode& owner, u32 logical, const Block& block) const;
     void seal_extent_block(u32 ino, const Inode& owner, Block& block) const;
     Status extent_insert(u32 ino, Inode& inode, u32 logical, u32 physical);
-    Status extent_truncate(u32 ino, Inode& inode, u32 keep);
+    Status extent_insert_tree(u32 ino, Inode& inode, u32 logical, u32 physical, usize position);
+    Status extent_truncate(u32 ino, Inode& inode, u32 keep, bool can_yield = false);
+    Status continue_truncate(bool can_yield);
     Status orphan_add(u32 ino, Inode& record);
     Status orphan_remove(u32 ino);
     Status release_inode(u32 ino, Inode& record);
@@ -612,7 +769,7 @@ private:
     Result<usize> inline_bytes(const Inode& record, std::span<std::byte> out) const;
     Result<DirectoryBlock> inline_directory_block(u32 ino, const Inode& directory, Block& out) const;
     // Converts an inline inode to an extent inode before its data changes.
-    Status inline_expand(u32 ino, Inode& record);
+    Status inline_expand(u32 ino, Inode& record, bool discard = false);
     // Reclaims the inodes Linux recorded in the orphan file (orphan_file
     // feature) and clears orphan_present.
     Status reclaim_orphan_file();
@@ -669,12 +826,13 @@ private:
     Result<u32> symlink_block(const Inode& inode) const;
     Result<FileBuffer> read_symlink(const Inode& inode, usize offset, usize count) const;
     Status zero_tail(const Inode& inode);
-    Status resize(u32 ino, Inode& inode, usize size);
+    Status resize(Ext4Node& owner, Inode& inode, usize size, SyncTicket* ticket = nullptr);
     Status destroy(u32 ino);
     Ext4Node* evict_locked();
     Ext4Node* node(u32 ino, std::string_view name);
+    Ext4Node* node_locked(u32 ino, std::string_view name);
     Metadata metadata(const Inode& inode) const;
-    Status writable(const Inode& inode) const;
+    Status writable(const Inode& inode, bool recovering = false) const;
     // A socket inode the durable writer accepts: no flags, size, blocks or
     // block map (what Linux and e2fsck expect of a special inode).
     [[nodiscard]] static bool socket_inode(const Inode& inode);
@@ -760,15 +918,26 @@ private:
     // The running operation staged an access time, and the state right after.
     bool undo_access_{false};
     usize undo_access_count_{0}, undo_access_saved_{0};
+    u32 next_block_{0};
     u32 batch_operations_{1}, batch_seconds_{0}, batch_pending_{0}, batch_freed_{0};
     u64 batch_started_ns_{0}, clock_ns_{0};
     bool batch_clock_{false}, clock_known_{false};
+    // A failed scan counts the remaining blocks once undo returns its allocations.
+    bool blocks_counted_{false};
+    u32 blocks_left_{0}, undo_allocated_{0};
+    std::array<u16, 8> block_groups_{};
     memory::MemoryManager* cache_memory_{nullptr};
     memory::ChargeAccount cache_account_{};
     MountedRootRetentionDomain root_retention_{};
-    bool frozen_{false};
     Ext4DurableReport report_{};
+    Ext4DurableReport published_report_{};
     std::array<Ext4Node, 128> nodes_{};
+    // Under identity_lock_: unlinked identities and the subset with no references.
+    usize detached_{}, ready_detached_{};
+    FixedString<name_capacity + 64> seal_refusal_{};
+#ifdef OK_EXT4_GATE_MODEL
+    usize detached_visits_{};
+#endif
     mutable smp::SpinLock identity_lock_{};
     // The operation gate (rank fs_provider): one operation at a time across
     // CPUs. Opened by its holder with identity_lock_ held, after it drained
@@ -887,21 +1056,37 @@ requires requires(DataRange range, u32 start, u32 count) {
         }
         return static_cast<u64>(sectors);
     }
-    if (flags != extents)
+    // Flags that say how a file is treated, not where its blocks are.
+    constexpr u32 policy = 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x8000 | 0x10000 | 0x20000 | 0x20000000;
+    constexpr u32 hashed = 0x1000; // A directory with a hash tree in its blocks.
+    if ((flags & ~(policy | (type == mode_directory ? hashed : 0))) != extents)
     {
         return unsupported();
+    }
+    const u32 unit = block_size / 512;
+    if (const u16 depth = r16(46); depth && depth <= 5 && r16(40) == 0xf30a && r16(44) == 4 && r16(42) && r16(42) <= 4)
+    {
+        // The tree's own blocks count too, and reading them all for a stat
+        // would cost I/O: the recorded count is the answer, as on Linux.
+        if (sectors % unit || sectors / unit < depth || sectors / unit > block_count)
+        {
+            return corrupt();
+        }
+        return static_cast<u64>(sectors);
     }
     if (auto status = inline_extents(); !status)
     {
         return status;
     }
-    const u64 logical_limit = (static_cast<u64>(size) + block_size - 1) / block_size;
     u64 previous_end = 0, allocated = 0;
     for (u16 index = 0; index < r16(42); ++index)
     {
         const usize at = 52 + index * 12;
-        const u32 logical = r32(at), physical = r32(at + 8), length = r16(at + 4);
-        if (length > 32768 || r16(at + 6))
+        // Blocks beyond the end of the file (reserved, or not yet freed by a
+        // truncate) and unwritten ones are allocated like any other.
+        const u32 logical = r32(at), physical = r32(at + 8), raw = r16(at + 4);
+        const u32 length = raw > 32768 ? raw - 32768 : raw;
+        if (r16(at + 6))
         {
             return unsupported();
         }
@@ -914,14 +1099,11 @@ requires requires(DataRange range, u32 start, u32 count) {
         {
             return corrupt();
         }
-        if (previous_end > logical_limit)
-        {
-            return unsupported();
-        }
         for (u16 earlier = 0; earlier < index; ++earlier)
         {
             const usize other = 52 + earlier * 12;
-            const u32 begin = r32(other + 8), count = r16(other + 4);
+            const u32 begin = r32(other + 8), stored = r16(other + 4);
+            const u32 count = stored > 32768 ? stored - 32768 : stored;
             if (physical < static_cast<u64>(begin) + count && begin < static_cast<u64>(physical) + length)
             {
                 return corrupt();
@@ -929,7 +1111,7 @@ requires requires(DataRange range, u32 start, u32 count) {
         }
         allocated += length;
     }
-    if (allocated * (block_size / 512) != sectors)
+    if (allocated * unit != sectors)
     {
         return corrupt();
     }

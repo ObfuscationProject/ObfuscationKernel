@@ -7,6 +7,7 @@ namespace
 {
 
 inline constexpr u32 at_REMOVEDIR = 0x0200;
+inline constexpr u32 rename_NOREPLACE = 1;
 
 FileStatus file_status(const fs::Metadata& metadata)
 {
@@ -153,8 +154,12 @@ Status PosixService::rename(std::string_view oldpath, std::string_view newpath)
     return renameat(at_FDCWD, oldpath, at_FDCWD, newpath);
 }
 
-Status PosixService::renameat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath)
+Status PosixService::renameat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath, u32 flags)
 {
+    if (flags & ~rename_NOREPLACE)
+    {
+        return Status::invalid_argument("unsupported rename flags");
+    }
     auto source = path_context(olddirfd, oldpath);
     if (!source)
     {
@@ -165,7 +170,7 @@ Status PosixService::renameat(Fd olddirfd, std::string_view oldpath, Fd newdirfd
     {
         return target.status();
     }
-    return vfs_->rename(source.value(), oldpath, target.value(), newpath);
+    return vfs_->rename(source.value(), oldpath, target.value(), newpath, (flags & rename_NOREPLACE) != 0);
 }
 
 Status PosixService::unlink(std::string_view path)
@@ -733,26 +738,21 @@ Result<FileStatus> PosixService::statat(Fd dirfd, std::string_view path, u32 fla
         // A process without an explicit cwd pin still uses the namespace root.
         path = "/";
     }
-    auto resolved = resolve_node(
-        dirfd,
+    auto context = path_context(dirfd, path);
+    if (!context)
+    {
+        return context.status();
+    }
+    auto queried = vfs_->stat_at(
+        context.value(),
         path,
         (flags & at_SYMLINK_NOFOLLOW) ? fs::FinalComponent::no_follow : fs::FinalComponent::follow
     );
-    if (!resolved)
-    {
-        return resolved.status();
-    }
-    auto queried = vfs_->query_metadata(*resolved.value().node());
     if (!queried)
     {
         return queried.status();
     }
-    const auto metadata = queried.value();
-    if (auto status = resolved.value().release(); !status.ok())
-    {
-        return status;
-    }
-    return file_status(metadata);
+    return file_status(queried.value());
 }
 
 Result<usize> PosixService::getdents64(Fd fd, std::span<std::byte> out)

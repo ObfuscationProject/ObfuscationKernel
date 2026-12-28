@@ -58,6 +58,7 @@ def main():
         files.update(path for path in (root / 'include').rglob('*') if path.is_file())
         files.update((root / 'src').rglob('*.hpp'))
         files.update((root / 'src').rglob('*.inc'))
+        files.add(root / 'tests/kernel/model/task_frames.hpp')
         files.add(Path(__file__).resolve())
         for path in sorted(files):
             relative = str(path.relative_to(root))
@@ -75,7 +76,7 @@ def main():
         if not cxx.is_file() or not xmake.is_file():
             raise ValueError('explicit host compiler and xmake are required')
         record['tool_sha256'] = {str(path): sha(path) for path in (cxx, xmake)}
-        flags = ['-Wall', '-Wextra', '-Wpedantic', '-Werror', '-ffunction-sections', '-fdata-sections']
+        flags = ['-DOK_SCHEDULER_WAIT_MODEL', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '-ffunction-sections', '-fdata-sections']
         ldflags = ['-Wl,--gc-sections']
         if args.sanitize:
             flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-fno-pie']

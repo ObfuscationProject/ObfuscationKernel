@@ -9,12 +9,15 @@
 // up, and no two CPUs are ever inside the gate at once. Host threads stand in
 // for CPUs; no NIC, AP, IPI or guest executes (scope=model).
 #include "ok/net/service_gate.hpp"
+#include "ok/net/tcp_endpoints.hpp"
 #include "ok/net/transmit_backlog.hpp"
 #include "ok/smp/cpu.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "ok/smp/lock.hpp"
 
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -64,6 +67,46 @@ void scope_nesting()
         smp::LockRank::big_kernel < smp::LockRank::net_service
         && smp::LockRank::net_service < smp::LockRank::vfs_namespace && smp::LockRank::net_service < smp::LockRank::mm
     );
+}
+
+// An interrupt on the last retry lets the holder finish the second wait.
+void bounded_wait()
+{
+    const smp::ScopedHostedCpu cpu{0};
+    {
+        const smp::ScopedHostedCpu holder{1};
+        CHECK(net::service_gate.try_enter());
+    }
+    constexpr auto work = smp::mode_bkl_held | smp::mode_kernel_work;
+    smp::set_cpu_mode(0, work);
+    const auto spins = smp::cpu_modes[0].spins.load();
+    const auto waits = smp::lock_stat_total(smp::LockStat::net_stack, true);
+    static usize served{};
+    smp::spin_service = []
+    {
+        CHECK((smp::cpu_mode(0) & smp::mode_spinning) && !smp::productive(0));
+        if (++served == 2 * net::ServiceScope::attempts)
+        {
+            const smp::ScopedHostedCpu holder{1};
+            net::service_gate.leave();
+        }
+    };
+    {
+        const net::ServiceScope refused{net::ServiceEntry::attempt};
+        CHECK(!refused.held() && served == net::ServiceScope::attempts && smp::productive(0));
+    }
+    {
+        const net::ServiceScope acquired{net::ServiceEntry::attempt};
+        CHECK(acquired.held() && smp::productive(0));
+        const net::ServiceScope borrowed{net::ServiceEntry::attempt};
+        CHECK(borrowed.held());
+    }
+    const net::ServiceScope immediate{net::ServiceEntry::attempt};
+    CHECK(immediate.held() && served == 2 * net::ServiceScope::attempts);
+    CHECK(smp::cpu_modes[0].spins.load() == spins + 2);
+    CHECK(smp::lock_stat_total(smp::LockStat::net_stack, true) == waits + 2);
+    smp::spin_service = nullptr;
+    smp::clear_cpu_mode(0, work);
 }
 
 // One frame: its sender (1 or 2) and its number, in its first bytes.
@@ -224,11 +267,111 @@ void transmit_versus_poller()
         refused.load()
     );
 }
+
+// Each CPU owns one end. Rendezvous outside the gate so both FINs
+// are queued before the last delivery pass.
+void local_pairs()
+{
+    constexpr usize count = 8;
+    static_assert(smp::max_cpus >= count);
+    net::tcp::EndpointTable<> table{net::tcp::TableIdentity{12}};
+    std::array<net::tcp::Handle, count> ends{};
+    const net::tcp::Endpoint local{{127, 1, 2, 3}, 8000};
+    auto iss = [](auto, auto) -> Result<u32> { return 1234; };
+    {
+        const smp::ScopedHostedCpu cpu{0};
+        const net::ServiceScope gate;
+        auto listener = table.listen(local, 4);
+        CHECK(listener);
+        for (usize i = 0; i < count; i += 2)
+        {
+            auto client = table.connect({{127, 0, 0, 1}, static_cast<u16>(50000 + i)}, local, 100, 0);
+            CHECK(client);
+            CHECK(table.loopback(0, iss));
+            auto child = table.accept(listener.value());
+            CHECK(child);
+            ends[i] = client.value();
+            ends[i + 1] = child.value();
+        }
+        CHECK(table.release(listener.value(), 0));
+    }
+    std::barrier rendezvous{count};
+    std::array<std::thread, count> workers;
+    for (smp::CpuId i = 0; i < count; ++i)
+    {
+        workers[i] = std::thread(
+            [&, i]
+            {
+                const smp::ScopedHostedCpu cpu{i};
+                for (unsigned round = 0; round < 64; ++round)
+                {
+                    {
+                        const net::ServiceScope gate;
+                        const std::array payload{std::byte(i), std::byte(round)};
+                        CHECK(table.write(ends[i], payload).value() == payload.size());
+                        CHECK(table.loopback(0, iss));
+                    }
+                    rendezvous.arrive_and_wait();
+                    {
+                        const net::ServiceScope gate;
+                        std::array<std::byte, 2> bytes{};
+                        CHECK(table.read(ends[i], bytes).value() == bytes.size());
+                        CHECK(bytes[0] == std::byte(i ^ 1) && bytes[1] == std::byte(round));
+                    }
+                    rendezvous.arrive_and_wait();
+                }
+                const net::ServiceScope gate;
+                CHECK(table.release(ends[i], 0));
+            }
+        );
+    }
+    for (auto& worker : workers)
+    {
+        worker.join();
+    }
+    const smp::ScopedHostedCpu cpu{0};
+    const net::ServiceScope gate;
+    CHECK(table.loopback(0, iss));
+    CHECK(!table.pools().connections);
+    for (smp::CpuId i = 0; i < count; ++i)
+    {
+        CHECK(!smp::lock_violation_count(i));
+    }
+}
 } // namespace
 
 int main()
 {
     scope_nesting();
+    {
+        const smp::ScopedHostedCpu boot{0};
+        smp::return_work[0].begin();
+        sched::idle_window.begin();
+        CHECK(smp::return_work[0].try_idle());
+        static unsigned wakes{};
+        smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+        {
+            CHECK(cpu == 0 && smp::return_work[0].pending());
+            ++wakes;
+        };
+        const smp::ScopedHostedCpu other{1};
+        {
+            const net::ServiceScope read;
+        }
+        CHECK(sched::idle_window.valid() && !smp::return_work[0].pending());
+        {
+            const net::ServiceScope write{net::ServiceScope::Access::update};
+        }
+        CHECK(!sched::idle_window.valid() && smp::return_work[0].pending());
+        {
+            const net::ServiceScope again{net::ServiceScope::Access::update};
+        }
+        CHECK(wakes == 1);
+        smp::detail::ipi_sender = nullptr;
+        sched::idle_window.end();
+    }
+    bounded_wait();
     transmit_versus_poller();
-    std::printf("OK_NET_SERVICE_GATE scope=model checks=%zu model_cpus=4 guest=0 hardware_smp=0\n", checks.load());
+    local_pairs();
+    std::printf("OK_NET_SERVICE_GATE scope=model checks=%zu model_cpus=8 guest=0 hardware_smp=0\n", checks.load());
 }

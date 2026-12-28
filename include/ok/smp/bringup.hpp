@@ -200,10 +200,19 @@ inline void send_ipi(CpuId cpu, u32 reasons) noexcept
     detail::ipi_sender(cpu, record.hardware_id);
 }
 
+inline void local_interrupt_wake() noexcept
+{
+    if (detail::ipi_wake != nullptr)
+    {
+        detail::ipi_wake();
+    }
+}
+
 // On the receiving CPU, after the architecture acknowledged the interrupt.
 // Returns the reasons drained.
 inline u32 receive_ipi() noexcept
 {
+    local_interrupt_wake();
     const auto cpu = current_cpu();
     auto& record = cpu_record(cpu);
     const auto reasons = record.ipi_pending.exchange(0, std::memory_order_acquire);
@@ -212,16 +221,13 @@ inline u32 receive_ipi() noexcept
     // shootdown's (ok/arch/kernel_mappings.hpp).
     arch::synchronize_published_code();
     arch::synchronize_kernel_mappings();
-    if (detail::ipi_wake != nullptr)
-    {
-        detail::ipi_wake();
-    }
     return reasons;
 }
 
 // A secondary CPU's local timer expired.
 inline void local_tick() noexcept
 {
+    local_interrupt_wake();
     cpu_record(current_cpu()).local_ticks.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -245,6 +251,7 @@ inline void local_tick() noexcept
 // that space.
 inline void begin_user(uptr root) noexcept
 {
+    require_outside_reader(RcuCheck::transition, "begin_user");
     auto& record = cpu_record(current_cpu());
     record.user_root.store(root, std::memory_order_relaxed);
     record.user_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -346,7 +353,7 @@ public:
 // windows before, so it is not waited for either. Returns the CPUs waited for.
 inline u32 quiesce_root(uptr root) noexcept
 {
-    static_cast<void>(check_class_wait("quiesce_root under a spin lock"));
+    require_class_wait("quiesce_root under a spin lock");
     if (lock_debug_holds_above(current_cpu(), LockRank::mm))
     {
         detail::kernel_assert(&KernelCpu::depth_asserts, "quiesce_root above mm");
@@ -424,7 +431,7 @@ inline u32 quiesce_root(uptr root) noexcept
 } // namespace ok::smp
 
 // Architecture secondary entry calls this on the new CPU's own stack, with its
-// per-CPU registers, translation and interrupt controller interface set up.
+// per-CPU registers and translation set up.
 extern "C" [[noreturn]] void ok_smp_secondary_main(ok::smp::CpuId cpu);
 // The native runtime's work for a secondary CPU, once it serves user threads.
 // Returns false when there was nothing to run.

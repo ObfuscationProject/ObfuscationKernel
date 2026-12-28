@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 TEST = "tests/host/cpu_hotplug_service_tests.cpp"
-MARKER = r"^CPU_HOTPLUG_SERVICE_MODEL_PASS records=128 concurrent=%d constinit=1 scope=model$"
+MARKER = r"^CPU_HOTPLUG_SERVICE_MODEL_PASS records=8192 concurrent=%d constinit=1 scope=model$"
 
 
 def main():

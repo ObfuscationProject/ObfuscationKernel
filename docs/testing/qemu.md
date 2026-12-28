@@ -130,6 +130,55 @@ reported success. The current required coverage fields are `fs`, `simplefs`,
 QEMU capability set, so headless validation requires the same fields for all
 supported architectures. Any non-zero exit code or missing marker is a failure.
 
+## Boot clocks
+
+Use SysToolchain QEMU 10.2.0 with direct `-kernel` boot. The 8.2.2 notes in
+[Platform clocks](../qualification/PLATFORM_CLOCKS.md) concern monotonic
+counters. The following checks exercise the wall clock separately.
+
+| Profile | Machine | `OK_RTC_PLATFORM` device | OS `OK_REALTIME` source |
+| --- | --- | --- | --- |
+| loongarch64 | `virt -m 2G` | `ls7a` | 3 |
+| ppc | `ppce500 -m 256M` | `ds1338` | 5 |
+
+For profiles with an RTC marker the standalone debug runner checks the
+last `OK_RTC_PLATFORM` line before the first `OK_TEST_PASS`. It ignores
+later clock lines. The two FDT clocks above require `description=fdt`,
+`available=1` and numeric `epoch_seconds` on that line. To check
+the value, add each of these options in turn to the normal launch command
+for each board, replacing any existing `-rtc` option.
+
+| QEMU option | Initial UTC epoch seconds |
+| --- | ---: |
+| `-rtc base=2024-02-29T12:34:56,clock=vm` | 1709210096 |
+| `-rtc base=2040-03-01T00:00:00,clock=vm` | 2214172800 |
+
+Compare the epoch with the base plus elapsed guest seconds. Allow one second
+for calendar quantization. Keep the ppce500 base in 2000..2099.
+A failed diagnostic read reports `available=0 reason=...`. This fails the
+positive runner check but the kernel continues booting. The first
+`initialize_realtime()` attempt determines the physical anchor's state.
+
+Repeat with disposable ObfuscationOS console login images using matching
+SDKs and no network correction. Check the source above, `state=2`,
+`source_resolution_ns=1000000000`, `available=1` and `epoch_seconds` on
+`OK_REALTIME`. There should be no `OK_STORAGE_CLOCK source=ext4-last-write`.
+Log in as root and run the following, waiting at least two seconds between
+the first two commands.
+
+```sh
+timectl status
+timectl status
+timectl set 1893456000 250000000
+timectl status
+```
+
+Both initial samples must have `realtime_error=0`. Their realtime and
+monotonic deltas should agree within the time taken to sample both clocks.
+The set should increment `manual_updates` once. Realtime should then advance
+from 1893456000.25 while monotonic time continues without a step. Cold boot
+again with the original base to verify the software setting did not persist.
+
 ## CI Coverage
 
 GitHub Actions has one matrix job. For each architecture it:

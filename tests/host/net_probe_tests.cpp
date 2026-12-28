@@ -1,4 +1,5 @@
 #include <ok/net/probe.hpp>
+#include "tcp_test_storage.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -226,7 +227,9 @@ struct Gateway
         std::array<std::byte, 4096> data{};
         for (;;)
         {
-            auto got = echo.read(data);
+            // Leave unacknowledged echo data in the receive ring under pressure.
+            const auto room = 8192 - echo.snapshot().send_buffered;
+            auto got = echo.read(std::span{data}.first(room < data.size() ? room : data.size()));
             if (!got || !got.value())
             {
                 break;
@@ -284,6 +287,7 @@ Run run(u32 loss_seed, u16 bytes, bool tcp = true)
     net::EthernetInterface nic;
     CHECK(nic.configure({self_mac, 1500, net::Ipv4Configuration{self4, 24, gateway4, {}}, true}));
     net::NativeTcpStreamService service{net::tcp::TableIdentity{91}};
+    HostedTcpStorage storage{service};
     net::LinkProbe probe;
     net::ProbePlan plan{};
     if (tcp)
@@ -292,6 +296,7 @@ Run run(u32 loss_seed, u16 bytes, bool tcp = true)
     }
     plan.tcp_bytes = bytes;
     probe.arm(plan);
+    CHECK(probe.next_deadline() == 0);
     Gateway gateway;
     gateway.loss_seed = loss_seed;
     Iss iss;
@@ -311,6 +316,10 @@ Run run(u32 loss_seed, u16 bytes, bool tcp = true)
             }
         }
         probe.step(nic, service, now, iss, [&](std::string_view text) { out.serial.append(text); });
+        if (!now)
+        {
+            CHECK(probe.next_deadline() == net::LinkProbe::retry_ms);
+        }
         while (auto control = nic.control())
         {
             gateway.receive(*control, now);
@@ -340,6 +349,7 @@ Run run(u32 loss_seed, u16 bytes, bool tcp = true)
         }
         gateway.serve(now);
     }
+    CHECK(probe.next_deadline() == ~u64{0});
     out.result = probe.result();
     out.lost = gateway.lost;
     return out;

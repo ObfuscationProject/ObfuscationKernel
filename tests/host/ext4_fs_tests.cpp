@@ -201,9 +201,26 @@ void namespace_mutations(fs::Node& root)
     auto* victim = right->lookup("victim");
     CHECK(victim && victim->retain());
     CHECK(victim->write(0, bytes("victim")));
+    const fs::ResolveContext user{.credentials = {1000, 1000}, .check_search = true};
+    auto stale_source = left->rename_checked("source", *right, "victim", {*victim, victim, {}, {}});
+    CHECK(stale_source && !stale_source.value());
+    auto stale_target = left->rename_checked("source", *right, "victim", {*source, nullptr, {}, {}});
+    CHECK(stale_target && !stale_target.value());
+    auto gone_source = left->rename_checked("gone", *right, "victim", {*source, victim, {}, {}});
+    CHECK(gone_source && !gone_source.value());
+    auto gone_target = left->rename_checked("source", *right, "gone", {*source, victim, {}, {}});
+    CHECK(gone_target && !gone_target.value());
+    CHECK(
+        left->rename_checked("source", *right, "victim", {*source, victim, {}, user}).status().code()
+        == StatusCode::denied
+    );
+    CHECK(left->lookup("source") == source && right->lookup("victim") == victim);
     CHECK(left->rename("source", *right, "victim"));
     CHECK(!left->lookup("source") && right->lookup("victim") == source);
     CHECK(victim->metadata().link_count == 0 && source->metadata().link_count == 3);
+    fs::RemovalCheck stale{*victim};
+    CHECK(right->remove_checked("victim", false, {}, &stale) && stale.changed);
+    CHECK(right->lookup("victim") == source);
     check_content(*victim, "victim");
     CHECK(victim->write(0, bytes("Victim")));
     check_content(*source, "source");
@@ -388,7 +405,7 @@ int main(int argc, char** argv)
     auto* sub = dir->lookup("sub");
     CHECK(sub);
     CHECK(sub->create("child", fs::NodeType::regular));
-    CHECK(!dir->remove("sub", true));
+    CHECK(dir->remove("sub", true).code() == StatusCode::not_empty);
     CHECK(sub->remove("child", false));
     CHECK(dir->remove("sub", true));
     for (int i = 0; i < 150; ++i)
@@ -433,6 +450,7 @@ int main(int argc, char** argv)
                 inodes[d * per_directory + f] = created.value()->query_metadata().value().attributes.inode;
                 CHECK(created.value()->release());
             }
+            CHECK(held->remove(name, true).code() == StatusCode::not_empty);
             CHECK(sub.value()->release());
         }
         for (int d = 0; d < directories; ++d)

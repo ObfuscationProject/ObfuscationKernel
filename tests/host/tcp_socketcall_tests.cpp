@@ -3,6 +3,7 @@
 // and which descriptors TCP owns. Value model only; no guest executes here.
 #include <ok/abi/linux_native.hpp>
 #include "../../src/user/tcp_socketcall.hpp"
+#include "../../src/user/tcp_transfer.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -60,6 +61,44 @@ void exercise(bool expected)
     using S = TcpSocketcall<P>;
     using D = typename S::Descriptor;
     using Constants = lu::UdpConstants<P>;
+    using M = lu::UnixMessageCodec<P>;
+    CHECK(lu::tcp_call<P>(M::numbers.sendmsg) == Call::sendmsg);
+    CHECK(lu::tcp_call<P>(M::numbers.recvmsg) == Call::recvmsg);
+
+    struct Copy
+    {
+        std::array<u8, 128> data{};
+
+        Status read(u64 address, std::span<std::byte> bytes)
+        {
+            if (address >= data.size() || bytes.size() > data.size() - address)
+            {
+                return Status::fault();
+            }
+            for (usize i = 0; i < bytes.size(); ++i)
+            {
+                bytes[i] = std::byte(data[address + i]);
+            }
+            return {};
+        }
+    } copy;
+
+    auto put = [&](usize at, u64 value) { M::store(std::span{copy.data}.subspan(at, M::word_bytes), value); };
+    put(8 + M::vectors_offset, 64);
+    put(8 + M::vector_count_offset, 2);
+    put(64, 0x12345678);
+    put(64 + M::word_bytes, 4);
+    put(64 + 2 * M::word_bytes, 0x4010);
+    put(64 + 3 * M::word_bytes, 5);
+    user::native::TcpTransfer receive{{Call::recvmsg, true, {3, 8, 0x102}}};
+    CHECK(user::native::import_tcp_transfer<P>(copy, receive));
+    CHECK(receive.total == 9 && receive.peek && receive.wait_all && !receive.send);
+    CHECK(receive.vectors[0].base == 0x12345678 && receive.vectors[1].base == 0x4010);
+    user::native::TcpTransfer outbound{{Call::sendmsg, true, {3, 8, 0x4040}}};
+    CHECK(user::native::import_tcp_transfer<P>(copy, outbound));
+    CHECK(outbound.send && outbound.no_signal && outbound.dont_wait && outbound.total == 9);
+    user::native::TcpTransfer excess{{Call::readv, true, {3, 64, 65}}};
+    CHECK(user::native::import_tcp_transfer<P>(copy, excess).code() == StatusCode::invalid_argument);
     static_assert(S::nargs.size() == 21);
     CHECK(S::available == expected);
     const u32 number = lu::tcp_socketcall_numbers[static_cast<usize>(P)];
@@ -77,12 +116,12 @@ void exercise(bool expected)
     }
     ++routed_profiles;
     // Selector mapping (net/socket.c): accept/accept4 keep their own route,
-    // UNIX message calls and the mmsg calls are not TCP.
+    // socketpair and the mmsg calls are not TCP.
     const std::array<Call, 22> expected_calls{Call::none,     Call::socket,   Call::bind,        Call::connect,
                                               Call::listen,   Call::none,     Call::getsockname, Call::getpeername,
                                               Call::none,     Call::sendto,   Call::recvfrom,    Call::sendto,
                                               Call::recvfrom, Call::shutdown, Call::setsockopt,  Call::getsockopt,
-                                              Call::none,     Call::none,     Call::none,        Call::none,
+                                              Call::sendmsg,  Call::recvmsg,  Call::none,        Call::none,
                                               Call::none,     Call::none};
     for (u64 selector = 0; selector < expected_calls.size(); ++selector)
     {
@@ -123,12 +162,13 @@ void exercise(bool expected)
     CHECK(S::owner(socket, 2, Constants::sock_stream, kinds) == Call::socket);
     CHECK(S::owner(socket, 10, Constants::sock_stream | Constants::sock_nonblock, kinds) == Call::socket);
     CHECK(S::owner(socket, 2, Constants::sock_dgram, kinds) == Call::none);
-    for (const u64 selector : {2u, 3u, 4u, 6u, 7u, 9u, 10u, 11u, 12u, 13u, 14u})
+    for (const u64 selector : {2u, 3u, 4u, 6u, 7u, 9u, 10u, 11u, 12u, 13u, 16u, 17u})
     {
         const auto route = S::route(frame<P>(number, selector, 0x2000));
         CHECK(S::owner(route, 3, 0, kinds) == route.call);
         CHECK(S::owner(route, 4, 0, kinds) == Call::none && S::owner(route, 5, 0, kinds) == Call::none);
     }
+    CHECK(S::owner(S::route(frame<P>(number, 14, 0x2000)), 4, 0, kinds) == Call::setsockopt);
     const auto getsockopt = S::route(frame<P>(number, 15, 0x2000));
     CHECK(
         S::owner(getsockopt, 3, 0, kinds) == Call::getsockopt && S::owner(getsockopt, 4, 0, kinds) == Call::getsockopt

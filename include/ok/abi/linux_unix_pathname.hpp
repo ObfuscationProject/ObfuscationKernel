@@ -15,6 +15,10 @@ enum class UnixPathCall : u8
     accept,
     accept4,
     getsockopt,
+    setsockopt,
+    getsockname,
+    getpeername,
+    shutdown,
     sendto,
     recvfrom
 };
@@ -22,7 +26,7 @@ enum class UnixPathCall : u8
 // Linux sockaddr_un has a two-byte target-endian family and 108 pathname bytes
 // on every supported profile. The name ends at its first NUL or at the
 // address length, as in Linux unix_mkname_bsd (the length may leave the NUL
-// out). Abstract names are unsupported.
+// out). Abstract names include every supplied byte.
 template <Profile Selected, bool Native = false>
 requires SupportedProfile<Selected>
 struct UnixPathCodec final
@@ -41,7 +45,13 @@ struct UnixPathCodec final
                                               : Selected == Profile::ppc                               ? 21u
                                                                                                        : 17u);
     static constexpr u32 so_type = Native ? OK_SO_TYPE : tcp_so_type[static_cast<usize>(Selected)];
+    static constexpr u32 so_domain = Native ? OK_SO_DOMAIN : tcp_so_domain[static_cast<usize>(Selected)];
+    static constexpr u32 so_protocol = Native ? OK_SO_PROTOCOL : tcp_so_protocol[static_cast<usize>(Selected)];
     static constexpr u32 so_error = Native ? OK_SO_ERROR : tcp_so_error[static_cast<usize>(Selected)];
+
+    static constexpr u32 sndbuf = tcp_so_sndbuf[static_cast<usize>(Selected)],
+                         rcvbuf = tcp_so_rcvbuf[static_cast<usize>(Selected)];
+    static constexpr u32 passcred = peercred - 1;
 
     static constexpr bool range(u64 address, usize bytes)
     {
@@ -66,6 +76,20 @@ struct UnixPathCodec final
         }
     }
 
+    static Result<std::array<u64, 6>> socketcall_options(std::span<const u8> bytes)
+    {
+        if (!SocketPairCodec<Selected>::numbers.legacy_socketcall || bytes.size() != 20)
+        {
+            return Status::invalid_argument("invalid socketcall option arguments");
+        }
+        std::array<u64, 6> arguments{};
+        for (usize index = 0; index < 5; ++index)
+        {
+            arguments[index] = load(bytes.subspan(index * 4, 4));
+        }
+        return arguments;
+    }
+
     static Result<u32> decode_type(u64 type)
     {
         if (type > 0xffffffffu || (type & 0xf) != stream || (type & ~(u64{0xf} | nonblock | cloexec)))
@@ -75,26 +99,22 @@ struct UnixPathCodec final
         return ((type & nonblock) ? posix::o_NONBLOCK : 0u) | ((type & cloexec) ? posix::o_CLOEXEC : 0u);
     }
 
-    static Result<FixedString<108>> decode_address(std::span<const u8> bytes)
+    static Result<sched::UnixName> decode_address(std::span<const u8> bytes)
     {
         if (bytes.size() < 3 || bytes.size() > address_capacity || load(bytes.first(2)) != 1)
         {
             return Status::invalid_argument("UNIX pathname address has another family or size");
         }
-        if (!bytes[2])
-        {
-            return Status::unsupported("abstract UNIX addresses are unsupported");
-        }
-        FixedString<108> path;
+        sched::UnixName path;
         for (usize i = 2; i < bytes.size(); ++i)
         {
-            if (!bytes[i])
+            if (bytes[2] && !bytes[i])
             {
                 return path;
             }
-            if (i - 2 >= path_capacity - 1 || !path.append(static_cast<char>(bytes[i])))
+            if (!path.append(static_cast<char>(bytes[i])))
             {
-                return Status::name_too_long("UNIX pathname exceeds 107 bytes");
+                return Status::name_too_long("UNIX pathname exceeds 108 bytes");
             }
         }
         return path;

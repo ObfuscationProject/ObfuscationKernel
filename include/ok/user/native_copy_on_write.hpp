@@ -8,9 +8,9 @@ namespace ok::user::native
 // Copy-on-write sharing of private frames between a forked parent and child.
 // A record keeps write access it is entitled to in `copy_on_write` while its
 // `flags`, which every backend translates, withhold page_write. Shared
-// anonymous and shared-file frames are coherent by design and never withheld.
-// The xmake option native_cow_fork (on by default) selects this; with it off,
-// fork copies every private page eagerly and no record is ever withheld.
+// anonymous, memfd and tmpfs frames keep write access. Ordinary shared
+// files use the same withheld bit for dirty tracking, even with eager fork.
+// The xmake option native_cow_fork (on by default) selects private sharing.
 #ifdef OK_NATIVE_COW_FORK
 inline constexpr bool copy_on_write_fork = true;
 #else

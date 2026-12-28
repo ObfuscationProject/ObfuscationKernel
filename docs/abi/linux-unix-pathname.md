@@ -18,6 +18,10 @@ search permissions, umask, and inherited setgid group. Connect checks resolver
 search permissions and write permission on the socket node. Unsupported provider
 socket creation is rejected before any provider create callback.
 
+Pathname bind reserves the endpoint under `ofd_table` before creating the
+node. A competing bind, autobind or connect cannot use the reserved
+endpoint. Failure releases the reservation.
+
 The scheduler binding owns a move-only token that retains the socket node and
 pins its mount attachment. It does not repurpose the transport open description's
 node field. Unlink removes the name while existing connected streams continue;
@@ -37,30 +41,58 @@ compile kernel source.
 There are 128 endpoint owners. A listener queues as many children as `listen`
 asked for, at least one and at most 16 (`sched::max_unix_backlog`). The
 128 transport buffers, shared with pipes and socket pairs, limit connected pairs
-to 64. The last 32 of each, and the last 64 of the 512 open file descriptions,
+to 64. The last 32 of each, and the last 64 of the 4096 open file descriptions,
 are claimed only by a caller whose effective uid is below 1000: root and the
 system services. An ordinary user's programs therefore get `ENFILE` while the
 greeter can still connect to sessiond. The reserve is shared by all programs of
 uid 0, an administrator's session included. After a refusal the next process
 exit prints `OK_NATIVE_OPEN_TABLES` with each table's used/peak/refused counts.
-Each connection
-creates a canonical server open description before accept. The listening queue
-owns that child, so the client may send payload and SCM_RIGHTS before accept and
-then close its endpoint. Existing rights ownership and graph collection include
+Each connection creates a canonical server open description before accept.
+After allocation, connect rechecks the listener generation and its live
+description under `ofd_table` before inheriting options or queuing the
+child. A retired listener yields ECONNREFUSED even if its description
+slot has been reused. The listening queue owns that child, so the client
+may send payload and SCM_RIGHTS before accept and then close its endpoint. Existing rights ownership and graph collection include
 listener-to-child queue edges and child-to-queued-rights edges. Listener teardown
 removes those classifications before callbacks and releases pending payload and
 rights. Repeated queue and rights cycles must return ownership to baseline.
 
 Accept reserves a descriptor slot and a queue token. User output is copied while
 the reservation remains uncommitted. Refused output cancels the reservation and
-leaves the same canonical child queued for a later accept. The accepted peer
-address is unnamed: its family is AF_UNIX and its full reported length is two
-bytes. Peer pathname output is outside this profile.
+leaves the same canonical child queued for a later accept. The peer address on accept and recvfrom is the client's
+bound name, or just the two-byte family for an unnamed peer. Getsockname and
+getpeername use the same address codec. Truncation returns the full length
+in the caller's socklen. An unconnected getpeername returns `ENOTCONN`.
 
-Listen and connect snapshot the actual kernel PID, effective UID and effective
-GID. Later credential changes do not change those snapshots. SO_PEERCRED encodes
-the peer snapshot into three target-endian 32-bit fields and rejects a PID outside
-the signed 32-bit range. Legacy socketpair streams do not have these snapshots.
+A pathname ends at the first NUL or at the supplied length. An abstract
+name starts with a NUL and includes all bytes after it, including any further
+NULs, up to 108 name bytes. The scheduler holds the binding until the last
+reference to its owner goes away. Accepted children keep a copy of the name.
+A family-only bind allocates an abstract name with five hexadecimal digits.
+An unnamed client with SO_PASSCRED gets such a name on connect.
+
+Listen, connect and socketpair snapshot the kernel PID and effective UID
+and GID. SO_PEERCRED returns three target-endian 32-bit fields, or
+`(0, -1, -1)` without a peer. SO_TYPE and SO_ERROR report stream type and
+zero pending error. SO_DOMAIN returns AF_UNIX and SO_PROTOCOL returns zero.
+SO_SNDBUF and SO_RCVBUF store doubled, clamped buffer
+requests per open description. The transport still has a 4096-byte ring per
+direction. SO_PASSCRED causes recvmsg to put SCM_CREDENTIALS before SCM_RIGHTS.
+The kernel tracks up to 16 consecutive runs of sender PID and real UID/GID
+per ring. A full table applies backpressure. A receive reporting credentials
+stops at a change of sender. Short control buffers set MSG_CTRUNC.
+
+SHUT_WR stops sends with EPIPE and gives the peer EOF after queued data.
+SHUT_RD does the same in the reverse direction. SHUT_RDWR closes both
+directions. The calls wake parked readers and writers and preserve queued
+rights and endpoint references until consumption or close. A listener with
+read shutdown drains its queue, then accept returns EINVAL. Committing
+the last prepared child wakes other acceptors to observe that result.
+Poll reports read shutdown as readable and full shutdown as hangup.
+A Linux stream with a closed send direction reports writable even with
+a full buffer, since a send can return EPIPE immediately. Nonempty Linux
+sends that return EPIPE generate SIGPIPE unless MSG_NOSIGNAL is set.
+This includes flagged sendto and sendmsg.
 
 The marshaller retains the original canonical open description before copied
 input or output and rechecks the PID and descriptor installation after callbacks.
@@ -71,30 +103,40 @@ operation to the replacement description.
 
 On a socket with `O_NONBLOCK`, an accept without a queued connection and a
 connect to a full queue return would-block. Otherwise they wait. The accepting
-thread parks on the listener's read channel. The connecting one parks on the
-listener's own channel (`unix_connect_wait_key`), which an accept that commits
-and the closing listener wake; a connect whose listener closed is refused. A
-wake runs the call again from its start, so of several waiters one succeeds and
-the others wait on. Two threads that accept at once no longer give one of them
-`EBUSY`: it waits for the other's outcome.
+thread parks on the listener's read channel. A connector watches both the
+listener and the client by description (`unix_connect_wait_key`). A committed
+accept, listener close or backlog increase that makes room wakes the listener
+channel. A parked connect keeps the client's descriptor number, open
+description and installation token. Before redispatch, a closed or replaced
+descriptor returns `EBADF`, even if a sibling reinstalled the same description.
+Connecting a shared client wakes its channel. A caller waiting on another
+full listener with the original descriptor retries and gets `EISCONN`.
+Each full-backlog attempt returns its own key, even when callers share a
+client description. If the retry selects another listener, the caller cancels
+the old ticket and resumes on its CPU before linking on the new channel.
+A closed listener refuses the connect. A wake retries the call, so one
+waiter succeeds and the others wait on. If two threads accept at once,
+the second waits for the first to finish.
 
 A signal ends the wait with `EINTR`, or restarts the call when its handler has
 `SA_RESTART`, as for a pipe read. The same holds for a waiting `sendto` and
-`recvfrom`. The wait has no timeout: `SO_SNDTIMEO` and `SO_RCVTIMEO` are
-unsupported on these sockets.
+`recvfrom`. Plain connected stream transfers use the pipe continuations.
+Pathname calls that park for redispatch bind the original channel and ticket
+together, even when readiness wins before binding. The wait has no timeout.
+`SO_SNDTIMEO` and `SO_RCVTIMEO` are unsupported on these sockets.
 
-Abstract names, datagrams, seqpacket,
-persistent socket creation, SCM_CREDENTIALS, SO_PASSCRED and legacy pathname
-socketcall are unsupported. Pathnames must include a terminator and may contain
-at most 107 text bytes in a 110-byte sockaddr_un.
+Datagrams, seqpacket, persistent socket creation and explicit user-supplied
+SCM_CREDENTIALS are unsupported. Legacy socketcall selector 15 accepts
+getsockopt on Unix sockets. Legacy pathname operations remain unsupported.
 
 The hosted VFS, scheduler and syscall suites exercise real implementation state,
 including all ten target-endian codec profiles. The Debug kernel test point is an
 ownership model. These tests do not prove native traps, address-space isolation,
 hardware, SMP, shutdown or power-loss behavior.
-`scripts/test_unix_pathname_models.py` builds and runs them. The waits, their
-signals and the race of several clients and acceptors on several CPUs are guest
-tests: ObfuscationOS `scripts/test_unix_waits.py`.
+`scripts/test_unix_pathname_models.py` builds and runs them. The hosted module-file signal
+and blocking pipe write tests also exercise UNIX stream binding and restart.
+ObfuscationOS `scripts/test_unix_waits.py` tests waits, signals and competing
+clients and acceptors on several guest CPUs.
 
 The separate native and static-musl probes fork before creating sockets; the
 client execs a new image before creating its endpoint. They check actual peer

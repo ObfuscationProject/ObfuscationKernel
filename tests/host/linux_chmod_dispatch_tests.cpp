@@ -356,7 +356,7 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
         args[3] = 0xffffffff00000000ull | flags;
         const auto requests = file.requests, copies = mock::copies;
         CHECK(raw(O::fchmodat2, args) == 0 && file.requests == requests + 1);
-        CHECK(file.requested == 07541 && mock::copies == copies + 5);
+        CHECK(file.requested == 07541 && mock::copies == copies + 1);
         CHECK(
             file.captured.uid == 901 && file.captured.gid == 902 && file.captured.euid == 37 && file.captured.egid == 73
             && !file.captured.kernel_space

@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -129,6 +130,17 @@ void concurrent_io()
     disk.fs = fs.get();
     CHECK(fs->format(disk, "gate"));
     CHECK(fs->mount(disk));
+    const auto limit = "/" + std::string(31, 'a');
+    CHECK(fs->create(limit, NodeType::regular) && fs->stat(limit));
+    const auto writes = disk.writes.load();
+    for (usize length : {32u, 255u, 256u})
+    {
+        const auto path = "/" + std::string(length, 'a');
+        CHECK(fs->stat(path).status().code() == StatusCode::name_too_long);
+        CHECK(fs->create(path, NodeType::regular).code() == StatusCode::name_too_long);
+        CHECK(fs->unlink(path).code() == StatusCode::name_too_long);
+    }
+    CHECK(disk.writes == writes && fs->unlink(limit));
     CHECK(fs->create("one", NodeType::regular) && fs->create("two", NodeType::regular));
     std::atomic<usize> served{0};
     const auto worker = [&](smp::CpuId cpu, const char* name, u8 seed)

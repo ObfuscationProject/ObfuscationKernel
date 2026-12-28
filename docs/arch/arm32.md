@@ -36,7 +36,8 @@ selected by bit 0 of the initial entry address. The current OS CRT uses ARM
 mode. Syscalls use `svc #0`, r7 for the number, r0-r5 for arguments and r0 for
 the result.
 
-GICv2 delivers physical generic timer PPI 30 at approximately 10 ms intervals.
+GICv2 delivers physical generic timer PPI 30 for the approximately 10 ms
+user quantum. The idle loop can arm the same PPI for an earlier deadline.
 The backend saves/restores the timer compare/control, GIC interface controls,
 priority and enable state. It owns this PPI while running native code and
 clears its pending state when entering/leaving a quantum. Other device IRQs

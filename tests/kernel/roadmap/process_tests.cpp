@@ -1,3 +1,4 @@
+#include "../model/task_frames.hpp"
 #include "ok/posix/posix.hpp"
 #include "ok/sched/process.hpp"
 #include "ok/syscall/syscall.hpp"
@@ -175,6 +176,11 @@ arch::Architecture different_architecture(arch::Architecture architecture)
 Status verify_scheduler_runs_two(arch::Architecture architecture)
 {
     static sched::Scheduler scheduler;
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
+    {
+        return scheduler_tasks.status();
+    }
     if (auto status = scheduler.configure_cpus(1); !status.ok())
     {
         return status;
@@ -331,10 +337,8 @@ Status verify_process_lifecycle(Kernel& kernel, std::span<const std::byte> elf, 
 
     const auto references_before_fork = processes.scheduler().open_description(shared_description)->references;
     usize inherited_references{};
-    for (const auto& slot : user_process->fd_table().entries())
-    {
-        inherited_references += slot.used && slot.description == shared_description;
-    }
+    user_process->fd_table().visit([&](i32, const auto& slot)
+                                   { inherited_references += slot.description == shared_description; });
     auto child = processes.fork(user.value());
     if (!child)
     {
@@ -405,6 +409,34 @@ Status verify_process_lifecycle(Kernel& kernel, std::span<const std::byte> elf, 
         return Status::fault("process lifecycle did not release inherited canonical description references");
     }
 
+    auto& scheduler = processes.scheduler();
+    if (scheduler.create_job(user.value(), true).status().code() != StatusCode::denied)
+    {
+        return Status::fault("ordinary account could create a job");
+    }
+    user_process->set_credentials(user::root_credentials());
+    const auto job = scheduler.create_job(user.value(), true);
+    if (!job)
+    {
+        return job.status();
+    }
+    auto control = scheduler.pin_descriptor(user_process->resources(), job.value(), true);
+    auto member = scheduler.fork_process(user.value(), false);
+    if (!control || !member || !scheduler.publish_fork(user.value(), member.value(), &control)
+        || scheduler.create_job(member.value(), false).status().code() != StatusCode::denied
+        || scheduler.job_status(*control.get()).live != 1
+        || !scheduler.close_descriptor(user_process->resources(), job.value()))
+    {
+        return Status::fault("job fork or control close failed");
+    }
+    const auto delivery = scheduler.take_job_signal();
+    if (!delivery || delivery->pid != member.value() || delivery->signal != sched::job_kill
+        || !scheduler.terminate_process(delivery->pid, delivery->signal) || scheduler.job_status(*control.get()).live
+        || !scheduler.wait_process(user.value(), member.value()) || !control.reset())
+    {
+        return Status::fault("job membership outlived the process");
+    }
+
     if (auto status = processes.exit(user.value(), 0); !status.ok())
     {
         return Status::fault("user process lifecycle exit failed");
@@ -458,10 +490,25 @@ Status verify_userland_smoke(Kernel& kernel, std::span<const std::byte> elf, sch
     {
         return status;
     }
+    auto events = processes.scheduler().create_child_events(exec_smoke.value());
+    if (!events)
+    {
+        return events.status();
+    }
     auto fork_smoke = processes.fork(exec_smoke.value());
     if (!fork_smoke)
     {
         return fork_smoke.status();
+    }
+    if (processes.find(fork_smoke.value())->fd_table().contains(events.value()))
+    {
+        return Status::fault("fork inherited a child event descriptor");
+    }
+    if (auto status =
+            processes.scheduler().close_descriptor(processes.find(exec_smoke.value())->resources(), events.value());
+        !status)
+    {
+        return status;
     }
     if (auto status = processes.exit(fork_smoke.value(), 0); !status.ok())
     {
@@ -851,6 +898,11 @@ Status run_process_roadmap_tests(Kernel& kernel, KernelTestReport& report)
 {
     auto elf = make_test_elf(kernel.arch().architecture());
     static sched::Scheduler process_owner;
+    const auto process_owner_tasks = tests::give_task_frames(process_owner);
+    if (!process_owner_tasks)
+    {
+        return process_owner_tasks.status();
+    }
     sched::ProcessManager processes(process_owner);
 
     if (auto status = verify_scheduler_runs_two(kernel.arch().architecture()); !status.ok())

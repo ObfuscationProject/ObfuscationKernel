@@ -4,6 +4,7 @@
 #include "native_clock_model.hpp"
 
 #include <source_location>
+#include <vector>
 
 namespace ok::user::native
 {
@@ -590,8 +591,15 @@ void stale_views(Kernel& kernel)
     alignas(4096) static std::array<std::byte, Origins::Pool::arena_bytes> other_arena;
     Origins::Pool other;
     CHECK(other.activate(other_arena));
-    auto dummy = other.reserve({g.pid + 10000, g.reader + 10000});
-    CHECK(dummy);
+    // Slots are handed out in order, so these leave the thread's slot number.
+    std::vector<memory::KernelEntryStackHandle> before;
+    while (before.size() < thread->entry_stack.slot)
+    {
+        const u64 owner = 10000 + before.size();
+        auto taken = other.reserve({g.pid + owner, g.reader + owner});
+        CHECK(taken);
+        before.push_back(taken.value());
+    }
     auto lease = other.reserve({g.pid, g.reader});
     CHECK(lease);
     while (lease.value().generation < thread->entry_stack.generation)
@@ -619,7 +627,10 @@ void stale_views(Kernel& kernel)
     expect(mock::entries == entries);
     CHECK(other.deactivate_entry(lease.value(), {g.pid, g.reader}, 0));
     CHECK(other.release(lease.value(), {g.pid, g.reader}));
-    CHECK(other.release(dummy.value(), {g.pid + 10000, g.reader + 10000}));
+    for (usize i = 0; i < before.size(); ++i)
+    {
+        CHECK(other.release(before[i], {g.pid + 10000 + i, g.reader + 10000 + i}));
+    }
     CHECK(native::entry_stacks.deactivate_entry(thread->entry_stack, {g.pid, g.reader}, 0));
     auto fresh = native::entry_stacks.activate_entry(thread->entry_stack, {g.pid, g.reader}, 0);
     CHECK(fresh);

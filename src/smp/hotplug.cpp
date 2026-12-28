@@ -51,6 +51,8 @@ struct KernelBackend
         {
             case CpuState::stopping:
             case CpuState::starting:
+            case CpuState::admitted:
+            case CpuState::joining:
             case CpuState::boot:
                 return hotplug::Refusal::busy;
             case CpuState::halted:

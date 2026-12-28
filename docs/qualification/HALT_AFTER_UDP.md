@@ -5,6 +5,11 @@ Slice of `fix/halt-after-udp`. Reported by the OS packages-installer work
 on ppc and loongarch64, once libuuid in the guest `mke2fs` had looked up a MAC
 address over a UDP socket, `service-ctl halt` was refused with EOPNOTSUPP.
 
+The refusal of a queued datagram below describes the original slice.
+The current [network shutdown contract](../modules/network.md) admits a
+qualified backlog at PREPARE and bounds the drain at COMMIT. The current
+`udp-inflight` model checks recovery after a missed completion interrupt.
+
 ## Cause
 
 `Kernel::shutdown_preflight_producers` (src/core/kernel.cpp:2124 at 92d4885)

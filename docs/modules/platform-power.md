@@ -25,6 +25,11 @@ Boot prints the result, for example
 `poweroff=none reboot=none reason=...`; `scripts/qemu_test.py` requires the
 listed controls on each profile's QEMU board.
 
+FDT power discovery translates only the first `reg` address. At each bus,
+empty `ranges` leave it unchanged and the first window containing that byte
+wins. A window may end at the last address of the bus. The full-block and
+conflict checks for RTC discovery do not change power control selection.
+
 The x86_64 build policies `native_qemu_piix4_poweroff` and
 `native_pc8042_reboot` keep their exact behaviour (PIIX4 PM by PCI discovery,
 8042 only) and their SDK names when selected; the default is the ACPI path.
@@ -52,8 +57,15 @@ ABI moves to 91, restacked over linux-desktop-abi's 90 (`modules.md`).
 Discovery runs before `ok_kernel_entry`, single-threaded, and only reads:
 FDT and ACPI parsing, the PSCI_VERSION call, Malta configuration reads. The
 requests run in `terminal_dispatch` after interrupts were disabled, at the
-coordinator's outer boundary once storage is sealed; they take no lock (the
-lock-rank table is unchanged) and write only the discovered registers. A
+coordinator's outer boundary. If either loss count is nonzero, CPU 0 prints
+`abandoned_frames` and `abandoned_stages` before the terminal result.
+The [network count](network.md) includes packets held for neighbour resolution,
+discarded queued frames and unconfirmed TX owners at COMMIT. On success
+storage is sealed. On failure CPU 0 reports clean=0 before dispatching the
+same committed action once. A refusal before commitment
+never reaches this backend. PCI configuration access on Malta and the optional
+PIIX4 path takes the shared `pci_config` leaf lock. Requests write only the
+discovered registers. A
 request that returns (the firmware or board ignored it) leaves the CPU in the
 terminal hold, as before.
 
@@ -62,7 +74,8 @@ terminal hold, as before.
 - Hosted models (`scripts/test_platform_power.py`): synthetic ACPI tables
   (PM1 32-bit ports and X_ fields, RESET_REG_SUP, hardware-reduced sleep
   control, `\_S5_` encodings, refusals) and synthetic device trees (PSCI
-  conduits, translated syscon registers, widths and masks, e500 GPIO and
+  conduits, translated syscon registers, widths and masks, generated bus
+  hierarchies checked against a 128-bit address model, e500 GPIO and
   GUTS, disabled nodes, refusals that leave the output unchanged); with
   `--toolchain-root`, the device trees QEMU 10.2 dumps for virt (aarch64,
   arm32, rv64, rv32, loongarch64) and ppce500.

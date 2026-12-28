@@ -3,6 +3,7 @@
 #include <ok/user/native_entry_stacks.hpp>
 #include "../../src/user/native_shared_capture.hpp"
 #include "../../src/user/tcp_captured_accept.hpp"
+#include "tcp_test_storage.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -303,6 +304,7 @@ struct Fixture
     native::SharedNativeCapture<P> shared{pool};
     std::unique_ptr<sched::Scheduler> scheduler{std::make_unique<sched::Scheduler>()};
     NativeTcpStreamService service{tcp::TableIdentity{table_identity++}};
+    HostedTcpStorage storage{service};
     TcpStreamOperations operations{*scheduler, service};
     u64 pid{};
     u16 id{}, other_id{};

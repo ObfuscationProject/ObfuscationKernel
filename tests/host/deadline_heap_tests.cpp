@@ -1,14 +1,19 @@
 // Deadlines (smp-scaling WP4b, spec 4.6): the indexed min-heap against a
-// reference model, its full 576-key capacity, and the scheduler's use of it
+// reference model, its full 9,216-key capacity, and the scheduler's use of it
 // on the real spin locks (OK_HOSTED_LOCK_MODEL, OK_LOCK_DEBUG): one deadline
 // per wait, removal on completion, the timeout, retry and probe actions,
 // process keys, batched expiry and expiry racing completion on host threads.
 // Host threads stand in for CPUs; no guest runs (scope=model).
+#include "../../src/user/runtime/deadline_service.hpp"
+#include "ok/sched/idle_window.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/smp/bringup.hpp"
+#include "ok/smp/return_work.hpp"
 #include "race_coverage.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -64,7 +69,7 @@ void heap_against_model()
     usize pops = 0, moves = 0;
     for (usize operation = 0; operation < 200000; ++operation)
     {
-        const auto key = static_cast<u16>(random() % deadline_keys);
+        const auto key = static_cast<u32>(random() % deadline_keys);
         const u64 deadline = random() % 5000;
         switch (random() % 4)
         {
@@ -106,8 +111,8 @@ void heap_against_model()
             u64 lowest = never;
             for (usize k = 0; k < deadline_keys; ++k)
             {
-                CHECK(heap->contains(static_cast<u16>(k)) == model[k].has_value());
-                CHECK(heap->when(static_cast<u16>(k)) == (model[k] ? *model[k] : never));
+                CHECK(heap->contains(static_cast<u32>(k)) == model[k].has_value());
+                CHECK(heap->when(static_cast<u32>(k)) == (model[k] ? *model[k] : never));
                 present += model[k].has_value();
                 if (model[k] && *model[k] < lowest)
                 {
@@ -134,22 +139,45 @@ void heap_against_model()
     std::printf("heap_model operations=200000 pops=%zu moves=%zu\n", pops, moves);
 }
 
-// Every key at once: 512 thread keys and 64 process keys fit; a set of a
+// Every key at once: 8,192 thread keys and 1,024 process keys fit; a set of a
 // present key moves it and never grows the heap; out-of-range keys are refused.
 void heap_capacity()
 {
+    auto wide = std::make_unique<DeadlineHeap<263168>>();
+    for (u32 key : {65534u, 65535u, 65536u, 262143u, 263167u})
+    {
+        CHECK(wide->set(key, key));
+        CHECK(wide->when(key) == key);
+        WaitRegistration registration;
+        auto ticket = registration.arm(1, 2, key);
+        CHECK(ticket && ticket.value().index == key);
+        auto stale = ticket.value();
+        stale.index ^= 65536;
+        CHECK(!registration.complete(stale, WaitCompletion::ready));
+        CHECK((ThreadHandle{key, 2}.valid()));
+    }
+    for (u32 key : {65534u, 65535u, 65536u, 262143u, 263167u})
+    {
+        CHECK(wide->pop_due(key) == key);
+    }
+    for (u32 key = 0; key < 263168; ++key)
+    {
+        CHECK(wide->set(key, key));
+    }
+    CHECK(wide->consistent() && wide->remove(263167) && wide->consistent());
+
     auto heap = std::make_unique<Heap>();
     for (usize key = 0; key < deadline_keys; ++key)
     {
-        CHECK(heap->set(static_cast<u16>(key), deadline_keys - key));
+        CHECK(heap->set(static_cast<u32>(key), deadline_keys - key));
     }
     CHECK(heap->size() == deadline_keys && heap->consistent() && heap->earliest() == 1);
     for (usize key = 0; key < deadline_keys; key += 3)
     {
-        CHECK(heap->set(static_cast<u16>(key), 10000 + key));
+        CHECK(heap->set(static_cast<u32>(key), 10000 + key));
     }
     CHECK(heap->size() == deadline_keys && heap->consistent());
-    CHECK(!heap->set(static_cast<u16>(deadline_keys), 1) && !heap->remove(static_cast<u16>(deadline_keys)));
+    CHECK(!heap->set(static_cast<u32>(deadline_keys), 1) && !heap->remove(static_cast<u32>(deadline_keys)));
     usize popped = 0;
     while (const auto key = heap->pop_due(never - 1))
     {
@@ -186,7 +214,7 @@ struct Fixture
         return *scheduler.find_thread(pid, pid);
     }
 
-    u16 key(ProcessId pid)
+    u32 key(ProcessId pid)
     {
         return scheduler.find(pid)->thread_index(thread(pid));
     }
@@ -213,6 +241,102 @@ struct Fixture
         return scheduler.expire_deadlines(now, due);
     }
 };
+
+void remote_deadline()
+{
+    Fixture f;
+    const auto ticket = f.park(f.process());
+    static usize kicks = 0;
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+    {
+        CHECK(cpu == 0);
+        ++kicks;
+    };
+    {
+        const smp::ScopedHostedCpu remote{1};
+        f.scheduler.set_process_deadline(0, 100);
+    }
+    smp::return_work[0].begin();
+    idle_window.begin();
+    CHECK(idle_window.valid() && f.scheduler.earliest_deadline() == 100 && !kicks);
+    CHECK(smp::return_work[0].try_idle());
+    {
+        const smp::ScopedHostedCpu remote{1};
+        f.scheduler.set_process_deadline(1, 200);
+        CHECK(!kicks && !smp::return_work[0].pending());
+        CHECK(f.scheduler.arm_wait_deadline(ticket, 50));
+        CHECK(smp::return_work[0].pending());
+        f.scheduler.set_process_deadline(1, 40);
+    }
+    CHECK(kicks == 1 && !idle_window.valid());
+    idle_window.end();
+    idle_window.begin();
+    CHECK(f.scheduler.earliest_deadline() == 40 && idle_window.valid());
+    {
+        const smp::ScopedHostedCpu remote{1};
+        f.scheduler.set_process_deadline(1, 30);
+    }
+    CHECK(kicks == 2 && !idle_window.valid());
+    idle_window.end();
+    idle_window.begin();
+    f.scheduler.set_process_deadline(1, 20);
+    CHECK(!idle_window.valid() && kicks == 2);
+    idle_window.end();
+
+    // Race publication against the snapshot. A stale admitted target
+    // requires a kick even if the arm finishes after the last check.
+    constexpr usize rounds = 2000;
+    std::barrier phase{2};
+    std::thread writer(
+        [&]
+        {
+            const smp::ScopedHostedCpu remote{1};
+            for (usize i = 0; i < rounds; ++i)
+            {
+                phase.arrive_and_wait();
+                f.scheduler.set_process_deadline(1, 10);
+                phase.arrive_and_wait();
+            }
+        }
+    );
+    for (usize i = 0; i < rounds; ++i)
+    {
+        f.scheduler.set_process_deadline(1, 20);
+        const auto previous = kicks;
+        phase.arrive_and_wait();
+        idle_window.begin();
+        const auto seen = f.scheduler.earliest_deadline();
+        const bool admitted = idle_window.valid();
+        phase.arrive_and_wait();
+        CHECK(seen == 10 || !admitted || kicks == previous + 1);
+        idle_window.end();
+    }
+    writer.join();
+    smp::detail::ipi_sender = nullptr;
+    smp::cpu_record(0).ipi_pending.store(0);
+}
+
+void housekeeping_crosses_deadline()
+{
+    Fixture f;
+    const smp::ScopedHostedCpu cpu{0};
+    const auto pid = f.process();
+    const auto ticket = f.park(pid);
+    CHECK(f.scheduler.arm_wait_deadline(ticket, 100));
+    u64 clock = 99;
+    const auto sample = [&]() -> Result<u64> { return clock; };
+    const auto before = sample().value();
+    CHECK(user::native::idle_before_deadline(f.scheduler.earliest_deadline(), sample));
+    ++clock;
+    CHECK(!user::native::idle_before_deadline(f.scheduler.earliest_deadline(), sample));
+    CHECK(f.expire(before) == 0 && f.scheduler.wakes(WakeSource::timer) == 0);
+    std::array<u16, max_processes> due{};
+    usize count = 1;
+    const auto now = user::native::expire_at_sample(f.scheduler, sample, due, count);
+    CHECK(now && now.value() == 100 && count == 0 && f.scheduler.wakes(WakeSource::timer) == 1);
+    CHECK(user::native::idle_before_deadline(f.scheduler.earliest_deadline(), sample));
+    std::puts("crossed deadline: same-pass timer completions 0 -> 1, extra waits 1 -> 0");
+}
 
 // One deadline per wait (the earlier of two arms); completion removes it;
 // expiry completes the wait as timed out and queues the parked thread; a
@@ -274,7 +398,9 @@ void scheduler_actions()
     CHECK(thread.probe && thread.queued_cpu != no_cpu);
     // The probed pick admits it blocked; its owner then settles the wait.
     const auto picked = f.scheduler.pick(0);
-    CHECK(picked && picked->probed && !f.thread(pid).probe);
+    CHECK(picked && picked->probed && f.thread(pid).probe);
+    f.scheduler.begin_probe(0);
+    CHECK(!f.thread(pid).probe);
     CHECK(f.scheduler.complete_wait(wait, WaitCompletion::timeout));
     CHECK(f.scheduler.resume_current(0));
     f.scheduler.put_prev(0);
@@ -287,6 +413,19 @@ void scheduler_actions()
 // more than one batch of due keys expire in one call.
 void scheduler_process_keys()
 {
+    {
+        Fixture many;
+        const smp::ScopedHostedCpu cpu{0};
+        for (usize i = 0; i < 300; ++i)
+        {
+            const auto ticket = many.park(many.process());
+            CHECK(many.scheduler.arm_wait_deadline(ticket, 10));
+        }
+        CHECK(many.expire(10) == 0 && many.scheduler.earliest_deadline() == 10);
+        CHECK(many.scheduler.wakes(WakeSource::timer) == 256);
+        CHECK(many.expire(10) == 0 && many.scheduler.earliest_deadline() == never);
+        CHECK(many.scheduler.wakes(WakeSource::timer) == 300);
+    }
     Fixture f;
     const smp::ScopedHostedCpu cpu{0};
     for (usize slot = 0; slot < 8; ++slot)
@@ -302,7 +441,7 @@ void scheduler_process_keys()
     CHECK(due[0] == 0 && due[1] == 1 && due[2] == 2 && due[3] == 3);
     CHECK(f.scheduler.earliest_deadline() == 104);
     CHECK(f.scheduler.expire_deadlines(1000, due) == 4 && f.scheduler.earliest_deadline() == never);
-    // Forty parked waits due at once: one call expires them all (8 batches of 32).
+    // Multiple lock batches in a single pass.
     std::vector<ProcessId> pids;
     for (usize i = 0; i < 40; ++i)
     {
@@ -324,36 +463,30 @@ void scheduler_process_keys()
         CHECK(f.thread(pid).wait_registration.completion() == WaitCompletion::timeout);
     }
     CHECK(smp::evidence_max(&smp::EvidenceCpu::deadline_late_max_us) == 5000);
-    // Keys due on every step (0: a timer awaiting its signal's dequeue) on
-    // all but one process slot: the last slot's ordinary expiry is handed out
-    // in the same call, not deferred behind them, and the 0 keys record no
-    // lateness (they would claim the whole uptime).
+    // Continuous zero timers must not starve a later, nonzero expiration.
     for (usize slot = 0; slot + 1 < max_processes; ++slot)
     {
         f.scheduler.set_process_deadline(slot, 0);
     }
-    f.scheduler.set_process_deadline(max_processes - 1, 3'000'000'000);
-    for (usize round = 0; round < 3; ++round)
+    constexpr u64 now = 3'000'000'000;
+    f.scheduler.set_process_deadline(max_processes - 1, now);
+    std::array<bool, max_processes> seen{};
+    for (usize round = 0; round < 4; ++round)
     {
-        std::array<u16, max_processes> due{};
-        CHECK(
-            f.scheduler.expire_deadlines(3'000'000'000 + round, due) == (round == 0 ? max_processes : max_processes - 1)
-        );
-        std::sort(due.begin(), due.begin() + (round == 0 ? max_processes : max_processes - 1));
-        for (usize slot = 0; slot + 1 < max_processes; ++slot)
+        f.scheduler.expire_wait_deadlines(now);
+        CHECK(f.scheduler.earliest_deadline() == 0);
+        CHECK(f.scheduler.expire_deadlines(now, due) == 256);
+        for (usize i = 0; i < 256; ++i)
         {
-            CHECK(due[slot] == slot);
-        }
-        if (round == 0)
-        {
-            CHECK(due[max_processes - 1] == max_processes - 1);
-        }
-        // The caller's service sets them again; the timer slot has expired.
-        for (usize slot = 0; slot + 1 < max_processes; ++slot)
-        {
-            f.scheduler.set_process_deadline(slot, 0);
+            CHECK(!seen[due[i]]);
+            seen[due[i]] = true;
+            if (due[i] + 1u < max_processes)
+            {
+                f.scheduler.set_process_deadline(due[i], 0);
+            }
         }
     }
+    CHECK(seen.back());
     CHECK(smp::evidence_max(&smp::EvidenceCpu::deadline_late_max_us) == 5000);
     for (usize slot = 0; slot < max_processes; ++slot)
     {
@@ -472,6 +605,8 @@ int main()
 {
     heap_against_model();
     heap_capacity();
+    remote_deadline();
+    housekeeping_crosses_deadline();
     scheduler_wait_deadlines();
     scheduler_actions();
     scheduler_process_keys();

@@ -48,11 +48,13 @@ The module ABI is not bumped.
   runs one CPU). Before taking `mm` the caller waits for its process's kernel
   sections (`drain_if_pinned`), which walk the page records a resolution
   rewrites; with the BKL held no new one is admitted until the call returns.
-  REQUEUE chooses pending waits only (`SchedulerState::wait_pending` under
-  `task`): an over wait leaves the queue uncounted. All new pins precede the
-  wakes and the moves, as before; moved waits join the destination queue
-  last, numbered by its sequence; a requeue onto the same key keeps the
-  wait's place and number.
+  REQUEUE prepares the destination pins before any wake or move. A wake
+  counts only if completion succeeds. A move checks the exact pending
+  ticket and transfers the wait under `task`. A timeout that wins either
+  race leaves the position for the next waiter in order. A replacement
+  takes a spare pin and unused pins are released before dropping the
+  buckets. Moved waits join the destination queue last, numbered by its
+  sequence. A requeue onto the same key keeps the wait's place and number.
 - **Timeout**. A timed WAIT has a heap key (`DeadlineAction::timeout`); its
   expiry completes the wait under `task` only and leaves it queued.
 - **resume_futex** (spec 4.4), from `resume_owned_wait` after the pick: the

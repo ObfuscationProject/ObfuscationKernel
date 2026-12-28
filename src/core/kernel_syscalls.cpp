@@ -480,6 +480,14 @@ Status Kernel::register_builtin_syscalls(posix::PosixService& posix)
                 "close_range",
                 [](void* context, const syscall::Request& request)
                 {
+                    if (request.args[0] > request.args[1] || request.args[2])
+                    {
+                        return status_response(Status::invalid_argument("invalid close range"));
+                    }
+                    if (request.args[0] >= posix::max_open_files)
+                    {
+                        return status_response(Status{});
+                    }
                     const auto last = request.args[1] >= posix::max_open_files
                                           ? static_cast<posix::Fd>(posix::max_open_files - 1)
                                           : static_cast<posix::Fd>(request.args[1]);
@@ -725,6 +733,25 @@ Status Kernel::register_builtin_syscalls(posix::PosixService& posix)
                             bounded_c_string(request.args[1]),
                             static_cast<posix::Fd>(request.args[2]),
                             bounded_c_string(request.args[3])
+                        )
+                    );
+                });
+        !status.ok())
+    {
+        return status;
+    }
+    if (auto status =
+            add(syscall::Number::renameat2,
+                "renameat2",
+                [](void* context, const syscall::Request& request)
+                {
+                    return status_response(
+                        static_cast<posix::PosixService*>(context)->renameat(
+                            static_cast<posix::Fd>(request.args[0]),
+                            bounded_c_string(request.args[1]),
+                            static_cast<posix::Fd>(request.args[2]),
+                            bounded_c_string(request.args[3]),
+                            static_cast<u32>(request.args[4])
                         )
                     );
                 });

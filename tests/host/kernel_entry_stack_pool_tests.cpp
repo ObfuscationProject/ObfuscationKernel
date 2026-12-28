@@ -1,6 +1,8 @@
 #include "ok/memory/kernel_entry_stack_pool.hpp"
 
 #include <atomic>
+#include <bit>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -14,6 +16,11 @@ namespace ok::memory
 {
 struct KernelEntryStackPoolTestAccess
 {
+    static bool intact(const KernelEntryStackPool& pool, usize slot)
+    {
+        return pool.check_canaries(slot).ok();
+    }
+
     static void last_generation(KernelEntryStackPool& pool)
     {
         pool.generation_ = ~u64{0} - 1;
@@ -36,8 +43,8 @@ using Handle = KernelEntryStackHandle;
 using View = arch::execution::KernelEntryStackView;
 static_assert(!std::is_copy_constructible_v<Pool> && !std::is_move_constructible_v<Pool>);
 static_assert(std::is_trivially_copyable_v<Handle> && std::is_trivially_copyable_v<View>);
-static_assert(Pool::capacity == 128 && Pool::usable_bytes == 65536 && Pool::slot_stride == 73728);
-static_assert(Pool::arena_bytes == 9 * 1024 * 1024);
+static_assert(Pool::fixture_slots == 256 && Pool::usable_bytes == 65536 && Pool::slot_stride == 73728);
+static_assert(Pool::arena_bytes == 18 * 1024 * 1024);
 alignas(Pool::page_size) std::array<std::byte, Pool::arena_bytes> backing{};
 alignas(Pool::page_size) std::array<std::byte, Pool::arena_bytes> other_backing{};
 // Atomic: the race models check from several host threads.
@@ -116,7 +123,7 @@ void initialization_and_owner_checks()
     status(pool.release(handle, {2, 2}), StatusCode::denied, "wrong PID cannot release lease");
     status(pool.release(handle, {1, 3}), StatusCode::denied, "wrong TID cannot release lease");
     Handle bad = handle;
-    bad.slot = Pool::capacity;
+    bad.slot = Pool::fixture_slots;
     status(pool.release(bad, {1, 2}), StatusCode::invalid_argument, "invalid slot rejected");
     bad = handle;
     ++bad.generation;
@@ -127,7 +134,14 @@ void initialization_and_owner_checks()
         "out-of-range CPU rejected"
     );
     status(pool.activate_entry(handle, {9, 2}, 0).status(), StatusCode::denied, "foreign activation denied");
-    auto activated = pool.activate_entry(handle, {1, 2}, 0);
+    status(pool.activate_entry(handle, {1, 2}, 0, 0).status(), StatusCode::fault, "zero cached top rejected");
+    status(
+        pool.activate_entry(handle, {1, 2}, 0, top.value() - 1).status(),
+        StatusCode::fault,
+        "wrong cached top rejected"
+    );
+    check(!pool.active_on(0) && !pool.accounting().activations, "bad top never activates");
+    auto activated = pool.activate_entry(handle, {1, 2}, 0, top.value());
     check(activated.ok(), "activate owned lease");
     const View view = activated.value();
     check(view.valid() && view.owner_pid() == 1 && view.owner_tid() == 2, "view binds canonical owner");
@@ -202,13 +216,13 @@ void capacity_and_storage()
 {
     Pool pool;
     check(pool.activate(backing).ok(), "capacity arena initialization");
-    std::array<Handle, Pool::capacity> handles{};
-    std::array<View, Pool::capacity> views{};
-    for (usize i = 0; i < Pool::capacity; ++i)
+    std::array<Handle, Pool::fixture_slots> handles{};
+    std::array<View, Pool::fixture_slots> views{};
+    for (usize i = 0; i < Pool::fixture_slots; ++i)
     {
         const Owner owner{7, i + 1};
         auto handle = pool.reserve(owner);
-        check(handle.ok(), "reserve all 128 leases");
+        check(handle.ok(), "reserve all 256 leases");
         handles[i] = handle.value();
         auto view = pool.activate_entry(handles[i], owner, 0);
         check(view.ok(), "activate each reserved lease");
@@ -229,10 +243,10 @@ void capacity_and_storage()
     }
     status(pool.reserve({9, 9}).status(), StatusCode::no_memory, "capacity exhaustion is explicit");
     check(
-        pool.accounting().leased_slots == 128 && pool.accounting().leased_usable_bytes == 8 * 1024 * 1024,
+        pool.accounting().leased_slots == 256 && pool.accounting().leased_usable_bytes == 16 * 1024 * 1024,
         "canary backing charge distinct from usable stack bytes"
     );
-    for (usize i = 0; i < Pool::capacity; ++i)
+    for (usize i = 0; i < Pool::fixture_slots; ++i)
     {
         check(!views[i].valid(), "saved activation stays inactive");
         auto bytes = std::span(backing).subspan(i * Pool::slot_stride + Pool::canary_bytes, Pool::usable_bytes);
@@ -243,7 +257,60 @@ void capacity_and_storage()
         check(pool.release(handles[i], {7, i + 1}).ok(), "release all leases");
     }
     zero(backing, "full retirement wipes arena");
-    check(pool.accounting().releases == 128 && pool.accounting().peak_slots == 128, "capacity accounting exact");
+    check(pool.accounting().releases == 256 && pool.accounting().peak_slots == 256, "capacity accounting exact");
+}
+
+void guard_coverage()
+{
+    Pool pool;
+    check(pool.activate(backing).ok(), "guard arena initialization");
+    const auto lease = pool.reserve({1, 1});
+    check(lease.ok(), "guard lease");
+    const auto slot = lease.value().slot;
+    const auto intact = [&] { return KernelEntryStackPoolTestAccess::intact(pool, slot); };
+    for (usize base : {usize{0}, Pool::canary_bytes + Pool::usable_bytes})
+    {
+        for (usize i = 0; i < Pool::canary_bytes; ++i)
+        {
+            auto& byte = backing[slot * Pool::slot_stride + base + i];
+            byte ^= std::byte{1};
+            check(!intact(), "every guard byte is checked");
+            byte ^= std::byte{1};
+        }
+    }
+    // Keep the original byte calculation as the hosted timing baseline.
+    const auto byte_check = [&]
+    {
+        const auto* bytes = backing.data() + slot * Pool::slot_stride;
+        for (usize i = 0; i < Pool::canary_bytes; ++i)
+        {
+            const usize offset = std::endian::native == std::endian::little ? i : (i ^ 7);
+            const auto expected =
+                std::byte{static_cast<u8>(0xa5u ^ slot ^ (lease.value().generation >> ((offset % 8) * 8)) ^ offset)};
+            if (bytes[i] != expected || bytes[Pool::canary_bytes + Pool::usable_bytes + i] != expected)
+            {
+                return false;
+            }
+        }
+        return true;
+    };
+    const auto measure = [](auto scan)
+    {
+        constexpr usize rounds = 10000;
+        const auto start = std::chrono::steady_clock::now();
+        for (usize i = 0; i < rounds; ++i)
+        {
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+            if (!scan())
+            {
+                check(false, "restored guards intact");
+            }
+        }
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        return std::chrono::duration<double, std::nano>(elapsed).count() / rounds;
+    };
+    const auto before = measure(byte_check);
+    std::printf("entry-stack canaries ns/check before=%.2f after=%.2f\n", before, measure(intact));
 }
 
 void guard_failure(bool suffix, unsigned path)
@@ -264,6 +331,11 @@ void guard_failure(bool suffix, unsigned path)
     backing[index] ^= std::byte{1};
     if (path == 1)
     {
+        status(
+            pool.activate_entry(lease.value(), {20, 21}, 1).status(),
+            StatusCode::busy,
+            "a second activation leaves the running CPU's lease alone"
+        );
         status(
             pool.deactivate_entry(lease.value(), {20, 21}, 0),
             StatusCode::fault,
@@ -407,6 +479,7 @@ int main()
 {
     initialization_and_owner_checks();
     capacity_and_storage();
+    guard_coverage();
     for (unsigned path = 0; path < 4; ++path)
     {
         guard_failure(false, path);

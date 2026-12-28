@@ -278,6 +278,11 @@ Result<u32*> user_word(const AddressSpace& s, uptr address, bool write)
     {
         return Status::fault();
     }
+    // Aligned futex updates resolve the word directly instead of copying out.
+    if (mock::observe && write)
+    {
+        mock::events.push_back({s, address, sizeof(u32), 0});
+    }
     return reinterpret_cast<u32*>(mock::page(s, address)->physical_address + address % hw::page_size);
 }
 
@@ -470,6 +475,13 @@ public:
         CHECK(pins == 1);
         --pins;
         ++releases;
+        // A close callback must already see the retired words in the old VM.
+        for (usize i = 0; i < mock::tracked.size(); ++i)
+        {
+            u32 value{};
+            CHECK(hw::copy_from_user(mock::observed_old, &value, mock::tracked[i], sizeof(value)));
+            CHECK(value == mock::expected[i]);
+        }
         native::entry_stack_arena[canary_offset] ^= std::byte{1};
         return Status::success();
     }
@@ -588,7 +600,7 @@ void lookup_cases(Kernel& kernel, sched::ProcessId pid, uptr scratch)
     CHECK(kernel.scheduler().activate_thread(pid, peer));
     CHECK(query(kernel, pid, other.value(), scratch, scratch + 8) == -3);
     // Fork resets registration while the original value remains unchanged.
-    auto child = kernel.scheduler().fork_process(pid, false);
+    auto child = kernel.scheduler().fork_process(pid);
     CHECK(child);
     CHECK(kernel.scheduler().find(child.value())->leader().tls.robust_list == 0);
     CHECK(kernel.scheduler().find(child.value())->leader().tls.robust_list_length == 0);

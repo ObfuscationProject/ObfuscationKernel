@@ -1,6 +1,8 @@
+#include "../../src/smp/cpu_time.hpp"
 #include "unavailable_realtime.hpp"
 // Actual Linux adapter/common native copy boundary with hosted mappings only.
 #include "native_runtime_units.hpp"
+#include "ok/fs/procfs.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -25,6 +27,9 @@ namespace mock
 alignas(16) std::array<std::byte, 8192> memory{};
 uptr forbidden{};
 usize copies{};
+u64 entry_clock{1};
+u64 uptime = 3000000042;
+u64 delay{};
 } // namespace mock
 
 namespace ok::arch
@@ -36,7 +41,10 @@ Status initialize_clock()
 
 Result<u64> monotonic_nanoseconds()
 {
-    return u64{3000000042};
+    const auto now = mock::uptime;
+    mock::uptime += mock::delay;
+    mock::delay = 0;
+    return now;
 }
 
 u64 clock_resolution_ns()
@@ -87,6 +95,7 @@ Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntr
 {
     if (!view.valid())
     {
+        mock::entry_clock += 50000;
         return Status::invalid_argument("hosted entry requires a live lease");
     }
     auto result = enter(space, frame);
@@ -229,8 +238,56 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     bool native_done = true;
     CHECK(native::dispatch(kernel, pid, {OK_SYS_GETTID, {}}, native_done) == static_cast<i64>(kernel.posix().gettid()));
     const auto leader = kernel.scheduler().find(pid)->leader().tid;
+    static u64 cpu_clock;
+    cpu_clock = 1;
+    kernel.scheduler().set_accounting_clock([]() noexcept { return cpu_clock; });
     auto peer = kernel.scheduler().create_thread(pid, kernel.scheduler().find(pid)->leader().context);
     CHECK(peer && peer.value() != pid && kernel.scheduler().activate_thread(pid, peer.value()));
+    kernel.scheduler().account_user_mode(sched::SchedulerState::UserEntry::begin);
+    cpu_clock += 1200003000;
+    kernel.scheduler().account_user_mode(sched::SchedulerState::UserEntry::trapped);
+    cpu_clock += 35000000;
+    using Usage = lu::UsageCodec<P>;
+    constexpr usize width = lu::Codec<P>::profile.word_bytes;
+    auto raw = [&](u32 number, uptr arg, uptr pointer)
+    {
+        hw::UserFrame frame{};
+        frame.registers[number_slot] = number;
+        frame.registers[slots[0]] = arg;
+        frame.registers[slots[1]] = pointer;
+        bool done = true;
+        return user::linux_bootstrap::dispatch<P>(
+            kernel,
+            pid,
+            frame,
+            done,
+            [](hw::Syscall, bool&) -> i64 { return -38; }
+        );
+    };
+    const auto read_word = [&](usize index)
+    {
+        return lu::UnixPathCodec<P>::load(
+            {reinterpret_cast<const u8*>(mock::memory.data() + 512 + width * index), width}
+        );
+    };
+    constexpr auto usage_at = hw::user_begin + 512;
+    CHECK(raw(Usage::getrusage, 1, usage_at) == 0);
+    CHECK(read_word(0) == 1 && read_word(1) == 200003 && !read_word(2) && read_word(3) == 35000);
+    CHECK(raw(Usage::getrusage, 2, usage_at) == -22);
+    CHECK(raw(Usage::getrusage, 0, 0) == -14);
+    CHECK(raw(Usage::times, usage_at, 0) == 300 && read_word(0) >= 120 && read_word(1) >= 3);
+    CHECK(raw(Usage::times, 0, 0) == 300);
+    const auto op = lu::Codec<P>::syscall_number(lu::Operation::clock_gettime64) ? lu::Operation::clock_gettime64
+                                                                                 : lu::Operation::clock_gettime;
+    CHECK(std::get<0>(call(op, {3, usage_at})) == 0);
+    constexpr auto format = lu::Codec<P>::syscall_number(lu::Operation::clock_gettime64)
+                                ? lu::TimeFormat::kernel_timespec
+                                : lu::TimeFormat::legacy_timespec;
+    auto time = lu::Codec<P>::decode_timespec(
+        {reinterpret_cast<const u8*>(mock::memory.data() + 512), lu::Codec<P>::timespec_size(format)},
+        format
+    );
+    CHECK(time && time.value().seconds == 1 && time.value().nanoseconds == 235003000);
     const auto copied = mock::copies;
     CHECK(std::get<0>(call(lu::Operation::getpid, {}, 0, true)) == static_cast<i64>(pid));
     CHECK(std::get<0>(call(lu::Operation::gettid, {}, 0, true)) == static_cast<i64>(peer.value()));
@@ -240,6 +297,9 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     CHECK(kernel.scheduler().find_thread(pid, leader)->tls.clear_tid_address == hw::user_begin);
     CHECK(kernel.scheduler().exit_thread(pid, peer.value()).value() == 1);
     CHECK(kernel.scheduler().activate_thread(pid, leader));
+    CHECK(raw(Usage::getrusage, 1, usage_at) == 0 && read_word(0) == 0);
+    CHECK(raw(Usage::getrusage, 0, usage_at) == 0 && read_word(0) >= 1);
+    CHECK(std::get<0>(call(op, {2, usage_at})) == 0);
     const auto identity = [&](lu::Operation legacy, lu::Operation wide, uptr expected)
     {
         const auto selected = lu::Codec<P>::syscall_number(wide) ? wide : legacy;
@@ -309,6 +369,21 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     CHECK(std::get<0>(exec) == -14 && std::get<1>(exec) == 1 && std::get<2>(exec).number == OK_SYS_EXECVE);
     if (lu::Codec<P>::syscall_number(lu::Operation::wait4))
     {
+        const auto before = kernel.scheduler().cpu_usage(*kernel.scheduler().find(pid), -1);
+        const auto measured = kernel.posix().fork(pid);
+        CHECK(measured && kernel.posix().activate(measured.value()));
+        kernel.scheduler().account_user_mode(sched::SchedulerState::UserEntry::begin);
+        cpu_clock += 2000004000;
+        kernel.scheduler().account_user_mode(sched::SchedulerState::UserEntry::trapped);
+        cpu_clock += 25000000;
+        CHECK(kernel.posix().activate(pid));
+        CHECK(kernel.posix().exit(measured.value(), 12));
+        CHECK(
+            std::get<0>(call(lu::Operation::wait4, {measured.value(), 0, 0, usage_at}))
+            == static_cast<i64>(measured.value())
+        );
+        CHECK(read_word(0) == 2 && read_word(1) == 4 && read_word(3) == 25000);
+        CHECK(raw(Usage::getrusage, 0xffffffffu, usage_at) == 0 && read_word(0) == before.user / 1000000000 + 2);
         auto wait = call(lu::Operation::wait4, {static_cast<uptr>(-1), hw::user_begin, 1, 0}, -10);
         CHECK(std::get<0>(wait) == -10 && std::get<1>(wait) == 0);
         if constexpr (lu::Codec<P>::profile.word_bytes == 8)
@@ -442,7 +517,7 @@ void waitid_rv32(Kernel& kernel, sched::ProcessId pid, sched::ProcessId adopted)
     CHECK(call(1, child.value(), output, 0x1000000, 0, done) == -22 && callbacks == 0);
     CHECK(call(1, child.value(), output, 0x14, 0, done) == -22 && callbacks == 0);
     CHECK(call(1, child.value(), output, 0x1000005, 0, done) == 0 && done && callbacks == 0);
-    CHECK(call(1, child.value(), output, 4, output, done) == -22 && callbacks == 0);
+    CHECK(call(1, child.value(), output, 5, output + 128, done) == 0 && callbacks == 0);
     CHECK(call(1, child.value(), output, 4, 0, done) == -11 && !done && callbacks == 0);
     CHECK(kernel.posix().exit(child.value(), 42));
     CHECK(kernel.posix().activate(pid));
@@ -486,6 +561,33 @@ void waitid_rv32(Kernel& kernel, sched::ProcessId pid, sched::ProcessId adopted)
     );
 }
 
+void procfs_idle(Kernel& kernel)
+{
+    kernel_procfs.attach(kernel_proc_source(kernel));
+    const auto check = [](std::string_view name, std::string_view prefix)
+    {
+        auto* node = kernel_procfs.root().lookup(name);
+        CHECK(node);
+        auto read = node->read(0, 512);
+        CHECK(read);
+        const std::string_view text{reinterpret_cast<const char*>(read.value().data.data()), read.value().size};
+        CHECK(text.starts_with(prefix));
+    };
+    auto& cpu = smp::cpu_time[0];
+    cpu.transition(smp::CpuTime::Mode::idle, [] { return u64{0}; });
+    cpu.end_idle_wait();
+    mock::uptime = 100'000'000;
+    check("stat", "cpu  0 0 5 5 0 0 0 0 0 0\ncpu0 0 0 5 5 ");
+    check("uptime", "0.10 0.05\n");
+    // Collection stalls for 15 ms after reading uptime, with CPU 0 busy.
+    mock::uptime += 10'000'000;
+    mock::delay = 15'000'000;
+    check("stat", "cpu  0 0 7 5 0 0 0 0 0 0\ncpu0 0 0 7 5 ");
+    check("uptime", "0.12 0.05\n");
+    mock::uptime = 3000000042;
+    kernel.scheduler().set_accounting_clock(nullptr);
+}
+
 int main()
 {
     static Kernel kernel;
@@ -496,7 +598,11 @@ int main()
     auto earlier_child = kernel.posix().fork(first.value());
     CHECK(earlier_child);
     auto made = kernel.scheduler().create_user_process("process-adapter", context);
+    CHECK(kernel.posix().activate(0));
+    mock::uptime = 50'000'000;
+    kernel.scheduler().set_accounting_clock([]() noexcept { return mock::uptime; });
     CHECK(made && kernel.posix().activate(made.value()));
+    procfs_idle(kernel);
     CHECK(kernel.posix().set_identity(0x12345678, 0x76543210));
     auto pid = made.value();
     CHECK(kernel.scheduler().reparent_children(first.value(), pid));
@@ -511,4 +617,65 @@ int main()
     profile<lu::Profile::mips>(kernel, pid, 2, {4, 5, 6, 7});
     profile<lu::Profile::mips64>(kernel, pid, 2, {4, 5, 6, 7});
     profile<lu::Profile::ppc>(kernel, pid, 0, {3, 4, 5, 6});
+
+    // A backend refusal consumed CPU time without executing user code.
+    native::runtime_kernel = &kernel;
+    auto& scheduler = kernel.scheduler();
+    scheduler.set_accounting_clock([]() noexcept { return mock::entry_clock; });
+    CHECK(kernel.posix().activate(0) && kernel.posix().activate(pid));
+    auto& process = *scheduler.find(pid);
+    auto& thread = *scheduler.current_thread();
+    const auto before = scheduler.cpu_usage(process, 0);
+    const auto user = thread.user_ns;
+    CHECK(!native::enter_unlocked(process.resources().native_space, thread.native_frame, {}, {}, pid, thread.tid));
+    const auto after = scheduler.cpu_usage(process, 0);
+    CHECK(!thread.user_since_ns && thread.user_ns == user && after.user == before.user);
+    CHECK(after.system == before.system + 50000);
+
+    // A sibling samples the split while the backend result is still unknown.
+    using Entry = sched::SchedulerState::UserEntry;
+    for (auto outcome : {Entry::trapped, Entry::refused})
+    {
+        const auto start = scheduler.cpu_usage(process, 0);
+        const auto total = scheduler.process_cpu_ns(process);
+        const auto local = scheduler.cpu_usage(process, 1);
+        scheduler.account_user_mode(Entry::begin);
+        mock::entry_clock += 10'000'000;
+        const auto pending = scheduler.cpu_usage(process, 0);
+        CHECK(pending.user == start.user && pending.system == start.system);
+        const auto current = scheduler.cpu_usage(process, 1);
+        CHECK(current.user == local.user && current.system == local.system);
+        CHECK(scheduler.process_cpu_ns(process) == total + 10'000'000);
+        scheduler.account_user_mode(outcome);
+        const auto settled = scheduler.cpu_usage(process, 0);
+        CHECK(settled.user == start.user + (outcome == Entry::trapped ? 10'000'000 : 0));
+        CHECK(settled.system == start.system + (outcome == Entry::refused ? 10'000'000 : 0));
+    }
+
+    // A usage reader runs after the trap timestamp but before the task lock.
+    static auto* owner = &scheduler;
+    static auto* group = &process;
+    static bool closing{};
+    static sched::CpuUsage observed{};
+    scheduler.set_accounting_clock(
+        []() noexcept
+        {
+            const auto sampled = mock::entry_clock;
+            if (closing)
+            {
+                closing = false;
+                mock::entry_clock += 20'000'000;
+                observed = owner->cpu_usage(*group, 0);
+            }
+            return sampled;
+        }
+    );
+    const auto start = scheduler.cpu_usage(process, 0);
+    scheduler.account_user_mode(Entry::begin);
+    mock::entry_clock += 5'000'000;
+    closing = true;
+    scheduler.account_user_mode(Entry::trapped);
+    const auto settled = scheduler.cpu_usage(process, 0);
+    CHECK(observed.user == start.user && observed.system == start.system);
+    CHECK(settled.user == start.user + 5'000'000 && settled.system == start.system + 20'000'000);
 }

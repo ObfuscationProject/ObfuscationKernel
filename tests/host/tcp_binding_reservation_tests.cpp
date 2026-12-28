@@ -1,4 +1,5 @@
 #include <ok/net/native_tcp_stream.hpp>
+#include "tcp_test_storage.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -74,6 +75,7 @@ struct Iss
 struct Fixture
 {
     NativeTcpStreamService service{tcp::TableIdentity{identity++}};
+    HostedTcpStorage storage{service};
     Iss iss{};
 
     TcpStreamHandle open()

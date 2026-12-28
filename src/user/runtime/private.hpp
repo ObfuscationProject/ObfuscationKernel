@@ -6,6 +6,7 @@
 #include "../signals/private_signal_scheduler_relocation.hpp"
 #include "futex_buckets.hpp"
 #include "ok/core/native_shutdown.hpp"
+#include "ok/display/seat.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/bringup.hpp"
@@ -24,6 +25,7 @@
 #include "ok/user/native_sleep.hpp"
 #include "ok/user/runtime.hpp"
 #include "ok/user/uaccess.hpp"
+#include "wait_scan.hpp"
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
@@ -96,6 +98,8 @@
 #include "../linux_udp_receive_owner_store.hpp"
 #include "../tcp_captured_accept.hpp"
 #include "../tcp_immediate_access.hpp"
+#include "../tcp_timeout.hpp"
+#include "../tcp_transfer.hpp"
 #include "ok/abi/linux_dynamic_exec.hpp"
 #include "ok/abi/linux_exec.hpp"
 #include "ok/arch/clock.hpp"
@@ -121,6 +125,33 @@ namespace ok::user::native
 {
 inline namespace runtime_detail
 {
+template <typename T>
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+using ProcessTable = memory::OwnerColumn<T, sched::max_processes>;
+#else
+using ProcessTable = std::array<T, sched::max_processes>;
+#endif
+
+template <typename T>
+struct ThreadTable
+{
+    ProcessTable<std::array<T, sched::max_threads_per_process>> rows{};
+
+    auto& block(usize index)
+    {
+        return rows[index];
+    }
+
+    T& operator[](usize index)
+    {
+        return block(index / sched::max_threads_per_process)[index % sched::max_threads_per_process];
+    }
+
+    static constexpr usize size()
+    {
+        return sched::max_thread_slots;
+    }
+};
 namespace hw = arch::execution;
 namespace lu = abi::linux_user;
 using LinuxExec = lu::ExecBootstrap<lu::configured_native_profile()>;
@@ -141,8 +172,10 @@ extern SharedMemoryFiles shared_files;
 using PrivateSignalCode = SignalTrampoline<lu::configured_native_profile()>;
 constexpr uptr private_signal_code_address = hw::user_end - hw::page_size;
 #endif
-// Part of the linker-reserved kernel image, separate from user/object frames.
+// Flat backing for hosted fixtures only.
+#if !defined(OK_KERNEL_FREESTANDING) && !defined(OK_HOSTED_OWNER_ROWS)
 extern std::array<std::byte, memory::KernelEntryStackPool::arena_bytes> entry_stack_arena;
+#endif
 extern memory::KernelEntryStackPool entry_stacks;
 using SyscallOrigins = SyscallOriginTable<lu::configured_native_profile()>;
 extern SyscallOrigins syscall_origins;
@@ -191,6 +224,10 @@ struct QuarantinedSpace
         }
     }
 
+    QuarantinedSpace* next{};
+    QuarantinedSpace** previous{};
+    QuarantinedSpace* retry_next{};
+    u32 saved_space{}, saved_translations{};
     usize pinned_count{};
     bool used{};
     bool reserved{};
@@ -202,14 +239,136 @@ struct QuarantinedSpace
 
 // A process holds at most one live space and transactions build one
 // replacement at a time: one slot per process plus one candidate.
-//
+inline constexpr usize space_quarantine_slots = sched::max_processes + 1;
+// The shrink of a shared memory file, one at a time, keeps the old directory
+// of every process that maps it until it commits. Such a slot never holds a
+// space, so a backend with fixed slots does not count it.
+inline constexpr usize shm_quarantine_slots = sched::max_processes;
+
 // mm_retire_lock (rank mm_retire) covers each slot's state words (used,
 // reserved, busy, space, table_retired, pin_complete) and quarantine_live.
 // A slot's pages, ownership bits and pin count belong to the CPU that
 // reserved it or claimed it busy; that CPU destroys tables and releases
 // frames after unlocking (entries are popped under the lock, destroyed
 // outside it).
-extern std::array<QuarantinedSpace, sched::max_processes + 1> quarantined_spaces;
+// Concurrent retirements own stable records until the final unclaim.
+// Additional pages are reserved before process publication.
+class RetirementRows
+{
+    static constexpr usize capacity = space_quarantine_slots + shm_quarantine_slots;
+    static constexpr usize per_page = 4096 / sizeof(QuarantinedSpace);
+    static_assert(per_page);
+    QuarantinedSpace* head_{};
+    QuarantinedSpace* free_{};
+    usize committed_{};
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+    memory::TaskRuns runs_;
+#else
+    std::array<QuarantinedSpace, capacity> storage_{};
+#endif
+public:
+    struct Cursor
+    {
+        QuarantinedSpace* row;
+        bool operator==(const Cursor&) const = default;
+
+        Cursor& operator++()
+        {
+            row = row->next;
+            return *this;
+        }
+
+        QuarantinedSpace& operator*() const
+        {
+            return *row;
+        }
+    };
+
+    static constexpr usize size()
+    {
+        return capacity;
+    }
+
+    Cursor begin()
+    {
+        return {head_};
+    }
+
+    Cursor end()
+    {
+        return {};
+    }
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+    Status bind(memory::FrameAllocator& frames)
+    {
+        return runs_.bind(frames, frames.free_frames());
+    }
+#endif
+    Status provision(usize count)
+    {
+        if (count > capacity)
+        {
+            return Status::no_memory("retirement rows exhausted");
+        }
+        while (committed_ < count)
+        {
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+            auto page = runs_.allocate_object_run(1, 4096, false);
+            if (!page)
+            {
+                return page.status();
+            }
+#endif
+            for (usize i = 0; i < per_page && committed_ < capacity; ++i)
+            {
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+                auto* row =
+                    new (reinterpret_cast<void*>(page.value() + i * sizeof(QuarantinedSpace))) QuarantinedSpace{};
+#else
+                auto* row = &storage_[committed_];
+#endif
+                row->next = free_;
+                free_ = row;
+                ++committed_;
+            }
+        }
+        return {};
+    }
+
+    QuarantinedSpace* reserve()
+    {
+        if (!free_ && !provision(committed_ + 1))
+        {
+            return nullptr;
+        }
+        auto* row = free_;
+        free_ = row->next;
+        row->next = head_;
+        if (head_)
+        {
+            head_->previous = &row->next;
+        }
+        row->previous = &head_;
+        head_ = row;
+        row->reserved = true;
+        return row;
+    }
+
+    void recycle(QuarantinedSpace& row)
+    {
+        *row.previous = row.next;
+        if (row.next)
+        {
+            row.next->previous = row.previous;
+        }
+        row.previous = nullptr;
+        row.next = free_;
+        free_ = &row;
+    }
+};
+
+extern RetirementRows quarantined_spaces;
+Status prepare_retirement(usize owners);
 extern smp::FineLock<smp::LockRank::mm_retire> mm_retire_lock;
 // Slots in use, read without the lock to skip an empty retry pass.
 extern std::atomic<u32> quarantine_live;
@@ -223,28 +382,25 @@ void publish_quarantine(QuarantinedSpace& saved, const hw::AddressSpace& space, 
 void unclaim_quarantine(QuarantinedSpace& saved);
 void set_quarantine_state(QuarantinedSpace& saved, bool table_retired, bool pin_complete);
 [[nodiscard]] bool space_quarantined(const hw::AddressSpace& space);
-// The runtime's failure and started state, written by any CPU (the step and
-// the free syscalls run without the kernel lock since WP6). The wrappers
-// keep the Status and bool interfaces. A failure is stored under
-// runtime_status_lock (rank runtime_status, a leaf) and read without it: a
-// failure is a word that only ever leaves `ok`, and every CPU stops at its
-// next check; `started` is an atomic flag. The one
-// exception is net_sink(): a plain Status reference for the UDP and TCP
-// operation bodies (their original-description guards record release
-// failures into it), whose writes bypass runtime_status_lock; those bodies
-// run under the network service gate (WP7a), one at a time. It is named, not
-// an implicit conversion, so no other write can bypass the lock unnoticed.
+// Status includes a string view. Copy all its words under the leaf lock. Every
+// step on every CPU asks only whether the runtime failed: a flag answers that,
+// so that healthy CPUs do not queue for one lock.
 extern smp::RankedSpinLock<smp::LockRank::runtime_status> runtime_status_lock;
 
 class RuntimeFailure final
 {
 public:
     constexpr RuntimeFailure() = default;
-    RuntimeFailure(const RuntimeFailure&) = default;
+
+    RuntimeFailure(const RuntimeFailure& other)
+        : value_(other.snapshot())
+        , failed_(!value_)
+    {
+    }
 
     RuntimeFailure& operator=(const RuntimeFailure& other)
     {
-        store(other.value_);
+        store(other.snapshot());
         return *this;
     }
 
@@ -266,53 +422,63 @@ public:
     void store_locked(const Status& value)
     {
         value_ = value;
+        failed_.store(!value, std::memory_order_release);
     }
 
-    // Writes through this reference skip runtime_status_lock (see above):
-    // only the network service gate's holder takes it (its socket operation
-    // bodies record their first failure through it, WP7a); a concurrent
-    // store() of another failure may interleave with it, and either way the
-    // runtime has failed.
-    [[nodiscard]] Status& net_sink()
+    [[nodiscard]] Status snapshot() const
     {
-        net::check_service_gate("runtime_failure net_sink");
+        if (ok())
+        {
+            return {};
+        }
+        const decltype(runtime_status_lock)::Guard guard(runtime_status_lock);
         return value_;
     }
 
-    operator const Status&() const
+    operator Status() const
     {
-        return value_;
+        return snapshot();
+    }
+
+    void publish_failure(Status status)
+    {
+        const decltype(runtime_status_lock)::Guard guard(runtime_status_lock);
+        if (value_ && !status)
+        {
+            store_locked(status);
+        }
     }
 
     // `return runtime_failure;` from a Result-returning function.
     template <typename T>
     operator Result<T>() const
     {
-        return Result<T>{value_};
+        return Result<T>{snapshot()};
     }
 
     [[nodiscard]] bool ok() const
     {
-        return value_.ok();
+        return !failed_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] StatusCode code() const
     {
-        return value_.code();
+        return snapshot().code();
     }
 
     [[nodiscard]] std::string_view message() const
     {
-        return value_.message();
+        return snapshot().message();
     }
 
     [[nodiscard]] explicit operator bool() const
     {
-        return value_.ok();
+        return ok();
     }
 
 private:
     Status value_{};
+    std::atomic<bool> failed_{};
 };
 
 class RuntimeFlag final
@@ -350,6 +516,21 @@ extern RuntimeFlag started;
 void fail_runtime(const Status& status);
 extern Kernel* runtime_kernel;
 extern RuntimeFailure runtime_failure;
+
+// Outlive the description guard so its final release is published too.
+struct NetworkFailure
+{
+    Status status{};
+
+    ~NetworkFailure()
+    {
+        if (!status)
+        {
+            runtime_failure.publish_failure(status);
+        }
+    }
+};
+
 extern ShutdownOwner original_shutdown_owner;
 extern std::atomic<bool> shutdown_admission_closed;
 extern bool shutdown_retirement_started, shutdown_retirement_completed;
@@ -361,6 +542,7 @@ extern std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active;
 // finds it set returns at once.
 extern std::atomic<bool> steps_closed;
 bool any_step_active();
+bool run_step(Kernel& kernel, bool direct);
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
 Status require_cpu_service_stack();
@@ -399,7 +581,7 @@ bool quiesce_for_exit(Kernel& kernel, sched::ProcessId pid, sched::ExitRequest& 
 // The shutdown drain (spec 1.4): once shutdown is pending, waits, with the
 // kernel lock released and serving interrupts, until no other CPU runs a
 // step and every other CPU's slot is empty.
-void wait_other_steps(Kernel& kernel);
+Status wait_other_steps(Kernel& kernel);
 // The status a recorded kill or fatal decision owes: the signal state names
 // its signal (SIGKILL wins) and is consumed.
 sched::ExitRequest owed_exit(sched::ProcessId pid, sched::ExitRequest request);
@@ -426,7 +608,7 @@ void report_cpu_hotplug();
 #ifdef OK_PRIVATE_MIPS_O32_SIGNAL
 // The backend owns capability/capture tokens; this table owns per-lease state.
 using PrivateMipsReadiness = MipsO32SignalReadiness;
-extern std::array<PrivateMipsReadiness, memory::KernelEntryStackPool::capacity> private_mips_states;
+extern memory::LeaseTable<PrivateMipsReadiness> private_mips_states;
 bool private_mips_reset(const sched::ThreadControlBlock& thread);
 bool private_mips_initial(const sched::ThreadControlBlock& thread);
 bool private_mips_inherit(const sched::ThreadControlBlock& parent, const sched::ThreadControlBlock& child);
@@ -444,7 +626,7 @@ struct PrivateN64State
     u64 image_generation{};
 };
 
-extern std::array<PrivateN64State, memory::KernelEntryStackPool::capacity> private_n64_states;
+extern memory::LeaseTable<PrivateN64State> private_n64_states;
 PrivateN64Readiness::Identity private_n64_identity(
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread
@@ -486,9 +668,10 @@ struct PrivatePpcState
     hw::UserFrame initial_frame{};
     u64 image_generation{};
     bool initial{}, initial_relocation{};
+    bool refused{}; // The last entry ran nothing and left no capture.
 };
 
-extern std::array<PrivatePpcState, memory::KernelEntryStackPool::capacity> private_ppc_states;
+extern memory::LeaseTable<PrivatePpcState> private_ppc_states;
 
 PrivatePpcReadiness::Identity private_ppc_identity(
     const sched::ProcessControlBlock& process,
@@ -500,6 +683,9 @@ PrivatePpcReadiness* private_ppc_state(
 );
 void private_ppc_revoke_slot(u32 slot);
 void private_ppc_revoke(const sched::ThreadControlBlock& thread);
+// After an entry that the backend refused: the image and the lease stay, and
+// handlers wait for the next capture.
+void private_ppc_refuse(const sched::ThreadControlBlock& thread);
 bool private_ppc_initial(
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread,
@@ -530,7 +716,7 @@ struct QuarantinedEntryStack
     memory::KernelEntryStackHandle handle{};
 };
 
-extern std::array<QuarantinedEntryStack, memory::KernelEntryStackPool::capacity> stranded_entry_stacks;
+extern memory::LeaseTable<QuarantinedEntryStack> stranded_entry_stacks;
 // For markers emitted when a preemption interrupted user output: starts a new
 // line first, so the marker never joins a partial user line.
 void emit_line(std::string_view text);
@@ -558,9 +744,36 @@ Status retire_native_thread(
 );
 Status prepare_native_thread(sched::ThreadControlBlock& thread);
 
-// Registrations retain open descriptions and a copied request until completion.
-// Only the serialized boot-CPU runtime owns these records; no user pointers are
-// dereferenced after blocking except for the validated completion destination.
+// One readiness pass evaluates an epoll instance once, however many
+// registrations and paths lead to it. Walking every path would multiply the
+// duplicates of each level.
+struct NestedResults
+{
+    struct Entry
+    {
+        u16 description{};
+        u16 events{};
+        bool timer{};
+    };
+
+    std::array<Entry, sched::max_epoll_objects> entries{};
+    usize count{};
+
+    [[nodiscard]] const Entry* find(u16 description) const
+    {
+        for (usize i = 0; i < count; ++i)
+        {
+            if (entries[i].description == description)
+            {
+                return &entries[i];
+            }
+        }
+        return nullptr;
+    }
+};
+
+// Poll retains descriptions and copied requests. The owner rechecks every user
+// range on completion, including payloads that could not yet be queued.
 struct PollWait
 {
     u64 syscall{};
@@ -571,33 +784,67 @@ struct PollWait
     u32 console_epoch{};
     uptr output{};
     usize count{};
-    std::array<ok_pollfd, sched::max_process_fds> fds{};
-    std::array<u16, sched::max_process_fds> descriptions{};
+    sched::FileBuffer<ok_pollfd, sched::descriptor_ceiling, 8> fds{};
+    sched::FileBuffer<u16, sched::descriptor_ceiling, 8> descriptions{};
     sched::DeadlineWait timeout{};
     PollTimeoutOutput timeout_output{};
     bool big_endian{std::endian::native == std::endian::big};
     u16 read_normal{}, write_normal{};
     bool linux_events{};
     bool select_sets{};
+    net::tcp::Handle tcp_endpoint{};
+    u64 installation{};
     // epoll_wait: records to `output`, at most epoll_capacity (EpollOutput).
     bool epoll{};
-    u16 epoll_description{};
+    u16 epoll_description{sched::invalid_description};
+    u32 epoll_revision{};
     u32 epoll_capacity{};
     u8 epoll_record{}, epoll_data_offset{};
-    std::array<u64, sched::max_process_fds> epoll_data{};
-    std::array<u32, sched::max_process_fds> epoll_events{};
-    // EPOLLET: bit 32 marks a valid stamp of the last report (epoll_edge) or
-    // a target no stamp follows (epoll_stamp_now, sampled by poll_ready).
-    std::array<u64, sched::max_process_fds> epoll_edge{};
-    std::array<u64, sched::max_process_fds> epoll_stamp_now{};
+
+    struct Report
+    {
+        u64 data{}, edge{}, stamp_now{};
+        u32 events{};
+    };
+
+    sched::FileBuffer<Report, sched::descriptor_ceiling, 8> reports{};
+    TcpTransfer transfer{};
+
+    bool reserve(usize n)
+    {
+        return fds.ensure(&page_pool, n) && descriptions.ensure(&page_pool, n)
+               && (!epoll || reports.ensure(&page_pool, n));
+    }
+
+    void registration(usize i, const sched::EpollEntry& entry)
+    {
+        fds[i] = {entry.fd, static_cast<i16>(entry.events & 0x3c7u), 0};
+        descriptions[i] = entry.description;
+        reports[i] = {entry.data, entry.edge, 0, entry.events};
+    }
+
     // An epoll instance's registrations evaluated as a descriptor: depth.
     u8 nesting{};
+    // The outermost wait's.
+    NestedResults results{};
+    NestedResults* nested{};
     SelectSets sets{};
-    std::array<u64, 3> ready_sets{};
+    std::array<SelectMask, 3> ready_sets{};
+    // Earliest timerfd expiry in the last readiness pass, including nested epoll.
+    u64 timer_deadline{};
+
+    void watch_timer(u64 next)
+    {
+        if (next && (!timer_deadline || next < timer_deadline))
+        {
+            timer_deadline = next;
+        }
+    }
+
     // Set by poll_ready(): the device source of a ready console or socket.
     sched::WakeSource ready_source{sched::WakeSource::thread};
     // Set by its last arm: a watched source has no channel entry (no channel
-    // covers it, or the pool was exhausted) and a timer re-evaluates it.
+    // covers it) and a timer re-evaluates it.
     bool unwatched{};
     // Set by its last arm: a module file is watched, whose producer (module
     // code) owes no wake marks, so the exact poll audit skips this wait
@@ -605,13 +852,13 @@ struct PollWait
     bool unaudited{};
 };
 
-using PollObjectsLayout = memory::ObjectPool<PollWait, NativePagePool, 1>;
+using PollObjectsLayout = memory::ObjectPool<PollWait, NativePagePool, 1, true>;
 constexpr usize poll_object_pages =
-    (sched::max_processes + PollObjectsLayout::slots_per_page - 1) / PollObjectsLayout::slots_per_page;
-using PollObjects = memory::ObjectPool<PollWait, NativePagePool, poll_object_pages>;
+    (sched::max_thread_slots + PollObjectsLayout::slots_per_page - 1) / PollObjectsLayout::slots_per_page;
+using PollObjects = memory::ObjectPool<PollWait, NativePagePool, poll_object_pages, true>;
 extern PollObjects poll_objects;
 
-// One wait index entry (poll, pipe, PTY, child and UDP waits): identities
+// One wait index entry (poll, PTY, child and UDP waits): identities
 // only, the records live in owned pages. Since WP7a a free call arms its wait
 // without the kernel lock, so the entry is its thread's entry-stack lease
 // slot (lease_wait_slot), written only by its owner or its quiescer; other
@@ -622,6 +869,8 @@ struct PollWaitIndex
     std::atomic<u32> pid{};
     std::atomic<u32> tid{};
     memory::ObjectHandle object{};
+
+    u16 index{}; // Lease position survives assignment of the wait identity.
 
     constexpr PollWaitIndex() = default;
 
@@ -653,13 +902,18 @@ struct PollWaitIndex
 // The entry `thread` arms in (spec 3.8): its entry-stack lease's slot, or
 // nullptr while that one is in use; a thread without a lease (the hosted
 // models' threads, under the kernel lock) takes the first free entry.
-template <usize N>
-PollWaitIndex* lease_wait_slot(std::array<PollWaitIndex, N>& table, const sched::ThreadControlBlock& thread)
+template <class Table>
+PollWaitIndex* lease_wait_slot(Table& table, const sched::ThreadControlBlock& thread)
 {
-    if (thread.entry_stack.pool && thread.entry_stack.slot < N)
+    if (thread.entry_stack.pool && thread.entry_stack.slot < table.size())
     {
         auto& entry = table[thread.entry_stack.slot];
-        return entry.pid.load(std::memory_order_acquire) ? nullptr : &entry;
+        if (entry.pid.load(std::memory_order_acquire))
+        {
+            return nullptr;
+        }
+        entry.index = static_cast<u16>(thread.entry_stack.slot);
+        return &entry;
     }
     for (auto& entry : table)
     {
@@ -671,8 +925,71 @@ PollWaitIndex* lease_wait_slot(std::array<PollWaitIndex, N>& table, const sched:
     return nullptr;
 }
 
+// The entry `thread` armed (lease_wait_slot), found by its lease alone.
+template <class Table>
+auto* thread_wait_entry(Table& table, const sched::ThreadControlBlock& thread)
+{
+    const auto owned = [&](auto& entry) { return entry.pid == thread.owner && entry.tid == thread.tid; };
+    if (thread.entry_stack.pool && thread.entry_stack.slot < table.size())
+    {
+        auto& entry = table[thread.entry_stack.slot];
+        return owned(entry) ? &entry : nullptr;
+    }
+    for (auto& entry : table)
+    {
+        if (owned(entry))
+        {
+            return &entry;
+        }
+    }
+    return static_cast<decltype(&*table.begin())>(nullptr);
+}
+
+template <class Table>
+memory::ObjectHandle thread_wait_object(const Table& table, const sched::ThreadControlBlock& thread)
+{
+    const auto* entry = thread_wait_entry(table, thread);
+    return entry ? entry->object : memory::ObjectHandle{};
+}
+
+// Only the owner or its quiescer may read the published object.
+template <class Table, typename Wait>
+const sched::ThreadControlBlock* unlink_wait_index(
+    Kernel& kernel,
+    Table& table,
+    const Wait& wait,
+    memory::ObjectHandle object
+)
+{
+    if (!wait.pid)
+    {
+        return nullptr;
+    }
+    const auto* owner = kernel.scheduler().find_thread(wait.pid, wait.tid);
+    const auto clear = [&](PollWaitIndex& entry)
+    {
+        if (entry.pid.load(std::memory_order_acquire) == wait.pid && entry.tid == wait.tid && entry.object == object)
+        {
+            table.mark(entry.index, false);
+            entry = {};
+        }
+    };
+    if (owner && owner->entry_stack.pool && owner->entry_stack.slot < table.size())
+    {
+        clear(table[owner->entry_stack.slot]);
+    }
+    else
+    {
+        for (auto& entry : table)
+        {
+            clear(entry);
+        }
+    }
+    return owner;
+}
+
 // This bounded index contains identities only; the records live in owned pages.
-extern std::array<PollWaitIndex, memory::KernelEntryStackPool::capacity> poll_waits;
+extern WaitTable<PollWaitIndex> poll_waits;
 Status activate_pool(Kernel* kernel = nullptr);
 void emit(std::string_view text);
 void emit_number(u64 value);
@@ -701,6 +1018,7 @@ struct FutexWait
     // the wait; `bucket` (futex_no_bucket when unlisted) is also loaded by
     // the owner without a lock. A waker never retires the record.
     FutexWait *bucket_prev{}, *bucket_next{};
+    FutexWait* transfer_next{}; // Temporary chain under the bucket pair.
     u32 bucket{futex_no_bucket};
     u64 queue_sequence{};
     sched::WaitTicket ticket{};
@@ -711,10 +1029,10 @@ struct FutexWait
 };
 
 SyscallOrigins::FutexBinding futex_origin_binding(memory::ObjectHandle object, const FutexWait& wait);
-using FutexObjectsLayout = memory::ObjectPool<FutexWait, NativePagePool, 1>;
+using FutexObjectsLayout = memory::ObjectPool<FutexWait, NativePagePool, 1, true>;
 constexpr usize futex_object_pages =
-    (sched::max_processes + FutexObjectsLayout::slots_per_page - 1) / FutexObjectsLayout::slots_per_page;
-using FutexObjects = memory::ObjectPool<FutexWait, NativePagePool, futex_object_pages>;
+    (sched::max_thread_slots + FutexObjectsLayout::slots_per_page - 1) / FutexObjectsLayout::slots_per_page;
+using FutexObjects = memory::ObjectPool<FutexWait, NativePagePool, futex_object_pages, true>;
 extern FutexObjects futex_objects;
 
 // The futex wait index (spec 3.8): one entry per entry-stack lease slot, so
@@ -755,16 +1073,46 @@ struct FutexWaitIndex
     }
 };
 
-extern std::array<FutexWaitIndex, memory::KernelEntryStackPool::capacity> futex_waits;
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+using FutexIndexTable = memory::LeaseTable<FutexWaitIndex>;
+#else
+// Hosted futex models also create waiters without an entry-stack lease.
+using FutexIndexTable = std::array<FutexWaitIndex, sched::max_processes>;
+#endif
+extern FutexIndexTable futex_waits;
 // The 64 futex hash buckets (spec 4.5): FineLock<futex_bucket> each.
 using FutexBucketTable = FutexBuckets<FutexWait, smp::FineLock<smp::LockRank::futex_bucket>>;
 extern FutexBucketTable futex_buckets;
 [[nodiscard]] u32 futex_bucket_of(const FutexWait::Key& key);
 
+// One per thread slot. A ready wake retries the saved request, never the guest registers.
+struct LockWait
+{
+    sched::WaitTicket ticket{};
+    sched::RecordLock request{};
+    i32 fd{};
+    u16 description{sched::invalid_description};
+    u32 flock{};
+};
+
+extern ThreadTable<LockWait> lock_waits;
+void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
+usize file_request_count();
+void cancel_file_requests(Kernel& kernel, sched::ProcessId pid);
+Status wait_for_file_requests(sched::SchedulerState& scheduler, sched::ProcessControlBlock& process, bool& complete);
+void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid);
+std::optional<i64> resume_lock(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
+);
+
 // A blocking read owns the original request and open description. A
 // descriptor number is only a name in a mutable shared table, not ownership.
 struct PipeReadWait
 {
+    usize slot{};
     sched::ProcessId pid{};
     sched::ThreadId tid{};
     sched::WaitTicket ticket{};
@@ -778,17 +1126,55 @@ struct PipeReadWait
 };
 
 SyscallOrigins::PipeBinding pipe_origin_binding(memory::ObjectHandle object, const PipeReadWait& wait);
-constexpr usize pipe_read_capacity = memory::KernelEntryStackPool::capacity;
-using PipeReadObjectsLayout = memory::ObjectPool<PipeReadWait, NativePagePool, 1>;
+constexpr usize pipe_read_capacity = sched::max_thread_slots;
+using PipeReadObjectsLayout = memory::ObjectPool<PipeReadWait, NativePagePool, 1, true>;
 constexpr usize pipe_read_object_pages =
     (pipe_read_capacity + PipeReadObjectsLayout::slots_per_page - 1) / PipeReadObjectsLayout::slots_per_page;
-using PipeReadObjects = memory::ObjectPool<PipeReadWait, NativePagePool, pipe_read_object_pages>;
+using PipeReadObjects = memory::ObjectPool<PipeReadWait, NativePagePool, pipe_read_object_pages, true>;
 extern PipeReadObjects pipe_read_objects;
-extern std::array<PollWaitIndex, pipe_read_capacity> pipe_read_waits;
+
+// A waker sees only the scheduler ticket. The running owner or its
+// quiescer alone follows this handle into the mutable request.
+struct PipeContinuation
+{
+    memory::ObjectHandle object{};
+    sched::WaitTicket ticket{};
+    u16 pipe{};
+    bool writing{}, stream{};
+};
+
+struct PipeSlot
+{
+    using Lock = smp::FineLock<smp::LockRank::wait_hash>;
+    Lock lock{};
+    std::atomic<u32> pid{};
+    PipeContinuation call{};
+    u16 index{};
+};
+
+extern WaitTable<PipeSlot> pipe_slots;
+PipeContinuation pipe_continuation(const sched::ThreadControlBlock& thread);
 
 // Writes retain the copied request and original open description across waits.
-struct PipeWriteWait
+// A revoked restart permit cannot turn a partial write into a fresh call.
+struct IoOwner
 {
+    hw::AddressSpace space{};
+    memory::KernelEntryStackHandle lease{};
+    hw::UserFrame frame{};
+    Personality personality{};
+    u64 image{}, epoch{};
+
+    void capture(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
+    [[nodiscard]] bool current(
+        const sched::ProcessControlBlock& process,
+        const sched::ThreadControlBlock& thread
+    ) const;
+};
+
+struct PipeWriteWait : IoOwner
+{
+    usize slot{};
     sched::ProcessId pid{};
     sched::ThreadId tid{};
     sched::WaitTicket ticket{};
@@ -804,23 +1190,41 @@ struct PipeWriteWait
 };
 
 SyscallOrigins::PipeWriteBinding pipe_write_origin_binding(memory::ObjectHandle object, const PipeWriteWait& wait);
-constexpr usize pipe_write_capacity = memory::KernelEntryStackPool::capacity;
-using PipeWriteObjectsLayout = memory::ObjectPool<PipeWriteWait, NativePagePool, 1>;
+constexpr usize pipe_write_capacity = sched::max_thread_slots;
+using PipeWriteObjectsLayout = memory::ObjectPool<PipeWriteWait, NativePagePool, 1, true>;
 constexpr usize pipe_write_object_pages =
     (pipe_write_capacity + PipeWriteObjectsLayout::slots_per_page - 1) / PipeWriteObjectsLayout::slots_per_page;
-using PipeWriteObjects = memory::ObjectPool<PipeWriteWait, NativePagePool, pipe_write_object_pages>;
+using PipeWriteObjects = memory::ObjectPool<PipeWriteWait, NativePagePool, pipe_write_object_pages, true>;
 extern PipeWriteObjects pipe_write_objects;
-extern std::array<PollWaitIndex, pipe_write_capacity> pipe_write_waits;
+static_assert(pipe_write_capacity == pipe_read_capacity);
 
-struct PtyWait
+// The mark belongs to the job check, which can precede the link.
+inline Result<sched::WaitTicket> register_terminal_wait(
+    sched::SchedulerState& scheduler,
+    sched::ThreadWaitReason reason,
+    u64 key
+)
+{
+    auto ticket = scheduler.register_current_wait(reason, key);
+    if (ticket)
+    {
+        const auto* thread = scheduler.current_thread();
+        const auto* process = scheduler.find(ticket.value().owner);
+        if (thread && process
+            && thread->terminal_gate_mark != scheduler.wait_snapshot(*process, *thread).continue_generation)
+        {
+            static_cast<void>(scheduler.complete_wait(ticket.value(), sched::WaitCompletion::ready));
+        }
+    }
+    return ticket;
+}
+
+struct PtyWait : IoOwner
 {
     sched::ProcessId pid{};
     sched::ThreadId tid{};
     sched::WaitTicket ticket{};
     u64 request{};
-    hw::AddressSpace space{};
-    memory::KernelEntryStackHandle lease{};
-    hw::UserFrame frame{};
     uptr address{};
     usize count{}, committed{};
     i32 fd{}; // Diagnostic only after admission.
@@ -828,26 +1232,24 @@ struct PtyWait
     sched::private_pty::Handle endpoint{};
     PipeVectors vectors{};
     bool writing{};
-    Personality personality{Personality::native}; // Captured at admission; the owner must keep it.
-    u64 origin{};                                 // Linux syscall origin capture that bound this wait (0: none).
-    u64 deadline{};                               // VTIME expiry (monotonic ns), 0 when no timer runs.
-    u64 received_mark{};                          // Slave bytes received when the interbyte timer was last armed.
-    u8 timer{};                                   // Armed VTIME length in deciseconds.
-    bool interbyte{};                             // The timer restarts on new input (VMIN > 0).
-    sched::private_pty::ReadTimer vtime{};        // VTIME captured when the read first waited.
+    u64 origin{};                          // Linux syscall origin capture that bound this wait (0: none).
+    u64 deadline{};                        // VTIME expiry (monotonic ns), 0 when no timer runs.
+    u64 received_mark{};                   // Slave bytes received when the interbyte timer was last armed.
+    u8 timer{};                            // Armed VTIME length in deciseconds.
+    sched::private_pty::ReadTimer vtime{}; // VTIME captured when the read first waited.
 };
 
 // A blocked PTY write would move a byte now or fail at once (signal readiness).
 bool pty_write_ready(Kernel& kernel, const PtyWait& wait);
 SyscallOrigins::PtyReadBinding pty_read_origin_binding(memory::ObjectHandle object, const PtyWait& wait);
 SyscallOrigins::PtyWriteBinding pty_write_origin_binding(memory::ObjectHandle object, const PtyWait& wait);
-constexpr usize pty_wait_capacity = memory::KernelEntryStackPool::capacity;
-using PtyWaitObjectsLayout = memory::ObjectPool<PtyWait, NativePagePool, 1>;
+constexpr usize pty_wait_capacity = sched::max_thread_slots;
+using PtyWaitObjectsLayout = memory::ObjectPool<PtyWait, NativePagePool, 1, true>;
 constexpr usize pty_wait_object_pages =
     (pty_wait_capacity + PtyWaitObjectsLayout::slots_per_page - 1) / PtyWaitObjectsLayout::slots_per_page;
-using PtyWaitObjects = memory::ObjectPool<PtyWait, NativePagePool, pty_wait_object_pages>;
+using PtyWaitObjects = memory::ObjectPool<PtyWait, NativePagePool, pty_wait_object_pages, true>;
 extern PtyWaitObjects pty_wait_objects;
-extern std::array<PollWaitIndex, pty_wait_capacity> pty_waits;
+extern WaitTable<PollWaitIndex> pty_waits;
 
 struct ChildWait
 {
@@ -859,13 +1261,13 @@ struct ChildWait
 };
 
 SyscallOrigins::ChildBinding child_origin_binding(memory::ObjectHandle object, const ChildWait& wait);
-constexpr usize child_wait_capacity = memory::KernelEntryStackPool::capacity;
-using ChildWaitObjectsLayout = memory::ObjectPool<ChildWait, NativePagePool, 1>;
+constexpr usize child_wait_capacity = sched::max_thread_slots;
+using ChildWaitObjectsLayout = memory::ObjectPool<ChildWait, NativePagePool, 1, true>;
 constexpr usize child_wait_object_pages =
     (child_wait_capacity + ChildWaitObjectsLayout::slots_per_page - 1) / ChildWaitObjectsLayout::slots_per_page;
-using ChildWaitObjects = memory::ObjectPool<ChildWait, NativePagePool, child_wait_object_pages>;
+using ChildWaitObjects = memory::ObjectPool<ChildWait, NativePagePool, child_wait_object_pages, true>;
 extern ChildWaitObjects child_wait_objects;
-extern std::array<PollWaitIndex, child_wait_capacity> child_waits;
+extern WaitTable<PollWaitIndex> child_waits;
 enum class NativeUdpOwnerPhase : u8
 {
     staged,
@@ -902,13 +1304,14 @@ struct NativeUdpReceiveWait
     }
 };
 
-constexpr usize native_udp_receive_capacity = memory::KernelEntryStackPool::capacity;
-using NativeUdpReceiveLayout = memory::ObjectPool<NativeUdpReceiveWait, NativePagePool, 1>;
+constexpr usize native_udp_receive_capacity = sched::max_thread_slots;
+using NativeUdpReceiveLayout = memory::ObjectPool<NativeUdpReceiveWait, NativePagePool, 1, true>;
 constexpr usize native_udp_receive_pages =
     (native_udp_receive_capacity + NativeUdpReceiveLayout::slots_per_page - 1) / NativeUdpReceiveLayout::slots_per_page;
-using NativeUdpReceiveObjects = memory::ObjectPool<NativeUdpReceiveWait, NativePagePool, native_udp_receive_pages>;
+using NativeUdpReceiveObjects =
+    memory::ObjectPool<NativeUdpReceiveWait, NativePagePool, native_udp_receive_pages, true>;
 extern NativeUdpReceiveObjects native_udp_receive_objects;
-extern std::array<PollWaitIndex, native_udp_receive_capacity> native_udp_receive_waits;
+extern WaitTable<PollWaitIndex> native_udp_receive_waits;
 using LinuxUdpReceiveWait = LinuxUdpReceiveOwner<lu::configured_native_profile()>;
 using LinuxUdpReceiveStore = LinuxUdpReceiveOwnerStore<lu::configured_native_profile(), NativePagePool>;
 constexpr usize linux_udp_receive_pages = LinuxUdpReceiveStore::pages;
@@ -934,7 +1337,22 @@ Status cancel_futex(Kernel& kernel, sched::ProcessId pid);
 Status prepare_cancel_futex(sched::ProcessId pid);
 
 [[maybe_unused]] memory::ObjectHandle poll_object(sched::ProcessId pid, sched::ThreadId tid);
-u64 poll_syscall_number(const hw::UserFrame& frame, bool select_sets);
+u64 poll_syscall_number(const hw::UserFrame& frame, const PollWait& wait);
+Status begin_tcp_wait(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    i32 fd,
+    const TcpOriginalDescription& original,
+    net::tcp::Handle endpoint,
+    u64 timeout,
+    const TcpTransfer* transfer = nullptr
+);
+bool publish_tcp_restart(
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    const SyscallOrigins::TcpBinding& binding
+);
 void cancel_poll(Kernel& kernel, memory::ObjectHandle object, std::string_view reason = "cancelled", i64 result = -4);
 
 void cancel_poll(Kernel& kernel, sched::ProcessId pid);
@@ -952,11 +1370,14 @@ extern "C" int ok_platform_console_poll() __attribute__((weak));
 void emit(std::string_view text);
 void emit_number(u64 value);
 [[maybe_unused]] void emit_hex(u64 value);
-void emit_entry_stack_stats();
+bool emit_entry_stack_stats();
 void emit_pool_stats();
+void report_open_refusals();
+void report_exit();
 Status activate_pool(Kernel* kernel);
 #ifdef OK_ENABLE_TEST_POINTS
 Status check_runtime_objects();
+Status check_mapped_dirty_queue();
 // Driver-backed user mappings through the files fixture module (module_files.cpp).
 Status check_module_user_mappings(Kernel& kernel);
 // Debug kernels: signals ending a module call's waits (module-files.md).
@@ -1002,6 +1423,35 @@ enum class ModuleFaultResult : u8
 // no lock held and installs it under mm, asking again after a zap or unmap
 // that raced it. `translations` is the mm translation sequence the entry saw.
 ModuleFaultResult resolve_module_fault(sched::ProcessResources& resources, uptr address, u32 translations);
+ModuleFaultResult resolve_shm_fault(sched::ProcessResources& resources, uptr address);
+// Whether the process may execute the page of `address`. A page that a shrink
+// revoked keeps the access its mapping asked for.
+bool executable_address(sched::ProcessResources& resources, uptr address);
+
+struct UserRange
+{
+    uptr address;
+    usize size;
+};
+
+// Takes the process's mm in `hold` with every revoked page that an access to
+// the ranges meets restored, so that the access fails only for good. A shrink
+// may revoke a page between the restore and the hold: that is found under mm,
+// which is dropped and the restore repeated, a bounded number of times. Under
+// an mm this CPU holds already nothing is restored. Returns how many pages
+// came back.
+usize hold_restored(
+    std::optional<sched::AddressSpaceGate::Hold>& hold,
+    sched::ProcessResources& resources,
+    std::initializer_list<UserRange> ranges
+);
+
+inline ModuleFaultResult resolve_file_fault(sched::ProcessResources& resources, uptr address, u32 translations)
+{
+    const auto module = resolve_module_fault(resources, address, translations);
+    return module == ModuleFaultResult::none ? resolve_shm_fault(resources, address) : module;
+}
+
 // A kernel copy's recovery: maps every untranslated page of module file
 // mappings in [address, address + size). Returns how many it mapped.
 usize populate_module_pages(sched::ProcessResources& resources, uptr address, usize size);
@@ -1021,11 +1471,30 @@ Result<uptr> native_mmap_module(
     u8 flags,
     bool read_only = false,
     u32 uid = 0,
-    bool greeter = false
+    bool service_picture = false
 );
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.
 void release_address_space(sched::ProcessResources& resources);
+void drain_mapped_files();
+// After userland retired: writes what is left once more, then reports and
+// drops pages refused for lack of space or unsupported writes.
+Status shutdown_mapped_files(bool& data_lost);
+
+// Retirement only queues file work under mm. The outer call drains it.
+struct MappedRetirement
+{
+    sched::ProcessResources& owner;
+
+    ~MappedRetirement()
+    {
+        if (!owner.mm.owned_by_current_cpu())
+        {
+            drain_mapped_files();
+        }
+    }
+};
+
 const memory::PhysicalFrame* owned_frame(const Pages& pages, const hw::PageMapping& page);
 // The memory areas of a whole directory, ascending, neighbours of equal access
 // joined. Every change of a live space keeps its areas in this form.
@@ -1036,7 +1505,7 @@ Status retry_quarantined_retirement();
 void release(hw::AddressSpace& space, Pages& pages);
 // Teardown of an exiting process's memory: release() plus its seat0 retirement.
 void release_process_memory(sched::ProcessControlBlock& process);
-Status allocate(Pages& pages, uptr address, u8 flags, bool shared = false);
+Status allocate(Pages& pages, uptr address, u8 flags, bool shared = false, std::span<std::byte>* unpublished = nullptr);
 // Native VM retains allocation handles in the canonical registry. Backends only
 // receive accessible mappings; PROT_NONE retains backing without a user PTE.
 Result<hw::AddressSpace> create_page_space(const Pages& pages);
@@ -1054,8 +1523,11 @@ Result<uptr> native_mmap(
     uptr offset,
     fs::Node* source = nullptr,
     usize file_size = 0,
-    SharedFileHandle shared_file = {}
+    SharedFileHandle shared_file = {},
+    bool writable = true
 );
+
+Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size);
 
 Status native_mprotect(sched::ProcessResources& resources, uptr address, usize length, uptr protection);
 
@@ -1073,6 +1545,12 @@ Result<uptr> native_brk(sched::ProcessResources& resources, uptr address);
 
 Status store(Pages& pages, uptr address, const void* data, usize count);
 Status string_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& result);
+
+inline Status pathname_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& path)
+{
+    return uaccess::copy_pathname(space, address, path);
+}
+
 i64 error(Status status);
 Status encode_result(const sched::ProcessControlBlock& process, hw::UserFrame& frame, i64 result);
 Status set_result(const sched::ProcessControlBlock& process, hw::UserFrame& frame, i64 result);
@@ -1091,8 +1569,9 @@ void cancel_pipe_read(
     std::string_view outcome = "cancelled",
     i64 result = -125
 );
-void cancel_pipe_read(Kernel& kernel, sched::ProcessId pid);
+void cancel_pipe_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 void prune_pipe_reads(Kernel& kernel);
+void prune_pipe_waits(Kernel& kernel);
 i64 resume_pipe_read(Kernel& kernel, sched::ProcessControlBlock& process, memory::ObjectHandle object, bool& complete);
 i64 begin_pipe_read(
     Kernel& kernel,
@@ -1107,9 +1586,8 @@ i64 begin_pipe_read(
 );
 
 // Signal policy uses the ordinary serialized native signal service.
-void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadId tid);
 // The SIGPIPE a free call owes its own thread (queue_pipe_sigpipe), per CPU;
-// the step takes it once the call returned and queues it under the lock.
+// the step takes it once the call returned and queues it under the signal gate.
 inline constinit std::array<std::atomic<u32>, smp::max_cpus> free_sigpipes{};
 
 inline void owe_free_sigpipe(sched::ThreadId tid)
@@ -1133,7 +1611,7 @@ void cancel_pipe_write(
     std::string_view outcome = "cancelled",
     i64 result = -125
 );
-void cancel_pipe_write(Kernel& kernel, sched::ProcessId pid);
+usize pipe_write_needed(Kernel& kernel, const PipeWriteWait& wait);
 void prune_pipe_writes(Kernel& kernel);
 i64 pipe_write_terminal_result(const PipeWriteWait& wait, i64 failure);
 i64 resume_pipe_write(Kernel& kernel, sched::ProcessControlBlock& process, memory::ObjectHandle object, bool& complete);
@@ -1219,9 +1697,10 @@ bool display_read(
 );
 // The service pass (housekeeping, under the kernel lock): drains seat0's
 // input devices, acts on the rescue chord and wakes the readers and polls of
-// readable nodes on their device_read channel. True while a lease is held or retiring:
-// display_service_due() then counts as work with a deadline (the idle tick).
-bool display_service(Kernel& kernel, u64 now);
+// readable nodes on their device_read channel. Returns the sample for heap
+// expiry. While a lease is held or retiring, display_service_due() keeps the pass going.
+Result<u64> display_service(Kernel& kernel);
+void display_poll_timeout(Kernel& kernel, u64 now);
 [[nodiscard]] bool display_service_due();
 // The device_read channel a poll of a display or input node watches; 0 for
 // any other node.
@@ -1232,7 +1711,7 @@ bool display_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, 
 // desktop.cpp: eventfd, timerfd, signalfd and epoll descriptors
 // (docs/modules/desktop-abi.md). desktop_poll_events answers all but epoll
 // instances, whose readiness wait.cpp evaluates from their registrations.
-bool desktop_poll_events(Kernel& kernel, const PollWait& wait, u16 description, u16& events);
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& events);
 bool desktop_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -1269,8 +1748,8 @@ bool display_mmap(
 // An exiting process's seat lease ends and its dumb buffers are destroyed.
 Status retire_display_owner(sched::ProcessId pid);
 // module_files.cpp: descriptors naming a native module's file
-// (docs/modules/module-files.md). Each returns false when the descriptor
-// names no module file; the module runs with no kernel lock held. A call
+// (docs/modules/module-files.md). Transfers borrow the caller's pinned
+// description. ioctl and mmap return false for a non-module file. A call
 // whose module returned -ERESTARTSYS parks for its restart or EINTR
 // (`complete` false; module-files.md "Signals").
 bool module_file_ioctl(
@@ -1281,24 +1760,24 @@ bool module_file_ioctl(
     i64& result
 );
 // read/write, or pread64/pwrite64 (`positioned`: the offset is arguments[3]).
-bool module_file_io(
+i64 module_file_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     const std::array<uptr, 6>& arguments,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     bool positioned = false
 );
 // readv/writev (and the single-vector calls above): one module call per segment.
-bool module_file_vector_io(
+i64 module_file_vector_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
-    uptr fd,
+    i32 fd,
     std::span<const PipeVector> vectors,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     std::optional<u64> offset
 );
 bool module_file_mmap(
@@ -1310,7 +1789,7 @@ bool module_file_mmap(
 // The device_read channel a poll of a module file watches; 0 for another description.
 [[nodiscard]] u64 module_file_wait_key(const sched::OpenFileDescription& description);
 // The module's ready mask for a description; false when it names no module file.
-bool module_file_poll_events(Kernel& kernel, u16 description, u16& events);
+bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description, u16& events);
 // Native terminal ioctls (struct ok_termios); Linux uses TtyIoctlCodec in linux_bootstrap.hpp.
 i64 tty_terminal_control(
     Kernel& kernel,
@@ -1404,16 +1883,21 @@ struct UdpWaitCounters
     u64 queued{}, evaluated{}, unqueued{};
 };
 
-UdpWaitCounters udp_wait_statistics();
-// The kernel's TCP wait counters, bound when the runtime starts.
-extern const net::TcpWaitStats* tcp_wait_stats;
-// The kernel's datagram transmit backlog (OK_NET_TX), bound when the runtime starts.
-extern const net::TransmitBacklog<>* transmit_backlog_stats;
-void report_network_waits();
+struct NetworkReport
+{
+    net::TcpWaitStats tcp{};
+    UdpWaitCounters udp{};
+    Kernel::TransmitStats tx{};
+    bool waits_changed{}, tx_changed{};
+};
 
-// A UDP socket's poll channel (udp_receive, its slot): the receive-change
-// pass wakes it for each socket whose readiness moved, and every socket when
-// the executor's did (transmit credit, link failure).
+extern Kernel* network_kernel;
+NetworkReport network_report();
+void report_network_waits(bool failures_only = false);
+
+// Output watches also link this channel for shared device credit.
+inline constexpr u64 udp_credit_channel = ~u64{0};
+
 [[nodiscard]] constexpr u64 udp_poll_channel(u32 endpoint)
 {
     return endpoint & 0xffu;
@@ -1432,7 +1916,7 @@ std::optional<i64> resume_owned_wait(
 // WAIT or a sleep. free_owned_wait: the running thread's finished wait is
 // one of them (only its own records are read); resume_free_wait settles it
 // as resume_owned_wait does, without the kernel lock.
-bool free_owned_wait(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
+bool free_owned_wait(const sched::ThreadControlBlock& thread);
 std::optional<i64> resume_free_wait(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
@@ -1453,10 +1937,8 @@ std::optional<i64> resume_futex(
 // The poll audit's probed waiter (spec 4.10): readiness no wake reported
 // completes its wait and counts poll_audit_ready.
 void audit_probed_poll(Kernel& kernel, sched::ThreadRef chosen);
-// Under the network service gate: whether the UDP executor's readiness moved
-// (transmit credit, link failure) since notify_udp_receives last woke every
-// socket's channel, a wake every UDP poll is still owed (spec 4.10).
-[[nodiscard]] bool udp_executor_wake_owed(Kernel& kernel);
+// The poll audit checks credit only for output watches.
+[[nodiscard]] bool udp_executor_wake_owed(Kernel& kernel, bool credit = false);
 // Installs the lock-violation recorder and arms require_bkl; once,
 // just before secondary CPUs are admitted (src/user/runtime/interrupts.cpp).
 void arm_kernel_checks();
@@ -1486,7 +1968,7 @@ class SignalHold final
 {
 public:
     SignalHold() noexcept
-        : entered_(!signal_gate.owned_by_current_cpu() && signal_gate.enter().ok())
+        : entered_(signal_gate.enter_scope())
     {
     }
 
@@ -1561,9 +2043,20 @@ struct PrivateSignalActions
     ChildExitLineage lineage{};
 };
 
-extern std::array<PrivateSignalActions, sched::max_processes> private_signal_actions;
-extern std::array<PrivateSignalQueue, memory::KernelEntryStackPool::capacity> private_signal_queues;
-extern std::array<sched::SignalAltstack, memory::KernelEntryStackPool::capacity> private_signal_altstacks;
+struct OwedKernelSignals
+{
+    sched::ProcessId pid{};
+    u64 epoch{};
+    u32 bits{};
+};
+
+extern ProcessTable<OwedKernelSignals> jobctl_owed;
+extern sched::TaskBits<sched::max_processes> settle_slots;
+void bind_timer_fields(sched::SchedulerState::ProcessRows& rows);
+void construct_timer_fields(uptr address);
+extern ProcessTable<PrivateSignalActions> private_signal_actions;
+extern memory::LeaseTable<PrivateSignalQueue> private_signal_queues;
+extern memory::LeaseTable<sched::SignalAltstack> private_signal_altstacks;
 
 using PrivateChildExit = ChildExitLifecycle<private_signal_profile>;
 PrivateSignalActions* private_signal_find(sched::ProcessId pid);
@@ -1574,22 +2067,59 @@ PrivateSignalQueue* private_signal_queue(const sched::ThreadControlBlock& thread
 void private_signal_thread_retire(sched::ProcessId pid, sched::ThreadId tid, memory::KernelEntryStackHandle lease);
 sched::SignalAltstack* private_signal_altstack(const sched::ThreadControlBlock& thread);
 Status private_signal_fork(Kernel& kernel, sched::ProcessId parent, sched::ThreadId caller, sched::ProcessId child);
-void private_signal_exec(
+void private_signal_exec_pending(sched::ProcessControlBlock&, PrivateSignalQueue*, sched::SignalAltstack);
+void private_signal_exec_commit(Kernel&, sched::ProcessControlBlock&);
+
+inline void private_signal_exec(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     PrivateSignalQueue* previous,
     sched::SignalAltstack old_stack
+)
+{
+    private_signal_exec_pending(process, previous, old_stack);
+    if (runtime_failure)
+    {
+        private_signal_exec_commit(kernel, process);
+    }
+}
+
+bool private_signal_deliver(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool defer_exit = false
 );
-bool private_signal_deliver(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
 bool private_sleep_signal_ready(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 bool private_sleep_signal_complete(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread
+);
+
+bool private_pipe_wait_admitted(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    bool writing
+);
+enum class PipeSignalResume : u8
+{
+    proceed,
+    stay,
+    locked
+};
+PipeSignalResume private_resume_pipe_signal(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool writing,
+    bool probed
 );
 
 bool private_pipe_signal_ready(
@@ -1697,9 +2227,66 @@ bool private_timer_call(
 );
 // Every process's timers (models, and any pass that must see all of them).
 bool private_timer_service(Kernel& kernel, u64 now);
+bool private_timer_review_pending();
+void private_timer_preview(sched::ProcessId pid, sched::PendingSignalInfo& info);
+void private_timer_dequeued(sched::ProcessId pid, const sched::PendingSignalInfo& info, bool shared);
+
+// Keep the original ticket for validation even when the reported overrun changed.
+template <typename Queue>
+bool consume_signal(
+    sched::ProcessId pid,
+    Queue& queue,
+    const typename Queue::Delivery& ticket,
+    bool shared,
+    const sched::PendingSignalInfo* prepared = nullptr
+)
+{
+    auto info = prepared ? *prepared : ticket.info;
+    if (!prepared)
+    {
+        private_timer_preview(pid, info);
+    }
+    if (!queue.consume(ticket))
+    {
+        return false;
+    }
+    private_timer_dequeued(pid, info, shared);
+    return true;
+}
+
+// Cancelling the POSIX timer leaves only a coalesced ITIMER_REAL to settle.
+template <typename Queue>
+void cancel_timer_records(sched::ProcessId pid, Queue& queue, bool shared, u32 signal = 0, i32 timer = -1)
+{
+    typename Queue::Delivery ticket;
+    while (queue.peek_timer(ticket, signal, timer))
+    {
+        const sched::PendingSignalInfo occurrence{ticket.info.signal};
+        if (!consume_signal(pid, queue, ticket, shared, &occurrence))
+        {
+            fail_runtime(Status::fault("timer cancellation lost its queue ticket"));
+            return;
+        }
+    }
+}
+
+enum class SignalDiscard : u8
+{
+    ignored,
+    job_control
+};
+void discard_signals(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    PrivateProcessQueue& shared,
+    u32 signal,
+    SignalDiscard reason
+);
+
 // The timers of the process slots whose deadline key expired (spec 4.6);
 // each one's key is set to its next expiry again.
 void private_timer_service_due(Kernel& kernel, u64 now, std::span<const u16> slots);
+Status private_timer_service_wait(Kernel& kernel, const sched::ProcessControlBlock& owner, bool timed, u64& now);
 void private_timer_exec(sched::ProcessId pid);
 void private_timer_discard(Kernel& kernel, sched::ProcessId pid, u32 signal);
 // A CONT or stop discarded `signal`: an expiry still owed to its timer goes
@@ -1725,14 +2312,40 @@ bool private_child_reap(Kernel& kernel);
 // threads parked in waits can take, then ends each job-control park of a
 // running Linux process whose interrupting signal is gone.
 bool private_jobctl_discard_stop(Kernel& kernel, const sched::ProcessControlBlock& process, u32 signal);
+
+// One group send under the signal gate and the task table: no member's
+// parent, group or session changes, so its stops ask once whether the group
+// is orphaned.
+class GroupStopScope final : private NonCopyable
+{
+public:
+    GroupStopScope();
+    ~GroupStopScope();
+
+    bool orphaned(Kernel& kernel, sched::ProcessId group);
+
+private:
+    GroupStopScope* outer_;
+    sched::ProcessId group_{};
+    bool orphaned_{};
+};
+
 void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u32 signal);
+bool private_jobctl_stop_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread);
 void private_jobctl_settle(Kernel& kernel);
+void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 void private_terminal_park_settle(Kernel& kernel);
 i64 private_signal_wait_enqueue(
     Kernel& kernel,
     sched::ProcessControlBlock& recipient,
     sched::ThreadControlBlock& target,
     sched::PendingSignalInfo info
+);
+bool private_signal_admit_blocked(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& recipient,
+    const sched::ThreadControlBlock& target,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 bool private_signal_admit_blocked(
     Kernel& kernel,
@@ -1754,16 +2367,15 @@ bool private_signal_maybe_pending(
 std::optional<bool> private_free_wait_admitted(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
-// Whether a signal can interrupt a waiting thread's wait (spec 4.7): the
-// interruptible class its owner recorded at park (the predicate decides an
-// armed wait not parked yet; a parked wait without a class counts
-// admit_shadow_mismatch, WP7b). False for a thread not waiting.
+// Generators use the same observation for placement and admission.
 bool private_wait_interruptible(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
-    const sched::ThreadControlBlock& thread
+    const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 // Generation's probe (spec 4.7): after a signal was queued for `process`,
 // every waiting thread whose wait it may interrupt is probed; a parked one
@@ -1776,6 +2388,7 @@ bool private_wait_signal_ready(
     Kernel& kernel,
     const sched::ProcessControlBlock& process,
     const sched::ThreadControlBlock& thread,
+    const sched::SchedulerState::WaitSnapshot& wait,
     u64 now
 );
 // The first pending signal `thread` would take that interrupts a wait (not
@@ -1832,12 +2445,24 @@ struct JobSignalRequest
     bool directed{};         // Only `named` may take the signal (tkill, tgkill, SIGEV_THREAD_ID).
     bool kernel{};           // A caught signal no thread can take now is retried, not refused.
     bool replay{};           // Owed retry: the CONT/stop side effects already ran.
+    PrivateChildExit::JobLinks* links{};
+    bool broadcast{}; // An accepted job signal can wait in the shared queue.
 };
 
 JobSignalOutcome private_generate_signal(
     Kernel& kernel,
     sched::ProcessControlBlock& recipient,
     const JobSignalRequest& request
+);
+
+// Permission comes from kill's credential check or the job controller.
+JobSignalOutcome generate_native_process_signal(
+    Kernel& kernel,
+    sched::ProcessControlBlock& recipient,
+    u32 signal,
+    u32 sender_pid,
+    u32 sender_uid,
+    bool broadcast = false
 );
 
 // kill/tkill/tgkill errno of an outcome.
@@ -1861,17 +2486,26 @@ JobSignalOutcome private_generate_signal(
     }
 }
 
+// Decide pending fatal defaults before fork publication or the next file slice.
+void private_condemn_pending(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread
+);
+bool private_fork_stop(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
+);
 // tkill/tgkill admission of a blocked target: job-control signals and stopped
 // targets reach the generation core without interrupting the wait.
-// Before fork publication: a pending fatal default `thread` can take becomes
-// the group's pending exit (spec 4.12; Linux copy_process with a signal
-// pending).
-void private_fork_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread);
 bool private_jobctl_admit_blocked(
     Kernel& kernel,
     const sched::ProcessControlBlock& recipient,
     const sched::ThreadControlBlock& target,
-    i32 signal
+    i32 signal,
+    const sched::SchedulerState::WaitSnapshot& wait
 );
 // Kernel-originated signals (Linux SEND_SIG_PRIV): SI_KERNEL, no permission
 // check, `signal` in native numbering and translated per recipient. A caught
@@ -1886,11 +2520,16 @@ enum class KernelSignalSend : u8
     departed,
     owed
 };
-KernelSignalSend send_kernel_process_signal(Kernel& kernel, sched::ProcessId pid, u32 signal);
+KernelSignalSend send_kernel_process_signal(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    u32 signal,
+    PrivateChildExit::JobLinks* links = nullptr
+);
 
 struct KernelGroupSignal
 {
-    u8 matched{}, sent{}, ignored{}, departed{}, owed{};
+    u32 matched{}, sent{}, ignored{}, departed{}, owed{};
 };
 
 KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId group, u32 signal);
@@ -1946,7 +2585,6 @@ Status private_exit_commit(
     const PrivateChildExit::Adoption& adoption
 );
 #endif
-void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadId tid);
 // Completes one queued futex wait as a WAKE would (the peer fixture's
 // control completion); its owner produces the result when it resumes.
 bool wake_futex_object(Kernel& kernel, memory::ObjectHandle object);
@@ -1983,7 +2621,7 @@ FutexInterrupt interrupt_futex_wait(Kernel& kernel, FutexWait& wait, Publish&& p
     auto outcome = FutexInterrupt::completed;
     if (wait.timeout.armed())
     {
-        if (kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::interrupted))
+        if (kernel.scheduler().signal_wait(wait.ticket) == sched::SchedulerState::WaitClaim::won)
         {
             outcome = std::forward<Publish>(publish)() ? FutexInterrupt::interrupted : FutexInterrupt::failed;
         }
@@ -1991,7 +2629,7 @@ FutexInterrupt interrupt_futex_wait(Kernel& kernel, FutexWait& wait, Publish&& p
     else if (kernel.scheduler().wait_pending(wait.ticket))
     {
         outcome = std::forward<Publish>(publish)()
-                          && kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::interrupted)
+                          && kernel.scheduler().signal_wait(wait.ticket) != sched::SchedulerState::WaitClaim::stale
                       ? FutexInterrupt::interrupted
                       : FutexInterrupt::failed;
     }
@@ -2023,24 +2661,20 @@ Status dispatch_linux_udp(Kernel& kernel, sched::ProcessControlBlock& process, s
 
 class TcpImmediateRuntime final
 {
+    using Timeout = TcpTimeout<lu::configured_native_profile()>;
     using Access = TcpImmediateAccess<lu::configured_native_profile()>;
     using Call = lu::TcpCall;
     using Constants = lu::UdpConstants<lu::configured_native_profile()>;
     using AcceptCall = lu::TcpAcceptCall<lu::configured_native_profile()>;
     static constexpr usize profile = static_cast<usize>(lu::configured_native_profile());
 
-    struct Request
-    {
-        Call operation{};
-        bool linux{};
-        std::array<u64, 6> arguments{};
-    };
+    using Request = TcpRequest;
 
 public:
     Status dispatch(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
     {
         // One instance for every CPU: the network service gate serializes it.
-        const net::ServiceScope net_service;
+        const net::ServiceScope net_service{net::ServiceScope::Access::update};
         if (busy_)
         {
             return Status::busy("TCP immediate runtime is not reentrant");
@@ -2086,7 +2720,8 @@ public:
             }
             return AcceptCall::route(snapshot);
         }();
-        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), runtime_failure.net_sink()};
+        NetworkFailure failure;
+        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), failure.status};
         const auto operation = [&]() -> Status
         {
             if (!access.live())
@@ -2129,8 +2764,7 @@ public:
                     return publish(kernel, access, {0, number});
                 }
                 const Request request{captured.value().operation, captured.value().linux, captured.value().arguments};
-                auto result = execute(kernel, pid, access, original, request);
-                return result ? publish(kernel, access, result.value()) : result.status();
+                return start_transfer(kernel, process, thread, access, original, request);
             }
             i32 original_fd{};
             if (access.operation() != Call::socket)
@@ -2162,7 +2796,7 @@ public:
                     if (selected.value() == TcpDescriptionKind::not_socket
                         && (access.operation() == Call::getsockopt || access.operation() == Call::setsockopt))
                     {
-                        if (const u32 udp = udp_socket(kernel, *current, original_fd))
+                        if (const u32 udp = original.udp_socket())
                         {
                             auto request = decode(saved_frame, access);
                             if (!request)
@@ -2200,29 +2834,40 @@ public:
             {
                 return publish(kernel, access, {0, mapped_error(access, request.status())});
             }
-            auto result = execute(kernel, pid, access, original, request.value());
-            const bool raises =
-                request.value().operation == Call::write
-                || (request.value().operation == Call::sendto
-                    && !(
-                        static_cast<u32>(request.value().arguments[3]) & *Constants::message(lu::UdpMessage::nosignal)
-                    ));
-            if (result && raises && request.value().linux && result.value().error == lu::tcp_errno_epipe[profile])
+            // A legacy argument array can change after the descriptor was pinned.
+            if (route.socketcall && access.operation() != Call::socket)
             {
-                if (!access.live())
+                request.value().arguments[0] = static_cast<u32>(original_fd);
+            }
+            if (tcp_can_wait(request.value().operation) && request.value().operation != Call::connect)
+            {
+                return start_transfer(kernel, process, thread, access, original, request.value());
+            }
+            auto result = execute(kernel, pid, access, original, request.value());
+            if (result && request.value().operation == Call::connect
+                && !(original.flags() & net::TcpStreamOperations::nonblock)
+                && result.value().error == tcp_error(request.value(), lu::tcp_errno_einprogress, 115))
+            {
+                auto stream = kernel.native_tcp().snapshot(original.handle());
+                if (!stream || !stream.value().endpoint || !access.live())
                 {
-                    return Status::denied("TCP SIGPIPE lost captured image/descriptor");
+                    return Status::denied("TCP connect lost its stream");
                 }
-                auto* current = kernel.scheduler().find(pid);
-                if (!current)
+                if (stream.value().options.send_timeout_us == Timeout::immediate)
                 {
-                    return Status::denied("TCP SIGPIPE captured process disappeared");
+                    return publish(kernel, access, result.value());
                 }
-                queue_pipe_sigpipe(kernel, *current, access.tid());
-                if (!runtime_failure)
-                {
-                    return runtime_failure;
-                }
+                syscall_origins.defer_tcp(thread);
+                access.reset();
+                return begin_tcp_wait(
+                    kernel,
+                    process,
+                    thread,
+                    original_fd,
+                    original,
+                    *stream.value().endpoint,
+                    stream.value().options.send_timeout_us
+                );
             }
             return result ? publish(kernel, access, result.value()) : result.status();
         }();
@@ -2465,6 +3110,10 @@ private:
     // The source address the interface selects for a peer.
     static Result<net::IpAddress> connect_source(Kernel& kernel, const net::IpAddress& peer)
     {
+        if (peer.loopback())
+        {
+            return net::IpAddress{127, 0, 0, 1};
+        }
         if (peer.v4())
         {
             auto source = kernel.network_interface().source(peer.ipv4());
@@ -2482,19 +3131,37 @@ private:
         return net::IpAddress{source.value()};
     }
 
+    // Once an endpoint owns the port, release_autobind leaves it in place.
+    struct PendingBind
+    {
+        net::NativeTcpStreamService& service;
+        net::TcpStreamHandle handle;
+
+        ~PendingBind()
+        {
+            service.release_autobind(handle);
+        }
+    };
+
     // Binds the next free port of the ephemeral range 49152-65535.
     static Result<net::tcp::Endpoint> autobind(
         net::NativeTcpStreamService& service,
         net::TcpStreamHandle handle,
-        net::IpAddress address
+        net::IpAddress address,
+        bool automatic = true,
+        u16 avoid = 0
     )
     {
         for (u32 attempt = 0; attempt < 16384; ++attempt)
         {
             const u16 port = next_ephemeral_;
             next_ephemeral_ = port == 65535 ? u16{49152} : static_cast<u16>(port + 1);
+            if (port == avoid)
+            {
+                continue;
+            }
             const net::tcp::Endpoint local{address, port};
-            const auto status = service.bind(handle, local, true);
+            const auto status = service.bind(handle, local, automatic, true);
             if (status)
             {
                 return local;
@@ -2509,6 +3176,51 @@ private:
 
     static inline constinit u16 next_ephemeral_ = 49152;
 
+public:
+    static i64 complete_connect(Kernel& kernel, const PollWait& wait, bool ready, bool linux)
+    {
+        const net::ServiceScope net;
+        auto& service = kernel.native_tcp();
+        const auto* description = kernel.scheduler().open_description(wait.descriptions[0]);
+        if (!description)
+        {
+            return -9;
+        }
+        const auto handle = description->native_tcp_handle;
+        auto stream = service.snapshot(handle);
+        const Request request{Call::connect, linux};
+        if (!stream || stream.value().endpoint != wait.tcp_endpoint)
+        {
+            return -static_cast<i64>(tcp_error(request, lu::tcp_errno_econnaborted, 103));
+        }
+        if (!ready)
+        {
+            return -static_cast<i64>(tcp_error(request, lu::tcp_errno_einprogress, 115));
+        }
+        auto protocol = service.endpoints().state(wait.tcp_endpoint);
+        if (!protocol || protocol.value().terminal)
+        {
+            return -5;
+        }
+        const auto state = protocol.value().transport.state;
+        if (state != net::tcp::State::closed && state != net::tcp::State::time_wait)
+        {
+            if (stream.value().state == net::TcpSocketState::connecting && !service.mark_connected(handle))
+            {
+                return -5;
+            }
+            return 0;
+        }
+        auto taken = service.take_error(handle);
+        if (!taken || !service.disconnect(handle))
+        {
+            return -5;
+        }
+        const auto failure = tcp_failure_errno(request, taken.value());
+        return -static_cast<i64>(failure ? failure : tcp_error(request, lu::tcp_errno_econnaborted, 103));
+    }
+
+private:
     // The errno a failed connection reports (Linux tcp_v4_err, tcp_reset,
     // tcp_write_err); `none` is 0.
     static u32 tcp_failure_errno(const Request& request, net::tcp::Failure failure)
@@ -2836,16 +3548,64 @@ private:
         return copy_socket_option(access, request, length.value(), selected.value());
     }
 
-    // The UDP endpoint of a descriptor, or 0.
-    static u32 udp_socket(Kernel& kernel, const sched::ProcessControlBlock& process, i32 fd)
+    static Result<usize> get_timeout(
+        Access& access,
+        const Request& request,
+        usize size,
+        u64 micros,
+        u32& semantic_error
+    )
     {
-        const auto* slot = process.fd_table().entry(fd);
-        if (!slot || !slot->used)
+        const auto& a = request.arguments;
+        auto length = socket_option_length(access, request, semantic_error);
+        if (!length)
         {
-            return 0;
+            return length.status();
         }
-        const auto* description = kernel.scheduler().open_description(slot->description);
-        return description && description->references ? description->native_udp_handle : 0;
+        std::array<std::byte, 16> bytes{};
+        Timeout::encode(std::span{bytes}.first(size), micros);
+        const auto copied = static_cast<usize>(length.value()) < size ? static_cast<usize>(length.value()) : size;
+        if (copied)
+        {
+            if (auto status = access.write(a[3], std::span{bytes}.first(copied)); !status)
+            {
+                return status;
+            }
+        }
+        std::array<u8, 4> raw{};
+        if (auto status = lu::UdpWire<lu::configured_native_profile()>::encode_socklen(raw, static_cast<u32>(copied));
+            !status)
+        {
+            return status;
+        }
+        if (auto status = access.write(a[4], std::as_bytes(std::span{raw})); !status)
+        {
+            return status;
+        }
+        return usize{0};
+    }
+
+    static Result<u64> read_timeout(Access& access, const Request& request, usize size, u32& semantic_error)
+    {
+        const auto& a = request.arguments;
+        if (static_cast<i32>(a[4]) < static_cast<i32>(size))
+        {
+            return Status::invalid_argument("TCP timeout length");
+        }
+        std::array<std::byte, 16> bytes{};
+        auto view = std::span{bytes}.first(size);
+        if (auto status = access.read(a[3], view); !status)
+        {
+            return status;
+        }
+        auto micros = Timeout::decode(view);
+        if (!micros)
+        {
+            semantic_error = 33; // EDOM
+            return micros.status();
+        }
+
+        return micros;
     }
 
     // getsockopt on a UDP socket: SO_ERROR takes a pending ICMP refusal
@@ -2867,6 +3627,11 @@ private:
             if (!stored)
             {
                 return stored.status();
+            }
+            const auto& a = request.arguments;
+            if (const auto size = request.linux && Timeout::receive(a[2]) ? Timeout::size(a[1], a[2]) : 0)
+            {
+                return get_timeout(access, request, size, stored.value().receive_timeout_us, semantic);
             }
             const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
             if (name.level == OptionLevel::known && name.option == SocketOption::bind_device)
@@ -2913,7 +3678,7 @@ private:
                         case SocketOption::send_buffer:
                             return static_cast<u32>(Udp::datagram_capacity);
                         case SocketOption::receive_buffer:
-                            return static_cast<u32>(Udp::queue_capacity * Udp::datagram_capacity);
+                            return static_cast<u32>(Udp::burst_capacity * Udp::datagram_capacity);
                         case SocketOption::protocol:
                             return OK_IPPROTO_UDP;
                         case SocketOption::domain:
@@ -2988,7 +3753,7 @@ private:
     // (__sys_setsockopt). SOL_SOCKET is sk_setsockopt: SO_BINDTODEVICE copies
     // at most IFNAMSIZ - 1 name bytes ("" or a zero length unbinds, another
     // name than the interface's is ENODEV, rebinding without euid 0 is
-    // EPERM); every other option needs an int (EINVAL, then EFAULT) and then
+    // EPERM). SO_RCVTIMEO takes a timeval. Other options need an int, then
     // SO_BROADCAST, SO_REUSEADDR and SO_KEEPALIVE are stored, SO_SNDBUF and
     // SO_RCVBUF accepted for the fixed queue, and the rest ENOPROTOOPT.
     // SOL_UDP reads the int too (udp_lib_setsockopt) and names nothing;
@@ -3022,6 +3787,21 @@ private:
                 return Status::fault();
             }
             const u32 level = static_cast<u32>(request.arguments[1]);
+            const auto option = static_cast<u32>(request.arguments[2]);
+            if (const auto size = request.linux && Timeout::receive(option) ? Timeout::size(level, option) : 0)
+            {
+                auto micros = read_timeout(access, request, size, semantic);
+                if (!micros)
+                {
+                    return micros.status();
+                }
+                options.value().receive_timeout_us = micros.value();
+                if (auto status = kernel.native_udp().set_options(udp, options.value()); !status)
+                {
+                    return status;
+                }
+                return usize{0};
+            }
             const auto name = option_name(request, OK_IPPROTO_UDP, family.value());
             const bool socket_level = level == (request.linux ? lu::tcp_sol_socket[profile] : OK_SOL_SOCKET);
             if (!socket_level && level != (request.linux ? lu::tcp_sol_udp : OK_IPPROTO_UDP))
@@ -3217,6 +3997,406 @@ private:
         return net::tcp::Endpoint{endpoint.value().address, endpoint.value().port};
     }
 
+    using Message = lu::UnixMessageCodec<lu::configured_native_profile()>;
+
+    static Status receive_output(Access& access, const Request& request, u32& semantic)
+    {
+        const auto& a = request.arguments;
+        std::array<std::byte, 8> zero{};
+        const auto four = std::span{zero}.first(4);
+        if (request.operation == Call::recvmsg)
+        {
+            if (auto status = access.write(a[1] + Message::name_length_offset, four); !status)
+            {
+                return status;
+            }
+            if (auto status =
+                    access.write(a[1] + Message::control_length_offset, std::span{zero}.first(Message::word_bytes));
+                !status)
+            {
+                return status;
+            }
+            return access.write(a[1] + Message::flags_offset, four);
+        }
+        if (request.operation == Call::recvfrom && a[4])
+        {
+            // TCP reports no source. Linux checks the length after the data.
+            auto copy = request;
+            copy.arguments[4] = a[5];
+            auto length = socket_option_length(access, copy, semantic);
+            if (!length)
+            {
+                return length.status();
+            }
+            return access.write(a[5], four);
+        }
+        return {};
+    }
+
+    Result<lu::Return> transfer(Kernel& kernel, Access& access, TcpOriginalDescription& original, TcpTransfer& io)
+    {
+        const auto& request = io.request;
+        if (io.accepting())
+        {
+            return execute(kernel, access.pid(), access, original, request);
+        }
+        auto& service = kernel.native_tcp();
+        const auto handle = original.handle();
+        auto stream = service.snapshot(handle);
+        if (!stream)
+        {
+            return translated(access, stream.status());
+        }
+        if (!stream.value().endpoint || stream.value().endpoint->kind != net::tcp::HandleKind::connection)
+        {
+            return lu::Return{
+                0,
+                io.send ? tcp_error(request, lu::tcp_errno_epipe, 32) : tcp_error(request, lu::tcp_errno_enotconn, 107)
+            };
+        }
+        const auto endpoint = *stream.value().endpoint;
+        auto pump = [&]() -> Status
+        {
+            auto iss = [&](net::tcp::Endpoint local, net::tcp::Endpoint peer)
+            { return kernel.native_tcp_iss(local, peer); };
+            return service.endpoints().loopback(service.now(), iss);
+        };
+        if (auto status = pump(); !status)
+        {
+            return translated(access, status);
+        }
+        u32 semantic{};
+        auto move = [&]() -> Result<usize>
+        {
+            while (io.index < io.count)
+            {
+                const auto vector = io.vectors[io.index];
+                if (io.offset == vector.length)
+                {
+                    ++io.index;
+                    io.offset = 0;
+                    continue;
+                }
+                const auto protocol = service.endpoints().state(endpoint);
+                if (!protocol)
+                {
+                    return protocol.status();
+                }
+                if (protocol.value().terminal)
+                {
+                    return Status::io_error("TCP endpoint retired");
+                }
+                const auto& t = protocol.value().transport;
+                if (io.peek_displaced(t.receive_consumed))
+                {
+                    break; // The copied prefix belongs to the old head.
+                }
+                if (io.peek && !io.done)
+                {
+                    io.peek_head = t.receive_consumed;
+                }
+                const usize skipped = io.peek ? io.done : 0;
+                if (t.error_pending && (io.send || t.receive_buffered <= skipped))
+                {
+                    if (io.done)
+                    {
+                        break;
+                    }
+                    auto failure = service.take_error(handle);
+                    if (!failure)
+                    {
+                        return failure.status();
+                    }
+                    semantic = tcp_failure_errno(request, failure.value());
+                    return Status::fault();
+                }
+                using State = net::tcp::State;
+                if (t.state == State::syn_sent || t.state == State::syn_received)
+                {
+                    return Status::would_block("TCP handshake pending");
+                }
+                const auto remaining = vector.length - io.offset;
+                const auto address = vector.base + io.offset;
+                if (address < vector.base)
+                {
+                    return Status::fault("TCP payload wraps");
+                }
+                usize moved{};
+                if (io.send)
+                {
+                    if (t.write_shutdown || (t.state != State::established && t.state != State::close_wait))
+                    {
+                        semantic = tcp_error(request, lu::tcp_errno_epipe, 32);
+                        return Status::fault();
+                    }
+                    const auto room = net::NativeTcpStreamService::Table::send_bytes - t.send_buffered;
+                    if (!room)
+                    {
+                        return Status::would_block("TCP send buffer full");
+                    }
+                    const auto queued = service.endpoints().transfer<true>(
+                        endpoint,
+                        remaining,
+                        0,
+                        false,
+                        [&](std::span<std::byte> first, std::span<std::byte> tail) -> Status
+                        {
+                            if (auto status = access.read(address, first); !status)
+                            {
+                                return status;
+                            }
+                            return tail.empty() ? Status{} : access.read(address + first.size(), tail);
+                        }
+                    );
+                    if (!queued)
+                    {
+                        return queued.status();
+                    }
+                    moved = queued.value();
+                }
+                else
+                {
+                    if (t.receive_buffered <= skipped)
+                    {
+                        if (t.eof || t.state == State::closed || t.state == State::time_wait
+                            || (io.done && !io.wait_all) || (skipped && !t.receive_window))
+                        {
+                            break;
+                        }
+                        return Status::would_block("TCP receive needs more bytes");
+                    }
+                    const auto copied = service.endpoints().transfer<false>(
+                        endpoint,
+                        remaining,
+                        skipped,
+                        io.peek,
+                        [&](net::wire::Bytes first, net::wire::Bytes tail) -> Status
+                        {
+                            if (auto status = access.write(address, first); !status)
+                            {
+                                return status;
+                            }
+                            if (!tail.empty())
+                            {
+                                if (auto status = access.write(address + first.size(), tail); !status)
+                                {
+                                    return status;
+                                }
+                            }
+                            // A fault publishing the source length must not consume data.
+                            if (io.done)
+                            {
+                                return {};
+                            }
+                            const auto status = receive_output(access, request, semantic);
+                            // Negative socklen is a late semantic error, not a copy fault.
+                            return semantic ? Status{} : status;
+                        }
+                    );
+                    if (!copied)
+                    {
+                        return copied.status();
+                    }
+                    moved = copied.value();
+                }
+                if (!moved)
+                {
+                    break;
+                }
+                io.offset += moved;
+                io.done += moved;
+                if (protocol.value().local.address.loopback() && !io.peek)
+                {
+                    if (auto status = pump(); !status)
+                    {
+                        return status;
+                    }
+                }
+            }
+            return io.done;
+        };
+        auto result = move();
+        // Coalesce all copy chunks and their loopback ACKs into one wake per slot.
+        if (auto status = kernel.native_tcp_waits().notify_changed(); !status)
+        {
+            return status;
+        }
+        if (!access.live())
+        {
+            return Status::denied("TCP transfer lost its captured image");
+        }
+        if (!io.send && semantic && io.done)
+        {
+            return lu::Return{0, semantic};
+        }
+        if (!io.send && result && !io.done)
+        {
+            if (auto status = receive_output(access, request, semantic); !status)
+            {
+                return lu::Return{0, semantic ? semantic : mapped_error(access, status)};
+            }
+        }
+        if (!result && result.status().code() == StatusCode::would_block)
+        {
+            return translated(access, result);
+        }
+        if (io.done)
+        {
+            return lu::Return{io.done, 0};
+        }
+        return semantic ? Result<lu::Return>{lu::Return{0, semantic}} : translated(access, result);
+    }
+
+    static Status signal_pipe(Kernel& kernel, Access& access, const TcpTransfer& io, lu::Return result)
+    {
+        if (io.send && io.request.linux && !io.no_signal && result.error == lu::tcp_errno_epipe[profile])
+        {
+            auto* process = kernel.scheduler().find(access.pid());
+            if (!process || !access.live())
+            {
+                return Status::denied("TCP SIGPIPE lost its owner");
+            }
+            queue_pipe_sigpipe(kernel, *process, access.tid());
+            if (!runtime_failure)
+            {
+                return runtime_failure;
+            }
+        }
+        return {};
+    }
+
+    Status start_transfer(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        Access& access,
+        TcpOriginalDescription& original,
+        const Request& request
+    )
+    {
+        auto& io = transfer_;
+        io = {};
+        io.request = request;
+        if (auto status = import_tcp_transfer<lu::configured_native_profile()>(access, io); !status)
+        {
+            return publish(kernel, access, {0, mapped_error(access, status)});
+        }
+        auto result = transfer(kernel, access, original, io);
+        if (!result)
+        {
+            return result.status();
+        }
+        if (auto status = signal_pipe(kernel, access, io, result.value()); !status)
+        {
+            return status;
+        }
+        if (result.value().error == error(request, lu::UdpErrno::e_again, 11))
+        {
+            auto stream = kernel.native_tcp().snapshot(original.handle());
+            if (!stream || !stream.value().endpoint || !access.live())
+            {
+                return Status::denied("TCP transfer lost its stream");
+            }
+            const auto& options = stream.value().options;
+            const auto timeout = io.send ? options.send_timeout_us : options.receive_timeout_us;
+            if (request.linux && !io.dont_wait && !(original.flags() & net::TcpStreamOperations::nonblock)
+                && timeout != Timeout::immediate)
+            {
+                syscall_origins.defer_tcp(thread);
+                access.reset();
+                return begin_tcp_wait(
+                    kernel,
+                    process,
+                    thread,
+                    static_cast<i32>(request.arguments[0]),
+                    original,
+                    *stream.value().endpoint,
+                    timeout,
+                    &io
+                );
+            }
+            if (io.done)
+            {
+                return publish(kernel, access, {io.done, 0});
+            }
+        }
+        return publish(kernel, access, result.value());
+    }
+
+public:
+    // Called with the network gate held. No child reservation survives a retry.
+    std::optional<i64> resume_transfer(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        sched::ThreadControlBlock& thread,
+        memory::ObjectHandle object,
+        PollWait& wait
+    )
+    {
+        auto& io = wait.transfer;
+        if (busy_ || !syscall_origins.resume_tcp(process, thread, {object, wait.ticket, wait.tcp_endpoint}))
+        {
+            return -5;
+        }
+        auto admitted = Access::acquire(syscall_origins, process, thread);
+        if (!admitted || admitted.value().operation() != io.request.operation)
+        {
+            return -5;
+        }
+        auto& access = admitted.value();
+        NetworkFailure failure;
+        TcpOriginalDescription original{kernel.scheduler(), kernel.native_tcp(), failure.status};
+        const auto fd = wait.fds[0].fd;
+        const auto selected = original.acquire(process, fd);
+        if (!selected || selected.value() != TcpDescriptionKind::retained_tcp || !access.bind_original(original, fd))
+        {
+            return -9;
+        }
+        const auto stream = kernel.native_tcp().snapshot(original.handle());
+        if (!stream || stream.value().endpoint != wait.tcp_endpoint)
+        {
+            return -static_cast<i64>(tcp_error(io.request, lu::tcp_errno_econnaborted, 103));
+        }
+        busy_ = true;
+        auto result = transfer(kernel, access, original, io);
+        busy_ = false;
+        const bool valid = result && signal_pipe(kernel, access, io, result.value());
+        const bool retry = valid && result.value().error == *Constants::errno_number(lu::UdpErrno::e_again);
+        if (retry)
+        {
+            syscall_origins.defer_tcp(thread);
+        }
+        else if (valid)
+        {
+            // Keep the copied accept transaction and its original pin until publication.
+            if (auto status = publish(kernel, access, result.value()); !status)
+            {
+                runtime_failure = status;
+            }
+        }
+        access.reset();
+        if (prepared_accept_)
+        {
+            const auto retired = prepared_accept_->retire();
+            prepared_accept_.reset();
+            if (!retired)
+            {
+                runtime_failure = retired;
+                return -5;
+            }
+        }
+        if (!original.release() || !valid)
+        {
+            return -5;
+        }
+        if (retry)
+        {
+            return std::nullopt;
+        }
+        return result.value().error ? -static_cast<i64>(result.value().error) : static_cast<i64>(result.value().value);
+    }
+
+private:
     Result<lu::Return> execute(
         Kernel& kernel,
         u64 pid,
@@ -3270,6 +4450,17 @@ private:
         {
             const auto handle = original.handle();
             auto& service = kernel.native_tcp();
+            auto local_pass = [&]() -> Status
+            {
+                auto iss = [&](net::tcp::Endpoint local, net::tcp::Endpoint peer)
+                { return kernel.native_tcp_iss(local, peer); };
+                return service.endpoints().loopback(service.now(), iss);
+            };
+            // A descriptor close may have queued the peer's FIN between calls.
+            if (auto status = local_pass(); !status)
+            {
+                return status;
+            }
             if (request.operation == Call::accept || request.operation == Call::accept4)
             {
                 if (prepared_accept_)
@@ -3311,19 +4502,44 @@ private:
                 {
                     return local.status();
                 }
-                if (!kernel.native_udp().local_address(local.value().address))
+                if (!kernel.native_udp().local_address(local.value().address)
+                    && !(local.value().address.v4() && local.value().address.unspecified()))
                 {
                     semantic_error = error(request, lu::UdpErrno::e_addrnotavail, 99);
                     return Status::fault();
                 }
-                const auto status = service.bind(handle, local.value());
+                if (!local.value().port)
+                {
+                    auto bound = autobind(service, handle, local.value().address, false);
+                    return bound ? Result<usize>{0} : Result<usize>{bound.status()};
+                }
+                if (local.value().port < 1024 && kernel.scheduler().find(pid)->credentials().euid)
+                {
+                    return Status::denied("TCP privileged port");
+                }
+                const auto status = service.bind(handle, local.value(), false, true);
                 return status ? Result<usize>{0} : Result<usize>{status};
             }
             if (request.operation == Call::listen)
             {
                 const i32 requested = static_cast<i32>(static_cast<u32>(a[1]));
                 const usize backlog = requested <= 0 ? 1 : static_cast<usize>(requested);
-                const auto status = service.listen(handle, backlog);
+                auto current = service.snapshot(handle);
+                if (!current)
+                {
+                    return current.status();
+                }
+                const PendingBind pending{service, handle};
+                if (!current.value().local.port && current.value().family == net::Family::ipv4)
+                {
+                    auto bound = autobind(service, handle, {});
+                    if (!bound)
+                    {
+                        return bound.status();
+                    }
+                }
+                constexpr auto maximum = net::NativeTcpStreamService::Table::backlog_limit;
+                const auto status = service.listen(handle, backlog > maximum ? maximum : backlog);
                 return status ? Result<usize>{0} : Result<usize>{status};
             }
             if (request.operation == Call::connect)
@@ -3355,11 +4571,8 @@ private:
                     const auto current = protocol.value().transport.state;
                     if (current == net::tcp::State::syn_sent || current == net::tcp::State::syn_received)
                     {
-                        if (!nonblocking)
-                        {
-                            return Status::unsupported("blocking TCP connect requires its captured continuation");
-                        }
-                        semantic_error = tcp_error(request, lu::tcp_errno_ealready, 114);
+                        semantic_error = nonblocking ? tcp_error(request, lu::tcp_errno_ealready, 114)
+                                                     : tcp_error(request, lu::tcp_errno_einprogress, 115);
                         return Status::fault();
                     }
                     if (current != net::tcp::State::closed && current != net::tcp::State::time_wait)
@@ -3383,10 +4596,6 @@ private:
                     semantic_error = failure ? failure : tcp_error(request, lu::tcp_errno_econnaborted, 103);
                     return Status::fault();
                 }
-                if (!nonblocking)
-                {
-                    return Status::unsupported("blocking TCP connect requires its captured continuation");
-                }
                 auto peer = address(
                     access,
                     request,
@@ -3406,7 +4615,7 @@ private:
                 // An unbound stream binds first (inet_autobind, inet_hash_connect):
                 // the source address the route selects and a free ephemeral port.
                 net::tcp::Endpoint local = state.value().local;
-                if (!local.port)
+                if (local.address.unspecified())
                 {
                     auto source = connect_source(kernel, peer.value().address);
                     if (!source)
@@ -3414,7 +4623,17 @@ private:
                         semantic_error = error(request, lu::UdpErrno::e_netunreach, 101);
                         return Status::fault();
                     }
-                    auto bound = autobind(service, handle, source.value());
+                    local.address = source.value();
+                }
+                if (local.address.loopback() != peer.value().address.loopback())
+                {
+                    semantic_error = error(request, lu::UdpErrno::e_netunreach, 101);
+                    return Status::fault();
+                }
+                const PendingBind pending{service, handle};
+                if (!local.port)
+                {
+                    auto bound = autobind(service, handle, local.address, true, peer.value().port);
                     if (!bound && bound.status().code() == StatusCode::no_space)
                     {
                         semantic_error = error(request, lu::UdpErrno::e_addrnotavail, 99);
@@ -3444,9 +4663,16 @@ private:
                 {
                     return Status::denied("TCP connect lost image during entropy acquisition");
                 }
-                const auto status = service.connect(handle, peer.value(), iss.value(), now.value());
+                const auto status = service.connect(handle, peer.value(), iss.value(), now.value(), local.address);
                 if (status)
                 {
+                    if (peer.value().address.loopback())
+                    {
+                        if (auto pumped = local_pass(); !pumped)
+                        {
+                            return pumped;
+                        }
+                    }
                     semantic_error = tcp_error(request, lu::tcp_errno_einprogress, 115);
                 }
                 return status ? Result<usize>{0} : Result<usize>{status};
@@ -3515,6 +4741,16 @@ private:
                     return stream.status();
                 }
                 const auto& current = stream.value();
+                if (const auto size = request.linux ? Timeout::size(a[1], a[2]) : 0)
+                {
+                    return get_timeout(
+                        access,
+                        request,
+                        size,
+                        Timeout::receive(a[2]) ? current.options.receive_timeout_us : current.options.send_timeout_us,
+                        semantic_error
+                    );
+                }
                 return get_option(
                     access,
                     request,
@@ -3577,6 +4813,21 @@ private:
                     return stream.status();
                 }
                 const u32 level = static_cast<u32>(a[1]);
+                if (const auto size = request.linux ? Timeout::size(level, a[2]) : 0)
+                {
+                    auto micros = read_timeout(access, request, size, semantic_error);
+                    if (!micros)
+                    {
+                        return micros.status();
+                    }
+                    auto options = stream.value().options;
+                    (Timeout::receive(a[2]) ? options.receive_timeout_us : options.send_timeout_us) = micros.value();
+                    if (auto status = service.set_options(handle, options); !status)
+                    {
+                        return status;
+                    }
+                    return usize{0};
+                }
                 const auto name = option_name(request, OK_IPPROTO_TCP, stream.value().family);
                 if (name.level == OptionLevel::foreign || level == sol_ip || level == sol_ipv6)
                 {
@@ -3637,55 +4888,22 @@ private:
                 }
                 return usize{0};
             }
-            // Defer unsupported operations before touching connection-only state;
-            // a listener is a valid stream but not a connection handle.
-            const bool sendto = request.operation == Call::sendto, recvfrom = request.operation == Call::recvfrom;
-            if (request.operation != Call::shutdown && request.operation != Call::read
-                && request.operation != Call::write && !sendto && !recvfrom)
+            if (request.operation != Call::shutdown)
             {
-                return Status::unsupported("TCP operation requires the next checked continuation slice");
-            }
-            // sendto/recvfrom are write/read with flags (tcp_sendmsg, tcp_recvmsg).
-            // MSG_DONTWAIT is already the immediate behaviour; MSG_NOSIGNAL
-            // suppresses SIGPIPE and MSG_PEEK leaves the bytes queued.
-            const u32 flags = sendto || recvfrom ? static_cast<u32>(a[3]) : 0;
-            const u32 dontwait = request.linux ? *Constants::message(lu::UdpMessage::dontwait) : OK_MSG_DONTWAIT;
-            const u32 peek = request.linux ? *Constants::message(lu::UdpMessage::peek) : OK_MSG_PEEK;
-            const u32 nosignal = request.linux ? *Constants::message(lu::UdpMessage::nosignal) : OK_MSG_NOSIGNAL;
-            if ((sendto && (flags & ~(dontwait | nosignal))) || (recvfrom && (flags & ~(dontwait | peek))))
-            {
-                return Status::unsupported("TCP message flag is outside DONTWAIT, NOSIGNAL and PEEK");
-            }
-            // __sys_sendto copies a destination before sending; TCP then ignores it.
-            if (sendto && a[4])
-            {
-                const i32 length = static_cast<i32>(static_cast<u32>(a[5]));
-                if (length < 0 || length > 128)
-                {
-                    semantic_error = error(request, lu::UdpErrno::e_inval, 22);
-                    return Status::fault();
-                }
-                std::array<std::byte, 128> ignored{};
-                if (length)
-                {
-                    if (auto status = access.read(a[4], std::span{ignored}.first(static_cast<usize>(length))); !status)
-                    {
-                        return status;
-                    }
-                }
+                return Status::unsupported("unknown TCP operation");
             }
             auto stream = service.snapshot(handle);
             if (!stream)
             {
                 return stream.status();
             }
-            // Without a connection a send is EPIPE (sk_stream_wait_connect, for
-            // a listener too) and a read or shutdown is ENOTCONN.
+            if (request.operation == Call::shutdown && static_cast<u32>(a[1]) > 2)
+            {
+                return Status::invalid_argument("invalid TCP shutdown direction");
+            }
             if (!stream.value().endpoint || stream.value().endpoint->kind != net::tcp::HandleKind::connection)
             {
-                semantic_error = request.operation == Call::write || sendto
-                                     ? tcp_error(request, lu::tcp_errno_epipe, 32)
-                                     : tcp_error(request, lu::tcp_errno_enotconn, 107);
+                semantic_error = tcp_error(request, lu::tcp_errno_enotconn, 107);
                 return Status::fault();
             }
             auto protocol = service.endpoints().state(*stream.value().endpoint);
@@ -3696,7 +4914,7 @@ private:
             const auto& state = protocol.value().transport;
             // The failure is reported once (Linux sock_error); afterwards the
             // closed connection reads EOF and writes EPIPE.
-            if (state.error_pending)
+            if (state.error_pending && request.operation != Call::shutdown)
             {
                 auto taken = service.take_error(handle);
                 if (!taken)
@@ -3706,109 +4924,29 @@ private:
                 semantic_error = tcp_failure_errno(request, taken.value());
                 return Status::fault();
             }
-            if (request.operation == Call::shutdown)
+            const u32 how = static_cast<u32>(a[1]);
+            if (auto status = service.endpoints().shutdown(*stream.value().endpoint, how != OK_SHUT_WR, how != 0);
+                !status)
             {
-                if (static_cast<i32>(static_cast<u32>(a[1])) != OK_SHUT_WR)
+                if (status.code() == StatusCode::not_initialized)
                 {
-                    return Status::unsupported("only TCP write shutdown is supported");
+                    semantic_error = tcp_error(request, lu::tcp_errno_enotconn, 107);
                 }
-                const auto status = service.shutdown_write(handle);
-                return status ? Result<usize>{0} : Result<usize>{status};
+                return status;
             }
-            const u64 ssize_max =
-                request.linux ? (lu::Codec<lu::configured_native_profile()>::word_mask >> 1) : (~uptr{0} >> 1);
-            if (a[2] > ssize_max)
+            if (protocol.value().local.address.loopback())
             {
-                return Status::invalid_argument("TCP I/O count exceeds target ssize range");
-            }
-            if (!a[2])
-            {
-                return usize{0};
-            }
-            const usize size = a[2] < payload_.size() ? static_cast<usize>(a[2]) : payload_.size();
-            if (state.state == net::tcp::State::syn_sent || state.state == net::tcp::State::syn_received)
-            {
-                return Status::would_block("TCP handshake is not complete");
-            }
-            if (request.operation == Call::read || recvfrom)
-            {
-                auto received = [&]() -> Result<usize>
-                {
-                    // A failed connection whose error was reported reads EOF (tcp_recvmsg, SOCK_DONE).
-                    if (state.failure != net::tcp::Failure::none)
-                    {
-                        return usize{0};
-                    }
-                    auto preview = service.peek(handle, std::span{payload_}.first(size));
-                    if (!preview)
-                    {
-                        return preview.status();
-                    }
-                    if (preview.value())
-                    {
-                        if (auto status = access.write(a[1], {payload_.data(), preview.value()}); !status)
-                        {
-                            return status;
-                        }
-                    }
-                    if (flags & peek)
-                    {
-                        return preview;
-                    }
-                    auto consumed = service.read(handle, std::span{payload_}.first(preview.value()));
-                    if (!consumed || consumed.value() != preview.value())
-                    {
-                        return Status::fault("TCP bytes changed after checked output");
-                    }
-                    return consumed;
-                }();
-                if (!received || !recvfrom || !a[4])
-                {
-                    return received;
-                }
-                // TCP names no source (msg_namelen 0): __sys_recvfrom writes a
-                // zero length after the data, so a bad length fails after it.
-                // socket_option_length reads the length word named by argument 4.
-                auto length = socket_option_length(
-                    access,
-                    Request{request.operation, request.linux, {a[0], a[1], a[2], a[3], a[5], a[5]}},
-                    semantic_error
-                );
-                if (!length)
-                {
-                    return length.status();
-                }
-                std::array<u8, 4> raw{};
-                if (request.linux)
-                {
-                    if (auto status = lu::UdpWire<lu::configured_native_profile()>::encode_socklen(raw, 0); !status)
-                    {
-                        return status;
-                    }
-                }
-                std::array<std::byte, 4> zero{};
-                for (usize i = 0; i < raw.size(); ++i)
-                {
-                    zero[i] = std::byte{raw[i]};
-                }
-                if (auto status = access.write(a[5], zero); !status)
+                if (auto status = local_pass(); !status)
                 {
                     return status;
                 }
-                return received;
             }
-            if (state.write_shutdown
-                || (state.state != net::tcp::State::established && state.state != net::tcp::State::close_wait))
-            {
-                semantic_error = tcp_error(request, lu::tcp_errno_epipe, 32);
-                return Status::fault();
-            }
-            if (auto status = access.read(a[1], std::span{payload_}.first(size)); !status)
-            {
-                return status;
-            }
-            return service.write(handle, {payload_.data(), size});
+            return usize{0};
         }();
+        if (auto status = kernel.native_tcp_waits().notify_changed(); !status)
+        {
+            return status;
+        }
         if (!access.live())
         {
             return Status::denied("TCP operation lost captured image/original descriptor before publication");
@@ -3839,7 +4977,7 @@ private:
     }
 
     std::optional<net::PreparedTcpAccept> prepared_accept_{};
-    std::array<std::byte, 1024> payload_{};
+    TcpTransfer transfer_{};
     bool busy_{};
 };
 
@@ -3853,6 +4991,7 @@ bool tcp_immediate_frame(
 // Private captured receive ownership, integrated by the serialized runtime.
 [[maybe_unused]] Status linux_udp_receive_invariant(Status status);
 [[maybe_unused]] memory::ObjectHandle linux_udp_receive_object(sched::ProcessId pid, sched::ThreadId tid);
+memory::ObjectHandle linux_udp_receive_object(const sched::ThreadControlBlock& thread);
 LinuxUdpReceiveStore::Member* linux_udp_receive_member(memory::ObjectHandle object);
 SyscallOrigins::LinuxUdpReceiveBinding linux_udp_receive_binding(
     memory::ObjectHandle object,
@@ -3912,12 +5051,14 @@ i64 native_udp_call(
     const std::array<uptr, 6>& a,
     bool& complete
 );
+bool jobctl_stop_decided(const sched::ProcessControlBlock& process);
 i64 fork_process(
     Kernel& kernel,
     sched::ProcessId pid,
     sched::ProcessControlBlock* process,
     sched::ThreadId calling_tid,
-    bool& complete
+    bool& complete,
+    const sched::PinnedDescription* control = nullptr
 );
 i64 exec_image(
     Kernel& kernel,

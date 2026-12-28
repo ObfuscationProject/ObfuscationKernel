@@ -110,10 +110,10 @@ file in frames and releases them afterwards):
 The required modules are checked in step 2, from the file bytes.
 
 Any failure before `init` releases the frames and leaves no table entry. A
-failed `init` unwinds the module (devices it published are withdrawn,
-destructors run, dependencies dropped, frames released); the returned status
-keeps its code, and a message that pointed into the released module is
-replaced.
+failed `init` closes RCU submissions and checks callback ownership before
+unwinding. A clean unwind withdraws published devices, runs destructors,
+drops dependencies and releases frames. The returned status keeps its code
+and a message that pointed into the released module is replaced.
 
 The relocation engine (`src/core/module_elf.hpp`) is header-only and free of
 kernel state. The profile is a template argument (`Rules<A>`, `Profile<A>`):
@@ -161,17 +161,26 @@ type check. `unload(name)` is refused (`busy`) while:
 - a bound interrupt handler or handler context lies in its memory
   (`IrqRouter::handlers_within`).
 
-Otherwise it calls `exit` (absent: `denied`, the module stays loaded). An
-`exit` that fails leaves the module live. Something may still reach the
-module's memory, and so the module becomes `defunct` (its memory is never
-released and its name is never reused) when either of these is left after
-`exit` and its destructors:
+An absent `exit` returns `denied`. The module can drain callbacks during
+`exit`. If that call fails the module stays live and can still submit.
+Successful exit and failed initialization close the slot generation for
+task and queue creation, timers, delayed work and RCU callbacks. A producer
+that passed admission counts until it finishes publishing. Cleanup checks
+for producers, registered tasks (including workers), armed or running
+timers and queued, ready or executing RCU callbacks before any destructor.
+Admission stays closed through destruction.
 
-- a published device;
-- kernel memory charged to it (`module-services.md`).
+Cleanup withdraws every unreferenced device even when the module must stay
+resident. A referenced device keeps its name until the last release. Exit
+must still withdraw devices itself. Leftover devices at successful exit,
+references or outstanding execution make the module `defunct` without
+running destructors. Its name, objects, image and dependencies remain.
+After destruction the loader checks memory, mappings and file ownership
+before releasing dependencies and frames.
 
-A clean exit is followed by the destructor tables, the release of its
-dependency references and its frames.
+Module loads and device publications share one nonzero 32-bit generation
+sequence. A failed placement can consume a generation. Once the last is
+issued, further allocations return `overflow` without reusing an identity.
 
 All calls are serialized under the kernel lock. Module code may run on any
 CPU once its device is acquired.
@@ -188,7 +197,7 @@ CPU once its device is acquired.
   objects;
 - libgcc helpers on the 32-bit profiles;
 - the clock and the CPU index (inline on AArch64);
-- the platform interrupt service that drivers use. Debug builds add the
+- serialized PCI configuration access and typed device IRQ binding. Debug builds add the
 in-guest check's callback. Adding an export widens the module ABI; the SDK
 exporter reads the table back from the shipped `kernel.elf` into
 `module/exports.txt`.
@@ -197,7 +206,8 @@ exporter reads the table back from the shipped `kernel.elf` into
 
 Header-inline kernel code keeps state in inline variables (the lock order
 records `smp::lock_debug_cpus`, the check counters `smp::check_cpus`, the lock
-statistics, `smp::cpu_modes`, `smp::spin_service`, the violation handler).
+statistics, `smp::cpu_modes`, `smp::spin_service`, the violation handler and
+the shared RAM and ext4 name gate `fs::name_gate`).
 Compiled into a module, each would be a weak or unique copy private to the
 module: a driver's serving gate would see a null spin service (no interrupt
 serving while it spins) and its lock holds would stay out of the kernel's
@@ -300,7 +310,7 @@ needed:
 
 - the kernel export table is a constant section, read without a lock;
 - the module table, dependency counts and device table are BKL state;
-- `load_file` takes the VFS gates (`vfs_namespace` 14, `fs_provider` 18) and
+- `load_file` takes the VFS gates (`vfs_namespace` 14, `fs_provider` 19) and
   the frame allocator (`frame` 74) inside the BKL (10), in rank order;
 - the code generation counters are atomics outside the lock order: the
   publisher increments under the BKL, each CPU writes only its own word.
@@ -358,3 +368,26 @@ needed:
   wait queues, kernel processes) once modules use them.
 - Linux `.ko` images are still refused; adapting them is OS-owned work on top
   of this loader.
+
+## Shutdown inventory
+
+Every live native module registers one `native_module_register_shutdown`
+callback during init to qualify for shutdown. It covers all devices and tasks,
+even an enabled queue without a consumer. Missing callbacks, defunct owners
+and failed checks refuse shutdown. Under the BKL and network gate the loader
+asks for immutable capability during PREPARE and checks mutable state only
+in final preflight after requests drain. Recursive checks and changes to
+the inventory or device publications are refused during inspection.
+It freezes the inventory on successful final inspection. `Kernel`
+owns both checks and the stop walk. After IRQ retirement it stops attached
+playback, platform input and the extension before calling the loader once
+in descending slot order. An attached driver must tolerate the earlier
+service reset. An unacknowledged reset prevents a clean storage seal.
+The loader prints `OK_MODULE_SHUTDOWN phase=… module=…` before each
+synchronous call. Each module must bound its own waits. A hung callback
+leaves its name on the console and prevents further progress. Native
+callbacks cannot be cancelled safely. A returned stop failure leaves the
+inventory sealed. The loader continues independent stops and returns the
+first failure. No ordering between dependent drivers is guaranteed. Retain references and
+storage, avoid exit or unload, and return reset failures. An owner delegated
+to the distribution checks that delegation and leaves storage usable for seal.

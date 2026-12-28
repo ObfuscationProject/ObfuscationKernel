@@ -1,8 +1,10 @@
 #include "unavailable_realtime.hpp"
 // Exec argument arena, #! interpreter resolution and ENOEXEC with the actual
 // runtime loader units and a hosted execution backend; no guest execution.
+#define OK_HOSTED_REMAP
 #include "native_runtime_units.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -63,7 +65,7 @@ Status initialize()
 
 Result<AddressSpace> create_space(MappingView)
 {
-    return Status::unsupported();
+    return AddressSpace{.root = 1};
 }
 
 Status update_space(const AddressSpace&, MappingView, MappingView)
@@ -214,8 +216,215 @@ void arena()
     CHECK(syscall::ErrnoMapper::errno_for(Status::exec_format()) == 8);
 }
 
+#if defined(OK_ARCH_TARGET_X86_64)
+constexpr usize file_bytes = 50 * hw::page_size + 79;
+constexpr usize start = 37;
+std::array<std::byte, file_bytes> program{};
+
+struct Source final : fs::Node
+{
+    Source* child{};
+    mutable usize reads{}, heads{}, bytes_read{}, queries{};
+    usize lookups{}, pins{};
+    mutable usize direct{};
+    bool fail{};
+    mutable std::span<std::byte> failed{};
+
+    Status read_image(usize offset, fs::ImageBuffers buffers) const override
+    {
+        CHECK(pins);
+        ++reads;
+        heads += !offset;
+        for (auto buffer : buffers)
+        {
+            CHECK(offset + buffer.size() <= program.size());
+            if (offset >= native::ElfPrefix::initial_bytes)
+            {
+                if (fail)
+                {
+                    failed = buffer;
+                    buffer[0] = std::byte{42};
+                    return Status::io_error("short transfer");
+                }
+                for (auto value : buffer)
+                {
+                    direct += value == std::byte{0xaa};
+                }
+            }
+            std::memcpy(buffer.data(), program.data() + offset, buffer.size());
+            offset += buffer.size();
+            bytes_read += buffer.size();
+        }
+        return {};
+    }
+
+    std::string_view name() const override
+    {
+        return "program";
+    }
+
+    fs::Metadata metadata() const override
+    {
+        ++queries;
+        return child ? fs::Metadata{.type = fs::NodeType::directory, .mode = 0755}
+                     : fs::Metadata{.size = program.size(), .mode = 0755};
+    }
+
+    Status retain() override
+    {
+        ++pins;
+        return {};
+    }
+
+    Status release() override
+    {
+        CHECK(pins);
+        --pins;
+        return {};
+    }
+
+    fs::Node* lookup(std::string_view) override
+    {
+        ++lookups;
+        return child;
+    }
+
+    Result<fs::FileBuffer> read(usize offset, usize count) const override
+    {
+        fs::FileBuffer out{};
+        out.size = std::min({count, program.size() - offset, out.data.size()});
+        std::memcpy(out.data.data(), program.data() + offset, out.size);
+        ++reads;
+        heads += !offset;
+        bytes_read += out.size;
+        return out;
+    }
+
+    Status write(usize, std::span<const std::byte>) override
+    {
+        return Status::unsupported();
+    }
+
+    Status create(std::string_view, fs::NodeType) override
+    {
+        return Status::unsupported();
+    }
+
+    Status chmod(u32) override
+    {
+        return Status::unsupported();
+    }
+
+    Status chown(u32, u32) override
+    {
+        return Status::unsupported();
+    }
+};
+
+void image_reads(Kernel& kernel)
+{
+    static Source root, file;
+    root.child = &file;
+    CHECK(kernel.vfs().create("/count", fs::NodeType::directory));
+    CHECK(kernel.vfs().mount("/count", root));
+    std::memcpy(program.data(), "\177ELF\2\1\1", 7);
+    auto put = [](usize at, u64 value, usize length)
+    {
+        for (usize i = 0; i < length; ++i)
+        {
+            program[at + i] = std::byte(value >> (8 * i));
+        }
+    };
+    put(16, 2, 2);
+    put(18, 62, 2);
+    put(20, 1, 4);
+    put(24, hw::user_begin + 256, 8);
+    put(32, 64, 8);
+    put(52, 64, 2);
+    put(54, 56, 2);
+    put(56, 1, 2);
+    put(64, 1, 4);
+    put(68, 5, 4);
+    put(72, start, 8);
+    put(80, hw::user_begin + start, 8);
+    put(96, file_bytes - start, 8);
+    put(104, file_bytes + hw::page_size, 8);
+    put(112, hw::page_size, 8);
+    for (usize i = 120; i < file_bytes; ++i)
+    {
+        program[i] = std::byte(i % 251 + 1);
+    }
+    for (auto& page : native::physical_pages)
+    {
+        page.fill(std::byte{0xaa});
+    }
+    native::Arguments arguments;
+    FixedString<256> path("/count/program");
+    native::Executable input;
+    CHECK(native::resolve_scripts(kernel, path, arguments, input));
+    CHECK(file.pins == 1);
+    auto image = native::load(kernel, path.view(), arguments, input);
+    if (!image)
+    {
+        std::fprintf(stderr, "%s\n", image.status().message().data());
+    }
+    CHECK(image);
+    CHECK(!file.pins);
+    std::printf(
+        "lookups=%zu metadata=%zu heads=%zu reads=%zu bytes=%zu\n",
+        root.lookups,
+        file.queries,
+        file.heads,
+        file.reads,
+        file.bytes_read
+    );
+    CHECK(root.lookups == 1 && file.queries == 2 && file.heads == 1 && file.reads == 5);
+    CHECK(file.bytes_read == file_bytes && file.direct == file_bytes - native::ElfPrefix::initial_bytes);
+    for (usize i = 0; i < 52 * hw::page_size; ++i)
+    {
+        auto* page = image.value().pages.view().find(hw::user_begin + i);
+        CHECK(page);
+        const auto actual = reinterpret_cast<std::byte*>(page->physical_address)[i % hw::page_size];
+        CHECK(actual == (i < start || i >= file_bytes ? std::byte{} : program[i]));
+    }
+    input.prefix.release();
+    CHECK(image.value().retire());
+    file.bytes_read = file.heads = 0;
+    CHECK(file.retain());
+    CHECK(input.prefix.read(file, 256));
+    CHECK(input.prefix.read(file, file_bytes));
+    CHECK(file.heads == 1 && file.bytes_read == file_bytes);
+    CHECK(!std::memcmp(input.prefix.data(), program.data(), file_bytes));
+    input.prefix.release();
+    CHECK(file.release());
+    {
+        native::Pages pages;
+        CHECK(native::allocate(pages, hw::user_begin + hw::page_size, hw::page_read));
+        CHECK(native::allocate(pages, hw::user_begin, hw::page_read));
+        CHECK(native::allocate(pages, hw::user_begin, hw::page_read).code() == StatusCode::invalid_argument);
+        CHECK(pages.size() == 2 && native::page_pool.user_count() == 2);
+        hw::AddressSpace empty{};
+        native::release(empty, pages);
+        CHECK(!native::page_pool.user_count());
+    }
+    file.fail = true;
+    auto rejected = native::load(kernel, path.view(), arguments);
+    CHECK(!rejected && rejected.status().code() == StatusCode::io_error && !file.pins);
+    CHECK(!file.failed.empty() && native::page_pool.user_count() == 0);
+    for (auto byte : file.failed)
+    {
+        CHECK(byte == std::byte{});
+    }
+}
+#endif
+
 void scripts(Kernel& kernel)
 {
+    auto resolve = [&](FixedString<256>& path, native::Arguments& args)
+    {
+        native::Executable input;
+        return native::resolve_scripts(kernel, path, args, input);
+    };
     CHECK(kernel.vfs().create_readonly_file(
         "/interp",
         bytes(
@@ -234,7 +443,7 @@ void scripts(Kernel& kernel)
         FixedString<256> path("/one");
         native::Arguments arguments;
         CHECK(arguments.push_argv("one-name") && arguments.push_argv("a"));
-        CHECK(native::resolve_scripts(kernel, path, arguments));
+        CHECK(resolve(path, arguments));
         // Linux passes the rest of the line, trimmed, as one argument.
         CHECK(path.view() == "/interp" && arguments.argc() == 4);
         CHECK(arguments.argv(0) == "/interp" && arguments.argv(1) == "-x -y");
@@ -244,7 +453,7 @@ void scripts(Kernel& kernel)
         FixedString<256> path("/two");
         native::Arguments arguments;
         CHECK(arguments.push_argv("two") && arguments.push_argv("b"));
-        CHECK(native::resolve_scripts(kernel, path, arguments));
+        CHECK(resolve(path, arguments));
         CHECK(path.view() == "/interp" && arguments.argc() == 5);
         CHECK(arguments.argv(0) == "/interp" && arguments.argv(1) == "-x -y" && arguments.argv(2) == "/one");
         CHECK(arguments.argv(3) == "/two" && arguments.argv(4) == "b");
@@ -252,7 +461,7 @@ void scripts(Kernel& kernel)
     {
         FixedString<256> path("/bare");
         native::Arguments arguments;
-        CHECK(native::resolve_scripts(kernel, path, arguments));
+        CHECK(resolve(path, arguments));
         CHECK(path.view() == "/interp" && arguments.argc() == 2 && arguments.argv(1) == "/bare");
     }
     {
@@ -266,19 +475,19 @@ void scripts(Kernel& kernel)
         }
         FixedString<256> path("/nest3");
         native::Arguments arguments;
-        CHECK(native::resolve_scripts(kernel, path, arguments) && path.view() == "/interp");
+        CHECK(resolve(path, arguments) && path.view() == "/interp");
         FixedString<256> deep("/nest4");
         native::Arguments deeper;
-        CHECK(native::resolve_scripts(kernel, deep, deeper).code() == StatusCode::too_many_symlinks);
+        CHECK(resolve(deep, deeper).code() == StatusCode::too_many_symlinks);
     }
     {
         FixedString<256> path("/empty");
         native::Arguments arguments;
-        CHECK(native::resolve_scripts(kernel, path, arguments).code() == StatusCode::exec_format);
+        CHECK(resolve(path, arguments).code() == StatusCode::exec_format);
         FixedString<256> hidden("/hidden");
-        CHECK(native::resolve_scripts(kernel, hidden, arguments).code() == StatusCode::denied);
+        CHECK(resolve(hidden, arguments).code() == StatusCode::denied);
         FixedString<256> text("/text");
-        CHECK(native::resolve_scripts(kernel, text, arguments) && text.view() == "/text");
+        CHECK(resolve(text, arguments) && text.view() == "/text");
         auto loaded = native::load(kernel, "/text", arguments);
         CHECK(!loaded && loaded.status().code() == StatusCode::exec_format);
     }
@@ -290,6 +499,9 @@ int main()
     static Kernel kernel;
     CHECK(kernel.boot({}));
     CHECK(kernel.posix().activate(0));
+#if defined(OK_ARCH_TARGET_X86_64)
+    image_reads(kernel);
+#endif
     arena();
     scripts(kernel);
     CHECK(native::page_pool.object_count() == 0);

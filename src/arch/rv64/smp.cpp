@@ -40,7 +40,6 @@ extern "C" [[noreturn]] void ok_rv64_hart_park() noexcept;
 // logical id) taken from its mailbox entry.
 extern "C" [[noreturn]] void ok_rv64_secondary_entry(ok::uptr cpu)
 {
-    ok_rv64_secondary_execution();
     ok_smp_secondary_main(static_cast<ok::smp::CpuId>(cpu));
 }
 
@@ -129,6 +128,11 @@ Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
     return Status::success();
 }
 
+void setup_local(ok::smp::CpuId) noexcept
+{
+    ok_rv64_secondary_execution();
+}
+
 void send_ipi(ok::smp::CpuId, u64 hardware_id) noexcept
 {
     Clint::raise_software(hardware_id);
@@ -147,6 +151,8 @@ void wait_local() noexcept
                  : "=r"(pending)
                  : "r"(mie_mtie | mie_msie | (devices ? mie_meie : 0))
                  : "memory");
+    ok::smp::local_interrupt_wake();
+    ok::smp::rcu_resume();
     Clint::set_compare(~u64{0});
     if (pending & mie_msie)
     {
@@ -178,8 +184,7 @@ void park_self(ok::smp::CpuId) noexcept
     ok_rv64_hart_park();
 }
 
-// M-mode harts cannot be stopped from outside: an abandoned one idles
-// outside the online mask, and its mailbox entry keeps it from a restart.
+// M-mode harts cannot be stopped from outside: a late target parks itself.
 void abandon(ok::smp::CpuId, u64) noexcept
 {
 }

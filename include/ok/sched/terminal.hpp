@@ -1,16 +1,17 @@
 #pragma once
 
 #include "ok/core/types.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/tty/n_tty.hpp"
 
 #include <array>
+#include <atomic>
 
 // Terminal objects (docs/modules/tty.md section 1). The console is terminal 0;
 // PTY slaves follow as 1 + slot. A terminal owns its termios, window, N_TTY
 // line discipline, session association and a signal outbox. Scheduler code
 // cannot call the runtime's signal senders, so it queues terminal signals in
-// the outbox and the runtime drains it at the top of every step, after every
-// terminal path and in the exit commit.
+// the outbox. Unlocked calls leave the drain to housekeeping.
 namespace ok::sched
 {
 using ProcessId = u64;
@@ -45,6 +46,38 @@ struct TerminalRef
 
 inline constexpr TerminalRef console_terminal_ref{0, 0};
 
+// One focused field per seat. Only the group is observed outside tty.
+// Zero disarms the watch, including when the window ends the field.
+struct PtyField
+{
+    using Wake = void (*)();
+    using Revoke = Wake (*)(u64 generation);
+
+    TerminalRef terminal{};
+    ProcessId session{};
+    u64 generation{};
+    Revoke revoke{};
+    std::atomic<u32> foreground{};
+
+    [[nodiscard]] bool watches(ProcessId group) const
+    {
+        return group && foreground.load(std::memory_order_relaxed) == group;
+    }
+};
+
+struct PtyNotification
+{
+    PtyField::Wake wake{};
+
+    ~PtyNotification()
+    {
+        if (wake)
+        {
+            wake();
+        }
+    }
+};
+
 // A terminal open file description as an ioctl subject, keyed by the OFD.
 struct TerminalSubject
 {
@@ -58,6 +91,7 @@ struct TerminalJobFacts
 {
     bool is_ctty{}, has_foreground{}, in_foreground{};
     ProcessId pgrp{};
+    bool tostop{};
 };
 
 struct TerminalOutboxEntry
@@ -122,6 +156,10 @@ struct BasicTerminal
             return false;
         }
         outbox[outbox_count++] = entry;
+        if !consteval
+        {
+            smp::return_work[0].post();
+        }
         return true;
     }
 

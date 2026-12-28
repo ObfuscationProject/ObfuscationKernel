@@ -10,10 +10,13 @@
 #include "ok/window/node.hpp"
 
 #include "ok/arch/clock.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/core/module_files.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/display/seat.hpp"
 #include "ok/fs/module_file_table.hpp"
+#include "ok/sched/scheduler.hpp"
+#include "ok/smp/rcu_state.hpp"
 #include "ok/syscall/linux.hpp"
 #include "ok/uapi/syscall.h"
 #include "ok/user/module_mappings.hpp"
@@ -33,25 +36,33 @@ using Guard = Lock::Guard;
 constinit Lock lock{};
 constinit Service service{};
 
-// A fork shares its view. Only the current compositor's views are linked.
+// A fork shares its view.
 struct PictureView
 {
-    PictureView* next{};
     Buffer* buffer{};
     usize references{};
-    bool revoked{};
 };
 
 // Reserved for the node's lifetime. Revocation must work without allocating.
 memory::PhysicalFrame zero_page{};
-PictureView* views{};
+// The file that mapped the last view, only compared; its mappings hold it.
+const ModuleFile* viewer{};
 bool revoking{};
 constinit std::array<InputDecoder, OK_INPUT_MAX_DEVICES> decoders{};
 
 constexpr usize read_chunk = 16;
+static_assert(ordinary_connections == fs::ModuleFileTable::ordinary_window_files);
+static_assert(
+    ordinary_connections + 2 * (1 + OK_WINDOW_MAX_DESKTOPS + OK_WINDOW_MAX_DESKTOPS - 1)
+    == fs::ModuleFileTable::kernel_file_capacity
+);
 
 i64 result(const Status& status)
 {
+    if (status.code() == StatusCode::unsupported)
+    {
+        return -OK_EOPNOTSUPP;
+    }
     return status ? 0 : -static_cast<i64>(syscall::ErrnoMapper::errno_for(status));
 }
 
@@ -112,6 +123,7 @@ void discard_buffer(Buffer* buffer)
                 break;
             }
             discard_page(address);
+            smp::rcu_checkpoint();
         }
         for (usize table = 0; table < storage_bytes(*buffer) / sizeof(uptr) && tables[table]; ++table)
         {
@@ -134,6 +146,7 @@ bool fill_buffer(Buffer& buffer)
     buffer.storage = storage.value();
     for (usize page = 0; page < buffer.pages; ++page)
     {
+        smp::rcu_checkpoint();
         auto& table = static_cast<uptr*>(buffer.storage)[page / table_entries];
         if (!table && !(table = make_page()))
         {
@@ -216,11 +229,19 @@ template <typename Request>
 Status run(Request&& request)
 {
     Retired retired{};
+    bool switched{};
     const Status status = [&]
     {
         const Guard guard(lock);
-        return request(retired);
+        const auto previous = service.shown();
+        const auto result = request(retired);
+        switched = previous != service.shown();
+        return result;
     }();
+    if (switched)
+    {
+        audio::revoke_session();
+    }
     discard(retired);
     wake();
     return status;
@@ -234,7 +255,7 @@ Status load(const ModuleCall& call, uptr address, Record& record)
     {
         return status;
     }
-    if (size != sizeof(record))
+    if (size < sizeof(Record) || size > OK_WINDOW_MAX_RECORD || address > ~uptr{0} - (size - 1))
     {
         return Status::invalid_argument("record size");
     }
@@ -242,8 +263,28 @@ Status load(const ModuleCall& call, uptr address, Record& record)
     {
         return status;
     }
-    // Another thread may have changed it between the copies.
-    return record.size == sizeof(record) ? Status::success() : Status::invalid_argument("record size");
+    if (record.size != size)
+    {
+        return Status::invalid_argument("record size changed");
+    }
+    for (usize at = sizeof(record); at < size;)
+    {
+        u8 tail[64];
+        const usize count = size - at < sizeof(tail) ? size - at : sizeof(tail);
+        if (auto status = native_module_copy_from_user(call, tail, address + at, count); !status)
+        {
+            return status;
+        }
+        for (usize i = 0; i < count; ++i)
+        {
+            if (tail[i])
+            {
+                return Status::invalid_argument("unknown window fields");
+            }
+        }
+        at += count;
+    }
+    return Status::success();
 }
 
 template <typename Record>
@@ -265,18 +306,19 @@ Status create_desktop(Connection& connection, const ModuleCall& call, uptr argum
     {
         return Status::no_memory("desktop index");
     }
-    if (auto status = run([&](Retired&) { return service.create_desktop(connection, record, *index); }); !status)
+    if (auto status = run([&](Retired&) { return service.reserve_desktop(connection, record); }); !status)
     {
         discard(index);
         return status;
     }
     const auto stored = store(call, argument, record);
-    if (!stored)
+    const auto finished =
+        run([&](Retired&) { return service.finish_desktop(connection, record.desktop, *index, stored.ok()); });
+    if (!finished)
     {
-        static_cast<void>(run([&](Retired& retired)
-                              { return service.end_desktop(connection, record.desktop, retired); }));
+        discard(index);
     }
-    return stored;
+    return stored ? finished : stored;
 }
 
 Status create_window(Connection& connection, const ModuleCall& call, uptr argument)
@@ -291,18 +333,19 @@ Status create_window(Connection& connection, const ModuleCall& call, uptr argume
     {
         return Status::no_memory("window record");
     }
-    if (auto status = run([&](Retired&) { return service.create_window(connection, record, *window); }); !status)
+    if (auto status = run([&](Retired&) { return service.reserve_window(connection, record, *window); }); !status)
     {
         discard(window);
         return status;
     }
     const auto stored = store(call, argument, record);
-    if (!stored)
+    const auto finished =
+        run([&](Retired&) { return service.finish_window(connection, record, *window, stored.ok()); });
+    if (!finished)
     {
-        static_cast<void>(run([&](Retired& retired)
-                              { return service.destroy_window(connection, record.window, retired); }));
+        discard(window);
     }
-    return stored;
+    return stored ? finished : stored;
 }
 
 Status create_buffer(Connection& connection, const ModuleCall& call, uptr argument)
@@ -454,12 +497,13 @@ Status get_clipboard(Connection& connection, const ModuleCall& call, uptr argume
             return read.status();
         }
     );
-    if (!item)
+    if (!status)
     {
-        return status ? store(call, argument, record) : status;
+        return status;
     }
     const usize bytes = record.length < room ? record.length : room;
-    status = names_memory(call, record, bytes, true)
+    status = !item ? Status::success()
+             : names_memory(call, record, bytes, true)
                  ? copy_item(
                        *item,
                        static_cast<uptr>(record.data),
@@ -468,14 +512,24 @@ Status get_clipboard(Connection& connection, const ModuleCall& call, uptr argume
                        { return native_module_copy_to_user(call, address, from, size); }
                    )
                  : Status::fault("clipboard bytes");
-    static_cast<void>(run(
+    if (status)
+    {
+        status = store(call, argument, record);
+    }
+    return run(
         [&](Retired& retired)
         {
-            service.unmap_buffer(*item, retired);
-            return Status::success();
+            if (status)
+            {
+                service.obtained_clipboard(connection, record.item);
+            }
+            if (item)
+            {
+                service.unmap_buffer(*item, retired);
+            }
+            return status;
         }
-    ));
-    return status ? store(call, argument, record) : status;
+    );
 }
 
 Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
@@ -558,6 +612,182 @@ Status get_scene(Connection& connection, const ModuleCall& call, uptr argument)
     return status;
 }
 
+// A transition takes this lock before it changes the recipient. Both
+// interception and a later offer run entirely inside that same lock.
+sched::PtyField::Wake revoke_pty(u64 generation)
+{
+    const Guard guard(lock);
+    service.revoke_pty(generation);
+    return wake;
+}
+
+template <typename Operation>
+Status with_master(Connection& connection, const ModuleCall& call, i32 fd, Operation&& operation)
+{
+    auto* scheduler = module_file_binding.scheduler;
+    const auto* caller = scheduler ? scheduler->own_slot(call.pid) : nullptr;
+    if (!caller)
+    {
+        return Status::permission("no calling terminal process");
+    }
+    auto master = scheduler->pin_descriptor(caller->process->resources(), fd, true);
+    if (!master)
+    {
+        return Status::bad_descriptor("missing PTY descriptor");
+    }
+    if (!master->pty_endpoint || master->pty_endpoint.side != sched::private_pty::Side::master)
+    {
+        return Status::not_terminal("field needs a PTY master");
+    }
+    if (!master->writable)
+    {
+        return Status::bad_descriptor("read-only PTY master");
+    }
+    const auto endpoint = master->pty_endpoint;
+    sched::OwedWakeBatch owed{scheduler->owed_wakes()};
+    const auto applied = [&]() -> Result<u8>
+    {
+        const sched::TtyLock::Guard tty(scheduler->tty_lock());
+        const Guard guard(lock);
+        if (connection.ended)
+        {
+            return Status::no_device("connection ended");
+        }
+        if (!connection.opened_by(call.pid, call.euid))
+        {
+            return Status::permission("not the terminal opener");
+        }
+        return operation(*scheduler, endpoint, owed);
+    }();
+    if (applied && applied.value())
+    {
+        scheduler->wake_pty(endpoint, applied.value());
+    }
+    return applied.status();
+}
+
+Status begin_pty_field(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_pty_field record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    if (record.reserved || record.field)
+    {
+        return Status::invalid_argument("PTY field record");
+    }
+    if (!native_module_user_range(call, argument, sizeof(record), true))
+    {
+        return Status::fault("PTY field answer");
+    }
+    ok_window_text_field field{sizeof(field), record.window, 0, OK_WINDOW_FIELD_BEGIN, 0, record.caret};
+    const auto status = with_master(
+        connection,
+        call,
+        record.master_fd,
+        [&](sched::SchedulerState& scheduler, sched::private_pty::Handle master, sched::OwedWakeBatch&) -> Result<u8>
+        {
+            // First: a refused terminal must not leave the keys with the last one's field.
+            if (auto reserved = service.set_text_field(connection, field, true); !reserved)
+            {
+                return reserved;
+            }
+            auto* watch = scheduler.watch_pty(master, field.field, revoke_pty);
+            if (!watch)
+            {
+                service.finish_field(connection, field, false);
+                return Status::no_device("no eligible PTY recipient");
+            }
+            service.bind_pty(*watch);
+            return u8{};
+        }
+    );
+    // Also after a failure: the preceding field may have ended.
+    wake();
+    if (!status)
+    {
+        return status;
+    }
+    record.field = field.field;
+    const auto stored = store(call, argument, record);
+    const auto finished = run([&](Retired&) { return service.finish_field(connection, field, stored.ok()); });
+    return stored ? finished : stored;
+}
+
+Status write_pty_text(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_pty_text record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    if (record.reserved || !record.field || !record.length || record.length > sizeof(record.text))
+    {
+        return Status::invalid_argument("PTY text record");
+    }
+    const auto text = std::as_bytes(std::span{record.text, record.length});
+    return with_master(
+        connection,
+        call,
+        record.master_fd,
+        [&](sched::SchedulerState& scheduler,
+            sched::private_pty::Handle master,
+            sched::OwedWakeBatch& owed) -> Result<u8>
+        {
+            if (!service.owns_pty_field(connection, record.field))
+            {
+                return Status::no_device("old PTY field");
+            }
+            return scheduler.enqueue_pty_text(master, record.field, text, owed);
+        }
+    );
+}
+
+Status text_field(Connection& connection, const ModuleCall& call, uptr argument)
+{
+    ok_window_text_field record{};
+    if (auto status = load(call, argument, record); !status)
+    {
+        return status;
+    }
+    const bool activating = record.action == OK_WINDOW_FIELD_BEGIN;
+    if (activating && !native_module_user_range(call, argument, sizeof(record), true))
+    {
+        return Status::fault("field answer");
+    }
+    const auto status = run(
+        [&](Retired&)
+        {
+            if (!connection.ended && !connection.opened_by(call.pid, call.euid))
+            {
+                return Status::permission("not the field opener");
+            }
+            return service.set_text_field(connection, record, true);
+        }
+    );
+    if (!status || !activating)
+    {
+        return status;
+    }
+    const auto stored = store(call, argument, record);
+    const auto finished = run([&](Retired&) { return service.finish_field(connection, record, stored.ok()); });
+    return stored ? finished : stored;
+}
+
+template <typename Record, typename Query>
+i64 answer(const ModuleCall& call, uptr argument, Record record, Query&& query)
+{
+    auto status = load(call, argument, record);
+    if (status)
+    {
+        const auto size = record.size;
+        status = run([&](Retired&) { return query(record); });
+        record.size = size;
+    }
+    return result(status ? store(call, argument, record) : status);
+}
+
 Status get_title(Connection& connection, const ModuleCall& call, uptr argument)
 {
     ok_window_title record{};
@@ -578,15 +808,6 @@ void close_view(PictureView& view)
         if (--view.references)
         {
             return;
-        }
-        if (!view.revoked)
-        {
-            auto** link = &views;
-            while (*link != &view)
-            {
-                link = &(*link)->next;
-            }
-            *link = view.next;
         }
         service.unmap_buffer(*view.buffer, retired);
     }
@@ -616,7 +837,18 @@ public:
             return Status::no_memory("window account");
         }
         candidate->pid = call.pid;
-        const auto status = run([&](Retired&) { return service.open(*connection, call.euid, &file, candidate); });
+        // This file and every other service's use the same table.
+        const auto held = static_cast<u32>(fs::kernel_module_files.files_of(fs::kernel_file_slot));
+        const auto status = run(
+            [&](Retired&)
+            {
+                if ((call.flags & module_call_window_service) && !service.pending_open(call.pid, call.euid))
+                {
+                    return Status::permission("expired service grant");
+                }
+                return service.open(*connection, call.euid, &file, candidate, held ? held - 1 : 0);
+            }
+        );
         if (connection->account != candidate)
         {
             discard(candidate);
@@ -633,17 +865,28 @@ public:
     void release(ModuleFile& file) override
     {
         auto* connection = static_cast<Connection*>(file.private_data);
+        bool manager{};
         static_cast<void>(run(
             [&](Retired& retired)
             {
+                // A retired manager stopped the sound then. Its file can close under the next one.
+                manager = connection->role == OK_WINDOW_ROLE_MANAGER && !connection->ended;
                 if (connection->role == OK_WINDOW_ROLE_COMPOSITOR && !connection->ended)
                 {
                     decoders = {};
+                }
+                if (viewer == &file)
+                {
+                    viewer = nullptr;
                 }
                 service.close(*connection, retired);
                 return Status::success();
             }
         ));
+        if (manager)
+        {
+            audio::revoke_session();
+        }
         discard(connection->snapshot);
         discard(connection);
     }
@@ -651,6 +894,18 @@ public:
     i64 ioctl(ModuleFile& file, const ModuleCall& call, u32 command, uptr argument) override
     {
         auto& connection = *static_cast<Connection*>(file.private_data);
+        {
+            const Guard guard(lock);
+            if (connection.ended)
+            {
+                return -OK_ENXIO;
+            }
+            if ((connection.service_role() || (!connection.role && command != OK_WINDOW_IOC_CONNECT))
+                && !connection.opened_by(call.pid, call.euid))
+            {
+                return -OK_EPERM;
+            }
+        }
         // A request that only reads its record.
         const auto with = [&]<typename Record>(Record record, auto&& request)
         {
@@ -664,9 +919,93 @@ public:
                     ok_window_connect{},
                     [&](const auto& record)
                     {
+                        if (record.role != OK_WINDOW_ROLE_PROGRAM && !connection.opened_by(call.pid, call.euid))
+                        {
+                            return Status::permission("not the role opener");
+                        }
                         const bool seat = !revoking && call.pid && display::seat().recent_holder() == call.pid;
                         return service.connect(connection, call.euid, record, seat);
                     }
+                );
+            case OK_WINDOW_IOC_RETIRE_SHELL:
+            {
+                ok_window_retire_shell record{};
+                if (auto status = load(call, argument, record); !status)
+                {
+                    return result(status);
+                }
+                return result(run([&](Retired& retired) { return service.retire_shell(connection, record, retired); }));
+            }
+            case OK_WINDOW_IOC_DESIGNATE_SHELL:
+            case OK_WINDOW_IOC_DESIGNATE_INPUT_METHOD:
+            {
+                ok_window_designate record{};
+                if (auto status = load(call, argument, record); !status)
+                {
+                    return result(status);
+                }
+                return result(run(
+                    [&](Retired& retired)
+                    { return service.designate(connection, record, retired, command == OK_WINDOW_IOC_DESIGNATE_SHELL); }
+                ));
+            }
+            case OK_WINDOW_IOC_WRITE_PTY_TEXT:
+                return result(write_pty_text(connection, call, argument));
+            case OK_WINDOW_IOC_BEGIN_PTY_FIELD:
+                return result(begin_pty_field(connection, call, argument));
+            case OK_WINDOW_IOC_SET_TEXT_FIELD:
+                return result(text_field(connection, call, argument));
+            case OK_WINDOW_IOC_RETURN_KEY:
+                return with(
+                    ok_window_return_key{},
+                    [&](const auto& record)
+                    {
+                        if (!connection.ended && !connection.opened_by(call.pid, call.euid))
+                        {
+                            return Status::permission("not the key endpoint");
+                        }
+                        return service.return_key(connection, record);
+                    }
+                );
+            case OK_WINDOW_IOC_REPOSITION:
+                return with(
+                    ok_window_reposition{},
+                    [&](const auto& record) { return service.reposition(connection, record); }
+                );
+            case OK_WINDOW_IOC_GET_TOPLEVEL:
+                return answer(
+                    call,
+                    argument,
+                    ok_window_toplevel{},
+                    [&](auto& record) { return service.get_toplevel(connection, record); }
+                );
+            case OK_WINDOW_IOC_TASK:
+                return with(ok_window_task{}, [&](const auto& record) { return service.task(connection, record); });
+            case OK_WINDOW_IOC_SET_LAYER:
+                return with(
+                    ok_window_layer{},
+                    [&](const auto& record) { return service.set_layer(connection, record); }
+                );
+            case OK_WINDOW_IOC_GET_BUDGET:
+                return answer(
+                    call,
+                    argument,
+                    ok_window_budget{},
+                    [&](auto& record) { return service.get_budget(connection, record); }
+                );
+            case OK_WINDOW_IOC_GET_OUTPUT:
+                return answer(
+                    call,
+                    argument,
+                    ok_window_output{},
+                    [&](auto& record) { return service.get_output(connection, record); }
+                );
+            case OK_WINDOW_IOC_GET_DESKTOPS:
+                return answer(
+                    call,
+                    argument,
+                    ok_window_desktops{},
+                    [&](auto& record) { return service.get_desktops(connection, record); }
                 );
             case OK_WINDOW_IOC_CREATE_DESKTOP:
                 return result(create_desktop(connection, call, argument));
@@ -734,44 +1073,61 @@ public:
     i64 read(ModuleFile& file, const ModuleCall& call, uptr address, usize size, u64&) override
     {
         std::array<ok_window_event, read_chunk> events{};
-        const usize room = size / sizeof(ok_window_event);
+        auto& connection = *static_cast<Connection*>(file.private_data);
+        constexpr usize stride = sizeof(ok_window_event);
+        const usize room = size / stride;
         if (!room)
         {
             return -OK_EINVAL;
         }
         // Checked first: an event that was taken cannot be put back.
         const usize wanted = room < events.size() ? room : events.size();
-        if (!native_module_user_range(call, address, wanted * sizeof(ok_window_event), true))
+        if (!native_module_user_range(call, address, wanted * stride, true))
         {
             return -OK_EFAULT;
         }
         const auto count = [&]
         {
             const Guard guard(lock);
-            return service.read(*static_cast<Connection*>(file.private_data), {events.data(), wanted});
+            if ((connection.service_role() || (!connection.ended && service.private_input(connection)))
+                && !connection.opened_by(call.pid, call.euid))
+            {
+                return Result<usize>{Status::permission("not the input endpoint")};
+            }
+            return service.read(connection, {events.data(), wanted});
         }();
         if (!count)
         {
             return result(count.status());
         }
-        const usize bytes = count.value() * sizeof(ok_window_event);
+        wake(); // A reader may have caught up with its input.
+        const usize bytes = count.value() * stride;
         const auto copied = native_module_copy_to_user(call, address, events.data(), bytes);
         return copied ? static_cast<i64>(bytes) : result(copied);
     }
 
-    u32 poll(ModuleFile& file, const ModuleCall*) override
+    u32 poll(ModuleFile& file, const ModuleCall* call) override
     {
         const auto& connection = *static_cast<const Connection*>(file.private_data);
         const Guard guard(lock);
+        if ((connection.service_role() || (!connection.ended && service.private_input(connection)))
+            && (!call || !connection.opened_by(call->pid, call->euid)))
+        {
+            return connection.ended || connection.opener_retired ? module_poll_hup : module_poll_err;
+        }
         return (service.readable(connection) ? module_poll_in : 0U) | (connection.ended ? module_poll_hup : 0U);
     }
 
-    i64 mmap(ModuleFile& file, const ModuleCall&, const ModuleMapRequest& request, ModuleMapping& mapping) override
+    i64 mmap(ModuleFile& file, const ModuleCall& call, const ModuleMapRequest& request, ModuleMapping& mapping) override
     {
         auto& connection = *static_cast<Connection*>(file.private_data);
         const bool write = request.protection & OK_PROT_WRITE;
         {
             const Guard guard(lock);
+            if (connection.service_role() && !connection.ended && !connection.opened_by(call.pid, call.euid))
+            {
+                return -OK_EPERM;
+            }
             if (!compositor_file(file))
             {
                 auto buffer = service.map_buffer(connection, request.offset, request.length, write);
@@ -779,11 +1135,14 @@ public:
                 {
                     return result(buffer.status());
                 }
-                mapping = {buffer.value(), 0, false, connection.desktop->greeter};
+                auto& picture = *buffer.value();
+                const bool reserved = picture.service && !picture.mappings;
+                ++picture.mappings;
+                mapping = {&picture, 0, false, reserved};
                 return 0;
             }
         }
-        if (!user::native::zap_module_mappings)
+        if (!user::native::zap_module_file_mappings)
         {
             return -OK_ENXIO;
         }
@@ -795,13 +1154,13 @@ public:
         i64 error = -OK_ENXIO;
         {
             const Guard guard(lock);
-            if (!revoking)
+            if (!revoking && connection.opened_by(call.pid, call.euid))
             {
                 auto buffer = service.map_buffer(connection, request.offset, request.length, write);
                 if (buffer)
                 {
-                    *view = {views, buffer.value(), 1, false};
-                    views = view;
+                    *view = {buffer.value(), 1};
+                    viewer = &file;
                     mapping = {view, 0, true};
                     return 0;
                 }
@@ -820,7 +1179,7 @@ public:
             const Guard guard(lock);
             const auto& view = *static_cast<const PictureView*>(object);
             mapped = view.buffer;
-            if (page < mapped->pages && (revoking || view.revoked))
+            if (page < mapped->pages && (revoking || static_cast<const Connection*>(file.private_data)->ended))
             {
                 fault = {zero_page, memory::MappingAttribute::cached};
                 return 0;
@@ -848,7 +1207,9 @@ public:
             ++static_cast<PictureView*>(object)->references;
             return;
         }
-        Service::duplicate_mapping(*static_cast<Buffer*>(object));
+        auto& picture = *static_cast<Buffer*>(object);
+        ++picture.mappings;
+        Service::duplicate_mapping(picture);
     }
 
     void map_close(ModuleFile& file, void* object) override
@@ -861,7 +1222,9 @@ public:
         static_cast<void>(run(
             [&](Retired& retired)
             {
-                service.unmap_buffer(*static_cast<Buffer*>(object), retired);
+                auto& picture = *static_cast<Buffer*>(object);
+                --picture.mappings;
+                service.unmap_buffer(picture, retired);
                 return Status::success();
             }
         ));
@@ -882,38 +1245,27 @@ public:
 
     void seat_lost(u32 pending, bool blanked) override
     {
+        audio::revoke_session();
         // Redirect faults first. Keep the scene until every translation is gone.
-        for (;;)
+        const ModuleFile* mapped{};
         {
-            PictureView* view{};
-            {
-                const Guard guard(lock);
-                view = views;
-                if (!view)
-                {
-                    revoking = false;
-                    service.seat_lost(pending, blanked);
-                    decoders = {};
-                    break;
-                }
-                revoking = true;
-                ++view->references;
-            }
-            const auto zapped = user::native::zap_module_mappings(view, 0, 0);
-            if (zapped)
-            {
-                const Guard guard(lock);
-                views = view->next;
-                view->revoked = true;
-            }
-            close_view(*view);
-            if (!zapped)
-            {
-                retry_ = true;
-                pending_ = pending;
-                blanked_ = blanked;
-                return;
-            }
+            const Guard guard(lock);
+            mapped = viewer;
+            revoking = true;
+        }
+        if (mapped && !user::native::zap_module_file_mappings(mapped))
+        {
+            retry_ = true;
+            pending_ = pending;
+            blanked_ = blanked;
+            return;
+        }
+        {
+            const Guard guard(lock);
+            viewer = nullptr;
+            revoking = false;
+            service.seat_lost(pending, blanked); // Its connection ends: its faults stay redirected.
+            decoders = {};
         }
         retry_ = false;
         wake();
@@ -925,8 +1277,19 @@ public:
         {
             seat_lost(pending_, blanked_);
         }
-        const Guard guard(lock);
-        return revoking ? 0 : service.cover(nanoseconds);
+        u64 generation{};
+        {
+            const Guard guard(lock);
+            service.tick(nanoseconds);
+            generation = revoking ? 0 : service.cover(nanoseconds);
+        }
+        wake();
+        return generation;
+    }
+
+    bool retirement_pending() const override
+    {
+        return retry_;
     }
 
     void retirement_blanked(u32 displays) override
@@ -952,16 +1315,16 @@ public:
         wake();
     }
 
-    bool begin_present(u32 display) override
+    Result<bool> begin_present(u32 display, u32 serial) override
     {
         const Guard guard(lock);
-        return !revoking && service.begin_present(display);
+        return revoking ? Result<bool>{false} : service.begin_present(display, serial);
     }
 
-    void presented(u32 display) override
+    void presented(u32 display, u32 serial) override
     {
         const Guard guard(lock);
-        service.presented(display);
+        service.presented(display, serial);
     }
 
     void input_lost(u32 device, u64 now_ns) override
@@ -1002,6 +1365,28 @@ private:
 
 constinit SeatInput seat_input{};
 } // namespace
+
+bool reserved_open(u32 pid, u32 uid)
+{
+    const Guard guard(lock);
+    return service.pending_open(pid, uid);
+}
+
+void retire_process(u64 pid)
+{
+    bool manager{};
+    static_cast<void>(run(
+        [&](Retired& retired)
+        {
+            manager = service.retire_process(static_cast<u32>(pid), retired);
+            return Status::success();
+        }
+    ));
+    if (manager)
+    {
+        audio::revoke_session();
+    }
+}
 
 Status start_service()
 {

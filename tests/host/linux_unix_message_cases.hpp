@@ -107,10 +107,7 @@ void unix_messages(Kernel& kernel, sched::ProcessId pid, usize number_slot, std:
             kernel.scheduler().open_description(id)->references == 2
             && kernel.scheduler().open_description(id)->unix_queue_references == 1
         );
-        for (const auto& slot : resources.files.entries())
-        {
-            CHECK(!slot.reservation);
-        }
+        CHECK(!resources.files.has_reservations());
     }
     initialize(C::max_control_bytes);
     CHECK(call(true, C::cmsg_cloexec) == 4);
@@ -145,6 +142,26 @@ void unix_messages(Kernel& kernel, sched::ProcessId pid, usize number_slot, std:
         mock::memory.back() == std::byte{'s'}
         && C::load(memory(header_at + C::control_length_offset, C::word_bytes)) == 0
     );
+    const auto receiver = resources.files.entry(pair.value()[1])->description;
+    CHECK(kernel.scheduler().unix_options(receiver, {}, {}, true));
+    CHECK(kernel.posix().write(pair.value()[0], short_data));
+    initialize(C::max_control_bytes);
+    CHECK(call(true) == 1);
+    CHECK(C::load(memory(control_at + C::word_bytes + 4, 4)) == 2);
+    CHECK(C::load(memory(control_at + C::cmsg_header_bytes, 4)) == pid);
+    CHECK(C::load(memory(control_at + C::cmsg_header_bytes + 4, 4)) == kernel.posix().uid());
+    initialize(C::cmsg_header_bytes + 4, 1, true);
+    CHECK(call(false) == 4);
+    initialize(96);
+    CHECK(call(true) == 4);
+    constexpr usize prefix = (C::cmsg_header_bytes + 12 + C::word_bytes - 1) & ~(C::word_bytes - 1);
+    CHECK(C::load(memory(control_at + prefix + C::word_bytes + 4, 4)) == C::rights_type);
+    const auto passed = static_cast<i32>(C::load(memory(control_at + prefix + C::cmsg_header_bytes, 4)));
+    CHECK(resources.files.entry(passed)->description == id && kernel.posix().close(passed));
+    CHECK(kernel.posix().write(pair.value()[0], short_data));
+    initialize(C::cmsg_header_bytes - 1);
+    CHECK(call(true) == 1 && C::load(memory(header_at + C::flags_offset, 4)) == C::control_truncated);
+    CHECK(kernel.scheduler().unix_options(receiver, {}, {}, false));
     if constexpr (!Native && C::numbers.socketcall)
     {
         initialize(C::cmsg_header_bytes + 4, 1, true);

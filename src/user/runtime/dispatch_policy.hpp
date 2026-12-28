@@ -18,8 +18,9 @@
 // Unlocked since WP7a: every row of the I/O families (fd, vfs, pipe, unix,
 // tty, net, poll) and getrandom. The runtime's route still sends a call to
 // the lock (a bail-out) where its handler is not lock-safe yet: a caller
-// with sibling threads, a call in progress, a signal mask for a wait (see
-// SMP_SCALING_WP7A.md).
+// with sibling threads, a signal mask for a wait or most continuations.
+// Pipe and UNIX stream transfers can resume from the owner's retained pin.
+// Ordinary console output also runs free.
 //
 // Unlocked since WP7b: the process family's lineage reads (getppid, getpgid,
 // getpgrp, getsid: under the task table), the caller's own ids (getuid,
@@ -50,8 +51,8 @@ enum class LockMode : u8
 
 inline constexpr usize linux_operation_count = static_cast<usize>(lu::Operation::count);
 inline constexpr usize profile_count = static_cast<usize>(lu::Profile::count);
-// Native syscall numbers are sparse; pty_pair is the highest.
-inline constexpr usize native_syscall_limit = static_cast<usize>(syscall::Number::pty_pair) + 1;
+// Native syscall numbers are sparse; job_query is the highest.
+inline constexpr usize native_syscall_limit = static_cast<usize>(syscall::Number::job_query) + 1;
 
 using LinuxLockTable = std::array<LockMode, linux_operation_count>;
 using NativeLockTable = std::array<LockMode, native_syscall_limit>;
@@ -481,6 +482,7 @@ inline constexpr std::array converted_families{
         case N::newfstatat_v2:
         case N::rename:
         case N::renameat:
+        case N::renameat2:
         case N::link:
         case N::linkat:
         case N::symlink:
@@ -522,10 +524,15 @@ inline constexpr std::array converted_families{
             return Family::net;
         case N::pty_pair:
             return Family::tty;
+        case N::child_events:
         case N::wait4:
             return Family::wait;
         case N::exit:
         case N::exit_group:
+        case N::job_create:
+        case N::job_fork:
+        case N::job_signal:
+        case N::job_query:
         case N::fork:
         case N::execve:
         case N::getppid:

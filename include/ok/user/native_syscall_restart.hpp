@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/abi/linux_desktop.hpp"
 #include "ok/abi/linux_native.hpp"
 #include "ok/abi/linux_termios.hpp"
 #include "ok/abi/linux_udp_call.hpp"
@@ -33,8 +34,10 @@ struct RestartAdapter
         child_wait,
         pipe_write,
         linux_udp_receive,
+        tcp_connect,
         terminal_control,
-        module_call
+        module_call,
+        fork_process
     };
 
     struct Site
@@ -85,6 +88,15 @@ struct RestartAdapter
         {
             return Family::pipe_write;
         }
+        const auto number = call.value().number;
+        const auto command = static_cast<u32>(call.value().arguments[1]);
+        if (number == abi::linux_user::DesktopCodec<Selected>::flock
+            || ((Codec::syscall_number(abi::linux_user::Operation::fcntl) == number
+                 || Codec::syscall_number(abi::linux_user::Operation::fcntl64) == number)
+                && (command == 7 || command == 14 || command == 35)))
+        {
+            return Family::module_call;
+        }
         const auto ioctl = Codec::syscall_number(abi::linux_user::Operation::ioctl);
         if (ioctl && call.value().number == *ioctl)
         {
@@ -107,6 +119,12 @@ struct RestartAdapter
         if ((pread && call.value().number == *pread) || (pwrite && call.value().number == *pwrite))
         {
             return Family::module_call;
+        }
+        using Operation = abi::linux_user::Operation;
+        if (Codec::syscall_number(Operation::fork) == number || Codec::syscall_number(Operation::vfork) == number
+            || Codec::syscall_number(Operation::clone) == number)
+        {
+            return Family::fork_process;
         }
         const auto wait4 = Codec::syscall_number(abi::linux_user::Operation::wait4);
         const auto waitid = Codec::syscall_number(abi::linux_user::Operation::waitid);

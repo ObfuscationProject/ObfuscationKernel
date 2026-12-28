@@ -5,6 +5,7 @@
 #include "ok/core/types.hpp"
 #include "ok/interrupt/interrupt.hpp"
 #include "ok/smp/lock.hpp"
+#include "ok/smp/return_work.hpp"
 
 #include <array>
 #include <atomic>
@@ -183,12 +184,9 @@ using IrqHandler = void (*)(void* context, IrqLine line);
 //
 // SMP: line records, handler lists, statistics and every chip
 // read-modify-write sequence sit under one irq_router lock, taken with
-// interrupts masked and never held while a handler runs. A drain claims a
-// line's pending flag by atomic exchange and then, under the lock, the line's
-// `running` word (the draining CPU), so one CPU at a time runs that line's
-// handlers, from a snapshot. A drain that finds the line running elsewhere
-// gives the pending flag back and skips it; the running CPU, after clearing
-// `running`, checks `pending` again and serves the line once more. Handlers
+// interrupts masked and never held while a handler runs. A drain claims
+// pending work, running ownership and a handler snapshot under that lock.
+// Other drains leave a running line pending for its owner's recheck. Handlers
 // of different lines run concurrently on different CPUs.
 //
 // A chip that drops edges arriving while a line is masked (the x86 I/O APIC;
@@ -198,8 +196,8 @@ using IrqHandler = void (*)(void* context, IrqLine line);
 //
 // unbind() removes the handler under the lock and then waits, outside it and
 // serving this CPU's interrupts, until no other CPU runs the line's handlers,
-// so the caller may free the handler's context once it returns. A handler that
-// unbinds its own line does not wait for itself.
+// so the caller may free the context after success. A local snapshot must
+// finish before removing any of its handlers.
 template <IrqChip Chip>
 class IrqRouter final : private NonCopyable
 {
@@ -216,13 +214,122 @@ public:
 
     // The first handler configures the line, routes it to `target` on a
     // routable chip (to CPU 0 when `target` cannot take it) and unmasks it.
-    Status bind(IrqLine line, IrqTrigger trigger, IrqHandler handler, void* context, smp::CpuId target = 0)
+    Status bind(
+        IrqLine line,
+        IrqTrigger trigger,
+        IrqHandler handler,
+        void* context,
+        smp::CpuId target = 0,
+        uptr callback = 0,
+        const void* binding = nullptr
+    )
+    {
+        Guard guard(lock_);
+        return bind_locked(line, trigger, handler, context, target, callback, binding);
+    }
+
+    struct PairLine
+    {
+        IrqLine line;
+        IrqTrigger trigger;
+        void* context;
+        smp::CpuId target;
+    };
+
+    Status bind_pair(PairLine first, PairLine second, IrqHandler handler, uptr callback)
+    {
+        Guard guard(lock_);
+        if (first.line == second.line || running_here(first.line) || running_here(second.line))
+        {
+            return Status::busy("paired IRQ lines overlap or run locally");
+        }
+        const auto install = [&](PairLine item)
+        { return bind_locked(item.line, item.trigger, handler, item.context, item.target, callback, item.context); };
+        if (auto status = install(first); !status)
+        {
+            return status;
+        }
+        auto result = install(second);
+        if (!result)
+        {
+            // No drain can see the temporary entry under the router lock.
+            auto& entry = lines_[first.line];
+            if (entry.count == 1 && !chip_.mask(first.line))
+            {
+                bump(controller_errors_);
+            }
+            erase(entry, entry.count - 1);
+        }
+        return result;
+    }
+
+    Status unbind_pair(IrqLine a, void* first, IrqLine b, void* second)
+    {
+        if (a == b || a >= max_irq_lines || b >= max_irq_lines)
+        {
+            return Status::invalid_argument("invalid IRQ pair");
+        }
+        {
+            Guard guard(lock_);
+            if (running_here(a) || running_here(b))
+            {
+                return Status::busy("local drain owns paired IRQ");
+            }
+            auto index = [&](IrqLine line, void* owner)
+            {
+                usize i{};
+                while (i < lines_[line].count && lines_[line].handlers[i].binding != owner)
+                {
+                    ++i;
+                }
+                return i;
+            };
+            const auto i = index(a, first), j = index(b, second);
+            if (!first || !second || i == lines_[a].count || j == lines_[b].count)
+            {
+                return Status::not_found("incomplete IRQ pair");
+            }
+            if (lines_[a].count == 1)
+            {
+                if (auto status = chip_.mask(a); !status)
+                {
+                    return status;
+                }
+            }
+            if (lines_[b].count == 1)
+            {
+                if (auto status = chip_.mask(b); !status)
+                {
+                    if (lines_[a].count == 1 && !running(a) && !lines_[a].pending.load() && !chip_.unmask(a))
+                    {
+                        bump(controller_errors_);
+                    }
+                    return status;
+                }
+            }
+            erase(lines_[a], i);
+            erase(lines_[b], j);
+        }
+        wait_not_running(lines_[a]);
+        wait_not_running(lines_[b]);
+        return {};
+    }
+
+private:
+    Status bind_locked(
+        IrqLine line,
+        IrqTrigger trigger,
+        IrqHandler handler,
+        void* context,
+        smp::CpuId target,
+        uptr callback,
+        const void* binding
+    )
     {
         if (line >= chip_.line_count() || line >= max_irq_lines || handler == nullptr)
         {
             return Status{StatusCode::invalid_argument, "irq line out of range or without handler"};
         }
-        Guard guard(lock_);
         auto& entry = lines_[line];
         for (usize i = 0; i < entry.count; ++i)
         {
@@ -260,7 +367,7 @@ public:
                 }
             }
         }
-        entry.handlers[entry.count++] = {handler, context};
+        entry.handlers[entry.count++] = {handler, context, callback, binding};
         if (entry.count == 1)
         {
             if (auto unmasked = chip_.unmask(line); !unmasked.ok())
@@ -272,12 +379,17 @@ public:
         return Status::success();
     }
 
+public:
     // Removes one handler; the line is masked when its last handler goes.
-    Status unbind(IrqLine line, IrqHandler handler, void* context)
+    Status unbind(IrqLine line, IrqHandler handler, void* context, const void* binding = nullptr, bool try_only = false)
     {
         if (line >= max_irq_lines)
         {
             return Status{StatusCode::not_found, "irq line not bound"};
+        }
+        if (!smp::check_class_wait("irq unbind waits for a running handler"))
+        {
+            return Status::denied("cannot unbind an IRQ in this context");
         }
         auto result = Status::not_found("irq handler not bound to this line");
         auto& entry = lines_[line];
@@ -285,25 +397,28 @@ public:
             Guard guard(lock_);
             for (usize i = 0; i < entry.count; ++i)
             {
-                if (entry.handlers[i].handler != handler || entry.handlers[i].context != context)
+                if (entry.handlers[i].handler != handler || entry.handlers[i].context != context
+                    || entry.handlers[i].binding != binding)
                 {
                     continue;
                 }
-                for (usize j = i + 1; j < entry.count; ++j)
+                if (running_here(line) || (try_only && running(line)))
                 {
-                    entry.handlers[j - 1] = entry.handlers[j];
+                    return Status::busy("drain still owns device callback");
                 }
-                entry.handlers[--entry.count] = {};
+                if (entry.count == 1)
+                {
+                    if (auto status = chip_.mask(line); !status)
+                    {
+                        return status;
+                    }
+                }
+                erase(entry, i);
                 result = Status::success();
-                if (entry.count == 0)
-                {
-                    reset(entry);
-                    result = chip_.mask(line);
-                }
                 break;
             }
         }
-        if (result.code() != StatusCode::not_found)
+        if (!try_only && result.code() != StatusCode::not_found)
         {
             wait_not_running(entry);
         }
@@ -405,6 +520,7 @@ public:
 
     [[nodiscard]] bool bound(IrqLine line) const
     {
+        Guard guard(lock_);
         return line < max_irq_lines && lines_[line].count != 0;
     }
 
@@ -420,7 +536,11 @@ public:
             {
                 const auto handler = reinterpret_cast<uptr>(entry.handlers[i].handler);
                 const auto context = reinterpret_cast<uptr>(entry.handlers[i].context);
-                if ((handler >= begin && handler - begin < size) || (context >= begin && context - begin < size))
+                const auto callback = entry.handlers[i].callback;
+                const auto binding = reinterpret_cast<uptr>(entry.handlers[i].binding);
+                if ((handler >= begin && handler - begin < size) || (context >= begin && context - begin < size)
+                    || (binding && binding >= begin && binding - begin < size)
+                    || (callback && callback >= begin && callback - begin < size))
                 {
                     ++found;
                 }
@@ -459,6 +579,8 @@ public:
                     bump(controller_errors_);
                 }
                 bump(delivered_[line]);
+                // New sharers append after the handlers eligible for this event.
+                lines_[line].pending_count = lines_[line].count;
                 lines_[line].pending.store(true, std::memory_order_release);
                 any_pending_.store(true, std::memory_order_seq_cst);
                 claimed = true;
@@ -476,7 +598,7 @@ public:
     // Bottom half: runs every pending line's handlers once and re-enables it.
     usize drain()
     {
-        if (!any_pending_.exchange(false, std::memory_order_acq_rel))
+        if (smp::current_cpu() >= smp::max_cpus || !any_pending_.exchange(false, std::memory_order_acq_rel))
         {
             return 0;
         }
@@ -487,18 +609,14 @@ public:
             auto& entry = lines_[line];
             // The recheck after the handlers: an edge that arrived while they
             // ran (an unmasked I/O APIC line), or a pending flag a concurrent
-            // drain gave back, is served now, once. A line that is pending
+            // drain left pending, is served now, once. A line that is pending
             // again after that (a device that keeps edging) is left for the
             // next drain, so it cannot hold this one on a single line.
             for (usize pass = 0; entry.pending.load(std::memory_order_relaxed); ++pass)
             {
                 if (pass == drain_passes)
                 {
-                    any_pending_.store(true, std::memory_order_seq_cst);
-                    break;
-                }
-                if (!entry.pending.exchange(false, std::memory_order_acq_rel))
-                {
+                    republish();
                     break;
                 }
                 // This CPU owns the line until it unmasks it and clears
@@ -507,30 +625,40 @@ public:
                 usize count = 0;
                 {
                     Guard guard(lock_);
+                    // An unbind may have dropped the event since the scan.
+                    if (!entry.pending.load(std::memory_order_relaxed))
+                    {
+                        break;
+                    }
                     if (entry.running.load(std::memory_order_relaxed) != 0)
                     {
                         // Another CPU (or this one, from inside a handler)
                         // runs the line: it serves the flag at its recheck.
-                        entry.pending.store(true, std::memory_order_relaxed);
-                        any_pending_.store(true, std::memory_order_seq_cst);
+                        republish();
                         break;
                     }
+                    entry.pending.store(false, std::memory_order_relaxed);
+                    entry.retired = false;
                     entry.running.store(self, std::memory_order_relaxed);
                     running_lines_.store(running_lines_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
                     handlers = entry.handlers;
-                    count = entry.count;
+                    count = entry.pending_count;
                 }
                 // A handler may be module code bound since this CPU last
                 // synchronized (ok/arch/code_publication.hpp).
                 arch::synchronize_published_code();
                 for (usize i = 0; i < count; ++i)
                 {
+                    auto& current = invoking_[smp::current_cpu()];
+                    const auto previous = current;
+                    current = handlers[i];
                     handlers[i].handler(handlers[i].context, line);
+                    current = previous;
                 }
                 Guard guard(lock_);
                 bump(serviced_[line]);
                 ++serviced;
-                if (entry.count != 0 && !chip_.unmask(line).ok())
+                if (!entry.retired && !entry.pending.load(std::memory_order_relaxed) && !chip_.unmask(line).ok())
                 {
                     bump(controller_errors_);
                 }
@@ -551,6 +679,23 @@ public:
     [[nodiscard]] bool running(IrqLine line) const
     {
         return line < max_irq_lines && lines_[line].running.load(std::memory_order_acquire) != 0;
+    }
+
+    // Only this CPU reads its innermost callback, including during nested drains.
+    [[nodiscard]] bool invoking(IrqHandler handler, const void* context) const
+    {
+        if (smp::current_cpu() >= smp::max_cpus)
+        {
+            return false;
+        }
+        const auto& current = invoking_[smp::current_cpu()];
+        return current.handler == handler && current.context == context;
+    }
+
+    [[nodiscard]] bool running_here(IrqLine line) const
+    {
+        return line < max_irq_lines
+               && lines_[line].running.load(std::memory_order_relaxed) == running_value(smp::current_cpu());
     }
 
     // Some line may be pending (sequentially consistent with the top half's
@@ -581,12 +726,21 @@ public:
     }
 
 private:
+    // CPU 0 may have checked while a drain owned the pending bit.
+    void republish()
+    {
+        any_pending_.store(true, std::memory_order_seq_cst);
+        smp::return_work[0].post();
+    }
+
     using Guard = smp::RankedSpinGuard<smp::LockRank::irq_router>;
 
     struct Handler
     {
         IrqHandler handler{nullptr};
         void* context{nullptr};
+        uptr callback{}; // A module callback behind a kernel wrapper.
+        const void* binding{};
     };
 
     struct Line
@@ -598,6 +752,11 @@ private:
         std::atomic<smp::CpuId> target{0};
         // Placed by retarget(), which follow() leaves alone.
         bool pinned{false};
+        // The last unbind sets it: a drain that still runs the old handlers
+        // must not unmask the line, which may have a new binding by then.
+        bool retired{false};
+        // The first handlers, those bound when the pending event arrived.
+        usize pending_count{0};
         std::atomic<bool> pending{false};
         // The CPU running the handlers (running_value), 0 when none. Set and
         // cleared under the lock; unbind() waits for it without the lock.
@@ -624,7 +783,6 @@ private:
         {
             return;
         }
-        static_cast<void>(smp::check_class_wait("irq unbind waits for a running handler"));
         const smp::SpinningScope spinning;
         while (busy())
         {
@@ -655,6 +813,24 @@ private:
         }
     }
 
+    // The removed handler takes its share of a pending event along.
+    static void erase(Line& entry, usize i)
+    {
+        for (usize j = i + 1; j < entry.count; ++j)
+        {
+            entry.handlers[j - 1] = entry.handlers[j];
+        }
+        if (i < entry.pending_count)
+        {
+            --entry.pending_count;
+        }
+        entry.handlers[--entry.count] = {};
+        if (entry.count == 0)
+        {
+            reset(entry);
+        }
+    }
+
     static void reset(Line& entry)
     {
         entry.handlers = {};
@@ -662,12 +838,15 @@ private:
         entry.trigger = IrqTrigger::edge;
         entry.target.store(0, std::memory_order_relaxed);
         entry.pinned = false;
+        entry.retired = true;
+        entry.pending_count = 0;
         entry.pending.store(false, std::memory_order_relaxed);
     }
 
     Chip& chip_;
-    smp::RankedSpinLock<smp::LockRank::irq_router> lock_{};
+    mutable smp::RankedSpinLock<smp::LockRank::irq_router> lock_{};
     std::array<Line, max_irq_lines> lines_{};
+    std::array<Handler, smp::max_cpus> invoking_{};
     std::array<std::atomic<usize>, max_irq_lines> delivered_{};
     std::array<std::atomic<usize>, max_irq_lines> serviced_{};
     std::atomic<bool> any_pending_{false};

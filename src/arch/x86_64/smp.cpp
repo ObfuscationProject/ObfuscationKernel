@@ -195,7 +195,6 @@ enum SyncOp : u32
     sync_sample = 1,
     sync_adjust = 2,
     sync_add_offset = 3,
-    sync_finish = 4, // admitted: leave and enter the kernel
 };
 
 // The boot CPU writes the first line, the starting CPU the second, so each
@@ -207,8 +206,7 @@ enum SyncOp : u32
 // them.
 struct TscChannel
 {
-    alignas(64) std::atomic<u32> open{}; // the boot CPU still talks to this CPU
-    std::atomic<u32> command{};          // sequence << 3 | SyncOp
+    alignas(64) std::atomic<u32> command{}; // sequence << 3 | SyncOp
     std::atomic<u64> argument{};
     alignas(64) std::atomic<u32> ready{}; // sync_ready | features | skew_*
     std::atomic<u32> answer{};            // sequence << 1 | refused
@@ -327,11 +325,6 @@ public:
         return post(sync_add_offset, static_cast<u64>(offset));
     }
 
-    bool admit() noexcept
-    {
-        return post(sync_finish, 0) == tsc::Reply::done;
-    }
-
 private:
     // Waits for the answer on the raw TSC: the boot CPU's offset is zero.
     tsc::Reply post(SyncOp op, u64 argument) noexcept
@@ -432,9 +425,7 @@ void report_tsc(ok::smp::CpuId cpu, u32 features, const tsc::Outcome& outcome, c
     console("\n");
 }
 
-// The boot CPU's half, after the STARTUP IPIs: the CPU joins its channel
-// within the ready timeout, or it is unsynced. Only a verified CPU is told
-// to enter the kernel; any other finds its channel closed and parks.
+// A missing or late answer fails the start before admission.
 tsc::Verdict synchronize_tsc(ok::smp::CpuId cpu) noexcept
 {
     auto& channel = tsc_channels[cpu];
@@ -459,15 +450,9 @@ tsc::Verdict synchronize_tsc(ok::smp::CpuId cpu) noexcept
         features = ready & (boot_tsc_features | skew_tsc | skew_software); // what both CPUs have
         BootLink link{channel, (features & feature_tsc_adjust) != 0, timeout};
         outcome = tsc::synchronize(link, policy);
-        if (outcome.verdict != tsc::Verdict::unsynced && !link.admit())
-        {
-            outcome.verdict = tsc::Verdict::unsynced;
-            outcome.failure = tsc::Failure::silent;
-        }
     }
     start_failures[cpu] =
         outcome.verdict == tsc::Verdict::unsynced ? unsynced_reason(ready != 0, outcome.failure) : std::string_view{};
-    channel.open.store(0, std::memory_order_release);
     // One line per CPU: a hotplug restart repeats the handshake silently.
     if ((tsc_measured & (u32{1} << cpu)) == 0)
     {
@@ -503,35 +488,24 @@ u32 inject_skew(ok::smp::CpuId cpu) noexcept
 }
 #endif
 
-// The starting CPU's half, on its own CpuLocal: answer until the boot CPU
-// admits this CPU (true) or closes the channel (false).
-bool follow_tsc_sync(ok::smp::CpuId cpu) noexcept
+// Answers carry measurements only. The requester decides admission.
+void follow_tsc_sync(ok::smp::CpuId cpu) noexcept
 {
     auto& channel = tsc_channels[cpu];
-    if (channel.open.load(std::memory_order_acquire) == 0)
-    {
-        return false;
-    }
+    auto& state = ok::smp::cpu_record(cpu).state;
     u32 features = tsc_features();
 #if defined(OK_X86_TSC_SKEW_TEST)
     features |= inject_skew(cpu);
 #endif
     channel.ready.store(sync_ready | features, std::memory_order_release);
     u32 seen = 0;
-    for (;;)
+    while (state.load(std::memory_order_acquire) == static_cast<u8>(ok::smp::CpuState::starting))
     {
-        u32 command;
-        while ((command = channel.command.load(std::memory_order_acquire)) >> 3 == seen)
+        const auto command = channel.command.load(std::memory_order_acquire);
+        if (command >> 3 == seen)
         {
-            if (channel.open.load(std::memory_order_acquire) == 0)
-            {
-                return false;
-            }
             ArchOperations::spin_pause();
-        }
-        if (channel.open.load(std::memory_order_acquire) == 0)
-        {
-            return false;
+            continue;
         }
         seen = command >> 3;
         bool refused = false;
@@ -559,21 +533,17 @@ bool follow_tsc_sync(ok::smp::CpuId cpu) noexcept
                 break;
         }
         channel.answer.store(seen << 1 | (refused ? 1u : 0u), std::memory_order_release);
-        if ((command & 7) == sync_finish)
-        {
-            return true;
-        }
     }
 }
 
-// Set by a CPU right before it halts for good; start() clears it before INIT.
-constinit std::atomic<bool> parked_cpus[ok::smp::max_cpus]{};
+// Set before STARTUP and cleared by park or INIT.
+constinit std::atomic<bool> released_cpus[ok::smp::max_cpus]{};
 
 // Where a CPU the boot CPU did not admit, or one hotplug stopped, stays: no
 // clock reads, no stack or record use; only INIT takes it out.
 [[noreturn]] void park(ok::smp::CpuId cpu) noexcept
 {
-    parked_cpus[cpu].store(true, std::memory_order_release);
+    released_cpus[cpu].store(false, std::memory_order_release);
     for (;;)
     {
         asm volatile("cli; hlt" : : : "memory");
@@ -686,6 +656,10 @@ Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
     {
         return Status::invalid_argument("x86 secondary stack lies outside the boot identity map");
     }
+    // A halted CPU can still take an NMI on its old TSS until INIT.
+    send_icr(hardware_id, delivery_init_assert);
+    send_icr(hardware_id, delivery_init_deassert);
+    delay_ns(10'000'000);
     execution::x86::prepare_cpu(cpu, static_cast<u32>(hardware_id));
 
     const usize size = static_cast<usize>(ok_x86_smp_trampoline_end - ok_x86_smp_trampoline);
@@ -712,15 +686,9 @@ Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
     channel.command.store(0, std::memory_order_relaxed);
     channel.ready.store(0, std::memory_order_relaxed);
     channel.answer.store(0, std::memory_order_relaxed);
-    channel.open.store(1, std::memory_order_release);
-    parked_cpus[cpu].store(false, std::memory_order_relaxed);
+    released_cpus[cpu].store(true, std::memory_order_release);
     asm volatile("mfence" : : : "memory");
 
-    // INIT, then STARTUP at the trampoline page; a second STARTUP only if the
-    // first was not taken.
-    send_icr(hardware_id, delivery_init_assert);
-    send_icr(hardware_id, delivery_init_deassert);
-    delay_ns(10'000'000);
     constexpr u32 vector = trampoline_base >> 12;
     send_icr(hardware_id, delivery_startup | vector);
     delay_ns(200'000);
@@ -733,9 +701,6 @@ Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
     // bring-up marks it offline.
     if (synchronize_tsc(cpu) == tsc::Verdict::unsynced)
     {
-        // Back to wait-for-SIPI before another start rewrites the page, so a
-        // CPU that is merely late does not run on into the kernel.
-        abandon(cpu, hardware_id);
         return Status::io_error("x86 secondary TSC was not synchronized");
     }
     return Status::success();
@@ -779,6 +744,11 @@ void wait_local() noexcept
     asm volatile("sti; hlt; cli" : : : "memory");
 }
 
+void setup_local(ok::smp::CpuId) noexcept
+{
+    prepare_secondary_apic();
+}
+
 void stop_local() noexcept
 {
     // INIT and STARTUP still reach a CPU whose local timer is masked and that
@@ -794,19 +764,21 @@ void park_self(ok::smp::CpuId cpu) noexcept
 
 bool parked(ok::smp::CpuId cpu, u64) noexcept
 {
-    return cpu < ok::smp::max_cpus && parked_cpus[cpu].load(std::memory_order_acquire);
+    return cpu < ok::smp::max_cpus && !released_cpus[cpu].load(std::memory_order_acquire);
 }
 
 // INIT puts the CPU back into wait-for-SIPI wherever it is; waiting for a
 // STARTUP, it is as parked as park() leaves it.
 void abandon(ok::smp::CpuId cpu, u64 hardware_id) noexcept
 {
+    // Validation can fail before any STARTUP was sent.
+    if (cpu >= ok::smp::max_cpus || parked(cpu, hardware_id))
+    {
+        return;
+    }
     send_icr(hardware_id, delivery_init_assert);
     send_icr(hardware_id, delivery_init_deassert);
-    if (cpu < ok::smp::max_cpus)
-    {
-        parked_cpus[cpu].store(true, std::memory_order_release);
-    }
+    released_cpus[cpu].store(false, std::memory_order_release);
 }
 
 } // namespace ok::arch::smp
@@ -817,10 +789,6 @@ extern "C" [[noreturn]] void ok_x86_smp_secondary_entry(ok::smp::CpuId cpu)
     const ok::u32 mxcsr = 0x1f80;
     asm volatile("fninit; ldmxcsr %0" : : "m"(mxcsr) : "memory");
     ok::arch::execution::x86::load_cpu(cpu);
-    if (!ok::arch::smp::follow_tsc_sync(cpu))
-    {
-        ok::arch::smp::park(cpu);
-    }
-    ok::arch::smp::prepare_secondary_apic();
+    ok::arch::smp::follow_tsc_sync(cpu);
     ok_smp_secondary_main(cpu);
 }

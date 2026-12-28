@@ -24,7 +24,7 @@ NATIVE_CONSOLE_INPUT_HEADERS = (
     "ok/sched/scheduler.hpp", "ok/uapi/syscall.h", "ok/core/types.hpp",
 )
 NATIVE_CONSOLE_INPUT_DEFINES = {
-    "OK_UAPI_VERSION_MAJOR": "0", "OK_UAPI_VERSION_MINOR": "22", "OK_UAPI_VERSION_PATCH": "0",
+    "OK_UAPI_VERSION_MAJOR": "0", "OK_UAPI_VERSION_MINOR": "23", "OK_UAPI_VERSION_PATCH": "0",
     "OK_NATIVE_CONSOLE_LEASE_VERSION": "1", "OK_CONSOLE_EPOCH_MAX": "0x3fffffffU",
     "OK_SYS_CONSOLE_CLAIM": "1028ULL", "OK_SYS_CONSOLE_REVOKE": "1029ULL",
     "OK_SYS_CONSOLE_FLUSH": "1030ULL",
@@ -126,9 +126,9 @@ def validate_native_sessions_profile(headers: Path) -> None:
         '{',
         'inline constexpr std::string_view native_sessions_profile = "bootcpu-serialized-process-group-session-console-pty-jobctl-lifecycle-v4";',
         'inline constexpr u32 native_sessions_version = 4;',
-        'inline constexpr u32 native_sessions_module_abi = 102;',
+        'inline constexpr u32 native_sessions_module_abi = 103;',
         'inline constexpr u32 native_sessions_pid_bits = 32;',
-        'inline constexpr u32 native_sessions_process_capacity = 64;',
+        'inline constexpr u32 native_sessions_process_capacity = 1024;',
         'inline constexpr u32 native_sessions_fork_inherits = 1;',
         'inline constexpr u32 native_sessions_exec_preserves = 1;',
         'inline constexpr u32 native_sessions_reparent_preserves = 1;',
@@ -182,9 +182,9 @@ def validate_native_group_signal_profile(headers: Path) -> None:
         '{',
         'inline constexpr std::string_view native_group_signal_profile = "bootcpu-signed32-current-negative-pgid-probe-all-signals-stop-continue-orphan-hupcont-same-session-cont-partial-v3";',
         'inline constexpr u32 native_group_signal_version = 3;',
-        'inline constexpr u32 native_group_signal_module_abi = 102;',
+        'inline constexpr u32 native_group_signal_module_abi = 103;',
         'inline constexpr u32 native_group_signal_pid_bits = 32;',
-        'inline constexpr u32 native_group_signal_process_capacity = 64;',
+        'inline constexpr u32 native_group_signal_process_capacity = 1024;',
         'inline constexpr u32 native_group_signal_current_group = 1;',
         'inline constexpr u32 native_group_signal_negative_group = 1;',
         'inline constexpr u32 native_group_signal_probe = 1;',
@@ -250,7 +250,7 @@ def validate_native_console_control_profile(headers: Path) -> None:
         '{',
         'inline constexpr std::string_view native_console_control_profile = "bootcpu-lease-epoch-explicit-console-pty-session-foreground-sigttin-sigttou-pid32-ioctl-v2";',
         'inline constexpr u32 native_console_control_version = 2;',
-        'inline constexpr u32 native_console_control_module_abi = 102;',
+        'inline constexpr u32 native_console_control_module_abi = 103;',
         'inline constexpr u32 native_console_control_serialized_boot_cpu = 1;',
         'inline constexpr u32 native_console_control_lease_epoch = 1;',
         'inline constexpr u32 native_console_control_explicit_acquire = 1;',
@@ -327,7 +327,7 @@ def validate_native_pty_profile(headers: Path) -> None:
         '{',
         'inline constexpr std::string_view native_pty_profile = "bootcpu-native-pair-devpts-counted-endpoints-ntty-hangup-v2";',
         'inline constexpr u32 native_pty_version = 2;',
-        'inline constexpr u32 native_pty_module_abi = 102;',
+        'inline constexpr u32 native_pty_module_abi = 103;',
         'inline constexpr u32 native_pty_pair_capacity = 8;',
         'inline constexpr u32 native_pty_queue_capacity = 4096;',
         'inline constexpr u32 native_pty_canonical_capacity = 4096;',
@@ -469,6 +469,68 @@ def require_uapi_records(code: str, records: dict[str, str], label: str) -> None
             raise ValueError(f"kernel SDK {label} UAPI record mismatch: " + name)
 
 
+NATIVE_AUDIO_PROFILE = "ok.audio.playback.v1"
+NATIVE_AUDIO_HEADERS = (
+    "ok/audio/device.hpp", "ok/audio/service.hpp", "ok/audio/node.hpp",
+    "ok/core/module_abi.hpp", "ok/uapi/audio.h", "ok/arch/pci_config.hpp",
+    "ok/interrupt/platform.hpp", "ok/interrupt/irq_chip.hpp",
+)
+NATIVE_AUDIO_DEFINES = {
+    "OK_AUDIO_UAPI_VERSION": "1U", "OK_AUDIO_S16LE": "1U", "OK_AUDIO_RATE": "48000U",
+    "OK_AUDIO_CHANNELS": "2U", "OK_AUDIO_PERIOD_FRAMES": "960U", "OK_AUDIO_PERIOD_BYTES": "3840U",
+    "OK_AUDIO_PERIODS": "6U", "OK_AUDIO_TARGET": "5U", "OK_AUDIO_REFILL": "3U",
+    "OK_AUDIO_ACQUIRED": "1U", "OK_AUDIO_CONFIGURED": "2U", "OK_AUDIO_PREPARED": "3U",
+    "OK_AUDIO_RUNNING": "4U", "OK_AUDIO_DRAINING": "5U", "OK_AUDIO_XRUN": "6U",
+    "OK_AUDIO_POSITION_UNCERTAIN": "1U",
+    "OK_AUDIO_IOC_GET_INFO": "0x6f410001U", "OK_AUDIO_IOC_ACQUIRE": "0x6f410002U",
+    "OK_AUDIO_IOC_CONFIGURE": "0x6f410003U", "OK_AUDIO_IOC_PREPARE": "0x6f410004U",
+    "OK_AUDIO_IOC_START": "0x6f410005U", "OK_AUDIO_IOC_GET_STATUS": "0x6f410006U",
+    "OK_AUDIO_IOC_DRAIN": "0x6f410007U", "OK_AUDIO_IOC_DROP": "0x6f410008U",
+    "OK_AUDIO_IOC_RELEASE": "0x6f410009U", "OK_AUDIO_IOC_SESSION": "0x6f41000aU",
+}
+NATIVE_AUDIO_RECORDS = {
+    "ok_audio_info": "{ uint32_t size; uint32_t version; uint64_t session; uint32_t active; "
+                     "uint32_t format; uint32_t rate; uint32_t channels; uint32_t period_frames; "
+                     "uint32_t periods; uint32_t target; uint32_t refill; char name[48]; uint32_t reserved[2]; }",
+    "ok_audio_session": "{ uint32_t size; uint32_t version; uint64_t generation; uint32_t active; uint32_t reserved; }",
+    "ok_audio_lease": "{ uint32_t size; uint32_t version; uint64_t session; uint64_t generation; uint32_t reserved[2]; }",
+    "ok_audio_config": "{ uint32_t size; uint32_t version; uint64_t session; uint64_t generation; uint32_t format; "
+                       "uint32_t rate; uint32_t channels; uint32_t period_frames; uint32_t periods; uint32_t reserved; }",
+    "ok_audio_status": "{ uint32_t size; uint32_t version; uint64_t session; uint64_t generation; uint64_t epoch; "
+                       "uint64_t submitted_frames; uint64_t completed_frames; uint64_t discarded_frames; "
+                       "uint64_t underruns; uint64_t missed_refills; uint64_t timestamp_ns; uint32_t state; "
+                       "uint32_t queued_periods; uint32_t available_periods; uint32_t latency_frames; "
+                       "uint32_t error; uint32_t flags; }",
+}
+
+
+def validate_native_audio_profile(headers: Path) -> None:
+    """Require the playback publication and the matching fixed-width mixer interface."""
+    for name in NATIVE_AUDIO_HEADERS:
+        if not (headers / name).is_file():
+            raise ValueError("kernel SDK audio header missing: " + name)
+    device = shared_file_contract_code((headers / "ok/audio/device.hpp").read_text())
+    interface = re.findall(r'constexpr\s+std::string_view\s+playback_interface\{"([^"]+)"\};', device)
+    if interface != [NATIVE_AUDIO_PROFILE] or "class PlaybackDevice" not in device:
+        raise ValueError("kernel SDK audio playback interface mismatch")
+    compact = " ".join(device.split())
+    for declaration in ("constexpr u32 position_uncertain = 1;", "constexpr u32 position_underrun = 2;",
+                        "enum class Outcome : u32 { consumed, underrun, lost, missed_refill, };",
+                        "struct Position { u64 submitted; u64 completed; u64 timestamp_ns; u32 available; "
+                        "u32 latency_frames; u32 flags{}; };"):
+        if compact.count(declaration) != 1:
+            raise ValueError("kernel SDK audio completion contract mismatch")
+    abi = (headers / "ok/core/module_abi.hpp").read_text()
+    classes = re.findall(r'enum class ModuleDeviceClass\s*:\s*u8\s*\{([^{}]+)\}', abi)
+    if len(classes) != 1 or re.findall(r'\w+', classes[0]) != [
+            "generic", "entropy", "block", "network", "display", "input", "audio"]:
+        raise ValueError("kernel SDK audio device class mismatch")
+    code, directives = uapi_contract_directives(headers / "ok/uapi/audio.h", "OK_UAPI_AUDIO_H",
+                                                ["#ifndef OK_UAPI_AUDIO_H", "#endif"], "audio")
+    require_uapi_defines(directives, NATIVE_AUDIO_DEFINES, "audio")
+    require_uapi_records(code, NATIVE_AUDIO_RECORDS, "audio")
+
+
 def validate_native_tty_profile(headers: Path) -> None:
     """Admit the bounded N_TTY terminal set: the console and eight PTY slaves."""
     for name in NATIVE_TTY_HEADERS:
@@ -487,7 +549,7 @@ def validate_native_tty_profile(headers: Path) -> None:
         '{',
         'inline constexpr std::string_view native_tty_profile = "bootcpu-ntty-template-console-pts8-devfs-ptmx-tty-console-v1";',
         'inline constexpr u32 native_tty_version = 1;',
-        'inline constexpr u32 native_tty_module_abi = 102;',
+        'inline constexpr u32 native_tty_module_abi = 103;',
         'inline constexpr u32 native_tty_serialized_boot_cpu = 1;',
         'inline constexpr u32 native_tty_terminal_capacity = 9;',
         'inline constexpr u32 native_tty_pts_capacity = 8;',
@@ -552,6 +614,54 @@ def validate_native_tty_profile(headers: Path) -> None:
     validate_native_console_control_profile(headers)
 
 
+NATIVE_PROCESS_JOBS_PROFILE = "creator-fd-fork-seal-empty-poll-v1"
+NATIVE_PROCESS_JOBS_HEADER = "ok/user/native_process_jobs_profile.hpp"
+NATIVE_PROCESS_JOBS_CALLS = {"job_create": 1037, "job_fork": 1038, "job_signal": 1039, "job_query": 1040}
+
+
+def validate_native_process_jobs_profile(headers: Path) -> None:
+    """Keep both syscall tables, the native record and the advertised limits together."""
+    for name in (NATIVE_PROCESS_JOBS_HEADER, "ok/sched/process_jobs.hpp", "ok/sched/task_table.hpp",
+                 "ok/syscall/syscall.hpp", "ok/uapi/syscall.h"):
+        if not (headers / name).is_file():
+            raise ValueError("kernel SDK process jobs header missing: " + name)
+    source = (headers / NATIVE_PROCESS_JOBS_HEADER).read_text()
+    lines = [" ".join(line.split()) for line in source.split("\n") if line.strip()]
+    if lines != [
+        '#pragma once', '#include "ok/core/types.hpp"', '#include <string_view>', 'namespace ok::user', '{',
+        f'inline constexpr std::string_view native_process_jobs_profile = "{NATIVE_PROCESS_JOBS_PROFILE}";',
+        'inline constexpr u32 native_process_jobs_version = 1;',
+        'inline constexpr u32 native_process_jobs_module_abi = 103;',
+        'inline constexpr u32 native_process_jobs_capacity = 64;',
+        'inline constexpr u32 native_process_jobs_depth = 1;',
+        'inline constexpr u32 native_process_jobs_process_capacity = 1024;',
+        'inline constexpr u32 native_process_jobs_info_bytes = 8;',
+        'inline constexpr u32 native_process_jobs_delivery_budget = 8;',
+        '} // namespace ok::user',
+    ]:
+        raise ValueError("kernel SDK native process jobs profile mismatch")
+    jobs = shared_file_contract_code((headers / "ok/sched/process_jobs.hpp").read_text(), preserve_strings=False)
+    tasks = shared_file_contract_code((headers / "ok/sched/task_table.hpp").read_text(), preserve_strings=False)
+    for code, name, field in ((jobs, "max_process_jobs", "capacity"),
+                              (jobs, "max_job_depth", "depth"),
+                              (jobs, "job_signal_budget", "delivery_budget"),
+                              (tasks, "max_processes", "process_capacity")):
+        values = re.findall(rf"(?m)^\s*inline\s+constexpr\s+usize\s+{name}\s*=\s*([0-9]+)\s*;", code)
+        if len(values) != 1 or f"inline constexpr u32 native_process_jobs_{field} = {values[0]};" not in lines:
+            raise ValueError("kernel SDK process jobs scheduler limit mismatch: " + name)
+    code, directives = uapi_contract_directives(headers / "ok/uapi/syscall.h", "OK_UAPI_SYSCALL_H",
+                                                ["#ifndef OK_UAPI_SYSCALL_H", "#endif"], "process jobs")
+    defines = {"OK_SYS_" + name.upper(): str(value) + "ULL" for name, value in NATIVE_PROCESS_JOBS_CALLS.items()}
+    require_uapi_defines(directives, {**defines, "OK_NATIVE_PROCESS_JOBS_VERSION": "1U",
+                                     "OK_JOB_KILL_ON_CLOSE": "1U", "OK_JOB_SEALED": "2U",
+                                     "OK_JOB_SENDING": "4U"}, "process jobs")
+    require_uapi_records(code, {"ok_job_info": "{ uint32_t live; uint32_t flags; }"}, "process jobs")
+    table = shared_file_contract_code((headers / "ok/syscall/syscall.hpp").read_text())
+    for name, number in NATIVE_PROCESS_JOBS_CALLS.items():
+        if re.findall(r"(?m)^\s*" + name + r"\s*=\s*([^,]+),", table) != [str(number)]:
+            raise ValueError("kernel SDK process jobs syscall mismatch: " + name)
+
+
 NATIVE_JOB_CONTROL_PROFILE = "bootcpu-overlay-stop-cont-wuntraced-wcontinued-pgrp-wait-nocldstop-owed-kernel-v1"
 NATIVE_JOB_CONTROL_PROFILE_HEADER = "ok/user/native_job_control_profile.hpp"
 NATIVE_JOB_CONTROL_HEADERS = (
@@ -589,11 +699,11 @@ def validate_native_job_control_profile(headers: Path) -> None:
         '{',
         'inline constexpr std::string_view native_job_control_profile = "bootcpu-overlay-stop-cont-wuntraced-wcontinued-pgrp-wait-nocldstop-owed-kernel-v1";',
         'inline constexpr u32 native_job_control_version = 1;',
-        'inline constexpr u32 native_job_control_module_abi = 102;',
+        'inline constexpr u32 native_job_control_module_abi = 103;',
         'inline constexpr u32 native_job_control_serialized_boot_cpu = 1;',
-        'inline constexpr u32 native_job_control_process_capacity = 64;',
+        'inline constexpr u32 native_job_control_process_capacity = 1024;',
         'inline constexpr u32 native_job_control_signal_max = 64;',
-        'inline constexpr u32 native_job_control_owed_kernel_records = 64;',
+        'inline constexpr u32 native_job_control_owed_kernel_records = 1024;',
         'inline constexpr u32 native_job_control_sigaction_bytes = 24;',
         'inline constexpr u32 native_job_control_cld_stopped = 5;',
         'inline constexpr u32 native_job_control_cld_continued = 6;',
@@ -662,7 +772,7 @@ def validate_native_metadata_profile(headers: Path) -> None:
                 "namespace ok::user", "{",
                 'inline constexpr std::string_view native_metadata_profile = "checked-mode-root-owner-u32-v1";',
                 "inline constexpr u32 native_metadata_version = 1;",
-                "inline constexpr u32 native_metadata_module_abi = 102;", "} // namespace ok::user"]
+                "inline constexpr u32 native_metadata_module_abi = 103;", "} // namespace ok::user"]
     if lines != expected:
         raise ValueError("kernel SDK native metadata profile mismatch")
     validate_module_abi(headers / "ok/core/module.hpp")
@@ -940,18 +1050,18 @@ def validate_directory_create_profile(headers: Path) -> None:
     """Require the explicit bounded directory producer/consumer contract."""
     for name in DIRECTORY_CREATE_PROFILE_HEADERS:
         if not (headers / name).is_file():
-            raise ValueError("SDK102 directory-create contract header is missing: " + name)
+            raise ValueError("SDK103 directory-create contract header is missing: " + name)
     source = shared_file_contract_code((headers / DIRECTORY_CREATE_PROFILE_HEADER).read_text())
     name = "ext4_directory_create_profile"
     pattern = rf'^[ \t]*inline[ \t]+constexpr[ \t]+std::string_view[ \t]+{name}[ \t]*=[ \t]*"([^"\n]+)"[ \t]*;[ \t]*$'
     if contract_declaration_values(source, name, pattern) != [DIRECTORY_CREATE_PROFILE]:
-        raise ValueError("SDK102 directory-create profile mismatch")
-    for name, kind, expected in (("ext4_directory_create_module_abi", "u32", "102"),
+        raise ValueError("SDK103 directory-create profile mismatch")
+    for name, kind, expected in (("ext4_directory_create_module_abi", "u32", "103"),
                                  ("ext4_directory_create_home_capacity", "usize", "8"),
                                  ("ext4_directory_create_owner_buffers", "usize", "9")):
         pattern = rf"^[ \t]*inline[ \t]+constexpr[ \t]+{kind}[ \t]+{name}[ \t]*=[ \t]*([0-9]+)[ \t]*;[ \t]*$"
         if contract_declaration_values(source, name, pattern) != [expected]:
-            raise ValueError("SDK102 directory-create contract mismatch: " + name)
+            raise ValueError("SDK103 directory-create contract mismatch: " + name)
 
 
 UNIX_PATHNAME_PROFILE_HEADER = "ok/sched/unix_pathname_sdk_profile.hpp"
@@ -966,13 +1076,13 @@ UNIX_PATHNAME_PROFILE_HEADERS = (
 def validate_unix_pathname_profile(headers: Path) -> None:
     for name in UNIX_PATHNAME_PROFILE_HEADERS:
         if not (headers / name).is_file():
-            raise ValueError("SDK102 UNIX pathname contract header is missing: " + name)
+            raise ValueError("SDK103 UNIX pathname contract header is missing: " + name)
     source = shared_file_contract_code((headers / UNIX_PATHNAME_PROFILE_HEADER).read_text())
     for name in ("native_unix_pathname_profile", "linux_unix_pathname_profile"):
         pattern = rf'^[ \t]*inline[ \t]+constexpr[ \t]+std::string_view[ \t]+{name}[ \t]*=[ \t]*"([^"\n]+)"[ \t]*;[ \t]*$'
         if contract_declaration_values(source, name, pattern) != [UNIX_PATHNAME_PROFILE]:
-            raise ValueError("SDK102 UNIX pathname profile mismatch: " + name)
-    for name, kind, expected in (("unix_pathname_module_abi", "u32", "102"),
+            raise ValueError("SDK103 UNIX pathname profile mismatch: " + name)
+    for name, kind, expected in (("unix_pathname_module_abi", "u32", "103"),
             ("unix_pathname_endpoint_capacity", "usize", "128"),
             ("unix_pathname_backlog_capacity", "usize", "16"),
             ("unix_pathname_address_capacity", "usize", "110"),
@@ -980,7 +1090,7 @@ def validate_unix_pathname_profile(headers: Path) -> None:
             ("unix_pathname_peer_credentials_bytes", "usize", "12")):
         pattern = rf"^[ \t]*inline[ \t]+constexpr[ \t]+{kind}[ \t]+{name}[ \t]*=[ \t]*([0-9]+)[ \t]*;[ \t]*$"
         if contract_declaration_values(source, name, pattern) != [expected]:
-            raise ValueError("SDK102 UNIX pathname contract mismatch: " + name)
+            raise ValueError("SDK103 UNIX pathname contract mismatch: " + name)
 
 
 UDP_PROFILE_HEADER = "ok/net/native_udp_sdk_profile.hpp"
@@ -1018,14 +1128,14 @@ def validate_futex_wake_operation_profile(headers: Path) -> None:
     """Require the explicit atomic-word two-key contract, without claiming execution."""
     for name in FUTEX_WAKE_OPERATION_PROFILE_HEADERS:
         if not (headers / name).is_file():
-            raise ValueError("SDK102 futex wake-operation contract header is missing: " + name)
+            raise ValueError("SDK103 futex wake-operation contract header is missing: " + name)
     source = shared_file_contract_code((headers / FUTEX_WAKE_OPERATION_PROFILE_HEADER).read_text())
     for name in ("native_futex_wake_operation_profile", "linux_futex_wake_operation_profile"):
         pattern = rf'^[ \t]*inline[ \t]+constexpr[ \t]+std::string_view[ \t]+{name}[ \t]*=[ \t]*"([^"\n]+)"[ \t]*;[ \t]*$'
         if contract_declaration_values(source, name, pattern) != [FUTEX_WAKE_OPERATION_PROFILE]:
-            raise ValueError("SDK102 futex wake-operation profile mismatch: " + name)
+            raise ValueError("SDK103 futex wake-operation profile mismatch: " + name)
     for name, kind, expected in (
-            ("native_futex_wake_operation_module_abi", "u32", "102"),
+            ("native_futex_wake_operation_module_abi", "u32", "103"),
             ("native_futex_wake_operation_word_bits", "usize", "32"),
             ("native_futex_wake_operation_operand_bits", "usize", "12"),
             ("native_futex_wake_operation_shift_bits", "usize", "5"),
@@ -1039,7 +1149,7 @@ def validate_futex_wake_operation_profile(headers: Path) -> None:
             ("native_futex_wake_operation_cross_process_clone_vm", "u32", "0")):
         pattern = rf"^[ \t]*inline[ \t]+constexpr[ \t]+{kind}[ \t]+{name}[ \t]*=[ \t]*([0-9]+)[ \t]*;[ \t]*$"
         if contract_declaration_values(source, name, pattern) != [expected]:
-            raise ValueError("SDK102 futex wake-operation contract mismatch: " + name)
+            raise ValueError("SDK103 futex wake-operation contract mismatch: " + name)
 
 
 FUTEX_REQUEUE_PROFILE_HEADER = "ok/user/native_futex_requeue_sdk_profile.hpp"
@@ -1055,21 +1165,21 @@ def validate_futex_requeue_profile(headers: Path) -> None:
     """Require the exact implemented source slice; metadata is not execution."""
     for name in FUTEX_REQUEUE_PROFILE_HEADERS:
         if not (headers / name).is_file():
-            raise ValueError("SDK102 futex requeue contract header is missing: " + name)
+            raise ValueError("SDK103 futex requeue contract header is missing: " + name)
     source = shared_file_contract_code((headers / FUTEX_REQUEUE_PROFILE_HEADER).read_text())
     for name in ("native_futex_requeue_profile", "linux_futex_requeue_profile"):
         pattern = rf'^[ \t]*inline[ \t]+constexpr[ \t]+std::string_view[ \t]+{name}[ \t]*=[ \t]*"([^"\n]+)"[ \t]*;[ \t]*$'
         if contract_declaration_values(source, name, pattern) != [FUTEX_REQUEUE_PROFILE]:
-            raise ValueError("SDK102 futex requeue profile mismatch: " + name)
+            raise ValueError("SDK103 futex requeue profile mismatch: " + name)
     for name, kind, expected in (
-            ("native_futex_requeue_module_abi", "u32", "102"),
+            ("native_futex_requeue_module_abi", "u32", "103"),
             ("native_futex_requeue_word_bits", "usize", "32"),
             ("native_futex_requeue_operation_count", "usize", "2"),
             ("native_futex_requeue_linux_operation", "usize", "3"),
             ("native_futex_cmp_requeue_linux_operation", "usize", "4"),
             ("native_futex_requeue_private_flag", "usize", "128"),
             ("native_futex_requeue_key_domains", "usize", "2"),
-            ("native_futex_requeue_waiter_capacity", "usize", "64"),
+            ("native_futex_requeue_waiter_capacity", "usize", "1024"),
             ("native_futex_requeue_sequence_bits", "usize", "64"),
             ("native_futex_requeue_original_continuation_preserved", "u32", "1"),
             ("native_futex_requeue_same_key_sequence_preserved", "u32", "1"),
@@ -1084,7 +1194,7 @@ def validate_futex_requeue_profile(headers: Path) -> None:
     ):
         pattern = rf"^[ \t]*inline[ \t]+constexpr[ \t]+{kind}[ \t]+{name}[ \t]*=[ \t]*([0-9]+)[ \t]*;[ \t]*$"
         if contract_declaration_values(source, name, pattern) != [expected]:
-            raise ValueError("SDK102 futex requeue contract mismatch: " + name)
+            raise ValueError("SDK103 futex requeue contract mismatch: " + name)
 
 
 def shared_file_contract_code(source: str, preserve_strings: bool = True) -> str:
@@ -1096,7 +1206,7 @@ def shared_file_contract_code(source: str, preserve_strings: bool = True) -> str
     approximating C++ raw-string restoration of preprocessing transformations.
     """
     if re.search(r"\\[ \t]*\r?\n", source):
-        raise ValueError("SDK102 contract markers cannot use physical line continuations")
+        raise ValueError("SDK103 contract markers cannot use physical line continuations")
     output: list[str] = []
     index = 0
     raw_start = re.compile(r'(?:u8|[uUL])?R"([^ ()\\\t\v\f\r\n]{0,16})\(')
@@ -1114,7 +1224,7 @@ def shared_file_contract_code(source: str, preserve_strings: bool = True) -> str
         if source.startswith("/*", index):
             end = source.find("*/", index + 2)
             if end < 0:
-                raise ValueError("SDK102 contract has an unterminated comment")
+                raise ValueError("SDK103 contract has an unterminated comment")
             end += 2
             output.append(mask(source[index:end]))
             index = end
@@ -1125,7 +1235,7 @@ def shared_file_contract_code(source: str, preserve_strings: bool = True) -> str
             end_token = ")" + raw[1] + '"'
             end = source.find(end_token, raw.end())
             if end < 0:
-                raise ValueError("SDK102 contract has an unterminated raw string")
+                raise ValueError("SDK103 contract has an unterminated raw string")
             end += len(end_token)
             output.append(mask(source[index:end]))
             index = end
@@ -1135,10 +1245,10 @@ def shared_file_contract_code(source: str, preserve_strings: bool = True) -> str
             end = index + 1
             while end < len(source) and source[end] != quote:
                 if source[end] == "\n":
-                    raise ValueError("SDK102 contract has an invalid multiline quoted literal")
+                    raise ValueError("SDK103 contract has an invalid multiline quoted literal")
                 end += 2 if source[end] == "\\" else 1
             if end >= len(source):
-                raise ValueError("SDK102 contract has an unterminated quoted literal")
+                raise ValueError("SDK103 contract has an unterminated quoted literal")
             end += 1
             value = source[index:end]
             output.append(value if preserve_strings and quote == '"' else mask(value))
@@ -1148,7 +1258,7 @@ def shared_file_contract_code(source: str, preserve_strings: bool = True) -> str
         index += 1
     code = "".join(output)
     if re.search(r"^[ \t\v\f]*(?:#|%:)[ \t\v\f]*(?:if|ifdef|ifndef|elif|else|endif|define|undef)\b", code, re.MULTILINE):
-        raise ValueError("SDK102 contract markers must be unconditional and free of local macros")
+        raise ValueError("SDK103 contract markers must be unconditional and free of local macros")
     return code
 
 
@@ -1192,20 +1302,20 @@ def validate_shared_file_profile(headers: Path) -> None:
     """Require exact typed declarations in the named bounded contract header."""
     for name in SHARED_FILE_PROFILE_HEADERS:
         if not (headers / name).is_file():
-            raise ValueError("SDK102 shared-file contract header is missing: " + name)
+            raise ValueError("SDK103 shared-file contract header is missing: " + name)
     source = shared_file_contract_code((headers / SHARED_FILE_PROFILE_HEADER).read_text())
     for name, expected in (("native_shared_file_profile", NATIVE_SHARED_FILE_PROFILE),
                            ("linux_shared_file_profile", LINUX_SHARED_FILE_PROFILE)):
         pattern = rf'^[ \t]*inline[ \t]+constexpr[ \t]+std::string_view[ \t]+{name}[ \t]*=[ \t]*"([^"\n]+)"[ \t]*;[ \t]*$'
         if contract_declaration_values(source, name, pattern) != [expected]:
-            raise ValueError("SDK102 shared-file profile mismatch: " + name)
+            raise ValueError("SDK103 shared-file profile mismatch: " + name)
     # Profile v3 has no fixed file or page-count bound; the pool's quotas apply.
-    for name, kind, expected in (("native_shared_file_module_abi", "u32", "102"),
+    for name, kind, expected in (("native_shared_file_module_abi", "u32", "103"),
                                  ("native_shared_file_page_size", "usize", "4096"),
                                  ("native_shared_file_supported_seals", "u32", "15")):
         pattern = rf"^[ \t]*inline[ \t]+constexpr[ \t]+{kind}[ \t]+{name}[ \t]*=[ \t]*([0-9]+)[ \t]*;[ \t]*$"
         if contract_declaration_values(source, name, pattern) != [expected]:
-            raise ValueError("SDK102 shared-file contract marker mismatch: " + name)
+            raise ValueError("SDK103 shared-file contract marker mismatch: " + name)
 
 
 BOOT_ARCHIVE_RECEIPT_PREFIX = "[kernel-sdk] boot-archive-construction-v1 "
@@ -1284,7 +1394,7 @@ def validate_tcp_profile(headers: Path) -> None:
     """Require real typed declarations for bounded client and prepared accept profiles."""
     for name in TCP_PROFILE_HEADERS:
         if not (headers / name).is_file():
-            raise ValueError("SDK102 TCP contract header is missing: " + name)
+            raise ValueError("SDK103 TCP contract header is missing: " + name)
     source = shared_file_contract_code((headers / TCP_PROFILE_HEADER).read_text())
     for name, expected in (("native_tcp_profile", NATIVE_TCP_PROFILE),
                            ("linux_tcp_profile", LINUX_TCP_PROFILE),
@@ -1292,52 +1402,52 @@ def validate_tcp_profile(headers: Path) -> None:
                            ("linux_tcp_accept_profile", LINUX_TCP_ACCEPT_PROFILE)):
         pattern = rf'^[ \t]*inline[ \t]+constexpr[ \t]+std::string_view[ \t]+{name}[ \t]*=[ \t]*"([^"\n]+)"[ \t]*;[ \t]*$'
         if contract_declaration_values(source, name, pattern) != [expected]:
-            raise ValueError("SDK102 TCP profile mismatch: " + name)
-    for name, expected in (("native_tcp_module_abi", "102"), ("native_tcp_stream_capacity", "16"),
-                           ("native_tcp_connection_capacity", "8"), ("native_tcp_listener_capacity", "4"),
-                           ("native_tcp_backlog_capacity", "4"), ("native_tcp_send_capacity", "1024"),
-                           ("native_tcp_receive_capacity", "1024"), ("native_tcp_segment_capacity", "536"),
+            raise ValueError("SDK103 TCP profile mismatch: " + name)
+    for name, expected in (("native_tcp_module_abi", "103"), ("native_tcp_stream_capacity", "192"),
+                           ("native_tcp_connection_capacity", "160"), ("native_tcp_listener_capacity", "32"),
+                           ("native_tcp_backlog_capacity", "64"), ("native_tcp_send_capacity", "16384"),
+                           ("native_tcp_receive_capacity", "16384"), ("native_tcp_segment_capacity", "1460"),
                            ("native_tcp_poll_budget", "8")):
         kind = "u32" if name == "native_tcp_module_abi" else "usize"
         pattern = rf"^[ \t]*inline[ \t]+constexpr[ \t]+{kind}[ \t]+{name}[ \t]*=[ \t]*([0-9]+)[ \t]*;[ \t]*$"
         if contract_declaration_values(source, name, pattern) != [expected]:
-            raise ValueError("SDK102 TCP contract marker mismatch: " + name)
+            raise ValueError("SDK103 TCP contract marker mismatch: " + name)
 
 
 def validate_udp_profile(headers: Path) -> None:
     """Require the existing bounded UDP values as actual typed declarations."""
     for name in UDP_PROFILE_HEADERS:
         if not (headers / name).is_file():
-            raise ValueError("SDK102 UDP contract header is missing: " + name)
+            raise ValueError("SDK103 UDP contract header is missing: " + name)
     source = shared_file_contract_code((headers / UDP_PROFILE_HEADER).read_text())
     for name, expected in (("native_udp_profile", NATIVE_UDP_PROFILE),
                            ("linux_udp_profile", LINUX_UDP_PROFILE),
                            ("native_udp_connected_profile", CONNECTED_UDP_PROFILE)):
         pattern = rf'^[ \t]*inline[ \t]+constexpr[ \t]+std::string_view[ \t]+{name}[ \t]*=[ \t]*"([^"\n]+)"[ \t]*;[ \t]*$'
         if contract_declaration_values(source, name, pattern) != [expected]:
-            raise ValueError("SDK102 UDP profile mismatch: " + name)
-    for name, expected in (("native_udp_module_abi", "102"), ("native_udp_socket_capacity", "16"),
+            raise ValueError("SDK103 UDP profile mismatch: " + name)
+    for name, expected in (("native_udp_module_abi", "103"), ("native_udp_socket_capacity", "16"),
                            ("native_udp_queue_capacity", "2"), ("native_udp_datagram_capacity", "1472"),
                            ("native_udp_frame_capacity", "1514")):
         kind = "u32" if name == "native_udp_module_abi" else "usize"
         pattern = rf"^[ \t]*inline[ \t]+constexpr[ \t]+{kind}[ \t]+{name}[ \t]*=[ \t]*([0-9]+)[ \t]*;[ \t]*$"
         if contract_declaration_values(source, name, pattern) != [expected]:
-            raise ValueError("SDK102 UDP contract marker mismatch: " + name)
+            raise ValueError("SDK103 UDP contract marker mismatch: " + name)
 
 
 def validate_common_profile(headers: Path) -> None:
     """Require actual typed declarations for the preserved ext4 common profile."""
     for name in COMMON_HEADERS:
         if not (headers / name).is_file():
-            raise ValueError("SDK102 common-opening header is missing: " + name)
+            raise ValueError("SDK103 common-opening header is missing: " + name)
     source = shared_file_contract_code((headers / COMMON_HEADERS[0]).read_text())
     pattern = r'^[ \t]*inline[ \t]+constexpr[ \t]+std::string_view[ \t]+ext4_common_opening_profile[ \t]*=[ \t]*"([^"\n]+)"[ \t]*;[ \t]*$'
     if contract_declaration_values(source, "ext4_common_opening_profile", pattern) != [COMMON_PROFILE]:
-        raise ValueError("SDK102 common-opening profile declaration mismatch")
-    for name, expected in (("ext4_common_module_abi", "102"), ("ext4_common_session_counter_bits", "64")):
+        raise ValueError("SDK103 common-opening profile declaration mismatch")
+    for name, expected in (("ext4_common_module_abi", "103"), ("ext4_common_session_counter_bits", "64")):
         pattern = rf"^[ \t]*inline[ \t]+constexpr[ \t]+u32[ \t]+{name}[ \t]*=[ \t]*([0-9]+)[ \t]*;[ \t]*$"
         if contract_declaration_values(source, name, pattern) != [expected]:
-            raise ValueError("SDK102 common-opening contract mismatch: " + name)
+            raise ValueError("SDK103 common-opening contract mismatch: " + name)
 
 
 def validate_image(arch: str, image_format: str, payload: bytes) -> None:
@@ -1429,8 +1539,8 @@ def validate_module_abi(header: Path) -> None:
     """Check one actual typed native ABI declaration in the hashed SDK header."""
     source = shared_file_contract_code(header.read_text())
     pattern = r"^[ \t]*inline[ \t]+constexpr[ \t]+u32[ \t]+kernel_module_abi_version[ \t]*=[ \t]*([0-9]+)[ \t]*;[ \t]*$"
-    if contract_declaration_values(source, "kernel_module_abi_version", pattern) != ["102"]:
-        raise ValueError("SDK102 requires the compiled native module ABI102 header")
+    if contract_declaration_values(source, "kernel_module_abi_version", pattern) != ["103"]:
+        raise ValueError("SDK103 requires the compiled native module ABI103 header")
 
 
 def validate_uapi_version(header: Path) -> None:
@@ -1443,11 +1553,11 @@ def validate_uapi_version(header: Path) -> None:
     if any(token in source for token in ('/*', '*/', '"', "'")):
         raise ValueError("kernel SDK UAPI version has unsupported syntax")
     directives = [" ".join(line.split()) for line in source.split("\n") if line.lstrip().startswith("#")]
-    for component, expected in (("MAJOR", "0"), ("MINOR", "22"), ("PATCH", "0")):
+    for component, expected in (("MAJOR", "0"), ("MINOR", "23"), ("PATCH", "0")):
         name = "OK_UAPI_VERSION_" + component
         definitions = [line for line in directives if re.match(r"#define " + name + r"(?:\s|\(|$)", line)]
         if definitions != ["#define " + name + " " + expected]:
-            raise ValueError(f"kernel SDK UAPI version requires UAPI 0.22.0: invalid {component.lower()} version")
+            raise ValueError(f"kernel SDK UAPI version requires UAPI 0.23.0: invalid {component.lower()} version")
 
 
 NATIVE_MODULE_PROFILE = "okmod-elf-rel-v1"
@@ -1639,7 +1749,7 @@ def export(args: argparse.Namespace) -> None:
     scheduler_contract = (args.headers / "ok/sched/scheduler.hpp").read_text()
     for declaration in ("user_init_pid = 1", "create_init_process(", "user_adoption_target("):
         if declaration not in scheduler_contract:
-            raise ValueError("SDK102 lacks designated init/adoption scheduler contract: " + declaration)
+            raise ValueError("SDK103 lacks designated init/adoption scheduler contract: " + declaration)
     validate_uapi_version(args.headers / "ok/uapi/syscall.h")
     validate_common_profile(args.headers)
     validate_udp_profile(args.headers)
@@ -1661,8 +1771,14 @@ def export(args: argparse.Namespace) -> None:
     validate_native_pty_profile(args.headers)
     validate_native_tty_profile(args.headers)
     validate_native_job_control_profile(args.headers)
+    validate_native_process_jobs_profile(args.headers)
     validate_boot_archive_directory_profile(args.headers)
     validate_native_termination_profile(args.headers)
+    validate_native_audio_profile(args.headers)
+    _, directives = uapi_contract_directives(args.headers / "ok/uapi/syscall.h", "OK_UAPI_SYSCALL_H",
+                                             ["#ifndef OK_UAPI_SYSCALL_H", "#endif"], "child events")
+    require_uapi_defines(directives, {"OK_SYS_CHILD_EVENTS": "1036ULL", "OK_NATIVE_CHILD_EVENTS_VERSION": "1U"},
+                         "child events")
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".kernel-sdk-", dir=output.parent) as tmp:
@@ -1687,9 +1803,10 @@ def export(args: argparse.Namespace) -> None:
             raise ValueError(f"compiler target {compiler_target} != {args.triple}")
         compiler_version = subprocess.check_output([str(args.compiler), "-dumpfullversion"], text=True).strip()
         manifest = {
-            "schema": 1, "kernel_version": args.version, "abi_version": 102,
+            "schema": 1, "kernel_version": args.version, "abi_version": 103,
             "arch": args.arch, "mode": args.mode, "triple": args.triple,
             "native_signal_profile": profile,
+            "native_audio_profile": NATIVE_AUDIO_PROFILE,
             "native_init_profile": "designated-pid1-native-linux-adoption-v2",
             "native_termination_profile": NATIVE_TERMINATION_PROFILE,
             "native_credentials_profile": NATIVE_CREDENTIALS_PROFILE,
@@ -1704,6 +1821,7 @@ def export(args: argparse.Namespace) -> None:
             "native_pty_profile": NATIVE_PTY_PROFILE,
             "native_tty_profile": NATIVE_TTY_PROFILE,
             "native_job_control_profile": NATIVE_JOB_CONTROL_PROFILE,
+            "native_process_jobs_profile": NATIVE_PROCESS_JOBS_PROFILE,
             "terminal_reboot_backend": reboot_backend,
             "terminal_poweroff_backend": poweroff_backend,
             "boot_archive_directory_profile": BOOT_ARCHIVE_DIRECTORY_PROFILE,

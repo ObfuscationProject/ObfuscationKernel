@@ -31,7 +31,7 @@ usize partial_output{};
 uptr last_input{};
 usize last_input_size{};
 usize stack_word_copies{};
-usize path_byte_copies{};
+usize path_copies{};
 hw::UserFrame* active_frame{};
 bool mutate_frame_on_stack_copy{};
 } // namespace mock
@@ -165,9 +165,9 @@ Status copy_from_user(const AddressSpace& s, void* out, uptr address, usize size
             mock::mutate_frame_on_stack_copy = false;
         }
     }
-    if (address >= user_begin + 128 && address < user_begin + 384 && size == 1)
+    if (address >= user_begin + 128 && address < user_begin + 384)
     {
-        ++mock::path_byte_copies;
+        ++mock::path_copies;
     }
     return Status::success();
 }
@@ -390,7 +390,7 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
         name("/stat-provider/file");
         mock::forbidden = 0;
         mock::stack_word_copies = 0;
-        mock::path_byte_copies = 0;
+        mock::path_copies = 0;
         mock::mutate_frame_on_stack_copy = false;
     };
     auto unchanged = [&]
@@ -413,7 +413,7 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     reset();
     const auto copies = mock::outputs;
     CHECK(statx(basic) == 0 && mock::outputs == copies + 1);
-    CHECK(mock::path_byte_copies == std::strlen("/stat-provider/file") + 1);
+    CHECK(mock::path_copies == 1u);
     CHECK(mock::stack_word_copies == (P == lu::Profile::mips ? 1u : 0u));
     CHECK(get(0, 4) == 0x7ff && get(4, 4) == 1024 && get(20, 4) == 37 && get(24, 4) == 73);
     CHECK(get(28, 2) == 0100755 && get(32, 8) == 27 && get(40, 8) == 33 && get(48, 8) == 2);
@@ -475,7 +475,7 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
         a[2] = 0x1100;
         const auto q = file.queries;
         CHECK(statx(a) == 0 && file.queries == q + 1);
-        CHECK(mock::path_byte_copies == (null_path ? 1u : 0u));
+        CHECK(mock::path_copies == (null_path ? 1u : 0u));
         for (u64 bad : {0xfeedffffffffull, 0xfeed0000001eull})
         {
             reset();
@@ -530,11 +530,12 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     }
     {
         reset();
-        name("/");
+        name("/"); // a RAM directory has every basic attribute, its times too
         auto a = basic;
         a[4] = 0;
-        CHECK(statx(a) == -95);
+        CHECK(statx(a) == -14);
         unchanged();
+        CHECK(statx(basic) == 0);
     }
     {
         reset();
@@ -580,7 +581,7 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
             unchanged();
             continue;
         }
-        CHECK(mock::path_byte_copies == (operation == O::fstat ? 0u : std::strlen("/stat-provider/file") + 1));
+        CHECK(mock::path_copies == (operation == O::fstat ? 0u : 1u));
         CHECK(get(8, 8) == 27 && get(48, 8) == 33 && get(64, 8) == 2 && get(72, 8) == ~u64{0});
         const usize size = P == lu::Profile::x86_64 ? 144 : 128;
         for (usize i = 2048 + size; i < 2320; ++i)
@@ -604,7 +605,7 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
         reset();
         mock::mutate_frame_on_stack_copy = true;
         CHECK(statx(basic) == 0);
-        CHECK(mock::stack_word_copies == 1 && mock::path_byte_copies == std::strlen("/stat-provider/file") + 1);
+        CHECK(mock::stack_word_copies == 1 && mock::path_copies == 1u);
         CHECK(get(32, 8) == 27 && get(40, 8) == 33);
         reset();
         auto a = basic;
@@ -615,7 +616,7 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
         reset();
         mock::forbidden = hw::user_begin + 1040;
         CHECK(statx(basic) == -14);
-        CHECK(mock::path_byte_copies == 0);
+        CHECK(mock::path_copies == 0);
         unchanged();
         mock::forbidden = 0;
     }

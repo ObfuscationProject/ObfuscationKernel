@@ -30,11 +30,15 @@ links. Signed libc size/block counts and block-size bounds are checked even for
 statx's unsigned wire fields. Every output byte and padding field is initialized.
 
 Ext4 allocation qualification is independent of mount writability and timestamp
-validity. The first admitted subset has canonical inline depth-zero extents or
-supported fast/one-block symlinks, no unsupported inode flags/EA/high fields,
-ordered logical ranges, bounded non-metadata physical ranges without overlap,
-and an exact allocated-block sum equal to i_blocks_lo. Holes consume no blocks.
-Valid but unsupported reduced extent capacities or deeper trees leave allocation
+validity. Inline extents and fast/one-block symlinks are checked in full: ordered
+logical ranges, bounded non-metadata physical ranges without overlap, and an
+exact allocated-block sum equal to i_blocks_lo. Holes consume no blocks; unwritten
+blocks and blocks past the end of the file do. When the extents have a tree of
+their own (a file in more than four pieces, a directory of more than four), the
+recorded i_blocks_lo is the answer after a check of its unit and bounds, as on
+Linux. Hash-tree directories and flags that only say how a file is treated
+(nodump, noatime, sync, append, immutable, notail, dirsync, topdir, project)
+qualify. Reduced extent capacities, EA and high fields leave allocation
 qualification unavailable; detectable malformed counts, ranges or headers return
 EIO. The existing writer admission is unchanged.
 

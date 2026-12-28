@@ -164,6 +164,9 @@ public:
             return Status::denied("shared backend capture has no current canonical native owner");
         }
         const u64 pid = thread->owner, tid = thread->tid;
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(epoch);
+#endif
         const auto epoch = pool_->active_epoch(thread->entry_stack, {pid, tid}, view);
         if (!epoch)
         {
@@ -183,6 +186,9 @@ public:
         Space space = process->resources().native_space;
         // Consume the epoch even on backend failure; replay requires a new entry.
         entry = {lease, epoch.value(), sequence, 0};
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(frame);
+#endif
         Frame frame = thread->native_frame;
         const auto translations = process->resources().mm.translation_sequence.load(std::memory_order_acquire);
         auto trap =
@@ -225,20 +231,21 @@ public:
         }
         if (!trap)
         {
-            // A missing PC translation can be the gap between two executable leaves.
-            // The backend checks the rest of the frame before reporting not_found.
-            if (trap.status().code() == StatusCode::not_found)
+            // A missing PC translation can be the gap between two executable leaves,
+            // or a page of a shared file that a shrink revoked. The backends that
+            // report it as not_found check the rest of the frame before; for the
+            // others a page of a shared file is taken as the reason.
+            auto& resources = process->resources();
+            const sched::AddressSpaceGate::Hold hold(resources.mm);
+            const auto* page = resources.native_pages.view().find(frame.pc);
+            if (trap.status().code() == StatusCode::not_found || (page && page->shm))
             {
-                auto& resources = process->resources();
-                const sched::AddressSpaceGate::Hold hold(resources.mm);
-                if (resources.mm.translation_sequence.load(std::memory_order_relaxed) != translations)
+                if (resources.mm.translation_sequence.load(std::memory_order_relaxed) != translations && page
+                    && (page->flags & arch::execution::page_execute))
                 {
-                    const auto* page = resources.native_pages.view().find(frame.pc);
-                    if (page && (page->flags & arch::execution::page_execute))
-                    {
-                        return Status::would_block("native entry translation changed during the entry");
-                    }
+                    return Status::would_block("native entry translation changed during the entry");
                 }
+                return Status{StatusCode::not_found, trap.status().message()};
             }
             return trap.status();
         }
@@ -285,7 +292,7 @@ public:
     )
     {
         auto* owner = observation.authority_;
-        if (!owner || observation.lease_.pool != owner->pool_ || observation.lease_.slot >= Pool::capacity
+        if (!owner || observation.lease_.pool != owner->pool_ || observation.lease_.slot >= owner->entries_.size()
             || !observation.sequence_ || !canonical(scheduler, process, thread) || !thread.native_active
             || thread.syscall_pending || thread.state != sched::ProcessState::running
             || thread.entry_stack != observation.lease_ || thread.owner != observation.pid_
@@ -317,6 +324,11 @@ public:
         return a.root == b.root && a.slot == b.slot && a.generation == b.generation;
     }
 
+    void fields(auto&& visit)
+    {
+        visit(entries_);
+    }
+
 private:
     static bool canonical(
         sched::SchedulerState& scheduler,
@@ -339,7 +351,7 @@ private:
     Pool* pool_{};
     Entry entry_{};
     // By lease slot: only the CPU the lease is active on touches its record.
-    std::array<Record, Pool::capacity> entries_{};
+    memory::LeaseTable<Record> entries_{};
     // Per CPU (spec 4.14): each CPU tags the sequences of its own entries.
     smp::PerCpuSequence sequence_{};
 };

@@ -335,6 +335,41 @@ void ignored_and_copyout(Kernel& kernel)
     retire(kernel, g);
 }
 
+void changed_disposition(Kernel& kernel)
+{
+    using Codec = native::SignalActionCodec<lu::Profile::x86_64>;
+    for (bool fault : {false, true})
+    {
+        const auto g = create(kernel);
+        auto& scheduler = kernel.scheduler();
+        auto& sleeper = thread(kernel, g.pid, g.peer);
+        thread(kernel, g.pid, g.pid).native_signal_mask.set(10);
+        action(kernel, g, 10, 1);
+        CHECK(scheduler.activate_thread(g.pid, g.peer));
+        sleeper.native_frame.registers[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(lu::Operation::nanosleep);
+        sleeper.syscall_pending = true;
+        bool complete = true;
+        CHECK(native::begin_sleep(kernel, g.pid, mock::now, {1, 0}, false, complete) && !complete);
+        scheduler.settle_park(0, sched::WaitClass::interruptible, false);
+        scheduler.put_prev(0);
+        CHECK(scheduler.activate_thread(g.pid, g.pid));
+        expect(kill(kernel, g, g.pid, 10) == 0 && shared(kernel, g).pending_mask().contains(10));
+        expect(!sleeper.probe && sleeper.queued_cpu == sched::no_cpu);
+
+        const auto bytes = Codec::encode({.handler = handler, .flags = 0x04000004, .restorer = handler + 4});
+        std::memcpy(mock::memory.data() + scratch - hw::user_begin, bytes.data(), bytes.size());
+        mock::write_forbidden = fault ? scratch + 128 : 0;
+        expect(
+            call(kernel, g, g.pid, lu::Operation::rt_sigaction, {10, scratch, scratch + 128, 8}) == (fault ? -14 : 0)
+        );
+        mock::write_forbidden = 0;
+        expect(sleeper.probe && sleeper.queued_cpu != sched::no_cpu);
+        const auto& process = *scheduler.find(g.pid);
+        expect(native::private_sleep_signal_ready(kernel, process, sleeper, scheduler.wait_snapshot(process, sleeper)));
+        retire(kernel, g);
+    }
+}
+
 void permissions_and_lifecycle(Kernel& kernel)
 {
     const auto sender = create(kernel), g = create(kernel);
@@ -623,6 +658,7 @@ void blocked_fatal(Kernel& kernel)
         auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::console_read, 0);
         CHECK(ticket);
         thread(kernel, g.pid, tid).syscall_pending = true;
+        kernel.scheduler().settle_park(0, sched::WaitClass::none, false);
     }
     expect(kill(kernel, sender, g.pid, 10) == -95);
     // A terminating default no thread can take now is the Linux fatal shortcut.
@@ -672,6 +708,7 @@ int main()
     queue_transactions<128>();
     routing(kernel);
     ignored_and_copyout(kernel);
+    changed_disposition(kernel);
     permissions_and_lifecycle(kernel);
     realtime_pressure(kernel);
     nonleader_exec(kernel);

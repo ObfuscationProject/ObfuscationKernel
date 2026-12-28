@@ -2,6 +2,7 @@
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/arch/terminal_power.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/boot/boot_memory.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/native_shutdown.hpp"
@@ -86,39 +87,63 @@ namespace ok::detail
     {
         NativeShutdownBoundary boundary;
         auto action = ok_advance_native_shutdown(boundary);
+        if (action && action.value() == SystemPowerAction::none)
+        {
+            return;
+        }
+        const auto loss = native_shutdown_loss();
+        if (loss.frames || loss.stages)
+        {
+            const auto number = [](u64 value)
+            {
+                char digits[20];
+                auto* end = digits + sizeof(digits);
+                auto* begin = end;
+                do
+                {
+                    *--begin = static_cast<char>('0' + value % 10);
+                    value /= 10;
+                } while (value);
+                platform_write({begin, static_cast<std::size_t>(end - begin)});
+            };
+            platform_write("OK_SHUTDOWN abandoned_frames=");
+            number(loss.frames);
+            platform_write(" abandoned_stages=");
+            number(loss.stages);
+            platform_write("\n");
+        }
         if (!action)
         {
-            platform_write("OK_SHUTDOWN failed=");
+            platform_write("OK_SHUTDOWN clean=0 failed=");
             platform_write(action.status().message());
             platform_write("\n");
+            arch::terminal_power_action(consume_failed_shutdown(boundary));
+        }
+        report_interrupts();
+        const bool clean = !user::native::shutdown_data_lost();
+        if (action.value() == SystemPowerAction::halt)
+        {
+            platform_write(clean ? "OK_SHUTDOWN clean=1 action=halt\n" : "OK_SHUTDOWN clean=0 action=halt\n");
+        }
+        else if (action.value() == SystemPowerAction::reboot)
+        {
+            platform_write(clean ? "OK_SHUTDOWN clean=1 action=reboot\n" : "OK_SHUTDOWN clean=0 action=reboot\n");
+        }
+        else if (action.value() == SystemPowerAction::poweroff)
+        {
+            platform_write(clean ? "OK_SHUTDOWN clean=1 action=poweroff\n" : "OK_SHUTDOWN clean=0 action=poweroff\n");
+        }
+        else
+        {
             arch::terminal_power_action(SystemPowerAction::none);
         }
-        if (action.value() != SystemPowerAction::none)
-        {
-            report_interrupts();
-            if (action.value() == SystemPowerAction::halt)
-            {
-                platform_write("OK_SHUTDOWN clean=1 action=halt\n");
-            }
-            else if (action.value() == SystemPowerAction::reboot)
-            {
-                platform_write("OK_SHUTDOWN clean=1 action=reboot\n");
-            }
-            else if (action.value() == SystemPowerAction::poweroff)
-            {
-                platform_write("OK_SHUTDOWN clean=1 action=poweroff\n");
-            }
-            else
-            {
-                arch::terminal_power_action(SystemPowerAction::none);
-            }
-            arch::terminal_power_action(action.value());
-        }
+        arch::terminal_power_action(action.value());
     };
     // Device interrupts and the idle wait need the native backend's trap
     // vectors, so the native runtime starts the interrupt service before it
     // mounts the root.
     ok::u64 ui_tick_counter = 0;
+    bool audio_pending = false;
     for (;;)
     {
         shutdown_boundary();
@@ -136,14 +161,42 @@ namespace ok::detail
         {
             ok::smp::bkl_unlock();
         }
-        static_cast<void>(ok::interrupt::drain_platform_irqs());
+        if (!native_shutdown_pending() && ok::audio::drain_pending())
+        {
+            // Keep accepting IRQs without halting on a possibly stopped timer.
+            ok::interrupt::service_slice_interrupts();
+        }
+        else
+        {
+            static_cast<void>(ok::interrupt::drain_platform_irqs());
+        }
+        if (!native_shutdown_pending())
+        {
+            if (ok::audio::lifecycle)
+            {
+                const bool notified = ok::interrupt::take_event(ok::interrupt::EventSource::audio) || audio_pending;
+                if (notified || ok::audio::drain_pending())
+                {
+                    audio_pending = !ok::audio::poll_device(notified);
+                }
+            }
+            else
+            {
+                ok::interrupt::discard_event(ok::interrupt::EventSource::audio);
+            }
+        }
         // Retain link failure in the executor; unrelated tasks keep running.
-        static_cast<void>(ok::ok_poll_network());
-        // Storage housekeeping: the root provider's batch commits by age. The
-        // provider serializes itself with its fs_provider gate, and only this
-        // CPU's loop touches the hook state, so it runs outside the BKL too
-        // (inside it on the forced arm and before native userland starts).
-        if (auto now = ok::arch::monotonic_nanoseconds(); now)
+        if (!native_shutdown_pending())
+        {
+            static_cast<void>(ok::ok_poll_network());
+        }
+        // Module kernel tasks, timers and RCU work (GPU plan K1 rows 8 to
+        // 11): CPU 0 is the task CPU; tasks run outside the kernel lock once
+        // native userland runs, like the bottom halves above.
+        const bool tasks_worked = !native_shutdown_pending() && ok::sched::run_kernel_tasks();
+        // One deferred storage slice per turn, outside task and timer callbacks.
+        // A task may have committed shutdown or completed the pending request.
+        if (auto now = ok::arch::monotonic_nanoseconds(); now && !native_shutdown_pending())
         {
             if (auto status = ok::fs::run_storage_housekeeping(now.value()); !status)
             {
@@ -152,14 +205,11 @@ namespace ok::detail
                 platform_write("\n");
             }
         }
-        // Module kernel tasks, timers and RCU work (GPU plan K1 rows 8 to
-        // 11): CPU 0 is the task CPU; tasks run outside the kernel lock once
-        // native userland runs, like the bottom halves above.
-        const bool tasks_worked = ok::sched::run_kernel_tasks();
         if (unlocked)
         {
             ok::interrupt::lock_kernel_serving_interrupts();
         }
+        ok::sched::idle_window.reviewing_clock();
         static_cast<void>(ok::ok_step_userland());
         shutdown_boundary();
         // User CPU hotplug: one request from /sys/devices/system/cpu per pass.
@@ -182,7 +232,8 @@ namespace ok::detail
             ok_platform_debug_exit(0x11u);
             halt_forever();
         }
-        bool did_work = tasks_worked || ok::sched::kernel_tasks_pending();
+        bool did_work =
+            audio_pending || ok::audio::drain_pending() || tasks_worked || ok::sched::kernel_tasks_pending();
         // A driven source is read only after its interrupt posted it; the
         // platform posts it again while bytes remain.
         using ok::interrupt::EventSource;
@@ -221,10 +272,7 @@ namespace ok::detail
             static_cast<void>(ok::ok_debug_shell_tick());
             did_work = true;
         }
-        // With nothing runnable and no event left to serve, wait for a tick or
-        // a device line instead of spinning; profiles without a controller
-        // driver, or whose native runtime did not start the service, keep
-        // polling.
+        // A deadline or device line ends the wait. Without a controller we poll.
         if (did_work)
         {
             ok::smp::bkl_mark_work();
@@ -234,12 +282,26 @@ namespace ok::detail
         {
             // Other CPUs serve their threads while this one waits.
             ok::smp::bkl_unlock();
-            ok::sched::kernel_tasks_idle(true);
-            waited = (!native_userland_started || ok::ok_userland_idle()) && ok::interrupt::idle_until_interrupt();
-            ok::sched::kernel_tasks_idle(false);
-            if (!waited)
+            ok::sched::idle_window.begin();
+            const auto scheduler = native_userland_started ? ok::ok_userland_deadline() : ~ok::u64{0};
+            const auto module = ok::sched::kernel_timer_deadline();
+            const auto timers = scheduler < module ? scheduler : module;
+            const auto network = ok::ok_network_deadline();
+            const auto target = timers < network ? timers : network;
+            if (!native_shutdown_pending() && target && (!native_userland_started || ok::ok_userland_idle())
+                && !ok::sched::kernel_tasks_pending() && !ok::interrupt::events_posted() && !ok::smp::hotplug::pending()
+                && !ok::audio::drain_pending() && ok::sched::idle_window.valid())
             {
-                desktop_idle();
+                waited = ok::interrupt::idle_until_interrupt(target);
+            }
+            ok::sched::idle_window.end();
+            if (!waited && target && !native_shutdown_pending())
+            {
+                if (ok::smp::rcu_enter(ok::smp::RcuMode::idle))
+                {
+                    desktop_idle();
+                    ok::smp::rcu_resume();
+                }
             }
             ok::interrupt::lock_kernel_serving_interrupts();
         }
@@ -311,7 +373,7 @@ extern "C" [[noreturn]] void kernel_main()
     }
     if (status.ok() && ok_boot_archive != nullptr)
     {
-        auto native = ok::ok_start_userland(ok_boot_archive());
+        auto native = ok::ok_start_userland(ok_boot_archive(), ok::window::retire_process);
         if (!native.ok())
         {
             platform_write("OK_NATIVE startup=");
@@ -373,14 +435,52 @@ extern "C" [[noreturn]] void kernel_main()
     halt_forever();
 }
 
+namespace
+{
+// Word accesses may alias any object. Volatile stores keep these loops out of libc.
+using Word [[gnu::may_alias]] = ok::uptr;
+constexpr ok::usize width = sizeof(Word);
+
+ok::usize misalignment(const volatile void* p)
+{
+    return reinterpret_cast<ok::uptr>(p) % width;
+}
+
+template <bool backward>
+void copy_bytes(volatile ok::u8* out, const ok::u8* in, ok::usize count)
+{
+    ok::usize done = 0;
+    const auto byte = [&]()
+    {
+        const auto at = backward ? count - 1 : done;
+        out[at] = in[at];
+        ++done;
+        --count;
+    };
+    if (misalignment(out) == misalignment(in))
+    {
+        while (count && misalignment(out + (backward ? count : done)))
+        {
+            byte();
+        }
+        while (count >= width)
+        {
+            const auto at = backward ? count - width : done;
+            *reinterpret_cast<volatile Word*>(out + at) = *reinterpret_cast<const Word*>(in + at);
+            done += width;
+            count -= width;
+        }
+    }
+    while (count)
+    {
+        byte();
+    }
+}
+} // namespace
+
 extern "C" void* memcpy(void* destination, const void* source, ok::usize count)
 {
-    auto* out = static_cast<ok::u8*>(destination);
-    const auto* in = static_cast<const ok::u8*>(source);
-    for (ok::usize i = 0; i < count; ++i)
-    {
-        out[i] = in[i];
-    }
+    copy_bytes<false>(static_cast<ok::u8*>(destination), static_cast<const ok::u8*>(source), count);
     return destination;
 }
 
@@ -388,43 +488,61 @@ extern "C" void* memmove(void* destination, const void* source, ok::usize count)
 {
     auto* out = static_cast<ok::u8*>(destination);
     const auto* in = static_cast<const ok::u8*>(source);
-    if (out < in)
+    if (reinterpret_cast<ok::uptr>(out) > reinterpret_cast<ok::uptr>(in))
     {
-        for (ok::usize i = 0; i < count; ++i)
-        {
-            out[i] = in[i];
-        }
+        copy_bytes<true>(out, in, count);
     }
     else
     {
-        for (ok::usize i = count; i != 0; --i)
-        {
-            out[i - 1] = in[i - 1];
-        }
+        copy_bytes<false>(out, in, count);
     }
     return destination;
 }
 
 extern "C" void* memset(void* destination, int value, ok::usize count)
 {
-    auto* out = static_cast<ok::u8*>(destination);
-    for (ok::usize i = 0; i < count; ++i)
+    auto* out = static_cast<volatile ok::u8*>(destination);
+    const auto byte = static_cast<ok::u8>(value);
+    const Word word = (~Word{0} / 255) * byte;
+    while (count && misalignment(out))
     {
-        out[i] = static_cast<ok::u8>(value);
+        *out++ = byte;
+        --count;
+    }
+    while (count >= width)
+    {
+        *reinterpret_cast<volatile Word*>(out) = word;
+        out += width;
+        count -= width;
+    }
+    while (count--)
+    {
+        *out++ = byte;
     }
     return destination;
 }
 
 extern "C" int memcmp(const void* lhs, const void* rhs, ok::usize count)
 {
-    const auto* left = static_cast<const ok::u8*>(lhs);
-    const auto* right = static_cast<const ok::u8*>(rhs);
-    for (ok::usize i = 0; i < count; ++i)
+    auto* left = static_cast<const volatile ok::u8*>(lhs);
+    auto* right = static_cast<const volatile ok::u8*>(rhs);
+    while (count)
     {
-        if (left[i] != right[i])
+        // Only equality is independent of byte order.
+        if (count >= width && !misalignment(left) && !misalignment(right)
+            && *reinterpret_cast<const volatile Word*>(left) == *reinterpret_cast<const volatile Word*>(right))
         {
-            return left[i] < right[i] ? -1 : 1;
+            left += width;
+            right += width;
+            count -= width;
+            continue;
         }
+        const int difference = *left++ - *right++;
+        if (difference)
+        {
+            return difference;
+        }
+        --count;
     }
     return 0;
 }

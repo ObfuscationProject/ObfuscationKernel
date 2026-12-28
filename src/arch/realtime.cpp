@@ -1,8 +1,19 @@
 #include "ok/arch/realtime.hpp"
 
 #include "ok/arch/clock.hpp"
+#include "ok/sched/idle_window.hpp"
+#include "ok/smp/bringup.hpp"
 #include "ok/smp/lock.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/time/rtc.hpp"
+
+#if defined(OK_ARCH_TARGET_LOONGARCH64) || defined(OK_ARCH_TARGET_PPC)
+#include "platform_rtc.hpp"
+#endif
+
+#if defined(OK_ARCH_TARGET_PPC)
+#include "ppc/rtc.hpp"
+#endif
 
 namespace ok::arch
 {
@@ -16,11 +27,24 @@ time::RealtimeClock clock{};
 constinit smp::RankedSpinLock<smp::LockRank::realtime_clock> realtime_lock{};
 using RealtimeGuard = smp::RankedSpinLock<smp::LockRank::realtime_clock>::Guard;
 
+#if defined(OK_ARCH_TARGET_LOONGARCH64) || defined(OK_ARCH_TARGET_PPC)
+constinit uptr rtc_base{};
+#endif
+
 #if defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_ARM32) || defined(OK_ARCH_TARGET_RV32)                   \
     || defined(OK_ARCH_TARGET_RV64) || defined(OK_ARCH_TARGET_LOONGARCH64)
 struct DeviceBus
 {
     uptr base;
+
+#if defined(OK_ARCH_TARGET_LOONGARCH64)
+    void write(u32 offset, u32 value)
+    {
+        asm volatile("dbar 0" : : : "memory");
+        *reinterpret_cast<volatile u32*>(base + offset) = value;
+        asm volatile("dbar 0" : : : "memory");
+    }
+#endif
 
     u32 read(u32 offset)
     {
@@ -40,6 +64,26 @@ struct DeviceBus
         asm volatile("dbar 0" : : : "memory");
 #endif
         return value; // Every selected MMIO profile is little-endian.
+    }
+};
+#endif
+
+#if defined(OK_ARCH_TARGET_PPC)
+struct MpcI2c
+{
+    uptr base;
+
+    u8 read(u32 offset)
+    {
+        const auto value = *reinterpret_cast<volatile u8*>(base + offset);
+        asm volatile("eieio" : : : "memory");
+        return value;
+    }
+
+    void write(u32 offset, u8 value)
+    {
+        *reinterpret_cast<volatile u8*>(base + offset) = value;
+        asm volatile("eieio" : : : "memory");
     }
 };
 #endif
@@ -73,6 +117,13 @@ struct CmosBus
 
 } // namespace
 
+#if defined(OK_ARCH_TARGET_LOONGARCH64) || defined(OK_ARCH_TARGET_PPC)
+void install_fdt_clock(uptr base) noexcept
+{
+    rtc_base = base;
+}
+#endif
+
 void install_cmos_clock([[maybe_unused]] CmosClock found) noexcept
 {
 #ifdef OK_ARCH_CMOS_CLOCK
@@ -89,7 +140,11 @@ Result<time::EpochReading> read_epoch_source()
     DeviceBus bus{0x00101000};
     return time::read_goldfish(bus);
 #elif defined(OK_ARCH_TARGET_LOONGARCH64)
-    DeviceBus bus{0x100d0100};
+    if (!rtc_base)
+    {
+        return Status::unsupported("no LS7A clock in device tree");
+    }
+    DeviceBus bus{rtc_base};
     return time::read_ls7a(bus);
 #elif defined(OK_ARCH_CMOS_CLOCK)
     if (!cmos_clock.present)
@@ -99,7 +154,12 @@ Result<time::EpochReading> read_epoch_source()
     CmosBus bus{};
     return time::read_mc146818(bus, cmos_clock.century_index);
 #elif defined(OK_ARCH_TARGET_PPC)
-    return Status::unsupported("DS1338 full era and MPC I2C transport are not qualified");
+    if (!rtc_base)
+    {
+        return Status::unsupported("no ppce500 clock in device tree");
+    }
+    MpcI2c bus{rtc_base};
+    return ppc::read_ds1338(bus);
 #else
 #error "An epoch capability decision is required for every retained profile"
 #endif
@@ -184,6 +244,20 @@ time::RealtimeInfo realtime_clock_info()
 
 namespace
 {
+Status notify_setting(Status status)
+{
+    if (status)
+    {
+        sched::idle_window.clock_changed();
+        smp::return_work[0].post_before_wake();
+        if (smp::current_cpu() != 0 && sched::idle_window.interrupt())
+        {
+            smp::send_ipi(0, smp::ipi_kick);
+        }
+    }
+    return status;
+}
+
 // Holding realtime_lock.
 Status commit_locked(time::EpochTime value, time::MonotonicPoint point)
 {
@@ -197,8 +271,12 @@ Status commit_locked(time::EpochTime value, time::MonotonicPoint point)
 
 Status set_realtime(time::EpochTime value, time::MonotonicPoint point)
 {
-    const RealtimeGuard guard(realtime_lock);
-    return commit_locked(value, point);
+    Status status;
+    {
+        const RealtimeGuard guard(realtime_lock);
+        status = commit_locked(value, point);
+    }
+    return notify_setting(status);
 }
 
 Status set_realtime_now(time::EpochTime value)
@@ -206,8 +284,12 @@ Status set_realtime_now(time::EpochTime value)
     // The sample is taken inside the lock: a reading on another CPU (a kernel
     // section's clock_gettime, an ext4 timestamp) cannot advance the anchor
     // past it before the commit.
-    const RealtimeGuard guard(realtime_lock);
-    return time::commit_realtime_setting(value, [] { return monotonic_sample(); }, commit_locked);
+    Status status;
+    {
+        const RealtimeGuard guard(realtime_lock);
+        status = time::commit_realtime_setting(value, [] { return monotonic_sample(); }, commit_locked);
+    }
+    return notify_setting(status);
 }
 
 } // namespace ok::arch

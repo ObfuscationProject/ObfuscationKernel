@@ -8,14 +8,21 @@
 // wake completes it), poll and epoll readiness, anonymous files installed by
 // an ioctl and got back by fget, dup, SCM_RIGHTS, close and process exit
 // releasing every file exactly once.
+#include "../kernel/model/audio.hpp"
 #include "native_runtime_units.hpp"
+#include "ok/audio/node.hpp"
+#include "ok/core/module_loader.hpp"
 #include "ok/fs/devfs.hpp"
 #include "ok/fs/sysfs.hpp"
+#include "ok/uapi/audio.h"
+#include "ok/uapi/window.h"
 #include "ok/user/linux_bootstrap.hpp"
+#include "ok/window/node.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <string>
 
 using namespace ok;
@@ -37,11 +44,27 @@ namespace mock
 alignas(16) std::array<std::byte, 4096> memory{};
 u64 now = 3000000042;
 bool fail_copy{};
+audio::model::Fake output;
+bool finish_drain{};
 sched::AddressSpaceGate* fork_parent{};
 } // namespace mock
 
+// Distribution modules/boot preloads drivers while selecting the root.
+extern "C" Status ok_boot_filesystem(fs::VirtualFileSystem& vfs)
+{
+    CHECK(vfs.stat("/dev/windows") && !vfs.stat("/dev/audio0") && !audio::lifecycle);
+    CHECK(audio::attach_playback(mock::output, "fake"));
+    CHECK(audio::lifecycle && !vfs.stat("/dev/audio0"));
+    return {};
+}
+
 namespace ok::arch
 {
+Result<time::EpochReading> read_epoch_source()
+{
+    return Status::not_initialized();
+}
+
 Status initialize_clock()
 {
     return Status::success();
@@ -62,7 +85,7 @@ namespace ok::arch::execution
 {
 bool supported() noexcept
 {
-    return false;
+    return true;
 }
 
 OwnershipReport ownership_report() noexcept
@@ -77,7 +100,7 @@ Status release_idle_tables() noexcept
 
 Status initialize()
 {
-    return Status::unsupported();
+    return {};
 }
 
 Result<AddressSpace> create_space(MappingView)
@@ -164,6 +187,15 @@ Status copy_from_user(const AddressSpace& space, void* out, uptr address, usize 
 
 Status copy_to_user(const AddressSpace& space, uptr address, const void* in, usize size)
 {
+    if (mock::finish_drain && size == sizeof(ok_audio_status))
+    {
+        mock::finish_drain = false;
+        while (mock::output.depth)
+        {
+            CHECK(mock::output.consume());
+        }
+        CHECK(audio::poll_device());
+    }
     if (mock::fail_copy || !user_range(space, address, size, true))
     {
         return Status::fault();
@@ -222,6 +254,14 @@ i64 linux_call(O operation, u64 a0 = 0, u64 a1 = 0, u64 a2 = 0, u64 a3 = 0)
     return user::linux_bootstrap::dispatch<lu::Profile::x86_64>(*kernel_ptr, pid, frame, done, shared);
 }
 
+i64 desktop(u32 call, u64 a0, u64 a1, u64 a2, u64 a3 = 0)
+{
+    hw::UserFrame frame = frame_of(call, a0, a1, a2, a3);
+    auto shared = [](hw::Syscall c, bool& complete) { return native::dispatch(*kernel_ptr, pid, c, complete); };
+    done = true;
+    return user::linux_bootstrap::dispatch<lu::Profile::x86_64>(*kernel_ptr, pid, frame, done, shared);
+}
+
 i64 native_call(syscall::Number call, uptr a0 = 0, uptr a1 = 0, uptr a2 = 0)
 {
     done = true;
@@ -275,7 +315,7 @@ struct Anonymous final : ModuleFileOperations
     }
 } anonymous;
 
-void check_failed_fork(Kernel& kernel, sched::ProcessControlBlock& process)
+void check_mapping_fork(Kernel& kernel, sched::ProcessControlBlock& process)
 {
     auto& parent = process.resources();
     CHECK(native::allocate(parent.native_pages, hw::user_begin, hw::page_read));
@@ -306,12 +346,34 @@ void check_failed_fork(Kernel& kernel, sched::ProcessControlBlock& process)
             )
         );
     }
-    static sched::ProcessResources peers[user::module_mapping_capacity / count - 1];
-    const auto refused = [&]
+    // Publication exposes one child with all of its mappings in place.
     {
         mock::fork_parent = &parent.mm;
         bool complete = true;
+        const auto result = native::fork_process(kernel, process.pid(), &process, process.leader().tid, complete);
+        CHECK(complete && result > 0 && process.children().size() == 1);
+        const auto child_pid = static_cast<sched::ProcessId>(result);
+        auto* child = kernel.scheduler().find(child_pid);
+        CHECK(child && child->parent_pid() == process.pid() && mappings.areas_of(&child->resources()) == count);
+        CHECK(kernel.posix().activate(child_pid));
+        native::finish(kernel, child_pid, 0);
+        CHECK(!mock::fork_parent && native::runtime_status() && kernel.posix().activate(process.pid()));
+        CHECK(kernel.posix().wait(process.pid(), child_pid) && process.children().empty());
+    }
+    static sched::ProcessResources peers[user::module_mapping_capacity / count - 1];
+    const auto refused = [&]
+    {
+        CHECK(process.children().empty());
+        const auto wakes =
+            kernel.scheduler().wake_sequence(sched::ThreadWaitReason::child, native::child_wait_key(native::any_exit));
+        mock::fork_parent = &parent.mm;
+        bool complete = true;
         CHECK(native::fork_process(kernel, process.pid(), &process, process.leader().tid, complete) == -12);
+        CHECK(complete && process.children().empty());
+        CHECK(
+            kernel.scheduler().wake_sequence(sched::ThreadWaitReason::child, native::child_wait_key(native::any_exit))
+            == wakes
+        );
         CHECK(!mock::fork_parent && native::runtime_status() && mappings.areas_of(&parent) == count);
     };
     for (auto& peer : peers)
@@ -333,7 +395,7 @@ void check_failed_fork(Kernel& kernel, sched::ProcessControlBlock& process)
     // The reserve follows the node's grant, even for MAP_FIXED.
     static sched::ProcessResources view;
     ModuleFile window{&operations, nullptr, nullptr, fs::window_major, fs::window_minor, 0, 0};
-    const auto place = [&](ModuleFile* source, bool read_only, bool fixed, bool greeter = false)
+    const auto place = [&](ModuleFile* source, bool read_only, bool fixed, bool service_picture = false)
     {
         return native::native_mmap_module(
             view,
@@ -346,7 +408,7 @@ void check_failed_fork(Kernel& kernel, sched::ProcessControlBlock& process)
             hw::page_read,
             read_only,
             uid,
-            greeter
+            service_picture
         );
     };
     CHECK(!place(file.value(), true, false) && !place(&window, false, true));
@@ -531,14 +593,14 @@ struct TestKeyboard final : display::InputDevice
         return 1U << OK_INPUT_TYPE_KEY;
     }
 
-    usize poll(std::span<display::InputRecord> events) override
+    usize poll(std::span<display::InputSample> events) override
     {
         if (!pending)
         {
             return 0;
         }
         pending = false;
-        events[0] = {OK_INPUT_TYPE_KEY, 30, OK_INPUT_KEY_PRESSED};
+        events[0] = {{OK_INPUT_TYPE_KEY, 30, OK_INPUT_KEY_PRESSED}, display::InputOrigin::poll};
         return 1;
     }
 };
@@ -608,22 +670,27 @@ void display_exit(Kernel& kernel)
     bool complete = true;
     CHECK(native::begin_poll(kernel, owner, {ua(0), {&poll, 1}}, complete) == 0 && !complete);
     CHECK(process.state() == sched::ProcessState::blocked);
-    mock::fail_copy = true;
-    complete = true;
-    i64 result{};
-    CHECK(
-        native::display_read(
-            kernel,
-            process,
-            {static_cast<uptr>(fd.value()), ua(0), sizeof(ok_display_event)},
-            complete,
-            result
-        )
-    );
-    mock::fail_copy = false;
-    CHECK(complete && result == -OK_EFAULT && process.state() != sched::ProcessState::blocked);
-    native::cancel_poll(kernel, owner);
-    CHECK(native::display_poll_events(kernel, owner, id, OK_POLLIN, ready) && ready == OK_POLLERR);
+    {
+        const auto pin = kernel.scheduler().pin_descriptor(process.resources(), fd.value(), true);
+        CHECK(pin && kernel.posix().duplicate_to(control.value(), fd.value()));
+        const posix::PosixService::FileBinding binding(kernel.posix(), fd.value(), &pin);
+        mock::fail_copy = true;
+        complete = true;
+        i64 result{};
+        CHECK(
+            native::display_read(
+                kernel,
+                process,
+                {static_cast<uptr>(fd.value()), ua(0), sizeof(ok_display_event)},
+                complete,
+                result
+            )
+        );
+        mock::fail_copy = false;
+        CHECK(complete && result == -OK_EFAULT && process.state() != sched::ProcessState::blocked);
+        native::cancel_poll(kernel, owner);
+        CHECK(native::display_poll_events(kernel, owner, id, OK_POLLIN, ready) && ready == OK_POLLERR);
+    }
     CHECK(seat.release(owner + 1) && seat.acquire(owner, alive));
     auto buffer = seat.reserve_buffer(owner, 0, 1, 1, OK_DISPLAY_FORMAT_XRGB8888, 0);
     CHECK(buffer);
@@ -634,21 +701,484 @@ void display_exit(Kernel& kernel)
     native::release_process(kernel, owner);
     CHECK(native::runtime_failure && !seat.holder() && !seat.buffer_count());
     CHECK(kernel.scheduler().exit_process(owner, 0));
+    smp::return_work[0].begin(); // Start the idle turn after processing the exit.
     CHECK(kernel.scheduler().enter_idle(0) == sched::SchedulerState::IdleCheck::halt && native::idle());
-    CHECK(native::display_service_due() && native::display_service(kernel, mock::now));
+    CHECK(native::display_service_due() && native::display_service(kernel) && native::display_service_due());
     CHECK(!screen.deactivations && seat.active(0));
     screen.fail = false;
-    CHECK(native::display_service(kernel, mock::now) && screen.deactivations == 1 && seat.active(0));
+    CHECK(
+        native::display_service(kernel) && native::display_service_due() && screen.deactivations == 1 && seat.active(0)
+    );
     const auto flushed = screen.flushes;
-    CHECK(native::display_service(kernel, mock::now) && native::runtime_failure);
+    CHECK(native::display_service(kernel) && native::display_service_due() && native::runtime_failure);
     screen.busy = false;
-    CHECK(!native::display_service(kernel, mock::now) && !seat.retirement_pending());
+    CHECK(native::display_service(kernel) && !native::display_service_due() && !seat.retirement_pending());
     CHECK(!seat.active(0) && screen.deactivations == 3 && screen.flushes == flushed);
     CHECK(native::idle());
     kernel.scheduler().leave_idle(0);
     native::started = false;
     native::runtime_kernel = nullptr;
     std::puts("PASS hosted display exit with deferred blank and deactivation");
+}
+
+void boot_services(Kernel& kernel)
+{
+    constexpr usize pages = 512;
+    alignas(65536) static std::byte ram[pages * 4096];
+    static memory::FrameMetadataStorage<pages> metadata;
+    static memory::FrameAllocator frames;
+    static memory::SlabAllocator slab;
+    const memory::MemoryRegion region{reinterpret_cast<uptr>(ram), sizeof(ram), memory::RegionType::usable};
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes) && slab.initialize(frames, 128, 0));
+    CHECK(native_module_loader().module_memory().bind(frames, &slab, 0));
+    CHECK(window::start_service());
+
+    // Empty archive. Reach init lookup without executing a user image.
+    static constexpr unsigned char archive[16]{'O', 'K', 'A', 'R', 1};
+    auto status = native::start(kernel, {reinterpret_cast<const std::byte*>(archive), sizeof(archive), "/init"});
+    CHECK(status.code() == StatusCode::not_found && !native::secondary_admission.load());
+    CHECK(audio::lifecycle && kernel.vfs().stat("/dev/audio0"));
+    std::puts("PASS hosted audio boot: window, filesystem driver preload, playback and init lookup");
+}
+
+// Exercise real window files in a nonzero task slot, including last close at exit.
+void window_waits(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    auto& posix = kernel.posix();
+    const auto context = kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096});
+    auto manager = scheduler.create_user_process("manager", context);
+    CHECK(manager);
+    std::array<sched::ProcessId, sched::max_processes> peers{};
+    usize count = 0;
+    auto client = scheduler.create_user_process("client", context);
+    CHECK(client);
+    while (scheduler.process_count() < sched::max_processes)
+    {
+        auto next = scheduler.create_user_process("peer", context);
+        CHECK(next);
+        if (scheduler.find(next.value())->process_slot() == sched::max_processes - 1)
+        {
+            std::swap(client, next);
+        }
+        peers[count++] = next.value();
+    }
+    CHECK(scheduler.find(client.value())->process_slot() == sched::max_processes - 1);
+    CHECK(posix.activate(manager.value()));
+    pid = manager.value();
+    scheduler.find(pid)->set_credentials(user::root_credentials());
+    auto control = posix.open("/dev/windows", posix::o_RDWR);
+    CHECK(control);
+    put(0, ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_MANAGER, 0, {}});
+    CHECK(native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
+    auto& process = *scheduler.find(client.value());
+    process.set_credentials(user::default_user_credentials());
+    auto& thread = process.leader();
+    CHECK(process.process_slot() != 0);
+    thread.native_active = true;
+    for (bool epoll : {false, true})
+    {
+        put(0, ok_window_desktop{sizeof(ok_window_desktop), process.credentials().euid, 0, 0});
+        CHECK(native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_CREATE_DESKTOP, ua(0)) == 0);
+        const auto number = get<ok_window_desktop>(0).desktop;
+        put(0,
+            ok_window_designate{
+                sizeof(ok_window_designate),
+                number,
+                static_cast<u32>(client.value()),
+                OK_WINDOW_DESIGNATE_NEXT_OPEN
+            });
+        CHECK(!native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_DESIGNATE_SHELL, ua(0)));
+        pid = client.value();
+        CHECK(posix.activate(pid));
+        std::array<u16, sched::max_open_descriptions> occupied{};
+        usize held = 0;
+        while (auto slot = scheduler.allocate_description({}))
+        {
+            CHECK(scheduler.retain_description(slot.value()));
+            occupied[held++] = slot.value();
+        }
+        auto panel = posix.open("/dev/windows", posix::o_RDWR);
+        CHECK(panel);
+        put(0, ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_SHELL, number, {}});
+        CHECK(!native_call(syscall::Number::ioctl, panel.value(), OK_WINDOW_IOC_CONNECT, ua(0)));
+        CHECK(!posix.open("/dev/windows", posix::o_RDWR));
+        put(128, ok_pollfd{panel.value(), OK_POLLIN, 0});
+        CHECK(!native_call(syscall::Number::poll, ua(128), 1, 0));
+        CHECK(posix.close(panel.value()));
+        while (held)
+        {
+            CHECK(scheduler.release_description(occupied[--held]));
+        }
+        auto window = posix.open("/dev/windows", posix::o_RDWR);
+        CHECK(window);
+        const auto fd = window.value();
+        // The same open description is a manager only for its live opener.
+        constexpr i32 inherited = 61;
+        const auto id = scheduler.find(manager.value())->fd_table().entry(control.value())->description;
+        CHECK(scheduler.install_descriptor(process.resources(), inherited, id));
+        put(128, ok_pollfd{inherited, OK_POLLIN, 0});
+        CHECK(native_call(syscall::Number::poll, ua(128), 1, 0) == 1 && get<ok_pollfd>(128).revents == OK_POLLERR);
+        CHECK(native_call(syscall::Number::read, inherited, ua(128), sizeof(ok_window_event)) == -OK_EPERM);
+        CHECK(native_call(syscall::Number::ioctl, inherited, OK_WINDOW_IOC_END_DESKTOP, number) == -OK_EPERM);
+        CHECK(posix.close(inherited));
+        put(0,
+            ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_PROGRAM, number, {}});
+        CHECK(native_call(syscall::Number::ioctl, fd, OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
+        std::mt19937 orders(number);
+        for (unsigned trial = 0; trial < 12; ++trial)
+        {
+            const bool replace = trial < 2 ? trial : orders() % 2;
+            const auto original = posix.duplicate(fd);
+            CHECK(original);
+            if (!replace)
+            {
+                CHECK(posix.close(original.value()));
+            }
+            put(256, std::array<native::PipeVector, 2>{{{}, {ua(128), sizeof(ok_window_event)}}});
+            const auto result = epoll ? linux_call(O::read, fd, ua(128), sizeof(ok_window_event))
+                                      : native_call(syscall::Number::readv, fd, ua(256), 2);
+            CHECK(result == -OK_EAGAIN && !done && thread.wait_registration.active());
+            if (replace)
+            {
+                const auto next = posix.open("/dev/windows", posix::o_RDWR);
+                CHECK(next && posix.duplicate_to(next.value(), fd) && posix.close(next.value()));
+            }
+            else
+            {
+                CHECK(posix.close(fd));
+                const auto next = posix.open("/dev/windows", posix::o_RDWR);
+                CHECK(next && next.value() == fd);
+            }
+            CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+            scheduler.settle_wait_links(0);
+            CHECK(scheduler.resume_current(0));
+            native::SyscallRoute retry;
+            CHECK(!native::resume_module_read(kernel, process, thread, retry));
+            thread.module_read = {};
+            if (replace)
+            {
+                CHECK(posix.duplicate_to(original.value(), fd) && posix.close(original.value()));
+            }
+            else
+            {
+                CHECK(native_call(syscall::Number::ioctl, fd, OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
+            }
+        }
+        if (epoll)
+        {
+            process.resources().personality = sched::UserPersonality::linux;
+            using D = lu::DesktopCodec<lu::Profile::x86_64>;
+            const auto epfd = desktop(D::epoll_create1, 0, 0, 0);
+            put<u32>(0, D::epollin);
+            put<u64>(4, 42);
+            CHECK(epfd >= 0 && desktop(D::epoll_ctl, epfd, D::epoll_ctl_add, fd, ua(0)) == 0);
+            const auto child = scheduler.create_child_events(pid);
+            CHECK(child && desktop(D::epoll_ctl, epfd, D::epoll_ctl_add, child.value(), ua(0)) == 0);
+            put(128, ok_pollfd{static_cast<i32>(epfd), OK_POLLIN, 0});
+            const auto allocations = native::poll_objects.accounting().allocations;
+            smp::set_cpu_mode(0, smp::mode_kernel_free);
+            CHECK(native_call(syscall::Number::poll, ua(128), 1, 0) == 0);
+            smp::clear_cpu_mode(0, smp::mode_kernel_free);
+            CHECK(smp::take_locked_retry() && native::poll_objects.accounting().allocations == allocations);
+            CHECK(desktop(D::epoll_wait, epfd, ua(128), 1, -1) == 0 && !done);
+        }
+        else
+        {
+            const auto child = native_call(syscall::Number::child_events);
+            CHECK(child >= 0);
+            put(128, ok_pollfd{static_cast<i32>(child), OK_POLLIN, 0});
+            put(136, ok_pollfd{fd, OK_POLLIN, 0});
+            CHECK(native_call(syscall::Number::poll, ua(128), 2, ~uptr{0}) == 0 && !done);
+        }
+        const auto object = native::poll_object(pid, thread.tid);
+        const auto wait = native::poll_objects.resolve(object);
+        CHECK(wait && !wait.value()->unwatched && wait.value()->ticket.index == process.thread_index(thread));
+        CHECK(posix.close(fd));
+        scheduler.put_prev(0);
+        pid = manager.value();
+        CHECK(posix.activate(pid));
+        CHECK(native_call(syscall::Number::ioctl, control.value(), OK_WINDOW_IOC_END_DESKTOP, number) == 0);
+        CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+        pid = client.value();
+        CHECK(posix.activate(pid));
+        scheduler.settle_wait_links(0);
+        bool complete = true;
+        const auto resumed = native::resume_owned_wait(kernel, process, thread, complete);
+        CHECK(resumed && *resumed == 1 && complete && !native::poll_objects.resolve(object));
+        if (epoll)
+        {
+            CHECK(get<u32>(128) == (OK_POLLIN | OK_POLLHUP) && get<u64>(132) == 42);
+        }
+        else
+        {
+            CHECK(!get<ok_pollfd>(128).revents && get<ok_pollfd>(136).revents == (OK_POLLIN | OK_POLLHUP));
+        }
+        pid = manager.value();
+        CHECK(posix.activate(pid));
+    }
+    native::finish(kernel, pid, 0);
+    CHECK(posix.activate(client.value()));
+    native::finish(kernel, client.value(), 0);
+    while (count)
+    {
+        const auto peer = peers[--count];
+        CHECK(scheduler.exit_process(peer, 0) && scheduler.reap_process(peer));
+    }
+    CHECK(native::runtime_status() && fs::kernel_module_files.statistics().files == 0);
+    std::puts("PASS hosted windows: task slots, poll with child events, epoll, close during wait and exit");
+}
+
+void audio_waits(Kernel& kernel)
+{
+    using N = syscall::Number;
+    auto& output = mock::output;
+    auto& scheduler = kernel.scheduler();
+    auto& posix = kernel.posix();
+    const auto context = kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096});
+    auto manager = scheduler.create_user_process("manager", context);
+    auto mixer = scheduler.create_user_process("mixer", context);
+    CHECK(manager && mixer);
+    auto activate = [&](sched::ProcessId caller)
+    {
+        pid = caller;
+        CHECK(posix.activate(pid));
+    };
+    activate(manager.value());
+    scheduler.find(pid)->set_credentials(user::root_credentials());
+    auto windows = posix.open("/dev/windows", posix::o_RDWR);
+    CHECK(windows);
+    put(0, ok_window_connect{sizeof(ok_window_connect), OK_WINDOW_UAPI_VERSION, OK_WINDOW_ROLE_MANAGER, 0, {}});
+    CHECK(native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_CONNECT, ua(0)) == 0);
+    const auto create = [&](u32 flags)
+    {
+        put(0, ok_window_desktop{sizeof(ok_window_desktop), 42, flags, 0});
+        CHECK(native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_CREATE_DESKTOP, ua(0)) == 0);
+        return get<ok_window_desktop>(0).desktop;
+    };
+    const auto greeter = create(OK_WINDOW_DESKTOP_GREETER);
+    const auto desktop_id = create(0);
+    CHECK(native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_SHOW_DESKTOP, desktop_id) == 0);
+    auto authority = posix.open("/dev/audio0", posix::o_RDONLY);
+    CHECK(authority);
+    auto& process = *scheduler.find(mixer.value());
+    auto& thread = process.leader();
+    thread.native_active = true;
+    process.set_credentials({42, 42, 42, 42});
+    activate(mixer.value());
+    CHECK(!posix.open("/dev/audio0", posix::o_WRONLY));
+    activate(manager.value());
+    put_string(0, "/dev/audio0");
+    CHECK(!native_call(N::chown, ua(0), 42, 42));
+    const auto play = [&](bool start = true)
+    {
+        ok_audio_info info{};
+        info.size = sizeof(info);
+        info.version = 1;
+        put(0, info);
+        CHECK(!native_call(N::ioctl, authority.value(), OK_AUDIO_IOC_GET_INFO, ua(0)));
+        const auto session = get<ok_audio_info>(0).session + 1;
+        put(0, ok_audio_session{sizeof(ok_audio_session), 1, session, 1, 0});
+        CHECK(!native_call(N::ioctl, authority.value(), OK_AUDIO_IOC_SESSION, ua(0)));
+        activate(mixer.value());
+        const auto mixer_fd = posix.open("/dev/audio0", posix::o_WRONLY | posix::o_NONBLOCK);
+        CHECK(mixer_fd);
+        const auto fd = mixer_fd.value();
+        put(0, ok_audio_lease{sizeof(ok_audio_lease), 1, session, 0, {}});
+        CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_ACQUIRE, ua(0)));
+        auto lease = get<ok_audio_lease>(0);
+        put(64, ok_audio_config{sizeof(ok_audio_config), 1, session, lease.generation, 1, 48000, 2, 960, 6, 0});
+        CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_CONFIGURE, ua(64)));
+        CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_PREPARE, ua(0)));
+        const auto depth = start ? audio::target : audio::periods;
+        for (u32 i = 0; i < depth; ++i)
+        {
+            CHECK(native_call(N::write, fd, ua(256), 3840) == 3840);
+        }
+        if (start)
+        {
+            CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_START, ua(0)));
+        }
+        ok_audio_status snapshot{};
+        snapshot.size = sizeof(snapshot);
+        snapshot.version = 1;
+        snapshot.session = session;
+        snapshot.generation = lease.generation;
+        put(64, snapshot);
+        CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_GET_STATUS, ua(64)));
+        CHECK(get<ok_audio_status>(64).queued_periods == depth);
+        return fd;
+    };
+
+    // A full prefill cannot drain. The parked poll holds the description alive.
+    auto fd = play(false);
+    auto alias = posix.duplicate(fd);
+    CHECK(alias);
+    put(128, ok_pollfd{fd, OK_POLLOUT, 0});
+    CHECK(!native_call(N::poll, ua(128), 1, ~uptr{0}) && !done);
+    scheduler.put_prev(0);
+    activate(manager.value());
+    CHECK(scheduler.close_descriptor(process.resources(), fd) && output.depth == audio::periods);
+    // A closed slot wakes blocked readers. The poll finds nothing and parks again.
+    activate(mixer.value());
+    scheduler.settle_wait_links(0);
+    bool complete = true;
+    auto resumed = native::resume_owned_wait(kernel, process, thread, complete);
+    CHECK(resumed && !*resumed && !complete);
+    CHECK(thread.wait_registration.completion() != sched::WaitCompletion::ready);
+    scheduler.put_prev(0);
+    activate(manager.value());
+    CHECK(scheduler.close_descriptor(process.resources(), alias.value()));
+    CHECK(!output.depth && !audio::playback().owner().file);
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    activate(mixer.value());
+    scheduler.settle_wait_links(0);
+    complete = true;
+    resumed = native::resume_owned_wait(kernel, process, thread, complete);
+    CHECK(resumed && *resumed == 1 && complete && get<ok_pollfd>(128).revents == OK_POLLHUP);
+
+    for (bool replace : {false, true})
+    {
+        activate(manager.value());
+        fd = play();
+        auto pin = scheduler.pin_descriptor(process.resources(), fd, true);
+        CHECK(pin);
+        if (replace)
+        {
+            CHECK(posix.duplicate_to(0, fd));
+            CHECK(posix.close(fd));
+        }
+        else
+        {
+            CHECK(posix.close_range(fd, fd));
+        }
+        CHECK(!output.depth && !audio::playback().owner().file);
+    }
+    activate(manager.value());
+    fd = play();
+    put(128, ok_pollfd{fd, OK_POLLOUT, 0});
+    CHECK(native_call(N::poll, ua(128), 1, ~uptr{0}) == 0 && !done);
+    scheduler.put_prev(0);
+    activate(manager.value());
+    CHECK(output.consume());
+    audio::poll_device();
+    CHECK(thread.wait_registration.completion() != sched::WaitCompletion::ready);
+    CHECK(output.consume());
+    audio::poll_device();
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    activate(mixer.value());
+    scheduler.settle_wait_links(0);
+    complete = true;
+    resumed = native::resume_owned_wait(kernel, process, thread, complete);
+    CHECK(resumed && *resumed == 1 && complete && get<ok_pollfd>(128).revents == OK_POLLOUT);
+    process.resources().personality = sched::UserPersonality::linux;
+    using D = lu::DesktopCodec<lu::Profile::x86_64>;
+    const auto epfd = desktop(D::epoll_create1, 0, 0, 0);
+    const auto lease = get<ok_audio_lease>(0);
+    put<u32>(0, D::epollin | D::epollet);
+    put<u64>(4, 42);
+    CHECK(epfd >= 0 && desktop(D::epoll_ctl, epfd, D::epoll_ctl_add, fd, ua(0)) == 0);
+    put(0, lease);
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_DRAIN, ua(0)));
+    CHECK(desktop(D::epoll_wait, epfd, ua(128), 1, 0) == 1 && get<u32>(128) == D::epollin);
+    mock::finish_drain = true;
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_GET_STATUS, ua(64)));
+    CHECK(!mock::finish_drain && get<ok_audio_status>(64).state == OK_AUDIO_DRAINING);
+    CHECK(desktop(D::epoll_wait, epfd, ua(128), 1, 0) == 1 && get<u32>(128) == D::epollin);
+    CHECK(audio::poll_device() && desktop(D::epoll_wait, epfd, ua(128), 1, 0) == 0);
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_GET_STATUS, ua(64)));
+    CHECK(get<ok_audio_status>(64).state == OK_AUDIO_CONFIGURED);
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_PREPARE, ua(0)));
+    for (u32 i = 0; i < audio::target; ++i)
+    {
+        CHECK(native_call(N::write, fd, ua(256), 3840) == 3840);
+    }
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_START, ua(0)));
+    CHECK(!native_call(N::ioctl, fd, OK_AUDIO_IOC_GET_STATUS, ua(64)));
+    CHECK(desktop(D::epoll_wait, epfd, ua(128), 1, -1) == 0 && !done);
+    scheduler.put_prev(0);
+    activate(manager.value());
+    CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_LOCK, desktop_id));
+    CHECK(!output.depth && output.last_discard && !audio::playback().admitted());
+    CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+    activate(mixer.value());
+    scheduler.settle_wait_links(0);
+    complete = true;
+    resumed = native::resume_owned_wait(kernel, process, thread, complete);
+    CHECK(resumed && *resumed == 1 && complete && get<u32>(128) == OK_POLLHUP);
+    CHECK(posix.close(epfd) && posix.close(fd));
+    activate(manager.value());
+    CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_UNLOCK, desktop_id));
+    CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_SHOW_DESKTOP, desktop_id));
+    CHECK(!audio::playback().admitted());
+    fd = play();
+    activate(manager.value());
+    CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_SHOW_DESKTOP, greeter));
+    CHECK(!output.depth && !audio::playback().admitted());
+    activate(mixer.value());
+    CHECK(posix.close(fd));
+    activate(manager.value());
+    CHECK(!native_call(N::ioctl, windows.value(), OK_WINDOW_IOC_SHOW_DESKTOP, desktop_id));
+    CHECK(display::seat().acquire(pid, [](display::SeatPid) { return true; }));
+    fd = play();
+    activate(manager.value());
+    CHECK(display::seat().revoke(mock::now) == pid && !audio::playback().admitted() && !output.depth);
+    CHECK(display::seat().take_revocation() == pid);
+    activate(mixer.value());
+    CHECK(posix.close(fd));
+    activate(manager.value());
+    fd = play();
+
+    // Exec retains the descriptor and reuses the native_space storage.
+    auto invalid = context;
+    invalid.architecture = arch::Architecture::arm32;
+    CHECK(!posix.exec(pid, invalid, {}) && output.running);
+    CHECK(posix.exec(pid, context, {}) && process.fd_table().contains(fd));
+    {
+        auto& resources = process.resources();
+        const sched::AddressSpaceGate::Hold hold(resources.mm);
+        sched::publish_native_space(resources, {0x1000, 1, 2});
+    }
+    CHECK(!output.running && !audio::playback().owner().file);
+    scheduler.put_prev(0);
+    activate(mixer.value());
+    CHECK(native_call(N::write, fd, ua(256), 3840) == -OK_ENXIO);
+    CHECK(native_call(N::ioctl, fd, OK_AUDIO_IOC_ACQUIRE, ua(0)) == -OK_ENXIO);
+    put(128, ok_pollfd{fd, OK_POLLOUT, 0});
+    CHECK(native_call(N::poll, ua(128), 1, 0) == 1 && get<ok_pollfd>(128).revents == OK_POLLHUP);
+    CHECK(posix.close(fd));
+    activate(manager.value());
+    fd = play();
+
+    auto pair = posix.unix_socketpair(0);
+    CHECK(pair);
+    const std::array<i32, 1> rights{fd};
+    const std::array<std::byte, 1> payload{std::byte{1}};
+    CHECK(posix.send_unix_rights(pair.value()[0], payload, rights).value() == 1);
+    const auto child = scheduler.fork_process(pid);
+    CHECK(child);
+    activate(child.value());
+    CHECK(native_call(N::write, fd, ua(256), 3840) == -OK_EACCES);
+    CHECK(posix.close(fd) && output.running);
+    std::array<std::byte, 1> data{};
+    auto received = posix.prepare_unix_receive(pair.value()[1], data, 1);
+    CHECK(received);
+    auto passed = received.value().descriptors()[0];
+    CHECK(received.value().commit().value() == 1);
+    CHECK(native_call(N::write, passed, ua(256), 3840) == -OK_EACCES);
+    activate(mixer.value());
+    CHECK(output.running);
+    native::finish(kernel, pid, 0);
+    CHECK(native::runtime_status() && !output.running && !output.depth && !audio::playback().owner().file);
+    activate(child.value());
+    put(128, ok_pollfd{passed, OK_POLLOUT, 0});
+    CHECK(native_call(N::poll, ua(128), 1, 0) == 1 && get<ok_pollfd>(128).revents == OK_POLLHUP);
+    native::finish(kernel, pid, 0);
+    activate(manager.value());
+    CHECK(audio::lifecycle.shutdown && audio::lifecycle.shutdown() && output.resets == 1);
+    native::finish(kernel, pid, 0);
+    CHECK(native::runtime_status() && !fs::kernel_module_files.statistics().files);
+    std::puts("PASS hosted audio dispatch, poll refill, epoll lock, switch, rescue, fork, SCM_RIGHTS and exit");
 }
 
 constexpr i64 at_fdcwd = -100;
@@ -662,6 +1192,7 @@ int main()
     CHECK(kernel.boot({}));
     static fs::DeviceFileSystem devfs;
     CHECK(kernel.vfs().mount("/dev", devfs.root()));
+    boot_services(kernel);
     auto created = kernel.scheduler().create_user_process(
         "module-files",
         kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
@@ -672,10 +1203,7 @@ int main()
     auto* process = kernel.scheduler().find(pid);
     process->leader().native_active = true;
     process->resources().personality = sched::UserPersonality::linux;
-    CHECK(native::activate_pool() && native::shared_files.bind(native::page_pool));
-    CHECK(kernel.scheduler().set_shared_memory_files(native::shared_files));
-    CHECK(native::entry_stacks.activate(native::entry_stack_arena));
-    check_failed_fork(kernel, *process);
+    check_mapping_fork(kernel, *process);
     auto& table = fs::kernel_module_files;
 
     // Row 12: regions and nodes.
@@ -703,7 +1231,7 @@ int main()
     auto listing = kernel.vfs().list("/dev/dri");
     CHECK(listing && listing.value().count == 3);
     auto root = kernel.vfs().list("/dev");
-    CHECK(root && root.value().count == fs::DeviceFileSystem::root_entry_count + 1);
+    CHECK(root && root.value().count == fs::DeviceFileSystem::root_entry_count + 3); // windows, audio0 and dri.
     std::puts("PASS hosted module character devices: majors, ranges, nodes and paths under /dev/dri");
 
     // Open in the Linux personality.
@@ -742,6 +1270,17 @@ int main()
     CHECK(process->state() != sched::ProcessState::blocked);
     process->leader().state = sched::ProcessState::running; // The scheduler would run it again.
     CHECK(linux_call(O::read, fd, ua(256), 16) == 5 && done && std::memcmp(mock::memory.data() + 256, "hello", 5) == 0);
+    const native::PipeVector vectors[]{{0, 0}, {ua(256), 1}};
+    put(320, vectors);
+    CHECK(linux_call(O::readv, other, ua(320), 2) == -OK_EAGAIN && done);
+    CHECK(linux_call(O::readv, fd, ua(320), 2) == -OK_EAGAIN && !done);
+    CHECK(process->state() == sched::ProcessState::blocked);
+    device.queue[0] = 'v';
+    device.queued = 1;
+    native_module_file_wake(device.opened[0]);
+    CHECK(process->state() != sched::ProcessState::blocked);
+    process->leader().state = sched::ProcessState::running;
+    CHECK(linux_call(O::readv, fd, ua(320), 2) == 1 && done && get<char>(256) == 'v');
     // A write through the other descriptor wakes the file it names.
     put_string(512, "hey");
     {
@@ -768,13 +1307,6 @@ int main()
     put<i16>(1030, 0);
     CHECK(linux_call(O::poll, ua(1024), 1, 0) == 0);
     using D = lu::DesktopCodec<lu::Profile::x86_64>;
-    auto desktop = [](u32 call, u64 a0, u64 a1, u64 a2, u64 a3 = 0)
-    {
-        hw::UserFrame frame = frame_of(call, a0, a1, a2, a3);
-        auto shared = [](hw::Syscall c, bool& complete) { return native::dispatch(*kernel_ptr, pid, c, complete); };
-        done = true;
-        return user::linux_bootstrap::dispatch<lu::Profile::x86_64>(*kernel_ptr, pid, frame, done, shared);
-    };
     const auto epfd = desktop(D::epoll_create1, 0, 0, 0);
     CHECK(epfd >= 3);
     put<u32>(1100, D::epollin);
@@ -794,6 +1326,15 @@ int main()
     const auto anon = linux_call(O::ioctl, fd, make_anon, 1);
     CHECK(anon >= 3 && process->fd_table().entry(static_cast<i32>(anon))->close_on_exec);
     CHECK(linux_call(O::ioctl, anon, 0x4d10, 0) == (anon_token & 0xff));
+    {
+        auto& leader = process->leader();
+        const auto saved = leader.native_frame;
+        leader.native_frame = frame_of(number(O::read), anon, ua(256), 1);
+        native::SyscallRoute held{.family = smp::KernelFamily::file_io};
+        native::refine_held_route(kernel, *process, leader, held, false);
+        CHECK(held.pinned && held.pinned->get()->module_file);
+        leader.native_frame = saved;
+    }
     CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(anon)) == 1);
     CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(fd)) == -22);  // Another kind of module file.
     CHECK(linux_call(O::ioctl, fd, get_anon, static_cast<u64>(epfd)) == -9); // Not a module file.
@@ -841,11 +1382,40 @@ int main()
         const auto threaded = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(threaded.free && !threaded.bail_out && threaded.pinned && threaded.pinned->referenced());
         leader.native_frame = frame_of(number(O::read), static_cast<u64>(fd), ua(256), 16);
+        native::SyscallRoute held{.family = smp::KernelFamily::file_io};
+        native::refine_held_route(kernel, *process, leader, held, false);
+        CHECK(held.pinned && held.pinned->get() == threaded.pinned->get());
         const auto reading = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(reading.free && reading.pinned && reading.pinned->referenced());
+        // A sibling closes the descriptor after routing. The module still gets the write.
+        const auto copy = kernel.posix().duplicate(static_cast<i32>(fd));
+        CHECK(copy);
+        put<posix::IoVector>(1536, {ua(512), 3});
+        leader.native_frame = frame_of(number(O::writev), copy.value(), ua(1536), 1);
+        auto writing = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
+        CHECK(writing.free && !writing.bail_out && writing.pinned && writing.pinned->referenced());
+        CHECK(kernel.posix().close(copy.value()));
+        {
+            const posix::PosixService::FileBinding binding(kernel.posix(), writing.fd, &*writing.pinned);
+            CHECK(native::free_call(kernel, *process, leader, writing, done) == 3 && done);
+        }
+        CHECK(linux_call(O::read, fd, ua(256), 3) == 3);
         leader.native_frame = frame_of(number(O::ioctl), static_cast<u64>(epfd), 0x5401, 0);
         const auto other_kind = native::route_linux<lu::Profile::x86_64>(kernel, *process, leader);
         CHECK(!other_kind.free && other_kind.bail_out);
+        // Reuse the routed slot before either dispatcher sees the call.
+        const auto saved_fd = kernel.posix().duplicate(fd);
+        CHECK(saved_fd && kernel.posix().duplicate_to(epfd, fd));
+        {
+            const posix::PosixService::FileBinding binding(kernel.posix(), fd, &*threaded.pinned);
+            put<u32>(128, 7);
+            CHECK(linux_call(O::ioctl, fd, echo, ua(128)) == 0 && get<u32>(132) == 22);
+            CHECK(native_call(syscall::Number::write, fd, ua(512), 1) == 1);
+            CHECK(linux_call(O::read, fd, ua(256), 1) == 1);
+            CHECK(native_call(syscall::Number::write, fd, ua(512), 1) == 1);
+            CHECK(linux_call(O::read, (u64{1} << 32) | fd, ua(256), 1) == 1);
+        }
+        CHECK(kernel.posix().duplicate_to(saved_fd.value(), fd) && kernel.posix().close(saved_fd.value()));
         leader.native_frame = saved;
     }
     std::puts("PASS hosted module file route: free ioctl, read and write beside a sibling thread, pinned description");
@@ -954,10 +1524,12 @@ int main()
     table.end_unload(0);
     CHECK(table.unregister_region(0, region.value()));
     CHECK(!kernel.vfs().stat("/dev/dri/renderD128"));
-    CHECK(kernel.vfs().list("/dev").value().count == fs::DeviceFileSystem::root_entry_count);
+    CHECK(kernel.vfs().list("/dev").value().count == fs::DeviceFileSystem::root_entry_count + 2);
     CHECK(!kernel.vfs().stat("/sys/dev/char/226:128") && kernel.vfs().list("/sys").value().count == 1);
     std::puts(
         "PASS hosted module file lifetime: busy region and unload, exit releases each file once, nodes withdrawn"
     );
     display_exit(kernel);
+    window_waits(kernel);
+    audio_waits(kernel);
 }

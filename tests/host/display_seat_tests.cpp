@@ -5,11 +5,13 @@
 // the device filesystem nodes that follow attachment. Hosted model with fake
 // devices and fake buffer pages; no syscall path, guest or hardware claim.
 #include "ok/display/seat.hpp"
+#include "ok/driver/qemu_virt/fw_cfg_write.hpp"
 #include "ok/fs/devfs.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <vector>
 
 using namespace ok;
@@ -25,15 +27,117 @@ static usize checks{};
         }                                                                                                              \
     } while (false)
 
+static bool reclaim_busy{};
+static usize inspections{};
+
+extern "C" Status ok_platform_display_settle(bool finish)
+{
+    if (!finish)
+    {
+        ++inspections;
+    }
+    return reclaim_busy ? Status::busy("hosted platform transfer") : Status{};
+}
+
 namespace
 {
+void rescue_dma()
+{
+    using namespace driver::qemu_virt;
+    alignas(8) u32 halves[]{0xabcdef01, 0};
+    fw_cfg_notify_mmio(reinterpret_cast<uptr>(halves), u32{0x12345678});
+    CHECK(halves[0] == 0xabcdef01 && halves[1] == 0x78563412);
+    u64 whole{};
+    fw_cfg_notify_mmio(reinterpret_cast<uptr>(&whole), u64{0x1122334455667788});
+    CHECK(whole == 0x8877665544332211);
+
+    static usize barriers{};
+    using Transfer = FwCfgTransfer<+[]() noexcept { ++barriers; }>;
+    Transfer item;
+    item.describe(0x29, 0x12345678, 28);
+    Transfer::Access* held{};
+    const auto submit = [&](Transfer::Access* access)
+    {
+        CHECK(barriers == 1 && access->control == std::byteswap(u32{0x290018}));
+        held = access;
+    };
+    CHECK(item.restore(submit).code() == StatusCode::busy && barriers == 2);
+    held->control = 0;
+    CHECK(item.inspect() && barriers == 3);
+    const auto complete = [](Transfer::Access* access)
+    {
+        CHECK(barriers == 4);
+        access->control = 0;
+    };
+    CHECK(item.restore(complete) && barriers == 6);
+}
+
+// A firmware device that keeps a descriptor until told otherwise.
+void rescue_transfer()
+{
+    using driver::qemu_virt::FwCfgWrite;
+    static FwCfgWrite item;
+    static const FwCfgWrite::Access* held{};
+    static usize submissions{};
+    static u32 answer{};
+    const auto finish = [](u32 control) { const_cast<FwCfgWrite::Access*>(held)->control = std::byteswap(control); };
+    const auto keep = [](const FwCfgWrite::Access* access)
+    {
+        held = access;
+        ++submissions;
+    };
+    const auto complete = [](const FwCfgWrite::Access* access)
+    {
+        ++submissions;
+        const_cast<FwCfgWrite::Access*>(access)->control = std::byteswap(answer);
+    };
+    item.describe(0x29, 0x1122334455667788, 28);
+    CHECK(item.inspect() && item.settle(keep) && !submissions); // Nothing is owed yet.
+    CHECK(item.restore(complete) && submissions == 1 && item.settle(complete) && submissions == 1);
+    // Out of time: the descriptor is neither reused nor forgotten.
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 2);
+    CHECK(held->control == std::byteswap(u32{0x290018}) && held->length == std::byteswap(u32{28}));
+    CHECK(held->address == std::byteswap(u64{0x1122334455667788}));
+    CHECK(item.inspect().code() == StatusCode::busy && item.settle(complete).code() == StatusCode::busy);
+    CHECK(item.restore(complete).code() == StatusCode::busy && submissions == 2);
+    // The late refusal ends the transfer. The picture is still owed.
+    finish(FwCfgWrite::error);
+    CHECK(item.inspect() && submissions == 2);
+    answer = FwCfgWrite::error;
+    CHECK(item.settle(complete).code() == StatusCode::io_error && submissions == 3 && item.inspect());
+    answer = 0;
+    CHECK(item.settle(complete) && submissions == 4 && item.settle(keep) && submissions == 4);
+    // Either observer can collect a late success without submitting again.
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 5);
+    finish(0);
+    CHECK(item.inspect() && item.settle(keep) && submissions == 5);
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 6);
+    finish(0);
+    CHECK(item.settle(keep) && submissions == 6);
+    // An earlier success cannot answer a newer request.
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 7);
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 7);
+    finish(0);
+    CHECK(item.inspect() && item.settle(complete) && submissions == 8);
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 9);
+    item.forget();
+    CHECK(item.inspect().code() == StatusCode::busy);
+    finish(FwCfgWrite::error);
+    CHECK(item.settle(keep) && submissions == 9);
+    CHECK(item.restore(keep).code() == StatusCode::busy && submissions == 10);
+    finish(FwCfgWrite::error);
+    CHECK(item.inspect() && item.settle(complete) && submissions == 11);
+    // An idle platform owes nothing.
+    CHECK(display::settle_rescue_console(false) && display::settle_rescue_console(true));
+}
+
 constinit display::Seat constant_seat; // Kernel contract: no dynamic initializer.
 
 class FakeScanout final : public display::ScanoutDevice
 {
 public:
-    FakeScanout(u32 width, u32 height, u32 pitch)
-        : mode_{width, height, pitch, 0, false}
+    FakeScanout(u32 width, u32 height, u32 pitch, u32 refresh_mhz = 0)
+        : mode_{width, height, pitch, refresh_mhz, false}
         , pixels_(pitch / 4 * height)
     {
     }
@@ -101,12 +205,12 @@ public:
         return display::InputAxis{0, 100, 0};
     }
 
-    usize poll(std::span<display::InputRecord> events) override
+    usize poll(std::span<display::InputSample> events) override
     {
         usize count = 0;
         while (count < events.size() && next < pending.size())
         {
-            events[count++] = pending[next++];
+            events[count++] = {pending[next++], display::InputOrigin::poll};
         }
         ++polls;
         return count;
@@ -262,6 +366,27 @@ void buffers(display::Seat& seat)
     CHECK(seat.retire(12, release) && released == display::max_buffers - 1 && seat.buffer_count() == 1);
 }
 
+void vblank_limits()
+{
+    const auto check = [](u32 rate, u64 last, u64 timestamp)
+    {
+        display::Seat seat;
+        FakeScanout scanout(1, 1, 4, rate);
+        CHECK(seat.add_scanout(scanout, "limits"));
+        CHECK(seat.sequence_at(0, ~u64{0}) == last);
+        const auto deadline = seat.deadline_of(0, last);
+        CHECK(deadline && deadline.value() == timestamp);
+        CHECK(seat.sequence_at(0, timestamp - 1) == last - 1 && seat.sequence_at(0, timestamp) == last);
+        for (const u64 sequence : {last + 1, u64{1} << 63, ~u64{0}})
+        {
+            CHECK(seat.deadline_of(0, sequence).status().code() == StatusCode::overflow);
+        }
+    };
+    check(60000, 1'106'804'644'422, 18'446'744'073'700'000'000ull);
+    check(59940, 1'105'697'839'778, 18'446'744'073'707'040'374ull);
+    check(~u32{0}, 79'228'162'495'817'593, 18'446'744'073'709'551'495ull);
+}
+
 void present_and_vblank(display::Seat& seat, FakeScanout& scanout)
 {
     const auto& buffer = *seat.owned_buffer(10, 0, 1).value();
@@ -275,16 +400,18 @@ void present_and_vblank(display::Seat& seat, FakeScanout& scanout)
     CHECK(seat.acquire(10, alive_set({10})));
     CHECK(seat.present(10, 0, 1, 4, now, page_of).status().code() == StatusCode::invalid_argument);
     CHECK(seat.present(10, 0, 2, 0, now, page_of).status().code() == StatusCode::invalid_argument);
+    CHECK(seat.present(10, 0, 1, 0, ~u64{0}, page_of).status().code() == StatusCode::overflow);
+    CHECK(!scanout.activations && !scanout.flushes && !seat.presents(0));
     auto presented = seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of);
     CHECK(presented && scanout.activations == 1 && scanout.flushes == 2 && seat.active(0));
     CHECK(scanout.pixel(0, 0) == 0x00112233u && scanout.pixel(23, 10) == 0x00445566u);
     CHECK(scanout.pixel(24, 10) == 0x00778899u && scanout.pixel(99, 39) == 0x00abcdefu);
     CHECK((scanout.last_flush == std::array<u32, 4>{0, 0, 100, 40}));
-    // 60 Hz: sequence N starts at N * 16666666 ns; the flip latches on the next.
-    const auto period = seat.period_ns(0);
-    CHECK(period == 16'666'666u && seat.sequence_at(0, now) == now / period);
-    CHECK(presented.value().sequence == now / period + 1);
-    CHECK(presented.value().deadline_ns == presented.value().sequence * period);
+    // At 60 Hz the 60th boundary is exactly one second.
+    CHECK(seat.sequence_at(0, now - 1) == 59 && seat.sequence_at(0, now) == 60);
+    CHECK(presented.value().sequence == 61 && presented.value().deadline_ns == 1'016'666'667);
+    CHECK(!seat.display_readable(10, 0, 1'016'666'666));
+    CHECK(seat.next_display_deadline(0) == 1'016'666'667);
     CHECK(seat.present(10, 0, 1, 0, now, page_of) && scanout.activations == 1 && seat.presents(0) == 2);
 
     std::array<ok_display_event, 4> events{};
@@ -313,6 +440,17 @@ void present_and_vblank(display::Seat& seat, FakeScanout& scanout)
     CHECK(seat.release(10) && scanout.deactivations == 1 && !seat.active(0) && seat.take_reclaim());
     CHECK(!seat.take_reclaim());
     CHECK(seat.read_display_events(10, 0, now * 2, events).status().code() == StatusCode::denied);
+
+    // The next lease can start before firmware returns the old descriptor.
+    CHECK(seat.acquire(10, alive_set({10})));
+    reclaim_busy = true;
+    const auto before = inspections, reacquire_flushes = scanout.flushes;
+    CHECK(seat.present(10, 0, 1, OK_DISPLAY_PRESENT_EVENT, now, page_of).status().code() == StatusCode::busy);
+    CHECK(!seat.active(0) && scanout.activations == 1 && scanout.flushes == reacquire_flushes);
+    reclaim_busy = false;
+    CHECK(seat.present(10, 0, 1, 0, now, page_of) && scanout.activations == 2);
+    CHECK(seat.present(10, 0, 1, 0, now, page_of) && inspections == before + 2);
+    CHECK(seat.release(10) && seat.take_reclaim());
 }
 
 // Key events as the OS burst gate sends them: event n presses (even n) or
@@ -500,8 +638,12 @@ void readiness_and_revocation(display::Seat& seat, FakeScanout& scanout, FakeInp
     CHECK(seat.present(33, 0, last.value()->handle, 0, now, page_of));
     scanout.flush_status = Status::io_error("blank");
     CHECK(seat.release(33).code() == StatusCode::io_error && !seat.holder() && seat.retirement_pending());
+    // Its picture can still be seen: a former holder can ask until it is gone.
+    CHECK(seat.release(33).code() == StatusCode::would_block);
+    CHECK(!seat.service(now) && seat.release(33).code() == StatusCode::would_block);
     scanout.flush_status = {};
     CHECK(!seat.service(now) && !seat.retirement_pending());
+    CHECK(seat.release(33).code() == StatusCode::denied);
     CHECK(seat.acquire(33, alive_set({33})));
     CHECK(seat.present(33, 0, last.value()->handle, 0, now, page_of));
     scanout.flush_status = Status::io_error("blank");
@@ -530,6 +672,32 @@ void successive_revocations()
     CHECK(seat.read_display_events(2, 1, 300, {&event, 1}) && event.timestamp_ns == 200);
     CHECK(seat.release(3) && seat.acquire(2, alive) && seat.display_readable(2, 0, 300));
     CHECK(seat.read_display_events(2, 0, 300, {&event, 1}) && !seat.display_readable(2, 0, 300));
+    CHECK(seat.release(2));
+
+    // Fill every process slot, then retire a reader while the last has one display left.
+    constexpr display::SeatPid base = u64{1} << 40;
+    constexpr auto last = base + sched::max_processes;
+    constexpr auto middle = base + sched::max_processes / 2;
+    for (auto pid = base + 1; pid <= last; ++pid)
+    {
+        CHECK(seat.acquire(pid, alive) && seat.revoke(pid + 1) == pid);
+    }
+    CHECK(seat.read_display_events(last, 1, last + 2, {&event, 1}) && event.timestamp_ns == last + 1);
+    CHECK(seat.retire(middle, release));
+    CHECK(!seat.revocation_pending(middle, 0) && !seat.revocation_pending(last, 1));
+    CHECK(seat.acquire(middle, alive) && seat.revoke(last + 3) == middle);
+    CHECK(seat.acquire(middle, alive) && seat.revoke(last + 4) == middle);
+    for (auto pid = base + 1; pid <= last; ++pid)
+    {
+        const auto at = pid == middle ? last + 4 : pid + 1;
+        CHECK(seat.read_display_events(pid, 0, last + 5, {&event, 1}) && event.timestamp_ns == at);
+        if (pid != last)
+        {
+            CHECK(seat.read_display_events(pid, 1, last + 5, {&event, 1}) && event.timestamp_ns == at);
+        }
+        CHECK(!seat.revocation_pending(pid, 0) && !seat.revocation_pending(pid, 1));
+    }
+    CHECK(sizeof(display::Seat) <= 23 * 4096);
 }
 
 void successive_leases()
@@ -650,7 +818,7 @@ public:
         return kinds;
     }
 
-    usize poll(std::span<display::InputRecord>) override
+    usize poll(std::span<display::InputSample>) override
     {
         return 0;
     }
@@ -695,6 +863,7 @@ struct Leaving final : display::InputTaker
 
     bool input(u32, std::span<const ok_input_event> events, const std::array<display::InputAxis, 2>&) override
     {
+        CHECK(events.size() <= display::input_drain_batch);
         if (accept)
         {
             --accept;
@@ -732,12 +901,12 @@ struct Leaving final : display::InputTaker
     {
     }
 
-    bool begin_present(u32) override
+    Result<bool> begin_present(u32, u32) override
     {
         return true;
     }
 
-    void presented(u32) override
+    void presented(u32, u32) override
     {
     }
 };
@@ -764,6 +933,12 @@ void merged_spans()
     CHECK(!seat.service(40) && taker.connected && !taker.accept && taker.batches == 1);
     CHECK((taker.codes == std::vector<u16>{30, 31, 32, 42, 33, 34, 35}));
     CHECK(first.queries == 2 && second.queries == 2);
+    send_keys(first, 0, 100);
+    second.key(42, 1);
+    taker.accept = 14;
+    CHECK(!seat.service(41) && taker.connected && !taker.accept && taker.batches == 2);
+    CHECK(taker.codes.size() == 108 && taker.codes.back() == 42);
+    CHECK(first.queries == 4 && second.queries == 4);
     CHECK(seat.release(42));
 }
 
@@ -916,6 +1091,35 @@ void modes()
     put(*reserved.value(), 31, 15, 0x00abcdefu);
     CHECK(seat.present(40, 0, reserved.value()->handle, 0, 1'000'000'000, page_of));
     CHECK(scanout.large_[15 * 32 + 31] == 0x00abcdefu);
+
+    // A change ends the flips before it, due or not, and is told even after
+    // more of them than the queue holds.
+    std::mt19937 random(15);
+    u64 now = 2'000'000'000;
+    const auto flip = [&]
+    {
+        now += random() % 20'000'000;
+        return seat.present(40, 0, reserved.value()->handle, OK_DISPLAY_PRESENT_EVENT, now, page_of);
+    };
+    for (u32 round = 0; round < 200; ++round)
+    {
+        for (u32 left = random() % 40; left; --left)
+        {
+            if (!flip() || random() % 8 == 0)
+            {
+                static_cast<void>(seat.read_display_events(40, 0, now + 40'000'000, {events.data(), 1}));
+            }
+        }
+        const u32 mode = seat.display_info(0).value().active_mode ^ 1;
+        CHECK(seat.set_mode(40, 0, mode, now));
+        const auto later = flip();
+        CHECK(later);
+        now = later.value().deadline_ns;
+        read = seat.read_display_events(40, 0, now, events);
+        CHECK(read && read.value() == 2 && events[0].type == OK_DISPLAY_EVENT_MODE_CHANGED && events[0].data == mode);
+        CHECK(events[1].type == OK_DISPLAY_EVENT_VBLANK && events[1].sequence == later.value().sequence);
+        CHECK(seat.read_display_events(40, 0, now, events).status().code() == StatusCode::would_block);
+    }
     CHECK(seat.retire(40, release));
 }
 
@@ -945,7 +1149,7 @@ void device_nodes(FakeScanout& scanout, FakeInput& input)
     CHECK(event->metadata().attributes.special == (fs::FilesystemDevice{13, 64}));
     CHECK(!inputs->lookup("event1") && inputs->lookup("..") == &devfs.root());
     CHECK(display->read(0, 1).status().code() == StatusCode::unsupported);
-    CHECK(devfs.root().metadata().link_count == 4); // ., .., pts and input.
+    CHECK(devfs.root().metadata().link_count == 5); // ., .., pts, shm and input.
     // Every seat node is root's alone until root gives it away, node by node;
     // the new owner cannot pass it on, and the record is seat0's, so another
     // device filesystem shows the same.
@@ -977,18 +1181,56 @@ void device_nodes(FakeScanout& scanout, FakeInput& input)
 }
 } // namespace
 
+static bool rescue_post{};
+
+extern "C" void ok_platform_ps2_handoff(bool lent, display::Ps2Framing& framing)
+{
+    CHECK(display::rescue_input_lent());
+    rescue_post = !lent;
+    framing.packet_size = 4;
+}
+
 int main()
 {
     CHECK(constant_seat.scanout_count() == 0 && constant_seat.generation() == 0);
+    rescue_dma();
+    rescue_transfer();
     CHECK(!display::rescue_input_lent());
-    display::lend_rescue_input(true);
+    display::Ps2Framing framing{};
+    static_assert(!std::is_invocable_v<decltype(display::lend_rescue_input), bool>);
+    display::lend_rescue_input(true, framing);
+    CHECK(framing.packet_size == 4 && !rescue_post);
     CHECK(display::rescue_input_lent());
-    display::lend_rescue_input(false);
+    for (usize size : {3u, 4u})
+    {
+        for (usize index = 1; index < size; ++index)
+        {
+            display::Ps2Framing tail{size};
+            tail.leave(index, true);
+            CHECK(tail.discard_key(0x48) && !tail.discard_key(0x1e));
+            for (usize i = index; i < size; ++i)
+            {
+                tail.leave(0, false);
+                CHECK(tail.discard_mouse());
+            }
+            CHECK(!tail.discard_mouse());
+        }
+    }
+    CHECK(framing.discard_key(0xe1));
+    framing.leave(0, false);
+    for (usize i = 0; i < 5; ++i)
+    {
+        CHECK(framing.discard_key(0xe1));
+    }
+    CHECK(!framing.discard_key(0x1e));
+    display::lend_rescue_input(false, framing);
+    CHECK(rescue_post && !display::rescue_input_lent());
     display::Seat seat;
     FakeScanout scanout(100, 40, 448); // Pitch wider than the row: rows are placed by pitch.
     FakeInput input;
     devices_and_lease(seat, scanout, input);
     buffers(seat);
+    vblank_limits();
     present_and_vblank(seat, scanout);
     input_queues(seat, input);
     readiness_and_revocation(seat, scanout, input);

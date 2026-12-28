@@ -4,6 +4,7 @@
 // module, the hooks the CPU loops call, and the exported calls of
 // ok/core/module_services.hpp.
 
+#include "../fs/storage_work.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/core/module_services.hpp"
 #include "ok/sched/kernel_task_loop.hpp"
@@ -61,13 +62,6 @@ struct Platform
         return smp::current_cpu();
     }
 
-    static u32 online_mask()
-    {
-        // Before secondary bring-up the mask may still be empty: CPU 0 runs.
-        const u32 mask = smp::online_mask();
-        return mask != 0 ? mask : 1u;
-    }
-
     static void kick(smp::CpuId cpu)
     {
         smp::send_ipi(cpu, smp::ipi_kick);
@@ -112,11 +106,6 @@ struct Platform
         return smp::current_cpu();
     }
 
-    static u32 online_mask()
-    {
-        return 1;
-    }
-
     static void kick(smp::CpuId)
     {
     }
@@ -149,8 +138,45 @@ struct Switch
 };
 #endif
 
-using KernelTasks = sched::BasicKernelTasks<sched::FifoTaskPolicy, Switch, Platform>;
-KernelTasks tasks_instance;
+struct RcuPlatform
+{
+#if defined(OK_ARCH_SMP_START) || defined(OK_HOSTED_LOCK_MODEL)
+    static constexpr bool concurrent = true;
+#else
+    static constexpr bool concurrent = false;
+#endif
+    static_assert(concurrent == smp::concurrent_locks);
+
+    static smp::CpuId cpu()
+    {
+        if constexpr (concurrent)
+        {
+            const auto id = smp::current_cpu();
+            if (id >= smp::max_cpus)
+            {
+                __builtin_trap();
+            }
+            return id;
+        }
+        return 0;
+    }
+
+    static void kick()
+    {
+        // A callback can arrive after the last pending check, before halt.
+        static_cast<void>(sched::idle_window.interrupt());
+        Platform::kick(0);
+    }
+#if defined(OK_LOCK_DEBUG)
+    static u64 now_ns();
+    static void report_stall(const smp::RcuStall& stall);
+#endif
+};
+
+constinit smp::RcuState<RcuPlatform> rcu_state{};
+constinit smp::BasicRcu<RcuPlatform> rcu{rcu_state};
+using KernelTasks = sched::BasicKernelTasks<sched::FifoTaskPolicy, Switch, Platform, decltype(rcu)>;
+constinit KernelTasks tasks_instance{rcu};
 
 constexpr usize stack_order = 2; // 16 KiB.
 constexpr usize max_work_queues = 32;
@@ -174,8 +200,50 @@ struct QueueAllocation
     std::array<WorkerArgument, sched::work_queue_max_active> workers{};
 };
 
-constinit smp::FineLock<smp::LockRank::module_tasks> queues_lock{};
+using RegistryLock = smp::FineLock<smp::LockRank::module_tasks>;
+constinit RegistryLock registry_lock{};
 constinit std::array<ModuleWorkQueue*, max_work_queues> queues{};
+
+struct TaskOwner
+{
+    u32 generation{};
+    usize submitting{};
+};
+
+constinit std::array<TaskOwner, max_native_modules> owners{};
+
+// Cover the gap between checking the generation and publishing to any queue.
+// Never hold the registry lock across allocation, enqueue or a wake.
+class Submission final : NonCopyable
+{
+public:
+    explicit Submission(const NativeModuleContext& context)
+    {
+        RegistryLock::Guard guard(registry_lock);
+        if (context.slot < owners.size() && context.generation && owners[context.slot].generation == context.generation)
+        {
+            owner_ = &owners[context.slot];
+            ++owner_->submitting;
+        }
+    }
+
+    ~Submission()
+    {
+        if (owner_)
+        {
+            RegistryLock::Guard guard(registry_lock);
+            --owner_->submitting;
+        }
+    }
+
+    explicit operator bool() const
+    {
+        return owner_ != nullptr;
+    }
+
+private:
+    TaskOwner* owner_{};
+};
 
 memory::ModuleMemory& services()
 {
@@ -234,12 +302,12 @@ Result<KernelTask*> create_task(usize slot, KernelTaskEntry entry, void* argumen
 #endif
 }
 
-// After the task exited: forget it and free its stack and record.
-Status destroy_task(KernelTask& task)
+// Unregister before freeing the stack and task record.
+Status destroy_task(KernelTask& task, bool unstarted = false)
 {
     auto* allocation = static_cast<TaskAllocation*>(task.storage);
     const usize slot = task.owner;
-    if (auto status = tasks_instance.release(task); !status)
+    if (auto status = unstarted ? tasks_instance.rollback_created(task) : tasks_instance.release(task); !status)
     {
         return status;
     }
@@ -257,23 +325,208 @@ int worker_entry(void* argument)
     return tasks_instance.run_worker(*worker->queue, worker->index);
 }
 
+// Under registry_lock.
 [[nodiscard]] bool known_queue(const ModuleWorkQueue* queue)
 {
     if (queue == nullptr)
     {
         return false;
     }
-    smp::FineLock<smp::LockRank::module_tasks>::Guard guard(queues_lock);
     for (const auto* entry : queues)
     {
         if (entry == queue)
         {
-            return true;
+            return queue->owner < owners.size() && owners[queue->owner].generation != 0;
         }
     }
     return false;
 }
+
+constinit sched::TaskWaitQueue queue_users{}; // Destroy waits here for the last use.
+
+// Keeps a queue allocated from its lookup until the call returns.
+class QueueUse final : NonCopyable
+{
+public:
+    explicit QueueUse(ModuleWorkQueue* queue)
+    {
+        RegistryLock::Guard guard(registry_lock);
+        if (known_queue(queue))
+        {
+            queue_ = queue;
+            ++queue_->users;
+        }
+    }
+
+    ~QueueUse()
+    {
+        bool last = false;
+        if (queue_)
+        {
+            RegistryLock::Guard guard(registry_lock);
+            last = --queue_->users == 0 && queue_->destroying;
+        }
+        if (last)
+        {
+            tasks_instance.wake_up(queue_users, 0);
+        }
+    }
+
+    explicit operator bool() const
+    {
+        return queue_ != nullptr;
+    }
+
+private:
+    ModuleWorkQueue* queue_{};
+};
 } // namespace
+
+// Hosted models have no kernel image bounds (both are null) and load no modules.
+extern "C" char _kernel_start[] __attribute__((weak)), _kernel_file_end[] __attribute__((weak));
+
+static const char* diagnostic_site(const char* site, [[maybe_unused]] const char* fallback)
+{
+#if defined(OK_LOCK_DEBUG)
+    // A module may unload before a diagnostic or stall snapshot is printed.
+    const auto address = reinterpret_cast<uptr>(site);
+    const auto end = reinterpret_cast<uptr>(_kernel_file_end);
+    if (end && (address < reinterpret_cast<uptr>(_kernel_start) || address >= end))
+    {
+        return fallback;
+    }
+#endif
+    return site;
+}
+
+namespace smp::detail
+{
+void rcu_checkpoint(const char* site)
+{
+    rcu_state.checkpoint(diagnostic_site(site, __func__));
+}
+
+bool rcu_check(RcuCheck check, const char* site)
+{
+    return rcu_state.outside(check, diagnostic_site(site, __func__));
+}
+
+bool rcu_enter(RcuMode mode, const char* site)
+{
+    return rcu_state.enter(mode, site);
+}
+
+void rcu_resume(const char* site)
+{
+    rcu_state.resume(site);
+}
+} // namespace smp::detail
+
+bool smp::rcu_join()
+{
+    return rcu.join();
+}
+
+bool smp::rcu_depart()
+{
+    return rcu.depart();
+}
+
+bool smp::rcu_participating(CpuId cpu)
+{
+    return rcu.participating(cpu);
+}
+
+void smp::rcu_report(const char* site)
+{
+    rcu.report_quiescent(site);
+}
+
+void smp::call_rcu(RcuHead& head, void (*function)(RcuHead*))
+{
+    rcu.call_rcu(head, function);
+}
+
+#if defined(OK_RAM_DIRECTORY_INDEX)
+namespace smp
+{
+bool rcu_reader_available()
+{
+    const auto& cpu = rcu_state.local();
+    const auto id = RcuPlatform::cpu();
+    return !cpu.callback && (id == 0 || cpu.joined) && rcu_state.active() && !(cpu_mode(id) & cpu_mode_top_half)
+           && cpu.nesting.load(std::memory_order_relaxed) != ~u32{0};
+}
+} // namespace smp
+#endif
+
+smp::CpuId smp::rcu_guard_enter(const char* site)
+{
+    if (!rcu.read_lock(diagnostic_site(site, __func__)))
+    {
+        __builtin_trap();
+    }
+    return RcuPlatform::cpu();
+}
+
+bool smp::rcu_guard_valid(CpuId cpu)
+{
+    if (cpu != RcuPlatform::cpu() || !rcu_state.reading())
+    {
+        rcu_state.violation(RcuCheck::transition, "invalid RCU guard");
+        return false;
+    }
+    return true;
+}
+
+void smp::rcu_guard_leave(CpuId cpu)
+{
+    if (!rcu_guard_valid(cpu))
+    {
+        __builtin_trap();
+    }
+    rcu.read_unlock();
+}
+
+#if defined(OK_LOCK_DEBUG)
+smp::RcuDiagnostics smp::rcu_diagnostics(CpuId cpu)
+{
+    RcuDiagnostics result{};
+    if (cpu < rcu_state.cpus.size())
+    {
+        const auto& record = rcu_state.cpus[cpu];
+        result.first_site = record.first_site.load(std::memory_order_acquire);
+        result.first_reader = record.first_reader.load(std::memory_order_relaxed);
+        for (usize i = 0; i < result.counts.size(); ++i)
+        {
+            result.counts[i] = record.counts[i].load(std::memory_order_relaxed);
+        }
+    }
+    return result;
+}
+#if defined(OK_ENABLE_TEST_POINTS)
+void smp::reset_local_rcu_diagnostics()
+{
+    auto& local = rcu_state.local();
+    for (auto& count : local.counts)
+    {
+        count.store(0);
+    }
+    local.first_site.store(nullptr);
+    local.first_reader.store(nullptr);
+}
+#endif
+#endif
+
+Status smp::synchronize_rcu()
+{
+    return tasks_instance.synchronize_rcu();
+}
+
+Status smp::rcu_barrier()
+{
+    return tasks_instance.rcu_barrier();
+}
 
 // ---- Hooks of the CPU loops (ok/sched/kernel_task_loop.hpp) ------------------
 
@@ -286,30 +539,37 @@ bool run_kernel_tasks()
 
 bool kernel_tasks_pending()
 {
-    return tasks_instance.pending();
+    return tasks_instance.pending() || (Platform::cpu() == KernelTasks::task_cpu && fs::storage_deadline == 0);
 }
 
-void kernel_tasks_quiescent()
+u64 kernel_timer_deadline()
 {
-    tasks_instance.report_quiescent();
+    const auto timer = tasks_instance.next_timer_deadline();
+    return Platform::cpu() == KernelTasks::task_cpu && fs::storage_deadline < timer ? fs::storage_deadline : timer;
 }
 
-void kernel_tasks_idle(bool entering)
+void set_task_owner_generation(usize slot, u32 generation)
 {
-    if (entering)
+    RegistryLock::Guard guard(registry_lock);
+    if (slot >= owners.size() || (generation && (owners[slot].generation || owners[slot].submitting)))
     {
-        tasks_instance.enter_idle();
+        __builtin_trap();
     }
-    else
-    {
-        tasks_instance.leave_idle();
-    }
+    owners[slot].generation = generation;
 }
 
 bool kernel_tasks_clean(usize slot)
 {
+    {
+        RegistryLock::Guard guard(registry_lock);
+        if (slot >= owners.size() || owners[slot].submitting)
+        {
+            return false;
+        }
+    }
     const auto owner = static_cast<u8>(slot);
-    return tasks_instance.armed_timers(owner) == 0 && tasks_instance.pending_callbacks(owner) == 0;
+    return !tasks_instance.owns_tasks(owner) && tasks_instance.armed_timers(owner) == 0
+           && rcu.pending_callbacks(owner) == 0;
 }
 
 KernelTaskStatistics kernel_task_statistics()
@@ -319,7 +579,7 @@ KernelTaskStatistics kernel_task_statistics()
 
 u64 kernel_grace_periods()
 {
-    return tasks_instance.grace_periods();
+    return rcu.grace_periods();
 }
 } // namespace sched
 
@@ -332,12 +592,12 @@ Result<KernelTask*> native_module_task_create(
     std::string_view name
 )
 {
-    auto slot = slot_of(context);
-    if (!slot)
+    const Submission submission(context);
+    if (!submission)
     {
-        return slot.status();
+        return Status::denied("module task admission is closed");
     }
-    return create_task(slot.value(), entry, argument, name);
+    return create_task(context.slot, entry, argument, name);
 }
 
 Status native_module_task_wake(KernelTask* task)
@@ -402,10 +662,14 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     usize max_active
 )
 {
-    auto slot = slot_of(context);
-    if (!slot)
+    if (!smp::check_class_wait(__func__) || !tasks_instance.may_wait())
     {
-        return slot.status();
+        return Status::denied("cannot create a work queue in this context");
+    }
+    const Submission submission(context);
+    if (!submission)
+    {
+        return Status::denied("module task admission is closed");
     }
     const usize workers = kind == WorkQueueKind::ordered ? 1 : max_active;
     if ((kind != WorkQueueKind::ordered && kind != WorkQueueKind::unbound) || workers == 0
@@ -413,7 +677,7 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     {
         return Status::invalid_argument("work queue kind or max_active is invalid");
     }
-    auto object = services().allocate(slot.value(), sizeof(QueueAllocation), memory::AllocationContext::kernel);
+    auto object = services().allocate(context.slot, sizeof(QueueAllocation), memory::AllocationContext::kernel);
     if (!object)
     {
         return object.status();
@@ -430,7 +694,7 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     for (; made < workers; ++made)
     {
         allocation->workers[made] = {&queue, made};
-        auto task = create_task(slot.value(), &worker_entry, &allocation->workers[made], name);
+        auto task = create_task(context.slot, &worker_entry, &allocation->workers[made], name);
         if (!task)
         {
             status = task.status();
@@ -441,7 +705,7 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     bool registered = false;
     if (status)
     {
-        smp::FineLock<smp::LockRank::module_tasks>::Guard guard(queues_lock);
+        RegistryLock::Guard guard(registry_lock);
         for (auto& entry : queues)
         {
             if (entry == nullptr)
@@ -458,19 +722,21 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
     }
     if (status)
     {
-        status = tasks_instance.start_work_queue(queue, kind, {created.data(), workers}, static_cast<u8>(slot.value()));
+        status = tasks_instance.start_work_queue(queue, kind, {created.data(), workers}, static_cast<u8>(context.slot));
     }
     if (!status)
     {
-        // Never started workers exit at once when stopped.
         for (usize i = 0; i < made; ++i)
         {
-            static_cast<void>(tasks_instance.stop(*created[i]));
-            static_cast<void>(destroy_task(*created[i]));
+            if (!destroy_task(*created[i], true))
+            {
+                // A registered worker could still reach the allocation.
+                __builtin_trap();
+            }
         }
         if (registered)
         {
-            smp::FineLock<smp::LockRank::module_tasks>::Guard guard(queues_lock);
+            RegistryLock::Guard guard(registry_lock);
             for (auto& entry : queues)
             {
                 if (entry == &queue)
@@ -479,7 +745,10 @@ Result<ModuleWorkQueue*> native_module_workqueue_create(
                 }
             }
         }
-        static_cast<void>(services().free(slot.value(), object.value(), sizeof(QueueAllocation)));
+        if (auto freed = services().free(context.slot, object.value(), sizeof(QueueAllocation)); !freed)
+        {
+            return freed;
+        }
         return status;
     }
     return &queue;
@@ -492,11 +761,47 @@ Status native_module_workqueue_destroy(const NativeModuleContext& context, Modul
     {
         return slot.status();
     }
-    if (!known_queue(queue) || queue->owner != slot.value())
     {
-        return Status::invalid_argument("not a work queue of this module");
+        RegistryLock::Guard guard(registry_lock);
+        if (!known_queue(queue) || queue->owner != slot.value())
+        {
+            return Status::invalid_argument("not a work queue of this module");
+        }
+        if (queue->destroying)
+        {
+            return Status::busy("work queue is being destroyed");
+        }
+        queue->destroying = true;
     }
     if (auto status = tasks_instance.stop_work_queue(*queue); !status)
+    {
+        RegistryLock::Guard guard(registry_lock);
+        queue->destroying = false;
+        return status;
+    }
+    {
+        // No call finds the queue from here on; those that did still use it.
+        RegistryLock::Guard guard(registry_lock);
+        for (auto& entry : queues)
+        {
+            if (entry == queue)
+            {
+                entry = nullptr;
+            }
+        }
+    }
+    if (auto status = tasks_instance.wait(
+            queue_users,
+            [](void* data)
+            {
+                RegistryLock::Guard guard(registry_lock);
+                return static_cast<ModuleWorkQueue*>(data)->users == 0;
+            },
+            queue,
+            WaitMode::uninterruptible,
+            sched::wait_forever
+        );
+        !status)
     {
         return status;
     }
@@ -507,23 +812,14 @@ Status native_module_workqueue_destroy(const NativeModuleContext& context, Modul
             return status;
         }
     }
-    {
-        smp::FineLock<smp::LockRank::module_tasks>::Guard guard(queues_lock);
-        for (auto& entry : queues)
-        {
-            if (entry == queue)
-            {
-                entry = nullptr;
-            }
-        }
-    }
     auto* allocation = reinterpret_cast<QueueAllocation*>(queue);
     return services().free(slot.value(), allocation, sizeof(QueueAllocation));
 }
 
 bool native_module_queue_work(ModuleWorkQueue* queue, WorkItem& item)
 {
-    return known_queue(queue) && item.function != nullptr && tasks_instance.queue_work(*queue, item);
+    const QueueUse use(queue);
+    return use && item.function != nullptr && tasks_instance.queue_work(*queue, item);
 }
 
 bool native_module_queue_delayed_work(
@@ -533,12 +829,13 @@ bool native_module_queue_delayed_work(
     u64 delay_ns
 )
 {
-    auto slot = slot_of(context);
-    if (!slot || !known_queue(queue) || work.work.function == nullptr)
+    const Submission submission(context);
+    const QueueUse use(queue);
+    if (!submission || !use || queue->owner != context.slot || work.work.function == nullptr)
     {
         return false;
     }
-    return tasks_instance.queue_delayed(*queue, work, delay_ns, static_cast<u8>(slot.value()));
+    return tasks_instance.queue_delayed(*queue, work, delay_ns, static_cast<u8>(context.slot));
 }
 
 bool native_module_mod_delayed_work(
@@ -548,17 +845,19 @@ bool native_module_mod_delayed_work(
     u64 delay_ns
 )
 {
-    auto slot = slot_of(context);
-    if (!slot || !known_queue(queue) || work.work.function == nullptr)
+    const Submission submission(context);
+    const QueueUse use(queue);
+    if (!submission || !use || queue->owner != context.slot || work.work.function == nullptr)
     {
         return false;
     }
-    return tasks_instance.modify_delayed(*queue, work, delay_ns, static_cast<u8>(slot.value()));
+    return tasks_instance.modify_delayed(*queue, work, delay_ns, static_cast<u8>(context.slot));
 }
 
 Status native_module_flush_workqueue(ModuleWorkQueue* queue)
 {
-    if (!known_queue(queue))
+    const QueueUse use(queue);
+    if (!use)
     {
         return Status::invalid_argument("not a work queue");
     }
@@ -589,12 +888,12 @@ Result<bool> native_module_cancel_delayed_work_sync(DelayedWork& work)
 
 bool native_module_timer_arm(const NativeModuleContext& context, KernelTimer& timer, u64 deadline_ns)
 {
-    auto slot = slot_of(context);
-    if (!slot || timer.callback == nullptr)
+    const Submission submission(context);
+    if (!submission || timer.callback == nullptr)
     {
         return false;
     }
-    return tasks_instance.arm_timer(timer, deadline_ns, static_cast<u8>(slot.value()));
+    return tasks_instance.arm_timer(timer, deadline_ns, static_cast<u8>(context.slot));
 }
 
 bool native_module_timer_cancel(KernelTimer& timer)
@@ -678,32 +977,33 @@ Status native_module_mutex_unlock(KernelMutex& mutex)
 
 void native_module_rcu_read_lock()
 {
-    tasks_instance.read_lock();
+    static_cast<void>(smp::rcu_guard_enter(__func__));
 }
 
 void native_module_rcu_read_unlock()
 {
-    tasks_instance.read_unlock();
+    rcu.read_unlock();
 }
 
 Status native_module_synchronize_rcu()
 {
-    return tasks_instance.synchronize_rcu();
+    return smp::synchronize_rcu();
 }
 
 void native_module_call_rcu(const NativeModuleContext& context, RcuHead& head, void (*function)(RcuHead*))
 {
-    auto slot = slot_of(context);
-    if (!slot || function == nullptr)
+    const Submission submission(context);
+    if (!submission)
     {
+        rcu_state.violation(smp::RcuCheck::retire, "native_module_call_rcu");
         return;
     }
-    tasks_instance.call_rcu(head, function, static_cast<u8>(slot.value()));
+    rcu.call_rcu(head, function, static_cast<u8>(context.slot));
 }
 
 Status native_module_rcu_barrier()
 {
-    return tasks_instance.rcu_barrier();
+    return smp::rcu_barrier();
 }
 
 // ---- Debug evidence with every secondary CPU online ---------------------------
@@ -745,6 +1045,18 @@ void smp_emit_number(u64 value)
 }
 } // namespace
 
+#if defined(OK_LOCK_DEBUG) && defined(OK_ARCH_SMP_START)
+u64 take_longest_period_ns()
+{
+    return rcu.take_longest_period_ns();
+}
+
+Status stress_barrier(u64 timeout_ns)
+{
+    return tasks_instance.rcu_barrier(timeout_ns);
+}
+#endif
+
 // After secondary bring-up (debug SMP boots): a grace period that every
 // online CPU passes (the secondaries idle in their loops, an extended
 // quiescent state), and on the window profiles a kernel window shootdown
@@ -752,8 +1064,8 @@ void smp_emit_number(u64 value)
 // receive_ipi; aarch64: the broadcast invalidation).
 void module_services_smp_check()
 {
-    const u64 periods = tasks_instance.grace_periods();
-    const bool grace_period = tasks_instance.synchronize_rcu().ok() && tasks_instance.grace_periods() > periods;
+    const u64 periods = rcu.grace_periods();
+    const bool grace_period = smp::synchronize_rcu().ok() && rcu.grace_periods() > periods;
     std::string_view shootdown = "none";
     bool flushed = true;
     u32 pending = 0;
@@ -823,4 +1135,34 @@ void module_services_smp_check()
 } // namespace test
 #endif
 
+#if defined(OK_LOCK_DEBUG)
+u64 RcuPlatform::now_ns()
+{
+#if defined(OK_KERNEL_FREESTANDING)
+    const auto time = arch::monotonic_nanoseconds();
+    return time ? time.value() : 0;
+#else
+    return 0;
+#endif
+}
+
+void RcuPlatform::report_stall([[maybe_unused]] const smp::RcuStall& stall)
+{
+#if defined(OK_ENABLE_TEST_POINTS)
+    test::smp_emit("OK_RCU_STALL cpu=");
+    test::smp_emit_number(stall.cpu);
+    test::smp_emit(" period=");
+    test::smp_emit_number(stall.period);
+    test::smp_emit(" elapsed_ns=");
+    test::smp_emit_number(stall.elapsed_ns);
+    test::smp_emit(" depth=");
+    test::smp_emit_number(stall.depth);
+    test::smp_emit(" reader=");
+    test::smp_emit(stall.reader ? stall.reader : "none");
+    test::smp_emit(" checkpoint=");
+    test::smp_emit(stall.checkpoint ? stall.checkpoint : "none");
+    test::smp_emit("\n");
+#endif
+}
+#endif
 } // namespace ok

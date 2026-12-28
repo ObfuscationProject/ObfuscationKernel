@@ -200,14 +200,19 @@ struct Fixture
         return executor;
     }
 
-    Result<net::NativeUdpLink> link()
+    template <class Live>
+    Status activate_network(Live live)
     {
         ++links;
         if (link_hook)
         {
             link_hook(*this);
         }
-        return link_status ? Result<net::NativeUdpLink>{udp_link} : Result<net::NativeUdpLink>{link_status};
+        if (!live())
+        {
+            return Status::denied();
+        }
+        return link_status ? network.configure(udp_link) : link_status;
     }
 
     bool current(sched::ProcessControlBlock& process)
@@ -223,12 +228,8 @@ struct Fixture
         {
             return installation;
         }
-        i32 next = 3;
-        while (process.fd_table().entry(next) && process.fd_table().entry(next)->used)
-        {
-            ++next;
-        }
-        if (!process.fd_table().entry(next))
+        const i32 next = process.fd_table().lowest_free(3, process.resources().limits.descriptors());
+        if (next < 0)
         {
             return Status::process_file_limit();
         }
@@ -491,6 +492,7 @@ void binds()
     run(10, 40000, {}, 16, lu::UdpErrno::e_afnosupport);
     run(0, 40000, udp_link.local_ip, 16, lu::UdpErrno::e_afnosupport);
     run(2, 40000, udp_link.peer_ip, 16, lu::UdpErrno::e_addrnotavail);
+    f.process().set_credentials({.uid = 1000, .gid = 1000, .euid = 1000, .egid = 1000});
     run(2, 100, {}, 16, lu::UdpErrno::e_acces);
     Memory good;
     good.address<P>(0, 40000, {}, 128);
@@ -1325,7 +1327,7 @@ void autobind_authority_and_original()
     auto packet = net::wire::udp(ip.value());
     CHECK(packet && packet.value().source_port >= 49152);
     f.held_description = sched::invalid_description;
-    // The blocking-policy boundary remains an unsupported-operation admission.
+    // A blocking send also binds the replacement descriptor before submission.
     auto* description = f.owner->open_description(f.process().fd_table().entry(3)->description);
     description->flags &= ~posix::o_NONBLOCK;
     Memory blocked;
@@ -1339,10 +1341,8 @@ void autobind_authority_and_original()
          .address = address_at,
          .address_length = 16}
     ));
-    CHECK(
-        f.value == error<P>(lu::UdpErrno::e_opnotsupp) && blocked.calls == 0
-        && !f.network.binding(context.replacement).value().bound
-    );
+    CHECK(f.value == 1 && blocked.calls == 2 && f.submits == 2);
+    CHECK(f.network.binding(context.replacement).value().bound);
 }
 
 void native_ephemeral_models()

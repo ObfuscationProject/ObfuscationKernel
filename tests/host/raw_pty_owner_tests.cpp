@@ -1,4 +1,5 @@
 #include "ok/sched/raw_pty_transport.hpp"
+#include "ok/smp/return_work.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -909,6 +910,57 @@ void write_progress_and_read_state()
     empty(table);
 }
 
+void atomic_text()
+{
+    RawPtyTable<1, 64> table;
+    const auto pair = make(table);
+    auto& terminal = *table.terminal(pair.master.slot, pair.master.generation);
+    auto& mode = terminal.termios;
+    mode.lflag |= tty::lflag::echo;
+    const auto word = text("\xe4\xb8\xad");
+    std::array<std::byte, 62> fill{};
+    fill.fill(std::byte{'q'});
+    put(table, pair.master, fill);
+    const auto revision = terminal.ldisc.revision();
+    CHECK(table.write_text(pair.master, word).status().code() == StatusCode::would_block);
+    CHECK(terminal.ldisc.revision() == revision && terminal.ldisc.buffered() == fill.size());
+    take(table, pair.slave, fill);
+    take(table, pair.master, fill);
+    const auto result = table.write_text(pair.master, word);
+    CHECK(result && result.value().bytes == 3);
+    CHECK(result.value().change.wakes == (wake_slave_read | wake_master_read));
+    CHECK(drain(table, pair.slave) == "\xe4\xb8\xad" && drain(table, pair.master) == "\xe4\xb8\xad");
+
+    // Raw mode interprets nothing itself, the program there does.
+    mode = tty::raw_pair_termios();
+    for (const std::string_view command : {"a\r", "\n", "\tb", "\x1b[A", "\x7f"})
+    {
+        CHECK(
+            table.write_text(pair.master, std::as_bytes(std::span{command})).status().code()
+            == StatusCode::invalid_argument
+        );
+    }
+    CHECK(!terminal.ldisc.buffered());
+    mode = tty::linux_pty_termios();
+    mode[tty::Cc::intr] = 'z';
+    CHECK(table.write_text(pair.master, text("abz")).status().code() == StatusCode::invalid_argument);
+    CHECK(!terminal.outbox_count && !terminal.ldisc.buffered() && !table.readiness(pair.master).value().readable);
+    mode.iflag |= tty::iflag::istrip;
+    CHECK(!table.write_text(pair.master, word));
+    mode.iflag &= ~tty::iflag::istrip;
+    put(table, pair.master, fill);
+    CHECK(table.write_text(pair.master, word).status().code() == StatusCode::would_block);
+    CHECK(table.write_text(pair.master, text("x")));
+    CHECK(!table.write_text(pair.master, text("y")));
+    CHECK(table.write(pair.master, text("\n")));
+    CHECK(drain(table, pair.slave) == std::string(62, 'q') + "x\n");
+    CHECK(!table.write_text(pair.slave, word));
+    finish(table, pair);
+    const auto again = make(table);
+    CHECK(!table.write_text(pair.master, word));
+    finish(table, again);
+}
+
 // ptmx-style pairs: dormant, locked, counted opens, N_TTY between the ends,
 // slave reopen keeping input and session, and the master's hangup.
 void multiplexed_terminal_semantics()
@@ -962,8 +1014,10 @@ void multiplexed_terminal_semantics()
     terminal->session = 7;
     terminal->foreground = 9;
     CHECK(table.write(slave, text("out")) && table.write(master, text("in")));
+    smp::return_work[0].begin();
     written = table.write(master, text("\x03"));
     CHECK(written && written.value().change.wakes & wake_slave_write);
+    CHECK(smp::return_work[0].pending());
     CHECK(
         terminal->outbox_count == 1
         && terminal->outbox[0] == (sched::TerminalOutboxEntry{9, tty::TerminalSignal::interrupt, true})
@@ -1021,6 +1075,22 @@ void multiplexed_terminal_semantics()
     CHECK(read.value().change.wakes & wake_master_read && !terminal->ldisc.echo_pending());
     CHECK(table.flush(slave, false, true).value().changed && !table.input_pending(master).value());
     CHECK(table.flush(master, false, true).value().changed && !terminal->ldisc.buffered());
+    // A write without room for its CR LF leaves a tab its exact erase.
+    static_cast<void>(table.write(slave, text("\r")));
+    static_cast<void>(drain(table, master));
+    CHECK(table.write(slave, std::span<const std::byte>{fill}.first(62)).value().bytes == 62);
+    CHECK(table.write(master, text("\t")).value().bytes == 1);
+    CHECK(table.write(slave, text("\n")).status().code() == StatusCode::would_block);
+    static_cast<void>(drain(table, master));
+    CHECK(table.write(master, text("\x7f")).value().bytes == 1 && drain(table, master) == "\b\b");
+    // A tab discarded unread moved nothing, so its erase takes back nothing.
+    for (const bool from_master : {false, true})
+    {
+        CHECK(table.write(master, text("\t")).value().bytes == 1);
+        CHECK(table.flush(from_master ? master : slave, from_master, !from_master).value().changed);
+        CHECK(table.write(master, text("\x7f")).value().bytes == 1 && !table.input_pending(master).value());
+        CHECK(!terminal->ldisc.buffered());
+    }
     // Last slave close: master drains then EIO with HUP; input and session stay (R18).
     CHECK(table.write(master, text("kept\n")) && table.write(slave, text("s")));
     static_cast<void>(drain(table, master));
@@ -1105,6 +1175,7 @@ int main()
     run("checked-read-preview-identity-commit", checked_read_preview_identity_and_commit);
     run("checked-read-preview-saturation-closure", checked_read_preview_saturation_and_peer_retirement);
     run("raw-termios-and-open-counts", raw_termios_and_open_counts);
+    run("atomic-text", atomic_text);
     run("multiplexed-terminal-semantics", multiplexed_terminal_semantics);
     run("slave-vmin-nonblocking-and-drain", [] { slave_vmin_nonblocking_and_drain(0); });
     run("slave-vtime-nonblocking-and-drain", [] { slave_vmin_nonblocking_and_drain(5); });

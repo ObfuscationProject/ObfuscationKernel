@@ -149,9 +149,9 @@ void call_service(
     args[2] = 0;
     if (expected.type == fs::NodeType::symlink)
     {
-        // The block-link fixture contains one 80-byte component, which exceeds
-        // the common resolver's existing bounded component capacity.
-        invoke(StatCall::statx, args, path, false, expected.size == 80 ? -36 : -2);
+        // Both dangling links fit the ext4 resolver's component limit.
+        static_assert(fs::max_name_length >= 80);
+        invoke(StatCall::statx, args, path, false, -2);
     }
     if (expected.type != fs::NodeType::symlink)
     {

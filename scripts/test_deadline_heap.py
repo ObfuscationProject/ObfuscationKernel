@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Deadlines of smp-scaling WP4b (spec 4.6) under all ten profiles.
 
-The indexed min-heap against a reference model and at its full 576-key
-capacity, and the scheduler's deadlines on the real spin locks
+The indexed min-heap against a reference model at 9,216 keys, wide keys
+through 263,167 and active scheduler deadlines on the real spin locks
 (OK_HOSTED_LOCK_MODEL, OK_LOCK_DEBUG): one deadline per wait, removal on
 completion, the timeout, retry and probe actions, process keys, batched
 expiry, and expiry racing completion on host threads. Model coverage only:

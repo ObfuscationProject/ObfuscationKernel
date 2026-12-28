@@ -1,4 +1,4 @@
-"""SDK102 producer/consumer terminal and job-control admission models (UAPI 0.17); no target execution."""
+"""SDK103 producer/consumer terminal and job-control admission models (UAPI 0.17); no target execution."""
 from pathlib import Path
 import hashlib
 import importlib.util
@@ -40,6 +40,10 @@ SHARED = ('NATIVE_TTY_PROFILE', 'NATIVE_TTY_PROFILE_HEADER', 'NATIVE_TTY_HEADERS
           'NATIVE_CONSOLE_CONTROL_DEFINES', 'NATIVE_SESSIONS_DEFINES', 'NATIVE_CONSOLE_INPUT_PROFILE')
 
 
+def capacity(module):
+    return {'processes': 1024} if module is CONSUMER else {}
+
+
 @unittest.skipUnless(CONSUMER_FOUND, 'ObfuscationOS consumer not found at ' + str(OS_ROOT) + '; set OK_OS_ROOT')
 class NativeTtySdkContract(unittest.TestCase):
     def setUp(self):
@@ -59,7 +63,7 @@ class NativeTtySdkContract(unittest.TestCase):
     def refused(self, validator, diagnostic=None):
         for module in (PRODUCER, CONSUMER):
             with self.assertRaisesRegex(ValueError, diagnostic or '.'):
-                getattr(module, validator)(self.headers)
+                getattr(module, validator)(self.headers, **capacity(module))
         with self.assertRaises(ValueError):
             CONSUMER.validate_sdk(self.sdk, 'x86_64', 'debug')
 
@@ -72,15 +76,15 @@ class NativeTtySdkContract(unittest.TestCase):
             text = (KERNEL_ROOT / 'include' / getattr(PRODUCER, header)).read_text()
             self.assertEqual(text, (self.headers / getattr(PRODUCER, header)).read_text())
             for module in (PRODUCER, CONSUMER):
-                getattr(module, validator)(self.headers)
-                getattr(module, validator)(KERNEL_ROOT / 'include')
+                getattr(module, validator)(self.headers, **capacity(module))
+                getattr(module, validator)(KERNEL_ROOT / 'include', **capacity(module))
         # Every other terminal marker moved with UAPI 0.17 and the module ABI.
         for header in ('ok/user/native_pty_profile.hpp', 'ok/user/native_console_control_profile.hpp',
                        'ok/user/native_sessions_profile.hpp', 'ok/user/native_group_signal_profile.hpp',
                        'ok/sched/console_input_profile.hpp'):
             self.assertEqual((KERNEL_ROOT / 'include' / header).read_text(), (self.headers / header).read_text(), header)
         manifest = CONSUMER.validate_sdk(self.sdk, 'x86_64', 'debug')
-        self.assertEqual(manifest['abi_version'], 102)
+        self.assertEqual(manifest['abi_version'], 103)
         self.assertEqual(manifest['native_tty_profile'], PRODUCER.NATIVE_TTY_PROFILE)
         self.assertEqual(manifest['native_job_control_profile'], PRODUCER.NATIVE_JOB_CONTROL_PROFILE)
 
@@ -188,15 +192,15 @@ class NativeTtySdkContract(unittest.TestCase):
         uapi = self.headers / 'ok/uapi/syscall.h'
         good_module, good_uapi = module.read_text(), uapi.read_text()
         for _, _, _, _, validator, _ in CONTRACTS:
-            for version in (84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 103):
-                module.write_text(good_module.replace('= 102;', f'= {version};'))
+            for version in (84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 104):
+                module.write_text(good_module.replace('= 103;', f'= {version};'))
                 with self.subTest(validator=validator, module_abi=version):
-                    self.refused(validator, 'ABI102')
+                    self.refused(validator, 'ABI103')
             module.write_text(good_module)
-            for version in (21, 23):
-                uapi.write_text(good_uapi.replace('MINOR 22', f'MINOR {version}'))
+            for version in (19, 20, 21, 22, 24):
+                uapi.write_text(good_uapi.replace('MINOR 23', f'MINOR {version}'))
                 with self.subTest(validator=validator, uapi_minor=version):
-                    self.refused(validator, 'UAPI 0.22.0')
+                    self.refused(validator, 'UAPI 0.23.0')
             uapi.write_text(good_uapi)
         # Each validator also re-checks the markers it builds on.
         for header, validators in (
@@ -208,7 +212,7 @@ class NativeTtySdkContract(unittest.TestCase):
                                                          'validate_native_job_control_profile'))):
             path = self.headers / header
             good = path.read_text()
-            path.write_text(good.replace('module_abi = 102', 'module_abi = 86'))
+            path.write_text(good.replace('module_abi = 103', 'module_abi = 86'))
             for validator in validators:
                 with self.subTest(dependency=header, validator=validator):
                     self.refused(validator)
@@ -246,7 +250,7 @@ class NativeTtySdkContract(unittest.TestCase):
                     CONSUMER.validate_sdk(self.sdk, 'x86_64', 'debug')
                 path.write_bytes(content)
         for relative, old, new in (
-                (PRODUCER.NATIVE_TTY_PROFILE_HEADER, 'module_abi = 102', 'module_abi = 86'),
+                (PRODUCER.NATIVE_TTY_PROFILE_HEADER, 'module_abi = 103', 'module_abi = 86'),
                 (PRODUCER.NATIVE_TTY_PROFILE_HEADER, 'native_tty_smp = 0', 'native_tty_smp = 1'),
                 (PRODUCER.NATIVE_JOB_CONTROL_PROFILE_HEADER, 'native_job_control_native_handlers = 0',
                  'native_job_control_native_handlers = 1'),
@@ -284,7 +288,7 @@ class NativeTtySdkContract(unittest.TestCase):
                 path.write_bytes(original)
             profile = self.headers / getattr(PRODUCER, header)
             good = profile.read_text()
-            for source in ('', good.replace('module_abi = 102', 'module_abi = 86')):
+            for source in ('', good.replace('module_abi = 103', 'module_abi = 86')):
                 profile.write_text(source)
                 with patch.object(PRODUCER, 'construct_boot_archive') as construct, \
                         self.subTest(header=header, source=source[:40]), self.assertRaisesRegex(ValueError, label):

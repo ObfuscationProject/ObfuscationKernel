@@ -73,52 +73,65 @@ private:
     return -syscall::ErrnoMapper::errno_for(status);
 }
 
-// A read or write of `requested` bytes at the description's position, staged
-// through one buffer of pipe_capacity bytes. `copy(done, bytes)` moves one
-// chunk between the buffer and the caller's memory, `done` bytes into the
-// request. The description's position lock is held across every chunk and the
-// copies between them, so the call covers one contiguous range of the file
-// while other CPUs use the same description (Linux holds f_pos_lock the same
-// way). A copy that meets a copy-on-write page resolves it under the caller's
-// mm (ok/user/uaccess.hpp), which ranks above the position lock.
-//
-// As on Linux the call stops at the first short chunk, and an error or a bad
-// address after some bytes moved reports those bytes. The file's writer gate
-// keeps that prefix together across independent opens, including O_APPEND.
-// `would_block` reports a provider that asked to wait (the caller decides
-// whether its thread blocked).
-template <Access A, class Copy>
-i64 staged_rw(A& access, bool writing, i32 fd, usize requested, bool& would_block, Copy&& copy)
+struct Progress
 {
+    usize done{}, index{}, start{};
+    bool append{}, append_known{};
+};
+
+struct Unbounded
+{
+    Progress progress{};
+
+    bool stop() const
+    {
+        return false;
+    }
+};
+
+// One invocation holds the position and writer gates across its chunks.
+// A caller splitting a transfer owns the description and writer between
+// invocations. Only a fully copied chunk advances the saved cursor.
+template <Access A, class Copy, class Slice = Unbounded>
+i64 staged_rw(A& access, bool writing, i32 fd, usize requested, bool& would_block, Copy&& copy, Slice&& slice = {})
+{
+    auto& total = slice.progress.done;
+    const auto first = total;
+    const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
     would_block = false;
     alignas(16) std::array<std::byte, sched::pipe_capacity> buffer{};
     const auto chunk_of = [&](usize done)
     { return requested - done < buffer.size() ? requested - done : buffer.size(); };
-    if (writing && !copy(usize{0}, std::span<std::byte>{buffer.data(), chunk_of(0)}))
+    if (writing && !copy(first, std::span<std::byte>{buffer.data(), chunk_of(first)}))
     {
-        return -14;
+        return stopped(-14);
     }
     auto* const entry = access.description(fd);
     auto* const position_lock = access.posix().file_position_lock(entry, writing);
     if (!position_lock)
     {
-        return failure(Status::invalid_argument("file descriptor does not support this transfer"));
+        return stopped(failure(Status::invalid_argument("file descriptor does not support this transfer")));
     }
     const sched::DescriptionPositionGuard position(position_lock);
+    if (writing && !slice.progress.append_known)
+    {
+        slice.progress.append_known = true;
+        slice.progress.append = (entry->flags & posix::o_APPEND) != 0;
+    }
     const posix::FileWriteGuard writer(writing ? entry : nullptr);
     if (!writer.status())
     {
-        return failure(writer.status());
+        return stopped(failure(writer.status()));
     }
-    usize total = 0;
     do
     {
         const std::span<std::byte> chunk{buffer.data(), chunk_of(total)};
-        if (writing && total && !copy(total, chunk))
+        if (writing && total != first && !copy(total, chunk))
         {
             break;
         }
-        const auto moved = writing ? access.posix().write_held(*entry, chunk) : access.posix().read_held(*entry, chunk);
+        const auto moved = writing ? access.posix().write_held(*entry, chunk, slice.progress.append)
+                                   : access.posix().read_held(*entry, chunk);
         if (!moved)
         {
             if (total)
@@ -142,17 +155,17 @@ i64 staged_rw(A& access, bool writing, i32 fd, usize requested, bool& would_bloc
         {
             break;
         }
-    } while (total < requested);
+    } while (total < requested && !slice.stop());
     return static_cast<i64>(total);
 }
 
 // read(2) and write(2) of a file: one buffer of the caller.
-template <Access A>
-i64 regular_rw(A& access, bool writing, i32 fd, uptr address, usize requested, bool& would_block)
+template <Access A, class Slice = Unbounded>
+i64 regular_rw(A& access, bool writing, i32 fd, uptr address, usize requested, bool& would_block, Slice&& slice = {})
 {
     const auto& space = access.space();
     const usize first = requested < sched::pipe_capacity ? requested : sched::pipe_capacity;
-    if (!writing && !uaccess::user_range(space, address, first, true))
+    if (!writing && !slice.progress.done && !uaccess::user_range(space, address, first, true))
     {
         would_block = false;
         return -14;
@@ -167,14 +180,15 @@ i64 regular_rw(A& access, bool writing, i32 fd, uptr address, usize requested, b
         {
             return writing ? uaccess::copy_from_user(space, bytes.data(), address + done, bytes.size())
                            : uaccess::copy_to_user(space, address + done, bytes.data(), bytes.size());
-        }
+        },
+        slice
     );
 }
 
 // readv(2) and writev(2) of a file: the caller's ranges as one request. The
 // caller has checked every range and that their sum fits a signed word.
-template <Access A, class Vector>
-i64 vectored_rw(A& access, bool writing, i32 fd, std::span<const Vector> vectors, bool& would_block)
+template <Access A, class Vector, class Slice = Unbounded>
+i64 vectored_rw(A& access, bool writing, i32 fd, std::span<const Vector> vectors, bool& would_block, Slice&& slice = {})
 {
     const auto& space = access.space();
     usize requested = 0;
@@ -183,8 +197,8 @@ i64 vectored_rw(A& access, bool writing, i32 fd, std::span<const Vector> vectors
         requested += vector.length;
     }
     // The range that holds byte `start` of the request: chunks move forward.
-    usize index = 0;
-    usize start = 0;
+    auto& index = slice.progress.index;
+    auto& start = slice.progress.start;
     return staged_rw(
         access,
         writing,
@@ -212,14 +226,24 @@ i64 vectored_rw(A& access, bool writing, i32 fd, std::span<const Vector> vectors
                 copied += count;
             }
             return true;
-        }
+        },
+        slice
     );
 }
 
 // pread(2) and pwrite(2) of a file at `offset`, staged as read and write are
 // but without the description's position. No byte is placed past `limit`.
-template <posix::PositionedWritePolicy Policy, Access A>
-i64 positioned_rw(A& access, bool writing, i32 fd, uptr address, usize requested, u64 offset, u64 limit)
+template <posix::PositionedWritePolicy Policy, Access A, class Slice = Unbounded>
+i64 positioned_rw(
+    A& access,
+    bool writing,
+    i32 fd,
+    uptr address,
+    usize requested,
+    u64 offset,
+    u64 limit,
+    Slice&& slice = {}
+)
 {
     const auto& space = access.space();
     const auto* entry = access.description(fd);
@@ -227,15 +251,19 @@ i64 positioned_rw(A& access, bool writing, i32 fd, uptr address, usize requested
     {
         return -9;
     }
-    const bool append =
-        writing && Policy == posix::PositionedWritePolicy::linux_append && access.posix().positioned_append(*entry);
+    auto& total = slice.progress.done;
+    if (!slice.progress.append_known)
+    {
+        slice.progress.append_known = true;
+        slice.progress.append =
+            writing && Policy == posix::PositionedWritePolicy::linux_append && access.posix().positioned_append(*entry);
+    }
     const posix::FileWriteGuard writer(writing ? entry : nullptr);
     if (!writer.status())
     {
-        return failure(writer.status());
+        return total ? static_cast<i64>(total) : failure(writer.status());
     }
     alignas(16) std::array<std::byte, sched::pipe_capacity> buffer{};
-    usize total = 0;
     do
     {
         const usize wanted = requested - total < buffer.size() ? requested - total : buffer.size();
@@ -254,8 +282,10 @@ i64 positioned_rw(A& access, bool writing, i32 fd, uptr address, usize requested
         }
         const std::span<std::byte> chunk{buffer.data(), wanted};
         const auto moved =
-            writing ? access.posix().template pwrite_held<Policy>(*entry, chunk, static_cast<usize>(at), limit, append)
-                    : access.posix().pread(*entry, chunk, static_cast<usize>(at));
+            writing
+                ? access.posix()
+                      .template pwrite_held<Policy>(*entry, chunk, static_cast<usize>(at), limit, slice.progress.append)
+                : access.posix().pread(*entry, chunk, static_cast<usize>(at));
         if (!moved)
         {
             return stopped(failure(moved.status()));
@@ -270,15 +300,15 @@ i64 positioned_rw(A& access, bool writing, i32 fd, uptr address, usize requested
         {
             break;
         }
-    } while (total < requested);
+    } while (total < requested && !slice.stop());
     return static_cast<i64>(total);
 }
 
 // pread64 and pwrite64 (linux_bootstrap::dispatch): the 64-bit offset, the
 // descriptor and seekability checks, then the positioned transfer; a
 // positioned write honours O_APPEND.
-template <lu::Profile Profile, Access A>
-i64 linux_positioned_io(A& access, bool writing, const lu::Call& call)
+template <lu::Profile Profile, Access A, class Transfer>
+i64 linux_positioned_io(A& access, bool writing, const lu::Call& call, Transfer transfer)
 {
     using Codec = lu::Codec<Profile>;
     const auto& a = call.arguments;
@@ -312,14 +342,21 @@ i64 linux_positioned_io(A& access, bool writing, const lu::Call& call)
     {
         return -75;
     }
-    return positioned_rw<posix::PositionedWritePolicy::linux_append>(
+    return transfer(fd, static_cast<uptr>(a[1]), static_cast<usize>(a[2]), offset.value(), limit);
+}
+
+template <lu::Profile Profile, Access A>
+i64 linux_positioned_io(A& access, bool writing, const lu::Call& call)
+{
+    return linux_positioned_io<Profile>(
         access,
         writing,
-        fd,
-        static_cast<uptr>(a[1]),
-        static_cast<usize>(a[2]),
-        offset.value(),
-        limit
+        call,
+        [&](i32 fd, uptr address, usize size, u64 offset, u64 limit)
+        {
+            return positioned_rw<
+                posix::PositionedWritePolicy::linux_append>(access, writing, fd, address, size, offset, limit);
+        }
     );
 }
 

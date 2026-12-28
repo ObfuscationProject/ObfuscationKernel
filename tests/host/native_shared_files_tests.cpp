@@ -108,6 +108,54 @@ int main()
     test(
         [](Fixture& f)
         {
+            const auto file = f.store.storage().create(f.store, "gap", 0, 0).value();
+            CHECK(f.store.resize(file, 100));
+            const auto page = f.store.page(file, 0).value();
+            CHECK(f.store.retain_alias(page));
+            auto* mapped = reinterpret_cast<std::byte*>(page.address);
+            mapped[99] = mapped[200] = mapped[400] = mapped[4095] = std::byte{42};
+            CHECK(f.store.write(file, 300, bytes("x")).value() == 1);
+            CHECK(mapped[99] == std::byte{42} && mapped[200] == std::byte{} && mapped[300] == std::byte{'x'});
+            CHECK(mapped[400] == std::byte{42} && f.store.resize(file, 401) && mapped[400] == std::byte{});
+            SharedMemoryFilesFaultProbe::allocation(f.store, 1);
+            CHECK(!f.store.resize(file, 5000) && mapped[4095] == std::byte{42});
+            SharedMemoryFilesFaultProbe::allocation(f.store, ~usize{0});
+            CHECK(f.store.write(file, 4999, bytes("y")).value() == 1);
+            std::array<std::byte, 2> gap{};
+            CHECK(f.store.read(file, 4095, gap).value() == 2 && gap[0] == std::byte{} && gap[1] == std::byte{});
+            CHECK(mapped[300] == std::byte{'x'} && f.store.release_alias(page) && f.store.release_description(file));
+        }
+    );
+    test(
+        [](Fixture& f)
+        {
+            const auto storage = f.store.storage();
+            const auto file = storage.create(f.store, "named", 42, 42).value();
+            CHECK(f.store.mount_usage().limit == 8 && !f.store.mount_usage().used);
+            SharedMemoryFilesFaultProbe::allocation(f.store, 2);
+            SharedMemoryFilesFaultProbe::staged_release(f.store, true);
+            CHECK(f.store.resize(file, 4 * 4096).code() == StatusCode::no_memory);
+            CHECK(f.store.mount_usage().used == 2 && !f.store.info(file).value().size);
+            SharedMemoryFilesFaultProbe::staged_release(f.store, false);
+            CHECK(f.store.retry_retirement() && !f.store.mount_usage().used);
+            SharedMemoryFilesFaultProbe::allocation(f.store, ~usize{0});
+            const auto memfd = f.file();
+            CHECK(f.store.resize(memfd, 6 * 4096));
+            CHECK(!f.store.resize(file, 6 * 4096));
+            CHECK(!f.store.mount_usage().used && f.pool.user_count() == 6);
+            CHECK(f.store.release_description(memfd));
+            CHECK(f.store.resize(file, 8 * 4096));
+            CHECK(f.store.mount_usage().used == 8);
+            SharedMemoryFilesFaultProbe::final_release(f.store, true);
+            CHECK(!f.store.release_description(file));
+            CHECK(f.store.mount_usage().used == 8);
+            SharedMemoryFilesFaultProbe::final_release(f.store, false);
+            CHECK(f.store.retry_retirement() && !f.store.mount_usage().used);
+        }
+    );
+    test(
+        [](Fixture& f)
+        {
             const auto handle = f.file();
             CHECK(f.store.initialize_size(handle, 4096));
             CHECK(f.store.write(handle, 0, bytes("English Notes snapshot")).value() == 22);

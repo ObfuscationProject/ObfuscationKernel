@@ -1,7 +1,30 @@
+#include <thread>
+
+// The fixture imports ok::syscall after the host headers.
 #include "linux_udp_signal_fixture.hpp"
 
 namespace
 {
+void child_probe(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    arm(kernel, g);
+    caught(kernel, g, OK_SIGCHLD);
+    kernel.scheduler().settle_park(0, sched::WaitClass::interruptible, false);
+    CHECK(kernel.posix().activate(0));
+    const auto violations = smp::lock_violation_count(0);
+    const auto waits = smp::check_total(smp::KernelCheck::class_rule);
+    {
+        // Stop notification publishes SIGCHLD under both locks.
+        const native::SignalHold signals;
+        const native::TaskTableLookup table(kernel.scheduler().task_table_lock());
+        expect(native::send_kernel_process_signal(kernel, g.pid, OK_SIGCHLD) == native::KernelSignalSend::sent);
+    }
+    expect(thread(kernel, g).probe && smp::lock_violation_count(0) == violations);
+    expect(smp::check_total(smp::KernelCheck::class_rule) == waits);
+    release(kernel, g);
+}
+
 void publication(Kernel& kernel, unsigned wake, bool shared, bool reused, bool restart_flag)
 {
     const auto g = create(kernel);
@@ -272,6 +295,58 @@ void data_and_nonblock_priority(Kernel& kernel, bool nonblock)
     release(kernel, g);
 }
 
+void fatal_quiescence(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    CHECK(scheduler.configure_cpus(2));
+    CHECK(scheduler.set_online_cpus(3));
+    const auto g = create(kernel);
+    auto& receiver = thread(kernel, g);
+    const auto sibling = scheduler.create_thread_prepared(
+        g.pid,
+        receiver.context,
+        [](auto& t)
+        {
+            t.native_active = true;
+            return native::prepare_native_thread(t);
+        }
+    );
+    CHECK(sibling);
+    const auto object = arm(kernel, g);
+    CHECK(scheduler.activate_thread(g.pid, sibling.value(), 1));
+    enqueue(kernel, g, 15, false);
+    {
+        const smp::BklGuard lock;
+        const native::SignalHold signals;
+        expect(native::private_linux_udp_signal_ready(kernel, process(kernel, g), receiver));
+        std::thread other(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                while (!scheduler.frozen(g.pid))
+                {
+                    std::this_thread::yield();
+                }
+                // Housekeeping can enter the network gate while the receiver waits.
+                {
+                    const smp::BklGuard kernel_lock;
+                    const native::SignalHold hold;
+                    CHECK(net::service_gate.try_enter());
+                    net::service_gate.leave();
+                }
+                scheduler.put_prev(1);
+            }
+        );
+        expect(!native::private_linux_udp_signal_complete(kernel, process(kernel, g), receiver));
+        other.join();
+        expect(smp::kernel_lock.owned_by_current_cpu() && native::signal_gate.owned_by_current_cpu());
+    }
+    expect(!native::linux_udp_receive_objects.resolve(object) && !receiver.native_active);
+    expect(process(kernel, g).wait_status() == 15);
+    CHECK(scheduler.reap_orphans());
+    CHECK(scheduler.configure_cpus(1));
+}
+
 void recipient_step(Kernel& kernel, unsigned mode)
 {
     const auto g = create(kernel);
@@ -458,6 +533,7 @@ int main(int argc, char** argv)
             }
         }
     }
+    child_probe(kernel);
     publication(kernel, 0, false, true, false);
     for (unsigned mode = 0; mode < 12; ++mode)
     {
@@ -481,6 +557,7 @@ int main(int argc, char** argv)
     target_eintr<lu::Profile::mips>();
     target_eintr<lu::Profile::mips64>();
     target_eintr<lu::Profile::ppc>();
+    fatal_quiescence(kernel);
     terminal_priority(kernel);
     const auto owners = native::linux_udp_receive_objects.accounting();
     expect(owners.live_objects == 0 && owners.allocations == owners.destructions);

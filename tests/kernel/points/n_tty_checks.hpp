@@ -45,6 +45,10 @@ inline Status check_n_tty_line_discipline_model()
     tty::NTty<256, 32> line{};
     std::array<std::byte, 32> out{};
     const tty::Termios cooked = tty::linux_std_termios();
+    if (!line.check_text(cooked, bytes("ab")) || line.check_text(cooked, bytes("ab\x03")))
+    {
+        return Status::fault("N_TTY text admission missed a signal character");
+    }
     auto received = line.receive(
         cooked,
         bytes(

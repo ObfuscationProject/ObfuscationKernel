@@ -1,3 +1,5 @@
+#include "../x86_common/entry_pic.hpp"
+#include "../x86_common/pit.hpp"
 #include "cpu_local.hpp"
 #include "ioapic.hpp"
 #include "lapic.hpp"
@@ -117,6 +119,9 @@ alignas(16) InterruptGate idt[256]{};
 alignas(16) u8 interrupt_stack[64 * 1024]{};
 alignas(16) u8 secondary_interrupt_stacks[smp::max_cpus - 1][16 * 1024]{};
 alignas(16) u8 emergency_stacks[smp::max_cpus][8 * 1024]{};
+// NMIs and machine checks can arrive before SYSCALL switches stacks.
+alignas(16) u8 nmi_stacks[smp::max_cpus][8 * 1024]{};
+alignas(16) u8 machine_check_stacks[smp::max_cpus][8 * 1024]{};
 
 extern "C" void ok_x86_execution_enter(UserFrame*);
 extern "C" void ok_x86_syscall_entry();
@@ -204,19 +209,7 @@ void acknowledge_irq(uptr vector)
     }
 }
 
-// PIT channel 0 runs in mode 2, the rate generator Linux programs: IRQ 0
-// rises as the count reloads, so the count latched in the handler is how far
-// past that edge the tick was taken (modulo one period).
-constexpr u16 pit_divisor = 11932; // Approximately 100 actual IRQs/second.
-constexpr u64 pit_frequency = 1193182;
-
-u64 pit_tick_late()
-{
-    outb(0x43, 0x00); // Latch channel 0.
-    const u16 low = inb(0x40);
-    const u16 count = static_cast<u16>(low | (u16{inb(0x40)} << 8));
-    return count != 0 && count <= pit_divisor ? pit_divisor - count : 0;
-}
+using arch::x86::Pit;
 
 [[nodiscard]] bool platform_vector(uptr vector)
 {
@@ -229,7 +222,7 @@ u64 pit_tick_late()
 // completes at its own ports, the I/O APIC at this CPU's local APIC. The
 // kernel takes interrupts only in its explicit waits (halt_until_interrupt,
 // wait_local, serve_local_interrupts).
-void complete_irq(uptr vector, interrupt::TimerWake wake)
+void complete_irq(uptr vector, interrupt::TimerWake wake = interrupt::TimerWake::idle)
 {
     if (!platform_vector(vector))
     {
@@ -238,8 +231,7 @@ void complete_irq(uptr vector, interrupt::TimerWake wake)
     const bool apic = ioapic::active();
     if (vector == ioapic::tick_vector())
     {
-        interrupt::record_timer_latency(wake, pit_tick_late(), pit_frequency);
-        ok_interrupt_tick();
+        Pit::tick(inb, outb, wake);
     }
     else if (interrupt::platform_irqs_started())
     {
@@ -290,6 +282,8 @@ void fill_descriptors(CpuLocal& cpu, uptr rsp0, uptr ist)
     cpu.gdt[6] = tss_address >> 32;
     cpu.tss.rsp[0] = rsp0;
     cpu.tss.ist[0] = ist;
+    cpu.tss.ist[1] = reinterpret_cast<uptr>(nmi_stacks[cpu.logical] + sizeof(nmi_stacks[0]));
+    cpu.tss.ist[2] = reinterpret_cast<uptr>(machine_check_stacks[cpu.logical] + sizeof(machine_check_stacks[0]));
     cpu.stack_top = rsp0;
 }
 
@@ -559,7 +553,7 @@ Status initialize()
     }
     for (usize i = 0; i < ioapic::vector_base + ioapic::max_lines; ++i)
     {
-        install_gate(i, ok_x86_execution_vectors[i], i == 8 ? 1 : 0);
+        install_gate(i, ok_x86_execution_vectors[i], i == 8 ? 1 : i == 2 ? 2 : i == 18 ? 3 : 0);
     }
     install_gate(lapic::timer_vector, reinterpret_cast<uptr>(ok_x86_trap_239));
     install_gate(lapic::ipi_vector, reinterpret_cast<uptr>(ok_x86_trap_240));
@@ -594,9 +588,7 @@ Status initialize()
     io_wait();
     outb(0x21, master_mask);
     outb(0xa1, slave_mask);
-    outb(0x43, 0x34); // Channel 0, low/high byte, mode 2, binary.
-    outb(0x40, pit_divisor & 0xff);
-    outb(0x40, pit_divisor >> 8);
+    Pit::periodic(outb);
     initialized = true;
     asm volatile("push %0; popfq" : : "r"(saved_flags) : "memory", "cc");
     return Status::success();
@@ -614,6 +606,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     }
     for (const auto& mapping : mappings)
     {
+        ok::smp::rcu_checkpoint();
         if (!admissible(mapping))
         {
             return Status::invalid_argument("invalid native user-page mapping or writable executable page");
@@ -658,6 +651,7 @@ Result<AddressSpace> create_space(MappingView mappings)
     value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present | writable | user;
     for (const auto& mapping : mappings)
     {
+        ok::smp::rcu_checkpoint();
         if (mapping.flags == 0)
         {
             continue; // PROT_NONE owns backing without a PTE.
@@ -705,6 +699,7 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
     usize changed = 0, moved = 0, done = 0;
     for (; done < mappings.size(); ++done)
     {
+        ok::smp::rcu_checkpoint();
         const auto& mapping = mappings[done];
         if (mapping.flags == 0)
         {
@@ -933,6 +928,7 @@ Result<usize> clear_device_pages(const AddressSpace& space, uptr address, usize 
     usize cleared = 0;
     for (usize index = 0; index < pages; ++index)
     {
+        ok::smp::rcu_checkpoint();
         auto* entry = leaf_word(*value, address + index * page_size);
         if (entry == nullptr || (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) & present) == 0)
         {
@@ -1176,16 +1172,10 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     // Before the interrupt service starts, the 8259 delivers the tick alone, to
     // the boot CPU; secondaries take only local interrupts then.
     const bool boot = cpu.logical == 0;
-    const auto old_master = boot ? inb(0x21) : u8{};
-    const auto old_slave = boot ? inb(0xa1) : u8{};
     cpu.kernel_fs = read_msr(0xc0000100);
     cpu.executing = true;
     const bool routed = !boot || interrupt::platform_irqs_started();
-    if (!routed)
-    {
-        outb(0x21, 0xfe);
-        outb(0xa1, 0xff);
-    }
+    const arch::x86::EntryPicMasks masks{routed, inb, outb};
     write_msr(0xc0000100, frame.fs_base);
     write_msr(0xc0000102, frame.gs_base); // GS_BASE after the swapgs to user mode.
     // Untagged, each CR3 load flushes every non-global translation. With
@@ -1205,11 +1195,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     write_cr3(tagged ? old_root | cr3_keep : old_root);
     // Module code published while this CPU ran user code (SYSCALL does not serialize).
     arch::synchronize_published_code();
-    if (!routed)
-    {
-        outb(0x21, old_master);
-        outb(0xa1, old_slave);
-    }
+    masks.restore(outb);
     cpu.executing = false;
     cpu.active_frame = nullptr;
     cpu.tss.rsp[0] = old_stack_top;
@@ -1243,6 +1229,7 @@ Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntr
 
 extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
 {
+    ok::smp::rcu_resume();
     auto& cpu = this_cpu();
     auto& frame = *cpu.active_frame;
     for (usize i = 0; i < 15; ++i)
@@ -1277,36 +1264,48 @@ extern "C" void ok_x86_execution_trap(const SavedTrap* saved)
     }
 }
 
-// Interrupts the kernel takes in its explicit waits, on any CPU: the tick,
-// device lines routed here, the local timer and IPIs. A secondary CPU's local
-// timer ends its interrupt wait, as an IPI does (receive_ipi()).
-extern "C" void ok_x86_execution_kernel_trap(const SavedTrap* saved)
+extern "C" [[noreturn]] void ok_x86_fatal_trap(uptr vector, uptr pc, uptr error)
 {
-    if (platform_vector(saved->vector))
-    {
-        complete_irq(saved->vector, interrupt::TimerWake::idle);
-        return;
-    }
-    if (complete_local(saved->vector))
-    {
-        if (saved->vector == lapic::timer_vector)
-        {
-            ok_interrupt_wake();
-        }
-        return;
-    }
     console("OK_NATIVE_KERNEL_FAULT vector=");
-    console_hex(saved->vector);
+    console_hex(vector);
     console(" pc=");
-    console_hex(saved->pc);
+    console_hex(pc);
     console(" error=");
-    console_hex(saved->error);
+    console_hex(error);
     console("\n");
     outb(0xf4, 0x11);
     for (;;)
     {
         asm volatile("cli; hlt" : : : "memory");
     }
+}
+
+// Interrupts the kernel takes in its explicit waits, on any CPU: the tick,
+// device lines routed here, the local timer and IPIs. A secondary CPU's local
+// timer ends its interrupt wait, as an IPI does (receive_ipi()).
+extern "C" void ok_x86_execution_kernel_trap(const SavedTrap* saved)
+{
+    // Only maskable IRQs exclude both SWAPGS windows. Fault reporting
+    // uses the saved frame and raw serial I/O without consulting GS.
+    const auto vector = saved->vector;
+    if (platform_vector(vector))
+    {
+        ok::smp::rcu_resume();
+        ok_interrupt_wake();
+        complete_irq(vector, interrupt::TimerWake::idle);
+        return;
+    }
+    if (vector == lapic::timer_vector || vector == lapic::ipi_vector || vector == lapic::spurious_vector)
+    {
+        ok::smp::rcu_resume();
+        if (vector != lapic::spurious_vector)
+        {
+            ok_interrupt_wake();
+        }
+        complete_local(vector);
+        return;
+    }
+    ok_x86_fatal_trap(vector, saved->pc, saved->error);
 }
 
 } // namespace ok::arch::execution

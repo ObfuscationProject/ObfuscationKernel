@@ -139,9 +139,23 @@ void rejected_without_mutation(Scheduler& scheduler, Action action)
 {
     auto image = std::make_unique<std::array<unsigned char, sizeof(Scheduler)>>();
     std::memcpy(image->data(), &scheduler, sizeof(scheduler));
+    // Blocks may live outside the permanent scheduler storage.
+    auto blocks = std::make_unique<unsigned char[]>(scheduler.process_count() * sizeof(ProcessControlBlock));
+    usize offset = 0;
+    for (const auto& process : scheduler.processes())
+    {
+        std::memcpy(blocks.get() + offset, &process, sizeof(process));
+        offset += sizeof(process);
+    }
     const auto before = before_calls;
     CHECK(!action());
     CHECK(std::memcmp(image->data(), &scheduler, sizeof(scheduler)) == 0);
+    offset = 0;
+    for (const auto& process : scheduler.processes())
+    {
+        CHECK(std::memcmp(blocks.get() + offset, &process, sizeof(process)) == 0);
+        offset += sizeof(process);
+    }
     CHECK(before_calls == before);
 }
 
@@ -310,15 +324,15 @@ void detach_rejection_matrix()
     Fixture f;
     const auto parent = f.process(), child = f.child(parent);
     f.finish(child);
-    auto* process = f.scheduler.find(child);
-    process->set_state(ProcessState::runnable);
-    process->leader().state = ProcessState::runnable;
-    process->leader().slot_state = ThreadSlotState::live;
-    CHECK(f.scheduler.activate(child));
-    process->set_state(ProcessState::zombie);
-    process->leader().state = ProcessState::exited;
-    process->leader().slot_state = ThreadSlotState::exited;
+    // Delay the final placement clear without reviving the exited leader.
+    const auto slot = f.scheduler.slot_of(child);
+    CHECK(slot);
+    auto& placement = f.scheduler.processes().slot_data()[*slot].on_cpu[0];
+    placement.store(0);
+    CHECK(!f.scheduler.group_quiesced(child, 0));
     rejected_without_mutation(f.scheduler, [&] { return f.scheduler.detach_completed_child_to_reaper(parent, child); });
+    placement.store(no_cpu_word);
+    CHECK(f.scheduler.detach_completed_child_to_reaper(parent, child));
 }
 
 void checked_reap_failures_and_legacy_behavior()
@@ -373,8 +387,27 @@ void checked_reap_failures_and_legacy_behavior()
     }
 }
 
+void pending_orphans()
+{
+    Fixture f;
+    const auto parent = f.process(), child = f.child(parent);
+    for (usize i = 0; i < 300; ++i)
+    {
+        static_cast<void>(f.process());
+    }
+    f.finish(child);
+    OrphanReapProgress progress;
+    CHECK(f.scheduler.reap_orphans_checked(progress) && progress.examined == 0);
+    CHECK(f.scheduler.reparent_children(parent, 0));
+    CHECK(f.scheduler.reap_orphans_checked(progress) && progress.examined == 1 && progress.reaped == 1);
+    f.finish(parent);
+    CHECK(f.scheduler.reap_process(parent));
+    CHECK(f.scheduler.reap_orphans_checked(progress) && progress.examined == 0);
+}
+
 int main()
 {
+    pending_orphans();
     detach_lifetime_and_waiters();
     signal_status_and_completed_state();
     detach_rejection_matrix();

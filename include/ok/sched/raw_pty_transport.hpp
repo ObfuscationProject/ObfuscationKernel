@@ -88,6 +88,7 @@ struct ReadTimer
 {
     std::uint8_t deciseconds{};
     bool captured{};
+    bool interbyte{}; // Timer mode when armed, before a possible VMIN change.
 };
 
 struct Audit
@@ -375,7 +376,8 @@ private:
         }
         const auto& terminal = pair.slave;
         const auto termios = read_termios(terminal, timer);
-        result = terminal.ldisc.plan_read(termios, count, nonblocking, timer_expired);
+        const bool same_mode = !timer.captured || timer.interbyte == (termios[tty::Cc::min] != 0);
+        result = terminal.ldisc.plan_read(termios, count, nonblocking, timer_expired && same_mode);
         if (result.wait == Ldisc::ReadWait::none)
         {
             return result;
@@ -756,6 +758,20 @@ public:
         return consume(handle, *pair, planned.value());
     }
 
+    [[nodiscard]] Result<Transfer> write_text(Handle master, std::span<const std::byte> text)
+    {
+        const auto* pair = resolve(master);
+        if (!pair || master.side != Side::master || !pair->slave_opens)
+        {
+            return Status::no_device("terminal recipient closed");
+        }
+        if (auto status = pair->slave.ldisc.check_text(pair->slave.termios, text); !status)
+        {
+            return status;
+        }
+        return write(master, text);
+    }
+
     [[nodiscard]] Result<Transfer> write(Handle handle, std::span<const std::byte> input)
     {
         auto* pair = resolve(handle);
@@ -875,6 +891,10 @@ public:
         std::uint8_t wakes = 0;
         if (master ? input : output)
         {
+            if (pair->master_input.size)
+            {
+                pair->slave.ldisc.output_discarded();
+            }
             pair->master_input.clear();
             wakes |= wake_slave_write;
             if (flush_echo(*pair))

@@ -7,7 +7,10 @@
 // retire its object and purge its epoll registrations and locks in the same
 // locked phase that frees the slot. This header is a plain table; it takes no
 // lock and wakes nobody.
+#include "ok/core/lowest_bit.hpp"
 #include "ok/core/types.hpp"
+#include "ok/sched/file_limits.hpp"
+#include "ok/sched/file_pages.hpp"
 #include "ok/sched/signal_mask.hpp"
 
 #include <array>
@@ -38,14 +41,21 @@ struct DesktopHandle
 };
 
 inline constexpr usize max_epoll_objects = 16;
-inline constexpr usize max_epoll_entries = 64; // max_process_fds: one registration per descriptor.
+inline constexpr usize max_epoll_entries = max_process_fds; // max_process_fds: one registration per descriptor.
 inline constexpr usize max_eventfd_objects = 32;
 inline constexpr usize max_flock_entries = 64;
+inline constexpr usize system_flock_entries = max_flock_entries / 4;
+inline constexpr usize locks_per_uid = 32;
 inline constexpr usize max_timerfd_objects = 64; // One per window: a client repeats keys with it.
 inline constexpr usize max_signalfd_objects = 16;
 inline constexpr u64 eventfd_counter_max = 0xfffffffffffffffeULL;
-// Linux EP_MAX_NESTS: an epoll instance may watch instances four deep.
+// Linux EP_MAX_NESTS: a chain of instances has at most four links. poll() of
+// its first instance evaluates one level more than epoll_wait() there.
 inline constexpr usize max_epoll_nesting = 4;
+inline constexpr usize max_epoll_depth = max_epoll_nesting + 1;
+
+// Bit 63 distinguishes a recorded edge from an unreported registration.
+inline constexpr u64 epoll_edge_valid = u64{1} << 63;
 
 // One epoll registration (Linux keys it by file and descriptor number).
 struct EpollEntry
@@ -53,20 +63,197 @@ struct EpollEntry
     u16 description{0xffffu};
     i32 fd{-1};
     u32 events{};    // Linux EPOLL* bits as registered.
-    u64 data{};      // epoll_data, returned verbatim.
     bool disabled{}; // EPOLLONESHOT after its report, until EPOLL_CTL_MOD.
-    // EPOLLET: the target's wake stamp at its last report (desktop-abi.md);
-    // a ready entry reports again only once the stamp moved.
-    bool edge_valid{};
-    u32 edge_stamp{};
+    u64 data{};      // epoll_data, returned verbatim.
+    u64 edge{};      // Last reported stamp with epoll_edge_valid set.
+};
+
+// Stable nodes have separate order, lookup and watched-description chains.
+struct EpollObject;
+
+struct EpollRegistration
+{
+    EpollEntry entry{};
+    EpollObject* owner{};
+    EpollRegistration *reverse{}, **back{}, *collision{}, **bucket{};
+    u16 index{}, previous{}, next{};
+    u64 order{};
+};
+
+struct EpollCursor
+{
+    u64 after{};
+    u16 last{0xffff};
+    bool more{};
 };
 
 struct EpollObject
 {
+    static constexpr u16 none = 0xffff;
+    static constexpr usize width = 32;
+
+    struct Page
+    {
+        std::array<EpollRegistration, width> nodes{};
+        u32 free{~u32{0}};
+        FilePages* pool{};
+    };
+
     bool used{};
+    u16 description{0xffffu};
     u32 generation{};
+    u32 revision{}; // Registration changes and descendant expirations: new edges.
+    u32 retired{};  // Entries reported or closed: an owner's copy is stale, no new edge.
     usize count{};
-    std::array<EpollEntry, max_epoll_entries> entries{};
+    u16 head{none}, tail{none};
+    u64 sequence{};
+    std::array<Page*, (max_epoll_entries + width - 1) / width> pages{};
+    std::array<EpollRegistration*, 64> buckets{};
+
+    // Not a private base: hosted tests that open private members would turn
+    // the type into an aggregate over it.
+    EpollObject() = default;
+    EpollObject(const EpollObject&) = delete;
+    EpollObject& operator=(const EpollObject&) = delete;
+
+    ~EpollObject()
+    {
+        for (auto* p : pages)
+        {
+            if (p)
+            {
+                release_file_page(p->pool, p);
+            }
+        }
+    }
+
+    EpollRegistration* at(u16 id) const
+    {
+        auto* page = id < max_epoll_entries ? pages[id / width] : nullptr;
+        return page && !(page->free & (1u << (id % width))) ? &page->nodes[id % width] : nullptr;
+    }
+
+    auto& bucket(u16 target, i32 fd)
+    {
+        return buckets[(target * 31u + static_cast<u32>(fd)) % buckets.size()];
+    }
+
+    EpollRegistration* find(u16 target, i32 fd)
+    {
+        for (auto* p = bucket(target, fd); p; p = p->collision)
+        {
+            if (p->entry.description == target && p->entry.fd == fd)
+            {
+                return p;
+            }
+        }
+        return nullptr;
+    }
+
+    Status add(FilePages* pool, EpollRegistration*& reverse, EpollEntry entry)
+    {
+        usize i = pages.size();
+        for (usize slot = 0; slot < pages.size(); ++slot)
+        {
+            auto* page = pages[slot];
+            if (!page)
+            {
+                if (i == pages.size())
+                {
+                    i = slot;
+                }
+            }
+            else if (page->free && slot * width + lowest_bit(page->free) < max_epoll_entries)
+            {
+                i = slot;
+                break;
+            }
+        }
+        if (i == pages.size())
+        {
+            return Status::no_space("epoll instance registration table is full");
+        }
+        auto*& page = pages[i];
+        if (!page)
+        {
+            page = acquire_file_page<Page>(pool);
+            if (!page)
+            {
+                return Status::no_memory("epoll page unavailable");
+            }
+            page->pool = pool;
+        }
+        const usize bit = lowest_bit(page->free);
+        page->free &= page->free - 1;
+        auto& node = page->nodes[bit];
+        auto& chain = bucket(entry.description, entry.fd);
+        node =
+            {entry, this, reverse, &reverse, chain, &chain, static_cast<u16>(i * width + bit), tail, none, ++sequence};
+        if (chain)
+        {
+            chain->bucket = &node.collision;
+        }
+        if (reverse)
+        {
+            reverse->back = &node.reverse;
+        }
+        chain = reverse = &node;
+        if (tail == none)
+        {
+            head = node.index;
+        }
+        else
+        {
+            at(tail)->next = node.index;
+        }
+        tail = node.index;
+        ++count;
+        return {};
+    }
+
+    void remove(EpollRegistration& node)
+    {
+        *node.back = node.reverse;
+        if (node.reverse)
+        {
+            node.reverse->back = node.back;
+        }
+        *node.bucket = node.collision;
+        if (node.collision)
+        {
+            node.collision->bucket = node.bucket;
+        }
+        if (node.previous == none)
+        {
+            head = node.next;
+        }
+        else
+        {
+            at(node.previous)->next = node.next;
+        }
+        if (node.next == none)
+        {
+            tail = node.previous;
+        }
+        else
+        {
+            at(node.next)->previous = node.previous;
+        }
+        --count;
+        auto*& page = pages[node.index / width];
+        page->free |= 1u << (node.index % width);
+        if (page->free == ~u32{0})
+        {
+            release_file_page(page->pool, page);
+            page = nullptr;
+        }
+    }
+
+    // What a parked owner compares its registrations with.
+    [[nodiscard]] u32 snapshot() const
+    {
+        return revision + retired;
+    }
 };
 
 struct EventfdObject
@@ -90,11 +277,11 @@ struct TimerfdObject
     u64 expirations{}; // Unread expirations.
     u64 total{};       // Every expiration ever: the EPOLLET stamp.
 
-    void expire(u64 now)
+    bool expire(u64 now)
     {
         if (!next || now < next)
         {
-            return;
+            return false;
         }
         u64 count = 1;
         if (interval)
@@ -108,6 +295,7 @@ struct TimerfdObject
         }
         expirations += count;
         total += count;
+        return true;
     }
 };
 
@@ -124,6 +312,7 @@ struct FlockEntry
     u64 key{}; // The locked file's identity.
     u16 owner{0xffffu};
     bool exclusive{};
+    u32 uid{};
 };
 
 class DesktopObjects final
@@ -141,7 +330,9 @@ public:
             {
                 if (!epolls_[slot].used)
                 {
-                    epolls_[slot] = {};
+                    epolls_[slot].description = EpollObject::none;
+                    epolls_[slot].revision = epolls_[slot].retired = 0;
+                    epolls_[slot].sequence = 0;
                     epolls_[slot].used = true;
                     epolls_[slot].generation = next_generation_++;
                     return DesktopHandle{kind, static_cast<u16>(slot), epolls_[slot].generation};
@@ -201,7 +392,11 @@ public:
     {
         if (auto* object = epoll(handle))
         {
-            *object = {};
+            while (object->head != EpollObject::none)
+            {
+                object->remove(*object->at(object->head));
+            }
+            object->used = false;
         }
         else if (auto* counter = eventfd(handle))
         {
@@ -254,27 +449,32 @@ public:
         return const_cast<DesktopObjects*>(this)->eventfd(handle);
     }
 
+    void expire(u16 description, TimerfdObject& timer, u64 now)
+    {
+        if (timer.expire(now))
+        {
+            notify_parents(description);
+        }
+    }
+
+    void changed(EpollObject& object)
+    {
+        ++object.revision;
+        notify_parents(object.description);
+    }
+
     // A description's last release: Linux drops a closed file from every
     // epoll set and releases its locks. Returns the keys whose locks went.
-    usize purge_description(u16 description, std::array<u64, max_flock_entries>& released_keys)
+    usize purge_description(
+        u16 description,
+        EpollRegistration*& watches,
+        std::array<u64, max_flock_entries>& released_keys
+    )
     {
-        for (auto& object : epolls_)
+        while (watches)
         {
-            if (!object.used)
-            {
-                continue;
-            }
-            for (usize index = 0; index < object.count;)
-            {
-                if (object.entries[index].description == description)
-                {
-                    remove_entry(object, index);
-                }
-                else
-                {
-                    ++index;
-                }
-            }
+            ++watches->owner->retired;
+            watches->owner->remove(*watches);
         }
         usize released = 0;
         for (auto& entry : flocks_)
@@ -283,28 +483,22 @@ public:
             {
                 released_keys[released++] = entry.key;
                 entry = {};
+                --flock_count_;
             }
         }
         return released;
     }
 
-    static void remove_entry(EpollObject& object, usize index)
-    {
-        for (usize next = index + 1; next < object.count; ++next)
-        {
-            object.entries[next - 1] = object.entries[next];
-        }
-        object.entries[--object.count] = {};
-    }
-
     // flock: `operation` 1 shared, 2 exclusive, 8 unlock. A conflicting lock
     // of another owner is would_block; the caller parks or reports EAGAIN.
-    Status flock(u64 key, u16 owner, u32 operation, bool& released)
+    Status flock(u64 key, u16 owner, u32 operation, bool& released, usize capacity = max_flock_entries, u32 uid = 0)
     {
         released = false;
+        usize charged{};
         FlockEntry* own = nullptr;
         for (auto& entry : flocks_)
         {
+            charged += entry.owner != 0xffffu && entry.uid == uid;
             if (entry.owner == owner && entry.key == key && owner != 0xffffu)
             {
                 own = &entry;
@@ -315,6 +509,7 @@ public:
             if (own)
             {
                 *own = {};
+                --flock_count_;
                 released = true;
             }
             return {};
@@ -324,6 +519,13 @@ public:
         {
             if (entry.owner != 0xffffu && entry.key == key && entry.owner != owner && (exclusive || entry.exclusive))
             {
+                // Linux drops the shared lock before a conflicting upgrade.
+                if (own)
+                {
+                    *own = {};
+                    --flock_count_;
+                    released = true;
+                }
                 return Status::would_block("flock conflicts with another open file's lock");
             }
         }
@@ -333,11 +535,17 @@ public:
             own->exclusive = exclusive;
             return {};
         }
-        for (auto& entry : flocks_)
+        if (uid && charged >= locks_per_uid)
         {
+            return Status::no_memory("flock user limit");
+        }
+        for (usize i = 0; i < capacity; ++i)
+        {
+            auto& entry = flocks_[i];
             if (entry.owner == 0xffffu)
             {
-                entry = {key, owner, exclusive};
+                entry = {key, owner, exclusive, uid};
+                ++flock_count_;
                 return {};
             }
         }
@@ -346,12 +554,7 @@ public:
 
     [[nodiscard]] usize flock_count() const
     {
-        usize count = 0;
-        for (const auto& entry : flocks_)
-        {
-            count += entry.owner != 0xffffu;
-        }
-        return count;
+        return flock_count_;
     }
 
     [[nodiscard]] usize live_objects() const
@@ -377,16 +580,52 @@ public:
     }
 
 private:
+    // Visit each ancestor once even if several paths lead to the same file.
+    void notify_parents(u16 description)
+    {
+        std::array<u16, max_epoll_objects + 1> pending{description};
+        std::array<bool, max_epoll_objects> seen{};
+        usize end = 1;
+        for (usize next = 0; next < end; ++next)
+        {
+            for (usize slot = 0; slot < epolls_.size(); ++slot)
+            {
+                auto& parent = epolls_[slot];
+                if (!parent.used || seen[slot])
+                {
+                    continue;
+                }
+                for (auto* node = parent.at(parent.head); node; node = parent.at(node->next))
+                {
+                    const auto& entry = node->entry;
+                    if (!entry.disabled && entry.description == pending[next])
+                    {
+                        ++parent.revision;
+                        seen[slot] = true;
+                        pending[end++] = parent.description;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     std::array<EpollObject, max_epoll_objects> epolls_{};
     std::array<EventfdObject, max_eventfd_objects> eventfds_{};
     std::array<TimerfdObject, max_timerfd_objects> timerfds_{};
     std::array<SignalfdObject, max_signalfd_objects> signalfds_{};
     std::array<FlockEntry, max_flock_entries> flocks_{};
+    usize flock_count_{};
     u32 next_generation_{1};
 };
 
 // Wait channel keys (ThreadWaitReason::device_read; display nodes use keys
-// below 2^16): an eventfd's readers and pollers, and a flock key's waiters.
+// below 2^16). A control operation wakes even an empty epoll instance.
+[[nodiscard]] constexpr u64 epoll_wait_key(DesktopHandle handle)
+{
+    return 0x4a00000000000000ULL | (u64{handle.generation} << 16) | handle.slot;
+}
+
 [[nodiscard]] constexpr u64 eventfd_wait_key(DesktopHandle handle)
 {
     return 0x4500000000000000ULL | (u64{handle.generation} << 16) | handle.slot;

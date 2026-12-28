@@ -307,12 +307,16 @@ void permit_denials(Kernel& kernel)
     release(kernel, g);
 }
 
-void opcode_independent_eintr(Kernel& kernel, bool qualified)
+void opcode_independent_eintr(Kernel& kernel, bool qualified, bool timed = false)
 {
     const auto g = create(kernel);
+    if (timed)
+    {
+        CHECK(kernel.native_udp().set_options(g.endpoint, {.receive_timeout_us = 1000000}));
+    }
     opcode(qualified);
     const auto object = arm(kernel, g);
-    caught(kernel, g, 10, !qualified);
+    caught(kernel, g, 10, !qualified || timed);
     enqueue(kernel, g);
     auto& p = process(kernel, g);
     auto& t = thread(kernel, g);
@@ -325,6 +329,13 @@ void opcode_independent_eintr(Kernel& kernel, bool qualified)
     );
     CHECK(qualification);
     expect(qualification.value() == qualified);
+    if (timed)
+    {
+        const auto now = mock::now;
+        mock::now = wait.value()->deadline;
+        expect(!native::private_linux_udp_signal_ready(kernel, p, t));
+        mock::now = now;
+    }
     expect(native::private_linux_udp_signal_complete(kernel, p, t));
     expect(t.native_frame.pc == site + 2 && static_cast<i64>(t.native_frame.registers[14]) == -4);
     saved_result(kernel, g, -4);
@@ -427,6 +438,7 @@ int main(int argc, char** argv)
     image_replacement(kernel);
     opcode_independent_eintr(kernel, false);
     opcode_independent_eintr(kernel, true);
+    opcode_independent_eintr(kernel, true, true);
     expect(native::linux_udp_receive_objects.accounting().live_objects == 0);
     expect(native::entry_stacks.accounting().leased_slots == 0 && kernel.native_udp().active_sockets() == 0);
     CHECK(peer.close(sender));

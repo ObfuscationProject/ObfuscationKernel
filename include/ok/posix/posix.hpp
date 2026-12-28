@@ -9,6 +9,7 @@
 #include "ok/user/user.hpp"
 
 #include <array>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -18,7 +19,7 @@ namespace ok::posix
 
 using Fd = i32;
 
-inline constexpr usize max_open_files = 64;
+inline constexpr usize max_open_files = sched::max_process_fds;
 inline constexpr usize max_memory_mappings = 32;
 inline constexpr u32 o_RDONLY = 0x0000;
 inline constexpr u32 o_WRONLY = 0x0001;
@@ -83,7 +84,8 @@ enum class FileStatusProvider : u8
 {
     filesystem,
     volatile_shared_file,
-    anonymous_inode
+    anonymous_inode,
+    anonymous_pipe
 };
 
 struct FileStatus
@@ -205,6 +207,12 @@ public:
     HeldResolveContext& operator=(const HeldResolveContext&) = delete;
     HeldResolveContext& operator=(HeldResolveContext&&) = delete;
 
+    [[nodiscard]] fs::PathHandle take_start()
+    {
+        retained_ = nullptr;
+        return std::exchange(start, {});
+    }
+
     ~HeldResolveContext()
     {
         if (retained_)
@@ -218,7 +226,7 @@ private:
 };
 
 // Keep the request gate private to file I/O, between position and provider.
-inline constexpr smp::LockRank file_write_rank{17};
+inline constexpr auto file_write_rank = smp::LockRank::file_write;
 static_assert(smp::LockRank::ofd_position < file_write_rank && file_write_rank < smp::LockRank::fs_provider);
 
 class FileWriteGuard final : private NonCopyable
@@ -321,7 +329,8 @@ public:
 
     [[nodiscard]] fs::Credentials credentials() const
     {
-        return fs::Credentials{.uid = euid(), .gid = egid()};
+        const auto ids = user_credentials();
+        return {.uid = ids.euid, .gid = ids.egid};
     }
 
     [[nodiscard]] user::Credentials user_credentials() const;
@@ -335,9 +344,33 @@ public:
     Status set_credentials(user::Credentials credentials);
     Result<Fd> open(std::string_view path, u32 flags, u32 mode = 0644);
     Result<Fd> openat(Fd dirfd, std::string_view path, u32 flags, u32 mode = 0644);
+
     // Admission policy is checked before truncation/publication. Native opens
     // have no extra size bound; a selected Linux ABI may impose MAX_NON_LFS.
-    Result<Fd> openat_limited(Fd dirfd, std::string_view path, u32 flags, u32 mode, u64 max_regular_size);
+    // An unpublished open keeps its slot and description. Path truncate
+    // needs only a node reference, even at the descriptor limit.
+    struct Truncation
+    {
+        sched::SchedulerState::DescriptorSlot slot{};
+        u16 description{sched::invalid_description};
+        fs::Node* node{};
+        u32 flags{};
+        u64 maximum{};
+        // A missing target parks with the retained start until retry or cancellation.
+        bool defer_create{};
+        std::optional<fs::PathHandle> create_from{};
+    };
+
+    Result<Fd> openat_limited(
+        Fd dirfd,
+        std::string_view path,
+        u32 flags,
+        u32 mode,
+        u64 max_regular_size,
+        Truncation* pending = nullptr
+    );
+    Result<Fd> finish_truncate(Truncation& pending, usize size);
+    Result<Fd> publish_truncate(Truncation& pending);
     Result<std::array<Fd, 2>> pipe(u32 flags = 0);
     Result<std::array<Fd, 2>> unix_socketpair(u32 flags = 0);
     Result<Fd> unix_socket(u32 flags = 0);
@@ -346,7 +379,7 @@ public:
     Status bind_unix_description(u16 description, std::string_view path);
     Status listen_unix_description(u16 description, usize backlog);
     // false reports a retained stale socket node, distinct from a missing pathname.
-    Result<bool> connect_unix_description(u16 description, std::string_view path);
+    Result<bool> connect_unix_description(u16 description, std::string_view path, u64* wait_key = nullptr);
     Result<sched::UnixAccept> prepare_unix_accept(u16 description, u32 flags = 0);
     Result<sched::UnixPeerCredentials> unix_peer_credentials(u16 description) const;
     Result<usize> send_unix_rights(
@@ -361,7 +394,8 @@ public:
         usize descriptor_capacity,
         bool peek = false,
         bool close_on_exec = false,
-        bool nonblocking = false
+        bool nonblocking = false,
+        usize credential_capacity = ~usize{0}
     );
     Result<Fd> memfd_create(std::string_view name, u32 flags);
     // The caller owns the endpoint until this successfully publishes its OFD.
@@ -394,6 +428,7 @@ public:
     // The caller commits a read only after the copy to user memory succeeds.
     Result<usize> read_held(const sched::OpenFileDescription& entry, std::span<std::byte> out);
     Result<usize> write_held(sched::OpenFileDescription& entry, std::span<const std::byte> in);
+    Result<usize> write_held(sched::OpenFileDescription& entry, std::span<const std::byte> in, bool append);
     Result<usize> pread(const sched::OpenFileDescription& entry, std::span<std::byte> out, usize offset);
     [[nodiscard]] bool positioned_append(const sched::OpenFileDescription& entry);
     template <PositionedWritePolicy Policy>
@@ -408,7 +443,7 @@ public:
     Status fsync(Fd fd);
     Status sync_persistent(Fd fd);
     Status ftruncate(Fd fd, usize size);
-    Status truncate(std::string_view path, usize size);
+    Status truncate(std::string_view path, usize size, Truncation* pending = nullptr);
     Result<usize> pread(Fd fd, std::span<std::byte> out, usize offset);
     Result<usize> pwrite(Fd fd, std::span<const std::byte> in, usize offset);
     template <PositionedWritePolicy Policy>
@@ -433,7 +468,9 @@ public:
     Status link(std::string_view oldpath, std::string_view newpath);
     Status linkat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath, u32 flags = 0);
     Status rename(std::string_view oldpath, std::string_view newpath);
-    Status renameat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath);
+    // With rename_NOREPLACE an existing newpath is EEXIST, decided together
+    // with the rename itself.
+    Status renameat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath, u32 flags = 0);
     Status unlink(std::string_view path);
     Status unlinkat(Fd dirfd, std::string_view path, u32 flags = 0);
     Status rmdir(std::string_view path);
@@ -478,6 +515,7 @@ public:
     Result<FileStatus> stat(std::string_view path);
     Result<FileStatus> statat(Fd dirfd, std::string_view path, u32 flags = 0);
     Result<FileStatus> fstat(Fd fd) const;
+    Result<FileStatus> fstat(const sched::PinnedDescription& pinned) const;
     [[nodiscard]] FileStatus terminal_file_status(const sched::TerminalStatus& terminal) const;
     Result<usize> getdents64(Fd fd, std::span<std::byte> out);
     // The serialized consumer copies one complete record; it cannot yield or
@@ -560,8 +598,8 @@ private:
     [[nodiscard]] static bool file_backed(const FileDescriptor& entry, bool writing);
     // Reads preview the current offset. Writes also commit the new offset.
     Result<usize> read_node(const FileDescriptor& entry, std::span<std::byte> out);
-    Result<usize> write_node(FileDescriptor& entry, std::span<const std::byte> in);
-    Result<usize> write_shared(FileDescriptor& entry, std::span<const std::byte> in);
+    Result<usize> write_node(FileDescriptor& entry, std::span<const std::byte> in, bool append);
+    Result<usize> write_shared(FileDescriptor& entry, std::span<const std::byte> in, bool append);
 
     struct CpuCaller
     {
@@ -639,8 +677,7 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
     };
     // The stream position is read and committed under the position lock.
     const sched::DescriptionPositionGuard position(scheduler_->position_lock(description));
-    usize page_start = description->offset > dots ? description->offset - dots : 0;
-    auto listing = page_at(page_start);
+    auto listing = page_at(description->offset > dots ? description->offset - dots : 0);
     if (!listing)
     {
         return listing.status();
@@ -683,19 +720,19 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
             }
         }
     }
-    usize written = 0;
+    usize written = 0, index = 0;
     for (;;)
     {
         const auto position = description->offset;
-        if (position >= dots && position - dots >= page_start + listing.value().count)
+        if (position >= dots && index == listing.value().count)
         {
             // A short page ends the directory; a full one may be followed by more.
             if (listing.value().count < listing.value().entries.size())
             {
                 break;
             }
-            page_start += listing.value().count;
-            listing = page_at(page_start);
+            listing = page_at(position - dots);
+            index = 0;
             if (!listing)
             {
                 return written ? Result<usize>{written} : Result<usize>{listing.status()};
@@ -705,8 +742,7 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
                 break;
             }
         }
-        const auto& source =
-            position < dots ? dot_entries[position] : listing.value().entries[position - dots - page_start];
+        const auto& source = position < dots ? dot_entries[position] : listing.value().entries[index];
         const auto name = source.name.view();
         if constexpr (Policy == DirectoryPolicy::linux)
         {
@@ -722,7 +758,14 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
                                : Result<usize>{Status::unsupported("entry has no qualified inode identity")};
             }
         }
-        auto emitted = consumer(source, static_cast<u64>(position + 1));
+        const usize next =
+            position < dots ? position + 1 : dots + description->node->next_directory_cookie(position - dots, source);
+        if (next <= position)
+        {
+            return written ? Result<usize>{written}
+                           : Result<usize>{Status::overflow("directory cookie did not advance")};
+        }
+        auto emitted = consumer(source, static_cast<u64>(next));
         if (!emitted)
         {
             return written ? Result<usize>{written} : Result<usize>{emitted.status()};
@@ -732,7 +775,11 @@ Result<usize> PosixService::enumerate_directory(Fd fd, Consumer&& consumer)
             return written;
         }
         written += emitted.value();
-        description->offset = position + 1;
+        description->offset = next;
+        if (position >= dots)
+        {
+            ++index;
+        }
     }
     return written;
 }

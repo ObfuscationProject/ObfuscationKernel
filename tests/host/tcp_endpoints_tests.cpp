@@ -345,6 +345,99 @@ void selected_data_close_and_time_wait()
     check(bool(fresh) && fresh.value().generation > h.generation, "closed tuple reuse begins fresh handle incarnation");
 }
 
+void last_close_resets()
+{
+    Iss iss;
+    const std::array data{std::byte{42}};
+    for (bool unread : {false, true})
+    {
+        Small table{{17}};
+        auto h = establish(table, iss);
+        check(bool(table.retain(h)) && bool(table.release(h, 2)), "another owner keeps the stream open");
+        if (unread)
+        {
+            ingress(table, packet(peer, local, 201, 101, tcp_ack, 4096, data), 2, iss);
+            check(table.readiness(h).value().readable_bytes == 1, "payload waiting at last close");
+        }
+        check(bool(table.release(h, 3)), "release last owner");
+        if (!unread)
+        {
+            check(take(table, 3).parsed().fields.flags == (tcp_fin | tcp_ack), "clean close sends FIN");
+            ingress(table, packet(peer, local, 201, 102, tcp_ack), 4, iss);
+            none(table, 4);
+            ingress(table, packet(peer, local, 200, 102, tcp_ack, 4096, data), 4, iss);
+            check(take(table, 4).parsed().fields.flags == tcp_ack, "old payload does not reset an orphan");
+            ingress(table, packet(peer, local, 201, 102, tcp_ack, 4096, data), 5, iss);
+        }
+        auto refused = take(table, 5, false);
+        check(refused.parsed().fields.flags == tcp_rst && table.pools().retiring == 1, "reset survives TX refusal");
+        auto sent = take(table, 6);
+        const auto fields = sent.parsed().fields;
+        check(fields.flags == tcp_rst && fields.sequence == (unread ? 101u : 102u), "reset at peer receive next");
+        check(!table.pools().connections, "accepted reset frees the slot");
+    }
+}
+
+void fin_wait_orphans()
+{
+    using Single = EndpointTable<1, 1, 1, 32, 32, 16>;
+    Iss iss;
+    const Endpoint other{local.address, 32002};
+    for (bool owned : {false, true})
+    {
+        Single table{{18}};
+        const auto h = establish(table, iss);
+        check(bool(owned ? table.shutdown_write(h) : table.release(h, 2)), "request FIN");
+        take(table, 2);
+        ingress(table, packet(peer, local, 201, 102, tcp_ack), 3, iss);
+        const u64 start = owned ? 300000 : 3;
+        if (owned)
+        {
+            check(
+                bool(table.tick(start)) && table.state(h).value().transport.state == State::fin_wait_2,
+                "live half-close does not expire"
+            );
+            check(!table.connect(other, peer, 500, start), "pressure cannot evict a live half-close");
+            check(bool(table.release(h, start)), "orphan an existing half-close");
+        }
+        check(bool(table.tick(start + 59999)) && table.pools().retiring == 1, "orphan retained before 60 seconds");
+        check(bool(table.tick(start + 60000)) && !table.pools().connections, "orphan expires at 60 seconds");
+    }
+
+    Single table{{19}};
+    const auto h = establish(table, iss);
+    check(bool(table.release(h, 2)), "last release under pressure");
+    take(table, 2);
+    check(!table.connect(other, peer, 500, 2), "unacknowledged FIN still owns its slot");
+    ingress(table, packet(peer, local, 201, 102, tcp_ack), 3, iss);
+    ingress(table, packet(peer, local, 200, 102, tcp_ack | tcp_fin), 3, iss);
+    Packet out;
+    auto ack = table.prepare(out.bytes, 3);
+    check(ack && ack.value() && !table.connect(other, peer, 500, 3), "prepared packet pins the orphan");
+    check(bool(table.complete(ack.value()->ticket, true, 3)), "release orphan packet");
+    auto replacement = table.connect(other, peer, 500, 3);
+    check(
+        replacement && replacement.value().generation > h.generation && !table.state(h),
+        "full table reuses an orphan with a fresh generation"
+    );
+}
+
+void expired_local_peer()
+{
+    Iss iss;
+    Small table{{20}};
+    const Endpoint server{{127, 0, 0, 1}, 8080};
+    const auto listener = table.listen(server, 1).value();
+    const auto writer = table.connect({{127, 0, 0, 1}, 50000}, server, 100, 0).value();
+    check(bool(table.loopback(0, iss)), "local handshake");
+    const auto reader = table.accept(listener).value();
+    check(bool(table.release(reader, 0)) && bool(table.loopback(0, iss)), "local FIN and ACK");
+    check(bool(table.tick(60000)) && table.pools().connections == 1, "only the local writer remains");
+    const std::array data{std::byte{42}};
+    check(bool(table.write(writer, data)) && bool(table.loopback(60000, iss)), "data after peer expiry");
+    check(table.take_error(writer).value() == Failure::reset, "expired peer cannot silently discard data");
+}
+
 void quotas_aliases_and_callback()
 {
     EndpointTable<1, 1, 1, 8, 8, 4> generation{{7}, {2, 100, 100, 2}};
@@ -592,6 +685,9 @@ int main()
     listener_close_selected_child();
     streams_readiness_and_retirement();
     selected_data_close_and_time_wait();
+    last_close_resets();
+    fin_wait_orphans();
+    expired_local_peer();
     quotas_aliases_and_callback();
     executor_controls();
     ownership_stress();

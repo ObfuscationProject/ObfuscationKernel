@@ -1,3 +1,5 @@
+#include "../x86_common/entry_pic.hpp"
+#include "../x86_common/pit.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/arch/pci_window.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -175,24 +177,12 @@ void acknowledge_irq(uptr vector)
     }
 }
 
-// PIT channel 0 runs in mode 2, the rate generator Linux programs: IRQ 0
-// rises as the count reloads, so the count latched in the handler is how far
-// past that edge the tick was taken (modulo one period).
-constexpr u16 pit_divisor = 11932; // Approximately 100 actual IRQs/second.
-constexpr u64 pit_frequency = 1193182;
-
-u64 pit_tick_late()
-{
-    outb(0x43, 0x00); // Latch channel 0.
-    const u16 low = inb(0x40);
-    const u16 count = static_cast<u16>(low | (u16{inb(0x40)} << 8));
-    return count != 0 && count <= pit_divisor ? pit_divisor - count : 0;
-}
+using arch::x86::Pit;
 
 // Vector 32 is the PIT tick; 33..47 are platform lines whose top half the
 // interrupt service runs once it has started. Before that, only acknowledge.
 // The kernel takes interrupts only in the idle wait.
-void complete_irq(uptr vector, interrupt::TimerWake wake)
+void complete_irq(uptr vector, interrupt::TimerWake wake = interrupt::TimerWake::idle)
 {
     if (vector < 32 || vector >= 48)
     {
@@ -200,8 +190,7 @@ void complete_irq(uptr vector, interrupt::TimerWake wake)
     }
     if (vector == 32)
     {
-        interrupt::record_timer_latency(wake, pit_tick_late(), pit_frequency);
-        ok_interrupt_tick();
+        Pit::tick(inb, outb, wake);
     }
     if (vector == 32 || !interrupt::platform_irqs_started())
     {
@@ -472,9 +461,7 @@ Status initialize()
     io_wait();
     outb(0x21, master_mask);
     outb(0xa1, slave_mask);
-    outb(0x43, 0x34); // Channel 0, low/high byte, mode 2, binary.
-    outb(0x40, pit_divisor & 0xff);
-    outb(0x40, pit_divisor >> 8);
+    Pit::periodic(outb);
     initialized = true;
     asm volatile("push %0; popfl" : : "r"(saved_flags) : "memory", "cc");
     return Status::success();
@@ -913,26 +900,16 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
         tss.esp0 = stack_top;
     }
     const auto old_root = read_cr3();
-    const auto old_master = inb(0x21);
-    const auto old_slave = inb(0xa1);
     asm volatile("mov %%fs, %0; mov %%gs, %1" : "=m"(ok_i386_execution_kernel_fs), "=m"(ok_i386_execution_kernel_gs));
     executing = true;
     const bool routed = interrupt::platform_irqs_started();
-    if (!routed)
-    {
-        outb(0x21, 0xfe);
-        outb(0xa1, 0xff);
-    }
+    const arch::x86::EntryPicMasks masks{routed, inb, outb};
     gdt[6] = data_descriptor(frame.fs_base);
     gdt[7] = data_descriptor(frame.gs_base);
     write_cr3(space.root);
     ok_i386_execution_enter(&frame);
     write_cr3(old_root);
-    if (!routed)
-    {
-        outb(0x21, old_master);
-        outb(0xa1, old_slave);
-    }
+    masks.restore(outb);
     executing = false;
     ok_i386_execution_active_frame = nullptr;
     tss.esp0 = old_stack_top;
@@ -996,7 +973,8 @@ extern "C" void ok_i386_execution_kernel_trap(const SavedTrap* saved)
 {
     if (saved->vector >= 32 && saved->vector < 48)
     {
-        complete_irq(saved->vector, interrupt::TimerWake::idle);
+        ok_interrupt_wake();
+        complete_irq(saved->vector);
         return;
     }
     console("OK_NATIVE_KERNEL_FAULT vector=");

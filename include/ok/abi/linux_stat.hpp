@@ -97,6 +97,7 @@ struct StatCodec final
             put(0,
                 4,
                 status.provider == posix::FileStatusProvider::volatile_shared_file
+                        || status.provider == posix::FileStatusProvider::anonymous_pipe
                         || status.provider == posix::FileStatusProvider::anonymous_inode
                     ? 0x71f
                     : 0x7ff);
@@ -172,6 +173,17 @@ private:
             }
             return Status::success();
         }
+        if (status.provider == posix::FileStatusProvider::anonymous_pipe)
+        {
+            const auto& a = status.attributes;
+            if (status.type != fs::NodeType::device || status.mode != (fs::mode_fifo | 0600u) || status.size
+                || status.blocks || status.link_count != 1 || !a.has(fs::Attribute::inode) || !a.inode
+                || !a.has(fs::Attribute::blocks512) || a.has(fs::Attribute::special_device))
+            {
+                return Status::unsupported("invalid anonymous pipe identity");
+            }
+            return {};
+        }
         const u32 mode_type = status.mode & 0170000u;
         const bool type_matches = (status.type == fs::NodeType::regular && mode_type == 0100000u)
                                   || (status.type == fs::NodeType::directory && mode_type == 0040000u)
@@ -233,7 +245,8 @@ private:
         {
             if (time->source != fs::TimestampSource::readonly_ext4
                 && time->source != fs::TimestampSource::maintained_ext4
-                && time->source != fs::TimestampSource::kernel_fixed)
+                && time->source != fs::TimestampSource::kernel_fixed
+                && time->source != fs::TimestampSource::maintained_ram)
             {
                 return Status::unsupported("Linux stat epoch provenance unavailable");
             }

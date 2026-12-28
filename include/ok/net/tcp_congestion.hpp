@@ -37,6 +37,16 @@ public:
         ssthresh_ = ~u32{0};
     }
 
+    // Preserve the segment budget on a smaller path without restarting slow start.
+    void reduce_mss(u32 previous, u32 mss)
+    {
+        if (cwnd_ > mss)
+        {
+            const auto scaled = static_cast<u32>(u64{cwnd_} * mss / previous);
+            cwnd_ = scaled < mss ? mss : scaled;
+        }
+    }
+
     void acknowledged(u32 bytes, u32 mss)
     {
         if (cwnd_ < ssthresh_)

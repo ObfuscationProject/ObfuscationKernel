@@ -11,6 +11,8 @@ Implementation:
   ppce500 does not expose fw_cfg/standalone `ramfb`, so the QEMU window path
   uses serial VC output.
 - `src/arch/ppc/linker.ld`: ELF layout for the ppce500 kernel load address.
+- `src/arch/ppc/rtc.hpp` reads the [boot clock](../qualification/QUALIFIED_REALTIME.md#the-ls7a-and-ds1338)
+  through the FDT-described MPC I2C controller in the CCSR window.
 
 Traits:
 
@@ -65,6 +67,9 @@ and the installed GCC does not supply an SPE floating-point ABI.
   is restored before control returns to C++. No classic-FPU state is advertised.
 - Native syscalls use r0 for the number, r3–r8 for arguments and signed r3 for
   the result. This project ABI does not use Linux's PowerPC CR0.SO errno flag.
+- Linux fork and vfork preserve the captured stack. For process clone with
+  CLONE_VFORK, a nonzero r4 supplies the child stack. Inheritance checks
+  the entire child frame after applying that edit and the zero return.
 - The backend owns IVPR/IVOR and the BookE translation cache on one boot CPU.
   Synchronous entry requires kernel interrupts masked; user MSR.EE enables the
   decrementer while applications execute. It does not advertise SMP execution or arbitrary PowerPC board support.

@@ -170,6 +170,28 @@ void publication(Kernel& kernel, bool timed, bool sa_restart, u32 operation)
     retire(kernel, group);
 }
 
+void completed_during_publication(Kernel& kernel)
+{
+    auto group = create(kernel);
+    arm(kernel, group, false);
+    const auto object = native::futex_object(group.pid, group.waiter);
+    auto& wait = *native::futex_objects.resolve(object).value();
+    // Inject a scheduler completion between publication and the interrupt claim.
+    const auto outcome = native::interrupt_futex_wait(
+        kernel,
+        wait,
+        [&]
+        {
+            CHECK(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready));
+            return true;
+        }
+    );
+    expect(outcome == native::FutexInterrupt::interrupted);
+    auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
+    expect(thread->wait_registration.completion() == sched::WaitCompletion::ready);
+    retire(kernel, group);
+}
+
 void eligibility(Kernel& kernel, unsigned mode)
 {
     auto group = create(kernel);
@@ -339,6 +361,7 @@ int main()
             }
         }
     }
+    completed_during_publication(kernel);
     for (unsigned mode = 0; mode < 11; ++mode)
     {
         eligibility(kernel, mode);

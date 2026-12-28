@@ -11,7 +11,7 @@ namespace ok::testing::ext4_durable
 inline constexpr usize fixture_bytes = 2621440;
 inline constexpr usize journal_first = 50;
 inline constexpr usize journal_blocks = 1024;
-inline constexpr u64 expected_final_image = 0x9ab7144bc1e85e57ull;
+inline constexpr u64 expected_final_image = 0xdb5f0312988a0bcfull;
 inline constexpr u64 expected_final_tree = 0x387f8510132768abull;
 inline constexpr u8 fixture_rle[2987] = {
     0x00, 0x04, 0x00, 0x00, 0x78, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xce, 0x05, 0x00, 0x00,

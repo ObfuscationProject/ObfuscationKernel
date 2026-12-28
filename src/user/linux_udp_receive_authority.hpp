@@ -146,7 +146,7 @@ struct LinuxUdpReceiveOwner
     u32 endpoint{};
     u16 retained_description{sched::invalid_description};
     sched::WaitTicket ticket{};
-    u64 request_sequence{}, observed_receive{}, observed_executor{};
+    u64 request_sequence{}, observed_receive{}, observed_executor{}, deadline{}, installation{};
     std::optional<typename Origins::LinuxUdpReceiveBinding> binding;
 
     LinuxUdpReceiveOwner(sched::ProcessId process, sched::ThreadId thread) noexcept
@@ -300,6 +300,7 @@ private:
         auto capture = typename Origins::LinuxUdpReceiveCapture(*transfer.issuer_, transfer.identity_);
         owner.operation = transfer.operation_;
         owner.endpoint = transfer.endpoint_;
+        owner.installation = original.installation_;
         owner.retained_description = std::exchange(original.description_, sched::invalid_description);
         access.capture_.owner_ = nullptr;
         access.capture_.operation_ = LinuxUdpImmediateOperation::none;

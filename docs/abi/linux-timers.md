@@ -28,7 +28,8 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
   (process-directed, as the kernel sees it) and `SIGEV_THREAD_ID` with a live
   thread of the caller. A NULL `sigevent` is `SIGALRM` with the timer id as
   `sival_int`. `timer_create` returns 0 and writes the id through its third
-  argument. Ids count up per process from 0 and wrap at `INT_MAX`; an id is
+  argument. Ids count up per process from 0. Allocation and collision
+  checks both advance from `INT_MAX` to 0, skipping live ids. An id is
   consumed even when the `sigevent` is then refused or the id cannot be copied
   out. `alarm` returns the old remainder, rounded, as an `unsigned int`.
   Eight POSIX timers per process; the next `timer_create` fails `EAGAIN`.
@@ -40,7 +41,10 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
 - Signals: `ITIMER_REAL` sends `SIGALRM` as `SI_KERNEL` to the process
   (`it_real_fn`). A POSIX timer queues one record with `si_code` `SI_TIMER`
   (-2; -3 on MIPS, where -2 is `SI_ASYNCIO`), `si_timerid`, `si_overrun` and
-  `si_value`, to the process or its `SIGEV_THREAD_ID` thread. Admission is
+  `si_value`, to the process or its `SIGEV_THREAD_ID` thread. Each directed
+  attempt checks that the target is live and active before any signal
+  effect. If the target has exited, even a first expiry for `SIGKILL`,
+  stop or continue leaves the surviving threads alone. Admission is
   that of `kill` and `tgkill`: an ignored, unblocked signal is dropped, and an
   expiry no thread can take yet (every unblocked thread in a wait that does
   not admit signals) stays owed and is retried on the next step. A SIGCONT or
@@ -77,22 +81,42 @@ The reference is Linux 6.13.4 `kernel/time/itimer.c` and `posix-timers.c`.
 
 `ok/time/interval_timer.hpp` holds one timer's state with no signal state;
 `src/user/runtime/timers.cpp` owns a side table per process and serves the
-calls. Each runtime step reads the monotonic clock (and the wall clock for
-realtime-based timers), expires due timers, queues their signals through
-`private_timer_signal`, refreshes the overrun of a queued record, and rearms a
-timer whose record left its queue since the last step. Records live in the
-existing pending-signal queues (`PendingSignalInfo` gained the timer id,
-overrun and value), so delivery, `sigwaitinfo`, `sigsuspend` and EINTR from a
-sleep are the existing paths. The kernel reports `OK_TIMERS scope=hardware
+calls. Housekeeping expires due timers, queues their signals through
+`private_timer_signal`, refreshes pending overruns and settles records
+removed since the last pass. Under the signal gate, handler delivery,
+`rt_sigtimedwait` and `signalfd` sample the selected POSIX timer's clock
+again. They use the updated overrun for the frame or return record and
+keep the original queue ticket for validation. Successful consumption
+rearms the interval timer past that sample and publishes its next deadline
+on the consuming CPU. The same accounting applies when `sigsuspend`
+drains an ignored occurrence or init drops a queued default-fatal
+signal. Job control uses the same dequeue path for a default stop and
+for opposite-family signals flushed by a stop or continue. Even an expiry
+still owed to a full queue advances on its original grid at the flush.
+A disposition change to ignore parks the affected timers before removing
+their records. Cancelling a POSIX timer removes its record without
+rearming it. If an interval timer shared that pending SIGALRM, it rearms
+at the removal time.
+
+The kernel reports `OK_TIMERS scope=hardware
 armed=… expired=… signalled=… rearmed=… retried=…` with its interrupt report
 once a timer was armed.
 
+Only armed signal-producing expirations occupy scheduler process keys.
+Pending, parked and owed signals use a separate set of slots reviewed on
+each housekeeping pass. The signal gate protects this set. An atomic flag
+lets a secondary CPU try housekeeping even with an empty heap so queued
+records and retries can progress while CPU 0 sleeps.
+Absolute realtime timers use a paired wall and monotonic sample to project
+their next expiry and remain in that set for clock changes. Without a wall
+sample they contribute no wake target.
+
 ## Limits
 
-- Expiry granularity is the runtime step, so the 100 Hz tick when idle; no
-  one-shot hardware deadline is programmed.
-- `ITIMER_VIRTUAL`, `ITIMER_PROF` and the CPU-time clocks return `EINVAL`: no
-  per-thread CPU-time accounting exists. `CLOCK_BOOTTIME`, `CLOCK_TAI` and the
+- Expiry still runs in a runtime step. Idle hardware can wake that step
+  earlier for an armed timer. Running code and interrupt latency can delay it.
+- `ITIMER_VIRTUAL`, `ITIMER_PROF` and timers based on CPU-time clocks
+  remain unsupported. Linux `clock_gettime` can read both CPU-time clocks. `CLOCK_BOOTTIME`, `CLOCK_TAI` and the
   alarm clocks are not served, like `clock_gettime`.
 - A legacy-numbered timer signal holds one queue slot: a second timer (or a
   `kill`) with the same number waits until the first is dequeued, where Linux

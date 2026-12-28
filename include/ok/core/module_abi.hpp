@@ -41,6 +41,7 @@ enum class ModuleDeviceClass : u8
     network,
     display,
     input,
+    audio,
 };
 
 // The kernel's handle for one loaded module, passed to init and exit. Objects
@@ -68,6 +69,16 @@ struct NativeModuleDescriptor
 };
 
 static_assert(sizeof(NativeModuleDescriptor) == 80 + 2 * sizeof(void*));
+
+// One owner covers all of its devices, including unpublished queues.
+enum class ModuleShutdownPhase : u8
+{
+    capability,
+    preflight,
+    stop
+};
+using ModuleShutdown = Status (*)(ModuleShutdownPhase);
+Status native_module_register_shutdown(const NativeModuleContext& context, ModuleShutdown callback);
 
 // Kernel calls a module makes while it runs. Each is exported by the kernel.
 // publish_device accounts `object` to the module; the strings must outlive the

@@ -9,9 +9,11 @@
 
 #include "ok/arch/clock.hpp"
 #include "ok/arch/native.hpp"
+#include "ok/arch/pci_config.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/core/module_services.hpp"
 #include "ok/display/device.hpp"
+#include "ok/fs/vfs.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/lock.hpp"
 
@@ -83,6 +85,7 @@ namespace
                                                                     ".popsection");
 
     // Module lifecycle and device publication.
+    OK_MODULE_EXPORT(native_module_register_shutdown);
     OK_MODULE_EXPORT(native_module_publish_device);
     OK_MODULE_EXPORT(native_module_withdraw_device);
     OK_MODULE_EXPORT(native_module_log);
@@ -146,6 +149,11 @@ namespace
     OK_MODULE_EXPORT(native_module_mutex_lock);
     OK_MODULE_EXPORT(native_module_mutex_trylock);
     OK_MODULE_EXPORT(native_module_mutex_unlock);
+    OK_MODULE_EXPORT(smp::rcu_check);
+    OK_MODULE_EXPORT(smp::rcu_checkpoint);
+    OK_MODULE_EXPORT(smp::rcu_guard_enter);
+    OK_MODULE_EXPORT(smp::rcu_guard_valid);
+    OK_MODULE_EXPORT(smp::rcu_guard_leave);
     OK_MODULE_EXPORT(native_module_rcu_read_lock);
     OK_MODULE_EXPORT(native_module_rcu_read_unlock);
     OK_MODULE_EXPORT(native_module_synchronize_rcu);
@@ -221,8 +229,8 @@ namespace
     OK_MODULE_EXPORT(arch::detail::NativeInstructions<arch::configured_architecture()>::cpu_index);
 #endif
     OK_MODULE_EXPORT(interrupt::platform_irqs_started);
-    OK_MODULE_EXPORT(interrupt::bind_platform_irq);
-    OK_MODULE_EXPORT(interrupt::unbind_platform_irq);
+    OK_MODULE_EXPORT(interrupt::bind_device_irq);
+    OK_MODULE_EXPORT(interrupt::unbind_device_irq);
     OK_MODULE_EXPORT(interrupt::drain_platform_irqs);
     OK_MODULE_EXPORT(interrupt::wait_for_interrupt);
     OK_MODULE_EXPORT(interrupt::wait_for_line);
@@ -230,7 +238,19 @@ namespace
     OK_MODULE_EXPORT(interrupt::pci_intx_line);
     OK_MODULE_EXPORT(interrupt::virtio_mmio_line);
     OK_MODULE_EXPORT(interrupt::post_event);
+    OK_MODULE_EXPORT(interrupt::bind_input_irq);
+    OK_MODULE_EXPORT(interrupt::unbind_input_irq);
+#if defined(__x86_64__) || defined(__i386__)
+    OK_MODULE_EXPORT(interrupt::bind_ps2_irqs);
+    OK_MODULE_EXPORT(interrupt::unbind_ps2_irqs);
+    OK_MODULE_EXPORT(interrupt::isa_irq_line);
+#endif
     OK_MODULE_EXPORT(interrupt::drive_events);
+
+    // PCI drivers: the one serialized way to the configuration registers.
+    OK_MODULE_EXPORT(arch::pci_config_read);
+    OK_MODULE_EXPORT(arch::pci_config_write);
+    OK_MODULE_EXPORT(arch::pci_config_update);
 
     // Kernel state that header-inline code shares with modules
     // (ok/core/kernel_state.hpp): a module build declares it extern and
@@ -238,6 +258,7 @@ namespace
     OK_MODULE_EXPORT(smp::lock_violation_handler);
     OK_MODULE_EXPORT(smp::cpu_modes);
     OK_MODULE_EXPORT(smp::spin_service);
+    OK_MODULE_EXPORT(fs::name_gate);
     OK_MODULE_EXPORT(smp::lock_stat_cpus);
     OK_MODULE_EXPORT(smp::check_cpus);
 #if defined(OK_LOCK_DEBUG)
@@ -246,6 +267,7 @@ namespace
 
     // Display and input drivers: borrowing the rescue console's keyboard controller.
     OK_MODULE_EXPORT(display::lend_rescue_input);
+    OK_MODULE_EXPORT(display::settle_rescue_console);
 
 #if defined(OK_ENABLE_TEST_POINTS)
     OK_MODULE_EXPORT(test::module_fixture_kernel_mix);

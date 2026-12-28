@@ -181,7 +181,9 @@ def make_smp_output(arch: str, smp_line: str | None, tlb_line: "str | None | obj
     """Boot output with an OK_SMP line; SMP profiles get their QEMU TLB line unless one (or None) is given."""
     if tlb_line is _DEFAULT_TLB:
         tlb_line = QEMU_TLB_LINES.get(arch)
-    output = make_output(arch) + "OK_SMP scope=model topology=pass per_cpu=pass ap_start=unsupported\n"
+    match = re.search(r"\bcpus=(\d+)", smp_line or "")
+    output = make_output(arch, cpus=int(match[1]) if match else 1)
+    output += "OK_SMP scope=model topology=pass per_cpu=pass ap_start=unsupported\n"
     return output + "".join(line + "\n" for line in (smp_line, tlb_line, smp_module_line(arch, smp_line),
                                                      smp_files_line(arch, smp_line)) if line)
 
@@ -286,6 +288,9 @@ def power_platform_line(arch: str) -> str:
 
 
 def rtc_platform_line(arch: str) -> str:
+    if arch in ("loongarch64", "ppc"):
+        device = "ls7a" if arch == "loongarch64" else "ds1338"
+        return f"OK_RTC_PLATFORM device={device} description=fdt available=1 epoch_seconds=1709210096"
     if arch not in qemu_test.RTC_PLATFORM:
         return ""
     return f"OK_RTC_PLATFORM device=mc146818 century={qemu_test.RTC_PLATFORM[arch]}"
@@ -295,7 +300,7 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
                 module_loader: str | None = None, module_services: str | None = None,
                 module_mappings: str | None = None, module_tasks: str | None = None,
                 power_platform: str | None = None, module_files: str | None = None,
-                rtc_platform: str | None = None) -> str:
+                rtc_platform: str | None = None, cpus: int = 1) -> str:
     merged = {
         "arch": arch,
         "debug_test_points": "9",
@@ -343,6 +348,9 @@ def make_output(arch: str, fields: dict[str, str] | None = None, include_display
     rtc_platform = rtc_platform if rtc_platform is not None else rtc_platform_line(arch)
     if rtc_platform != "":
         lines.append(rtc_platform)
+    if arch in qemu_test.SMP_QEMU_ARCHES:
+        lines.append(f"OK_SMP_RCU_STRESS scope=hardware cpus={cpus} grace_periods=8 callbacks=252 "
+                     "longest_us=120 result=pass")
     if include_display_text:
         lines.append("OK_DISPLAY_TEXT booted")
     lines.append(pass_line)
@@ -377,6 +385,27 @@ class QemuRunnerValidationTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 code = qemu_test.validate_output(arch, make_output(arch, rtc_platform=line), 0, False)
             self.assertEqual(code, 15, line)
+
+    def test_fdt_clock_must_be_discovered_and_read(self) -> None:
+        for arch, other in (("loongarch64", "ppc"), ("ppc", "loongarch64")):
+            success = rtc_platform_line(arch)
+            for line in ("", rtc_platform_line(other), success.replace("fdt", "fixed"), success.split(" epoch_")[0],
+                         success.replace("available=1", "available=0 reason=stopped")):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = qemu_test.validate_output(arch, make_output(arch, rtc_platform=line), 0, False)
+                self.assertEqual(code, 15, line)
+
+    def test_clock_must_precede_the_first_pass(self) -> None:
+        for arch in ("loongarch64", "ppc", "x86_64"):
+            success = rtc_platform_line(arch) + "\n"
+            failure = "OK_RTC_PLATFORM device=none available=0\n"
+            missing = make_output(arch, rtc_platform="")
+            late = missing + success
+            with self.subTest(arch=arch):
+                self.assertEqual(self.validate(arch, late)[0], 15)
+                self.assertEqual(self.validate(arch, late + missing)[0], 15)
+                self.assertEqual(self.validate(arch, make_output(arch, rtc_platform=failure) + success)[0], 15)
+                self.assertEqual(self.validate(arch, make_output(arch) + failure)[0], 0)
 
     def test_module_loader_marker_must_pass_every_check_on_this_profile(self) -> None:
         for line in (module_loader_line("rv64", live_refusal="fail"), module_loader_line("rv64", frames="leaked"),
@@ -628,6 +657,26 @@ class QemuRunnerValidationTests(unittest.TestCase):
                 code, stdout, stderr = self.validate_smp(arch, make_smp_output(arch, None), 1)
                 self.assertEqual(code, 0, stderr)
                 self.assertNotIn("OK_QEMU_SMP_TEST", stdout)
+
+    def test_rcu_stress_requires_one_passing_report_for_the_cpu_count(self) -> None:
+        for arch in qemu_test.SMP_QEMU_ARCHES:
+            for cpus in (1, 4):
+                line = f"OK_SMP scope=hardware cpus={cpus} online={cpus} ap_start=psci ipi=pass"
+                if cpus > 1 and arch in qemu_test.TSC_SYNC_QEMU_ARCHES:
+                    line = tsc_lines(cpus - 1) + line + " tsc=sync"
+                good = make_smp_output(arch, line)
+                code, _, stderr = self.validate_smp(arch, good, cpus)
+                self.assertEqual(code, 0, stderr)
+                report = next(row for row in good.splitlines() if row.startswith("OK_SMP_RCU_STRESS "))
+                for broken in ("", report + "\n" + report, report.replace(f"cpus={cpus}", "cpus=2"),
+                               report.replace("result=pass", "result=fail"), report.replace("hardware", "model"),
+                               report.replace("grace_periods=8", "grace_periods=3"),
+                               report.replace("callbacks=252", "callbacks=0"),
+                               report.replace("longest_us=120", "longest_us=0")):
+                    with self.subTest(arch=arch, cpus=cpus, broken=broken):
+                        code, _, stderr = self.validate_smp(arch, good.replace(report, broken), cpus)
+                        self.assertEqual(code, 14, stderr)
+                        self.assertIn("OK_SMP_RCU_STRESS", stderr)
 
     def test_smp_profiles_require_the_module_grace_period_and_shootdown(self) -> None:
         for arch in qemu_test.SMP_QEMU_ARCHES:

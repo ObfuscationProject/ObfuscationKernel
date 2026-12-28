@@ -24,7 +24,7 @@ public:
     using Bridge = abi::linux_user::NativeBridge<Selected>;
     using Stat = abi::linux_user::StatCallAdapter<Selected>;
     using Codec = abi::linux_user::Codec<Selected>;
-    static constexpr usize capacity = Pool::capacity;
+    static constexpr usize capacity = memory::LeaseTable<u8>{}.size();
 
     struct Handle
     {
@@ -324,9 +324,25 @@ public:
         return attempt(scheduler, *record, admit, copy, complete);
     }
 
+    [[nodiscard]] bool pending(const sched::ThreadControlBlock& thread) const
+    {
+        const auto lease = thread.entry_stack;
+        if (!lease.pool)
+        {
+            return pending(thread.owner, thread.tid) != Handle{};
+        }
+        if (lease.pool != pool_ || lease.slot >= capacity)
+        {
+            return false;
+        }
+        const auto& record = records_[lease.slot];
+        return record.lease == lease && record.pid == thread.owner && record.tid == thread.tid && record.pending;
+    }
+
     [[nodiscard]] Handle pending(sched::ProcessId pid, sched::ThreadId tid) const
     {
-        for (usize slot = 0; slot < capacity; ++slot)
+        for (usize slot = memory::table_next(records_, 0); slot < records_.size();
+             slot = memory::table_next(records_, slot + 1))
         {
             if (const auto& r = records_[slot]; r.pid == pid && r.tid == tid && r.pending)
             {
@@ -388,7 +404,8 @@ public:
     {
         smp::check_bkl("VfsStatContinuation::cancel_process");
         Status result;
-        for (usize slot = 0; slot < capacity; ++slot)
+        for (usize slot = memory::table_next(records_, 0); slot < records_.size();
+             slot = memory::table_next(records_, slot + 1))
         {
             if (auto& r = records_[slot]; r.pid == pid && r.pending)
             {
@@ -414,7 +431,8 @@ public:
             {
                 return ready.status().code() == StatusCode::not_found ? Status{} : ready.status();
             }
-            for (usize slot = 0; slot < capacity; ++slot)
+            for (usize slot = memory::table_next(records_, 0); slot < records_.size();
+                 slot = memory::table_next(records_, slot + 1))
             {
                 auto& record = records_[slot];
                 if (!record.pending || record.pending->vfs != &vfs || record.pending->ticket != ready.value())
@@ -441,7 +459,8 @@ public:
     Status prune(sched::SchedulerState& scheduler)
     {
         smp::check_bkl("VfsStatContinuation::prune");
-        for (usize slot = 0; slot < capacity; ++slot)
+        for (usize slot = memory::table_next(records_, 0); slot < records_.size();
+             slot = memory::table_next(records_, slot + 1))
         {
             auto& record = records_[slot];
             if (!record.pending)
@@ -466,6 +485,12 @@ public:
             }
         }
         return {};
+    }
+
+    void fields(auto&& visit)
+    {
+        visit(records_);
+        legacy_capture_.fields(visit);
     }
 
 private:
@@ -643,7 +668,7 @@ private:
 
     Pool* pool_{};
     BackendCapture legacy_capture_;
-    std::array<Record, capacity> records_{};
+    memory::LeaseTable<Record> records_{};
     // Per-CPU tagged sequences (spec 4.14), written by the running CPU only.
     smp::PerCpuSequence images_{}, captures_{}, requests_{};
 };

@@ -2,6 +2,7 @@
 // (docs/modules/tty.md section 2): names, numbers, modes, listing, strict
 // lookup, stale entries and the namespace attachment, alone and mounted in an
 // actual VFS. Hosted model only; no open path, guest or hardware claim.
+#include "ok/abi/linux_stat.hpp"
 #include "ok/fs/devfs.hpp"
 #include "ok/posix/posix.hpp"
 
@@ -103,7 +104,7 @@ usize root_nodes(fs::DeviceFileSystem& devfs)
     CHECK(!pts.metadata.attributes.has(fs::Attribute::special_device));
     CHECK(devfs.root().lookup("pts") && devfs.root().lookup("pts")->lookup("..") == &devfs.root());
     // Two links plus one per subdirectory (Linux shmem_mkdir), and paths for getcwd.
-    CHECK(devfs.root().metadata().link_count == 3 && pts.metadata.link_count == 2);
+    CHECK(devfs.root().metadata().link_count == 4 && pts.metadata.link_count == 2);
     auto* pts_node = devfs.root().lookup("pts");
     CHECK(devfs.root().directory_path(devfs.root()) && devfs.root().directory_path(devfs.root()).value().empty());
     CHECK(pts_node->directory_path(devfs.root()) && pts_node->directory_path(devfs.root()).value().view() == "/pts");
@@ -131,7 +132,7 @@ usize pts_entries(fs::DeviceFileSystem& devfs, std::string_view expected)
 bool unattached()
 {
     static fs::DeviceFileSystem devfs;
-    CHECK(root_nodes(devfs) == 7);
+    CHECK(root_nodes(devfs) == 8);
     CHECK(!devfs.terminals() && pts_entries(devfs, "") == 0);
     // Without a namespace every pts name is absent.
     for (const auto name : {"0", "1", "7"})
@@ -207,11 +208,61 @@ struct Fixture
     posix::PosixService posix;
 };
 
+void shm_mount_admission()
+{
+    // A different VFS owns the selected namespace, even if it is writable.
+    for (bool root : {false, true})
+    {
+        auto provider = std::make_unique<fs::VirtualFileSystem>();
+        auto vfs = std::make_unique<fs::VirtualFileSystem>();
+        const auto path = root ? "/" : "/dev";
+        CHECK(vfs->mount(path, *provider->lookup(path)));
+        CHECK(vfs->mount_shm() && !vfs->shm_mounted());
+        CHECK(!provider->stat("/dev/shm") && !vfs->stat("/dev/shm"));
+        CHECK(vfs->detach_shm());
+        CHECK(provider->create("/dev/shm", fs::NodeType::directory));
+        CHECK(vfs->mount_shm() && vfs->shm_mounted());
+        CHECK(vfs->detach_shm() && provider->stat("/dev/shm"));
+    }
+    {
+        auto full = std::make_unique<fs::VirtualFileSystem>();
+        CHECK(full->create("/run", fs::NodeType::directory));
+        for (usize i = 1; i < fs::mount_snapshot_capacity; ++i)
+        {
+            auto mounted = full->mount_ram_owned("/run");
+            CHECK(mounted && full->detach(mounted.value()));
+        }
+        CHECK(full->mount_shm().code() == StatusCode::no_memory);
+        CHECK(!full->stat("/dev/shm"));
+    }
+    auto vfs = std::make_unique<fs::VirtualFileSystem>();
+    auto* root = vfs->lookup("/");
+    for (usize i = 0; root->filesystem_statistics().value().free_files > 1; ++i)
+    {
+        char name[32];
+        const auto directory = i / fs::max_child_nodes;
+        if (i % fs::max_child_nodes == 0)
+        {
+            std::snprintf(name, sizeof(name), "/d%zu", directory);
+            CHECK(vfs->create(name, fs::NodeType::directory));
+            continue;
+        }
+        std::snprintf(name, sizeof(name), "/d%zu/n%zu", directory, i % fs::max_child_nodes);
+        CHECK(vfs->create(name, fs::NodeType::directory));
+    }
+    // The mount point fits, its RAM root does not.
+    CHECK(vfs->mount_shm().code() == StatusCode::no_space);
+    CHECK(!vfs->stat("/dev/shm") && root->filesystem_statistics().value().free_files == 1);
+}
+
 bool mounted()
 {
     auto f = std::make_unique<Fixture>();
     auto bare = std::make_unique<fs::VirtualFileSystem>();
     CHECK(f->devfs.attach_terminals(*bare).code() == StatusCode::not_initialized);
+    CHECK(bare->mount_shm());
+    CHECK(bare->stat("/dev/shm").value().mode == (fs::mode_directory | 01777u));
+    CHECK(bare->detach_shm());
     CHECK(f->console.start() && f->posix.initialize(f->vfs, f->console, f->scheduler));
     CHECK(f->posix.initialize(f->vfs, f->console, f->scheduler)); // Same namespace again.
     auto stranger = std::make_unique<sched::Scheduler>();
@@ -219,9 +270,35 @@ bool mounted()
     CHECK(f->vfs.terminal_namespace() == &f->scheduler.terminal_namespace());
     CHECK(f->devfs.attach_terminals(f->vfs));
     CHECK(f->vfs.mount("/dev", f->devfs.root()));
+    CHECK(f->vfs.mount_shm());
+    CHECK(f->vfs.stat("/dev/shm").value().mode == (fs::mode_directory | 01777u));
+    std::array<char, 11> file{"/dev/shm/a"};
+    for (usize i = 0; i < fs::max_shm_buffers; ++i)
+    {
+        file[9] = static_cast<char>('a' + i);
+        CHECK(f->vfs.create(file.data(), fs::NodeType::regular));
+    }
+    CHECK(f->vfs.create("/dev/shm/full", fs::NodeType::regular).code() == StatusCode::no_space);
+    auto held = f->posix.open(file.data(), posix::o_RDWR);
+    CHECK(held && f->posix.ftruncate(held.value(), 4096));
+    const auto statistics = f->posix.statfs(held.value(), "");
+    CHECK(
+        statistics && statistics.value().type == 0x01021994 && statistics.value().blocks == fs::max_shm_buffers
+        && !statistics.value().free_blocks
+    );
+    std::array<u8, 256> stat{};
+    using namespace abi::linux_user;
+    CHECK(StatCodec<Profile::x86_64>::encode(f->posix.fstat(held.value()).value(), StatLayout::statx, stat));
+    CHECK(f->posix.unlink(file.data()));
+    CHECK(f->posix.fstat(held.value()).value().size == 4096);
+    CHECK(f->vfs.create("/dev/shm/full", fs::NodeType::regular).code() == StatusCode::no_space);
+    CHECK(f->posix.close(held.value()));
+    CHECK(f->vfs.create("/dev/shm/again", fs::NodeType::regular));
+    CHECK(f->vfs.detach_shm());
+    CHECK(!f->vfs.stat("/dev/shm/again"));
     const auto listing = f->vfs.list("/dev");
-    CHECK(listing && listing.value().count == 7);
-    CHECK(f->vfs.stat("/dev").value().link_count == 3 && f->vfs.stat("/dev/pts").value().link_count == 2);
+    CHECK(listing && listing.value().count == 8);
+    CHECK(f->vfs.stat("/dev").value().link_count == 4 && f->vfs.stat("/dev/pts").value().link_count == 2);
     const auto dev_path = f->vfs.directory_path(f->devfs.root());
     const auto pts_path = f->vfs.directory_path(*f->devfs.root().lookup("pts"));
     CHECK(dev_path && dev_path.value().view() == "/dev" && pts_path && pts_path.value().view() == "/dev/pts");
@@ -251,15 +328,56 @@ bool mounted()
     CHECK(f->scheduler.terminal_audit() && !f->scheduler.pty_audit().live_pairs);
     return true;
 }
+
+void playback_access()
+{
+    struct Operations final : ModuleFileOperations
+    {
+        void release(ModuleFile&) override
+        {
+        }
+    } operations;
+
+    fs::DeviceFileSystem devfs;
+    fs::ModuleFileTable files;
+    devfs.attach_module_files(files);
+    const auto root = user::kernel_credentials();
+    const user::Credentials mixer{42, 43, 42, 43};
+    constexpr auto kernel = fs::kernel_file_slot;
+    using Kind = fs::ModeChangeResult::Kind;
+    CHECK(!files.register_region(1, 10, 244, 1, "forged", operations, nullptr));
+    CHECK(!files.register_region(kernel, 10, 244, 2, "range", operations, nullptr));
+    auto ordinary = files.register_region(1, 0, 0, 1, "ordinary", operations, nullptr);
+    CHECK(ordinary && !files.add_node(1, ordinary.value(), 0, "audio0", 0666));
+    CHECK(!files.add_node(1, ordinary.value(), 0, "audio0/file", 0666));
+    CHECK(files.add_node(1, ordinary.value(), 0, "ordinary", 0666));
+    auto* other = devfs.root().lookup("ordinary");
+    CHECK(other && other->change_owner(42, 43, root).kind() == Kind::unavailable);
+    CHECK(other->change_mode(0600, root).kind() == Kind::unavailable);
+    auto region = files.register_region(kernel, 10, 244, 1, "audio", operations, nullptr);
+    CHECK(region && files.add_node(kernel, region.value(), 244, "audio0", 0600));
+    auto* node = devfs.root().lookup("audio0");
+    constexpr u64 inode = 0x10000 + 10 * 256 + 244;
+    CHECK(node && device_metadata(node->metadata(), {10, 244}, inode, 0600));
+    CHECK(node->change_owner(42, 43, root).ok() && node->change_mode(0660, root).ok());
+    CHECK(!node->change_owner(0, 0, mixer).ok() && !node->change_mode(0666, mixer).ok());
+    CHECK(node->change_owner(~0U, 44, root).ok());
+    CHECK(device_metadata(node->metadata(), {10, 244}, inode, 0660, 42, 44));
+    CHECK(files.remove_node(kernel, region.value(), 244));
+    CHECK(files.add_node(kernel, region.value(), 244, "audio0", 0600));
+    CHECK(device_metadata(node->metadata(), {10, 244}, inode, 0600));
+}
 } // namespace
 
 int main()
 {
+    playback_access();
     CHECK(!constant_devfs.terminals());
     const usize nodes = root_nodes(constant_devfs);
     const bool alone = unattached();
     bool strict = false;
     const bool locked = attached_listing(strict);
+    shm_mount_admission();
     const bool vfs = mounted();
     CHECK(alone && vfs);
     std::printf(

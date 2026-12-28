@@ -1,9 +1,7 @@
 # Userland Development
 
-This document defines the current downstream user-space contract for the
-`0.1.x` line. The contract is intentionally small: it is suitable for tiny
-freestanding static programs and ABI tests, not for unmodified Linux
-distributions or dynamically linked libc workloads.
+This document describes the native C UAPI 0.23.0 for freestanding programs
+and ABI tests. Linux personalities have separate syscall tables.
 
 ## Public UAPI
 
@@ -16,13 +14,36 @@ Downstream code should include:
 This header is C-compatible and exposes:
 
 - `OK_UAPI_VERSION_*` version macros;
-- `OK_SYS_*` syscall numbers matching the Linux x86_64 table where the kernel
-  has a handler;
+- `OK_SYS_*` syscall numbers, including native-only calls from 1024 upward;
 - `OK_E*` errno values returned as negative syscall results;
 - file, access, memory-map, fcntl, seek, `arch_prctl`, futex, and file-mode
   constants;
 - native 0.1.x structs: `ok_timespec`, `ok_timeval`, `ok_iovec`, `ok_stat`,
   `ok_rlimit`, and `ok_sysinfo`.
+
+The [window service](modules/window-service.md) uses `ok/uapi/window.h`.
+All roles must CONNECT with `OK_WINDOW_UAPI_VERSION` (3). Other versions
+fail with EOPNOTSUPP. Read whole 56-byte `ok_window_event` records.
+Popup and candidate CONFIGURE events include fitted coordinates.
+Service roles stay with the live opening process. The root manager
+designates the shell and input method separately. Designate the next
+open before the child opens the node to use the service reserve.
+The shell owns layers and task requests. The program and engine authenticate their private socket
+peers against a 64-bit field. The kernel offers one press at a time and
+orders engine decisions and program dispatch by serial. See the
+[field contract and example](modules/window-service.md#text-fields-and-keys).
+Terminals can opt into [PTY fields](modules/window-service.md#pty-fields)
+of window interface version 3. Use `BEGIN_PTY_FIELD` on the window
+connection with the master's descriptor and `WRITE_PTY_TEXT`
+with the returned generation for every conversion, including retries.
+Keep private and unsupported terminals on direct input.
+The manager can inspect picture readiness, shell ownership, engine
+connection and activity with `GET_DESKTOPS`. `RETIRE_SHELL` withdraws
+the observed shell generation without ending the desktop. Use
+`GET_BUDGET` before sizing pictures. CREATE_BUFFER rejects ordinary
+pictures above the permanent two-picture limit with EOVERFLOW. Shell
+layers and candidates have a share of their own for two pictures. The child event syscall
+is separate from these ioctls.
 
 The roadmap tests compile this header into the kernel test path and assert that
 the constants and native struct layouts match the C++ kernel implementation.
@@ -82,10 +103,10 @@ programs; internal model support does not imply native syscall support:
   `rt_sigaction`, `rt_sigprocmask`, `sched_yield`, `exit`, `exit_group`, and
   `umask`.
 
-The native runtime implements `fork`, `execve`, `wait4` and `pipe` against the
-canonical scheduler resources. `clone`, `kill`, `select` and `poll` remain
-unsupported at the user boundary. The internal trusted-buffer table retains
-its separate model handlers.
+The native runtime implements `fork`, `execve`, `wait4`, `pipe` and `poll` against
+the canonical scheduler resources. Native parents can poll a process-local
+[child event descriptor](modules/process-resources.md#native-child-events).
+The internal trusted-buffer table retains its separate model handlers.
 
 ## Native ABI Notes
 
@@ -131,4 +152,4 @@ journal and requires offline recovery after an interrupted mutation.
 
 Remaining work includes general VM and allocation, signals, threads, calibrated
 clocks and blocking sleeps, sockets and broader device interfaces, dynamic
-linking, a user GUI protocol, and full POSIX/Linux ABI behavior.
+linking and full POSIX/Linux ABI behavior.

@@ -1,8 +1,8 @@
 // The kernel's side of procfs (ok/fs/procfs.hpp). Reads hold the kernel lock
 // (Node::concurrent_io is false), but path walks, stat and directory listings
-// run without it: every process is looked up and read under the task table,
-// which keeps its record. Names, credentials and sizes are bounded words that
-// an execve or a mapping change on another CPU may replace meanwhile.
+// run without it. The table protects lineage, task protects thread state
+// and mm protects the command and mapping count.
+#include "../smp/cpu_time.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/core/kernel.hpp"
@@ -71,7 +71,7 @@ usize list_pids(void* context, u64 after, std::span<u64> out)
 
 [[nodiscard]] char state_of(const sched::ProcessControlBlock& process)
 {
-    if (process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited)
+    if (process.departed())
     {
         return 'Z';
     }
@@ -92,12 +92,20 @@ usize list_pids(void* context, u64 after, std::span<u64> out)
 bool describe(void* context, u64 pid, fs::ProcProcess& out)
 {
     auto& scheduler = kernel_of(context).scheduler();
-    const TaskTableHold table{scheduler};
-    const auto* process = scheduler.find(pid);
-    if (!process)
+    // mm precedes the table. A pin keeps the record, but reap may hide it.
+    const auto pin = scheduler.pin(pid);
+    if (!pin)
     {
         return false;
     }
+    const sched::AddressSpaceGate::Hold mm{pin->resources().mm};
+    const TaskTableHold table{scheduler};
+    if (!pin.slot()->names(pid))
+    {
+        return false;
+    }
+    const sched::TaskGuard task{*pin.slot()};
+    const auto* process = pin.get();
     out = {
         .pid = process->pid(),
         .parent = process->parent_pid(),
@@ -135,35 +143,50 @@ fs::ProcSystem describe_system(void* context)
     auto& scheduler = kernel.scheduler();
     const auto& frames = kernel.memory().frames();
     fs::ProcSystem out{};
-    const auto now = arch::monotonic_nanoseconds();
-    out.uptime_ns = now ? now.value() : 0;
-    if (const auto realtime = arch::realtime(); realtime)
+    if (const auto sample = arch::realtime_sample(); sample)
     {
-        out.boot_epoch_seconds = static_cast<u64>(realtime.value().seconds) - out.uptime_ns / 1000000000;
+        out.uptime_ns = sample.value().monotonic.nanoseconds;
+        const auto wall = sample.value().value;
+        // The two clocks need not cross a second together.
+        const auto seconds = static_cast<i64>(out.uptime_ns / time::nanoseconds_per_second);
+        const bool borrow = wall.nanoseconds < out.uptime_ns % time::nanoseconds_per_second;
+        if (wall.seconds > seconds)
+        {
+            out.boot_epoch_seconds = static_cast<u64>(wall.seconds - seconds - borrow);
+        }
+    }
+    else if (const auto now = arch::monotonic_nanoseconds(); now)
+    {
+        out.uptime_ns = now.value();
     }
     out.page_size = arch::execution::page_size;
     out.total_memory = static_cast<u64>(frames.total_frames()) * out.page_size;
     out.free_memory = static_cast<u64>(frames.free_frames()) * out.page_size;
-    out.created_processes = scheduler.created_processes();
     {
         const TaskTableHold table{scheduler};
+        out.created_processes = scheduler.created_processes();
         for (const auto& process : scheduler.processes())
         {
             ++out.processes;
-            out.running += state_of(process) == 'R';
+            if (const auto pin = scheduler.pin(process.pid()))
+            {
+                const sched::TaskGuard task{*pin.slot()};
+                out.running += state_of(process) == 'R';
+            }
             if (process.pid() > out.last_pid)
             {
                 out.last_pid = process.pid();
             }
         }
     }
+    out.switches = scheduler.total_dispatches();
     out.online_cpus = smp::cpu_view().online;
     for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
         if (out.online_cpus & (u32{1} << cpu))
         {
-            out.cpu_busy_ns[cpu] = scheduler.cpu_busy_ns(cpu);
-            out.switches += scheduler.cpu_stats(cpu).dispatches;
+            const auto time = smp::cpu_time[cpu].sample();
+            out.times[cpu] = {time.user, time.system, time.idle};
         }
     }
     return out;

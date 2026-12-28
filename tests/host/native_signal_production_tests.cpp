@@ -85,6 +85,8 @@ void admin_lineage(Kernel& kernel)
     release(kernel, parent);
     const auto orphan_parent = create(kernel), orphan = fork(kernel, orphan_parent);
     expect(kernel.kill_process(orphan_parent).ok());
+    expect(kernel.scheduler().exit_pending(orphan_parent));
+    expect(native::deliver_pending_exits(kernel) == 1);
     expect(native::private_child_reap(kernel));
     expect(!kernel.scheduler().find(orphan_parent) && kernel.scheduler().find(orphan)->parent_pid() == 0);
     expect(kernel.kill_process(orphan).ok());
@@ -135,9 +137,13 @@ void ordinary_signal(Kernel& kernel)
     expect(native::private_signal_deliver(kernel, process, thread));
     expect(thread.native_frame.pc == handler);
     expect(thread.native_signal_mask.contains(10));
-    expect(native::private_process_kill(kernel, process, 0, 10) == -95);
-    expect(native::private_process_kill(kernel, process, pid, Actions::stop_signal) == -95);
-    expect(native::private_process_kill(kernel, process, pid, Actions::continue_signal) == -95);
+    // The handler blocks a second instance sent to the caller's process group.
+    expect(native::private_process_kill(kernel, process, 0, 10) == 0);
+    expect(pending(pid).info.signal == 10 && pending(pid).info.sender_pid == pid);
+    expect(native::private_process_kill(kernel, process, pid, Actions::stop_signal) == 0);
+    expect(process.job_control().stopped && process.job_control().stop_signal == Actions::stop_signal);
+    expect(native::private_process_kill(kernel, process, pid, Actions::continue_signal) == 0);
+    expect(!process.job_control().stopped && pending(pid).info.signal == 10);
     release(kernel, pid);
 }
 
@@ -170,7 +176,6 @@ void native_kill_contract(Kernel& kernel)
     expect(native_kill(kernel, sender, 0x7fffffff, 0) == -3);
     expect(native_kill(kernel, sender, target, -1) == -22);
     expect(native_kill(kernel, sender, target, OK_NATIVE_SIGNAL_MAX + 1) == -22);
-    expect(native_kill(kernel, sender, target, 10) == -95);
     auto& source = *kernel.scheduler().find(sender);
     auto& recipient = *kernel.scheduler().find(target);
     source.set_credentials({.uid = 1001, .gid = 1001, .euid = 1002, .egid = 1001});
@@ -189,6 +194,10 @@ void native_kill_contract(Kernel& kernel)
     expect(native_kill(kernel, sender, task.value(), 0) == -95);
     CHECK(kernel.scheduler().exit_process(task.value(), 0));
     CHECK(kernel.scheduler().reap_process(task.value()));
+    expect(native_kill(kernel, sender, target, 10) == 0);
+    expect(native::private_signal_find(target)->deferred_fatal == 10 && kernel.scheduler().exit_pending(target));
+    native::deliver_pending_exits(kernel);
+    expect(recipient.state() == sched::ProcessState::zombie && recipient.wait_status() == 10);
     release(kernel, target);
     release(kernel, sender);
 }
@@ -303,7 +312,7 @@ void native_init_protection(Kernel& kernel)
     expect(native_kill(kernel, sender, init, OK_SIGTERM) == -1);
     expect(native_kill(kernel, sender, init, OK_SIGKILL) == -1);
     release(kernel, sender);
-    // An unpublished fork rollback need not have acquired a signal owner.
+    // A created process need not have acquired a signal owner.
     const auto unpublished = kernel.scheduler().create_user_process(
         "unpublished-adoption-control",
         kernel.arch().make_user_context({site, hw::user_begin + 8192})

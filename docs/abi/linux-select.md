@@ -1,4 +1,4 @@
-# Bounded Linux select and null-mask pselect
+# Bounded Linux select and pselect
 
 The Linux personality admits select, _newselect, pselect6 and pselect6_time64
 only on their actual syscall profiles. All ten architecture profiles remain
@@ -22,10 +22,9 @@ Old select reads a five-long argument record. MIPS O32 pselect copies arguments
 five and six from stack+16 and stack+20. Bitsets use the target long width and
 endianness; BE64 fd0 is byte7, and even nfds1 copies a full eight-byte word.
 The signed low32 nfds is rejected if negative and otherwise clamped to the
-current allocated descriptor-table capacity, 64: a 32-bit target's sets are
-one word up to nfds32 and two words beyond. This follows Linux's allocation
-clamp without claiming the host's larger fdtable or libc FD_SETSIZE. Static
-assertions prevent silently retaining the 64-bit mask after table growth.
+configured descriptor ceiling, currently 64. Each set holds up to 1024
+bits in target word order. Copy lengths round up to whole target words.
+Lowering NOFILE leaves existing descriptors visible.
 
 All input sets are copied before output. Tail bits are ignored and zeroed on
 output; bytes beyond the effective rounded word are untouched. A selected closed
@@ -47,9 +46,11 @@ success, exit and teardown cancel registrations before releasing native memory.
 
 A nonnull pselect argument container is copied before timeout input. Null inner
 signal pointers ignore the supplied size; nonnull pointers require the target's
-signal size (MIPS16, others8), a readable mask, then return ENOSYS. No signal mask
-is installed, including an all-zero one. The unsupported-mask path does not copy
-time remaining or register a wait.
+signal size (MIPS16, others8) and a readable mask, which is installed for the
+call, an all-zero one included, as [ppoll](linux-poll.md) does. A caught signal it
+lets through ends a parked select with EINTR and leaves the supplied sets as they
+were. Only a build without `OK_NATIVE_SIGNAL_RUNTIME` returns ENOSYS for a valid
+mask; it copies no remaining time and registers no wait.
 
 Raw select normalizes signed timeval microseconds using target-long arithmetic
 before validating the interval. Unsigned addition explicitly models target-word
@@ -57,7 +58,8 @@ wrap without C++ overflow. Normalized zero completes without timeout copyback.
 Positive intervals retain a full end-time separate from the saturated scheduler
 deadline; timeval remainder is floored to microseconds. pselect uses legacy or
 time64 timespecs and32-bit time64 nanosecond padding rules. Errors after core
-entry (nfds, masks, descriptors, copyout) still attempt remaining-time output.
+entry, including a failed re-arm after a wake, still attempt remaining-time
+output.
 Public musl select/pselect preserve the application's timeout through their
 local raw records.
 

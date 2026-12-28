@@ -45,6 +45,7 @@ struct Context
     Action action{Action::none};
     bool copy_fault{};
     usize partial{};
+    uptr expected_header{};
     uptr last_address{};
     usize last_size{};
     std::array<std::byte, 256> memory{};
@@ -120,8 +121,16 @@ Syscall syscall(const UserFrame&)
     return {};
 }
 
-bool user_range(const AddressSpace&, uptr, usize, bool)
+bool user_range(const AddressSpace& space, uptr address, usize bytes, bool write)
 {
+    // Capture prepares the socketcall header. Decode must never query a mapping.
+    if (model::context.expected_header)
+    {
+        CHECK(native::BackendCapture::same_space(space, model::context.space));
+        CHECK(!write && address == model::context.expected_header && bytes == 8);
+        model::context.expected_header = 0;
+        return true;
+    }
     ++mapping_queries;
     return false;
 }
@@ -273,8 +282,14 @@ struct Fixture
         auto view = pool.activate_entry(thread().entry_stack, {pid, pid}, 0);
         CHECK(view);
         const auto before = backend_entries;
+        const auto selector = arguments[0];
+        if (lu::UdpConstants<P>::socketcall_number() == number && arguments[1] == hw::user_begin + 128 && selector >= 1
+            && selector <= 17 && selector != 5 && selector != 8)
+        {
+            model::context.expected_header = arguments[1];
+        }
         auto observed = shared.enter(origins, vfs, process(), thread(), view.value(), *scheduler);
-        CHECK(observed);
+        CHECK(observed && !model::context.expected_header);
         CHECK(backend_entries == before + 1);
         CHECK(pool.deactivate_entry(thread().entry_stack, {pid, pid}, 0));
         thread().syscall_pending = true;
@@ -513,13 +528,27 @@ void exercise()
             const auto before = reads;
             f.observe(*Constants::socketcall_number(), {selector, hw::user_begin + 128, 0, 0, 0, 0});
             auto access = f.acquire();
-            if (selector == 8 || selector == 16 || selector == 17)
+            if (selector == 5 || selector == 18)
             {
-                // UNIX pair/message selectors never acquire UDP authority or copy user memory.
-                CHECK(!access && reads == before);
+                // accept and accept4 belong to TCP even before copying the arguments.
+                CHECK(!access && f.origins.has_tcp_immediate(f.thread()) && reads == before);
+                continue;
+            }
+            if (selector == 8 || selector == 15 || selector == 16 || selector == 17)
+            {
+                // Socket options and messages first probe the descriptor for Internet sockets.
+                CHECK(!access && !f.origins.has_tcp_immediate(f.thread()) && reads == before + (selector == 8 ? 0 : 1));
                 continue;
             }
             CHECK(access);
+            // Stream dispatch probes the first two words before UDP decoding.
+            const bool probe = (selector >= 3 && selector <= 15);
+            CHECK(reads == before + probe);
+            if (probe)
+            {
+                CHECK(model::context.last_address == hw::user_begin + 128 && model::context.last_size == 8);
+            }
+            const auto captured = reads;
             auto request = native::linux_udp::decode_captured<P>(f.thread().native_frame, access.value());
             if (selector == 3 || selector == 6 || selector == 7)
             {
@@ -527,7 +556,7 @@ void exercise()
                 const auto expected = selector == 3   ? lu::UdpCall::connect
                                       : selector == 6 ? lu::UdpCall::getsockname
                                                       : lu::UdpCall::getpeername;
-                CHECK(request && request.value().call == expected && reads == before + 1 && access.value().live());
+                CHECK(request && request.value().call == expected && reads == captured + 1 && access.value().live());
                 CHECK(
                     model::context.last_address == hw::user_begin + 128
                     && model::context.last_size == 3 * lu::Codec<P>::profile.word_bytes
@@ -535,7 +564,7 @@ void exercise()
             }
             else
             {
-                CHECK(!request && reads == before && access.value().live());
+                CHECK(!request && reads == captured && access.value().live());
                 CHECK(
                     request.status().code()
                     == (selector == 0 || selector > 20 ? StatusCode::invalid_argument : StatusCode::unsupported)

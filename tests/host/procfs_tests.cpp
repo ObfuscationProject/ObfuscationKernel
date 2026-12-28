@@ -3,6 +3,7 @@
 // modes and owners through the actual PosixService as root and uid 1000,
 // descriptors that outlive their process, more processes than one listing,
 // and CPU time on a stepped clock. Hosted model only; no guest claim.
+#include "../../src/smp/cpu_time.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/posix/posix.hpp"
 
@@ -31,7 +32,7 @@ constinit fs::ProcFileSystem constant; // the kernel runs no dynamic initializer
 
 struct Model
 {
-    std::array<fs::ProcProcess, 80> processes{};
+    std::array<fs::ProcProcess, sched::max_processes> processes{};
     usize count{};
     u64 self{1};
     fs::ProcSystem system{
@@ -45,7 +46,7 @@ struct Model
         .processes = 3,
         .running = 1,
         .online_cpus = 0b101,
-        .cpu_busy_ns = {2'000'000'000, 5, 340'000'000}
+        .times = {{{1'500'000'000, 500'000'000, 10'340'000'000}, {5, 5, 5}, {300'000'000, 40'000'000, 12'000'000'000}}}
     };
 
     fs::ProcProcess& add(u64 pid, std::string_view name, u32 uid)
@@ -158,8 +159,8 @@ void tree()
     constant.attach(model.source());
     CHECK(text(at(constant, "stat"))
               .starts_with(
-                  "cpu  234 0 0 2234 0 0 0 0 0 0\n"
-                  "cpu0 200 0 0 1034 0 0 0 0 0 0\ncpu2 34 0 0 1200 0 0 0 0 0 0\n"
+                  "cpu  180 0 54 2234 0 0 0 0 0 0\n"
+                  "cpu0 150 0 50 1034 0 0 0 0 0 0\ncpu2 30 0 4 1200 0 0 0 0 0 0\n"
               ));
     CHECK(has(text(at(constant, "stat")), "\nctxt 99\nbtime 1700000000\nprocesses 7\nprocs_running 1\n"));
     CHECK(text(at(constant, "meminfo")).starts_with("MemTotal:          65536 kB\nMemFree:           40960 kB\n"));
@@ -229,7 +230,7 @@ void many()
 {
     static fs::ProcFileSystem proc;
     Model model;
-    for (u64 pid = 1; pid <= 64; ++pid)
+    for (u64 pid = 1; pid <= sched::max_processes; ++pid)
     {
         model.add(pid * 3, "p", 0);
     }
@@ -243,20 +244,21 @@ void many()
         CHECK(page);
         for (usize i = 0; i < page.value().count; ++i)
         {
-            if (const auto name = page.value().entries[i].name.view(); name[0] >= '1' && name[0] <= '9')
+            const auto& entry = page.value().entries[i];
+            start = proc.root().next_directory_cookie(start, entry);
+            if (const auto name = entry.name.view(); name[0] >= '1' && name[0] <= '9')
             {
                 const u64 pid = std::stoull(std::string(name));
                 CHECK(pid > last);
                 last = pid, ++seen;
             }
         }
-        start += page.value().count;
         if (page.value().count < fs::directory_listing_capacity)
         {
             break;
         }
     }
-    CHECK(seen == 64 && last == 192);
+    CHECK(seen == sched::max_processes && last == 3 * sched::max_processes);
     // A held node keeps naming its ended process and is not given away.
     auto held = proc.root().lookup_child_retained("3");
     CHECK(held);
@@ -265,11 +267,11 @@ void many()
     model.remove(3);
     CHECK(stat->read(0, 10).status().code() == StatusCode::no_process && !stat->query_metadata());
     CHECK(!at(proc, "3"));
-    for (u64 pid = 2; pid <= 64; ++pid)
+    for (u64 pid = 2; pid <= sched::max_processes; ++pid)
     {
         CHECK(has(text(at(proc, std::to_string(pid * 3), "comm")), "p"));
     }
-    for (u64 pid = 1000; pid < 1200; ++pid) // a long run of short processes
+    for (u64 pid = 4000; pid < 4200; ++pid) // a long run of short processes
     {
         model.add(pid, "q", 0);
         CHECK(text(at(proc, std::to_string(pid), "comm")) == "q\n");
@@ -286,16 +288,69 @@ struct Fixture
     fs::VirtualFileSystem vfs;
     driver::ConsoleDriver console;
     posix::PosixService posix;
+
+    explicit Fixture(Model& model)
+    {
+        CHECK(console.start() && posix.initialize(vfs, console, scheduler));
+        CHECK(vfs.create({.credentials = {}}, "/proc", fs::NodeType::directory, 0555, 0, 0));
+        proc.attach(model.source());
+        CHECK(vfs.mount("/proc", proc.root()));
+    }
 };
+
+template <posix::DirectoryPolicy Policy>
+void listing_after_reap()
+{
+    Model model;
+    for (u64 i = 0; i < 40; ++i)
+    {
+        model.add(1000 + 3 * i, "p", 0);
+    }
+    auto f = std::make_unique<Fixture>(model);
+    auto pid = f->scheduler.create_process("reader", {});
+    CHECK(pid && f->posix.activate(pid.value()));
+    const auto fd = f->posix.open("/proc", posix::o_DIRECTORY);
+    CHECK(fd);
+
+    constexpr usize dots = Policy == posix::DirectoryPolicy::linux ? 2 : 0;
+    constexpr usize fixed = 1 + fs::ProcFileSystem::system_file_count;
+    usize seen = 0;
+    auto read = [&](usize limit)
+    {
+        const auto result = f->posix.enumerate_directory<Policy>(
+            fd.value(),
+            [&](const fs::DirectoryEntry& entry, u64) -> Result<usize>
+            {
+                if (seen == limit)
+                {
+                    return usize{0};
+                }
+                if (seen >= dots + fixed)
+                {
+                    CHECK(entry.name.view() == std::to_string(1000 + 3 * (seen - dots - fixed)));
+                }
+                if (++seen == dots + fs::directory_listing_capacity)
+                {
+                    model.remove(1000); // Between provider pages of the same read.
+                }
+                return usize{1};
+            }
+        );
+        CHECK(result);
+        return result.value();
+    };
+    constexpr usize first = dots + fixed + 30;
+    CHECK(read(first) == first);
+    model.remove(1000 + 3 * 29); // The last PID returned by the short read.
+    CHECK(read(~usize{0}) == 10);
+    CHECK(read(~usize{0}) == 0);
+    CHECK(f->posix.close(fd.value()));
+}
 
 usize opens()
 {
     Model model;
-    auto f = std::make_unique<Fixture>();
-    CHECK(f->console.start() && f->posix.initialize(f->vfs, f->console, f->scheduler));
-    CHECK(f->vfs.create({.credentials = {}}, "/proc", fs::NodeType::directory, 0555, 0, 0));
-    f->proc.attach(model.source());
-    CHECK(f->vfs.mount("/proc", f->proc.root()));
+    auto f = std::make_unique<Fixture>(model);
     const auto root = f->scheduler.create_process("root", {}), user = f->scheduler.create_process("user", {});
     CHECK(root && user);
     f->scheduler.find(user.value())->set_credentials({.uid = 1000, .gid = 1000, .euid = 1000, .egid = 1000});
@@ -349,16 +404,117 @@ void accounting()
     CHECK(pa.start_ns() == 1000 && scheduler->process_cpu_ns(pa) == 0);
     CHECK(scheduler->set_runnable(a.value()) && scheduler->set_runnable(b.value()));
     CHECK(scheduler->mark_on_cpu(a.value(), a.value(), 0));
+    clock_now = 1100;
+    scheduler->account_user_mode(sched::SchedulerState::UserEntry::begin);
+    auto& cpu = smp::cpu_time[0];
+    CHECK(cpu.sample([] { return u64{1200}; }).user == 100);
+    clock_now = 1400;
+    scheduler->account_user_mode(sched::SchedulerState::UserEntry::trapped);
     clock_now = 1500;
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 0 && scheduler->cpu_busy_ns(0) == 500);
     CHECK(scheduler->clear_on_cpu(a.value(), a.value(), 0));
-    clock_now = 1700; // idle
+    // An empty slot still runs system work. Only the actual wait is idle.
+    using Mode = smp::CpuTime::Mode;
+    const auto clock = [] { return clock_now; };
+    clock_now = 1550;
+    cpu.transition(Mode::idle, clock);
+    clock_now = 1600;
+    auto sample = cpu.sample(clock);
+    CHECK(sample.user == 300 && sample.system == 1250 && sample.idle == 50);
+    unsigned reads = 0;
+    sample = cpu.sample(
+        [&]
+        {
+            if (++reads == 1)
+            {
+                clock_now = 1650;
+                cpu.transition(Mode::system, clock);
+                clock_now = 1700;
+            }
+            return clock_now;
+        }
+    );
+    CHECK(reads == 2 && sample.user == 300 && sample.system == 1300 && sample.idle == 100);
+    CHECK(scheduler->cpu_usage(pa, 0).system == 200);
+    smp::CpuTime secondary;
+    secondary.transition(Mode::system, [] { return u64{100}; });
+    secondary.transition(Mode::offline, [] { return u64{200}; });
+    secondary.transition(Mode::system, [] { return u64{500}; });
+    CHECK(secondary.sample([] { return u64{600}; }).system == 200);
     CHECK(scheduler->process_cpu_ns(pa) == 500 && pa.cpu_ns() == 500 && scheduler->cpu_busy_ns(0) == 500);
     CHECK(scheduler->mark_on_cpu(b.value(), b.value(), 0));
+    CHECK(scheduler->cpu_slot(0).times.read().dispatches == 2);
+    CHECK(scheduler->total_dispatches() == 2 && scheduler->cpu_stats(0).dispatches == 2);
+    sched::CpuTimes counts;
+    counts.write({123, 456, 0xffffffff, 0xfffffffe});
+    counts.dispatch(true, 789);
+    counts.dispatch(true, 999);
+    const auto dispatch = counts.read();
+    CHECK(dispatch.since_ns == 999 && dispatch.busy_ns == 456);
+    CHECK(dispatch.dispatches == 0x100000001 && dispatch.busy_dispatches == 0x100000000);
+    // A refused entry closes the CPU mode without charging process user time.
+    clock_now = 1720;
+    scheduler->account_user_mode(sched::SchedulerState::UserEntry::begin);
+    clock_now = 1770;
+    scheduler->account_user_mode(sched::SchedulerState::UserEntry::refused);
     clock_now = 1800;
+    sample = cpu.sample(clock);
+    CHECK(sample.user == 350 && sample.system == 1350 && sample.idle == 100);
+    const auto refused = scheduler->cpu_usage(pb, 0);
+    CHECK(refused.user == 0 && refused.system == 100);
     CHECK(
         scheduler->process_cpu_ns(pa) == 500 && scheduler->process_cpu_ns(pb) == 100 && scheduler->cpu_busy_ns(0) == 600
     );
+    // The sampled CPU closes its slice while the reader is taking the clock.
+    static sched::Scheduler* closing;
+    closing = scheduler.get();
+    scheduler->set_accounting_clock(
+        []() noexcept
+        {
+            if (auto* owner = closing)
+            {
+                closing = nullptr;
+                clock_now = 1810;
+                owner->put_prev(0);
+                clock_now = 2050;
+            }
+            return clock_now;
+        }
+    );
+    const auto closed = scheduler->cpu_time(0);
+    CHECK(closed.busy_ns == 610 && closed.idle_ns == 1440);
+    CHECK(scheduler->cpu_busy_ns(0) == 610);
+    // An idle reader overlaps a new dispatch and retries against the open slice.
+    static sched::Scheduler* starting;
+    static const auto next = a.value();
+    starting = scheduler.get();
+    scheduler->set_accounting_clock(
+        []() noexcept
+        {
+            if (auto* owner = starting)
+            {
+                starting = nullptr;
+                clock_now = 2060;
+                CHECK(owner->mark_on_cpu(next, next, 0));
+                clock_now = 2100;
+            }
+            return clock_now;
+        }
+    );
+    const auto running = scheduler->cpu_time(0);
+    CHECK(running.busy_ns == 650 && running.idle_ns == 1450);
+    scheduler->put_prev(0);
+    // A slice dispatched before clock setup has no measured start to fold.
+    scheduler->set_accounting_clock(nullptr);
+    CHECK(scheduler->mark_on_cpu(b.value(), b.value(), 0));
+    scheduler->set_accounting_clock([]() noexcept { return clock_now; });
+    clock_now = 2200;
+    CHECK(scheduler->cpu_time(0).idle_ns == 1550);
+    scheduler->put_prev(0);
+    CHECK(scheduler->cpu_time(0).idle_ns == 1550);
+    CHECK(scheduler->total_dispatches() == 4);
+    CHECK(scheduler->cpu_stats(0).dispatches == 4);
+    CHECK(scheduler->cpu_slot(0).times.read().current.pid == 0);
     pa.set_command("/usr/bin/a-program-with-a-long-name", std::string_view("one\0two\0", 8));
     CHECK(pa.command_name() == "a-program-with-" && pa.command_line() == std::string_view("one\0two\0", 8));
     const std::string longer(300, 'x');
@@ -371,7 +527,9 @@ int main()
 {
     tree();
     many();
+    listing_after_reap<posix::DirectoryPolicy::native>();
+    listing_after_reap<posix::DirectoryPolicy::linux>();
     const usize refused = opens();
     accounting();
-    std::printf("PROCFS_MODEL_PASS checks=%zu refused_opens=%zu listed=64 constinit=1 guest=0\n", checks, refused);
+    std::printf("PROCFS_MODEL_PASS checks=%zu refused_opens=%zu listed=1024 constinit=1 guest=0\n", checks, refused);
 }

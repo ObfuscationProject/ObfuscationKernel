@@ -44,14 +44,14 @@ A syscall crosses a checked copying boundary. User addresses are validated again
 all pages in the requested range; the trusted-buffer kernel syscall table never
 receives unchecked user buffers from this runtime. Invalid pointers return EFAULT.
 Faulting user programs exit and can be reaped without terminating the kernel.
-Fork shares private user pages copy-on-write, retains shared open-file descriptions and resumes
-with distinct return values. Exec stages and validates the complete new image
+Fork shares private user pages copy-on-write, retains inheritable open-file
+descriptions and resumes with distinct return values. Exec stages and validates the complete new image
 before replacement. Wait blocks and consumes a zombie once. Pipes implement
 blocking transfer, EOF, EPIPE and endpoint-close wakeup.
-Children of an exiting process are reparented to the kernel service reaper
-(parent zero), which automatically collects exited orphans at native-loop
-boundaries. Ordinary exit codes retain their low eight bits; fault termination
-is represented separately as a signal status.
+A live designated user PID 1 adopts the user children of exiting user
+processes, including zombies. The kernel service reaper collects parent-zero
+orphans when there is no adopter. Ordinary exit codes retain their low eight
+bits. Fault termination is represented separately as a signal status.
 
 The loader accepts static ELF32/ELF64 ET_EXEC files with the native class, byte order and architecture with separate
 read/execute and writable segments. It builds argc/argv/envp and a small auxiliary
@@ -93,7 +93,8 @@ See [ext4 storage](modules/ext4-storage.md) for the bounded writer and recovery 
 
 ## Supported native syscall subset
 
-The native boundary supports fork, execve, wait4, pipe, exit/exit_group; scalar
+The native boundary supports fork, execve, wait4, pipe, poll,
+[child_events](modules/process-resources.md#native-child-events), exit/exit_group, scalar
 and vectored file I/O, positioned reads/writes, fsync/fdatasync, truncate/ftruncate, descriptor duplication/closing and the implemented fcntl operations;
 path lookup/creation/removal, metadata and directory enumeration; cwd, identity,
 umask, uname, sysinfo, getrlimit, clock reads, getrandom and sched_yield.

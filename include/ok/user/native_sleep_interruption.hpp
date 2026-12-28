@@ -70,16 +70,15 @@ struct LinuxSleepInterruption
     [[nodiscard]] static bool owns(
         const sched::ProcessControlBlock& process,
         const sched::ThreadControlBlock& thread,
-        sched::WaitTicket ticket
+        const sched::SchedulerState::WaitSnapshot& wait
     )
     {
-        return process.resources().personality == sched::UserPersonality::linux
-               && process.state() != sched::ProcessState::zombie && process.state() != sched::ProcessState::exited
+        return process.resources().personality == sched::UserPersonality::linux && !process.departed()
                && thread.owner == process.pid() && thread.native_active && thread.syscall_pending
-               && thread.state == sched::ProcessState::blocked
-               && thread.wait_reason == sched::ThreadWaitReason::deadline && ticket.owner == process.pid()
-               && ticket.thread == thread.tid && thread.wait_registration.pending(ticket)
-               && thread.native_deadline.armed() && thread.wait_key == thread.native_deadline.generation()
+               && wait.ticket.owner == process.pid() && wait.ticket.thread == thread.tid
+               && thread.native_deadline.armed()
+               && wait.observe(wait.ticket, sched::ThreadWaitReason::deadline, thread.native_deadline.generation())
+                      == sched::WaitCompletion::none
                && decode(thread.native_frame).ok();
     }
 
@@ -97,7 +96,8 @@ struct LinuxSleepInterruption
         Finish&& finish
     )
     {
-        if (!owns(process, thread, ticket))
+        const auto wait = scheduler.wait_snapshot(process, thread);
+        if (ticket != wait.ticket || !owns(process, thread, wait))
         {
             return {};
         }
@@ -105,8 +105,8 @@ struct LinuxSleepInterruption
         out.request = decode(thread.native_frame).value();
         out.deadline = thread.native_deadline.deadline();
         const bool expired = now >= out.deadline;
-        if (!scheduler
-                 .complete_wait(ticket, expired ? sched::WaitCompletion::timeout : sched::WaitCompletion::interrupted))
+        if (scheduler.signal_wait(ticket, expired ? sched::WaitCompletion::timeout : sched::WaitCompletion::interrupted)
+            != sched::SchedulerState::WaitClaim::won)
         {
             return {};
         }

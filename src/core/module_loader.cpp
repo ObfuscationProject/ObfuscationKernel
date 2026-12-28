@@ -77,6 +77,21 @@ void console(std::string_view text)
     }
 }
 
+Status invoke_shutdown(std::string_view name, ModuleShutdown callback, ModuleShutdownPhase phase)
+{
+    // Native code cannot be safely cancelled if it never returns.
+    console("OK_MODULE_SHUTDOWN phase=");
+    console(
+        phase == ModuleShutdownPhase::capability  ? "capability"
+        : phase == ModuleShutdownPhase::preflight ? "preflight"
+                                                  : "stop"
+    );
+    console(" module=");
+    console(name);
+    console("\n");
+    return callback(phase);
+}
+
 // Constructor and destructor tables: .init_array/.fini_array, or the legacy
 // .ctors/.dtors some bare-metal toolchains emit. Arrays run forward
 // (.fini_array backward); .ctors runs backward and .dtors forward, as crtstuff
@@ -666,24 +681,39 @@ Status NativeModuleLoader::place(std::span<const std::byte> image, Record& entry
 // consumer are withdrawn; anything still reaching its memory makes it defunct.
 Status NativeModuleLoader::discard(Record& entry, usize slot, bool run_fini)
 {
+    const bool left_devices = entry.state == NativeModuleState::exiting && entry.devices != 0;
+    sched::set_task_owner_generation(slot, 0);
     for (auto& device : devices_)
     {
-        if (device.generation != 0 && device.owner == slot)
+        if (device.generation != 0 && device.owner == slot && !device.references)
         {
-            if (device.references != 0)
-            {
-                entry.state = NativeModuleState::defunct;
-                return Status::busy("native module device is still referenced");
-            }
             device = {};
             --entry.devices;
         }
+    }
+    if (entry.devices || left_devices)
+    {
+        entry.state = NativeModuleState::defunct;
+        return Status::busy(
+            entry.devices ? "native module device is still referenced" : "native module exit left published devices"
+        );
+    }
+    if (!sched::kernel_tasks_clean(slot))
+    {
+        entry.state = NativeModuleState::defunct;
+        console("OK_MODULE_REFUSED reason=callbacks module=");
+        console(entry.name.view());
+        console("\n");
+        return Status::busy("native module tasks or callbacks still own live objects");
     }
     if (entry.base != 0 && interrupt_handlers_within(entry.base, entry.bytes) != 0)
     {
         entry.state = NativeModuleState::defunct;
         return Status::busy("native module memory is still bound to an interrupt line");
     }
+    // Written only now: until the checks above, a callback on another CPU may
+    // still read this state through the module's memory services.
+    entry.state = NativeModuleState::exiting;
     if (run_fini)
     {
         for (usize table = entry.fini_sections; table != 0; --table)
@@ -704,15 +734,6 @@ Status NativeModuleLoader::discard(Record& entry, usize slot, bool run_fini)
         console(entry.name.view());
         console("\n");
         return Status::busy("native module left kernel memory allocated");
-    }
-    // An armed timer or a pending RCU callback would run its code.
-    if (!sched::kernel_tasks_clean(slot))
-    {
-        entry.state = NativeModuleState::defunct;
-        console("OK_MODULE_REFUSED reason=callbacks module=");
-        console(entry.name.view());
-        console("\n");
-        return Status::busy("native module left a timer armed or an RCU callback pending");
     }
     // A live kernel mapping may still be reached through its code.
     if (mappings_.bound() && !mappings_.clean(slot))
@@ -744,9 +765,23 @@ Status NativeModuleLoader::discard(Record& entry, usize slot, bool run_fini)
     return Status::success();
 }
 
+Result<u32> NativeModuleLoader::allocate_generation()
+{
+    // Zero stays exhausted so a stale context can never match again.
+    if (!next_generation_)
+    {
+        return Status::overflow("native module generations exhausted");
+    }
+    return next_generation_++;
+}
+
 Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> image)
 {
     smp::check_bkl("module.load");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     if (frames_ == nullptr)
     {
         return Status::not_initialized("native module loader has no frame allocator");
@@ -763,6 +798,11 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
     if (slot == modules_.size())
     {
         return Status::overflow("native module table is full");
+    }
+    const auto generation = allocate_generation();
+    if (!generation)
+    {
+        return generation.status();
     }
     auto& entry = modules_[slot];
     entry = {};
@@ -781,11 +821,7 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
         }
     }
     entry.state = NativeModuleState::initializing;
-    entry.generation = next_generation_++;
-    if (next_generation_ == 0)
-    {
-        next_generation_ = 1;
-    }
+    entry.generation = generation.value();
     if (auto status = place(image, entry, slot); !status)
     {
         if (entry.base != 0)
@@ -799,6 +835,7 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
         return status;
     }
     NativeModuleContext context{static_cast<u32>(slot), entry.generation};
+    sched::set_task_owner_generation(slot, entry.generation);
     auto status = entry.init(context);
     if (!status)
     {
@@ -816,6 +853,10 @@ Result<NativeModuleContext> NativeModuleLoader::load(std::span<const std::byte> 
 Status NativeModuleLoader::unload(std::string_view name)
 {
     smp::check_bkl("module.unload");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     auto* entry = find(name);
     if (entry == nullptr)
     {
@@ -856,12 +897,77 @@ Status NativeModuleLoader::unload(std::string_view name)
         fs::kernel_module_files.end_unload(static_cast<u16>(slot));
         return status;
     }
-    if (entry->devices != 0)
-    {
-        entry->state = NativeModuleState::defunct;
-        return Status::busy("native module exit left published devices");
-    }
     return discard(*entry, slot, true);
+}
+
+Status NativeModuleLoader::register_shutdown(const NativeModuleContext& context, ModuleShutdown callback)
+{
+    auto* entry = record(context);
+    if (!entry || entry->state != NativeModuleState::initializing || !callback || entry->shutdown)
+    {
+        return Status::denied("shutdown registration requires a fresh module init");
+    }
+    entry->shutdown = callback;
+    return {};
+}
+
+Status NativeModuleLoader::shutdown_preflight(bool final)
+{
+    if (checking_ || sealed_)
+    {
+        return Status::busy("native module inventory is closed");
+    }
+    checking_ = true;
+    arch::synchronize_published_code();
+    Status result{};
+    for (const auto& entry : modules_)
+    {
+        if (entry.state == NativeModuleState::empty)
+        {
+            continue;
+        }
+        if (entry.state != NativeModuleState::live || !entry.shutdown)
+        {
+            result = Status::unsupported("unqualified native module owner");
+            break;
+        }
+        result = invoke_shutdown(
+            entry.name.view(),
+            entry.shutdown,
+            final ? ModuleShutdownPhase::preflight : ModuleShutdownPhase::capability
+        );
+        if (!result)
+        {
+            break;
+        }
+    }
+    checking_ = false;
+    sealed_ = final && result.ok();
+    return result;
+}
+
+Status NativeModuleLoader::shutdown_stop()
+{
+    if (!sealed_ || stopping_)
+    {
+        return Status::denied("native module stop is not admitted");
+    }
+    stopping_ = true;
+    arch::synchronize_published_code();
+    Status first{};
+    for (usize index = modules_.size(); index; --index)
+    {
+        const auto& entry = modules_[index - 1];
+        if (entry.state == NativeModuleState::live)
+        {
+            auto status = invoke_shutdown(entry.name.view(), entry.shutdown, ModuleShutdownPhase::stop);
+            if (!status && first)
+            {
+                first = status;
+            }
+        }
+    }
+    return first;
 }
 
 Status NativeModuleLoader::publish_device(
@@ -873,6 +979,10 @@ Status NativeModuleLoader::publish_device(
 )
 {
     smp::check_bkl("module.publish_device");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     auto* owner = record(context);
     if (owner == nullptr
         || (owner->state != NativeModuleState::initializing && owner->state != NativeModuleState::live))
@@ -899,11 +1009,12 @@ Status NativeModuleLoader::publish_device(
     {
         return Status::overflow("module device table is full");
     }
-    *free = Device{next_generation_++, context.slot, device_class, name, interface, object, 0};
-    if (next_generation_ == 0)
+    const auto generation = allocate_generation();
+    if (!generation)
     {
-        next_generation_ = 1;
+        return generation.status();
     }
+    *free = Device{generation.value(), context.slot, device_class, name, interface, object, 0};
     ++owner->devices;
     return Status::success();
 }
@@ -911,6 +1022,10 @@ Status NativeModuleLoader::publish_device(
 Status NativeModuleLoader::withdraw_device(const NativeModuleContext& context, std::string_view name)
 {
     smp::check_bkl("module.withdraw_device");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     auto* owner = record(context);
     if (owner == nullptr)
     {
@@ -940,6 +1055,10 @@ Result<ModuleDeviceRef> NativeModuleLoader::acquire_device(
 )
 {
     smp::check_bkl("module.acquire_device");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     for (usize i = 0; i < devices_.size(); ++i)
     {
         auto& device = devices_[i];
@@ -968,6 +1087,10 @@ Result<ModuleDeviceRef> NativeModuleLoader::acquire_device(
 Status NativeModuleLoader::release_device(ModuleDeviceRef& reference)
 {
     smp::check_bkl("module.release_device");
+    if (checking_ || sealed_)
+    {
+        return Status::denied("native module inventory is closed");
+    }
     if (!reference.valid() || reference.slot >= devices_.size())
     {
         return Status::invalid_argument("device reference is invalid");
@@ -978,7 +1101,13 @@ Status NativeModuleLoader::release_device(ModuleDeviceRef& reference)
         return Status::invalid_argument("device reference is stale");
     }
     --device.references;
-    --modules_[device.owner].references;
+    auto& owner = modules_[device.owner];
+    --owner.references;
+    if (!device.references && owner.state == NativeModuleState::defunct)
+    {
+        device = {};
+        --owner.devices;
+    }
     reference = {};
     return Status::success();
 }
@@ -1062,6 +1191,11 @@ std::string_view native_module_state_name(NativeModuleState state)
 }
 
 // Calls modules make (exported by src/core/module_exports.cpp).
+Status native_module_register_shutdown(const NativeModuleContext& context, ModuleShutdown callback)
+{
+    return native_module_loader().register_shutdown(context, callback);
+}
+
 Status native_module_publish_device(
     const NativeModuleContext& context,
     ModuleDeviceClass device_class,

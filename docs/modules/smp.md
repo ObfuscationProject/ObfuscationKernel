@@ -1,7 +1,9 @@
 # SMP
 
-`ok::smp::CpuTopology` tracks boot, starting, online, stopping, halted, and
-offline CPUs. The kernel starts with the boot CPU online; secondary bring-up
+The scheduler-facing `ok::smp::CpuTopology` records boot, starting, online,
+halted and offline CPUs. Hotplug follows the atomic `CpuRecord::state`,
+which also distinguishes `admitted`, `joining` and `stopping`. The kernel
+starts with the boot CPU online. Secondary bring-up
 publishes the CPUs it discovered and the ones that came online
 (`Kernel::publish_cpu_topology`). x86_64, aarch64 and rv64 start secondaries,
 run native threads and kernel work without the big kernel lock on them,
@@ -125,9 +127,9 @@ it to the point of coherency and issues CPU_ON with that block as the context.
 `ok_aarch64_secondary_entry` (`boot.S`) masks DAIF, leaves EL2 through the same
 `DROP_TO_EL1` macro as the boot entry, sets SP and `TPIDR_EL1`, and enables the
 MMU before it touches any shared object; BSS is never cleared there.
-`ok_aarch64_secondary_start` then resets the CPU's banked GIC state, records its
-GIC interface number (the banked `GICD_ITARGETSR0` byte) and calls
-`ok_smp_secondary_main`.
+In `ok_smp_secondary_main` the secondary waits for admission. Once it claims
+`joining`, `setup_local` resets the banked GIC state and records the GIC
+interface number (the banked `GICD_ITARGETSR0` byte).
 
 IPIs are SGI 1, written to `GICD_SGIR` with the target's interface bit after
 `dsb ishst`; the receiver completes the full IAR value before it drains the
@@ -159,9 +161,9 @@ discovers the CPUs through `ok/arch/smp.hpp` (each SMP profile's
 `src/arch/<arch>/smp.cpp`; `src/arch/smp_stub.cpp` elsewhere). With more than
 one, it initializes the execution backend and clock early, gives every enabled
 secondary 256 KiB of frame-allocator stack and starts it. A secondary counts
-online only once it ran `ok_smp_secondary_main` and published the hardware id
-it read from its own registers; bring-up then sends each one an IPI and waits
-for it. It prints, before `OK_TEST_PASS`:
+online once `ok_smp_secondary_main` has validated the hardware and logical
+CPU identities, joined RCU and acknowledged startup. The boot CPU then sends
+each secondary an IPI and waits for it. Before `OK_TEST_PASS` it prints
 
 ```
 OK_SMP scope=hardware cpus=<discovered> online=<online> ap_start=<method> ipi=<pass|fail|unsupported> [reason=<token>] [tsc=<sync|adjusted|offset>]
@@ -192,9 +194,11 @@ Discovery reads the ACPI MADT through the identity map (fw_cfg's CPU count
 only bounds it) and marks the boot CPU by its own APIC id. A 16-bit trampoline
 copied to 0x8000 takes each AP to long mode on the boot PML4 (INIT, 10 ms,
 SIPI, a second SIPI only if it has not arrived). Every CPU has a per-CPU block
-reached through `GS_BASE` with its own GDT, TSS, #DF stack and default rsp0
-stack; user GS goes through `IA32_KERNEL_GS_BASE` and `swapgs` on every CPL3
-transition. The xAPIC page and the I/O APIC page are mapped uncached in the
+reached through `GS_BASE` with its own GDT, TSS, default rsp0 stack and IST
+stacks for double fault, NMI and machine check. Ordinary CPL3 transitions
+exchange GS with `IA32_KERNEL_GS_BASE` using `swapgs`. NMI and machine check
+halt through GS-independent diagnostics at either privilege level.
+The xAPIC page and the I/O APIC page are mapped uncached in the
 boot tables. IPIs use vector 0xF0 and each AP's local timer is the LAPIC timer
 at 0xEF, calibrated once against the TSC. Once the interrupt service starts on
 the I/O APIC, the 8259s and the boot CPU's LINT0 are masked and the PIT
@@ -213,26 +217,25 @@ plus a 100 ns slack is corrected through `IA32_TSC_ADJUST` when both CPUs have
 it, otherwise (or when that did not verify) through a per-CPU offset the clock
 read subtracts, and every correction is verified by measuring again. A CPU that
 cannot be verified (no answer, an unanswered correction, a bound that stays too
-wide, or a residual beyond the tolerance) is never admitted: it finds its
-channel closed and parks with interrupts masked before it reads the clock, and
-bring-up marks it offline. `start()` then fails, and `arch::smp::start_failure()`
-names why: `tsc-absent` (the CPU did not join within 2 s), `tsc-silent` (an
-answer took over 100 ms), `tsc-loose` (no round within 50 us), `tsc-refused`
-or `tsc-uncorrected` (`tsc::Failure`). The first three are timing: on a
-loaded QEMU TCG host the two vCPU threads are rarely scheduled together, and
-every round spans host scheduling latencies. A user hotplug restart reports
+wide, or a residual beyond the tolerance) is refused. Clock answers never
+grant admission. The AP waits on the startup record before using the shared
+clock. On failure `arch::smp::start_failure()` reports `tsc-absent` (no
+CPU within 2 s), `tsc-silent` (an answer took over 100 ms), `tsc-loose`
+(no round within 50 us), `tsc-refused` or `tsc-uncorrected` (`tsc::Failure`).
+The first three depend on timing. On a loaded QEMU TCG host the two vCPU
+threads are rarely scheduled together, and every round spans host scheduling
+latencies. A user hotplug restart reports
 the reason in `OK_SMP_HOTPLUG_FAIL` (docs/modules/sysfs.md).
 
 The APs share one start block in the trampoline page. It names the APIC id it
 was written for (stored as id + 1, so a cleared block matches no CPU), and the
 trampoline compares that with the CPU's own CPUID initial APIC id before it
 loads the stack, halting on a mismatch: a late AP never runs on another CPU's
-stack or per-CPU block. A CPU bring-up or a restart gives up on after
-`start()` launched it (an unverified clock, never online, or online with
-another id) gets INIT through `arch::smp::abandon()` and counts as parked, so
-the page can be rewritten and the CPU restarted later. aarch64 and rv64 cannot
-stop another CPU: there an abandoned CPU idles outside the online mask and is
-not restarted.
+stack or per-CPU block. A failed x86 clock handshake or a start cancelled
+while still `starting` or `admitted` permits INIT through
+`arch::smp::abandon()`. Once the target claims `joining` it may hold the
+RCU coordinator lock. No requester resets it then.
+On aarch64 and rv64 only the target can park itself.
 
 Each AP prints one line before `OK_SMP`:
 
@@ -315,7 +318,9 @@ syscall on a secondary CPU halts there until its line, an IPI or the local
 tick arrives; a free syscall's driver that polls with interrupts masked calls
 `smp::serve_while_polling()` on every pass, which serves the CPU's top halves. The global tick, `ok_interrupt_tick()` and the timer latency histogram
 stay on CPU 0. `docs/modules/interrupts.md` describes the router, the wake
-protocol and `OK_SMP_IRQS`.
+protocol and `OK_SMP_IRQS`. A drain that gives a pending line back to
+a running handler or leaves it pending at the pass limit posts CPU 0
+again, even when it ran no handlers.
 
 ## The kernel lock and free kernel work
 
@@ -345,7 +350,9 @@ the runtime just before it admits secondary CPUs (`arm_bkl_checks`):
   scheduler entry points of process creation, fork, exec, exit and reap, the
   syscall origin and VFS stat continuation tables, and
   `syscall::Table::dispatch`. `require_bkl` is the same check in every build
-  (`bind_platform_irq`).
+  (`bind_platform_irq` refuses on failure). Delayed attachment through
+  `bind_device_irq` requires the network gate for transmit and the
+  binding's own request gate for block and entropy.
 - `check_owner_or_bkl(pid, tid, site)` marks a thread's lease-indexed runtime
   records: the CPU that runs the thread touches them without the lock, any
   other CPU holds it.
@@ -363,17 +370,22 @@ The native step and every syscall whose `bkl_required` row is `unlocked`
 (`src/user/runtime/dispatch_policy.hpp`) run without the kernel lock, in mode
 `KERNEL_FREE`, on every profile. The step routes a newly trapped call
 (`route_linux`, `route_native` in `src/user/runtime/entry.cpp`): free, held,
-or a bail-out (an unlocked row a runtime check sends to the lock). Free file
-calls run `free_file_call` with the caller's pinned description, through the
-same `ok/user/linux_file_io.hpp` bodies as the locked path; every other free
-row runs the personality's ordinary dispatcher. State a free call reaches has
-its own lock ([locking](locking.md)); among them:
+or a bail-out (an unlocked row a runtime check sends to the lock). Scalar
+and vectored transfers use one task-locked thread count to choose both
+the reference and the route. The pinned description identifies the
+provider, including TCP streams on native reads and writes. Locked desktop,
+seat and network handlers look up the slot again after taking the lock.
+Free regular file calls run `free_file_call` with the caller's pin. Other
+fresh free calls use the personality's ordinary dispatcher. Each kind of
+shared state a free call reaches has its own [lock](locking.md).
 
 - **Description position lock.** Each open description has an
-  `ofd_position` lock, held across every offset-dependent read, write, seek
+  `ofd_position` lock, held across each offset-dependent read or write slice, seek
   and directory read together with its provider call, and around
-  `F_GETFL`/`F_SETFL`. File reads and writes, including vectored calls,
-  hold it across 4 KiB chunks and the copies between them. Each read
+  `F_SETFL` for append changes. All status flag readers and writers use
+  the atomic word in `DescriptionFlags`. File reads and writes, including
+  vectored calls, drop the lock between slices. A sleeping owner keeps
+  the position across slices even on migration. Each read
   advances the offset only after copying out the entire chunk. The
   transfer uses the original pin even if another thread replaces the fd.
   No path holds two position locks.
@@ -384,13 +396,20 @@ its own lock ([locking](locking.md)); among them:
   after a later copy fault. A fault before any progress returns `EFAULT`.
   Later faults return the completed byte count. Vector preflight can
   reject an inaccessible range before any transfer. Readers may see
-  intermediate data. The gate does not cover truncation or mapped stores.
+  intermediate data. File syscalls for `truncate`, `ftruncate` and
+  `O_TRUNC` opens on existing targets queue for the same writer claim.
+  An open waiting for that claim keeps its reserved slot and unpublished
+  description. During an exec drain, a missing `O_CREAT | O_TRUNC` target
+  is looked up again after admission, before creation. Path truncation retains
+  the resolved node, and descriptor truncation retains its original
+  description. Mapped stores remain outside this ordering.
 - **Provider gates.** One operation at a time per filesystem, across CPUs
   (ext4, journalled ext4, simplefs, FAT; rank `fs_provider`). The owning CPU
   re-entering gets `busy`; another CPU waits, marked `SPINNING` and serving
   its interrupts, then repeats its identity checks
-  (`docs/modules/ext4-storage.md`). Only a node that reports
-  `concurrent_io()` serves free file I/O; any other one is a bail-out.
+  (`docs/modules/ext4-storage.md`). A scalar or vectored transfer through
+  a node needs `concurrent_io()` to run free. A module file uses its own
+  callbacks even when the description also holds a device node.
 - **Device waits.** A free syscall waits like a kernel-lock holder and drains
   its own bottom halves. A driver that polls with interrupts masked calls
   `serve_while_polling()`, which serves the CPU's top halves in
@@ -406,6 +425,71 @@ off in smp-scaling WP6 and deleted in WP7c, together with their drains,
 admission digest and identity shadow (`SMP_SCALING_WP7C.md`).
 
 ### Evidence lines
+
+Configure the kernel and its SDK with `--native_exit_reports=y` for guest
+qualification that reads snapshots after a probe exits. This option defaults
+to off in debug and release. It adds the frame, shared-file, COW, entry-stack
+and interrupt reports at process completion. Counters, startup and explicit
+reports, open-table refusals, the first ext4 latch, failed checks and hotplug
+failures remain available without it. Private signal diagnostics have their
+own fixture switch.
+
+Exit and explicit reports use the same network snapshot routine.
+The network service gate keeps TCP and UDP wait accounting stable while
+`net_stack` protects the copy of the transmit backlog counters and depth. Both locks are released before
+printing. On ordinary exits `OK_NET_WAITS` reports a change in either
+unqueued count and `OK_NET_TX` a change in refusals or drops. A full report
+shows cumulative activity and also advances these baselines.
+
+#### ObfuscationOS qualification
+
+Set `--native_exit_reports=y` when configuring the kernel for the target
+architecture and mode, then rebuild and export that SDK and relink the OS
+image against it. This applies to release too. Startup records cannot
+establish post-probe activity or reclamation. The names below omit `.py`.
+
+| OS scripts in `scripts/` | Evidence |
+| --- | --- |
+| `test_clock_drift` | Fresh `OK_TIMER_LATENCY` after the busy phase and quit request |
+| `test_linux_timers`, `test_cpu_sysfs`, `test_futex_smp_atomic`, `test_futex_lanes`, `test_smp_stress` | Timer, CPU, hotplug, wake and lock reports |
+| `qemu_distro` | Native SMP runs on x86_64, aarch64 and rv64 require IRQ distribution |
+| `test_native_udp_socket`, `test_display_input`, `test_module_files` | Multi-CPU send or kernel check evidence |
+| `test_desktop_clipboard` | Debug kernel checks |
+| `test_musl_userland` | `--require-runtime-frames`, also via `tools/qualify_workstation` with `--musl-runtime-frames` |
+| `test_shared_files`, `observe_shared_write_seal_qemu` | Paired frame and shared-file ledger samples |
+
+Also enable the option to collect exit-time lock evidence in
+`test_halt_after_udp` and `test_durable_ext4`. These scripts tolerate
+missing records. The kernel's own `scripts/qemu_test.py` checks hotplug
+cycles when present.
+
+The following OS runners in `tools/` require fresh frame or entry-stack
+records, including those checked through shared validators.
+
+| Evidence | Runners |
+| --- | --- |
+| Baseline, workload and recovery | `qualify_object_pressure`, `qualify_mips64_softfp`, `qualify_private_futex`, `qualify_native_threads` |
+| PID 1 and adopted children | `qualify_native_init` (surviving PID 1), `qualify_native_pid1` and `qualify_service_graph` (terminal retirement) |
+| Child lifecycle | `qualify_native_child_exit`, `qualify_native_child_exit_lineage`, `qualify_native_child_exit_pressure`, `qualify_native_child_wait`, `qualify_native_child_wait_smoke` |
+| Credentials and threading | `qualify_native_credentials`, `qualify_native_pthread_smoke`, `qualify_native_robust_lists`, `qualify_native_futex_signal` |
+| Pipes | `qualify_native_pipe_blocking`, `qualify_native_pipe_read`, `qualify_native_pipe_signal`, `qualify_native_pipe_sigpipe`, `qualify_native_pipe_vector`, `qualify_native_pipe_write` |
+| Poll | `qualify_native_poll_mask_exec`, `qualify_native_poll_signal`, `qualify_native_poll_temporary_mask` |
+| Signals | `qualify_native_directed_signals`, `qualify_native_process_signals`, `qualify_native_signal_delivery_x86_64`, `qualify_native_signal_masks`, `qualify_native_signal_production`, `qualify_native_signal_sleep`, `qualify_native_signal_wait` |
+
+In `tools/`, `object_pressure_evidence` requires frame records in each
+command interval. `native_init_adoption_evidence` checks PID 1's remaining
+resources and at least four stack releases. `native_terminal_evidence`
+checks retirement after the success marker. The shared decoders in
+`object_pressure_evidence` and `entry_stack_evidence` and the final record
+checks in `native_futex_events` also serve the individual probe validators.
+
+The parser tests under `tests/tools/` use fixtures or replay captures.
+For `audit_native_child_exit_pressure` enable the option when producing
+the original serial capture. Replay itself and synthetic checks such as
+`audit_native_signal_production` need no kernel build. Check this inventory
+with `python3 -B scripts/test_exit_report_consumers.py --os-root OS_TREE`.
+
+#### Report fields
 
 Once the runtime armed its checks, the interrupt report prints on every
 profile, with one CPU too:
@@ -428,19 +512,34 @@ free syscall meanwhile, and `max_free_parallel` is 1 plus the productive
 others at the highest sample. `free_steps` counts steps that served a thread
 and never took the lock. The family lines count every dispatched syscall,
 and every copy-on-write fault, as free, held or a bail-out (a call of an
-unlocked row that a runtime check sent to the lock: a descriptor that is not
-an ext4 file, a caller with sibling threads for an address-space change,
-another thread's affinity); `bail_outs` is their total. Since WP7a the I/O
-families (`fd vfs pipe unix tty net poll`) and getrandom are unlocked rows
-too: a newly trapped call of them runs free when its caller has no sibling
-thread, no call in progress and no console descriptor (otherwise a
-bail-out), and a free handler that reaches work still under the lock before
-any side effect (signal generation of a background terminal call, another
-process's terminal association, a module's syscall handler, a namespace
-held by a mount) asks for the whole call to run again under it
-(`smp::request_locked_retry`, a bail-out). A continuation of such a call (a
-pipe or PTY wait's resume) runs under the lock and counts as a bail-out of
-its family. Socket calls, their waits, the UDP and TCP services and the link
+unlocked row that a runtime check sent to the lock: a file provider without
+concurrent I/O, a caller with sibling threads for an address-space change,
+another thread's affinity). `bail_outs` is their total. A fresh I/O trap
+normally runs free for a single-threaded caller with no outstanding call.
+A free handler that needs serialized state before any side effect asks for
+a locked retry (`smp::request_locked_retry`). Examples include background
+terminal signals, another process's terminal association and a namespace
+held by a mount.
+
+Previously the step took the lock to classify a blocking pipe wait and
+sent its pending frame through locked dispatch on every resume. The latter
+counted as a bail-out even after a normal readiness wake. The owner now
+parks, resumes and rearms from the retained description without the kernel
+lock. This includes UNIX stream transfers and caught signals. Scalar
+socketpair transfers and stream resumes count as `unix` even when the
+description uses two pipe rings. Fresh vectored pipe and stream transfers
+count as `fd`. Ordinary console write and writev run free for single-threaded
+callers and count as `tty`. PTY wait resumes, other console operations and
+process-wide signal actions can still take the lock.
+
+Cancellation of a PTY, poll or child wait looks up the owner's entry-stack
+lease and checks the published PID and TID before reading the indexed wait
+object. A pipe wait is cancelled through its slot under the publication lock
+([locking](locking.md)). Origin retirement checks the binding in the owner's
+lease alone. Exec revokes only the leases saved from the old image before the
+scheduler collapsed the group.
+
+UDP and TCP calls, their waits, the network services and the link
 poller hold the network service gate (`include/ok/net/service_gate.hpp`,
 class B rank `net_service` 13) instead of the lock; bottom halves run
 without it once userland started (`docs/qualification/SMP_SCALING_WP7A.md`).
@@ -468,7 +567,13 @@ holds the lock (the `smp_unlocked=n` arm, the hosted step models) has it
 released for user mode and taken again, serving its interrupts while it
 waits. Secondaries step only once the runtime admitted them, each through
 `ok_smp_secondary_step` from `ok_smp_secondary_main`, and CPU 0's kernel loop
-releases the lock around its userland step (`step_from_kernel_loop`).
+releases the lock around its userland step (`step_from_kernel_loop`). The
+unlocked CPU 0 step can [retain the slot](scheduler.md#bounded-return-on-cpu-0)
+for a bounded run of completed calls. Each user entry still opens and
+closes its own user window. The [CPU time counters](procfs.md) change
+mode at each entry and trap. On a secondary, returning from WFI or
+taking a kernel interrupt ends idle before local timer or IPI work.
+The guarded close on return from the backend also covers spurious wakes.
 
 A CPU never retires a thread running elsewhere. Exec and exit_group claim
 their group under its `task` lock and quiesce it: the claim freezes the
@@ -479,6 +584,9 @@ A cross-process kill sets a pending exit that a thread of the target applies
 at its next pick. Exec makes every step that can refuse it first (scheduler
 `preflight_replace_image`, the entry stack plan, VFS retirement), so a
 refused exec thaws the group and leaves siblings running.
+Another CPU can still wake a frozen sibling. Exec collects TLS from the
+live thread slots and takes one task-locked snapshot of state, ticket,
+channel and completion for each pending VFS request.
 `scripts/test_native_exec_eviction.py` and `scripts/test_group_transition.py`
 run exec and exit with siblings on modelled CPUs through the actual runtime
 (scope=model).
@@ -493,7 +601,10 @@ never queued, stolen or marked, and an entry queued before the stop is
 discarded when popped ([terminal contract](tty.md#93-stop-and-continue--landed-s2-overlay-s3-generation)).
 The entry stack pool keeps one active
 lease per CPU; the scheduler's no-argument current thread and activation act
-for the calling CPU. With more than one CPU started the interrupt report ends
+for the calling CPU. Activation verifies the cached stack top against the
+lease under the pool lock. Activation and deactivation each check both full
+4 KiB canaries in 64-bit chunks, once before and once after user execution.
+With more than one CPU started the interrupt report ends
 with `OK_SMP_CPUS scope=hardware online=N cpuK=<user entries>:<local
 ticks>:<IPIs received>:<IPIs sent>:<shootdowns waited for>`, where N and the
 listed CPUs are the ones bring-up started.
@@ -512,7 +623,16 @@ with their own locks (`futex_bucket`, smp-scaling WP4c): FUTEX_WAIT compares
 the word and queues under its bucket (through `uaccess::with_user_word`), and
 WAKE_OP and CMP_REQUEUE hold the caller's `mm` and both buckets, so a compare
 and the enqueue or requeue that follows it cannot be split by another futex
-call. i386 has no CMPXCHG and starts no secondary CPU,
+call. If READY or TIMEOUT wins before initial origin binding, the exact
+ticket still authorizes the result. Only a pending ticket can restart.
+Signal selection uses the immutable request and deadline. The arm trace
+uses the original key, so neither reader copies links, keys or frame pins
+that a concurrent requeue can change under the bucket locks.
+Requeue prepares destination pins before waking anyone, counts successful
+wakes and moves under each waiter's task lock, and fills positions lost to
+expiry in queue order.
+
+i386 has no CMPXCHG and starts no secondary CPU,
 so it uses plain aligned accesses; the build refuses that fallback on a
 profile that defines `OK_ARCH_SMP_START`. The SDK profiles
 `kernel-lock-atomic-word-...-v2` (wake-op) and
@@ -531,10 +651,25 @@ smp-scaling WP7b the calls take no kernel lock; a caller that holds it (the
 `smp_hotplug_test` knob, the boot check) has it released while the call
 waits (rule W0).
 
-Stop marks the CPU `stopping`, removes it from the scheduler's online set
+[Kernel RCU](rcu.md) tracks a separate participant set. At boot and restart
+the requester publishes `starting` and calls the architecture start routine.
+Success publishes `admitted`. Every start error uses the same cancellation
+as a timeout, moving an unclaimed record to `offline`. Only an admitted
+secondary can claim `joining`. It then sets up local delivery, checks both IDs and
+joins RCU before changing the record to `online`. Only that acknowledgement
+allows the requester to publish its online bit or admit it to the scheduler.
+An identity or join failure leaves the CPU halted and outside the mask.
+A timeout in `joining` cancels the acknowledgement. If the join succeeds
+late, the target retires its own membership before parking. User
+and idle intervals publish ordered quiescent states. Serving waits and long
+kernel loops have lock-free checkpoints. A stop timeout cannot remove an
+RCU participant.
+
+Stop first removes the CPU from the scheduler's online set
 (`SchedulerState::offline_cpu`: a process whose mask has no other online CPU
 makes it fail with `EBUSY`; the queue is closed and its threads move under
-their `task` locks) and kicks the CPU out of user mode. At its next loop
+their `task` locks). Only after successful removal does it mark the CPU
+`stopping` and kick it out of user mode. At its next loop
 pass, outside user code and holding nothing, the CPU:
 
 - clears its runtime per-CPU state (`ok_smp_cpu_leaving`, which touches only
@@ -545,18 +680,24 @@ pass, outside user code and holding nothing, the CPU:
   (`retarget_platform_irqs_away`);
 - serves what its controller already accepted, stops its local timer and
   clears `ipi_pending`;
+- reports its final RCU pass at zero depth and retires its membership;
 - parks: x86 halts with interrupts masked (`cli; hlt`) until INIT; aarch64
   turns its GIC CPU interface off and calls PSCI CPU_OFF, which the requester
   confirms with AFFINITY_INFO; rv64 returns to the `boot.S` park loop through
   `ok_rv64_hart_park`, which clears its mailbox entry.
 
-The requester waits up to 2 s for the park; on a timeout it marks the
+If RCU refuses the final departure the target publishes `halted` and traps
+with its obligation intact. It cannot be restarted as an offline CPU.
+The requester waits up to 2 s for the park. On a timeout it marks the
 topology entry halted, so `Kernel::tick` does not schedule on that CPU.
+A halted x86 CPU still uses its GDT, TSS and IST stacks for exceptions.
+The requester sends INIT and waits for reset before rebuilding them for SIPI.
 Restart reuses the CPU's stack and the architecture's start path (x86 repeats
 INIT-SIPI and the TSC handshake, printing no second `OK_TSC_SYNC` line, and
 fails with the CPU parked when the handshake does not verify), waits
 for it to come online with its reported id, puts it back in the online mask,
-requires an IPI answer and then calls `scheduler.online_cpu`. Device lines are
+checks IPI delivery and calls `scheduler.online_cpu`. A missing IPI answer
+reports an error while the admitted CPU stays online. Device lines are
 not rebalanced onto it. Nothing a parked CPU could touch is freed, and
 `OK_SMP_CPUS`, `OK_SMP_IRQS` and `OK_SMP_KERNEL` keep listing it with its
 cumulative counters.
@@ -582,13 +723,15 @@ The step and most syscalls run without the kernel lock
 ([locking](locking.md) lists what still takes it). What remains serialized:
 
 - **Under the kernel lock:**
-  - fork, clone, vfork, execve, exit, exit_group, wait4 and waitid;
+  - The kernel lock serializes fork, clone, vfork, execve, exit, exit_group,
+    wait4, waitid, child_events and the [process job calls](process-jobs.md).
   - setpgid, setsid, the credential setters, getresuid and getresgid;
   - the timer family and `clock_settime`;
   - module, mount, reboot and power calls;
   - the bail-outs: I/O and mm calls of a caller with sibling threads, a file
-    mapping, a call in progress, a console descriptor, a signal mask for
-    ppoll or pselect6.
+    mapping, continuations outside the free paths, console operations other
+    than ordinary output, a poll of child events or jobs, a signal mask
+    for ppoll or pselect6.
 - **Under one global gate or lock:**
   - all signal state, under the signal gate. Free signal calls of different
     processes therefore run one at a time, though in parallel with

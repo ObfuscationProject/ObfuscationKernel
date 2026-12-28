@@ -227,7 +227,7 @@ Status FrameAllocator::initialize(std::span<const MemoryRegion> regions, usize p
     ));
     page_size_ = page_size;
     frame_count_ = frames;
-    next_free_hint_ = 0;
+    next_free_hint_ = next_run_ = 0;
     // Preserve the generation sequence across reinitialization so old handles stay stale.
     return Status::success();
 }
@@ -419,7 +419,12 @@ Result<PhysicalFrame> FrameAllocator::allocate(ChargeAccount& account)
     return frame;
 }
 
-Result<PhysicalFrame> FrameAllocator::allocate_contiguous(usize count, ChargeAccount& account, usize alignment)
+Result<PhysicalFrame> FrameAllocator::allocate_contiguous(
+    usize count,
+    ChargeAccount& account,
+    usize alignment,
+    usize reserve
+)
 {
     const Guard guard(lock_);
     if (frame_count_ == 0)
@@ -434,7 +439,8 @@ Result<PhysicalFrame> FrameAllocator::allocate_contiguous(usize count, ChargeAcc
     {
         return Status::invalid_argument("contiguous frame alignment is not a power of two");
     }
-    if (count > frame_count_ - used_count_.load(std::memory_order_relaxed))
+    if (reserve > frame_count_ || count > frame_count_ - used_count_.load(std::memory_order_relaxed)
+        || frame_count_ - used_count_.load(std::memory_order_relaxed) - count < reserve)
     {
         return Status::no_memory("physical frame allocator exhausted");
     }
@@ -442,26 +448,46 @@ Result<PhysicalFrame> FrameAllocator::allocate_contiguous(usize count, ChargeAcc
     {
         return Status::overflow("physical frame ownership sequence exhausted");
     }
-    for (const auto& range : ranges_)
+    // Wrap candidate starts, not runs: a free run may straddle the hint.
+    for (usize pass = 0; pass < (next_run_ ? 2u : 1u); ++pass)
     {
-        usize run = 0;
-        for (usize offset = 0; offset < range.count; ++offset)
+        for (const auto& range : ranges_)
         {
-            run = used(range.first_index + offset) ? 0 : run + 1;
-            const usize first = range.first_index + offset + 1 - count;
-            if (run < count || (alignment && address_for(first) % alignment))
+            const auto end = range.first_index + range.count;
+            if (range.count < count || (pass && range.first_index >= next_run_))
             {
                 continue;
             }
-            if (auto status = account.charge(count); !status.ok())
+            auto first = !pass && next_run_ > range.first_index ? next_run_ : range.first_index;
+            while (first <= end - count && (!pass || first < next_run_))
             {
-                return status;
+                const auto address = range.base + (first - range.first_index) * page_size_;
+                if (alignment && address % alignment)
+                {
+                    first += (alignment - address % alignment) / page_size_;
+                    continue;
+                }
+                usize length = 0;
+                while (length < count && !used(first + length))
+                {
+                    ++length;
+                }
+                if (length != count)
+                {
+                    first += length + 1;
+                    continue;
+                }
+                if (auto status = account.charge(count); !status.ok())
+                {
+                    return status;
+                }
+                for (usize i = 0; i < count; ++i)
+                {
+                    static_cast<void>(take(first + i));
+                }
+                next_run_ = first + count == frame_count_ ? 0 : first + count;
+                return handle_at_locked(first);
             }
-            for (usize i = 0; i < count; ++i)
-            {
-                static_cast<void>(take(first + i));
-            }
-            return handle_at_locked(first);
         }
     }
     return Status::no_memory("no physically contiguous frame run");

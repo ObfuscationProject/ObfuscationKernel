@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 using namespace ok;
 #define CHECK(x)                                                                                                       \
@@ -76,6 +77,8 @@ struct Provider final : fs::Node
     Provider *child{}, *created{};
     usize holds{};
     bool published{}, metadata_error{}, release_error{};
+    bool intrude{}, moved{};
+    unsigned renames{};
 
     explicit Provider(Monitor& monitor, fs::NodeType kind)
         : monitor(monitor)
@@ -203,8 +206,14 @@ struct Provider final : fs::Node
         return fs::DirectoryListing{};
     }
 
-    Status remove(std::string_view, bool) override
+    Status remove_checked(
+        std::string_view name,
+        bool,
+        const ok::fs::ResolveContext&,
+        ok::fs::RemovalCheck* check
+    ) override
     {
+        CHECK(check && lookup(name) == &check->victim);
         monitor.check('x');
         return {};
     }
@@ -215,10 +224,28 @@ struct Provider final : fs::Node
         return {};
     }
 
-    Status rename(std::string_view, fs::Node&, std::string_view) override
+    Result<bool> rename_checked(
+        std::string_view old_name,
+        fs::Node& parent,
+        std::string_view new_name,
+        const fs::RenameCheck& check
+    ) override
     {
         monitor.check('x');
-        return {};
+        CHECK(lookup(old_name) == &check.source);
+        if (std::exchange(intrude, false))
+        {
+            // Another CPU takes the name between its lookup and the commit.
+            CHECK(new_name == "new" && !check.target && created);
+            published = true;
+        }
+        ++renames;
+        if (parent.lookup(new_name) != check.target)
+        {
+            return false;
+        }
+        moved = true;
+        return true;
     }
 
     Result<FixedString<96>> directory_path(const fs::Node&) const override
@@ -380,8 +407,21 @@ void early_and_reentrant()
 }
 } // namespace
 
+void taken_meanwhile()
+{
+    for (bool no_replace : {true, false})
+    {
+        Fixture f;
+        f.root.intrude = true;
+        const auto status = f.vfs->rename({}, "/file", {}, "/new", no_replace);
+        CHECK(no_replace ? status.code() == StatusCode::already_exists : status.ok());
+        CHECK(f.root.moved == !no_replace && f.root.renames == (no_replace ? 1u : 2u));
+    }
+}
+
 int main()
 {
+    taken_meanwhile();
     for (char kind : {'m', 'l', 'c', 'r'})
     {
         paused_provider(kind);

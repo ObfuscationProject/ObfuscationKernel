@@ -6,6 +6,7 @@
 // (built with OK_HOSTED_LOCK_MODEL) host threads filing and abandoning
 // requests while another serves them. Model scope: no CPU stops or starts.
 #include "ok/smp/hotplug.hpp"
+#include "ok/smp/return_work.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -76,6 +77,8 @@ struct Backend
         {
             case CpuState::stopping:
             case CpuState::starting:
+            case CpuState::admitted:
+            case CpuState::joining:
             case CpuState::boot:
                 return hotplug::Refusal::busy;
             case CpuState::halted:
@@ -201,7 +204,9 @@ void lifecycle()
     auto service = std::make_unique<Service>();
     const auto first = request(1, false, 21, 1);
     model.waiting.push_back(first.ticket);
+    return_work[0].begin();
     const auto filed = service->submit(backend, 5, first);
+    CHECK(return_work[0].pending());
     CHECK(filed.armed && service->pending() == 1 && service->record(5).state == RecordState::armed);
     CHECK(!service->consume(5, first.ticket) && !service->finished(5));
     CHECK(service->pass(backend) && model.stops == 1 && model.state[1] == CpuState::offline);
@@ -250,7 +255,8 @@ void refusals()
     model.shutdown = true;
     CHECK(service->submit(backend, 0, request(3, false, 41, 2)).result == -hotplug::errno_busy);
     model.shutdown = false;
-    for (const auto state : {CpuState::stopping, CpuState::starting, CpuState::boot})
+    for (const auto state :
+         {CpuState::stopping, CpuState::starting, CpuState::admitted, CpuState::joining, CpuState::boot})
     {
         model.state[3] = state;
         CHECK(service->submit(backend, 0, request(3, true, 41, 3)).result == -hotplug::errno_busy);
@@ -266,7 +272,7 @@ void refusals()
         service->submit(backend, hotplug::record_capacity, request(3, true, 41, 5)).result == -hotplug::errno_invalid
     );
     const auto statistics = service->statistics();
-    CHECK(statistics.busy == 5 && statistics.failures == 1 && statistics.requests == 6);
+    CHECK(statistics.busy == 7 && statistics.failures == 1 && statistics.requests == 8);
 }
 
 // The service maps the CPU state first, then the Status.

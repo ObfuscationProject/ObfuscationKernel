@@ -12,8 +12,8 @@ inline bool unix_path_fd(const sched::SchedulerState& scheduler, const sched::Pr
     {
         return false;
     }
-    const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    return slot && slot->used && scheduler.is_unix_socket(slot->description);
+    return scheduler.socket_provider(process.resources(), static_cast<i32>(fd))
+           == sched::SchedulerState::SocketProvider::unix_socket;
 }
 
 inline abi::linux_user::UnixPathCall native_unix_path_call(
@@ -101,6 +101,18 @@ abi::linux_user::UnixPathCall linux_unix_path_call(
             break;
         case T::accept4:
             selected = C::accept4;
+            break;
+        case T::getsockname:
+            selected = C::getsockname;
+            break;
+        case T::getpeername:
+            selected = C::getpeername;
+            break;
+        case T::shutdown:
+            selected = C::shutdown;
+            break;
+        case T::setsockopt:
+            selected = C::setsockopt;
             break;
         case T::getsockopt:
             selected = C::getsockopt;

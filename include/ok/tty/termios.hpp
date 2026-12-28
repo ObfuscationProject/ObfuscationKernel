@@ -113,6 +113,13 @@ struct ForeignResidue
     constexpr bool operator==(const ForeignResidue&) const = default;
 };
 
+// A line read without showing it: how getpass, login, su and ssh ask for a
+// password. A program that turns ICANON off as well draws its own input.
+[[nodiscard]] constexpr bool hides_line(const Termios& termios)
+{
+    return (termios.lflag & (lflag::icanon | lflag::echo)) == lflag::icanon;
+}
+
 // Signals a terminal asks its owner to send; the line discipline never sends.
 enum class TerminalSignal : u8
 {

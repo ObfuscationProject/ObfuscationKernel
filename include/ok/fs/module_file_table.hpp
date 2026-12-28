@@ -15,6 +15,8 @@
 #include "ok/core/kernel_state.hpp"
 #include "ok/core/module_files.hpp"
 #include "ok/fs/display_node.hpp"
+#include "ok/fs/mode_change.hpp"
+#include "ok/fs/mode_policy.hpp"
 #include "ok/fs/module_device.hpp"
 #include "ok/sched/module_file_handle.hpp"
 #include "ok/smp/lock.hpp"
@@ -46,8 +48,9 @@ struct ModuleCharRegion
 namespace ok::fs
 {
 inline constexpr usize module_slot_capacity = 16; // The native module loader's table.
-// The owner of the kernel's own regions and files (the window service).
+// The owner of the kernel's own regions and files.
 inline constexpr u16 kernel_file_slot = module_slot_capacity;
+inline constexpr u32 audio_major = 10, audio_minor = 244;
 inline constexpr usize module_name_capacity = 32;
 
 // The wait channel key (ThreadWaitReason::device_read) of a module file.
@@ -95,6 +98,7 @@ public:
     static constexpr usize directory_capacity = 4;
     static constexpr usize module_file_capacity = 128;
     static constexpr usize kernel_file_capacity = 256;
+    static constexpr usize ordinary_window_files = 220;
     static constexpr usize file_capacity = module_file_capacity + kernel_file_capacity;
     // Top-level /dev entries the table may add: nodes without a directory
     // plus directories.
@@ -108,9 +112,10 @@ public:
         u16 region{no_region};
         u32 major{};
         u32 minor{};
-        u32 mode{};
+        u32 mode{}, uid{}, gid{};
         i32 directory{-1};
         FixedString<module_name_capacity> name{};
+        u32 generation{};
     };
 
     struct DirectoryView
@@ -166,6 +171,13 @@ public:
 
     // ---- The device filesystem's view --------------------------------------
     [[nodiscard]] NodeView node(u16 index) const;
+    ModeChangeResult change_audio_access(
+        u16 index,
+        user::Credentials caller,
+        std::optional<u32> mode,
+        u32 uid,
+        u32 gid
+    );
     [[nodiscard]] DirectoryView directory(u16 index) const;
     // Names in stable table storage (they change only when the node goes).
     [[nodiscard]] std::string_view node_name(u16 index) const;
@@ -184,8 +196,9 @@ public:
     // ---- Files (rows 12 and 14) ------------------------------------------------
     // A path open of node `node`: allocates the file, calls the region's open
     // with no lock held and returns the file with one reference (the caller's
-    // open description's). `flags`: access mode and O_NONBLOCK.
-    Result<sched::ModuleFileHandle> open_node(u16 node, u32 flags, const ModuleCall& call);
+    // open description's). `flags`: access mode and O_NONBLOCK. `generation`:
+    // the node the caller checked, refused once the slot has another (0: any).
+    Result<sched::ModuleFileHandle> open_node(u16 node, u32 flags, const ModuleCall& call, u32 generation = 0);
     // An anonymous file holding one reference for its module.
     Result<ModuleFile*> create_anonymous(
         u16 owner,
@@ -239,9 +252,10 @@ private:
     struct NodeRecord
     {
         bool used{};
+        u32 generation{};
         u16 region{no_region};
         u32 minor{};
-        u32 mode{};
+        u32 mode{}, uid{}, gid{};
         i32 directory{-1};
         FixedString<module_name_capacity> name{};
         FixedString<16> number{};
@@ -265,6 +279,7 @@ private:
     const FileRecord* file_record(const ModuleFile* file) const;
     FileRecord* file_record(sched::ModuleFileHandle handle);
     FileRecord* allocate_file(u16 owner);
+    u32 take_generation(); // Never 0.
     usize root_entries() const;
     void remove_node_locked(usize index);
     Status finish_put(FileRecord& record, bool last);
@@ -349,6 +364,16 @@ inline ModuleFileTable::FileRecord* ModuleFileTable::file_record(sched::ModuleFi
     return record.used && record.generation == handle.generation ? &record : nullptr;
 }
 
+inline u32 ModuleFileTable::take_generation()
+{
+    const u32 taken = next_generation_++;
+    if (!next_generation_)
+    {
+        next_generation_ = 1;
+    }
+    return taken;
+}
+
 inline ModuleFileTable::FileRecord* ModuleFileTable::allocate_file(u16 owner)
 {
     const usize kernel = slots_[kernel_file_slot].files;
@@ -362,11 +387,7 @@ inline ModuleFileTable::FileRecord* ModuleFileTable::allocate_file(u16 owner)
         {
             record = {};
             record.used = true;
-            record.generation = next_generation_++;
-            if (!next_generation_)
-            {
-                next_generation_ = 1;
-            }
+            record.generation = take_generation();
             return &record;
         }
     }
@@ -406,7 +427,8 @@ inline Result<ModuleCharRegion*> ModuleFileTable::register_region(
         return Status::invalid_argument("a region holds 1 to 256 minors");
     }
     const bool window = owner == kernel_file_slot && major == window_major && first_minor == window_minor && count == 1;
-    if (!window && (major > 511 || kernel_owned_major(major)))
+    const bool audio = owner == kernel_file_slot && major == audio_major && first_minor == audio_minor && count == 1;
+    if (!window && !audio && (major > 511 || kernel_owned_major(major)))
     {
         return Status::denied("major is not available to modules");
     }
@@ -465,11 +487,7 @@ inline Result<ModuleCharRegion*> ModuleFileTable::register_region(
         {
             region = {};
             region.used = true;
-            region.generation = next_generation_++;
-            if (!next_generation_)
-            {
-                next_generation_ = 1;
-            }
+            region.generation = take_generation();
             region.owner = owner;
             region.major = major;
             region.first_minor = first_minor;
@@ -552,6 +570,11 @@ inline Status ModuleFileTable::add_node(u16 owner, ModuleCharRegion* region, u32
     {
         return Status::invalid_argument("minor is outside the region");
     }
+    const bool audio = record->major == audio_major && minor == audio_minor;
+    if (audio != (path == "audio0") || parts.directory == "audio0")
+    {
+        return Status::denied("audio0 is reserved for kernel playback");
+    }
     const auto index = static_cast<u16>(record - regions_.data());
     i32 directory = -1;
     bool new_directory = false;
@@ -628,6 +651,7 @@ inline Status ModuleFileTable::add_node(u16 owner, ModuleCharRegion* region, u32
                 ++entry.nodes;
             }
             node.used = true;
+            node.generation = take_generation();
             node.region = index;
             node.minor = minor;
             node.mode = mode & 0777U;
@@ -738,7 +762,54 @@ inline ModuleFileTable::NodeView ModuleFileTable::node(u16 index) const
         return {};
     }
     const auto& region = regions_[node.region];
-    return {true, node.region, region.major, node.minor, node.mode, node.directory, node.name};
+    return {
+        true,
+        node.region,
+        region.major,
+        node.minor,
+        node.mode,
+        node.uid,
+        node.gid,
+        node.directory,
+        node.name,
+        node.generation
+    };
+}
+
+inline ModeChangeResult ModuleFileTable::change_audio_access(
+    u16 index,
+    user::Credentials caller,
+    std::optional<u32> mode,
+    u32 uid,
+    u32 gid
+)
+{
+    const Guard guard(lock_);
+    if (index >= nodes_.size() || !nodes_[index].used)
+    {
+        return ModeChangeResult::unavailable();
+    }
+    auto& node = nodes_[index];
+    const auto& region = regions_[node.region];
+    if (region.owner != kernel_file_slot || region.major != audio_major || node.minor != audio_minor)
+    {
+        return ModeChangeResult::unavailable();
+    }
+    if (caller.euid != user::root_uid)
+    {
+        return ModeChangeResult::failure(Status::permission("only root changes audio access"));
+    }
+    if (mode)
+    {
+        node.mode = *mode & 0777U;
+    }
+    else
+    {
+        const auto decision = owner_change_policy(node.uid, node.gid, node.mode, uid, gid, caller);
+        node.uid = decision.uid;
+        node.gid = decision.gid;
+    }
+    return ModeChangeResult::applied();
 }
 
 inline ModuleFileTable::DirectoryView ModuleFileTable::directory(u16 index) const
@@ -875,7 +946,12 @@ inline std::optional<u16> ModuleFileTable::region_of_device(u32 major, u32 minor
     return std::nullopt;
 }
 
-inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(u16 node, u32 flags, const ModuleCall& call)
+inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(
+    u16 node,
+    u32 flags,
+    const ModuleCall& call,
+    u32 generation
+)
 {
     if (node >= nodes_.size())
     {
@@ -886,7 +962,7 @@ inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(u16 node, u32 
     {
         const Guard guard(lock_);
         const auto& entry = nodes_[node];
-        if (!entry.used || !regions_[entry.region].used)
+        if (!entry.used || !regions_[entry.region].used || (generation && entry.generation != generation))
         {
             ++statistics_.refused_opens;
             return Status::no_device("the module node was withdrawn");
@@ -896,6 +972,12 @@ inline Result<sched::ModuleFileHandle> ModuleFileTable::open_node(u16 node, u32 
         {
             ++statistics_.refused_opens;
             return Status::no_device("the module is unloading");
+        }
+        // Reject excess opens before even a temporary slot can displace a service.
+        if (region.owner == kernel_file_slot && slots_[kernel_file_slot].files >= ordinary_window_files && call.euid
+            && !(call.flags & module_call_window_service))
+        {
+            return Status::no_space("window service reserve");
         }
         record = allocate_file(region.owner);
         if (!record)

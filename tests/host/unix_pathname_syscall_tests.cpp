@@ -217,6 +217,86 @@ void model()
     CHECK(f.posix.activate(f.server));
     CHECK(f.posix.set_identity(1000, 1001));
     CHECK(f.posix.unlink(path));
+    auto word = [&](usize at, u32 value) { C::store(std::span<u8>{f.memory}.subspan(at, 4), value); };
+    auto load = [&](usize at) { return C::load(std::span<const u8>{f.memory}.subspan(at, 4)); };
+    auto socket = [&]()
+    {
+        auto fd = call(Call::socket, {1, C::stream, 0});
+        CHECK(fd >= 0);
+        return static_cast<u64>(fd);
+    };
+    auto automatic = socket();
+    constexpr bool mips = Profile == abi::linux_user::Profile::mips || Profile == abi::linux_user::Profile::mips64;
+    for (const auto option : {mips ? 0x1028u : 38u, mips ? 0x1029u : 39u})
+    {
+        const auto expected = option & 1u;
+        std::array<u64, 6> args{automatic, mips ? 0xffffu : 1u, option, 400, 300};
+        word(300, 8);
+        word(400, ~0u);
+        CHECK(call(Call::getsockopt, args) == 0 && load(300) == 4 && load(400) == expected);
+        if constexpr (abi::linux_user::SocketPairCodec<Profile>::numbers.legacy_socketcall)
+        {
+            for (usize index = 0; index < 5; ++index)
+            {
+                word(500 + index * 4, args[index]);
+            }
+            auto copied = C::socketcall_options(std::span<u8>{f.memory}.subspan(500, 20));
+            CHECK(copied && copied.value() == args);
+            word(400, ~0u);
+            CHECK(call(Call::getsockopt, copied.value()) == 0 && load(400) == expected);
+        }
+    }
+    CHECK(call(Call::bind, {automatic, 100, 2}) == 0);
+    word(300, 110);
+    CHECK(call(Call::getsockname, {automatic, 200, 300}) == 0 && load(300) == 8 && !f.memory[202]);
+    CHECK(f.posix.close(automatic));
+    auto l = socket(), c = socket();
+    f.memory[102] = 0;
+    f.memory[103] = 'a';
+    f.memory[104] = 0;
+    f.memory[105] = 'b';
+    CHECK(call(Call::bind, {l, 100, 6}) == 0);
+    CHECK(call(Call::bind, {c, 100, 6}) == -98);
+    CHECK(call(Call::getpeername, {l, 200, 300}) == -107);
+    CHECK(call(Call::listen, {l, 1}) == 0);
+    CHECK(call(Call::connect, {c, 100, 5}) == -111);
+    CHECK(call(Call::bind, {c, 100, 5}) == 0);
+    CHECK(call(Call::connect, {c, 100, 6}) == 0);
+    word(300, 3);
+    CHECK(call(Call::getsockname, {l, 200, 300}) == 0 && load(300) == 6 && !f.memory[202]);
+    word(300, 110);
+    CHECK(call(Call::getpeername, {c, 200, 300}) == 0 && load(300) == 6 && f.memory[205] == 'b');
+    auto child = call(Call::accept, {l, 200, 300});
+    CHECK(child >= 0 && load(300) == 5 && f.memory[203] == 'a');
+    CHECK(f.posix.close(l));
+    auto again = socket();
+    CHECK(call(Call::bind, {again, 100, 6}) == 0);
+    CHECK(f.posix.close(again));
+    for (auto option : {C::sndbuf, C::rcvbuf, C::passcred})
+    {
+        word(400, 8192);
+        CHECK(call(Call::setsockopt, {c, C::sol_socket, option, 400, 3}) == -22);
+        CHECK(call(Call::setsockopt, {c, C::sol_socket, option, 400, 4}) == 0);
+        word(300, 12);
+        CHECK(call(Call::getsockopt, {c, C::sol_socket, option, 400, 300}) == 0 && load(300) == 4);
+        CHECK(load(400) == (option == C::passcred ? 1 : 16384));
+    }
+    CHECK(call(Call::setsockopt, {c, C::sol_socket, C::so_type, 400, 4}) == -92);
+    CHECK(call(Call::getsockopt, {c, C::sol_socket, 9999, 400, 300}) == -92);
+    word(300, 0xffffffff);
+    CHECK(call(Call::getsockopt, {c, C::sol_socket, C::so_error, 400, 300}) == -22);
+    CHECK(call(Call::shutdown, {c, 3}) == -22);
+    CHECK(f.posix.write(c, payload).value() == 1);
+    CHECK(call(Call::shutdown, {c, 1}) == 0);
+    CHECK(f.posix.write(c, payload).status().code() == StatusCode::broken_pipe);
+    std::array<std::byte, 1> out{};
+    CHECK(f.posix.read(child, out).value() == 1 && out == payload);
+    CHECK(f.posix.read(child, out).value() == 0);
+    CHECK(f.posix.write(child, payload).value() == 1);
+    CHECK(call(Call::shutdown, {c, 0}) == 0);
+    CHECK(f.posix.write(child, payload).status().code() == StatusCode::broken_pipe);
+    CHECK(call(Call::shutdown, {c, 2}) == 0);
+    CHECK(f.posix.close(c) && f.posix.close(child));
     f.~Fixture();
 }
 } // namespace

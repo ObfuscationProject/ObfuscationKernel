@@ -93,7 +93,18 @@ int main()
                     // Tree metadata can contribute allocation too. Do not compare the inline
                     // sector formula before recognizing an unsupported tree-shaped snapshot.
                     w32(tree, 28, (depth + 1) * block / 512);
-                    test(tree, StatusCode::unsupported);
+                    const bool counted = type != mode_symlink && depth <= 5;
+                    test(tree, counted ? StatusCode::ok : StatusCode::unsupported, (depth + 1) * block / 512);
+                    if (counted)
+                    {
+                        for (u32 wrong :
+                             {u32{0}, (depth - 1) * block / 512, (depth + 1) * block / 512 + 1, 2049 * block / 512})
+                        {
+                            auto broken = tree;
+                            w32(broken, 28, wrong);
+                            test(broken, StatusCode::io_error);
+                        }
+                    }
                     w16(tree, 42, 0);
                     test(tree, StatusCode::io_error);
                 }
@@ -136,8 +147,8 @@ int main()
             w16(p, 56, 0);
             test(p, StatusCode::io_error);
             p = plain(block);
-            w16(p, 56, 32769);
-            test(p, StatusCode::unsupported);
+            w16(p, 56, 32769); // One unwritten block.
+            test(p, StatusCode::ok, block / 512);
             p = plain(block);
             w16(p, 58, 1);
             test(p, StatusCode::unsupported);
@@ -148,13 +159,13 @@ int main()
             w32(p, 60, 2048);
             test(p, StatusCode::io_error);
             p = plain(block);
-            w32(p, 52, 0xffffffff);
-            test(p, StatusCode::unsupported);
+            w32(p, 52, 0xffffffff); // Allocated past the end of the file.
+            test(p, StatusCode::ok, block / 512);
             w16(p, 56, 2);
             test(p, StatusCode::io_error);
             p = plain(block);
             w32(p, 4, 0);
-            test(p, StatusCode::unsupported);
+            test(p, StatusCode::ok, block / 512);
             p = plain(block);
             w16(p, 40, 0);
             test(p, StatusCode::io_error);
@@ -166,7 +177,7 @@ int main()
             test(p, StatusCode::io_error);
             p = plain(block);
             w16(p, 46, 1);
-            test(p, StatusCode::unsupported);
+            test(p, StatusCode::ok, block / 512);
             p = plain(block);
             w16(p, 46, 33);
             test(p, StatusCode::io_error);
@@ -179,6 +190,16 @@ int main()
             p = plain(block);
             w32(p, 32, 0x40000);
             test(p, StatusCode::unsupported);
+            for (u32 policy : {0x8u, 0x10u, 0x20u, 0x40u, 0x80u, 0x8000u, 0x10000u, 0x20000u, 0x20000000u})
+            {
+                w32(p, 32, 0x80000 | policy);
+                test(p, StatusCode::ok, block / 512);
+            }
+            w32(p, 32, 0x81000); // Only a directory has a hash tree.
+            test(p, StatusCode::unsupported);
+            p = plain(block, mode_directory);
+            w32(p, 32, 0x81000);
+            test(p, StatusCode::ok, block / 512);
             p = plain(block);
             w16(p, 0, 0020600);
             test(p, StatusCode::unsupported);

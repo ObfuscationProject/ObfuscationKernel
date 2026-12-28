@@ -1,11 +1,12 @@
 #pragma once
 
 // Derived from the sealed all-ten Linux/musl TCP inventory.
-#include <ok/abi/linux_user.hpp>
+#include <ok/abi/linux_unix_rights_data.hpp>
 
 namespace ok::abi::linux_user
 {
-enum class TcpCall : u8 { none, socket, bind, connect, listen, accept, accept4, shutdown, getsockname, getpeername, getsockopt, setsockopt, read, write, readv, writev, sendto, recvfrom, socketcall };
+// clang-format off
+enum class TcpCall : u8 { none, socket, bind, connect, listen, accept, accept4, shutdown, getsockname, getpeername, getsockopt, setsockopt, read, write, readv, writev, sendto, recvfrom, socketcall, sendmsg, recvmsg };
 inline constexpr std::array<u32, static_cast<usize>(Profile::count)> tcp_socket_numbers{359U, 41U, 198U, 281U, 198U, 198U, 198U, 4183U, 5040U, 326U};
 inline constexpr std::array<u32, static_cast<usize>(Profile::count)> tcp_bind_numbers{361U, 49U, 200U, 282U, 200U, 200U, 200U, 4169U, 5048U, 327U};
 inline constexpr std::array<u32, static_cast<usize>(Profile::count)> tcp_connect_numbers{362U, 42U, 203U, 283U, 203U, 203U, 203U, 4170U, 5041U, 328U};
@@ -81,7 +82,11 @@ template <Profile Selected> requires SupportedProfile<Selected>
     if (number == tcp_writev_numbers[static_cast<usize>(Selected)]) return TcpCall::writev;
     if (number == tcp_sendto_numbers[static_cast<usize>(Selected)]) return TcpCall::sendto;
     if (number == tcp_recvfrom_numbers[static_cast<usize>(Selected)]) return TcpCall::recvfrom;
+    if (number == unix_message_numbers[static_cast<usize>(Selected)].sendmsg) return TcpCall::sendmsg;
+    if (number == unix_message_numbers[static_cast<usize>(Selected)].recvmsg) return TcpCall::recvmsg;
     if (number == tcp_socketcall_numbers[static_cast<usize>(Selected)]) return TcpCall::socketcall;
     return TcpCall::none;
 }
-}
+
+// clang-format on
+} // namespace ok::abi::linux_user

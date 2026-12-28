@@ -1,9 +1,70 @@
 // Actual Linux/native dispatch and checked copies, with hosted mapping/provider.
 #include "native_clock_model.hpp"
+#include "ok/fs/procfs.hpp"
+
+namespace mock
+{
+time::RealtimeSample paired{};
+usize paired_reads{};
+} // namespace mock
+
+Result<time::RealtimeSample> ok::arch::realtime_sample()
+{
+    ++mock::paired_reads;
+    if (mock::realtime_fail)
+    {
+        return Status{mock::realtime_failure};
+    }
+    return mock::paired;
+}
 
 namespace
 {
 unsigned forms{};
+
+void proc_boot_time(Kernel& kernel)
+{
+    const auto source = kernel_proc_source(kernel);
+    mock::realtime_fail = true;
+    const auto unavailable = source.system(source.context);
+    CHECK(unavailable.boot_epoch_seconds == 0 && unavailable.uptime_ns == mock::now);
+
+    mock::realtime_fail = false;
+    for (const i64 epoch : {100, 0})
+    {
+        time::RealtimeClock clock;
+        CHECK(clock.initialize_boot(
+            {{epoch, 0}, time::EpochSource::ls7a, time::nanoseconds_per_second},
+            {199'000'000, 1},
+            {200'000'000, 1},
+            1
+        ));
+        const auto check = [&](u64 uptime, u64 expected)
+        {
+            const auto sample = clock.read({uptime, 1});
+            CHECK(sample);
+            mock::paired = sample.value();
+            // CPU 0 samples its own time after the paired boot-time read.
+            mock::now = uptime + 7'000'000;
+            mock::epoch = sample.value().value;
+            const auto reads = mock::clock_reads, wall_reads = mock::realtime_reads, pairs = mock::paired_reads;
+            const auto system = source.system(source.context);
+            CHECK(system.boot_epoch_seconds == expected && system.uptime_ns == uptime);
+            CHECK(mock::paired_reads == pairs + 1 && mock::realtime_reads == wall_reads);
+            CHECK(system.online_cpus == 1 && mock::clock_reads == reads + 1);
+            CHECK(system.times[0].system == mock::now);
+        };
+        // Uptime and realtime cross their next second at different instants.
+        for (const u64 uptime : {900'000'000, 1'050'000'000, 1'250'000'000})
+        {
+            check(uptime, epoch ? 99 : 0);
+        }
+        CHECK(clock.set({201, 750'000'000}, {1'500'000'000, 1}, 1));
+        check(1'500'000'000, 200);
+        check(1'800'000'000, 200);
+        check(2'000'000'000, 200);
+    }
+}
 
 template <lu::Profile P>
 void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<usize, 2> slots)
@@ -179,5 +240,8 @@ int main()
     profile<lu::Profile::ppc>(kernel, pid, 0, {3, 4});
     CHECK(forms == 14);
     native_boundary(kernel, pid);
-    std::puts("PASS all ten /14 Linux setter forms and native/trusted boundaries; hosted models only");
+    proc_boot_time(kernel);
+    std::puts(
+        "PASS all ten /14 Linux setter forms, native/trusted boundaries and procfs boot time; hosted models only"
+    );
 }

@@ -334,7 +334,8 @@ void orphan_oracle()
                                 group,
                                 ignored,
                                 sched::user_init_pid,
-                                [](const sched::JobMember& m) { return m; }
+                                [](const sched::JobMember& m) { return m; },
+                                [&](u64 pid) { return pid && pid <= members.size() ? &members[pid - 1] : nullptr; }
                             );
                             if (model != oracle_orphaned(a, group, ignored))
                             {
@@ -356,13 +357,21 @@ void orphan_oracle()
     );
     // 358 group/session pairs x 5^5 parent vectors without self-parenting.
     CHECK(assignments == 358U * 3125U);
-    static_assert(
+    static constexpr std::array<sched::JobMember, 2> held{{{2, 3, 2, 1, true}, {3, 1, 3, 1, true}}};
+#if defined(__SANITIZE_ADDRESS__)
+    // GCC 13 cannot compare an instrumented address in a constant expression.
+#define ORPHAN_CHECK(...) CHECK(__VA_ARGS__)
+#else
+#define ORPHAN_CHECK(...) static_assert(__VA_ARGS__)
+#endif
+    ORPHAN_CHECK(
         sched::job_group_orphaned(
-            std::array<sched::JobMember, 2>{sched::JobMember{2, 3, 2, 1, true}, sched::JobMember{3, 1, 3, 1, true}},
+            held,
             2,
             0,
             1,
-            [](const sched::JobMember& m) { return m; }
+            [](const sched::JobMember& m) { return m; },
+            [](u64 pid) { return pid == 3 ? &held[1] : nullptr; }
         )
         == false
     );

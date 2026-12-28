@@ -33,41 +33,14 @@ inline namespace runtime_detail
 {
 namespace
 {
-struct ModuleTarget
+sched::PinnedDescription module_target(Kernel& kernel, uptr fd)
 {
-    std::optional<sched::PinnedDescription> pin{};
-
-    [[nodiscard]] bool named() const
+    if (fd >= sched::max_process_fds)
     {
-        return pin && pin->get();
+        return {};
     }
-
-    const sched::OpenFileDescription* description{};
-    sched::ModuleFileHandle handle{};
-};
-
-ModuleTarget module_target(Kernel& kernel, sched::ProcessControlBlock& process, uptr fd)
-{
-    ModuleTarget target{};
-    if (static_cast<__INTPTR_TYPE__>(fd) < 0 || fd >= sched::max_process_fds)
-    {
-        return target;
-    }
-    // Peek first: only a module file takes the pin's reference.
-    const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    const auto* peek = slot && slot->used ? kernel.scheduler().open_description(slot->description) : nullptr;
-    if (!peek || !peek->module_file)
-    {
-        return target;
-    }
-    // A sibling thread may close the slot meanwhile: the pin holds it.
-    target.pin.emplace(kernel.scheduler().pin_descriptor(process.resources(), static_cast<i32>(fd), true));
-    target.description = target.pin->get();
-    if (target.description && target.description->used)
-    {
-        target.handle = target.description->module_file;
-    }
-    return target;
+    // A sibling may already have replaced the routed descriptor.
+    return kernel.posix().pin(static_cast<i32>(fd));
 }
 
 ModuleCall module_call(Kernel& kernel, sched::ProcessControlBlock& process, const sched::OpenFileDescription& open)
@@ -148,6 +121,21 @@ private:
     ModuleCallRecord saved_{};
 };
 
+// A notification can beat installation of the retry timer.
+bool arm_module_retry(
+    sched::SchedulerState& scheduler,
+    const sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    sched::WaitTicket ticket,
+    u64 key,
+    u64 now
+)
+{
+    return scheduler.arm_wait_deadline(ticket, now + module_restart_retry_ns, sched::DeadlineAction::retry)
+           || scheduler.observe_wait(process, thread, ticket, sched::ThreadWaitReason::device_read, key)
+                  == sched::WaitCompletion::ready;
+}
+
 // A module call returned -ERESTARTSYS: EINTR, or a park whose resume restarts
 // the call under SA_RESTART or makes it EINTR (the module call signal family,
 // jobctl.cpp). A Linux call with a captured origin binds its park; a pending
@@ -176,8 +164,7 @@ i64 restart_module_call(Kernel& kernel, sched::ProcessControlBlock& process, i32
         return eintr;
     }
     if (!syscall_origins.bind_module_call(origin, thread->native_frame, {ticket.value(), fd, key})
-        || !scheduler
-                .arm_wait_deadline(ticket.value(), now.value() + module_restart_retry_ns, sched::DeadlineAction::retry))
+        || !arm_module_retry(scheduler, process, *thread, ticket.value(), key, now.value()))
     {
         static_cast<void>(scheduler.complete_wait(ticket.value(), sched::WaitCompletion::cancelled));
         return eintr;
@@ -349,6 +336,10 @@ PageFault module_page_fault(sched::ProcessResources& resources, uptr address)
 
 ModuleFaultResult resolve_module_fault(sched::ProcessResources& resources, uptr address, u32 translations)
 {
+    if (!smp::check_class_wait(__func__))
+    {
+        return ModuleFaultResult::bus_error;
+    }
     switch (module_page_fault(resources, address))
     {
         case PageFault::none:
@@ -403,23 +394,18 @@ bool module_file_ioctl(
     i64& result
 )
 {
-    auto target = module_target(kernel, process, a[0]);
-    if (!target.named())
+    auto target = module_target(kernel, a[0]);
+    if (!target || !target->module_file)
     {
         return false;
     }
-    if (!target.handle)
-    {
-        result = -OK_EBADF;
-        return true;
-    }
-    auto file = fs::kernel_module_files.acquire(target.handle);
+    auto file = fs::kernel_module_files.acquire(target->module_file);
     if (!file)
     {
         result = -OK_EBADF;
         return true;
     }
-    const auto call = module_call(kernel, process, *target.description);
+    const auto call = module_call(kernel, process, *target.get());
     {
         const ModuleCallScope scope{&process, kernel.scheduler().current_thread()};
         result = file.value()->operations->ioctl(*file.value(), call, static_cast<u32>(a[1]), a[2]);
@@ -431,20 +417,20 @@ bool module_file_ioctl(
             kernel,
             process,
             static_cast<i32>(a[0]),
-            fs::module_file_wait_key(target.handle),
+            fs::module_file_wait_key(target->module_file),
             complete
         );
     }
     return true;
 }
 
-bool module_file_io(
+i64 module_file_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     const std::array<uptr, 6>& a,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     bool positioned
 )
 {
@@ -452,11 +438,11 @@ bool module_file_io(
     return module_file_vector_io(
         kernel,
         process,
-        a[0],
+        static_cast<i32>(a[0]),
         {&vector, 1},
         writing,
         complete,
-        result,
+        target,
         positioned ? std::optional<u64>{a[3]} : std::nullopt
     );
 }
@@ -464,41 +450,34 @@ bool module_file_io(
 // read, write, pread64, pwrite64, readv and writev (module-files.md). Each
 // segment is one call of the module's read or write, as Linux's
 // do_loop_readv_writev; the position starts at the pread/pwrite offset (0
-// for the stream calls) and advances by what the module transferred. Only
-// the first segment of a blocking read parks the caller; a later -EAGAIN or
-// short transfer ends the call with what was transferred.
-bool module_file_vector_io(
+// for the stream calls) and advances by what the module transferred. A
+// blocking read can park until the first byte moves, even after empty vectors.
+i64 module_file_vector_io(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
-    uptr fd,
+    i32 fd,
     std::span<const PipeVector> vectors,
     bool writing,
     bool& complete,
-    i64& result,
+    const sched::OpenFileDescription& target,
     std::optional<u64> offset
 )
 {
-    auto target = module_target(kernel, process, fd);
-    if (!target.named())
+    i64 result{};
+    if (!target.module_file || (writing ? !target.writable : !target.readable))
     {
-        return false;
+        return -OK_EBADF;
     }
-    if (!target.handle || (writing ? !target.description->writable : !target.description->readable))
-    {
-        result = -OK_EBADF;
-        return true;
-    }
-    auto file = fs::kernel_module_files.acquire(target.handle);
+    auto file = fs::kernel_module_files.acquire(target.module_file);
     if (!file)
     {
-        result = -OK_EBADF;
-        return true;
+        return -OK_EBADF;
     }
-    const auto call = module_call(kernel, process, *target.description);
+    const auto call = module_call(kernel, process, target);
     auto* const caller = kernel.scheduler().current_thread();
     const ModuleCallScope scope{&process, caller};
-    const u64 key = fs::module_file_wait_key(target.handle);
-    const bool park = !writing && !(target.description->flags & posix::o_NONBLOCK);
+    const u64 key = fs::module_file_wait_key(target.module_file);
+    const bool park = !writing && !(target.flags & posix::o_NONBLOCK);
     u64 position = offset ? *offset : 0;
     auto& operations = *file.value()->operations;
     const auto transfer = [&](const PipeVector& vector)
@@ -517,7 +496,7 @@ bool module_file_vector_io(
             continue;
         }
         i64 moved = transfer(vectors[index]);
-        if (index == 0 && park && moved == eagain)
+        if (!total && park && moved == eagain)
         {
             // Link the wait, then ask again: a wake between the module's first
             // -EAGAIN and the link is seen by the second read (spec 4.3 A3).
@@ -528,6 +507,16 @@ bool module_file_vector_io(
             }
             else if ((moved = transfer(vectors[index])) == eagain)
             {
+                // Link before testing for a close, bypassing the syscall binding.
+                const auto current = kernel.scheduler().pin_descriptor(process.resources(), fd, true);
+                if (!caller || !current || current->module_file != target.module_file)
+                {
+                    kernel.scheduler().cancel_current_wait(ticket.value());
+                    static_cast<void>(fs::kernel_module_files.put(file.value()));
+                    return -OK_EBADF;
+                }
+                caller->module_read = target.module_file;
+                caller->module_fd = fd;
                 // A Linux read binds each wait of its re-dispatched call, so a
                 // caught signal interrupts or restarts it (module-files.md).
                 if (caller && process.resources().personality == sched::UserPersonality::linux)
@@ -548,11 +537,11 @@ bool module_file_vector_io(
                 complete = false; // The re-dispatched call replaces it.
                 result = eagain;
                 static_cast<void>(fs::kernel_module_files.put(file.value()));
-                return true;
+                return result;
             }
             else
             {
-                static_cast<void>(kernel.scheduler().complete_wait(ticket.value(), sched::WaitCompletion::cancelled));
+                kernel.scheduler().cancel_current_wait(ticket.value());
             }
         }
         if (moved < 0)
@@ -581,7 +570,7 @@ bool module_file_vector_io(
         }
     }
     static_cast<void>(fs::kernel_module_files.put(file.value()));
-    return true;
+    return result;
 }
 
 // mmap of a module file (row 15): MAP_SHARED only; the module validates the
@@ -593,15 +582,10 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
     {
         return false;
     }
-    const auto target = module_target(kernel, process, a[4]);
-    if (!target.named())
+    const auto target = module_target(kernel, a[4]);
+    if (!target || !target->module_file)
     {
         return false;
-    }
-    if (!target.handle)
-    {
-        result = -OK_EBADF;
-        return true;
     }
     // Private (copy-on-write) mappings of module objects are refused.
     if (!(a[3] & posix::map_SHARED) || (a[3] & ~uptr(posix::map_SHARED | posix::map_FIXED)) || !a[1]
@@ -611,7 +595,7 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
         return true;
     }
     const uptr protection = a[2];
-    if (!target.description->readable || ((protection & posix::prot_WRITE) && !target.description->writable))
+    if (!target->readable || ((protection & posix::prot_WRITE) && !target->writable))
     {
         result = -OK_EACCES;
         return true;
@@ -634,14 +618,14 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
     {
         flags |= hw::page_execute;
     }
-    auto file = fs::kernel_module_files.acquire(target.handle);
+    auto file = fs::kernel_module_files.acquire(target->module_file);
     if (!file)
     {
         result = -OK_EBADF;
         return true;
     }
     const usize size = (a[1] + hw::page_size - 1) & ~uptr{hw::page_size - 1};
-    const auto call = module_call(kernel, process, *target.description);
+    const auto call = module_call(kernel, process, *target.get());
     const ModuleMapRequest request{a[5], size, static_cast<u32>(protection), static_cast<u32>(a[3])};
     ModuleMapping mapping{};
     result = file.value()->operations->mmap(*file.value(), call, request, mapping);
@@ -663,7 +647,7 @@ bool module_file_mmap(Kernel& kernel, sched::ProcessControlBlock& process, const
         flags,
         mapping.read_only,
         call.euid,
-        mapping.greeter
+        mapping.service_picture
     );
     if (!placed)
     {
@@ -681,10 +665,10 @@ u64 module_file_wait_key(const sched::OpenFileDescription& description)
     return description.module_file ? fs::module_file_wait_key(description.module_file) : 0;
 }
 
-bool module_file_poll_events(Kernel& kernel, u16 description_id, u16& events)
+bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, u16 description_id, u16& events)
 {
-    const auto* description = kernel.scheduler().open_description(description_id);
-    if (!description || !description->references || !description->module_file)
+    const auto* description = kernel.scheduler().referenced_description(description_id);
+    if (!description || !description->module_file)
     {
         return false;
     }
@@ -694,7 +678,19 @@ bool module_file_poll_events(Kernel& kernel, u16 description_id, u16& events)
         events = OK_POLLERR | OK_POLLHUP;
         return true;
     }
-    const u32 mask = file.value()->operations->poll(*file.value(), nullptr);
+    // A rescan can run on behalf of a different task.
+    ModuleCall identity{};
+    const auto major = file.value()->major;
+    if ((major == fs::window_major && file.value()->minor == fs::window_minor) || major == fs::audio_major)
+    {
+        if (const auto* owner = kernel.scheduler().find(pid))
+        {
+            identity.space = &owner->resources().native_space;
+            identity.pid = static_cast<u32>(pid);
+            identity.euid = owner->credentials().euid;
+        }
+    }
+    const u32 mask = file.value()->operations->poll(*file.value(), identity.pid ? &identity : nullptr);
     static_cast<void>(fs::kernel_module_files.put(file.value()));
     events = static_cast<u16>(mask & (OK_POLLIN | OK_POLLOUT | OK_POLLERR | OK_POLLHUP | module_poll_pri));
     return true;
@@ -707,6 +703,12 @@ bool module_file_poll_events(Kernel& kernel, u16 description_id, u16& events)
 ok::Status ok::user::native::zap_module_mappings(const void* object, u64 first_page, u64 pages)
 {
     auto zapped = module_mappings.zap(object, first_page, pages);
+    return zapped ? Status::success() : zapped.status();
+}
+
+ok::Status ok::user::native::zap_module_file_mappings(const ModuleFile* file)
+{
+    auto zapped = module_mappings.zap_file(file);
     return zapped ? Status::success() : zapped.status();
 }
 

@@ -26,8 +26,12 @@ void uart_write_char_at(ok::uptr base, char value, bool required)
     }
     if (required)
     {
-        while ((mmio8(lsr) & uart_lsr_tx_empty) == 0)
+        if (!ok::interrupt::console_tx_ready(
+                [&] { return (mmio8(lsr) & uart_lsr_tx_empty) != 0; },
+                ok::native_shutdown_pending
+            ))
         {
+            return;
         }
     }
     else

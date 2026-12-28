@@ -22,6 +22,12 @@ option("native_qemu_piix4_poweroff")
     set_description("Opt in to the bounded x86_64 QEMU PIIX4 PM terminal poweroff backend")
 option_end()
 
+option("native_exit_reports")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Print per-process exit accounting for guest qualification")
+option_end()
+
 option("native_cow_fork")
     set_default(true)
     set_showmenu(true)
@@ -38,6 +44,18 @@ option("kernel_gui")
     set_default(false)
     set_showmenu(true)
     set_description("Enable the normal-mode kernel GUI desktop")
+option_end()
+
+option("ram_directory_index")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Use immutable RAM directory indexes for retained lookup")
+option_end()
+
+option("small_udp_pool")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Keep only the two guaranteed datagrams per UDP socket")
 option_end()
 
 option("smp_unlocked")
@@ -231,6 +249,7 @@ function add_ok_kernel_sources(include_kernel_main)
     add_files("src/syscall/*.cpp")
     add_files("src/user/*.cpp")
     add_files("src/user/runtime/*.cpp")
+    add_files("src/audio/*.cpp")
     add_files("src/window/*.cpp")
     add_ok_arch_files()
 end
@@ -350,6 +369,9 @@ target("okernel")
     add_ok_freestanding_toolchain()
     add_ok_freestanding_arch_flags()
     add_ok_kernel_sources(false)
+    if has_config("ram_directory_index") then
+        add_defines("OK_RAM_DIRECTORY_INDEX")
+    end
     add_includedirs("include", {public = true})
     add_cxxflags(
         "-ffreestanding",
@@ -375,11 +397,17 @@ target("okernel")
     add_ok_terminal_reboot_policy()
     add_ok_terminal_poweroff_policy()
     add_ok_native_fork_policy()
+    if get_config("native_exit_reports") then
+        add_defines("OK_NATIVE_EXIT_REPORTS")
+    end
     add_ok_tsc_skew_test()
     add_ok_smp_hotplug_test()
     add_ok_debug_test_points()
     add_ok_debug_lock_checks()
     add_ok_smp_unlocked()
+    if has_config("small_udp_pool") then
+        add_defines("OK_SMALL_UDP_POOL")
+    end
     if get_config("private_futex_peer_fixture") and is_mode("debug") then
         add_defines("OK_PRIVATE_FUTEX_PEER_FIXTURE")
     end
@@ -467,11 +495,17 @@ target("okernel_image")
     add_ok_terminal_reboot_policy()
     add_ok_terminal_poweroff_policy()
     add_ok_native_fork_policy()
+    if get_config("native_exit_reports") then
+        add_defines("OK_NATIVE_EXIT_REPORTS")
+    end
     add_ok_tsc_skew_test()
     add_ok_smp_hotplug_test()
     add_ok_debug_test_points()
     add_ok_debug_lock_checks()
     add_ok_smp_unlocked()
+    if has_config("small_udp_pool") then
+        add_defines("OK_SMALL_UDP_POOL")
+    end
     if get_config("private_futex_peer_fixture") and is_mode("debug") then
         add_defines("OK_PRIVATE_FUTEX_PEER_FIXTURE")
     end

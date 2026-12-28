@@ -2,6 +2,7 @@
 
 #include "ok/core/native_shutdown.hpp"
 #include "ok/user/runtime.hpp"
+#include "ok/window/node.hpp"
 
 namespace ok
 {
@@ -524,6 +525,12 @@ Status ok_start_boot_extension()
 
 Status ok_start_userland(fs::BootArchive archive)
 {
+    return ok_start_userland(archive, window::retire_process);
+}
+
+Status ok_start_userland(fs::BootArchive archive, sched::IdentityRetirement retirement)
+{
+    kernel_instance().scheduler().set_identity_retirement(retirement);
     return user::native::start(kernel_instance(), archive);
 }
 
@@ -542,9 +549,19 @@ Status ok_poll_network()
     return kernel_instance().poll_network();
 }
 
+u64 ok_network_deadline()
+{
+    return kernel_instance().network_deadline();
+}
+
 bool ok_userland_idle()
 {
     return user::native::idle();
+}
+
+u64 ok_userland_deadline()
+{
+    return kernel_instance().scheduler().earliest_deadline();
 }
 
 Status ok_userland_status()

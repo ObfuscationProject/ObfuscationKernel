@@ -17,6 +17,8 @@ import struct
 import subprocess
 import sys
 
+from hosted_closure import include_closure
+
 
 def sha(path):
     digest = hashlib.sha256()
@@ -167,12 +169,14 @@ def main():
         run(['mke2fs', '-V'], 'mke2fs-version')
         run(['e2fsck', '-V'], 'e2fsck-version')
         snapshot = output / 'sources'
-        files = [*sorted((root / 'include').rglob('*')),
-                 root / 'src/fs/ext4_fs.cpp', root / 'src/fs/ext4_journal.cpp', root / 'src/fs/ext4_extent_tree.cpp', root / 'src/fs/ext4_htree.cpp', root / 'src/fs/ext4_page_cache.cpp', root / 'src/fs/ext4_inline.cpp', root / 'src/fs/page_cache.cpp', root / 'src/memory/memory.cpp', root / 'src/memory/slab.cpp', root / 'src/memory/physical_map.cpp', *sorted((root / 'src/fs/ext4').glob('*.hpp')),
-                 root / 'tests/host/ext4_maintained_times_tests.cpp',
-                 root / 'tests/host/ext4_realtime_model.cpp', root / 'tests/host/ext4_realtime_model.hpp',
-                 root / 'scripts/test_ext4_maintained_times.py']
-        files = [p for p in files if p.is_file()]
+        sources = ('src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp', 'src/fs/ext4_extent_tree.cpp',
+                   'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/ext4_inline.cpp',
+                   'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp',
+                   'src/memory/physical_map.cpp', 'tests/host/ext4_maintained_times_tests.cpp',
+                   'tests/host/ext4_realtime_model.cpp')
+        inputs = [*sources, 'scripts/test_ext4_maintained_times.py', 'scripts/hosted_closure.py',
+                  *(root / 'src/fs').glob('*.hpp'), *(root / 'src/fs/ext4').glob('*.hpp')]
+        files = [root / name for name in include_closure(root, inputs)]
         identities = {str(p.relative_to(root)): sha(p) for p in files}
         for path in files:
             copied = snapshot / path.relative_to(root)
@@ -180,6 +184,9 @@ def main():
             shutil.copy2(path, copied)
         report['source_sha256'] = {str(p.relative_to(snapshot)): sha(p) for p in snapshot.rglob('*') if p.is_file()}
         assert report['source_sha256'] == identities
+        missing = sorted(p.name for p in (root / 'src/fs').glob('*.hpp')
+                         if str(p.relative_to(root)) not in report['source_sha256'])
+        assert not missing, f'missing private filesystem headers: {missing}'
         assert identities == {str(p.relative_to(root)): sha(p) for p in files}, 'source changed while taking snapshot'
         project = output / 'project'
         project.mkdir()
@@ -199,11 +206,11 @@ def main():
                '    add_cxxflags(' + ', '.join(map(q, flags)) + ', {force = true})']
         if args.sanitize:
             lua.append('    add_ldflags("-fsanitize=address,undefined", {force = true})')
-        for source in ('src/fs/ext4_fs.cpp', 'src/fs/ext4_journal.cpp', 'src/fs/ext4_extent_tree.cpp', 'src/fs/ext4_htree.cpp', 'src/fs/ext4_page_cache.cpp', 'src/fs/ext4_inline.cpp', 'src/fs/page_cache.cpp', 'src/memory/memory.cpp', 'src/memory/slab.cpp', 'src/memory/physical_map.cpp', 'tests/host/ext4_maintained_times_tests.cpp', 'tests/host/ext4_realtime_model.cpp'):
+        for source in sources:
             lua.append('    add_files(' + q(str(snapshot / source)) + ')')
         (project / 'xmake.lua').write_text('\n'.join(lua) + '\n')
         run(['xmake', 'f', '-P', project, '-o', output / 'build', '-m', 'release', '--toolchain=gcc', '-y'], 'configure', project)
-        run(['xmake', '-P', project, '-v', '-y'], 'build', project)
+        run(['xmake', '-P', project, '-v', '-y', '-j1'], 'build', project)
         binary = output / 'bin/ext4-maintained-times'
         report['binary_sha256'] = sha(binary)
         for size in (1024, 2048, 4096):

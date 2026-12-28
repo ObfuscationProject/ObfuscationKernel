@@ -31,21 +31,13 @@ i64 robust_registration(Kernel& kernel, sched::ProcessId pid, bool set, const st
     const sched::ThreadControlBlock* target = requested == 0 ? caller : nullptr;
     if (requested > 0)
     {
-        for (const auto& owner : kernel.scheduler().processes())
+        auto* thread = kernel.scheduler().find_record(static_cast<u32>(requested));
+        auto* owner = thread ? kernel.scheduler().find(thread->owner) : nullptr;
+        if (owner && owner->execution() == sched::ProcessExecution::user_process
+            && owner->resources().personality == sched::UserPersonality::linux
+            && (thread->state != sched::ProcessState::exited || thread->tid == owner->pid()))
         {
-            if (owner.execution() != sched::ProcessExecution::user_process
-                || owner.resources().personality != sched::UserPersonality::linux)
-            {
-                continue;
-            }
-            for (const auto& thread : owner.thread_records())
-            {
-                if (thread.tid == static_cast<u32>(requested)
-                    && (thread.state != sched::ProcessState::exited || thread.tid == owner.pid()))
-                {
-                    target = &thread;
-                }
-            }
+            target = thread;
         }
     }
     if (!target)

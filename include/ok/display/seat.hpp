@@ -21,6 +21,7 @@
 #include <atomic>
 #include <span>
 #include <string_view>
+#include <type_traits>
 
 namespace ok::display
 {
@@ -68,6 +69,12 @@ public:
     // Each bit names a scanout still awaiting its retirement blank.
     virtual void seat_lost(u32 pending, bool blanked) = 0;
     virtual void retirement_blanked(u32 displays) = 0;
+
+    virtual bool retirement_pending() const
+    {
+        return false;
+    }
+
     virtual void input_lost(u32 device, u64 now_ns) = 0;
     // The absolute x and y ranges are empty for a device without them.
     // False leaves this batch in the raw queue.
@@ -78,8 +85,8 @@ public:
     virtual u64 blanks(u64 now_ns) = 0;
     virtual void blanked(u64 generation, bool performed) = 0;
     // False substitutes black. Report only a successful full-screen update.
-    virtual bool begin_present(u32 display) = 0;
-    virtual void presented(u32 display) = 0;
+    virtual Result<bool> begin_present(u32 display, u32 serial) = 0;
+    virtual void presented(u32 display, u32 serial) = 0;
 
 protected:
     ~InputTaker() = default;
@@ -183,6 +190,11 @@ public:
         return index < max_inputs && inputs_[index].device;
     }
 
+    [[nodiscard]] const InputDevice* input_device(u32 index) const
+    {
+        return has_input(index) ? inputs_[index].device : nullptr;
+    }
+
     [[nodiscard]] usize scanout_count() const
     {
         usize count = 0;
@@ -265,10 +277,18 @@ public:
 
     // Ends the holder's lease and starts retiring its active scanouts.
     // A blank or deactivate failure is reported after releasing the lease.
+    // Without the lease the answer tells whether an ended one's picture is gone.
     Status release(SeatPid pid)
     {
         if (!pid || holder_ != pid)
         {
+            for (const auto& slot : scanouts_)
+            {
+                if (slot.state == ScanoutState::blank)
+                {
+                    return Status::would_block("an earlier picture is still displayed");
+                }
+            }
             return Status::denied("caller does not hold the seat lease");
         }
         const auto [scanout, input] = end_lease();
@@ -323,30 +343,25 @@ public:
         static_cast<void>(end_lease());
         revocation_ = pid;
         // At most one record per process, returned on retirement or last read.
-        auto* record = revocation_for(pid);
-        if (!record)
-        {
-            record = revocation_for(0);
-        }
+        const auto index = revocation_for(pid);
         const auto count = scanout_count();
-        if (record && count)
+        if (index < revocations_.size() && count)
         {
+            if (index == revocation_count_)
+            {
+                ++revocation_count_;
+            }
+            revocations_[index] = {pid, now_ns};
             // Attachment numbers are contiguous and slots are never detached.
-            *record = {pid, now_ns, static_cast<u32>((u64{1} << count) - 1)};
+            revoked_displays_[index] = static_cast<DisplayMask>((u64{1} << count) - 1);
         }
         return pid;
     }
 
     [[nodiscard]] bool revocation_pending(SeatPid pid, u32 display) const
     {
-        for (const auto& record : revocations_)
-        {
-            if (record.pid == pid && display < max_scanouts && (record.pending & (1U << display)))
-            {
-                return true;
-            }
-        }
-        return false;
+        const auto index = revocation_for(pid);
+        return index < revocation_count_ && display < max_scanouts && (revoked_displays_[index] & (1U << display));
     }
 
     // The pid a revocation took the lease from since the last call, or 0.
@@ -441,7 +456,8 @@ public:
                 return true;
             }
         }
-        return false;
+        // A compositor view can still be mapped after every device stopped.
+        return taker_ && taker_->retirement_pending();
     }
 
     void set_input_taker(InputTaker& taker)
@@ -474,7 +490,7 @@ public:
         }
         for (usize index = 0; index < slot.pending_count; ++index)
         {
-            if (deadline_of(display, slot.pending[index].sequence) <= now_ns)
+            if (slot.pending[index].deadline_ns <= now_ns)
             {
                 return true;
             }
@@ -491,6 +507,16 @@ public:
         return inputs_[index].count && !(taker_ && taker_->takes());
     }
 
+    [[nodiscard]] bool input_from_interrupt(u32 index) const
+    {
+        if (!has_input(index))
+        {
+            return false;
+        }
+        const auto& slot = inputs_[index];
+        return slot.count && slot.origins[slot.head] == InputOrigin::interrupt;
+    }
+
     // The earliest instant a blocked display read becomes ready, or 0.
     [[nodiscard]] u64 next_display_deadline(u32 display) const
     {
@@ -502,7 +528,7 @@ public:
         const auto& slot = scanouts_[display];
         for (usize index = 0; index < slot.pending_count; ++index)
         {
-            const auto deadline = deadline_of(display, slot.pending[index].sequence);
+            const auto deadline = slot.pending[index].deadline_ns;
             if (!earliest || deadline < earliest)
             {
                 earliest = deadline;
@@ -523,9 +549,9 @@ public:
     )
     {
         Status result{};
-        if (auto* record = revocation_for(pid))
+        if (const auto index = revocation_for(pid); index < revocation_count_)
         {
-            *record = {};
+            forget_revocation(index);
         }
         if (pid && holder_ == pid)
         {
@@ -702,20 +728,34 @@ public:
     }
 
     // --- Vblank ------------------------------------------------------------
+    // Whole nanoseconds in one period. Boundaries keep the fraction too.
     [[nodiscard]] u64 period_ns(u32 display) const
     {
-        const u64 refresh = has_scanout(display) ? scanouts_[display].mode.refresh_mhz : default_refresh_mhz;
-        return 1'000'000'000'000ull / (refresh ? refresh : default_refresh_mhz);
+        return vblank_scale / refresh_mhz(display);
     }
 
     [[nodiscard]] u64 sequence_at(u32 display, u64 now_ns) const
     {
-        return now_ns / period_ns(display);
+        const u64 rate = refresh_mhz(display);
+        const u64 tail = now_ns % vblank_scale;
+        // Split the remaining 10^12 ns at a millisecond so even a u32 rate fits.
+        constexpr u64 ms = 1'000'000;
+        const u64 fraction = (tail / ms * rate + tail % ms * rate / ms) / ms;
+        return now_ns / vblank_scale * rate + fraction;
     }
 
-    [[nodiscard]] u64 deadline_of(u32 display, u64 sequence) const
+    [[nodiscard]] Result<u64> deadline_of(u32 display, u64 sequence) const
     {
-        return sequence * period_ns(display);
+        const u64 rate = refresh_mhz(display);
+        const u64 whole = sequence / rate;
+        const u64 tail = sequence % rate;
+        // Round up once, at the boundary. Both remainders are below the u32 rate.
+        const u64 fraction = tail * (vblank_scale / rate) + (tail * (vblank_scale % rate) + rate - 1) / rate;
+        if (whole > (~u64{0} - fraction) / vblank_scale)
+        {
+            return Status::overflow("vblank deadline exceeds the monotonic clock");
+        }
+        return whole * vblank_scale + fraction;
     }
 
     // --- Present -----------------------------------------------------------
@@ -723,7 +763,15 @@ public:
     // vblank sequence the flip is latched on (the next one). `page(storage,
     // index)` returns the kernel address of one 4 KiB page of the buffer.
     template <typename Page>
-    Result<PresentResult> present(SeatPid pid, u32 display, u32 handle, u32 flags, u64 now_ns, Page&& page)
+    Result<PresentResult> present(
+        SeatPid pid,
+        u32 display,
+        u32 handle,
+        u32 flags,
+        u64 now_ns,
+        Page&& page,
+        u32 scene = 0
+    )
     {
         if (!has_scanout(display))
         {
@@ -742,6 +790,12 @@ public:
         {
             return owned.status();
         }
+        const u64 sequence = sequence_at(display, now_ns) + 1;
+        const auto deadline = deadline_of(display, sequence);
+        if (!deadline)
+        {
+            return deadline.status();
+        }
         const auto& buffer = *owned.value();
         auto& slot = scanouts_[display];
         if (slot.retiring())
@@ -754,6 +808,12 @@ public:
         }
         if (slot.state == ScanoutState::idle)
         {
+            // A late reclaim could replace the new scanout.
+            if (auto status = settle_rescue_console(false); !status)
+
+            {
+                return status;
+            }
             // Push black into retained host resources before attaching them.
             if (auto status = blank(slot); !status)
             {
@@ -773,7 +833,12 @@ public:
         }
         const u32 rows = buffer.height < slot.mode.height ? buffer.height : slot.mode.height;
         const u32 row_bytes = (buffer.width < slot.mode.width ? buffer.width : slot.mode.width) * 4u;
-        const bool outdated = taker_ && !taker_->begin_present(display);
+        const auto allowed = taker_ ? taker_->begin_present(display, scene) : Result<bool>{true};
+        if (!allowed)
+        {
+            return allowed.status();
+        }
+        const bool outdated = !allowed.value();
         for (u32 row = 0; row < rows && !outdated; ++row)
         {
             usize source = usize{row} * buffer.pitch;
@@ -807,16 +872,14 @@ public:
         }
         if (taker_ && !outdated && rows == slot.mode.height && row_bytes == slot.mode.width * 4u)
         {
-            taker_->presented(display);
+            taker_->presented(display, scene);
         }
         ++slot.presents;
-        PresentResult result{.sequence = sequence_at(display, now_ns) + 1, .deadline_ns = 0};
-        result.deadline_ns = deadline_of(display, result.sequence);
         if (flags & OK_DISPLAY_PRESENT_EVENT)
         {
-            slot.pending[slot.pending_count++] = {result.sequence, handle};
+            slot.pending[slot.pending_count++] = {sequence, deadline.value(), handle};
         }
-        return result;
+        return PresentResult{sequence, deadline.value()};
     }
 
     [[nodiscard]] u64 presents(u32 display) const
@@ -836,13 +899,14 @@ public:
         {
             return Status::no_device("display has no attached device");
         }
-        if (auto* record = revocation_for(pid); record && (record->pending & (1U << display)) && !out.empty())
+        if (const auto index = revocation_for(pid);
+            index < revocation_count_ && (revoked_displays_[index] & (1U << display)) && !out.empty())
         {
-            out[0] = {sizeof(ok_display_event), OK_DISPLAY_EVENT_LEASE_REVOKED, 0, record->at, 0, 0};
-            record->pending &= ~(1U << display);
-            if (!record->pending)
+            out[0] = {sizeof(ok_display_event), OK_DISPLAY_EVENT_LEASE_REVOKED, 0, revocations_[index].at, 0, 0};
+            revoked_displays_[index] &= ~(1U << display);
+            if (!revoked_displays_[index])
             {
-                *record = {};
+                forget_revocation(index);
             }
             return usize{1};
         }
@@ -856,7 +920,7 @@ public:
         for (usize index = 0; index < slot.pending_count; ++index)
         {
             const auto flip = slot.pending[index];
-            const auto deadline = deadline_of(display, flip.sequence);
+            const auto deadline = flip.deadline_ns;
             if (deadline <= now_ns && slot.event_count < slot.events.size())
             {
                 push_event(
@@ -999,7 +1063,8 @@ public:
 
     // The lease holder switches the display to one of its modes. Buffers keep
     // their size (present clips to the mode); the holder reads
-    // OK_DISPLAY_EVENT_MODE_CHANGED with the new mode index.
+    // OK_DISPLAY_EVENT_MODE_CHANGED with the new mode index and no VBLANK of
+    // an earlier present.
     Status set_mode(SeatPid pid, u32 display, u64 mode, u64 now_ns)
     {
         if (!has_scanout(display))
@@ -1038,19 +1103,18 @@ public:
         {
             slot.mode.refresh_mhz = default_refresh_mhz;
         }
+        // It ends every flip before it, told or not, so the queue has room for it.
         slot.pending_count = 0;
-        if (slot.event_count < slot.events.size())
-        {
-            push_event(
-                slot,
-                {sizeof(ok_display_event),
-                 OK_DISPLAY_EVENT_MODE_CHANGED,
-                 sequence_at(display, now_ns),
-                 now_ns,
-                 static_cast<u32>(mode),
-                 0}
-            );
-        }
+        slot.event_head = slot.event_count = 0;
+        push_event(
+            slot,
+            {sizeof(ok_display_event),
+             OK_DISPLAY_EVENT_MODE_CHANGED,
+             sequence_at(display, now_ns),
+             now_ns,
+             static_cast<u32>(mode),
+             0}
+        );
         return Status::success();
     }
 
@@ -1060,9 +1124,17 @@ public:
     }
 
 private:
+    static constexpr u64 vblank_scale = 1'000'000'000'000;
+
+    [[nodiscard]] u32 refresh_mhz(u32 display) const
+    {
+        return has_scanout(display) ? scanouts_[display].mode.refresh_mhz : default_refresh_mhz;
+    }
+
     struct Flip
     {
         u64 sequence{0};
+        u64 deadline_ns{0};
         u32 handle{0};
     };
 
@@ -1070,19 +1142,29 @@ private:
     {
         SeatPid pid{};
         u64 at{};
-        u32 pending{};
     };
 
-    Revocation* revocation_for(SeatPid pid)
+    // Separate masks avoid alignment padding in every process slot.
+    using DisplayMask = std::conditional_t<(max_scanouts <= 8), u8, u32>;
+
+    [[nodiscard]] usize revocation_for(SeatPid pid) const
     {
-        for (auto& record : revocations_)
+        for (usize index = 0; index < revocation_count_; ++index)
         {
-            if (record.pid == pid)
+            if (revocations_[index].pid == pid)
             {
-                return &record;
+                return index;
             }
         }
-        return nullptr;
+        return revocation_count_;
+    }
+
+    // Keep poll proportional to the number of readers still owed an event.
+    void forget_revocation(usize index)
+    {
+        --revocation_count_;
+        revocations_[index] = revocations_[revocation_count_];
+        revoked_displays_[index] = revoked_displays_[revocation_count_];
     }
 
     enum class ScanoutState : u8
@@ -1118,6 +1200,7 @@ private:
         InputDevice* device{nullptr};
         FixedString<OK_INPUT_DEVICE_NAME_CAPACITY> name{};
         std::array<ok_input_event, input_queue_capacity> queue{};
+        std::array<InputOrigin, input_queue_capacity> origins{};
         usize head{0};
         usize count{0};
         u32 dropped{0};
@@ -1169,7 +1252,7 @@ private:
             return false;
         }
         bool chord = false;
-        std::array<InputRecord, input_drain_batch> records{};
+        std::array<InputSample, input_drain_batch> records{};
         for (usize round = 0; round < rounds; ++round)
         {
             const auto polled = slot.device->poll(records);
@@ -1197,7 +1280,7 @@ private:
             const auto count = polled < records.size() ? polled : records.size();
             for (usize index = 0; index < count; ++index)
             {
-                const auto& record = records[index];
+                const auto& record = records[index].record;
                 if (record.type == OK_INPUT_TYPE_KEY)
                 {
                     const u8 bit = record.code == chord_left_ctrl || record.code == chord_right_ctrl ? 1
@@ -1218,11 +1301,13 @@ private:
                     --slot.count;
                     ++slot.dropped;
                 }
-                auto& event = slot.queue[(slot.head + slot.count) % slot.queue.size()];
+                const auto tail = (slot.head + slot.count) % slot.queue.size();
+                slot.origins[tail] = records[index].origin;
+                auto& event = slot.queue[tail];
                 event.timestamp_ns = now_ns;
-                event.type = records[index].type;
-                event.code = records[index].code;
-                event.value = records[index].value;
+                event.type = record.type;
+                event.code = record.code;
+                event.value = record.value;
                 ++slot.count;
             }
             if (count < records.size())
@@ -1284,9 +1369,9 @@ private:
                 delivered = true;
                 continue;
             }
-            // Stop only at the ring boundary or when another device wins.
+            // Bound one window-lock hold without changing the next winning head.
             usize count = 1;
-            while (count < slot.count && slot.head + count < slot.queue.size()
+            while (count < input_drain_batch && count < slot.count && slot.head + count < slot.queue.size()
                    && Head{slot.queue[slot.head + count].timestamp_ns, index} < next)
             {
                 ++count;
@@ -1402,6 +1487,8 @@ private:
     bool reclaim_{false};
     SeatPid revocation_{0};
     std::array<Revocation, sched::max_processes> revocations_{};
+    std::array<DisplayMask, sched::max_processes> revoked_displays_{};
+    usize revocation_count_{};
 };
 
 // The kernel's seat0 (src/driver/display_seat.cpp).
@@ -1416,7 +1503,8 @@ Result<u32> attach_module_scanout(std::string_view device);
 Result<u32> attach_module_input(std::string_view device);
 
 // After a lease ended: let the kernel rescue console show its own image again
-// on the displays the lease holder used (ok_platform_display_reclaim).
+// on the displays the lease holder used (ok_platform_display_reclaim). What
+// did not finish stays recorded for settle_rescue_console (device.hpp).
 void reclaim_rescue_console();
 
 } // namespace ok::display

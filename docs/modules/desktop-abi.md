@@ -28,6 +28,12 @@ a profile without a call (no `epoll_wait`, `epoll_create` or `eventfd` on the
 generic-syscall profiles) has it unavailable. The native personality gains no
 syscall number and the public UAPI is unchanged.
 
+Linux `msync` is handled separately in `ok/user/linux_bootstrap.hpp`.
+On [cached durable ext4](memory.md#ordinary-shared-files) both timing
+modes wait for the filesystem sync barrier. The hosted checks cover
+syscall validation in `scripts/test_linux_desktop.py` and provider
+write-back in `scripts/test_mapped_files.py`.
+
 ## Objects and locking
 
 An epoll instance or eventfd counter is an open description whose `desktop`
@@ -55,8 +61,13 @@ and accounts expirations when it is read, polled or set (Linux counts them
 in its hrtimer). It has no interrupt of its own: a parked read arms its
 wait's deadline at the next expiration (`DeadlineAction::retry`), and a poll
 or epoll wait that watches a timerfd arms that deadline too, beside the
-timer's channel, which `timerfd_settime` wakes. A CLOCK_REALTIME timer runs
-on the monotonic clock and takes relative times only.
+timer's channel, which `timerfd_settime` wakes. The final readiness check
+collects the earliest expiration after linking all channels, including
+nested epoll targets. A setting whose wake preceded the link is visible then.
+Readability, the expiration stamp and the next deadline come from one
+locked observation, so a one-shot expiry either reports or leaves a retry.
+A CLOCK_REALTIME timer runs on the monotonic clock and takes relative
+times only.
 
 A signalfd stores its mask; reads and readiness consult the reading or
 polling thread's pending signals under the signal gate. No wake channel
@@ -65,10 +76,11 @@ signalfd re-check every 10 ms (as poll's other channel-less sources do).
 
 ## Edge-triggered and nested epoll
 
-`wake_waiters` bumps a counter per channel (256 hashed buckets) before it
-takes the channel's waiters. An `EPOLLET` registration stores, at each
-report, the sum of its target's channel counters sampled before the check;
-it reports again only when it is ready and the sum moved, that is when a
+`wake_waiters` stores the next serial of one counter in the channel's hashed
+bucket (256) before it takes the channel's waiters. An `EPOLLET` registration
+stores, at each report, the latest serial of its target's channels sampled
+before the check; it reports again only when it is ready and a later serial
+appeared, that is when a
 producer committed new data or room since (Linux queues an edge-triggered
 item from the target's wakeup callback). A collision or a wake without new
 data reports early, which edge-triggered readers tolerate by reading to
@@ -80,18 +92,61 @@ An epoll descriptor polled, or watched by another instance, evaluates its
 own registrations one level deeper (Linux `ep_eventpoll_poll`) and is
 readable while one would report; its waits link the channels of everything
 it watches. `EPOLL_CTL_ADD` of an epoll target that is, or watches, the
-instance itself, or that would nest more than four deep, is `ELOOP`.
+instance itself is `ELOOP`, and so is one that would make a chain of more than
+four links between instances. The check adds the longest chain above the
+instance to the longest one below the target, so the order in which a chain is
+built does not matter. `poll` of the topmost instance reaches the last one, as
+its `epoll_wait` does.
+
+Registrations live on demand-allocated pages with separate registration
+order, lookup by description and fd, and reverse links for final close.
+An add uses a free resident slot before requesting another page. If a new
+page is needed and unavailable, it returns `ENOMEM` without changing the set.
+The snapshot takes a reference on the instance and each enabled target
+under the table lock. It stores eight entries inline and grows in pages.
+A wait takes over the target references and releases them on refresh or
+cancellation. The inspection cursor follows insertion order even if a
+slot is deleted and reused between batches.
+
+Each instance has a readiness generation. A registration edit
+or a timer expiration advances it and each enabled ancestor once under
+`ofd_table`, including expirations accounted by a read or gettime. A nested
+edge pairs the latest wake of the channels with that generation after
+evaluating the children. All channels take their wake serials from one
+counter, so a channel that leaves the set neither makes an edge nor hides a
+later one.
+An entry that a report consumed (`EPOLLET`, `EPOLLONESHOT`) or that a close
+removed is counted apart: it makes a sleeping owner's snapshot stale but is
+no edge for the sets around the instance. The poll audit takes a nested
+edge that moved only the generation for an expiry, not for a lost wake.
 
 ## epoll_wait
 
-`epoll_wait` reads the instance's enabled registrations and runs the common
-readiness wait (`begin_poll`) with an `EpollOutput`: the wait retains each
-registered open description by ID (not through the caller's table), reports
-ready registrations as `epoll_event` records in registration order, at most
+`epoll_wait` pins its instance and takes references to its enabled targets
+under the description lock. Nested readiness and channel scans hold their
+own snapshots through evaluation. Every poll links the instance change channel,
+even for an empty set, and links nested instances too. A successful ADD,
+MOD or DEL wakes that channel after dropping the lock. The owner refreshes
+the snapshot when either count changes and rebuilds the links if it sleeps
+again. A change during linking forces another pass even for a quiet target.
+
+Channel collection deduplicates the whole nested set. Small scans stay on
+the stack. Wider scans borrow charged native object pages and release them
+after linking or sampling an edge. If a scan or link cannot grow, the call
+returns ENOMEM and releases its pins and links. This also applies to
+immediate waits and to edge checks inside another instance.
+
+The common readiness wait (`begin_poll`) reports ready registrations
+as `epoll_event` records in registration order, at most
 `maxevents`, and returns how many it wrote. Events are poll's bits plus
 `EPOLLRDHUP` on a hangup; `EPOLLONESHOT` disables a registration once
 reported until `EPOLL_CTL_MOD`. The timeout is milliseconds (negative:
 forever).
+
+A caught, unmasked signal interrupts a pending Linux `epoll_wait` or
+`epoll_pwait` with `EINTR`, even with `SA_RESTART`. No event records are
+written on interruption. The wait checks readiness and timeout first and
+uses the temporary mask of `epoll_pwait` where supported.
 
 ## Not implemented
 
@@ -113,11 +168,13 @@ forever).
   `ssi_utime`, `ssi_stime`, `ssi_addr` and fault fields stay zero.
 - `MREMAP_FIXED` and `MREMAP_DONTUNMAP`; growth must keep one kind of mapping
   (anonymous private, anonymous shared, or consecutive pages of one shared
-  file) and stay within the file's pages.
+  file) and stay within the file's pages. Named files under /dev/shm and
+  [ordinary shared files](memory.md#ordinary-shared-files) cannot grow
+  with `mremap`.
 - A memfd shrink that would drop a page some mapping or pin still holds is
-  refused with `EBUSY` (Linux would allow it and deliver SIGBUS later; there is
-  no file-fault path).
-- Flagged `sendto`/`recvfrom` move at most a pipe's capacity per call;
+  refused with `EBUSY`. Named files in /dev/shm support invalidation and
+  [SIGBUS on access past EOF](memory.md#linux-file-mappings).
+- Flagged `sendto`/`recvfrom` move at most 4096 bytes per call;
   `MSG_WAITALL` returns once some data is there rather than all of it.
 - The legacy `socketcall` forms of `sendto`/`recvfrom` on AF_UNIX sockets.
 
@@ -166,3 +223,49 @@ and `ok/abi/linux_desktop.hpp` their numbers, and `sched::max_memory_areas`
 grows to 128 (`ProcessResources`' layout changes; shared-loader-support's
 89 had raised it from 16 to 64). No new bump:
 both branches merge as 90. UAPI stays 0.17.0.
+
+The idle-deadline worktree moves registration snapshots out of
+`EpollOutput`. It now describes only the instance and output layout.
+The scheduler owns the readiness generation and the retained snapshot
+operation. These header changes join the worktree's merge-time ABI bump.
+
+## Advisory file locks
+
+The description table lock protects the live flock count. Last close skips
+the cleanup scan when there are no locks and the description has no epoll
+watches.
+
+A flock conversion drops the old lock before competing for the new one.
+A failed nonblocking upgrade therefore releases its shared lock. Duplicates
+and forked descriptors share the same flock owner.
+
+Linux fcntl record locks use process ownership and a separate table of
+128 byte ranges and 128 wait registrations. F_GETLK returns the first
+conflict with its PID or F_UNLCK. A zero length covers the rest of the file.
+A negative length covers the preceding bytes. F_SETLK reports EAGAIN on
+conflict. F_SETLKW checks the graph of pending requests against all
+conflicting owners for EDEADLK before parking. Exhaustion returns ENOLCK.
+Splits and replacements commit together under `ofd_table`. Closing any
+descriptor for that file releases the process's record locks, including on
+dup replacement, exec close and exit. Fork does not copy record locks.
+
+Both blocking calls retain the original open description in one per-thread
+continuation. A wake retries the saved operation. F_SETLKW uses the original
+absolute range even if the guest changes its request, file position or size.
+The descriptor must still name the pinned description at grant or the call
+returns EBADF. Flock stays with the pinned description across replacement.
+A UNIX socket keeps its lock identity across connect. Interruption, exec
+and exit drop the continuation. A caught signal uses the descriptor restart
+binding for EINTR or a new syscall under SA_RESTART.
+
+The last 32 ranges, 32 record waits and 16 flock slots are reserved for
+system accounts (effective UID below 1000) and the kernel. Each ordinary
+effective UID can hold up to 32 entries in each table across processes.
+Only growth requires space. A split that would exceed a limit fails with
+ENOLCK and preserves the original range.
+
+On MIPS O32, legacy fcntl locks copy all 36 bytes, preserving the system ID
+and padding on F_GETLK. The wide commands have their own layout.
+
+The guest must exercise handler delivery and retry. See
+[UNIX streams](../abi/linux-unix-pathname.md) for socket options and shutdown.

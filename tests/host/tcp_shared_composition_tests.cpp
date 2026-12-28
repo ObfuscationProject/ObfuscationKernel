@@ -3,6 +3,7 @@
 #include <ok/user/native_shared_files.hpp>
 #include "tcp_immediate_operation.hpp"
 #include "tcp_original_ofd.hpp"
+#include "tcp_test_storage.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -71,6 +72,7 @@ struct Fixture
     native::SharedMemoryFiles store;
     std::unique_ptr<sched::Scheduler> scheduler{std::make_unique<sched::Scheduler>()};
     NativeTcpStreamService tcp{tcp::TableIdentity{identity++}};
+    HostedTcpStorage storage{tcp};
     TcpStreamOperations operations{*scheduler, tcp};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(4096, 32768)};
     u64 pid{};
@@ -88,7 +90,8 @@ struct Fixture
             memory::RegionType::usable
         };
         CHECK(frames.initialize({&region, 1}, 4096, frames_metadata.bytes));
-        CHECK(pages.activate(frames, native::NativePagePool::Source::linker_reserved, 2));
+        // The file table, retirement ledger and page index each need a page.
+        CHECK(pages.activate(frames, native::NativePagePool::Source::linker_reserved, 3));
         CHECK(store.bind(pages));
         CHECK(scheduler->set_shared_memory_files(store));
         CHECK(scheduler->set_native_tcp_service(tcp));
@@ -247,8 +250,11 @@ void authority_controls(bool old)
         f.unchanged();
     }
     {
+        const auto before = f.process().fd_table().occupied();
         auto reservation = f.scheduler->prepare_descriptor(f.pid);
         CHECK(reservation);
+        const auto fd = reservation.value().descriptor();
+        CHECK(f.process().fd_table().occupied().from(fd).before(fd + 1) == sched::SlotIndices{u64{1} << fd});
         const auto token = f.process().fd_table().entry(reservation.value().descriptor())->reservation;
         const u16 id = [&]
         {
@@ -268,6 +274,7 @@ void authority_controls(bool old)
         CHECK(reservation.value().validate().ok() == old);
         description->native_shared_file = {};
         CHECK(reservation.value().cancel());
+        CHECK(f.process().fd_table().occupied() == before);
         f.unchanged();
     }
     {
@@ -332,6 +339,7 @@ void shared_rights_and_accept()
         shared->used && shared->description == f.file_id && shared->close_on_exec && shared->installation == unix_token
     );
     CHECK(listener->used && listener->description == f.listener_id && listener->close_on_exec);
+    CHECK(f.process().fd_table().occupied().from(tcp_fd).before(tcp_fd + 1) == sched::SlotIndices{u64{1} << tcp_fd});
     CHECK(connection->used && connection->installation == tcp_token && connection->close_on_exec);
     CHECK(
         !f.scheduler->open_description(connection->description)->native_shared_file

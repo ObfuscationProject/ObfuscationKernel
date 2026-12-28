@@ -8,6 +8,7 @@
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #define OK_PIPE_WRITE_SIGNAL_MODEL 1
 #include "../../src/user/native_lifecycle.hpp"
+#include "hosted_extension.hpp"
 #include "native_clock_model.hpp"
 
 #include <source_location>
@@ -30,7 +31,7 @@ constexpr uptr site = hw::user_begin + 1024, handler = hw::user_begin + 2048, ou
 using Actions = native::PrivateChildExit::Actions;
 constexpr auto sigchld = Actions::child_signal;
 
-struct ExitObserver final : KernelExtension
+struct ExitObserver final : HostedExtension
 {
     usize calls{};
     sched::ProcessId last{};

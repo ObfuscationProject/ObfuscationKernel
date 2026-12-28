@@ -66,7 +66,8 @@ void grouped(Kernel& kernel, u64 parent, u64 child, u64 group)
 
 void selector_model()
 {
-    static sched::Scheduler scheduler;
+    static Kernel model;
+    auto& scheduler = model.scheduler();
     const auto context = arch::configured_arch_operations().make_user_context({site, hw::user_begin + 8192});
     std::array<u64, sched::max_processes> pids{};
     auto first = scheduler.create_user_process("group-snapshot-model", context);
@@ -79,6 +80,9 @@ void selector_model()
         CHECK(child);
         pids[index] = child.value();
     }
+    // Signal zero has no kernel translation. Every matched member is counted.
+    const auto group = native::send_kernel_group_signal(model, pids[0], 0);
+    expect(group.matched == pids.size() && group.ignored == pids.size());
     const auto sender = user::process_signal_sender(*scheduler.find(pids[0]));
     usize count = 0;
     const auto no_delivery = [&](user::ProcessSignalSender origin, u64 target, i32 signal) -> i64
@@ -125,7 +129,7 @@ void selector_model()
         == 0
     );
     expect(count == sched::max_processes);
-    // The callback really compacts canonical storage, including the sender.
+    // The callback reaps every process, including the sender.
     count = 0;
     expect(
         user::send_process_group_signal<64>(
@@ -364,7 +368,7 @@ int main()
     // Original init is deliberately retained for recovery and cannot be reaped.
     expect(kernel.scheduler().find(init)->state() != sched::ProcessState::zombie);
     std::printf(
-        "NATIVE_GROUP_SIGNAL_RUNTIME_PASS checks=%zu profiles=10 snapshot_capacity=64 native_linux=1 guest=0\n",
+        "NATIVE_GROUP_SIGNAL_RUNTIME_PASS checks=%zu profiles=10 snapshot_capacity=1024 native_linux=1 guest=0\n",
         checks
     );
 }

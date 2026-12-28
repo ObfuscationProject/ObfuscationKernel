@@ -2,21 +2,22 @@
 // writer, mount-time journal recovery, block-group accounting with
 // metadata_csum and uninitialised groups, and the orphan list.
 //
-// Transaction protocol (one per operation; see EXT4_DURABLE_WRITER.md):
-//   1. data blocks are written to their homes as the operation runs;
-//   2. the journal superblock (s_start = this transaction), descriptor and
-//      payload blocks are written, and needs_recovery is set on the home
-//      superblock the first time; FLUSH;
-//   3. the commit block is written; FLUSH;
-//   4. every staged block is written to its home; FLUSH.
+// Ordered batches (see EXT4_DURABLE_WRITER.md):
+//   1. fresh data reaches home before the log exposes its allocation;
+//   2. the journal superblock, recovery marker and log are flushed before commit;
+//   3. the commit block and its barrier precede home metadata and overwrites;
+//   4. the home barrier retires the batch.
 // Only the newest committed transaction is ever replayable, so freed blocks
 // need no revoke records; a block freed by the running transaction is not
 // reallocated until it commits.
 
 #include "ext4/checksum.hpp"
+#include "ext4/credits.hpp"
 #include "ext4/latch.hpp"
+#include "ext4/metadata_cache.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/fs/ext4/layout.hpp"
+#include "split_sync.hpp"
 
 namespace ok::fs
 {
@@ -45,6 +46,17 @@ Status corrupt_journal(std::string_view message)
     return Status::io_error(message);
 }
 
+void patch_recovery(std::byte* s, bool on)
+{
+    u32 incompat = le32(s + 96);
+    incompat = on ? (incompat | incompat_recover) : (incompat & ~incompat_recover);
+    put_le32(s + 96, incompat);
+    if (le32(s + 100) & ro_metadata_csum)
+    {
+        put_le32(s + superblock_checksum_offset, superblock_checksum(s));
+    }
+}
+
 struct Tag
 {
     u32 target{};
@@ -69,7 +81,6 @@ bool sequence_after_or_equal(u32 a, u32 b)
 
 Status Ext4FileSystem::admit_durable(const std::byte* s, bool writable)
 {
-    static_cast<void>(writable);
     const u32 compat = le32(s + 92), incompat = le32(s + 96), ro = le32(s + 100);
     constexpr u32 compat_allowed =
         compat_journal | compat_ext_attr | compat_resize_inode | compat_dir_index | compat_orphan_file;
@@ -197,6 +208,11 @@ Status Ext4FileSystem::admit_durable(const std::byte* s, bool writable)
             want = minimum;
         }
         extra_isize_ = want;
+    }
+    // Replay can retire the log before orphan cleanup reaches disk.
+    if (!writable && !(incompat & incompat_recover) && (le32(s + 232) || (ro & ro_orphan_present)))
+    {
+        return Status::denied("ext4 orphan cleanup needs a writable mount");
     }
     profile_ = Ext4WriterProfile::durable;
     return Status::success();
@@ -376,7 +392,8 @@ Status Ext4FileSystem::load_journal()
     // writer does so with its first transaction, when the log is empty.
     journal_.upgrade = metadata_csum_ && !journal_.csum_v3;
     journal_.recover_on_disk = true;
-    return Status::success();
+    // A last release must always be able to finish a published unlink.
+    return writable_ ? journal_reserve(credits::truncate) : Status::success();
 }
 
 // Replays every committed transaction from s_start in three passes: find the
@@ -461,6 +478,7 @@ Status Ext4FileSystem::recover_journal()
         Block block{}, payload{};
         while (scanned < ring)
         {
+            smp::rcu_checkpoint();
             if (auto status = journal_read(position, block); !status)
             {
                 return status;
@@ -481,6 +499,7 @@ Status Ext4FileSystem::recover_journal()
                 }
                 u32 count = 0;
                 u32 at = next(position);
+                bool read_failed = false;
                 const auto status = parse_tags(
                     block,
                     [&](const Tag& tag) -> Status
@@ -493,6 +512,7 @@ Status Ext4FileSystem::recover_journal()
                         {
                             if (auto read = journal_read(at, payload); !read)
                             {
+                                read_failed = true;
                                 return read;
                             }
                             if (jbd2_tag_checksum(journal_.seed, current, payload.data(), block_size_) != tag.checksum)
@@ -507,7 +527,7 @@ Status Ext4FileSystem::recover_journal()
                 );
                 if (!status)
                 {
-                    if (status.code() != StatusCode::io_error)
+                    if (read_failed || status.code() != StatusCode::io_error)
                     {
                         return status;
                     }
@@ -556,6 +576,7 @@ Status Ext4FileSystem::recover_journal()
         Block block{};
         for (u32 index = 0; index < committed;)
         {
+            smp::rcu_checkpoint();
             if (auto status = journal_read(position, block); !status)
             {
                 return status;
@@ -673,6 +694,16 @@ Status Ext4FileSystem::recover_journal()
                         {
                             put_be32(payload.data(), jbd2_magic);
                         }
+                        if (tag.target == 1024 / block_size_)
+                        {
+                            // A logged superblock must not retire replay mid-pass.
+                            auto* s = payload.data() + 1024 % block_size_;
+                            if (metadata_csum_ && superblock_checksum(s) != le32(s + superblock_checksum_offset))
+                            {
+                                return corrupt_journal("ext4 replay superblock checksum mismatch");
+                            }
+                            patch_recovery(s, true);
+                        }
                         ++report_.replayed_blocks;
                         return io_status(device_->write_blocks(
                             static_cast<u64>(tag.target) * (block_size_ / 512),
@@ -693,6 +724,12 @@ Status Ext4FileSystem::recover_journal()
         }
     }
     report_.replayed_transactions += committed;
+    // Finish every recovery read before retiring the log.
+    std::array<std::byte, 1024> recovered{};
+    if (auto status = io_status(device_->read_blocks(2, recovered)); !status)
+    {
+        return status;
+    }
     // Empty the log, then clear needs_recovery on the recovered superblock.
     put_be32(super.data() + 28, 0);
     put_be32(super.data() + 24, sequence + committed);
@@ -709,7 +746,12 @@ Status Ext4FileSystem::recover_journal()
         return status;
     }
     journal_.empty_on_disk = true;
-    return set_recovery_flag(false);
+    patch_recovery(recovered.data(), false);
+    if (auto status = io_status(device_->write_blocks(2, recovered)); !status)
+    {
+        return status;
+    }
+    return io_status(device_->flush());
 }
 
 usize Ext4FileSystem::transaction_slot(u32 block) const
@@ -726,31 +768,25 @@ usize Ext4FileSystem::transaction_slot(u32 block) const
 
 // Sets or clears needs_recovery on the home superblock (and on a staged copy,
 // so a checkpoint cannot undo it), then flushes.
-Status Ext4FileSystem::set_recovery_flag(bool on)
+Status Ext4FileSystem::set_recovery_flag(bool on, bool defer_flush)
 {
     std::array<std::byte, 1024> super{};
     if (auto status = io_status(device_->read_blocks(2, super)); !status)
     {
         return status;
     }
-    const auto patch = [&](std::byte* s)
-    {
-        u32 incompat = le32(s + 96);
-        incompat = on ? (incompat | incompat_recover) : (incompat & ~incompat_recover);
-        put_le32(s + 96, incompat);
-        if (le32(s + 100) & ro_metadata_csum)
-        {
-            put_le32(s + superblock_checksum_offset, superblock_checksum(s));
-        }
-    };
-    patch(super.data());
+    patch_recovery(super.data(), on);
     if (auto status = io_status(device_->write_blocks(2, super)); !status)
     {
         return status;
     }
     if (const auto slot = transaction_slot(1024 / block_size_); slot < transaction_count_)
     {
-        patch(transaction_data_[slot].data() + 1024 % block_size_);
+        patch_recovery(transaction_data_[slot].data() + 1024 % block_size_, on);
+    }
+    if (defer_flush)
+    {
+        return {};
     }
     if (auto status = io_status(device_->flush()); !status)
     {
@@ -762,6 +798,8 @@ Status Ext4FileSystem::set_recovery_flag(bool on)
 
 void Ext4FileSystem::journal_abort()
 {
+    static_cast<void>(nodes_[0].cache_.clear());
+    blocks_counted_ = false;
     transaction_count_ = 0;
     undo_count_ = undo_base_ = 0;
     undo_overflow_ = false;
@@ -772,6 +810,7 @@ void Ext4FileSystem::journal_abort()
 
 void Ext4FileSystem::undo_begin()
 {
+    undo_allocated_ = 0;
     undo_count_ = 0;
     undo_base_ = transaction_count_;
     undo_overflow_ = false;
@@ -792,6 +831,7 @@ void Ext4FileSystem::undo_checkpoint()
         return;
     }
     undo_mutated_ = true;
+    undo_allocated_ = 0;
     undo_count_ = 0;
     undo_base_ = transaction_count_;
     undo_overflow_ = false;
@@ -854,6 +894,11 @@ void Ext4FileSystem::undo_abort()
     }
     if (undo_count_ || transaction_count_ > undo_base_)
     {
+        // A partial page may have taken the last block before failing.
+        if (blocks_counted_)
+        {
+            blocks_left_ += undo_allocated_;
+        }
         ++report_.aborted_operations;
     }
     transaction_count_ = undo_base_;
@@ -862,6 +907,7 @@ void Ext4FileSystem::undo_abort()
 
 Status Ext4FileSystem::transaction_forget(u32 block)
 {
+    MetadataCache::forget(nodes_[0].cache_, block);
     const auto slot = transaction_slot(block);
     if (slot >= transaction_count_)
     {
@@ -901,7 +947,7 @@ bool Ext4FileSystem::batch_due() const
 }
 
 // Ends a successful operation inside the running batch.
-Status Ext4FileSystem::batch_finish()
+Status Ext4FileSystem::batch_finish(SyncTicket* ticket)
 {
     // An operation that only read a file or directory staged its access time.
     // That is no operation of the batch: it joins the running transaction and
@@ -926,7 +972,7 @@ Status Ext4FileSystem::batch_finish()
     }
     if ((transaction_count_ || (write_back() && report_.dirty_pages)) && batch_due())
     {
-        return data_flush();
+        return data_flush(ticket);
     }
     return Status::success();
 }
@@ -943,28 +989,56 @@ Status Ext4FileSystem::reserve_blocks(u32 count)
         return status;
     }
     const u32 free = le32(super.data() + 1024 % block_size_ + 12);
-    if (free >= batch_freed_ + count)
+    if (free >= batch_freed_ && free - batch_freed_ >= count)
     {
         return Status::success();
     }
     return data_flush();
 }
 
-Status Ext4FileSystem::journal_reserve(usize blocks)
+Status Ext4FileSystem::journal_reserve(usize blocks, u32 allocations)
 {
-    if (transaction_count_ + blocks <= transaction_capacity)
+    if (!durable())
     {
-        return Status::success();
+        return {};
+    }
+    // Leave room for the previous log until the new commit is durable.
+    const auto fits = [&](usize count)
+    {
+        const bool v3 = journal_.csum_v3 || journal_.upgrade;
+        const usize tag = v3 ? 16 : (journal_.wide ? 12 : 8);
+        const usize per = (block_size_ - 12 - (v3 ? 4 : 0) - 16) / tag;
+        return count <= transaction_capacity
+               && 2 * (count + (count + per - 1) / per + 1) <= journal_.last - journal_.first;
+    };
+    if (!fits(blocks))
+    {
+        return Status::overflow("ext4 operation exceeds journal capacity");
+    }
+    if (fits(transaction_count_ + blocks)
+        && (!undo_active_ || undo_base_ <= undo_capacity || undo_count_ + blocks <= undo_capacity))
+    {
+        return allocations ? reserve_blocks(allocations) : Status{};
     }
     return journal_commit();
 }
 
-Status Ext4FileSystem::journal_commit()
+Status Ext4FileSystem::journal_commit(SyncTicket* ticket, bool quiesce)
 {
     if (!transaction_count_)
     {
         return Status::success();
     }
+    if (failed_ || !writable_)
+    {
+        journal_abort();
+        return io_status(Status::io_error("ext4 durable transaction cannot commit"));
+    }
+    return start_checkpoint(ticket, Phase::ordered, quiesce);
+}
+
+Status Ext4FileSystem::prepare_journal()
+{
     const auto fail = [&](Status status)
     {
         if (!failed_)
@@ -975,23 +1049,13 @@ Status Ext4FileSystem::journal_commit()
         transaction_count_ = 0;
         return status.code() == StatusCode::io_error ? status : Status::io_error(status.message());
     };
-    if (failed_ || !writable_)
-    {
-        return fail(Status::io_error("ext4 durable transaction cannot commit"));
-    }
-    // Ordered mode: the data of blocks this batch allocated reaches its home
-    // before the commit exposing it; overwrites follow the commit.
-    if (write_back())
-    {
-        if (auto status = cache_writeback_all(true); !status)
-        {
-            return fail(status);
-        }
-    }
+    // The ordered pass is over. Reuse its bitmap for journal payloads.
+    auto& payload = checkpoint_.bitmap.data;
     // Images of blocks freed inside the batch are dropped, not logged.
     usize live = 0;
     for (usize index = 0; index < transaction_count_; ++index)
     {
+        smp::rcu_checkpoint();
         if (transaction_blocks_[index] == ~u32{0})
         {
             continue;
@@ -1004,6 +1068,12 @@ Status Ext4FileSystem::journal_commit()
         ++live;
     }
     transaction_count_ = live;
+    undo_allocated_ = 0;
+    if (batch_freed_)
+    {
+        // Blocks still owned on disk become reusable after this commit.
+        blocks_counted_ = false;
+    }
     if (!transaction_count_)
     {
         undo_count_ = undo_base_ = 0;
@@ -1011,14 +1081,8 @@ Status Ext4FileSystem::journal_commit()
         batch_pending_ = 0;
         batch_clock_ = false;
         batch_freed_ = 0;
-        if (write_back())
-        {
-            if (auto status = cache_writeback_all(); !status)
-            {
-                return fail(status);
-            }
-        }
-        return Status::success();
+        checkpoint_.phase = Phase::overwrites;
+        return {};
     }
     const bool v3 = journal_.csum_v3 || journal_.upgrade, wide = journal_.wide;
     const usize tag_bytes = v3 ? 16 : (wide ? 12 : 8);
@@ -1033,7 +1097,7 @@ Status Ext4FileSystem::journal_commit()
     }
     const u32 sequence = journal_.sequence;
     const auto next = [&](u32 position) { return position + 1 == journal_.last ? journal_.first : position + 1; };
-    Block block{}, payload{};
+    Block block{};
     // The journal superblock names this transaction as the log start.
     if (auto status = journal_read(0, block); !status)
     {
@@ -1069,6 +1133,7 @@ Status Ext4FileSystem::journal_commit()
     u32 position = journal_.head;
     for (usize d = 0; d < descriptors; ++d)
     {
+        smp::rcu_checkpoint();
         const usize first = d * per, last = first + per < count ? first + per : count;
         block = {};
         put_be32(block.data(), jbd2_magic);
@@ -1163,100 +1228,345 @@ Status Ext4FileSystem::journal_commit()
     {
         return fail(status);
     }
-    if (auto status = io_status(device_->flush()); !status)
-    {
-        return fail(status);
-    }
-    // Checkpoint: the committed blocks go home before the operation returns,
-    // with the remaining dirty pages (overwrites of earlier blocks).
-    for (usize index = 0; index < count; ++index)
-    {
-        if (auto status = io_status(device_->write_blocks(
-                static_cast<u64>(transaction_blocks_[index]) * (block_size_ / 512),
-                {transaction_data_[index].data(), block_size_}
-            ));
-            !status)
-        {
-            return fail(status);
-        }
-    }
-    if (write_back())
-    {
-        if (auto status = cache_writeback_all(); !status)
-        {
-            return fail(status);
-        }
-    }
-    if (auto status = io_status(device_->flush()); !status)
-    {
-        return fail(status);
-    }
-    write_sequence_ += count;
-    journal_.head = next(position);
-    journal_.sequence = sequence + 1;
-    journal_.empty_on_disk = false;
-    if (journal_.upgrade)
-    {
-        journal_.upgrade = false;
-        journal_.csum_v3 = true;
-    }
-    transaction_count_ = 0;
-    undo_count_ = undo_base_ = 0;
-    undo_overflow_ = false;
-    ++report_.commits;
-    report_.batched_operations += batch_pending_;
-    batch_pending_ = 0;
-    batch_clock_ = false;
-    batch_freed_ = 0;
-    return Status::success();
+    checkpoint_.head = next(position);
+    checkpoint_.phase = Phase::commit_flush;
+    return {};
 }
 
-Status Ext4FileSystem::journal_quiesce()
+Status Ext4FileSystem::journal_quiesce(SyncTicket* ticket)
 {
-    if (write_back())
+    if (transaction_count_)
     {
-        if (auto status = data_flush(); !status)
-        {
-            return status;
-        }
-    }
-    if (auto status = journal_commit(); !status)
-    {
-        return status;
+        return journal_commit(ticket, true);
     }
     if (failed_)
     {
         return Status::io_error("ext4 I/O failed; offline fsck required");
     }
-    if (!journal_.empty_on_disk)
+    return start_checkpoint(ticket, Phase::overwrites, true);
+}
+
+Status Ext4FileSystem::empty_log()
+{
+    Block super{};
+    if (auto status = journal_read(0, super); !status)
     {
-        Block super{};
-        if (auto status = journal_read(0, super); !status)
-        {
-            return status;
-        }
-        put_be32(super.data() + 28, 0);
-        put_be32(super.data() + 24, journal_.sequence);
-        if (journal_.csum_v3)
-        {
-            put_be32(super.data() + jbd2_superblock_checksum_offset, jbd2_superblock_checksum(super.data()));
-        }
-        if (auto status = journal_write(0, super); !status)
-        {
-            return status;
-        }
-        if (auto status = io_status(device_->flush()); !status)
-        {
-            return status;
-        }
-        journal_.empty_on_disk = true;
-        journal_.head = journal_.first;
+        return status;
     }
-    if (journal_.recover_on_disk)
+    put_be32(super.data() + 28, 0);
+    put_be32(super.data() + 24, journal_.sequence);
+    if (journal_.csum_v3)
     {
-        return set_recovery_flag(false);
+        put_be32(super.data() + jbd2_superblock_checksum_offset, jbd2_superblock_checksum(super.data()));
     }
-    return io_status(device_->flush());
+    if (auto status = journal_write(0, super); !status)
+    {
+        return status;
+    }
+    return {};
+}
+
+Status Ext4FileSystem::start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce)
+{
+    auto& state = checkpoint_;
+    if (failed_)
+    {
+        return Status::io_error("ext4 checkpoint failed");
+    }
+    if (!state.serial)
+    {
+        state.serial = 1;
+    }
+    if (state.serial == ~u64{0})
+    {
+        ticket = nullptr;
+    }
+    state.phase = phase;
+    state.quiesce = quiesce;
+    state.cursor = {};
+    state.bitmap.group = ~u32{0};
+    state.request = {};
+    state.home = 0;
+    return advance_checkpoint(ticket);
+}
+
+void Ext4FileSystem::bind_checkpoint(SyncTicket& ticket)
+{
+    ticket.mount = this;
+    ticket.serial = checkpoint_.serial;
+    ticket.waiting = checkpoint_.request.submitted;
+    ticket.request = checkpoint_.request.generation;
+    ticket.advance = [](void* mount, u64 serial, SyncTicket* next)
+    { return static_cast<Ext4FileSystem*>(mount)->resume_checkpoint(serial, next); };
+    ticket.ready = [](void* mount, u64 serial, u64 request)
+    { return static_cast<Ext4FileSystem*>(mount)->poll_submission(serial, request); };
+}
+
+bool Ext4FileSystem::Submission::poll(driver::BlockSubmission& device)
+{
+    if (!retired)
+    {
+        auto result = device.poll();
+        status = result.status();
+        retired = !result || result.value();
+    }
+    return retired;
+}
+
+// Only the checkpoint finisher consumes the recorded result.
+bool Ext4FileSystem::poll_submission(u64 serial, u64 request)
+{
+    auto& state = checkpoint_;
+    {
+        // A stale poll must not strand a last release on an idle mount.
+        smp::ScopedSpinLock guard(identity_lock_);
+        if (!gate_.try_enter())
+        {
+            return false;
+        }
+        if (state.serial != serial || state.request.generation != request || !state.request.submitted)
+        {
+            gate_.leave();
+            return true;
+        }
+    }
+    const bool ready = state.request.poll(*submission_);
+    gate_.leave();
+    return ready;
+}
+
+// The transport borrows only the frozen transaction or a mount-owned copy.
+Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
+{
+    auto& state = checkpoint_;
+    const auto fail = [&](Status status)
+    {
+        state.phase = Phase::idle;
+        state.truncate_ino = 0;
+        state.request.submitted = false;
+        journal_abort();
+        return io_status(status);
+    };
+    // An open orphan still needs a writable recovery even with an empty log.
+    const auto keep_recovery = [this]
+    {
+        smp::ScopedSpinLock guard(identity_lock_);
+        return report_.data_lost || detached_;
+    };
+    bool progressed = false;
+    while (state.phase != Phase::idle)
+    {
+        if (state.request.submitted)
+        {
+            if (!state.request.poll(*submission_))
+            {
+                if (ticket)
+                {
+                    bind_checkpoint(*ticket);
+                    return Status::would_block("ext4 device request in flight");
+                }
+                smp::serve_while_spinning();
+                continue;
+            }
+            state.request.submitted = false;
+            if (!state.request.status)
+            {
+                return fail(state.request.status);
+            }
+        }
+        else
+        {
+            if (progressed && ticket && ticket->yield && ticket->yield(ticket->started))
+            {
+                bind_checkpoint(*ticket);
+                return Status::would_block("ext4 checkpoint slice");
+            }
+            progressed = true;
+            if (state.phase == Phase::prune)
+            {
+                undo_begin();
+                if (auto status = continue_truncate(ticket != nullptr); !status)
+                {
+                    return fail(status);
+                }
+                state.home = 0;
+                state.bitmap.group = ~u32{0};
+                state.phase = Phase::ordered;
+                continue;
+            }
+            const bool data = state.phase == Phase::ordered || state.phase == Phase::overwrites;
+            if (data)
+            {
+                const bool ordered = state.phase == Phase::ordered;
+                auto step = write_back() ? next_writeback(ordered) : Result<WritebackStep>{WritebackStep::done};
+                if (!step)
+                {
+                    return fail(step.status());
+                }
+                if (step.value() == WritebackStep::skipped)
+                {
+                    continue;
+                }
+                if (step.value() == WritebackStep::done)
+                {
+                    state.cursor = {};
+                    if (ordered)
+                    {
+                        if (auto status = prepare_journal(); !status)
+                        {
+                            return fail(status);
+                        }
+                    }
+                    else
+                    {
+                        state.phase = transaction_count_ ? Phase::home_flush
+                                      : state.quiesce    ? Phase::empty_log
+                                                         : Phase::idle;
+                    }
+                    continue;
+                }
+                state.count = 1;
+            }
+            if (state.phase == Phase::empty_log)
+            {
+                if (!journal_.empty_on_disk)
+                {
+                    if (auto status = empty_log(); !status)
+                    {
+                        return fail(status);
+                    }
+                    state.phase = Phase::empty_flush;
+                }
+                else
+                {
+                    state.phase = Phase::clear_recovery;
+                }
+                continue;
+            }
+            if (state.phase == Phase::clear_recovery)
+            {
+                if (journal_.recover_on_disk && !keep_recovery())
+                {
+                    if (auto status = set_recovery_flag(false, true); !status)
+                    {
+                        return fail(status);
+                    }
+                }
+                state.phase = Phase::final_flush;
+                continue;
+            }
+            auto* async = ticket ? submission_ : nullptr;
+            Status status{};
+            if (state.phase == Phase::home)
+            {
+                const auto remaining = transaction_count_ - state.home;
+                state.count = !async ? 1 : remaining < state.writes.size() ? remaining : state.writes.size();
+                for (usize i = 0; i < state.count; ++i)
+                {
+                    const auto index = state.home + i;
+                    state.writes[i] = {
+                        static_cast<u64>(transaction_blocks_[index]) * (block_size_ / 512),
+                        {transaction_data_[index].data(), block_size_}
+                    };
+                }
+            }
+            if (data || state.phase == Phase::home)
+            {
+                status = async ? async->submit_writes({state.writes.data(), state.count})
+                               : device_->write_blocks(state.writes[0].first_block, state.writes[0].bytes);
+            }
+            else
+            {
+                status = async ? async->submit_flush() : device_->flush();
+            }
+            if (!status)
+            {
+                return fail(status);
+            }
+            if (async)
+            {
+                state.request = {.generation = state.request.generation + 1, .submitted = true};
+                continue;
+            }
+        }
+
+        // Advance only on completion, including the durable barrier.
+        switch (state.phase)
+        {
+            case Phase::ordered:
+                // Only a completed whole page can skip the overwrite pass.
+                if (block_size_ == state.data.size())
+                {
+                    if (auto status = nodes_[state.cursor.node].cache_.mark_submitted(state.cursor.page); !status)
+                    {
+                        return fail(status);
+                    }
+                }
+                [[fallthrough]];
+            case Phase::overwrites:
+                ++state.cursor.block;
+                ++write_sequence_;
+                break;
+            case Phase::commit_flush:
+                state.phase = Phase::home;
+                break;
+            case Phase::home:
+                state.home += state.count;
+                if (state.home == transaction_count_)
+                {
+                    state.phase = Phase::overwrites;
+                }
+                break;
+            case Phase::home_flush:
+                write_sequence_ += transaction_count_;
+                journal_.head = checkpoint_.head;
+                ++journal_.sequence;
+                journal_.empty_on_disk = false;
+                if (journal_.upgrade)
+                {
+                    journal_.upgrade = false;
+                    journal_.csum_v3 = true;
+                }
+                transaction_count_ = 0;
+                undo_count_ = undo_base_ = 0;
+                undo_overflow_ = false;
+                ++report_.commits;
+                report_.batched_operations += batch_pending_;
+                batch_pending_ = 0;
+                batch_clock_ = false;
+                batch_freed_ = 0;
+                if (state.truncate_ino)
+                {
+                    // A captured caller releases both gates before another tree walk.
+                    state.phase = Phase::prune;
+                    if (ticket)
+                    {
+                        bind_checkpoint(*ticket);
+                        return Status::would_block("ext4 truncate step");
+                    }
+                    break;
+                }
+                state.phase = state.quiesce ? Phase::empty_log : Phase::idle;
+                break;
+            case Phase::empty_flush:
+                journal_.empty_on_disk = true;
+                journal_.head = journal_.first;
+                state.phase = Phase::clear_recovery;
+                break;
+            case Phase::final_flush:
+                journal_.recover_on_disk = keep_recovery();
+                state.phase = Phase::idle;
+                break;
+            default:
+                return fail(Status::fault("invalid ext4 checkpoint phase"));
+        }
+    }
+    // Only successful checkpoints retire their serial. Failure quarantines the mount.
+    if (state.serial != ~u64{0})
+    {
+        ++state.serial;
+    }
+    return {};
 }
 
 u32 Ext4FileSystem::inode_seed_of(u32 ino, const Inode& data) const
@@ -1374,6 +1684,10 @@ Status Ext4FileSystem::sync_free_counts()
     {
         return Status::success();
     }
+    if (auto status = journal_reserve(1); !status)
+    {
+        return status;
+    }
     put_le32(s + 12, blocks);
     put_le32(s + 16, inodes);
     if (auto status = write_block(1024 / block_size_, super); !status.ok())
@@ -1460,6 +1774,11 @@ Status Ext4FileSystem::initialize_group(u32 group, bool is_inode)
 
 Result<bool> Ext4FileSystem::committed_free(u32 group, u32 bit)
 {
+    // Without a free, no committed owner can have lost its bit, even after undo.
+    if (!batch_freed_)
+    {
+        return true;
+    }
     const auto bitmap = group_layout_[group].block_bitmap;
     if (transaction_slot(bitmap) >= transaction_count_)
     {
@@ -1548,11 +1867,35 @@ Status Ext4FileSystem::orphan_remove(u32 ino)
 
 Status Ext4FileSystem::release_inode(u32 ino, Inode& record)
 {
-    if (auto status = orphan_remove(ino); !status)
-    {
-        return status;
-    }
     const auto type = le16(record.data()) & mode_type_mask;
+    if (le16(record.data() + 26))
+    {
+        // Resume a linked truncate from the committed size without a new timestamp.
+        // Only retire a recovery record after completing the recorded shrink.
+        if (type != mode_regular)
+        {
+            return Status::unsupported("ext4 linked orphan is not a regular file");
+        }
+        if (auto status = writable(record, true); !status)
+        {
+            return status;
+        }
+        if (!is_inline(record))
+        {
+            const u64 size = le32(record.data() + 4);
+            if (auto status = extent_truncate(ino, record, static_cast<u32>((size + block_size_ - 1) / block_size_));
+                !status)
+            {
+                return status;
+            }
+        }
+        if (auto status = orphan_remove(ino); !status)
+        {
+            return status;
+        }
+        put_le32(record.data() + 20, 0);
+        return save_inode(ino, record);
+    }
     const bool directory = type == mode_directory;
     if (type == mode_symlink)
     {
@@ -1575,7 +1918,7 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode& record)
     }
     else
     {
-        if (auto status = writable(record); !status.ok())
+        if (auto status = writable(record, !mounted_ && type == mode_regular); !status.ok())
         {
             return status;
         }
@@ -1587,6 +1930,10 @@ Status Ext4FileSystem::release_inode(u32 ino, Inode& record)
                 return status;
             }
         }
+    }
+    if (auto status = orphan_remove(ino); !status)
+    {
+        return status;
     }
     if (const u32 attribute = le32(record.data() + 104))
     {
@@ -1682,7 +2029,6 @@ Status Ext4FileSystem::reclaim_orphan_file()
         {
             return io_status(Status::io_error("ext4 orphan file block is corrupt"));
         }
-        bool changed = false;
         for (u32 slot = 0; slot < per; ++slot)
         {
             const u32 ino = le32(data.data() + slot * 4);
@@ -1694,38 +2040,34 @@ Status Ext4FileSystem::reclaim_orphan_file()
             {
                 return io_status(Status::io_error("ext4 orphan file entry leaves the inode table"));
             }
+            if (auto status = journal_reserve(credits::truncate); !status)
+            {
+                return status;
+            }
             auto victim = inode(ino);
             if (!victim)
             {
                 return victim.status();
             }
-            // Unlinked: release it; linked (an interrupted truncate): keep it.
-            if (!le16(victim.value().data() + 26))
+            if (auto status = release_inode(ino, victim.value()); !status)
             {
-                if (auto status = release_inode(ino, victim.value()); !status)
-                {
-                    return status;
-                }
+                return status;
             }
             put_le32(data.data() + slot * 4, 0);
-            changed = true;
+            // Retire this slot atomically with its victim before starting another.
+            if (metadata_csum_)
+            {
+                put_le32(data.data() + block_size_ - 4, checksum());
+            }
+            if (auto status = write_block(physical.value(), data); !status)
+            {
+                return status;
+            }
+            if (auto status = journal_commit(); !status)
+            {
+                return status;
+            }
             ++report_.reclaimed_orphans;
-        }
-        if (!changed)
-        {
-            continue;
-        }
-        if (metadata_csum_)
-        {
-            put_le32(data.data() + block_size_ - 4, checksum());
-        }
-        if (auto status = write_block(physical.value(), data); !status.ok())
-        {
-            return status;
-        }
-        if (auto status = journal_commit(); !status)
-        {
-            return status;
         }
     }
     Block super{};
@@ -1736,6 +2078,10 @@ Status Ext4FileSystem::reclaim_orphan_file()
     auto* s = super.data() + 1024 % block_size_;
     if (le32(s + 100) & ro_orphan_present)
     {
+        if (auto status = journal_reserve(1); !status)
+        {
+            return status;
+        }
         put_le32(s + 100, le32(s + 100) & ~ro_orphan_present);
         if (auto status = write_block(1024 / block_size_, super); !status.ok())
         {
@@ -1773,27 +2119,13 @@ Status Ext4FileSystem::reclaim_orphans()
         {
             return record.status();
         }
-        if (!le16(record.value().data() + 26))
+        if (auto status = journal_reserve(credits::truncate); !status)
         {
-            if (auto status = release_inode(head, record.value()); !status)
-            {
-                return status;
-            }
+            return status;
         }
-        else
+        if (auto status = release_inode(head, record.value()); !status)
         {
-            // A linked inode on the list (an interrupted truncate on Linux)
-            // keeps its data; it only leaves the chain.
-            put_le32(s + 232, le32(record.value().data() + 20));
-            put_le32(record.value().data() + 20, 0);
-            if (auto status = save_inode(head, record.value()); !status.ok())
-            {
-                return status;
-            }
-            if (auto status = write_block(1024 / block_size_, super); !status.ok())
-            {
-                return status;
-            }
+            return status;
         }
         ++report_.reclaimed_orphans;
         if (auto status = journal_commit(); !status)

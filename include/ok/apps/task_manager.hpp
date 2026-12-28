@@ -91,8 +91,8 @@ private:
     std::array<u64, smp::max_cpus> last_cpu_dispatches_{};
     std::array<u64, smp::max_cpus> last_cpu_busy_dispatches_{};
     std::array<u8, smp::max_cpus> cpu_usage_percent_{};
-    std::array<ProcessUsageSample, sched::max_processes> process_usage_samples_{};
-    std::array<ProcessUsageSample, sched::max_processes> last_process_usage_samples_{};
+    std::array<ProcessUsageSample, 64> process_usage_samples_{};
+    std::array<ProcessUsageSample, 64> last_process_usage_samples_{};
     usize process_usage_sample_count_{0};
     usize last_process_usage_sample_count_{0};
     u8 key_escape_state_{0};

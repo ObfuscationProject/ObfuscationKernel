@@ -117,20 +117,107 @@ public:
     // online; the scheduler then places work on the online ones only.
     Status publish_cpu_topology(usize discovered, u32 online_mask);
     Status poll_network();
+    [[nodiscard]] u64 network_deadline();
     // A datagram send's frame (spec 4.13): offered to the NIC at once under
     // the net_stack lock; when the NIC would block it is queued for the
     // network poller, and a full queue refuses it (no_space, ENOBUFS).
     Status transmit_datagram(std::span<const std::byte> frame);
 
-    [[nodiscard]] const net::TransmitBacklog<>& transmit_backlog() const
+    struct TransmitStats
     {
-        return transmit_backlog_;
+        u64 direct{}, queued{}, flushed{}, refused{}, dropped{};
+        usize pending{};
+    };
+
+    [[nodiscard]] TransmitStats transmit_backlog() const
+    {
+        const decltype(net_stack_)::Guard stack(net_stack_);
+        const auto& tx = transmit_backlog_;
+        return {tx.direct(), tx.queued(), tx.flushed(), tx.refused(), tx.dropped(), tx.size()};
     }
+
+    struct NetworkStatistics
+    {
+        net::TcpWaitStats tcp{};
+        u64 direct{}, queued{}, flushed{}, refused{}, dropped{};
+        usize pending{};
+    };
+
+    [[nodiscard]] NetworkStatistics network_statistics();
 
     Status activate_native_tcp();
     // Configures the link once: the distribution's interface configuration
     // when it has one, else its static link.
     Status activate_network();
+
+    // Extension callbacks may revoke the socket caller before configuration.
+    template <class Live>
+    requires requires(Live& live) {
+        { live() } -> std::same_as<bool>;
+    }
+    Status activate_network(Live live)
+    {
+        if (native_udp_.configured())
+        {
+            return Status::success();
+        }
+        auto* active = extension();
+        if (!active)
+        {
+            return Status::unsupported("network extension is absent");
+        }
+        auto config = active->network_interface(*this);
+        if (!live())
+        {
+            return Status::denied("network activation lost its caller");
+        }
+        Status configured{};
+        if (config)
+        {
+            configured = native_udp_.configure(config.value());
+        }
+        else if (config.status().code() != StatusCode::unsupported)
+        {
+            return config.status();
+        }
+        else
+        {
+            auto link = active->network_link(*this);
+            if (!live())
+            {
+                return Status::denied("network activation lost its caller");
+            }
+            if (!link)
+            {
+                return link.status();
+            }
+            configured = native_udp_.configure(link.value());
+        }
+        if (!configured)
+        {
+            return configured;
+        }
+        if (auto status = native_tcp_.endpoints()
+                              .set_interface_mtu(network_interface_.config().mtu, network_interface_.ipv6_mtu());
+            !status)
+        {
+            return status;
+        }
+        // Neighbour, address and protocol timers run on the network clock from
+        // the first pass on, whichever socket family brought the link up.
+        auto now = native_tcp_now();
+        if (!now)
+        {
+            return now.status();
+        }
+        usize available;
+        {
+            const smp::RankedSpinLock<smp::LockRank::net_stack>::Guard stack(net_stack_);
+            available = transmit_backlog_.available();
+        }
+        return publish_udp_admission(available);
+    }
+
     Result<u64> native_tcp_now();
     Result<u32> native_tcp_iss(net::tcp::Endpoint local, net::tcp::Endpoint peer);
     Result<sched::ProcessId> create_ui_process(
@@ -148,10 +235,12 @@ public:
     Status supervise_daemons();
     Status load_external_kernel_module(std::string_view path);
     Status request_power_action(SystemPowerAction action);
-    Status shutdown_preflight_producers();
+    Status shutdown_preflight_producers(bool revalidating = false);
     Status shutdown_close_admission();
     Status shutdown_stop_producers();
     [[nodiscard]] Status shutdown_verify_producers_stopped() const;
+    // The failure of an output that did not stop, reported after the seal.
+    [[nodiscard]] Status shutdown_playback_status() const;
 
     [[nodiscard]] bool booted() const
     {
@@ -375,6 +464,8 @@ public:
     }
 
 private:
+    friend Status commit_native_shutdown(Kernel&, ShutdownTicket);
+    Status shutdown_drain_transmit(usize& abandoned);
     Status retire_native_link(Status cause);
     Status refresh_extension(bool focus);
     Status extension_surface_action(gui::SurfaceId surface, ExtensionSurfaceAction action);
@@ -430,10 +521,12 @@ private:
     u64 native_tcp_clock_generation_{};
     u64 native_tcp_last_nanoseconds_{};
     bool network_poll_active_{};
+    bool network_sampled_{};
     bool network_probe_queried_{};
     bool shutdown_admission_closed_{};
     bool shutdown_stop_started_{};
     bool shutdown_producers_stopped_{};
+    Status shutdown_playback_{};
     u64 task_manager_next_refresh_tick_{0};
     KernelTestReport test_report_{};
     KernelConfig config_{};
@@ -477,10 +570,11 @@ private:
     net::NativeTcpEthernetExecutor native_ethernet_executor_;
     // The network stack's lock (rank net_stack) and the datagram frames the
     // NIC could not take at once.
-    smp::RankedSpinLock<smp::LockRank::net_stack> net_stack_{};
+    mutable smp::RankedSpinLock<smp::LockRank::net_stack> net_stack_{};
     net::TransmitBacklog<> transmit_backlog_{};
     // Under net_stack: offers the backlog to the NIC; true when it is empty.
     bool flush_transmit_backlog_locked();
+    Status publish_udp_admission(usize available, sched::WakeSource source = sched::WakeSource::thread);
     net::LinkProbe network_probe_;
     ModuleManager kernel_modules_;
     driver::DriverManager drivers_;

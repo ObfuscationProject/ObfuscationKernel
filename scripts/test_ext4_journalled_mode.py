@@ -55,7 +55,9 @@ def main():
         image = out / 'namespace.img'; shutil.copyfile(args.clean_image, image)
         report['original_image'] = dict(path=str(args.clean_image.resolve()), sha256=sha(args.clean_image))
         payload = out / 'payload'; payload.write_bytes(b'journalled stored metadata fixture')
-        for index, request in enumerate((f'write {payload} /other0', 'symlink /seed-link seed')):
+        # The owner and non-owner chmod cases use the same seed through both mounts.
+        for index, request in enumerate(('set_inode_field /seed uid 1000', 'set_inode_field /seed gid 1001',
+                                         f'write {payload} /other0', 'symlink /seed-link seed')):
             run(['debugfs','-w','-R',request,image],f'fixture-{index}')
         run(['e2fsck','-fn',image],'fixture-fsck')
         report['input_sha256'] = sha(image)

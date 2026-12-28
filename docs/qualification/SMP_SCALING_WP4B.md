@@ -57,9 +57,10 @@ ABI is not bumped.
   `unwatched`, counts `OK_SMP_WAKE poll_retry` and re-evaluates on the 10 ms
   retry deadline; so does a poll whose link the exhausted pool refused.
 - **UDP and TCP wake sites**. The UDP receive-change pass wakes
-  `(udp_receive, socket slot)` for every socket whose readiness moved, and
-  every socket's channel when the executor's readiness moved (transmit
-  credit, link failure). `TcpStreamWaits::poll` wakes `(tcp_stream,
+  `(udp_receive, socket slot)` for each socket whose readiness changed.
+  A link failure wakes all socket channels. When NIC credit or a free
+  backlog slot restores writability, the shared UDP output channel wakes
+  output waiters. `TcpStreamWaits::poll` wakes `(tcp_stream,
   endpoint)` for every endpoint whose readiness moved. The socket wait-queue
   notices for polls (`watch_poll_sockets`, `mark_poll_dirty`,
   `watch_udp_socket`, the `socket_only`/`dirty` flags) are gone.

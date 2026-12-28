@@ -41,7 +41,7 @@ def main():
   cxx=Path(shutil.which(args.cxx) or args.cxx).resolve();xmake=Path(shutil.which('xmake') or '').resolve()
   if not cxx.is_file() or not xmake.is_file():raise ValueError('xmake and compiler required')
   record['tool_sha256']={str(p):sha(p) for p in (cxx,xmake)}
-  flags=['-frtti','-Wall','-Wextra','-Wpedantic','-Werror','-ffunction-sections','-fdata-sections'];ld=['-Wl,--gc-sections']
+  flags=['-pthread','-DOK_HOSTED_LOCK_MODEL','-DOK_LOCK_DEBUG','-frtti','-Wall','-Wextra','-Wpedantic','-Werror','-ffunction-sections','-fdata-sections'];ld=['-pthread','-Wl,--gc-sections']
   if args.sanitize:flags+=['-fsanitize=address,undefined','-fno-omit-frame-pointer','-fno-pie'];ld+=['-fsanitize=address,undefined','-no-pie']
   lua=['set_project("hosted-pipe-signal")','set_languages("c++23")','set_optimize("fast")','toolchain("poll-host")','    set_kind("standalone")','    set_toolset("cxx", '+json.dumps(str(cxx))+')','    set_toolset("ld", '+json.dumps(str(cxx))+')','toolchain_end()']
   for arch in arches:
@@ -52,8 +52,8 @@ def main():
    run([xmake,'build','-P',source,'-j2','-v','pipe-signal-'+arch],arch+'-build')
    binary=source/'bin'/('pipe-signal-'+arch);output=run([binary],arch+'-run')
    expected='PIPE_SIGNAL_MODEL_PASS hosted=1 native=0'
-   if expected not in output:raise ValueError('missing exact runtime pressure success marker')
-   record['rows'].append(dict(architecture=arch,status='passed',binary_sha256=sha(binary),output=output.strip()));save();print('PASS',arch,'hosted pipe signal recipient lifecycle',flush=True)
+   if expected not in output or 'PIPE_WAIT_RACES_PASS scope=model guest=0 hardware_smp=0' not in output:raise ValueError('missing exact runtime pressure success marker')
+   record['rows'].append(dict(architecture=arch,status='passed',binary_sha256=sha(binary),output=output.strip()));save();print('PASS',arch,'hosted pipe signal lifecycle and wait races',flush=True)
   for name,digest in record['source_sha256'].items():
    if sha(source/name)!=digest:raise ValueError('retained source changed: '+name)
   record['status']='passed'

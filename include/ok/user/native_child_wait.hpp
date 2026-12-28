@@ -27,6 +27,8 @@ struct ChildWaitRequest
     bool exited{true}, stopped{}, continued{}, nowait{};
     u8 idtype{};       // waitid P_ALL 0, P_PID 1, P_PGID 2.
     u32 raw_options{}; // Exact options word, revalidated by the restart binding.
+    uptr usage{};
+    u8 word_bytes{sizeof(uptr)};
     [[nodiscard]] constexpr bool operator==(const ChildWaitRequest&) const = default;
 };
 

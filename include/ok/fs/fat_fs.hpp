@@ -39,6 +39,12 @@ public:
     Result<Node*> create_child(std::string_view name, const InitialNodeAttributes& attributes) override;
     Result<Node*> create_child_retained(std::string_view name, const InitialNodeAttributes& attributes) override;
     Status remove(std::string_view name, bool directory) override;
+    Status remove_checked(
+        std::string_view name,
+        bool directory,
+        const ResolveContext& context,
+        RemovalCheck* check = nullptr
+    ) override;
 
     Status chmod(u32) override
     {
@@ -53,6 +59,7 @@ public:
     Result<FixedString<96>> directory_path(const Node& root) const override;
 
 private:
+    Metadata metadata_active() const;
     Result<DirectoryListing> list_entries(usize start, bool paged) const;
     friend class FatFileSystem;
     FatFileSystem* fs_{};
@@ -65,7 +72,7 @@ private:
 
 // Serialized, bounded FAT32/exFAT provider. 512-byte sectors, ASCII names up to
 // the VFS component limit, 128 live/retained/borrowed identities and 262144 data clusters.
-// Nonjournalled media: I/O failure leaves the volume dirty and disables writes.
+// Nonjournalled media: partial mutation failures disable writes.
 class FatFileSystem final
 {
 public:
@@ -114,6 +121,7 @@ private:
     Result<bool> allocated(u32 cluster) const;
     Status set_allocated(u32 cluster, bool allocated);
     Result<u32> allocate_cluster();
+    Status reclaim_orphan(FatNode& node);
     Status free_chain(u32 first, bool contiguous, u64 bytes);
     Result<u64> cluster_sector(u32 cluster) const;
     Status entry(const FatNode& directory, u32 slot, Entry& out) const;
@@ -126,7 +134,7 @@ private:
     Status extend(FatNode& node, usize clusters);
     Status publish(FatNode& node);
     Result<Node*> create(FatNode& directory, std::string_view name, const InitialNodeAttributes& attributes);
-    Status remove(FatNode& directory, std::string_view name, bool is_directory);
+    Status remove(FatNode& directory, std::string_view name, bool is_directory, RemovalCheck* check);
     Status resize(FatNode& node, u64 size);
     Status write(FatNode& node, u64 offset, std::span<const std::byte> bytes);
     Status zero(FatNode& node, u64 begin, u64 end);

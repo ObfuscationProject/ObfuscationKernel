@@ -190,7 +190,9 @@ struct Fixture
         }
         if (interface)
         {
-            CHECK(nic.tick(0) && nic.tick(1000));
+            CHECK(nic.tick(0) && nic.control());
+            nic.pop_control();
+            CHECK(nic.tick(1000));
             while (nic.control())
             {
                 nic.pop_control();
@@ -229,14 +231,19 @@ struct Fixture
         return executor;
     }
 
-    Result<net::NativeUdpLink> link()
+    template <class Live>
+    Status activate_network(Live live)
     {
         ++links;
         if (link_hook)
         {
             link_hook(*this);
         }
-        return link_status ? Result<net::NativeUdpLink>{udp_link} : Result<net::NativeUdpLink>{link_status};
+        if (!live())
+        {
+            return Status::denied();
+        }
+        return link_status ? network.configure(udp_link) : link_status;
     }
 
     bool current(sched::ProcessControlBlock& process)
@@ -252,12 +259,8 @@ struct Fixture
         {
             return installation;
         }
-        i32 next = 3;
-        while (process.fd_table().entry(next) && process.fd_table().entry(next)->used)
-        {
-            ++next;
-        }
-        if (!process.fd_table().entry(next))
+        const i32 next = process.fd_table().lowest_free(3, process.resources().limits.descriptors());
+        if (next < 0)
         {
             return Status::process_file_limit();
         }

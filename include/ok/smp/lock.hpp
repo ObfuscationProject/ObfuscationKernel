@@ -3,6 +3,7 @@
 #include "ok/arch/arch.hpp"
 #include "ok/core/kernel_state.hpp"
 #include "ok/smp/cpu.hpp"
+#include "ok/smp/rcu_state.hpp"
 #include "ok/smp/smp.hpp"
 
 #include <array>
@@ -26,11 +27,18 @@ enum class LockRank : u8
     signal = 12,        // The runtime's signal state (WP7b): one gate, above the kernel lock.
     net_service = 13,   // The UDP/TCP services, their waits and the link poller (gate, WP7a).
     vfs_namespace = 14, // Mount table and mount crossing (shared gate).
+    ram_names = 15,     // RAM and ext4 name commits and the last attempt after contention.
+    storage_poll = 15,  // Never nested with ram_names.
     ofd_position = 16,  // One open description's offset and flags across one I/O.
-    fs_provider = 18,   // A filesystem's operation gate (a hold recorded by the gate).
+    file_write = 17,
+    mapped_file = 18,   // File mapping publication and coherent provider I/O.
+    fs_provider = 19,   // A filesystem's operation gate (a hold recorded by the gate).
     block_request = 20, // One in-flight block device request (OS drivers).
-    mm = 22,            // One process's address space records; held across quiesce_root.
-    files = 30,         // One process's descriptor table.
+    shm = 21,
+    mm = 22,             // One process's address space records; held across quiesce_root.
+    console_writer = 23, // One console write with its echo; no user page is resolved inside.
+    audio = 24,          // Playback state and bounded device calls.
+    files = 30,          // One process's descriptor table.
     ofd_table = 32,
     pipe = 34,
     tty = 36,
@@ -43,8 +51,9 @@ enum class LockRank : u8
     module_maps = 44,         // Driver-backed user mappings: areas, zap generations (ok/user/module_mappings.hpp).
     module_files = 45,        // Leaf: native modules' character regions, device nodes and files.
     task_table = 46,
+    file_requests = 47,
     device = 48,     // A driver's rings; the lowest rank a bottom half takes.
-    module_rcu = 49, // Native modules' RCU grace-period state (ok/sched/kernel_tasks.hpp).
+    module_rcu = 49, // Shared RCU grace-period state (ok/smp/rcu.hpp).
     wait_hash = 50,
     module_workqueue = 51, // A native module work queue's items and workers.
     task = 52,
@@ -73,6 +82,7 @@ enum class LockRank : u8
     console = 90,
     runtime_status = 92, // Leaf: the runtime's failure record.
     driver_abi = 94,     // Leaf: driver ABI wait queue and slab internals.
+    pci_config = 96,     // Leaf: the machine's one PCI configuration address and data pair.
 };
 
 enum class LockClass : u8
@@ -95,9 +105,9 @@ inline constexpr LockRank bottom_half_floor = LockRank::device;
 // spin lock; profiles that start secondary CPUs need it as well. A UP
 // profile's FineLock is an UpLock.
 #if defined(OK_ARCH_SMP_START) || defined(OK_HOSTED_LOCK_MODEL)
-inline constexpr bool concurrent_locks = true;
+constexpr bool concurrent_locks = true;
 #else
-inline constexpr bool concurrent_locks = false;
+constexpr bool concurrent_locks = false;
 #endif
 
 enum class LockViolationKind : u8
@@ -186,6 +196,7 @@ OK_KERNEL_STATE SpinService spin_service OK_KERNEL_STATE_INIT({});
 
 inline void serve_while_spinning() noexcept
 {
+    rcu_checkpoint();
     if (const auto service = spin_service)
     {
         service();
@@ -733,8 +744,9 @@ inline void lock_debug_released(const void* lock, LockRank rank, CpuId cpu) noex
 // I1 and I2: no class B acquisition, device wait, user copy, quiesce or wait
 // for another CPU while this CPU holds a class A lock. Counted as
 // class_asserts where OK_LOCK_DEBUG records holds; false on a violation.
-inline bool check_class_wait([[maybe_unused]] const char* site) noexcept
+[[nodiscard]] inline bool check_class_wait(const char* site) noexcept
 {
+    const bool outside = rcu_check(RcuCheck::block, site);
 #if defined(OK_LOCK_DEBUG)
     if (detail::lock_debug_holds_spin(current_cpu()))
     {
@@ -742,7 +754,15 @@ inline bool check_class_wait([[maybe_unused]] const char* site) noexcept
         return false;
     }
 #endif
-    return true;
+    return outside;
+}
+
+inline void require_class_wait(const char* site) noexcept
+{
+    if (!check_class_wait(site))
+    {
+        __builtin_trap();
+    }
 }
 
 // For a gate that is not a RankedSpinLock (an owner word kept under an
@@ -877,6 +897,14 @@ private:
 
     bool acquire([[maybe_unused]] LockRank recorded) noexcept
     {
+        if constexpr (lock_class(Rank) == LockClass::serving)
+        {
+            require_class_wait(
+                Rank == LockRank::ofd_position ? "description position lock"
+                : Rank == LockRank::big_kernel ? "big kernel lock"
+                                               : "serving lock"
+            );
+        }
         const auto cpu = current_cpu();
 #if defined(OK_LOCK_DEBUG)
         if (!detail::lock_debug_may_wait(
@@ -899,6 +927,10 @@ private:
             {
                 while (locked_.test(std::memory_order_relaxed))
                 {
+                    if constexpr (lock_class(Rank) == LockClass::serving)
+                    {
+                        rcu_checkpoint();
+                    }
                     arch::ArchOperations::spin_pause();
                 }
             } while (locked_.test_and_set(std::memory_order_acquire));
@@ -1025,6 +1057,10 @@ private:
 
     void acquire([[maybe_unused]] LockRank recorded) noexcept
     {
+        if constexpr (lock_class(Rank) == LockClass::serving)
+        {
+            require_class_wait("serving lock");
+        }
 #if defined(OK_LOCK_DEBUG)
         const auto cpu = current_cpu();
         if (!detail::lock_debug_may_wait(this, recorded, cpu, owner_ == owner_value(cpu)))

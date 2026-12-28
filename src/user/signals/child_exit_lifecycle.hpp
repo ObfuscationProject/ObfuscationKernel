@@ -20,7 +20,6 @@ template <abi::linux_user::Profile Profile>
 struct ChildExitLifecycle
 {
     using Actions = SignalActionCodec<Profile>;
-    using State = sched::ProcessState;
 
     struct Completion
     {
@@ -37,7 +36,7 @@ struct ChildExitLifecycle
         sched::ProcessId from{}, to{};
         u64 from_epoch{}, to_epoch{};
         sched::ThreadId to_tid{};
-        StaticVector<sched::ProcessId, sched::max_process_children> live_children{};
+        StaticVector<u32, sched::max_process_children> live_children{};
     };
     enum class Notification : u8
     {
@@ -48,7 +47,7 @@ struct ChildExitLifecycle
 
     [[nodiscard]] static bool completed(const sched::ProcessControlBlock& process)
     {
-        return process.state() == State::zombie || process.state() == State::exited;
+        return process.departed();
     }
 
     template <typename Lookup>
@@ -81,14 +80,7 @@ struct ChildExitLifecycle
         {
             return Status::fault("init adoption signal owner missing");
         }
-        sched::ThreadId target_tid{};
-        for (const auto& thread : target->thread_records())
-        {
-            if (thread.native_active && thread.state != State::exited && (!target_tid || thread.tid < target_tid))
-            {
-                target_tid = thread.tid;
-            }
-        }
+        const auto target_tid = scheduler.live_native_tid(*target);
         if (!target_tid)
         {
             return Status::fault("init adoption has no live signal thread");
@@ -110,7 +102,7 @@ struct ChildExitLifecycle
             {
                 continue;
             }
-            if (child->state() == State::created)
+            if (child->created())
             {
                 return Status::busy("unpublished child cannot be adopted");
             }
@@ -142,9 +134,27 @@ struct ChildExitLifecycle
         const auto* target = scheduler.find(adoption.to);
         auto* new_owner = lookup(adoption.to);
         if (!target || completed(*target) || !owns(new_owner, adoption.to) || new_owner->epoch != adoption.to_epoch
-            || !scheduler.find_thread(adoption.to, adoption.to_tid))
+            || !adoption.to_tid || !scheduler.live_native_tid(*target, adoption.to_tid))
         {
             return Status::fault("init adoption target changed");
+        }
+        // Resolve each target link once before changing any lineage.
+        std::array<u32, sched::max_processes / 32> links{};
+        for (const auto id : target->children())
+        {
+            const auto* child = scheduler.find(id);
+            if (!child || child->parent_pid() != adoption.to)
+            {
+                return Status::fault("init adoption target link changed");
+            }
+            const auto slot = child->process_slot();
+            const auto bit = u32{1} << (slot % 32);
+            auto& word = links[slot / 32];
+            if (word & bit)
+            {
+                return Status::fault("duplicate init child link");
+            }
+            word |= bit;
         }
         for (const auto id : adoption.live_children)
         {
@@ -155,15 +165,14 @@ struct ChildExitLifecycle
             {
                 return Status::fault("init adoption transition changed");
             }
-            usize links = 0;
-            for (const auto linked : target->children())
-            {
-                links += linked == id;
-            }
-            if (links != 1)
+            const auto slot = child->process_slot();
+            const auto bit = u32{1} << (slot % 32);
+            auto& word = links[slot / 32];
+            if (!(word & bit))
             {
                 return Status::fault("init adoption target link changed");
             }
+            word &= ~bit;
         }
         for (const auto id : adoption.live_children)
         {
@@ -195,12 +204,12 @@ struct ChildExitLifecycle
         Lookup&& lookup
     )
     {
-        const auto* process = scheduler.find(child);
-        const auto* thread = scheduler.find_thread(parent, caller);
+        const auto* process = scheduler.staged_fork(parent, child);
+        const auto* source = scheduler.find(parent);
         auto* from = lookup(parent);
         auto* to = lookup(child);
-        if (!process || process->parent_pid() != parent || process->state() != State::created || !thread
-            || thread->state == State::exited || !thread->native_active || !owns(from, parent) || !owns(to, child))
+        if (!process || process->parent_pid() != parent || !process->created() || !source || !caller
+            || !scheduler.live_native_tid(*source, caller) || !owns(from, parent) || !owns(to, child))
         {
             return Status::fault("private child lineage fork owner");
         }
@@ -237,8 +246,7 @@ struct ChildExitLifecycle
         next.parent = child->parent_pid();
         next.uid = child->credentials().uid;
         next.notification = next.wait_cause = cause;
-        // Unpublished fork rollback remains owned by its explicit cleanup wait.
-        if (child->state() == State::created || child->resources().personality != sched::UserPersonality::linux)
+        if (child->created() || child->resources().personality != sched::UserPersonality::linux)
         {
             out = next;
             return Status::success();
@@ -286,7 +294,7 @@ struct ChildExitLifecycle
             links += id == pid;
         }
         const auto* thread = scheduler.find_thread(next.parent, owner->lineage.parent_tid);
-        if (links != 1 || !thread || !thread->native_active || thread->state == State::exited)
+        if (links != 1 || !thread || !scheduler.live_native_tid(*parent, thread->tid))
         {
             return Status::fault("private child completion named parent thread");
         }
@@ -309,6 +317,41 @@ struct ChildExitLifecycle
         return Status::success();
     }
 
+    // During an orphan pass the task table keeps parent lists stable.
+    // Several continued siblings need the same link validation.
+    struct JobLinks
+    {
+        std::array<u8, sched::max_processes> counts{};
+        std::array<u32, sched::max_processes / 32> visited{};
+
+        bool unique(
+            sched::SchedulerState& scheduler,
+            const sched::ProcessControlBlock& parent,
+            const sched::ProcessControlBlock& child
+        )
+        {
+            const auto slot = parent.process_slot();
+            const auto bit = u32{1} << (slot % 32);
+            auto& word = visited[slot / 32];
+            if (!(word & bit))
+            {
+                word |= bit;
+                for (const auto id : parent.children())
+                {
+                    if (const auto* linked = scheduler.find(id); linked && linked->parent_pid() == parent.pid())
+                    {
+                        auto& n = counts[linked->process_slot()];
+                        if (n < 2)
+                        {
+                            ++n;
+                        }
+                    }
+                }
+            }
+            return counts[child.process_slot()] == 1;
+        }
+    };
+
     // CLD_STOPPED or CLD_CONTINUED (Linux do_notify_parent_cldstop). Lineage
     // and ownership are validated as prepare does. Only a Linux child of a
     // Linux parent notifies, and only when SIGCHLD is caught or blocked by the
@@ -321,7 +364,8 @@ struct ChildExitLifecycle
         sched::ChildExitStatus status,
         Lookup&& lookup,
         RealBlocked&& real_blocked,
-        Notification& notification
+        Notification& notification,
+        JobLinks* checked = nullptr
     )
     {
         notification = Notification::skipped;
@@ -334,8 +378,7 @@ struct ChildExitLifecycle
         {
             return Status::invalid_argument("private child job state cause");
         }
-        if (child->state() == State::created || child->resources().personality != sched::UserPersonality::linux
-            || !child->parent_pid())
+        if (child->created() || child->resources().personality != sched::UserPersonality::linux || !child->parent_pid())
         {
             return Status::success();
         }
@@ -356,12 +399,19 @@ struct ChildExitLifecycle
             return Status::fault("private child job state lineage");
         }
         usize links = 0;
-        for (const auto id : parent->children())
+        if (checked)
         {
-            links += id == pid;
+            links = checked->unique(scheduler, *parent, *child);
+        }
+        else
+        {
+            for (const auto id : parent->children())
+            {
+                links += id == pid;
+            }
         }
         const auto* thread = scheduler.find_thread(child->parent_pid(), owner->lineage.parent_tid);
-        if (links != 1 || !thread || !thread->native_active || thread->state == State::exited)
+        if (links != 1 || !thread || !scheduler.live_native_tid(*parent, thread->tid))
         {
             return Status::fault("private child job state named parent thread");
         }
@@ -489,9 +539,8 @@ struct ChildExitLifecycle
     {
         const auto* parent = scheduler.find(pid);
         const auto* owner = lookup(pid);
-        const auto* thread = scheduler.find_thread(pid, replacement);
-        if (!parent || completed(*parent) || !owns(owner, pid) || !thread || thread->state == State::exited
-            || !thread->native_active)
+        if (!parent || completed(*parent) || !owns(owner, pid) || !replacement
+            || !scheduler.live_native_tid(*parent, replacement))
         {
             return Status::fault("private child lineage replacement owner");
         }
@@ -549,7 +598,7 @@ struct ChildExitLifecycle
         const auto* process = scheduler.find(pid);
         const auto* thread = scheduler.find_thread(pid, tid);
         auto* owner = lookup(pid);
-        if (!process || !thread || thread->state != State::exited || !owns(owner, pid)
+        if (!process || !thread || thread->slot_state != sched::ThreadSlotState::exited || !owns(owner, pid)
             || !cause.valid(Actions::max_signal))
         {
             return Status::fault("private child lineage thread completion");
@@ -562,14 +611,7 @@ struct ChildExitLifecycle
             }
             owner->lineage.leader_cause = cause;
         }
-        sched::ThreadId replacement{};
-        for (const auto& peer : process->thread_records())
-        {
-            if (peer.state != State::exited && peer.native_active && (!replacement || peer.tid < replacement))
-            {
-                replacement = peer.tid;
-            }
-        }
+        const auto replacement = scheduler.live_native_tid(*process);
         return replacement ? rebind(scheduler, pid, tid, replacement, lookup) : Status::success();
     }
 

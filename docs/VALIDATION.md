@@ -42,6 +42,16 @@ contents and a verified scratch disk. Reproduction commands are in
 [NATIVE_EXECUTION.md](NATIVE_EXECUTION.md), [ext4 storage](modules/ext4-storage.md)
 and the OS `docs/STORAGE.md` / `docs/VIRTIO_BLOCK.md`.
 
+## Source checks
+
+The `source-checks` job runs `scripts/test_kernel_memory.py` alongside the
+ext4 layout, native runtime split and formatting checks. The hosted model
+compares the kernel's memory routines with libc across alignments, overlaps
+and guarded page boundaries. The native width is required. The runner also
+builds the other x86 width (i386 or x86_64) when a separate C++ compile and
+link probe succeeds, and runs it when the host can execute the probe. A
+missing toolchain or unsupported execution is reported as a skip.
+
 ## SMP validation
 
 Kernel lanes and runners (this repository):

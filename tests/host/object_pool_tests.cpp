@@ -203,6 +203,7 @@ void lifecycle()
 {
     Provider provider;
     Pool pool(provider);
+    check(pool.empty(), "no waits before allocation");
     const usize constructors = Item::constructed, destructors = Item::destroyed;
     std::array<ObjectHandle, Pool::capacity> handles{};
     std::array<Item*, Pool::capacity> addresses{};
@@ -210,6 +211,7 @@ void lifecycle()
     {
         auto created = pool.create(u64(i + 1));
         check(created.ok(), "allocate every declared object slot");
+        check(!pool.empty(), "one or many live objects require a scan");
         handles[i] = created.value();
         auto object = pool.resolve(handles[i]);
         check(object.ok() && object.value()->value == i + 1, "construct target object in backing bytes");

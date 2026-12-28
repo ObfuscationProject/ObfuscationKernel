@@ -1,5 +1,10 @@
 #include "ok/fs/page_cache.hpp"
 
+#include "ok/arch/clock.hpp"
+#include "ok/smp/lock.hpp"
+#include "split_sync.hpp"
+#include "storage_work.hpp"
+
 namespace ok::fs
 {
 
@@ -24,20 +29,72 @@ StorageHousekeeping housekeeping_hook{};
 void* housekeeping_context{};
 u64 housekeeping_last{};
 bool housekeeping_ran{};
+SyncTicket periodic{};
 } // namespace
 
 void set_storage_housekeeping(StorageHousekeeping hook, void* context)
 {
+    if (periodic.mount)
+    {
+        static_cast<void>(periodic.poll(true));
+    }
+    periodic = {};
     housekeeping_hook = hook;
     housekeeping_context = context;
+    storage_deadline = hook ? 0 : ~u64{0};
     housekeeping_ran = false;
 }
 
-Status run_storage_housekeeping(u64 now_ns)
+Status stop_storage_housekeeping()
+{
+    housekeeping_hook = nullptr;
+    housekeeping_context = nullptr;
+    storage_deadline = ~u64{0};
+    if (!periodic.mount)
+    {
+        return {};
+    }
+    // The driver bounds each request by its own deadline. A limit here would
+    // give up on a slow but healthy disk, and a failed boundary is final.
+    const smp::SpinningScope spinning;
+    return periodic.poll(true);
+}
+
+namespace
+{
+Status advance_storage(u64 now_ns)
 {
     if (!housekeeping_hook)
     {
         return Status::success();
+    }
+#if defined(OK_KERNEL_FREESTANDING)
+    periodic.started = now_ns;
+    periodic.yield = [](u64 start)
+    {
+        const auto now = arch::monotonic_nanoseconds();
+        return now && now.value() - start >= 2'000'000;
+    };
+#endif
+    if (periodic.mount)
+    {
+        const auto status = periodic.poll();
+        if (periodic.mount)
+        {
+            return {};
+        }
+        if (!status)
+        {
+            housekeeping_hook = nullptr;
+            return status;
+        }
+        if (!std::exchange(periodic.retry, false))
+        {
+            return status;
+        }
+        // Helping a different checkpoint did not run the age check.
+        ++periodic.joins;
+        housekeeping_ran = false;
     }
     if (housekeeping_ran && now_ns >= housekeeping_last
         && now_ns - housekeeping_last < storage_housekeeping_interval_ns)
@@ -46,11 +103,39 @@ Status run_storage_housekeeping(u64 now_ns)
     }
     housekeeping_ran = true;
     housekeeping_last = now_ns;
+    const SyncScope scope(nullptr, periodic);
     const auto status = housekeeping_hook(housekeeping_context, now_ns);
+    if (!periodic.mount || !periodic.retry)
+    {
+        periodic.joins = 0;
+    }
+    if (periodic.mount)
+    {
+        return {};
+    }
     if (!status)
     {
         housekeeping_hook = nullptr;
     }
+    return status;
+}
+
+} // namespace
+
+Status run_storage_housekeeping(u64 now_ns)
+{
+    const auto status = advance_storage(now_ns);
+    if (!housekeeping_hook)
+    {
+        storage_deadline = ~u64{0};
+        return status;
+    }
+    // A yielded slice needs CPU time. For device waits the IRQ may arrive
+    // earlier, but a missed edge must not leave the journal asleep.
+    constexpr u64 retry_ns = 1'000'000;
+    const auto start = periodic.mount ? now_ns : housekeeping_last;
+    const auto delay = periodic.mount ? retry_ns : storage_housekeeping_interval_ns;
+    storage_deadline = periodic.mount && !periodic.waiting ? 0 : (start > ~u64{0} - delay ? ~u64{0} : start + delay);
     return status;
 }
 
@@ -212,8 +297,25 @@ Status FilePageCache::mark_dirty(u64 index)
     {
         return Status::invalid_argument("only an uptodate page can become dirty");
     }
-    descriptor->flags |= dirty_flag;
+    descriptor->flags = static_cast<u8>((descriptor->flags | dirty_flag) & ~submitted_flag);
     return Status::success();
+}
+
+Status FilePageCache::mark_submitted(u64 index)
+{
+    auto* descriptor = memory_ ? state(index) : nullptr;
+    if (!descriptor || !(descriptor->flags & dirty_flag))
+    {
+        return Status::invalid_argument("only a dirty page can be submitted");
+    }
+    descriptor->flags |= submitted_flag;
+    return Status::success();
+}
+
+bool FilePageCache::submitted(u64 index) const
+{
+    const auto* descriptor = memory_ ? state(index) : nullptr;
+    return descriptor && (descriptor->flags & submitted_flag);
 }
 
 Status FilePageCache::mark_clean(u64 index)
@@ -223,7 +325,7 @@ Status FilePageCache::mark_clean(u64 index)
     {
         return Status::not_found("file page is not cached");
     }
-    descriptor->flags &= static_cast<u8>(~dirty_flag);
+    descriptor->flags &= static_cast<u8>(~(dirty_flag | submitted_flag));
     return Status::success();
 }
 

@@ -48,11 +48,10 @@ public:
         return kernel_.native_udp_executor().status();
     }
 
-    Result<net::NativeUdpLink> link()
+    template <class Live>
+    Status activate_network(Live live)
     {
-        auto* extension = kernel_.extension();
-        return extension ? extension->network_link(kernel_)
-                         : Result<net::NativeUdpLink>{Status::not_initialized("Linux UDP link is unavailable")};
+        return kernel_.activate_network(live);
     }
 
     bool current(const sched::ProcessControlBlock& process)
@@ -91,7 +90,9 @@ concept OperationBackend = requires(
     { backend.scheduler() } -> std::same_as<sched::SchedulerState&>;
     { backend.service() } -> std::same_as<net::NativeUdpService&>;
     { backend.executor_status() } -> std::same_as<Status>;
-    { backend.link() } -> std::same_as<Result<net::NativeUdpLink>>;
+    {
+        backend.activate_network([] { return true; })
+    } -> std::same_as<Status>;
     { backend.current(process) } -> std::same_as<bool>;
     { backend.install(process, endpoint, cloexec, nonblock) } -> std::same_as<Result<i32>>;
     { backend.submit(frame) } -> std::same_as<Status>;
@@ -550,24 +551,22 @@ private:
             }
             if (!backend.service().configured())
             {
-                const auto link = backend.link();
-                // Extension callbacks may revoke the captured image, including
-                // on success. No service mutation follows a lost observation.
-                if (!access.live() || !backend.current(process))
+                auto live = [&] { return access.live() && backend.current(process); };
+                const auto activated = backend.activate_network(live);
+                if (!live())
                 {
                     return error<Target>(Error::e_io);
                 }
-                if (!link)
+                if (!activated
+                    && (backend.service().configured() || !backend.service().interface()
+                        || request.domain != static_cast<i32>(C::af_inet)))
                 {
-                    return status_error<Target>(link.status());
-                }
-                if (auto status = backend.service().configure(link.value()); !status)
-                {
-                    return status_error<Target>(status);
+                    return status_error<Target>(activated);
                 }
             }
             const auto endpoint = backend.service().open(
-                request.domain == static_cast<i32>(C::af_inet6) ? net::Family::ipv6 : net::Family::ipv4
+                request.domain == static_cast<i32>(C::af_inet6) ? net::Family::ipv6 : net::Family::ipv4,
+                process.credentials().euid
             );
             if (!endpoint)
             {
@@ -965,7 +964,7 @@ private:
             {
                 return error<Target>(Error::e_io);
             }
-            // Held for neighbour resolution: the interface transmits it later.
+            // Already delivered locally or held for neighbour resolution.
             if (!built.value())
             {
                 return static_cast<i64>(count);

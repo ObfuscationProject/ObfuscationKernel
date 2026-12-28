@@ -231,23 +231,40 @@ int main(int argc, char** argv)
     {
         Disk disk(original);
         Ext4MetadataTransaction writer;
-        const auto result = commit(disk, writer);
+        // The completion scan now covers every allocated inode beyond the old limit.
+        status(commit(disk, writer), "many-inode transaction");
+        const auto publication = published_oracle(original);
+        check(disk.durable == publication && disk.live == publication, "many-inode publication");
+        Ext4RecoveryCompletion<> recovery;
+        status(recovery.run(disk, {0, original.size() / 512}), "many-inode checkpoint");
         check(
-            !result && result.code() == StatusCode::no_memory && disk.writes == 0 && disk.flushes == 0
-                && disk.durable == original,
-            "inode budget mutation"
+            recovery.report().checked_inodes > 128 && disk.durable == completed_oracle(publication),
+            "many-inode checkpoint oracle"
         );
-        std::puts("PASS hosted ext4 transaction budget cases=1 writes=0 flushes=0");
+
+        // debugfs allocates the seed and the 129 empty files consecutively.
+        constexpr u32 last = update.inode + 129;
+        original[inode_offset(original, last) + 124] ^= 1;
+        Disk corrupt(original);
+        Ext4MetadataTransaction rejected;
+        check(
+            !commit(corrupt, rejected) && !corrupt.writes && !corrupt.flushes && corrupt.live == original
+                && corrupt.durable == original,
+            "late inode checksum must fail before publication"
+        );
+        std::puts("PASS hosted ext4 transaction budget cases=2 late_corruption_writes=0 flushes=0");
         return 0;
     }
     const std::filesystem::path out = argv[2];
     std::filesystem::create_directories(out);
     const Bytes publication = published_oracle(original), completion = completed_oracle(publication);
+    const u32 initial_sequence = be32(original, journal(original) + 24);
     Disk golden(original);
     Ext4MetadataTransaction writer;
     status(commit(golden, writer), "reference transaction");
     check(
-        writer.report().published() && writer.report().sequence == 5 && golden.writes == 7 && golden.flushes == 5,
+        writer.report().published() && writer.report().sequence == initial_sequence + 1 && golden.writes == 7
+            && golden.flushes == 5,
         "writer report"
     );
     check(golden.durable == publication && golden.live == publication, "independent publication oracle");
@@ -474,7 +491,7 @@ int main(int argc, char** argv)
     {
         auto b = original;
         std::copy_n(publication.begin() + j + 1024, 1024, b.begin() + j + 5120);
-        big32(b, j + 5120 + 8, 6);
+        big32(b, j + 5120 + 8, initial_sequence + 2);
         journal_record_crc(b, j + 5120, 1020);
         Disk disk(b);
         Ext4MetadataTransaction next;
@@ -488,11 +505,11 @@ int main(int argc, char** argv)
         Ext4MetadataTransaction next;
         status(commit(disk, next), "next completed transaction");
         const auto second = published_oracle(completion);
-        check(disk.durable == second && next.report().sequence == 8, "completed ring reuse oracle");
+        check(disk.durable == second && next.report().sequence == initial_sequence + 4, "completed ring reuse oracle");
         Ext4RecoveryCompletion<> recovery;
         status(recovery.run(disk, {0, original.size() / 512}), "second checkpoint");
         check(
-            disk.durable == completed_oracle(second) && recovery.report().journal_sequence == 10,
+            disk.durable == completed_oracle(second) && recovery.report().journal_sequence == initial_sequence + 6,
             "second checkpoint oracle"
         );
         ++cases;

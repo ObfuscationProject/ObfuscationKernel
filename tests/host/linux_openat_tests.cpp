@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 using namespace ok;
 namespace native = ok::user::native;
 namespace hw = ok::arch::execution;
@@ -181,6 +182,8 @@ public:
     LargeNode* child{};
     usize size = 0x8000'0000u;
     usize truncations{}, references{}, sync_calls{};
+    sched::SchedulerState* observer{};
+    u16 held{sched::invalid_description};
     Status next_sync{};
 
     Status sync() override
@@ -215,6 +218,19 @@ public:
 
     Status truncate(usize length) override
     {
+        // Hold the pending canonical entry across publication.
+        if (observer)
+        {
+            for (u16 i = 3; i < sched::max_open_descriptions; ++i)
+            {
+                if (auto* entry = observer->open_description(i); entry && entry->node == this)
+                {
+                    CHECK(observer->retain_description(i));
+                    held = i;
+                    break;
+                }
+            }
+        }
         ++truncations;
         size = length;
         return Status::success();
@@ -343,6 +359,13 @@ void test_profile(
     CHECK(kernel.posix().write(4, bytes).value() == sizeof(data) - 1);
     CHECK(kernel.posix().close(4));
     CHECK(open("/work/file", Open::create | Open::exclusive) == -17);
+    constexpr auto exclusive = Open::create | Open::exclusive;
+    CHECK(open("/work/link", exclusive) == -17);
+    CHECK(open("/work/file/", exclusive) == -20);
+    CHECK(open("/work/", exclusive) == -17);
+    CHECK(open("/work/.", exclusive) == -17);
+    CHECK(open("/work/..", exclusive) == -17);
+    CHECK(open("/missing/file", exclusive) == -2);
     CHECK(open("/work/file", Open::directory) == -20);
     CHECK(open("/work", 1) == -21);
     CHECK(open("/work", Open::truncate) == -21);
@@ -382,8 +405,12 @@ void test_profile(
     CHECK(kernel.posix().stat("/work/file").value().size == 2 * (sizeof(data) - 1));
     std::memset(mock::memory.data() + 128, 'a', 256);
     CHECK(call(posix::at_FDCWD, path_address, 0) == -36);
-    CHECK(open("/work/abcdefghijklmnopqrstuvwxyz0123456789", 0) == -36);
-    CHECK(open("/work/abcdefghijklmnopqrstuvwxyz0123456789", Open::create | Open::nofollow) == -36);
+    const auto limit = "/work/" + std::string(31, 'a');
+    CHECK(open(limit, exclusive) == 4 && kernel.posix().close(4));
+    CHECK(open(limit + "a", 0) == -36);
+    CHECK(open(limit + "a", Open::create | Open::nofollow) == -36);
+    CHECK(kernel.posix().unlink(limit));
+    CHECK(open(std::string(245, '/') + "/work/file", 0) == 4 && kernel.posix().close(4));
     if constexpr (lu::Codec<P>::profile.word_bytes == 8)
     {
         CHECK(open("/work/file", u64{1} << 40) == 4);
@@ -625,10 +652,49 @@ void test_legacy(
     );
 }
 
+template <typename Copy>
+void path_copies(Copy copy, StatusCode too_long)
+{
+    FixedString<256> result;
+    const auto read = [&](uptr address) { return copy({}, address, result); };
+    for (auto name : {"/f", "/a/b/f", "/a/b/c/d/e/f"})
+    {
+        put_path(name);
+        mock::copies = 0;
+        CHECK(read(path_address) && result.view() == name && mock::copies == 1);
+    }
+    constexpr auto path = "/run/wp10-42/d0/file0";
+    put_path(path);
+    mock::copies = 0;
+    CHECK(read(path_address) && result.view() == path && mock::copies == 1);
+    const auto boundary = hw::user_begin + hw::page_size;
+    put_path("abc", boundary - 4);
+    mock::forbidden = boundary;
+    mock::copies = 0;
+    CHECK(read(boundary - 4) && result.view() == "abc" && mock::copies == 1);
+    put_path("abc", boundary - 2);
+    CHECK(read(boundary - 2).code() == StatusCode::fault);
+    mock::forbidden = 0;
+    mock::copies = 0;
+    CHECK(read(boundary - 2) && result.view() == "abc" && mock::copies == 2);
+    mock::forbidden = path_address + 32;
+    CHECK(read(path_address) && result.view() == path);
+    mock::forbidden = path_address + 4;
+    CHECK(read(path_address).code() == StatusCode::fault);
+    mock::forbidden = 0;
+    CHECK(read(~uptr{0}).code() == StatusCode::fault);
+    std::memset(mock::memory.data() + 128, 'a', 256);
+    CHECK(read(path_address).code() == too_long);
+    mock::memory[128 + 255] = std::byte{};
+    CHECK(read(path_address) && result.size() == 255);
+}
+
 int main()
 {
     static Kernel kernel;
     CHECK(kernel.boot({}));
+    path_copies(native::string_from_user, StatusCode::overflow);
+    path_copies(user::linux_bootstrap::copy_pathname, StatusCode::name_too_long);
     auto made = kernel.scheduler().create_user_process(
         "openat",
         kernel.arch().make_user_context({hw::user_begin, hw::user_end - 4096})
@@ -639,10 +705,43 @@ int main()
     CHECK(kernel.posix().set_identity(0, 0));
     CHECK(kernel.vfs().create("/work", fs::NodeType::directory));
     CHECK(kernel.vfs().create("/large", fs::NodeType::directory));
+    const auto invoke = [&](syscall::Number number, std::array<uptr, 6> args)
+    {
+        bool complete = true;
+        const auto result = native::dispatch(kernel, pid, {static_cast<uptr>(number), args}, complete);
+        CHECK(complete);
+        return result;
+    };
+    const auto limit = "/work/" + std::string(31, 'n');
+    put_path(limit);
+    fs::path_metrics = {};
+    CHECK(invoke(syscall::Number::open, {path_address, posix::o_CREAT, 0644}) == 3 && kernel.posix().close(3));
+    CHECK(!fs::path_metrics.output_bytes);
+    CHECK(invoke(syscall::Number::stat, {path_address, hw::user_begin + 512}) == 0);
+    CHECK(fs::path_metrics.output_bytes == sizeof(ok_stat));
+    put_path(limit + "n");
+    CHECK(invoke(syscall::Number::open, {path_address, posix::o_CREAT, 0644}) == -36);
+    put_path(std::string(255 - limit.size(), '/') + limit);
+    CHECK(invoke(syscall::Number::open, {path_address}) == 3 && kernel.posix().close(3));
+    put_path(std::string(256, 'n'));
+    CHECK(invoke(syscall::Number::open, {path_address}) == -36);
+    CHECK(invoke(syscall::Number::stat, {path_address, hw::user_begin + 512}) == -36);
+    CHECK(invoke(syscall::Number::unlink, {path_address}) == -36);
+    put_path(limit, path_address + 512);
+    CHECK(invoke(syscall::Number::rename, {path_address + 512, path_address}) == -36);
+    CHECK(invoke(syscall::Number::symlink, {path_address, path_address + 512}) == -36);
+    CHECK(kernel.posix().unlink(limit));
     CHECK(kernel.posix().symlinkat("file", posix::at_FDCWD, "/work/link"));
     static LargeNode directory(true), large;
     directory.child = &large;
     CHECK(kernel.vfs().mount("/large", directory));
+    large.observer = &kernel.scheduler();
+    auto pinned = kernel.posix().open("/large/file", posix::o_WRONLY | posix::o_TRUNC);
+    large.observer = nullptr;
+    CHECK(pinned && large.held != sched::invalid_description);
+    CHECK(kernel.scheduler().open_description(large.held)->references == 2);
+    CHECK(kernel.posix().close(pinned.value()) && large.references == 1);
+    CHECK(kernel.scheduler().release_description(large.held) && !large.references);
     test_sync<lu::Profile::i386>(kernel, pid, large, 7, 4, 118, 148);
     test_sync<lu::Profile::x86_64>(kernel, pid, large, 14, 9, 74, 75);
     test_sync<lu::Profile::aarch64>(kernel, pid, large, 8, 0, 82, 83);

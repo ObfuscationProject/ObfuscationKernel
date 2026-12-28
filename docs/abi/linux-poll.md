@@ -1,4 +1,4 @@
-# Bounded Linux poll and null-mask ppoll
+# Bounded Linux poll and ppoll
 
 This slice adapts Linux `poll`, `ppoll` and `ppoll_time64` to the existing
 serialized boot-CPU descriptor wait mechanism. All ten architecture profiles
@@ -10,7 +10,7 @@ upstream archive authenticity.
 `pollfd` is an eight-byte target-endian record: signed 32-bit fd, 16-bit events,
 16-bit revents. Only revents is copied back. Linux's unsigned 32-bit nfds and
 signed 32-bit millisecond timeout are narrowed even on LP64. The current
-per-process limit is 32 records. Negative fds are ignored, invalid fds return
+per-process limit is 64 records. Negative fds are ignored, invalid fds return
 POLLNVAL, and ERR/HUP are independent of requested bits. Normal read/write aliases
 are translated explicitly, including MIPS POLLWRNORM == POLLOUT.
 
@@ -19,11 +19,12 @@ semantics. Native EOF readability and peer-error behavior are preserved. Linux
 empty EOF returns HUP without synthetic IN/RDNORM; a pipe write endpoint with
 capacity but no readers returns requested OUT/WRNORM together with ERR. The
 qualified providers remain regular files/directories, native console and pipes.
-Priority/band/socket readiness and epoll are not implemented. Bounded select/pselect
+See [desktop readiness](../modules/desktop-abi.md) for epoll and event counters. Bounded select/pselect
 uses the same wait engine; its set semantics are documented in linux-select.md.
 
-Both syscall boundaries copy descriptors into a typed `PollRequest` before common
-admission. The wait record retains each open description, including duplicate
+Both syscall boundaries import at most 16 records per copy. Larger inputs,
+retained descriptors and epoll reports use object pages. Admission failure
+unwinds partial allocations and acquired references. The wait record retains each open description, including duplicate
 entries, and stores output encoding and timeout-copy metadata. Subsequent user
 buffer mutation or fd reuse cannot redirect that wait. Completion is performed
 once by the runtime with the actual process personality; it does not redispatch
@@ -42,16 +43,21 @@ Linux's safe timespec addition and TIME64_MAX saturation, preserving large
 remaining intervals instead of narrowing them to the wait clock's capacity.
 
 Raw ppoll copies the remaining interval back after readiness, timeout or errors
-from descriptor admission/copyout, except for an original zero interval. A failed
-timeout copyout is ignored and never replaces that result. Invalid initial time
+from descriptor admission, re-arming or copyout, except for an original zero
+interval. A failed timeout copyout never replaces that result. Invalid initial time
 or mask admission returns before this copyback stage. Musl uses a temporary raw
 timespec, so its public ppoll leaves the application's timeout unchanged.
 
-Only null signal masks are admitted. A null mask ignores sigsetsize. For a
-non-null mask, size validation (16 bytes for MIPS, 8 elsewhere) precedes checked
-mask input; valid readable masks then return ENOSYS without a wait or timeout
-copyback. This deliberate boundary does not emulate atomic mask installation,
-signal interruption, EINTR/restart, libc cancellation, pthreads or signal delivery.
+A null signal mask leaves the thread's mask alone and ignores sigsetsize. For a
+non-null mask, size validation (16 bytes for MIPS, 8 elsewhere; EINVAL) precedes
+checked mask input (EFAULT). KILL and STOP are taken out of it. The mask then
+replaces the thread's own for the call, before descriptor input, and the old one
+comes back when the call ends. A caught signal the mask lets through ends a parked
+call with EINTR, also with SA_RESTART. Its handler starts under the temporary mask,
+and the saved frame restores the old one. Readiness and an expired timeout win over
+a pending signal. A build without `OK_NATIVE_SIGNAL_RUNTIME`, which some hosted
+models use, has no mask to install and returns ENOSYS for a valid one, without a
+wait or timeout copyback. The kernel targets always define it.
 
 The new generated Operation entries change exported ProfileData arrays. The new
 typed poll request/completion metadata and readiness policy API also require

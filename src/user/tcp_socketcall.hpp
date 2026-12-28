@@ -13,9 +13,8 @@ namespace ok::user::native
 // MIPS O32, 32-bit PowerPC). The selector and the argument array pointer are
 // saved registers; the arguments are `nargs` target words in user memory
 // (Linux net/socket.c). Accept and accept4 (5, 18) keep their copied accept
-// route (TcpAcceptCall); socketpair, sendmsg and recvmsg (8, 16, 17) are UNIX
-// calls; recvmmsg and sendmmsg are not served. Pure value helpers: callers
-// copy the words themselves.
+// route (TcpAcceptCall). Socketpair (8) stays with UNIX. The mmsg calls
+// are not served. Callers copy the words themselves.
 template <abi::linux_user::Profile Selected>
 requires abi::linux_user::SupportedProfile<Selected>
 struct TcpSocketcall final
@@ -79,6 +78,10 @@ struct TcpSocketcall final
                 return Call::setsockopt;
             case 15:
                 return Call::getsockopt;
+            case 16:
+                return Call::sendmsg;
+            case 17:
+                return Call::recvmsg;
             default:
                 return Call::none;
         }
@@ -124,6 +127,13 @@ struct TcpSocketcall final
                    : Status{};
     }
 
+    // Whether no other socket path decodes the selector: listen, send, recv,
+    // shutdown and setsockopt.
+    [[nodiscard]] static constexpr bool tcp_only(u32 selector)
+    {
+        return selector == 4 || selector == 9 || selector == 10 || selector == 13 || selector == 14;
+    }
+
     // One target word in the profile's byte order.
     [[nodiscard]] static u64 word(std::span<const std::byte> bytes)
     {
@@ -157,9 +167,8 @@ struct TcpSocketcall final
     }
 
     // Whether TCP owns the call, from the first two argument words. socket
-    // is TCP for SOCK_STREAM; getsockopt also serves UDP sockets (SO_ERROR,
-    // SO_TYPE), as the direct call does; every other call needs a TCP
-    // descriptor and is otherwise left to the UDP and UNIX paths.
+    // is TCP for SOCK_STREAM. Socket options also serve UDP sockets.
+    // Other descriptors stay with the UDP and UNIX paths.
     template <class Kind>
     requires requires(Kind kind, u64 fd) {
         { kind(fd) } -> std::same_as<Descriptor>;
@@ -180,7 +189,9 @@ struct TcpSocketcall final
         {
             return route.call;
         }
-        return route.call == Call::getsockopt && descriptor == Descriptor::udp ? route.call : Call::none;
+        return (route.call == Call::getsockopt || route.call == Call::setsockopt) && descriptor == Descriptor::udp
+                   ? route.call
+                   : Call::none;
     }
 };
 } // namespace ok::user::native

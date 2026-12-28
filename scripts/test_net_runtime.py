@@ -18,6 +18,7 @@ import sys
 TESTS = (
     'tcp_immediate_runtime_tests',
     'tcp_accept_transaction_tests',
+    'tcp_streams_tests',
     'native_udp_receive_tests',
     'linux_udp_operation_body_tests',
     'linux_udp_receive_order_tests',
@@ -61,7 +62,7 @@ def main():
     flags = ['-O1', '-g', '-frtti', '-Wall', '-Wextra', '-Wpedantic', '-Werror', '-ffunction-sections', '-fdata-sections']
     if args.sanitize:
         flags += ['-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-fno-omit-frame-pointer']
-    common = ['add_includedirs("include", "tests/host")', 'add_defines("OK_ARCH_TARGET_X86_64")',
+    common = ['add_includedirs("include", "tests/host")', 'add_defines("OK_ARCH_TARGET_X86_64", "OK_LOCK_DEBUG")',
               'add_cxxflags(' + ','.join(map(json.dumps, flags)) + ',{force=true})']
     project = ['set_project("net_runtime_hosted")', 'set_languages("cxx23")',
                'target("kernel-closure")', 'set_kind("static")', *common]

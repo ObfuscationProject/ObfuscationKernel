@@ -24,7 +24,7 @@ namespace
 using N = syscall::Number;
 constexpr uptr read_at = hw::user_begin + 0x2800;
 constexpr u64 sa_restart = 0x10000000;
-constexpr u64 linux_read = 0, linux_ioctl = 16;
+constexpr u64 linux_read = 0, linux_ioctl = 16, linux_readv = 19;
 constexpr u32 wait_completion = 0x4d20, lock_mutex = 0x4d21, wait_queue = 0x4d22, wait_uninterruptible = 0x4d23;
 usize linux_calls{};
 
@@ -57,6 +57,8 @@ struct Device final : ModuleFileOperations
     int passes{}, signal_on_pass{}, ready_on_pass{};
     u64 signal_pid{};
     u32 signal{};
+    unsigned restart_read{};
+    bool wake_read{};
     bool signal_first{}; // The signal arrives after the call entered, before the wait.
 
     Status open(ModuleFile& opened, const ModuleCall&) override
@@ -126,6 +128,15 @@ struct Device final : ModuleFileOperations
 
     i64 read(ModuleFile&, const ModuleCall& call, uptr buffer, usize size, u64&) override
     {
+        if (restart_read && !--restart_read)
+        {
+            if (wake_read)
+            {
+                native_module_file_wake(file);
+            }
+            enqueue(*kernel_ptr, signal_pid, signal_pid, 10);
+            return module_restart_syscall;
+        }
         if (!queued)
         {
             return -11;
@@ -181,7 +192,7 @@ bool step_into(Kernel& kernel, u64 pid, u64 tid)
 }
 
 // The Linux x86_64 syscall instruction at `site`, entered through step().
-void enter(Kernel& kernel, u64 pid, u64 tid, u64 number, u64 a0, u64 a1, u64 a2)
+void enter(Kernel& kernel, u64 pid, u64 tid, u64 number, u64 a0, u64 a1, u64 a2, u64 a3 = 0)
 {
     auto& thread = thread_of(kernel, pid, tid);
     frame(thread);
@@ -190,6 +201,7 @@ void enter(Kernel& kernel, u64 pid, u64 tid, u64 number, u64 a0, u64 a1, u64 a2)
     thread.native_frame.registers[9] = a0;
     thread.native_frame.registers[10] = a1;
     thread.native_frame.registers[11] = a2;
+    thread.native_frame.registers[5] = a3;
     *user(site) = std::byte{0x0f};
     *user(site + 1) = std::byte{0x05};
     mock::entry_trap = {hw::TrapKind::syscall, 256};
@@ -246,18 +258,309 @@ bool bound(Kernel& kernel, u64 pid)
            && thread.wait_reason == sched::ThreadWaitReason::device_read;
 }
 
+void unix_ready_before_binding(Kernel& kernel, bool peek)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& scheduler = kernel.scheduler();
+    auto& process = *scheduler.find(pid);
+    auto pair = scheduler.create_unix_socketpair(process.resources());
+    CHECK(pair);
+    const auto fd = pair.value()[0];
+    caught(kernel, pid, 10, true);
+    enter(kernel, pid, pid, 45, fd, read_at, 16, peek ? 2 : 0); // recvfrom
+    auto& thread = thread_of(kernel, pid, pid);
+    const auto origin = native::syscall_origins.identity(process, thread);
+    const auto ticket = thread.wait_registration.ticket();
+    const auto key = thread.wait_key;
+    CHECK(thread.wait_registration.pending(ticket) && thread.wait_reason == sched::ThreadWaitReason::pipe_read);
+    CHECK(origin.capture);
+    if (peek)
+    {
+        native::syscall_origins.release_terminal(origin, thread.native_frame, false);
+    }
+    CHECK(scheduler.complete_wait(ticket, sched::WaitCompletion::ready));
+    enqueue(kernel, pid, pid, 10);
+    if (peek)
+    {
+        native::bind_descriptor_wait(kernel, process, thread);
+        const auto binding = native::syscall_origins.bound_module_call(origin, thread.native_frame);
+        expect(
+            binding && binding->ticket == ticket && binding->key == key
+            && binding->reason == sched::ThreadWaitReason::pipe_read
+        );
+        expect(native::private_terminal_signal_complete(kernel, process, thread));
+    }
+    else
+    {
+        expect(native::private_pipe_signal_complete(kernel, process, thread));
+    }
+    expect(!thread.syscall_pending && thread.native_frame.pc == site);
+    release(kernel, pid);
+}
+
+void resume_parked_connect(Kernel& kernel, bool reinstall)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& scheduler = kernel.scheduler();
+    auto& process = *scheduler.find(pid);
+    const auto socket = [&]
+    {
+        const auto fd = scheduler.create_unix_socket(process.resources());
+        CHECK(fd);
+        return fd.value();
+    };
+    const auto id = [&](i32 fd) { return process.fd_table().entry(fd)->description; };
+    const sched::UnixPeerCredentials peer{pid, 0, 0};
+    const std::string_view first{"\0a", 2}, second{"\0b", 2};
+    const auto listener = id(socket()), other = id(socket());
+    CHECK(scheduler.bind_unix_abstract(listener, first));
+    CHECK(scheduler.bind_unix_abstract(other, second));
+    CHECK(scheduler.listen_unix_socket(listener, 1, peer));
+    CHECK(scheduler.listen_unix_socket(other, 1, peer));
+    CHECK(scheduler.connect_unix_socket(id(socket()), nullptr, peer, first));
+    const auto fd = socket();
+    const auto alias = kernel.posix().duplicate(fd);
+    CHECK(alias);
+    const auto replacement = reinstall ? id(alias.value()) : id(socket());
+    std::memcpy(user(read_at), "\1\0\0a", 4);
+    enter(kernel, pid, pid, 42, fd, read_at, 4); // connect
+    auto& thread = process.leader();
+    CHECK(thread.syscall_pending && thread.wait_registration.active());
+    CHECK(scheduler.install_descriptor(process.resources(), fd, replacement));
+    if (!reinstall)
+    {
+        CHECK(scheduler.connect_unix_socket(id(alias.value()), nullptr, peer, second));
+        CHECK(!thread.wait_registration.active());
+    }
+    CHECK(scheduler.listen_unix_socket(listener, 2, peer));
+    resume(kernel, pid, pid);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == -9);
+    expect(!scheduler.unix_name(replacement, true));
+    // A new call can use the replacement and the room left in the queue.
+    enter(kernel, pid, pid, 42, fd, read_at, 4);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == 0);
+    release(kernel, pid);
+}
+
+// File locks share the descriptor wait binding and its signal decision.
+void parked_lock(Kernel& kernel, bool record, bool restart)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto pipe = kernel.posix().pipe();
+    CHECK(pipe);
+    auto& process = *kernel.scheduler().find(pid);
+    auto& thread = thread_of(kernel, pid, pid);
+    const auto fd = pipe.value()[1];
+    const auto id = process.fd_table().entry(pipe.value()[0])->description;
+    const auto key = sched::lock_file_key(id, *kernel.scheduler().open_description(id));
+    static sched::ProcessResources other;
+    sched::RecordLock blocker{key, pid + 1, &other, 0, 99, 1};
+    if (record)
+    {
+        expect(kernel.scheduler().record_lock(blocker, false, false).ok());
+        std::memset(user(read_at), 0, 32);
+        *user(read_at) = std::byte{1};
+    }
+    else
+    {
+        expect(kernel.scheduler().flock(key, id, 2, false).ok());
+    }
+    caught(kernel, pid, 10, restart);
+    enter(kernel, pid, pid, record ? 72 : 73, fd, record ? 7 : 1, record ? read_at : 0);
+    expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
+    const auto target = process.fd_table().entry(fd)->description;
+    expect(kernel.scheduler().open_description(target)->references == 2);
+    enqueue(kernel, pid, pid, 10);
+    expect(native::private_terminal_signal_ready(kernel, process, thread));
+    if (!restart)
+    {
+        // The unlock wins after signal selection, before signal completion.
+        const auto ticket = thread.wait_registration.ticket();
+        if (record)
+        {
+            blocker.type = 2;
+            CHECK(kernel.scheduler().record_lock(blocker, false, false));
+        }
+        else
+        {
+            CHECK(kernel.scheduler().flock(key, id, 8, false));
+        }
+        expect(thread.wait_registration.completion() == sched::WaitCompletion::ready);
+        expect(kernel.scheduler().signal_wait(ticket) == sched::SchedulerState::WaitClaim::completed);
+    }
+    if (restart)
+    {
+        resume(kernel, pid, pid);
+        expect(!thread.syscall_pending && thread.native_frame.pc == handler);
+    }
+    else
+    {
+        expect(native::private_terminal_signal_complete(kernel, process, thread));
+        expect(!thread.syscall_pending && thread.native_frame.pc == site + 2 && result_of(kernel, pid, pid) == -4);
+        expect(native::private_signal_deliver(kernel, process, thread) && thread.native_frame.pc == handler);
+    }
+    expect(kernel.scheduler().open_description(target)->references == 1);
+    if (record)
+    {
+        blocker.type = 2;
+        expect(kernel.scheduler().record_lock(blocker, false, false).ok());
+    }
+    release(kernel, pid);
+}
+
+// A sibling can replace the descriptor or change the shared offset while the caller sleeps.
+void resume_parked_lock(Kernel& kernel, bool record, bool replace)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& s = kernel.scheduler();
+    auto& process = *s.find(pid);
+    auto& thread = process.leader();
+    auto pair = kernel.posix().pipe();
+    auto other = kernel.posix().pipe();
+    CHECK(pair && other);
+    const auto fd = pair.value()[1];
+    const auto id = process.fd_table().entry(fd)->description;
+    const auto reader = process.fd_table().entry(pair.value()[0])->description;
+    const auto replacement = process.fd_table().entry(other.value()[1])->description;
+    const auto key = sched::lock_file_key(id, *s.open_description(id));
+    static sched::ProcessResources holder;
+    sched::RecordLock conflict{key, pid + 1, &holder, 0, 99, 1};
+    auto alias = kernel.posix().duplicate(fd);
+    CHECK(alias);
+    if (record)
+    {
+        CHECK(s.record_lock(conflict, false, false));
+        s.open_description(id)->offset = 23;
+        std::memset(user(read_at), 0, 32);
+        *user(read_at) = std::byte{1};
+        *user(read_at + 2) = std::byte{1}; // SEEK_CUR
+        *user(read_at + 8) = std::byte{2};
+        *user(read_at + 16) = std::byte{5};
+    }
+    else
+    {
+        CHECK(s.flock(key, reader, 2, false));
+    }
+    enter(kernel, pid, pid, record ? 72 : 73, fd, record ? 7 : 2, record ? read_at : 0);
+    expect(thread.syscall_pending && bound(kernel, pid));
+    if (replace)
+    {
+        CHECK(s.install_descriptor(process.resources(), fd, replacement));
+    }
+    if (record)
+    {
+        s.open_description(id)->offset = 250;
+        std::memset(user(read_at), 0xff, 32);
+        if (!replace)
+        {
+            // A wake that loses the race for the lock has to rearm.
+            s.wake_waiters(sched::ThreadWaitReason::device_read, sched::record_wait_key(key));
+            resume(kernel, pid, pid);
+            expect(thread.syscall_pending && bound(kernel, pid));
+        }
+        conflict.type = 2;
+        CHECK(s.record_lock(conflict, false, false));
+    }
+    else
+    {
+        CHECK(s.flock(key, reader, 8, false));
+    }
+    resume(kernel, pid, pid);
+    expect(!thread.syscall_pending && result_of(kernel, pid, pid) == (record && replace ? -9 : 0));
+    expect(s.open_description(id)->references == (replace ? 1u : 2u));
+    if (record)
+    {
+        conflict.type = 1;
+        CHECK(s.record_lock(conflict, true, false));
+        expect(
+            replace ? !conflict.owner
+                    : conflict.owner == &process.resources() && conflict.first == 25 && conflict.last == 29
+        );
+    }
+    else
+    {
+        expect(s.flock(key, reader, 2, false).code() == StatusCode::would_block);
+        CHECK(s.flock(key, id, 8, false));
+        expect(s.flock_count() == 0);
+    }
+    release(kernel, pid);
+}
+
+void retire_parked_lock(Kernel& kernel, bool exec)
+{
+    const auto pid = create(kernel);
+    activate(kernel, pid, pid);
+    auto& s = kernel.scheduler();
+    auto& process = *s.find(pid);
+    auto pair = kernel.posix().pipe();
+    CHECK(pair);
+    const auto fd = pair.value()[1];
+    const auto id = process.fd_table().entry(fd)->description;
+    const auto reader = process.fd_table().entry(pair.value()[0])->description;
+    const auto key = sched::lock_file_key(id, *s.open_description(id));
+    CHECK(s.flock(key, reader, 2, false));
+    enter(kernel, pid, pid, 73, fd, 2, 0);
+    CHECK(bound(kernel, pid));
+    CHECK(s.close_descriptor(process.resources(), fd));
+    CHECK(s.open_description(id) && s.open_description(id)->references == 1);
+    if (exec)
+    {
+        native::ExecRetirement retirement(process, pid);
+        retirement.consume(kernel, process);
+        CHECK(!s.open_description(id));
+    }
+    release(kernel, pid);
+    CHECK(!s.open_description(id));
+}
+
+// A post-link interruption needs a fresh ticket even if the first was woken.
+void restart_after_link(Kernel& kernel, bool wake)
+{
+    const auto pid = create(kernel);
+    const auto fd = open_node(kernel, pid);
+    caught(kernel, pid, 10, true);
+    device.signal_pid = pid;
+    device.restart_read = 2;
+    device.wake_read = wake;
+    enter(kernel, pid, pid, linux_read, fd, read_at, 16);
+    auto& thread = thread_of(kernel, pid, pid);
+    expect(thread.syscall_pending && bound(kernel, pid) && !device.restart_read);
+    expect(native::private_terminal_signal_complete(kernel, *kernel.scheduler().find(pid), thread));
+    expect(!thread.syscall_pending && thread.native_frame.pc == site && result_of(kernel, pid, pid) == linux_read);
+    release(kernel, pid);
+}
+
 // A blocking read parks; a caught signal interrupts it. Without SA_RESTART
 // EINTR (completed through the family); with it, end to end through step():
 // the restart publication, then the handler frame, then the restarted read
 // gets the data. The module's queue is untouched by the interruption.
-void parked_read(Kernel& kernel, bool restart)
+void parked_read(Kernel& kernel, bool restart, bool vectored)
 {
     const auto pid = create(kernel);
     const auto fd = open_node(kernel, pid);
     caught(kernel, pid, 10, restart);
     auto& process = *kernel.scheduler().find(pid);
     auto& thread = thread_of(kernel, pid, pid);
-    enter(kernel, pid, pid, linux_read, static_cast<u64>(fd), read_at, 16);
+    const auto read = [&]
+    {
+        if (vectored)
+        {
+            // The last vector sees EAGAIN after the five bytes have moved.
+            constexpr uptr at = read_at + 64;
+            const native::PipeVector vectors[]{{0, 0}, {read_at, 5}, {read_at + 5, 1}};
+            std::memcpy(user(at), vectors, sizeof(vectors));
+            enter(kernel, pid, pid, linux_readv, static_cast<u64>(fd), at, 3);
+        }
+        else
+        {
+            enter(kernel, pid, pid, linux_read, static_cast<u64>(fd), read_at, 16);
+        }
+    };
+    read();
     expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
     expect(native::private_signal_admit_blocked(kernel, process, thread));
     expect(!native::private_terminal_signal_ready(kernel, process, thread));
@@ -276,7 +579,7 @@ void parked_read(Kernel& kernel, bool restart)
         resume(kernel, pid, pid);
         expect(!thread.syscall_pending && thread.native_frame.pc == handler);
         // The handler returned (sigreturn): the restarted read waits again, then the data.
-        enter(kernel, pid, pid, linux_read, static_cast<u64>(fd), read_at, 16);
+        read();
         expect(thread.syscall_pending && bound(kernel, pid));
         device.fill("again");
         resume(kernel, pid, pid);
@@ -330,6 +633,16 @@ void completion_wait(Kernel& kernel, bool restart)
     enter(kernel, pid, pid, linux_ioctl, static_cast<u64>(fd), wait_completion, 0);
     expect(device.waits == waits + 1 && device.interrupted == interrupted + 1 && device.done.done == 0);
     expect(thread.syscall_pending && thread.state == sched::ProcessState::blocked && bound(kernel, pid));
+    if (restart)
+    {
+        const auto ticket = thread.wait_registration.ticket();
+        const auto key = thread.wait_key;
+        CHECK(kernel.scheduler().complete_wait(ticket, sched::WaitCompletion::ready));
+        expect(native::arm_module_retry(kernel.scheduler(), process, thread, ticket, key, mock::now));
+        auto stale = ticket;
+        ++stale.generation;
+        expect(!native::arm_module_retry(kernel.scheduler(), process, thread, stale, key, mock::now));
+    }
     expect(native::private_terminal_signal_ready(kernel, process, thread));
     expect(native::private_terminal_signal_complete(kernel, process, thread));
     expect(!thread.syscall_pending);
@@ -452,6 +765,12 @@ usize family_rows(usize number_slot, std::array<int, 3> slots)
         frame.registers[slots[2]] = 0;
         return frame;
     };
+    auto lock = frame_of(lu::Operation::ioctl, 1);
+    lock.registers[number_slot] = lu::DesktopCodec<P>::flock;
+    expect(A::family(lock) == A::Family::module_call);
+    const auto command = native::RecordLockCodec<P>::narrow ? native::RecordLockCodec<P>::get64 + 2 : 7;
+    const auto fcntl = C::syscall_number(lu::Operation::fcntl64) ? lu::Operation::fcntl64 : lu::Operation::fcntl;
+    expect(A::family(frame_of(fcntl, command)) == A::Family::module_call);
     expect(A::family(frame_of(lu::Operation::ioctl, 0xc0106443)) == A::Family::module_call);
     expect(
         A::family(frame_of(
@@ -489,8 +808,26 @@ int main()
         + family_rows<lu::Profile::rv64>(17, {10, 11, 12}) + family_rows<lu::Profile::rv32>(17, {10, 11, 12})
         + family_rows<lu::Profile::loongarch64>(11, {4, 5, 6}) + family_rows<lu::Profile::mips>(2, {4, 5, 6})
         + family_rows<lu::Profile::mips64>(2, {4, 5, 6}) + family_rows<lu::Profile::ppc>(0, {3, 4, 5});
-    parked_read(kernel, false);
-    parked_read(kernel, true);
+    for (bool record : {false, true})
+    {
+        parked_lock(kernel, record, false);
+        parked_lock(kernel, record, true);
+        resume_parked_lock(kernel, record, true);
+        resume_parked_lock(kernel, record, false);
+    }
+    retire_parked_lock(kernel, true);
+    retire_parked_lock(kernel, false);
+    unix_ready_before_binding(kernel, true);
+    unix_ready_before_binding(kernel, false);
+    resume_parked_connect(kernel, false);
+    resume_parked_connect(kernel, true);
+    restart_after_link(kernel, false);
+    restart_after_link(kernel, true);
+    for (bool vectored : {false, true})
+    {
+        parked_read(kernel, false, vectored);
+        parked_read(kernel, true, vectored);
+    }
     wake_and_signal(kernel);
     completion_wait(kernel, false);
     completion_wait(kernel, true);

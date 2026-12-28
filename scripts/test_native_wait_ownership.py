@@ -11,10 +11,12 @@ import tempfile
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sanitize', action='store_true')
+    parser.add_argument('--storage', action='store_true', help='exercise charged process and lease storage')
     parser.add_argument('--cxx', default=os.environ.get('CXX', 'g++'))
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    sources = [root/'tests/host/native_wait_ownership_tests.cpp']
+    test = 'native_task_storage_tests.cpp' if args.storage else 'native_wait_ownership_tests.cpp'
+    sources = [root/'tests/host'/test]
     for directory in ('core', 'rescue', 'driver', 'fs', 'gui', 'interrupt', 'ipc', 'memory',
                       'net', 'posix', 'sched', 'smp', 'syscall', 'user'):
         sources.extend(path for path in sorted((root/'src'/directory).rglob('*.cpp'))
@@ -25,6 +27,7 @@ def main():
         subprocess.run([*shlex.split(args.cxx), '-std=c++23', '-O1' if args.sanitize else '-O2', '-g', '-Wall', '-Wextra',
                         '-Wpedantic', '-Werror', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
                         *(['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if args.sanitize else []),
+                        *(['-DOK_HOSTED_OWNER_ROWS', '-DOK_NATIVE_SIGNAL_RUNTIME'] if args.storage else []),
                         '-DOK_ARCH_TARGET_X86_64', '-I', str(root/'include'),
                         *(str(path) for path in sources), '-o', str(executable)], check=True)
         subprocess.run([str(executable)], check=True)

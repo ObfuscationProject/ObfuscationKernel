@@ -6,11 +6,13 @@ all-ten Debug/Release producer/consumer matrix, native/musl parent/fork/exec,
 additional epoch0/2040 boots on all four positive profiles and a forced shared
 x86 rebuild passed. Source capability and broader limits below remain explicit.
 
-The native runtime initializes one RTC anchor after execution mappings and the
-monotonic clock, before the initial image runs. Unavailable RTC does not prevent
-boot. Fork, exec, process switching and runtime retry never rebase or retry the
-first acquisition. Capability diagnostics retain unknown UTC accuracy, source
-resolution and acquisition interval. No RTC register is written.
+The kernel initializes one RTC anchor after the monotonic clock starts.
+The paired OS may request it during root mount, before
+the native runtime does so at startup. Unavailable RTC does not prevent boot. Fork, exec,
+process switching and runtime retry never rebase or retry the first
+acquisition. Capability diagnostics retain unknown UTC accuracy, source
+resolution and acquisition interval. Boot may enable the LS7A calendar.
+No reader sets the date or time.
 
 Native and Linux clock_gettime/getres support realtime0 and monotonic1 through
 one checked hardware provider. Unsupported IDs return EINVAL. Valid NULL getres
@@ -34,10 +36,10 @@ microseconds, ignores its historical timezone argument and accepts NULL timeval
 without sampling. The trusted syscall table shares the epoch provider but keeps
 its explicitly simulated monotonic and sleep model separate.
 
-Only retained QEMU ARM32/AArch64/RV32/RV64 profiles have positive foundation RTC
-qualification, within the nonwrapped source range. The other six retain honest
-unavailability. Source, privilege, endianness and MMIO lifecycle constraints from
-`QUALIFIED_REALTIME.md` still apply. SMP, suspend, migration, clock setting,
+The original foundation qualified only ARM32/AArch64/RV32/RV64. All ten
+retained QEMU profiles now select a reader. The LS7A and DS1338 still need
+guest qualification. See [Qualified realtime](QUALIFIED_REALTIME.md) for
+source ranges, privilege, byte order and MMIO access. SMP, suspend, migration, clock setting,
 filesystem timestamps, Linux stat and physical hardware are outside this slice.
 
 Pinned musl1.2.5 clock_gettime handles syscall errors; time/gettimeofday wrappers

@@ -4,6 +4,7 @@
 // ofd_table); epoll_wait runs the common readiness wait (wait.cpp) over an
 // instance's registrations.
 #include "ok/user/linux_desktop.hpp"
+#include "ok/user/linux_record_lock.hpp"
 #include "private.hpp"
 
 namespace ok::user::native
@@ -16,46 +17,19 @@ struct DesktopTarget
 {
     u16 id{sched::invalid_description};
     const sched::OpenFileDescription* description{};
+    sched::PinnedDescription pin{};
 };
 
-DesktopTarget desktop_target(Kernel& kernel, const sched::ProcessControlBlock& process, i64 fd)
+DesktopTarget desktop_target(Kernel& kernel, sched::ProcessControlBlock& process, i64 fd)
 {
     if (fd < 0 || fd >= static_cast<i64>(sched::max_process_fds))
     {
         return {};
     }
-    const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    if (!slot || !slot->used)
-    {
-        return {};
-    }
-    const auto* description = kernel.scheduler().open_description(slot->description);
-    if (!description || !description->used || !description->references)
-    {
-        return {};
-    }
-    return {slot->description, description};
+    auto pin = kernel.scheduler().pin_descriptor(process.resources(), static_cast<i32>(fd), true);
+    return {pin.id(), pin.get(), std::move(pin)};
 }
 
-// The file a flock names (Linux locks the inode): the node, the shared file,
-// the pipe; any other description stands for itself.
-u64 flock_key(u16 id, const sched::OpenFileDescription& description)
-{
-    if (description.node)
-    {
-        return 0x1000000000000000ULL ^ static_cast<u64>(reinterpret_cast<uptr>(description.node));
-    }
-    if (description.native_shared_file)
-    {
-        return 0x2000000000000000ULL | (description.native_shared_file.generation << 16)
-               | description.native_shared_file.slot;
-    }
-    if (description.pipe != sched::invalid_description)
-    {
-        return 0x3000000000000000ULL | description.pipe;
-    }
-    return 0x4000000000000000ULL | id;
-}
 } // namespace
 
 // How soon a parked signalfd read re-checks the pending signals: no wake
@@ -66,10 +40,11 @@ constexpr u64 signalfd_retry_ns = 10'000'000;
 // maximum), a timerfd (readable with an unread expiration) or a signalfd
 // (readable while the polling thread has a selected signal pending). An
 // epoll instance is wait.cpp's (nested_epoll_events).
-bool desktop_poll_events(Kernel& kernel, const PollWait& wait, u16 description_id, u16& events)
+bool desktop_poll_events(Kernel& kernel, PollWait& wait, usize index, u16& events)
 {
-    const auto* description = kernel.scheduler().open_description(description_id);
-    if (!description || !description->references || !description->desktop)
+    const auto description_id = wait.descriptions[index];
+    const auto* description = kernel.scheduler().referenced_description(description_id);
+    if (!description || !description->desktop)
     {
         return false;
     }
@@ -97,9 +72,14 @@ bool desktop_poll_events(Kernel& kernel, const PollWait& wait, u16 description_i
             {
                 events = OK_POLLERR;
             }
-            else if (ready.value().readable)
+            else
             {
-                events = OK_POLLIN;
+                wait.watch_timer(ready.value().next);
+                if (wait.epoll)
+                {
+                    wait.reports[index].stamp_now = ready.value().stamp & ~sched::epoll_edge_valid;
+                }
+                events = ready.value().readable ? OK_POLLIN : 0;
             }
             break;
         case sched::DesktopKind::signalfd:
@@ -326,6 +306,62 @@ i64 desktop_vector_io(
     }
     return result;
 }
+
+constinit ThreadTable<LockWait> lock_waits{};
+
+void cancel_descriptor_waits(Kernel& kernel, sched::ProcessId pid)
+{
+    cancel_file_requests(kernel, pid);
+    cancel_lock_waits(kernel, pid);
+    cancel_pipe_waits(kernel, pid);
+    cancel_pty_waits(kernel, pid);
+}
+
+static sched::PinnedDescription take_lock_pin(sched::SchedulerState& scheduler, u16 id)
+{
+    return {scheduler, id, scheduler.open_description(id), true};
+}
+
+void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid)
+{
+    auto& scheduler = kernel.scheduler();
+    auto* process = scheduler.find(pid);
+    if (!process)
+    {
+        return;
+    }
+    for (auto& slot : lock_waits.block(process->process_slot()))
+    {
+        if (slot.ticket.owner == pid && (!tid || slot.ticket.thread == tid))
+        {
+            const auto wait = std::exchange(slot, {});
+            static_cast<void>(scheduler.complete_wait(wait.ticket, sched::WaitCompletion::cancelled));
+            const auto pin = take_lock_pin(scheduler, wait.description);
+        }
+    }
+}
+
+std::optional<i64> resume_lock(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
+)
+{
+    const auto index = process.thread_index(thread);
+    if (index >= lock_waits.size() || lock_waits[index].ticket.thread != thread.tid)
+    {
+        return std::nullopt;
+    }
+    const auto wait = std::exchange(lock_waits[index], {});
+    auto pin = take_lock_pin(kernel.scheduler(), wait.description);
+    if (thread.wait_registration.ticket() != wait.ticket
+        || thread.wait_registration.completion() != sched::WaitCompletion::ready)
+    {
+        return -125;
+    }
+    return blocking_lock(kernel.scheduler(), process, pin, wait.fd, wait.request, wait.flock, complete);
+}
 } // namespace runtime_detail
 
 i64 desktop_epoll_create(Kernel& kernel, sched::ProcessId pid, bool close_on_exec)
@@ -443,36 +479,10 @@ i64 desktop_epoll_wait(
     {
         return -14;
     }
-    std::array<sched::EpollEntry, sched::max_epoll_entries> entries{};
-    auto count = kernel.scheduler().epoll_registrations(epoll.id, entries);
-    if (!count)
-    {
-        return error(count.status());
-    }
-    std::array<ok_pollfd, sched::max_epoll_entries> descriptors{};
-    std::array<u16, sched::max_epoll_entries> descriptions{};
-    std::array<u64, sched::max_epoll_entries> data{};
-    std::array<u32, sched::max_epoll_entries> events{};
-    std::array<u64, sched::max_epoll_entries> edges{};
-    for (usize index = 0; index < count.value(); ++index)
-    {
-        const auto& entry = entries[index];
-        // EPOLLIN/PRI/OUT/RDNORM/RDBAND/WRNORM/WRBAND are poll's bits.
-        descriptors[index] = {entry.fd, static_cast<i16>(entry.events & 0x3c7u), 0};
-        descriptions[index] = entry.description;
-        data[index] = entry.data;
-        events[index] = entry.events;
-        edges[index] = entry.edge_valid ? (u64{1} << 32) | entry.edge_stamp : 0;
-    }
-    timing.descriptors = {descriptors.data(), count.value()};
     timing.linux_events = true;
     timing.read_normal = 0x40;   // EPOLLRDNORM
     timing.write_normal = 0x100; // EPOLLWRNORM
     layout.epoll = epoll.id;
-    layout.descriptions = {descriptions.data(), count.value()};
-    layout.data = {data.data(), count.value()};
-    layout.events = {events.data(), count.value()};
-    layout.edges = {edges.data(), count.value()};
     timing.epoll = layout;
     return begin_poll(kernel, pid, timing, complete);
 }
@@ -499,15 +509,51 @@ i64 desktop_eventfd(
     return fd ? static_cast<i64>(fd.value()) : error(fd.status());
 }
 
+i64 blocking_lock(
+    sched::SchedulerState& scheduler,
+    sched::ProcessControlBlock& process,
+    sched::PinnedDescription& pin,
+    i32 fd,
+    sched::RecordLock request,
+    u32 flock,
+    bool& complete
+)
+{
+    auto* thread = scheduler.current_thread();
+    if (!thread || thread->owner != process.pid())
+    {
+        return -3;
+    }
+    const auto status = flock ? scheduler.flock(request.key, pin.id(), flock, true)
+                              : scheduler.record_lock(request, false, true, &process.resources(), fd, pin.id());
+    if (status.code() == StatusCode::would_block)
+    {
+        const auto ticket = thread->wait_registration.ticket();
+        lock_waits[ticket.index] = {ticket, request, fd, pin.take_reference(), flock};
+        complete = false;
+        return -11;
+    }
+    if (status.code() == StatusCode::busy)
+    {
+        return -35;
+    }
+    if (status.code() == StatusCode::no_memory)
+    {
+        return -37;
+    }
+    return status ? 0 : error(status);
+}
+
 i64 desktop_flock(Kernel& kernel, sched::ProcessId pid, i32 fd, u32 operation, bool nonblocking, bool& complete)
 {
-    auto* process = kernel.scheduler().find(pid);
+    auto& scheduler = kernel.scheduler();
+    auto* process = scheduler.find(pid);
     if (!process)
     {
         return -3;
     }
-    const auto target = desktop_target(kernel, *process, fd);
-    if (!target.description)
+    auto pin = scheduler.pin_descriptor(process->resources(), fd, true);
+    if (!pin)
     {
         return -9;
     }
@@ -515,15 +561,15 @@ i64 desktop_flock(Kernel& kernel, sched::ProcessId pid, i32 fd, u32 operation, b
     {
         return -22;
     }
-    const bool park = !nonblocking && operation != 8;
-    const auto status = kernel.scheduler().flock(flock_key(target.id, *target.description), target.id, operation, park);
-    if (status.code() == StatusCode::would_block)
+    const auto key = sched::lock_file_key(pin.id(), *pin.get());
+    if (!nonblocking && operation != 8)
     {
-        if (park)
-        {
-            complete = false; // Re-dispatched when a holder unlocks.
-        }
-        return -11; // EWOULDBLOCK
+        return blocking_lock(scheduler, *process, pin, fd, {.key = key}, operation, complete);
+    }
+    const auto status = scheduler.flock(key, pin.id(), operation, false);
+    if (status.code() == StatusCode::no_memory)
+    {
+        return -37;
     }
     return status ? 0 : error(status);
 }

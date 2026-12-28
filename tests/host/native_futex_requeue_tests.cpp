@@ -1,5 +1,6 @@
 // Actual runtime/scheduler with hosted memory and injected pool faults only.
 #define OK_ENABLE_TEST_POINTS 1
+#define OK_FUTEX_REQUEUE_MODEL 1
 #define OK_NATIVE_MODEL_MEMORY_BYTES 16384
 #include "native_clock_model.hpp"
 
@@ -580,6 +581,33 @@ void stale_generation(Kernel& kernel)
     cleanup(kernel, group);
 }
 
+// Expire the selected wake or move after pin preparation.
+void expire_during_requeue(Kernel& kernel, usize expired)
+{
+    const auto group = owner(kernel, 5);
+    const auto old = frame(), next = frame();
+    map(kernel, group, hw::user_begin, old);
+    map(kernel, group, hw::user_begin + hw::page_size, next);
+    put(source, 7);
+    constexpr auto domain = Domain::anonymous_shared_operation;
+    for (usize i = 1; i <= 3; ++i)
+    {
+        const auto object = wait(kernel, group, i, source, domain, i == expired);
+        if (i == expired)
+        {
+            native::requeue_expiry = native::futex_objects.resolve(object).value()->ticket;
+        }
+    }
+    CHECK(requeue(kernel, group, 1, 1, source, destination, false, 0, domain) == 2);
+    CHECK(resume(kernel, group, expired) == i64{-110});
+    CHECK(resume(kernel, group, 3 - expired) == i64{0});
+    CHECK(native::page_pool.pin_count(old).value() == 0 && native::page_pool.pin_count(next).value() == 1);
+    CHECK(wake(kernel, group, destination, 1, domain) == 1);
+    CHECK(resume(kernel, group, 3) == i64{0});
+    CHECK(native::page_pool.pin_count(next).value() == 0);
+    cleanup(kernel, group);
+}
+
 void stale_and_timeout(Kernel& kernel)
 {
     const auto group = owner(kernel, 3);
@@ -703,6 +731,8 @@ int main()
     admission(kernel);
     shared(kernel);
     stale_and_timeout(kernel);
+    expire_during_requeue(kernel, 1);
+    expire_during_requeue(kernel, 2);
     preflight(kernel, false);
     preflight(kernel, true);
     retained_failure(kernel, false);

@@ -20,6 +20,8 @@ constexpr usize elf_buffer_bytes = 512 * 1024;
 #else
 constexpr usize elf_buffer_bytes = 128 * 1024;
 #endif
+constexpr usize image_batch_pages = 16;
+
 struct ElfBuffer
 {
     std::atomic_flag claimed{};
@@ -91,31 +93,33 @@ public:
                     return status;
                 }
                 const usize pages = (size + hw::page_size - 1) / hw::page_size;
-                auto run = page_pool.allocate_object_run(pages);
+                auto run = page_pool.allocate_object_run(pages, hw::page_size, false);
                 if (!run)
                 {
                     return run.status();
                 }
+                const auto saved = size_;
+                if (saved)
+                {
+                    copy_bytes(reinterpret_cast<void*>(run.value()), data(), saved);
+                }
                 release();
                 run_ = run.value();
                 pages_ = pages;
+                size_ = saved;
             }
         }
-        for (usize offset = 0; offset < size;)
+        while (size_ < size)
         {
-            auto bytes = node.read(offset, size - offset);
-            if (!bytes)
+            smp::rcu_checkpoint();
+            constexpr usize limit = image_batch_pages * hw::page_size;
+            std::span part{data() + size_, size - size_ < limit ? size - size_ : limit};
+            if (auto status = node.read_image(size_, {&part, 1}); !status)
             {
-                return bytes.status();
+                return status;
             }
-            if (bytes.value().size == 0 || bytes.value().size > size - offset)
-            {
-                return Status::invalid_argument("truncated executable");
-            }
-            copy_bytes(data() + offset, bytes.value().data.data(), bytes.value().size);
-            offset += bytes.value().size;
+            size_ += part.size();
         }
-        size_ = size;
         return Status::success();
     }
 
@@ -569,6 +573,7 @@ private:
     {
         for (const auto& page : saved.pages)
         {
+            smp::rcu_checkpoint();
             if (!owned_frame(saved.pages, page))
             {
                 return Status::fault("native image retirement lost an exact owner token");
@@ -590,6 +595,7 @@ private:
         {
             for (usize index = 0; index < saved.pages.size(); ++index)
             {
+                smp::rcu_checkpoint();
                 const auto* frame = owned_frame(saved.pages, saved.pages[index]);
                 if (!frame)
                 {
@@ -694,30 +700,119 @@ struct Image
 
 namespace
 {
-Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
+struct Executable
 {
-    auto resolved = kernel.posix().resolve_node(posix::at_FDCWD, path);
-    if (!resolved)
-    {
-        return resolved.status();
-    }
-    auto* node = resolved.value().node();
-    auto queried = node->query_metadata();
-    if (!queried)
-    {
-        return queried.status();
-    }
-    const auto metadata = queried.value();
-    if (metadata.type != fs::NodeType::regular || (metadata.mode & 0111u) == 0)
-    {
-        return Status::denied("file is not executable");
-    }
-    if (auto status = fs::require_access(metadata, {kernel.posix().euid(), kernel.posix().egid()}, fs::access_execute);
-        !status.ok())
-    {
-        return status;
-    }
+    std::optional<fs::PathReference> reference;
+    fs::Metadata metadata{};
     ElfPrefix prefix;
+
+    Status open(Kernel& kernel, std::string_view path)
+    {
+        auto resolved = kernel.posix().resolve_node(posix::at_FDCWD, path);
+        if (!resolved)
+        {
+            return resolved.status();
+        }
+        auto queried = resolved.value().node()->query_metadata();
+        if (!queried)
+        {
+            return queried.status();
+        }
+        metadata = queried.value();
+        if (metadata.type != fs::NodeType::regular || (metadata.mode & 0111u) == 0)
+        {
+            return Status::denied("file is not executable");
+        }
+        if (auto status =
+                fs::require_access(metadata, {kernel.posix().euid(), kernel.posix().egid()}, fs::access_execute);
+            !status)
+        {
+            return status;
+        }
+        reference.emplace(std::move(resolved.value()));
+        return {};
+    }
+};
+
+// Only the unpublished image owns these frames. A failed batch cannot reach create_space.
+Status populate_segment(
+    Pages& pages,
+    fs::Node& source,
+    std::span<const std::byte> prefix,
+    uptr begin,
+    uptr end,
+    uptr address,
+    usize offset,
+    usize file_size,
+    u8 flags
+)
+{
+    std::array<std::span<std::byte>, image_batch_pages> batch;
+    usize count = 0;
+    usize next = offset;
+    for (uptr page = begin; page < end; page += hw::page_size)
+    {
+        smp::rcu_checkpoint();
+        std::span<std::byte> bytes;
+        if (auto status = allocate(pages, page, flags, false, &bytes); !status)
+        {
+            return status;
+        }
+        const usize first = page < address ? address - page : 0;
+        const usize available = hw::page_size - first;
+        const usize take = file_size < available ? file_size : available;
+        for (auto& byte : bytes.first(first))
+        {
+            byte = {};
+        }
+        for (auto& byte : bytes.subspan(first + take))
+        {
+            byte = {};
+        }
+        auto target = bytes.subspan(first, take);
+        if (offset < prefix.size() && take)
+        {
+            const auto left = prefix.size() - offset;
+            const auto cached = left < take ? left : take;
+            copy_bytes(target.data(), prefix.data() + offset, cached);
+            target = target.subspan(cached);
+        }
+        offset += take;
+        file_size -= take;
+        if (!target.empty())
+        {
+            if (!count)
+            {
+                next = offset - target.size();
+            }
+            batch[count++] = target;
+        }
+        if (count && (count == batch.size() || !file_size))
+        {
+            auto parts = std::span{batch}.first(count);
+            smp::rcu_checkpoint();
+            if (auto status = source.read_image(next, parts); !status)
+            {
+                for (auto part : parts)
+                {
+                    for (auto& byte : part)
+                    {
+                        byte = {};
+                    }
+                }
+                return status;
+            }
+            count = 0;
+        }
+    }
+    return {};
+}
+
+Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args, Executable& input)
+{
+    auto* node = input.reference->node();
+    const auto& metadata = input.metadata;
+    auto& prefix = input.prefix;
     if (auto status =
             prefix.read(*node, metadata.size < ElfPrefix::initial_bytes ? metadata.size : ElfPrefix::initial_bytes);
         !status.ok())
@@ -880,8 +975,12 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
     const usize stack_size =
         16 * hw::page_size
         + (argument_bytes > 4 * hw::page_size ? (argument_bytes + hw::page_size - 1) & ~(hw::page_size - 1) : 0);
-    auto map_loaded =
-        [&](const sched::LoadedElf& loaded, fs::Node* source, usize file_size, uptr bias, bool main_program) -> Status
+    auto map_loaded = [&](const sched::LoadedElf& loaded,
+                          fs::Node* source,
+                          std::span<const std::byte> head,
+                          usize file_size,
+                          uptr bias,
+                          bool main_program) -> Status
     {
         bool entry_executable = false;
         const uptr load_limit = stack_top - stack_size - hw::page_size;
@@ -933,74 +1032,44 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
             {
                 return status;
             }
-            for (uptr page = begin; page < end; page += hw::page_size)
+            if (auto status = populate_segment(
+                    image.pages,
+                    *source,
+                    head,
+                    begin,
+                    end,
+                    address,
+                    segment.file_offset,
+                    segment.file_size,
+                    flags
+                );
+                !status)
             {
-                if (auto status = allocate(image.pages, page, flags); !status.ok())
-                {
-                    return status;
-                }
-            }
-            // Source identity stays retained until all unpublished pages are populated.
-            usize copied = 0;
-            while (copied < segment.file_size)
-            {
-                auto bytes = source->read(segment.file_offset + copied, segment.file_size - copied);
-                if (!bytes)
-                {
-                    return bytes.status();
-                }
-                if (bytes.value().size == 0 || bytes.value().size > segment.file_size - copied)
-                {
-                    return Status::invalid_argument("truncated ELF load segment");
-                }
-                if (auto status = store(image.pages, address + copied, bytes.value().data.data(), bytes.value().size);
-                    !status.ok())
-                {
-                    return status;
-                }
-                copied += bytes.value().size;
+                return status;
             }
         }
         return entry_executable ? Status::success() : Status::invalid_argument("ELF entry is not executable");
     };
-    if (auto status = map_loaded(elf.value(), node, metadata.size, main_bias, true); !status.ok())
+    if (auto status = map_loaded(elf.value(), node, prefix.bytes(), metadata.size, main_bias, true); !status.ok())
     {
         return fail(status);
     }
     if (dynamic)
     {
-        auto interpreter = kernel.posix().resolve_node(posix::at_FDCWD, interpreter_path.view());
-        if (!interpreter)
-        {
-            return fail(interpreter.status());
-        }
-        auto* interpreter_node = interpreter.value().node();
-        auto interpreter_query = interpreter_node->query_metadata();
-        if (!interpreter_query)
-        {
-            return fail(interpreter_query.status());
-        }
-        const auto interpreter_metadata = interpreter_query.value();
-        if (interpreter_metadata.type != fs::NodeType::regular || (interpreter_metadata.mode & 0111u) == 0)
-        {
-            return fail(Status::denied("musl interpreter is not executable"));
-        }
-        if (auto status = fs::require_access(
-                interpreter_metadata,
-                {kernel.posix().euid(), kernel.posix().egid()},
-                fs::access_execute
-            );
-            !status.ok())
+        Executable interpreter;
+        if (auto status = interpreter.open(kernel, interpreter_path.view()); !status)
         {
             return fail(status);
         }
+        auto* interpreter_node = interpreter.reference->node();
+        const auto& interpreter_metadata = interpreter.metadata;
         const usize interpreter_prefix = interpreter_metadata.size < LinuxDynamicExec::max_prefix_bytes
                                              ? interpreter_metadata.size
                                              : LinuxDynamicExec::max_prefix_bytes;
         // The image's own prefix is read no more; its storage (usually the
         // static buffer) takes the interpreter's.
         prefix.release();
-        ElfPrefix interpreter_bytes;
+        auto& interpreter_bytes = interpreter.prefix;
         if (auto status = interpreter_bytes.read(*interpreter_node, interpreter_prefix); !status.ok())
         {
             return fail(
@@ -1046,6 +1115,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
         if (auto status = map_loaded(
                 inspected.value().loaded,
                 interpreter_node,
+                interpreter_bytes.bytes(),
                 interpreter_metadata.size,
                 interpreter_bias,
                 false
@@ -1056,13 +1126,13 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
         }
         interpreter_entry = interpreter_bias + inspected.value().loaded.entry;
         linux_metadata.interpreter_base = interpreter_bias;
-        if (auto status = interpreter.value().release(); !status.ok())
+        if (auto status = interpreter.reference->release(); !status.ok())
         {
             return fail(status);
         }
     }
     // Neither source identity is released until both unpublished images are complete.
-    if (auto status = resolved.value().release(); !status.ok())
+    if (auto status = input.reference->release(); !status.ok())
     {
         return fail(status);
     }
@@ -1249,6 +1319,16 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
     image.space = space.value();
     image.frame = hw::initial_frame(dynamic ? interpreter_entry : elf.value().entry, sp);
     return image;
+}
+
+Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args)
+{
+    Executable input;
+    if (auto status = input.open(kernel, path); !status)
+    {
+        return status;
+    }
+    return load(kernel, path, args, input);
 }
 } // namespace
 
@@ -1479,6 +1559,7 @@ Status retire_then_install(
     Install&& install_image
 )
 {
+    const MappedRetirement retired_files{resources};
     const sched::AddressSpaceGate::Hold hold(resources.mm);
     auto previous_space = resources.native_space;
     check_translation_writer(resources, "exec retires the previous image");
@@ -1525,25 +1606,22 @@ public:
         {
             auto handle = vfs_continuations.pending(pid_, thread.tid);
             const auto ticket = vfs_continuations.ticket(handle);
+            auto completion = sched::WaitCompletion::none;
             if (handle.request)
             {
                 ++requests;
-                const bool active = thread.state == sched::ProcessState::blocked
-                                    && thread.wait_reason == sched::ThreadWaitReason::vfs_operation
-                                    && thread.wait_key == handle.request && thread.wait_registration.pending(ticket);
-                const bool ready =
-                    !thread.wait_registration.active() && thread.wait_registration.ticket() == ticket
-                    && thread.wait_registration.completion() == sched::WaitCompletion::ready
-                    && thread.wait_reason == sched::ThreadWaitReason::none && thread.wait_key == 0
-                    && (thread.state == sched::ProcessState::runnable || thread.state == sched::ProcessState::running);
+                const auto wait = scheduler.wait_snapshot(process, thread);
+                completion = wait.completion;
+                const bool active = wait.active && wait.state == sched::ProcessState::blocked;
+                const bool ready = !wait.active && wait.runnable() && completion == sched::WaitCompletion::ready;
                 if (!thread.entry_stack.pool || scheduler.find_thread(pid_, thread.tid) != &thread
-                    || (!active && !ready))
+                    || wait.ticket != ticket || wait.reason != sched::ThreadWaitReason::vfs_operation
+                    || wait.key != handle.request || (!active && !ready))
                 {
                     return Status::fault("VFS image retirement lost its exact old scheduler ticket");
                 }
             }
-            records_[count_++] =
-                {thread.tid, thread.entry_stack, handle, ticket, thread.wait_registration.completion()};
+            records_[count_++] = {thread.tid, thread.entry_stack, handle, ticket, completion};
         }
         if (vfs_continuations.pending_count(pid_) != requests)
         {
@@ -1665,21 +1743,16 @@ struct ExecRetirement
     ExecRetirement(const sched::ProcessControlBlock& process, sched::ThreadId invoking)
         : caller(invoking)
     {
-        for (const auto& thread : process.thread_records())
+        // A wake can change a frozen thread's state, but not its slot membership.
+        for (const auto& thread : process.live_threads())
         {
-            if (thread.state != sched::ProcessState::exited)
-            {
-                static_cast<void>(threads.push_back({thread.tid, thread.tls}));
-            }
+            static_cast<void>(threads.push_back({thread.tid, thread.tls}));
         }
     }
 
     void consume(Kernel& kernel, sched::ProcessControlBlock& process)
     {
-        syscall_origins.revoke_process(process.pid());
-        cancel_pipe_read(kernel, process.pid());
-        cancel_pipe_write(kernel, process.pid());
-        cancel_pty_waits(kernel, process.pid());
+        cancel_descriptor_waits(kernel, process.pid());
         cancel_child_wait(kernel, process.pid());
         // Scheduler collapse is committed, but the process still owns its old
         // VM. No user can observe this boundary until all retirement is done.
@@ -1715,125 +1788,95 @@ struct Script
     bool has_argument{};
 };
 
-Result<bool> script_interpreter(Kernel& kernel, std::string_view path, Script& out)
+Result<bool> script_interpreter(std::span<const std::byte> bytes, Script& out)
 {
-    auto resolved = kernel.posix().resolve_node(posix::at_FDCWD, path);
-    if (!resolved)
+    if (bytes.size() < 2 || bytes[0] != std::byte{'#'} || bytes[1] != std::byte{'!'})
     {
-        return resolved.status();
+        return false;
     }
-    auto* node = resolved.value().node();
-    auto queried = node->query_metadata();
     Result<bool> result{false};
-    if (!queried)
+    const auto* line = reinterpret_cast<const char*>(bytes.data());
+    usize end = 2;
+    while (end < bytes.size() && line[end] != '\n')
     {
-        result = queried.status();
+        ++end;
     }
-    else if (queried.value().type == fs::NodeType::regular && queried.value().size >= 2)
+    if (end == bytes.size() && bytes.size() == 256)
     {
-        auto bytes = node->read(0, 256);
-        if (!bytes)
-        {
-            result = bytes.status();
-        }
-        else if (
-            bytes.value().size >= 2 && bytes.value().data[0] == std::byte{'#'}
-            && bytes.value().data[1] == std::byte{'!'}
-        )
-        {
-            // As for ELF images, even root needs one execute bit.
-            if ((queried.value().mode & 0111u) == 0)
-            {
-                result = Status::denied("script is not executable");
-            }
-            else if (
-                auto status = fs::require_access(
-                    queried.value(),
-                    {kernel.posix().euid(), kernel.posix().egid()},
-                    fs::access_execute
-                );
-                !status.ok()
-            )
-            {
-                result = status;
-            }
-            else
-            {
-                const auto* line = reinterpret_cast<const char*>(bytes.value().data.data());
-                usize end = 2;
-                while (end < bytes.value().size && line[end] != '\n')
-                {
-                    ++end;
-                }
-                if (end == bytes.value().size && bytes.value().size == 256)
-                {
-                    result = Status::exec_format("script interpreter line exceeds 256 bytes");
-                }
-                else
-                {
-                    auto blank = [](char c) { return c == ' ' || c == '\t'; };
-                    usize at = 2;
-                    while (at < end && blank(line[at]))
-                    {
-                        ++at;
-                    }
-                    const usize name = at;
-                    while (at < end && !blank(line[at]) && line[at])
-                    {
-                        ++at;
-                    }
-                    usize tail = end;
-                    while (tail > at && (blank(line[tail - 1]) || !line[tail - 1]))
-                    {
-                        --tail;
-                    }
-                    usize argument = at;
-                    while (argument < tail && blank(line[argument]))
-                    {
-                        ++argument;
-                    }
-                    if (at == name)
-                    {
-                        result = Status::exec_format("script names no interpreter");
-                    }
-                    else if (auto status = out.interpreter.assign({line + name, at - name}); !status.ok())
-                    {
-                        result = status;
-                    }
-                    else if (auto status = out.argument.assign({line + argument, tail - argument}); !status.ok())
-                    {
-                        result = status;
-                    }
-                    else
-                    {
-                        out.has_argument = argument < tail;
-                        result = true;
-                    }
-                }
-            }
-        }
+        result = Status::exec_format("script interpreter line exceeds 256 bytes");
     }
-    if (auto status = resolved.value().release(); !status.ok())
+    else
     {
-        return status;
+        auto blank = [](char c) { return c == ' ' || c == '\t'; };
+        usize at = 2;
+        while (at < end && blank(line[at]))
+        {
+            ++at;
+        }
+        const usize name = at;
+        while (at < end && !blank(line[at]) && line[at])
+        {
+            ++at;
+        }
+        usize tail = end;
+        while (tail > at && (blank(line[tail - 1]) || !line[tail - 1]))
+        {
+            --tail;
+        }
+        usize argument = at;
+        while (argument < tail && blank(line[argument]))
+        {
+            ++argument;
+        }
+        if (at == name)
+        {
+            result = Status::exec_format("script names no interpreter");
+        }
+        else if (auto status = out.interpreter.assign({line + name, at - name}); !status.ok())
+        {
+            result = status;
+        }
+        else if (auto status = out.argument.assign({line + argument, tail - argument}); !status.ok())
+        {
+            result = status;
+        }
+        else
+        {
+            out.has_argument = argument < tail;
+            result = true;
+        }
     }
     return result;
 }
 
 // Rewrites `path` and `arguments` through at most four nested interpreters.
-Status resolve_scripts(Kernel& kernel, FixedString<256>& path, Arguments& arguments)
+Status resolve_scripts(Kernel& kernel, FixedString<256>& path, Arguments& arguments, Executable& input)
 {
     for (usize depth = 0;; ++depth)
     {
+        if (auto status = input.open(kernel, path.view()); !status)
+        {
+            return status;
+        }
+        const auto size = input.metadata.size;
+        if (auto status = input.prefix.read(*input.reference->node(), size < 256 ? size : 256); !status)
+        {
+            return status;
+        }
         Script script;
-        auto found = script_interpreter(kernel, path.view(), script);
+        auto found = script_interpreter(input.prefix.bytes(), script);
+        if (found && !found.value())
+        {
+            return {};
+        }
+        input.prefix.release();
+        if (auto status = input.reference->release(); !status)
+        {
+            return status;
+        }
         if (!found)
         {
             return found.status();
-        }
-        if (!found.value())
-        {
-            return Status::success();
         }
         if (depth == 4)
         {
@@ -1930,9 +1973,13 @@ i64 exec_image(
             return error(Status::no_process("exec caller's group departed"));
     }
     ExecThaw thaw{kernel.scheduler(), pid, calling_tid};
+    if (auto status = wait_for_file_requests(kernel.scheduler(), *process, complete); !status || !complete)
+    {
+        return status ? 0 : error(status);
+    }
     FixedString<256> path;
     Arguments arguments;
-    if (auto status = string_from_user(space, a[0], path); !status.ok())
+    if (auto status = pathname_from_user(space, a[0], path); !status.ok())
     {
         return error(status);
     }
@@ -1945,7 +1992,8 @@ i64 exec_image(
         return error(status);
     }
     const auto command = path; // A script keeps its own name (Linux comm).
-    if (auto status = resolve_scripts(kernel, path, arguments); !status.ok())
+    Executable input;
+    if (auto status = resolve_scripts(kernel, path, arguments, input); !status.ok())
     {
         return error(status);
     }
@@ -1958,7 +2006,8 @@ i64 exec_image(
     {
         return error(previous_image_retirement.status());
     }
-    auto image = load(kernel, path.view(), arguments);
+    auto image = load(kernel, path.view(), arguments, input);
+    input.prefix.release();
     if (!image)
     {
         return error(image.status());
@@ -1977,15 +2026,14 @@ i64 exec_image(
 #endif
     const auto inherited_affinity =
         kernel.scheduler().thread_affinity(*process, *kernel.scheduler().find_thread(pid, calling_tid));
-    // Every old thread's hotplug record goes with the old image, the
-    // surviving leader's too: its lease and wait ticket carry over.
-    std::array<RetainedEntryStack, sched::max_threads_per_process> hotplug_writers{};
-    usize hotplug_writer_count{};
+    // The old image owns these leases through commit, including the surviving leader's.
+    std::array<RetainedEntryStack, sched::max_threads_per_process> old_owners{};
+    usize old_owner_count{};
     for (const auto& old_thread : process->thread_records())
     {
         if (old_thread.entry_stack.pool)
         {
-            hotplug_writers[hotplug_writer_count++] = {{pid, old_thread.tid}, old_thread.entry_stack, 0};
+            old_owners[old_owner_count++] = {{pid, old_thread.tid}, old_thread.entry_stack, 0};
         }
     }
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
@@ -1994,15 +2042,6 @@ i64 exec_image(
     const auto personality_before_exec = process->resources().personality;
     auto* pending_before_exec = private_signal_queue(*kernel.scheduler().find_thread(pid, calling_tid));
     const auto altstack_before_exec = *private_signal_altstack(*kernel.scheduler().find_thread(pid, calling_tid));
-    std::array<RetainedEntryStack, sched::max_threads_per_process> old_signal_owners{};
-    usize old_signal_owner_count{};
-    for (const auto& old_thread : process->thread_records())
-    {
-        if (old_thread.entry_stack.pool)
-        {
-            old_signal_owners[old_signal_owner_count++] = {{pid, old_thread.tid}, old_thread.entry_stack, 0};
-        }
-    }
 #endif
     ExecRetirement retirement{*process, calling_tid};
     VfsImageRetirement vfs_retirement;
@@ -2086,7 +2125,6 @@ i64 exec_image(
     }
     // The point of no return: replacement releases the siblings' leases.
     thaw.disarm();
-    bool vfs_retired{};
     const auto replaced = commit_entry_stacks(
         entry_stacks,
         *process,
@@ -2096,9 +2134,9 @@ i64 exec_image(
         {
             // Scheduler commit has escrowed the old entry stacks. A failed
             // futex discharge must retain them and both VM generations.
-            for (usize i = 0; i < hotplug_writer_count; ++i)
+            for (usize i = 0; i < old_owner_count; ++i)
             {
-                cpu_control_retire(hotplug_writers[i].handle, pid, hotplug_writers[i].owner.tid);
+                cpu_control_retire(old_owners[i].handle, pid, old_owners[i].owner.tid);
             }
             if (auto status = cancel_futex(kernel, pid); !status)
             {
@@ -2115,7 +2153,6 @@ i64 exec_image(
                 return linux_udp_retired;
             }
             const auto status = vfs_retirement.consume(kernel.scheduler(), *process);
-            vfs_retired = status.ok();
             if (!status)
             {
                 return status;
@@ -2137,13 +2174,31 @@ i64 exec_image(
             for (usize i = 0; i < previous_signal_count; ++i)
                 private_ppc_revoke_slot(previous_signal_slots[i]);
 #endif
+            // Close callbacks may invalidate an escrowed lease. Retire the
+            // old image's robust lists and clear-TID words before any close.
+            for (usize i = 0; i < old_owner_count; ++i)
+            {
+                syscall_origins.revoke_lease(old_owners[i].handle, old_owners[i].owner);
+            }
+#ifdef OK_PRIVATE_POLL_MASK
+            // The caller's directed queue belongs to its old lease.
+            private_signal_exec_pending(*process, pending_before_exec, altstack_before_exec);
+            if (!runtime_failure)
+                return Status::fault("failed to transfer exec signal state");
+            for (usize index = 0; index < old_owner_count; ++index)
+            {
+                if (old_owners[index].handle != process->leader().entry_stack)
+                {
+                    private_signal_thread_retire(pid, old_owners[index].owner.tid, old_owners[index].handle);
+                }
+            }
+#endif
+            retirement.consume(kernel, *process);
+            static_cast<void>(kernel.scheduler().close_on_exec_descriptors(process->resources()));
+            cancel_poll(kernel, pid);
             return status;
         }
     );
-    if (replaced.committed && vfs_retired)
-    {
-        retirement.consume(kernel, *process);
-    }
     if (!replaced)
     {
         if (!replaced.committed)
@@ -2166,7 +2221,6 @@ i64 exec_image(
         complete = false;
         return 0;
     }
-    cancel_poll(kernel, pid);
     if (!runtime_failure)
     {
         static_cast<void>(image.value().retain_for_diagnosis());
@@ -2174,11 +2228,20 @@ i64 exec_image(
         complete = false;
         return 0;
     }
+    std::array<char, sched::max_command_line> command_line;
     if (auto status = retire_then_install(
             process->resources(),
             image.value(),
             previous_image_retirement.value(),
-            [&] { return install(*process, image.value(), inherited_mask, inherited_affinity); }
+            [&]
+            {
+                auto status = install(*process, image.value(), inherited_mask, inherited_affinity);
+                if (status)
+                {
+                    process->set_command(command.view(), arguments.command_line(command_line));
+                }
+                return status;
+            }
         );
         !status)
     {
@@ -2187,20 +2250,11 @@ i64 exec_image(
         complete = false;
         return 0;
     }
-    std::array<char, sched::max_command_line> command_line;
-    process->set_command(command.view(), arguments.command_line(command_line));
 #if defined(OK_NATIVE_SIGNAL_RUNTIME)                                                                                  \
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
-    private_signal_exec(kernel, *process, pending_before_exec, altstack_before_exec);
+    private_signal_exec_commit(kernel, *process);
     private_jobctl_exec(kernel, *process, personality_before_exec);
-    for (usize index = 0; index < old_signal_owner_count; ++index)
-    {
-        if (old_signal_owners[index].handle != process->leader().entry_stack)
-        {
-            private_signal_thread_retire(pid, old_signal_owners[index].owner.tid, old_signal_owners[index].handle);
-        }
-    }
 #endif
     complete = false; // The new image has its own entry register state.
     return 0;

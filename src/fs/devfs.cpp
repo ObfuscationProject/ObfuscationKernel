@@ -222,7 +222,7 @@ Status DeviceFileSystem::Device::write(usize, std::span<const std::byte>)
 
 Metadata DeviceFileSystem::Directory::metadata() const
 {
-    u32 subdirectories = owner_.input_root_.present() ? 2 : 1; // pts and input.
+    u32 subdirectories = owner_.input_root_.present() ? 3 : 2; // pts, shm and optional input.
     for (const auto& directory : owner_.module_directories_)
     {
         subdirectories += !directory.name().empty();
@@ -255,6 +255,12 @@ Result<DirectoryListing> DeviceFileSystem::Directory::list(DirectoryReadIntent) 
         return status;
     }
     entry.metadata = owner_.pts_root_.metadata();
+    auto& shm = listing.entries[listing.count++];
+    if (auto status = shm.name.assign(owner_.shm_root_.name()); !status)
+    {
+        return status;
+    }
+    shm.metadata = owner_.shm_root_.metadata();
     const Node* seat_nodes[display_node_capacity + 2]{};
     usize seat_count = 0;
     for (const auto& display : owner_.displays_)
@@ -342,6 +348,10 @@ Node* DeviceFileSystem::Directory::lookup(std::string_view child)
             return &device;
         }
     }
+    if (child == owner_.shm_root_.name())
+    {
+        return &owner_.shm_root_;
+    }
     if (child == owner_.pts_root_.name())
     {
         return &owner_.pts_root_;
@@ -372,15 +382,19 @@ Node* DeviceFileSystem::Directory::lookup(std::string_view child)
     return nullptr;
 }
 
-Metadata DeviceFileSystem::PtsDirectory::metadata() const
+Metadata DeviceFileSystem::Subdirectory::metadata() const
 {
-    return directory_metadata(pts_directory_inode, 0);
+    return directory_metadata(shm_ ? 4 : pts_directory_inode, 0);
 }
 
-Result<DirectoryListing> DeviceFileSystem::PtsDirectory::list(DirectoryReadIntent) const
+Result<DirectoryListing> DeviceFileSystem::Subdirectory::list(DirectoryReadIntent) const
 {
     Result<DirectoryListing> result{std::in_place};
     auto& listing = result.value();
+    if (shm_)
+    {
+        return result;
+    }
     for (const auto& device : owner_.pts_)
     {
         if (!device.view().present)
@@ -397,7 +411,7 @@ Result<DirectoryListing> DeviceFileSystem::PtsDirectory::list(DirectoryReadInten
     return result;
 }
 
-Result<FixedString<96>> DeviceFileSystem::PtsDirectory::directory_path(const Node& root) const
+Result<FixedString<96>> DeviceFileSystem::Subdirectory::directory_path(const Node& root) const
 {
     FixedString<96> path;
     if (&root == this)
@@ -408,21 +422,21 @@ Result<FixedString<96>> DeviceFileSystem::PtsDirectory::directory_path(const Nod
     {
         return Status::not_found("directory is outside this root");
     }
-    if (auto status = path.assign("/pts"); !status)
+    if (auto status = path.assign(shm_ ? "/shm" : "/pts"); !status)
     {
         return status;
     }
     return path;
 }
 
-Node* DeviceFileSystem::PtsDirectory::lookup(std::string_view child)
+Node* DeviceFileSystem::Subdirectory::lookup(std::string_view child)
 {
     if (child == "..")
     {
         return &owner_.root_;
     }
     u16 index{};
-    if (!pts_index(child, index) || !owner_.pts_[index].view().present)
+    if (shm_ || !pts_index(child, index) || !owner_.pts_[index].view().present)
     {
         return nullptr;
     }
@@ -637,7 +651,23 @@ Metadata DeviceFileSystem::ModuleNode::metadata() const
 {
     const auto view = owner_.modules_->node(index_);
     const FilesystemDevice number{view.major, view.minor};
-    return device_metadata(module_node_inode_base + u64{view.major} * 256 + view.minor, number, view.mode, 0, 0);
+    return device_metadata(
+        module_node_inode_base + u64{view.major} * 256 + view.minor,
+        number,
+        view.mode,
+        view.uid,
+        view.gid
+    );
+}
+
+ModeChangeResult DeviceFileSystem::ModuleNode::change_mode(u32 mode, user::Credentials caller)
+{
+    return owner_.modules_->change_audio_access(index_, caller, mode, 0, 0);
+}
+
+ModeChangeResult DeviceFileSystem::ModuleNode::change_owner(u32 uid, u32 gid, user::Credentials caller)
+{
+    return owner_.modules_->change_audio_access(index_, caller, {}, uid, gid);
 }
 
 // A reference kept across the node's withdrawal is stale: ENOENT.
@@ -653,7 +683,8 @@ Result<Metadata> DeviceFileSystem::ModuleNode::query_metadata() const
 ModuleDevice DeviceFileSystem::ModuleNode::module_device() const
 {
     const auto view = owner_.modules_->node(index_);
-    return view.used ? ModuleDevice{view.major, view.minor, index_} : ModuleDevice{};
+    // Even a withdrawn slot is a module node. Its generation is then zero.
+    return {view.major, view.minor, index_, view.generation};
 }
 
 std::string_view DeviceFileSystem::ModuleDirectory::name() const

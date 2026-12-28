@@ -37,11 +37,12 @@ flag itself does not synthesize a wake. Thread/process retirement and exec relea
 the pin and object without publishing into a replacement syscall or image. No
 terminal condition rolls back bytes already available to readers.
 
-A request that acquired a genuine syscall origin retains its admission capture
-identity separately from the live origin record. Both ready and cancelled
-continuations reject a replaced frame/image or a revoked capture before further
-publication. An origin revoked after admission cannot become an originless call.
-Bootstrap calls that never acquired restart capture retain that distinct behavior.
+The continuation retains the original frame, image, address space and entry
+stack identity separately from its restart capture. If a capture is revoked
+or the wait is replaced after progress, the original owner returns the
+committed count without transferring another byte. Pruning leaves this
+decision to the owner and preserves a replacement ticket. A replaced frame
+or image receives no result. Bootstrap calls can still start without a capture.
 
 The internal origin binding includes committed bytes. Progress updates only that
 cursor on the same ticket; rearm changes only the ticket. Completion ownership

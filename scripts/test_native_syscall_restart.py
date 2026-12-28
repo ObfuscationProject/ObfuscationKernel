@@ -20,7 +20,7 @@ def main():
     sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
     record = dict(status='preparing', scope='Pure hosted adapter: no owned capture, runtime publication or guest execution',
                   files={}, commands=[], profiles=10, guest=False)
-    files = sorted((root / 'include').rglob('*.hpp')) + [
+    files = sorted((root / 'include').rglob('*.h*')) + [
         root / 'tests/host/native_syscall_restart_tests.cpp', Path(__file__).resolve()]
     for path in files:
         target = source / path.relative_to(root)

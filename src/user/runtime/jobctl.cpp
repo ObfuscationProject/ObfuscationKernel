@@ -5,13 +5,24 @@
 // stops a Linux process whose pending stop signal is visible only to threads
 // parked in waits (a stop never interrupts a wait). The scheduler overlay keeps
 // a stopped process from being entered; its waits stay armed and still complete.
+#include "file_io.hpp"
 #include "private.hpp"
 
 namespace ok::user::native
 {
 inline namespace runtime_detail
 {
+// File owners may still be settling a stop before the overlay takes effect.
+bool jobctl_stop_decided(const sched::ProcessControlBlock& process)
+{
+    return process.job_control().stopped || file_io::stops[process.process_slot()].load(std::memory_order_acquire);
+}
+
 #ifdef OK_PRIVATE_POLL_MASK
+ProcessTable<OwedKernelSignals> jobctl_owed{};
+constinit sched::TaskBits<sched::max_processes> owed_slots{};
+constinit sched::TaskBits<sched::max_processes> settle_slots{}, terminal_parks{};
+
 namespace
 {
 using JobActions = SignalActionCodec<private_signal_profile>;
@@ -22,7 +33,7 @@ using JobPendingView = SignalPendingView<PrivateSignalQueue, PrivateProcessQueue
 // first). Ignored entries are passed over as get_signal discards them; a lower
 // fatal or caught signal comes first and the wait selectors deliver it.
 // Returns the signal, or 0.
-u32 jobctl_take_stop(PrivateSignalActions& state, sched::ThreadControlBlock& thread)
+u32 jobctl_take_stop(PrivateSignalActions& state, sched::ThreadControlBlock& thread, usize slot)
 {
     JobPendingView view{private_signal_queue(thread), &state.shared};
     if (!view)
@@ -57,16 +68,18 @@ u32 jobctl_take_stop(PrivateSignalActions& state, sched::ThreadControlBlock& thr
         }
         if (action->handler != sched::SignalAction::default_handler || !JobActions::default_stop(signal))
         {
+            // Delivery or a peer's mask change can expose the next decision.
+            settle_slots.set(slot, true);
             return 0;
         }
-        return view.consume(next) ? signal : 0;
+        return consume_signal(state.pid, view, next, next.from_shared) ? signal : 0;
     }
     return 0;
 }
 
 bool jobctl_completed(const sched::ProcessControlBlock& process)
 {
-    return process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited;
+    return process.departed();
 }
 
 const job::Numbering& jobctl_numbering(const sched::ProcessControlBlock& process)
@@ -98,22 +111,23 @@ bool jobctl_blocks(const sched::ThreadControlBlock& thread, u32 signal)
 
 bool jobctl_live(const sched::ThreadControlBlock& thread)
 {
-    return thread.native_active && thread.state != sched::ProcessState::exited;
+    return thread.native_active && thread.slot_state == sched::ThreadSlotState::live;
 }
 
 // Kernel signals a Linux handler could not take yet (timers.cpp pattern).
 // Bit n is signal n in the recipient's numbering; every kernel signal is < 32.
-struct OwedKernelSignals
-{
-    sched::ProcessId pid{};
-    u64 epoch{};
-    u32 bits{};
-};
-
-std::array<OwedKernelSignals, sched::max_processes> jobctl_owed{};
-
 OwedKernelSignals* jobctl_owed_find(sched::ProcessId pid)
 {
+    if (runtime_kernel)
+    {
+        auto index = runtime_kernel->scheduler().slot_of(pid);
+        if (!index)
+        {
+            return nullptr;
+        }
+        auto& entry = jobctl_owed[*index];
+        return entry.pid == pid && entry.bits ? &entry : nullptr;
+    }
     for (auto& entry : jobctl_owed)
     {
         if (entry.pid == pid && entry.bits)
@@ -139,39 +153,40 @@ bool jobctl_owe(const PrivateSignalActions& state, u32 signal)
         }
         *entry = {};
     }
-    for (auto& entry : jobctl_owed)
+    if (runtime_kernel)
     {
+        auto index = runtime_kernel->scheduler().slot_of(state.pid);
+        if (!index)
+        {
+            return false;
+        }
+        jobctl_owed[*index] = {state.pid, state.epoch, u32{1} << signal};
+        owed_slots.set(*index, true);
+        return true;
+    }
+#if !defined(OK_KERNEL_FREESTANDING) && !defined(OK_HOSTED_OWNER_ROWS)
+    for (usize i = 0; i < jobctl_owed.size(); ++i)
+    {
+        auto& entry = jobctl_owed[i];
         if (!entry.bits)
         {
+            owed_slots.set(i, true);
             entry = {state.pid, state.epoch, u32{1} << signal};
             return true;
         }
     }
+#endif
     return false;
-}
-
-// Linux flush_sigqueue_mask for one signal: shared, every thread, owed kernel
-// signals and owed timer expiries (Linux queued their records at expiry).
-void jobctl_discard(PrivateSignalActions& state, sched::ProcessControlBlock& process, u32 signal)
-{
-    state.shared.discard(signal);
-    for (auto& thread : process.thread_records())
-    {
-        if (jobctl_live(thread))
-        {
-            if (auto* queue = private_signal_queue(thread))
-            {
-                queue->discard(signal);
-            }
-        }
-    }
-    private_jobctl_discard_owed(process.pid(), signal);
-    private_timer_discard_owed(process.pid(), signal);
 }
 
 // CLD_STOPPED/CLD_CONTINUED to a Linux parent; `status` carries the signal in
 // the child's numbering. The child-key wakes already came from the overlay.
-void jobctl_notify_parent(Kernel& kernel, const sched::ProcessControlBlock& child, sched::ChildExitStatus status)
+void jobctl_notify_parent(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& child,
+    sched::ChildExitStatus status,
+    PrivateChildExit::JobLinks* links = nullptr
+)
 {
     const auto* parent = kernel.scheduler().find(child.parent_pid());
     if (!parent || parent->resources().personality != Personality::linux)
@@ -193,7 +208,8 @@ void jobctl_notify_parent(Kernel& kernel, const sched::ProcessControlBlock& chil
             translated,
             private_signal_find,
             [](const sched::ThreadControlBlock& thread) { return signal_waits.real_blocked(thread); },
-            notification
+            notification,
+            links
         );
         !result)
     {
@@ -366,7 +382,132 @@ JobSignalOutcome jobctl_enqueue(
                : JobSignalOutcome::invalid;
 }
 
-// Linux kill_orphaned_pgrp at exit, after the exit's own terminal hangups.
+bool holds_group(const sched::ProcessControlBlock* parent, sched::ProcessId group, sched::ProcessId session)
+{
+    return parent && parent->pid() != sched::user_init_pid && parent->process_group_id() != group
+           && parent->session_id() == session;
+}
+
+// Slot order within each group also determines signal order. Group IDs
+// can outlive their leaders, so they cannot be indexed by leader slot.
+class OrphanGroups
+{
+public:
+    explicit OrphanGroups(sched::SchedulerState& scheduler)
+        : scheduler_(scheduler)
+    {
+        bool stopped = false;
+        for (const auto& process : scheduler_.processes())
+        {
+            order_[count_++] = process.process_slot();
+            stopped |= process.job_control().stopped;
+        }
+        if (!stopped)
+        {
+            count_ = 0;
+            return;
+        }
+        // Stable radix passes over the four bytes of a task ID.
+        std::array<u16, sched::max_processes> scratch;
+        auto* from = order_.data();
+        auto* to = scratch.data();
+        for (unsigned shift = 0; shift < 32; shift += 8)
+        {
+            std::array<u16, 256> offsets{};
+            const auto digit = [&](u16 index) { return static_cast<u8>(process(index).process_group_id() >> shift); };
+            for (usize i = 0; i < count_; ++i)
+            {
+                ++offsets[digit(from[i])];
+            }
+            u16 start = 0;
+            for (auto& offset : offsets)
+            {
+                const auto size = offset;
+                offset = start;
+                start += size;
+            }
+            for (usize i = 0; i < count_; ++i)
+            {
+                to[offsets[digit(from[i])]++] = from[i];
+            }
+            auto* previous = from;
+            from = to;
+            to = previous;
+        }
+    }
+
+    bool empty() const
+    {
+        return !count_;
+    }
+
+    const sched::ProcessControlBlock& process(u16 slot) const
+    {
+        return scheduler_.slot_process(slot * sched::max_threads_per_process);
+    }
+
+    // Visit even a rejected group's members at most once.
+    std::span<const u16> take(sched::ProcessId group, sched::ProcessId ignored)
+    {
+        usize first = 0, last = count_;
+        while (first < last)
+        {
+            const auto middle = first + (last - first) / 2;
+            if (process(order_[middle]).process_group_id() < group)
+            {
+                first = middle + 1;
+            }
+            else
+            {
+                last = middle;
+            }
+        }
+        if (first == count_ || process(order_[first]).process_group_id() != group)
+        {
+            return {};
+        }
+        const auto bit = u32{1} << (first % 32);
+        auto& word = seen_[first / 32];
+        if (word & bit)
+        {
+            return {};
+        }
+        word |= bit;
+        bool stopped = false;
+        for (; last < count_; ++last)
+        {
+            const auto& member = process(order_[last]);
+            if (member.process_group_id() != group)
+            {
+                break;
+            }
+            stopped |= member.job_control().stopped;
+            if (member.pid() == ignored || member.departed())
+            {
+                continue;
+            }
+            const auto* parent = scheduler_.find(member.parent_pid());
+            if (holds_group(parent, group, member.session_id()))
+            {
+                return {};
+            }
+        }
+        if (!stopped)
+        {
+            return {};
+        }
+        return {order_.data() + first, last - first};
+    }
+
+private:
+    sched::SchedulerState& scheduler_;
+    std::array<u16, sched::max_processes> order_;
+    std::array<u32, sched::max_processes / 32> seen_{};
+    usize count_{};
+};
+
+// Terminal hangups precede the orphan signals. Signal generation posts
+// exits for a later pick, so the slot snapshot lasts through both sends.
 void jobctl_orphan_pass(
     Kernel& kernel,
     sched::ProcessId pid,
@@ -374,56 +515,78 @@ void jobctl_orphan_pass(
     const PrivateChildExit::Adoption& adoption
 )
 {
+    const SignalHold signals;
     auto& scheduler = kernel.scheduler();
-    if (!scheduler.stopped_processes())
-    {
-        return;
-    }
+    const TaskTableHold table{scheduler.task_table_lock(), true};
     const auto* exited = scheduler.find(pid);
     if (!exited)
     {
         return;
     }
     const auto group = exited->process_group_id(), session = exited->session_id();
-    std::array<sched::ProcessId, sched::max_process_children + 1> groups{};
-    usize count{};
+    const auto* parent = scheduler.find(parent_pid);
+    const bool own = holds_group(parent, group, session);
+    if (!own && adoption.live_children.empty())
+    {
+        return;
+    }
+    OrphanGroups groups{scheduler};
+    if (groups.empty())
+    {
+        return;
+    }
+    PrivateChildExit::JobLinks links;
     const auto consider = [&](sched::ProcessId candidate, sched::ProcessId ignored)
     {
-        for (usize i = 0; i < count; ++i)
+        const auto members = groups.take(candidate, ignored);
+        for (auto signal : {job::native.hup, job::native.cont})
         {
-            if (groups[i] == candidate)
+            for (auto slot : members)
             {
-                return;
+                static_cast<void>(send_kernel_process_signal(kernel, groups.process(slot).pid(), signal, &links));
             }
         }
-        if (count < groups.size() && scheduler.process_group_orphaned(candidate, ignored)
-            && scheduler.process_group_has_stopped(candidate))
-        {
-            groups[count++] = candidate;
-        }
     };
-    // The exiting process's own group, while its parent held it.
-    if (const auto* parent = scheduler.find(parent_pid);
-        parent && parent->process_group_id() != group && parent->session_id() == session)
+    if (own)
     {
         consider(group, pid);
     }
-    // Each adopted child whose group the exiting process held.
     for (const auto id : adoption.live_children)
     {
         if (const auto* child = scheduler.find(id);
-            child && !jobctl_completed(*child) && child->process_group_id() != group && child->session_id() == session)
+            child && !child->departed() && holds_group(exited, child->process_group_id(), child->session_id()))
         {
             consider(child->process_group_id(), 0);
         }
     }
-    for (usize i = 0; i < count; ++i)
-    {
-        static_cast<void>(send_kernel_group_signal(kernel, groups[i], job::native.hup));
-        static_cast<void>(send_kernel_group_signal(kernel, groups[i], job::native.cont));
-    }
 }
 } // namespace
+
+namespace
+{
+constinit GroupStopScope* group_stop{}; // Under the signal gate.
+} // namespace
+
+GroupStopScope::GroupStopScope()
+    : outer_(group_stop)
+{
+    group_stop = this;
+}
+
+GroupStopScope::~GroupStopScope()
+{
+    group_stop = outer_;
+}
+
+bool GroupStopScope::orphaned(Kernel& kernel, sched::ProcessId group)
+{
+    if (group != group_)
+    {
+        orphaned_ = kernel.scheduler().process_group_orphaned(group);
+        group_ = group;
+    }
+    return orphaned_;
+}
 
 bool private_jobctl_discard_stop(Kernel& kernel, const sched::ProcessControlBlock& process, u32 signal)
 {
@@ -431,9 +594,12 @@ bool private_jobctl_discard_stop(Kernel& kernel, const sched::ProcessControlBloc
     // Linux get_signal: TSTP, TTIN and TTOU to an orphaned group are dropped,
     // and init (SIGNAL_UNKILLABLE) never stops on a default action. The signal
     // is in the recipient's numbering: native SIGSTOP is 19, Linux MIPS is 23.
-    return process.pid() == sched::user_init_pid
-           || (signal != jobctl_numbering(process).stop
-               && kernel.scheduler().process_group_orphaned(process.process_group_id()));
+    if (process.pid() == sched::user_init_pid || signal == jobctl_numbering(process).stop)
+    {
+        return process.pid() == sched::user_init_pid;
+    }
+    const auto group = process.process_group_id();
+    return group_stop ? group_stop->orphaned(kernel, group) : kernel.scheduler().process_group_orphaned(group);
 }
 
 void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u32 signal)
@@ -447,6 +613,10 @@ void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u3
     // task lock and kicks every CPU running a thread of the process out of
     // user mode (Linux kick_process); no step enters it again.
     const TaskTableHold table{kernel.scheduler().task_table_lock(), true};
+    if (!file_io::prepare_stop(kernel.scheduler(), process, signal))
+    {
+        return;
+    }
     if (auto status = kernel.scheduler().stop_process(process.pid(), static_cast<u8>(signal)); !status)
     {
         runtime_failure = status;
@@ -456,34 +626,52 @@ void private_jobctl_stop(Kernel& kernel, sched::ProcessControlBlock& process, u3
     jobctl_notify_parent(kernel, process, sched::ChildExitStatus::stopped(signal));
 }
 
+bool private_jobctl_stop_wait(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadControlBlock& thread)
+{
+    if (jobctl_stop_decided(process))
+    {
+        return true;
+    }
+    auto* state = private_signal_find(process.pid());
+    if (state && process.resources().personality == Personality::linux)
+    {
+        while (const auto signal = jobctl_take_stop(*state, thread, process.process_slot()))
+        {
+            if (!private_jobctl_discard_stop(kernel, process, signal))
+            {
+                private_jobctl_stop(kernel, process, signal);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void private_jobctl_settle(Kernel& kernel)
 {
-    const SignalHold signal_hold; // Signal state (WP7b).
-    for (auto& process : kernel.scheduler().processes())
+    const SignalHold signal_hold;
+    for (auto& process : kernel.scheduler().processes_in(settle_slots.indices()))
     {
-        if (process.resources().personality != Personality::linux || process.job_control().stopped
-            || process.state() == sched::ProcessState::zombie || process.state() == sched::ProcessState::exited)
+        const auto slot = process.process_slot();
+        settle_slots.set(slot, false);
+        if (process.resources().personality != Personality::linux || process.job_control().stopped || process.departed()
+            || !private_signal_find(process.pid()))
         {
             continue;
         }
-        auto* state = private_signal_find(process.pid());
-        if (!state)
+        for (auto& thread : process.live_threads())
         {
-            continue;
-        }
-        for (auto& thread : process.thread_records())
-        {
-            if (!thread.native_active || thread.state != sched::ProcessState::blocked)
+            if (!thread.native_active || !private_signal_maybe_pending(kernel, process, thread)
+                || kernel.scheduler().wait_snapshot(process, thread).state != sched::ProcessState::blocked)
             {
                 continue;
             }
-            const auto signal = jobctl_take_stop(*state, thread);
-            if (!signal || private_jobctl_discard_stop(kernel, process, signal))
+            if (private_jobctl_stop_wait(kernel, process, thread))
             {
-                continue;
+                break;
             }
-            private_jobctl_stop(kernel, process, signal);
-            break;
+            // An eligible peer can still exit or mask the shared signal.
+            private_park_condemn(kernel, process, thread);
         }
     }
     private_terminal_park_settle(kernel);
@@ -491,6 +679,18 @@ void private_jobctl_settle(Kernel& kernel)
 
 namespace
 {
+bool jobctl_qualified(
+    Kernel& kernel,
+    const sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    bool allow_deferred = false
+)
+{
+    const auto wait = kernel.scheduler().wait_snapshot(process, thread);
+    return wait.runnable() || (allow_deferred && wait.active && wait.wait_class == sched::WaitClass::deferred)
+           || private_wait_interruptible(kernel, process, thread, wait);
+}
+
 JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& recipient, const JobSignalRequest& request)
 {
     auto& scheduler = kernel.scheduler();
@@ -530,22 +730,39 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
         // 2. Any stop discards a pending SIGCONT, whatever its action.
         if (job::stop_family(numbering, signal))
         {
-            jobctl_discard(*state, recipient, numbering.cont);
+            discard_signals(kernel, recipient, state->shared, numbering.cont, SignalDiscard::job_control);
         }
         // 3. SIGCONT discards pending stops and continues, even ignored or blocked.
         else if (signal == numbering.cont)
         {
             for (const auto stop : {numbering.stop, numbering.tstp, numbering.ttin, numbering.ttou})
             {
-                jobctl_discard(*state, recipient, stop);
+                discard_signals(kernel, recipient, state->shared, stop, SignalDiscard::job_control);
             }
+            file_io::stops[recipient.process_slot()].store(0, std::memory_order_release);
+            settle_slots.set(recipient.process_slot(), true);
             if (scheduler.continue_process(pid))
             {
-                jobctl_notify_parent(kernel, recipient, sched::ChildExitStatus::continued(numbering.cont));
+                jobctl_notify_parent(
+                    kernel,
+                    recipient,
+                    sched::ChildExitStatus::continued(numbering.cont),
+                    request.links
+                );
                 // A native fatal default decided while stopped applies now.
                 if (state->deferred_fatal)
                 {
                     jobctl_condemn(kernel, *state, recipient);
+                }
+                else if (linux)
+                {
+                    for (const auto& thread : recipient.live_threads())
+                    {
+                        if (thread.native_active)
+                        {
+                            private_park_condemn(kernel, recipient, thread);
+                        }
+                    }
                 }
             }
         }
@@ -652,6 +869,7 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
     // A terminating default that no thread of a running process can take now
     // is the complete_signal fatal shortcut (never for init). CONT and the
     // stops already acted above, so they are queued rather than refused.
+    const bool fatal = !init && default_action && kind == job::DefaultAction::terminate;
     bool unblocked = false, qualified = false;
     for (auto& thread : recipient.thread_records())
     {
@@ -664,14 +882,11 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
             continue;
         }
         unblocked = true;
-        // A waiting thread qualifies by its wait's interruptible class (spec
-        // 4.7), recorded when it parked.
-        qualified |= thread.state == sched::ProcessState::runnable || thread.state == sched::ProcessState::running
-                     || private_wait_interruptible(kernel, recipient, thread);
+        qualified |= jobctl_qualified(kernel, recipient, thread, !fatal);
     }
     if (!ignored && unblocked && !qualified && !recipient.job_control().stopped)
     {
-        if (!init && default_action && kind == job::DefaultAction::terminate)
+        if (fatal)
         {
             if (!state->deferred_fatal)
             {
@@ -681,7 +896,7 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
             return JobSignalOutcome::accepted;
         }
         const bool acted = !request.replay && (signal == numbering.cont || job::stop_family(numbering, signal));
-        if (!acted && !(init && default_action))
+        if (!acted && !request.broadcast && !(init && default_action))
         {
             return request.kernel ? JobSignalOutcome::retry : JobSignalOutcome::refused;
         }
@@ -721,11 +936,14 @@ JobSignalOutcome private_generate_signal(
     return outcome;
 }
 
-// Linux copy_process refuses a fork while a signal is pending (spec 4.12).
-// A pending fatal default the caller can take is decided now as the group's
-// pending exit, so the fork's publication undoes the child: a kill(-pgrp)
-// queued on the parent before the child existed cannot miss the child.
-void private_fork_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+namespace
+{
+void condemn_pending_default(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread,
+    bool parking
+)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     if (process.resources().personality != Personality::linux || process.pid() == sched::user_init_pid)
@@ -752,6 +970,24 @@ void private_fork_condemn(Kernel& kernel, sched::ProcessControlBlock& process, c
         if (action && action->handler == sched::SignalAction::default_handler
             && job::default_action(numbering, signal) == job::DefaultAction::terminate)
         {
+            if (parking && next.from_shared)
+            {
+                bool eligible = false;
+                for (const auto& peer : process.live_threads())
+                {
+                    if (&peer != &thread && peer.native_active && !peer.native_signal_mask.contains(signal)
+                        && jobctl_qualified(kernel, process, peer))
+                    {
+                        eligible = true;
+                        break;
+                    }
+                }
+                if (eligible)
+                {
+                    blocked.set(signal);
+                    continue;
+                }
+            }
             state->deferred_fatal = static_cast<u8>(signal);
             jobctl_condemn(kernel, *state, process);
             return;
@@ -760,26 +996,56 @@ void private_fork_condemn(Kernel& kernel, sched::ProcessControlBlock& process, c
     }
 }
 
+} // namespace
+
+// Decide a fatal default before publishing a child or resuming a file call.
+void private_condemn_pending(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::ThreadControlBlock& thread
+)
+{
+    condemn_pending_default(kernel, process, thread, false);
+}
+
+// A provisional recipient can no longer take its pending default.
+void private_park_condemn(Kernel& kernel, sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+{
+    if (!process.job_control().stopped && private_signal_maybe_pending(kernel, process, thread))
+    {
+        if (!jobctl_qualified(kernel, process, thread))
+        {
+            condemn_pending_default(kernel, process, thread, true);
+        }
+    }
+}
+
 bool private_jobctl_admit_blocked(
     Kernel& kernel,
     const sched::ProcessControlBlock& recipient,
     const sched::ThreadControlBlock& target,
-    i32 signal
+    i32 signal,
+    const sched::SchedulerState::WaitSnapshot& wait
 )
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     const auto& numbering = jobctl_numbering(recipient);
     const auto value = static_cast<u32>(signal);
     return recipient.job_control().stopped || value == numbering.kill || value == numbering.cont
-           || job::stop_family(numbering, value) || private_wait_interruptible(kernel, recipient, target);
+           || job::stop_family(numbering, value) || private_wait_interruptible(kernel, recipient, target, wait);
 }
 
-KernelSignalSend send_kernel_process_signal(Kernel& kernel, sched::ProcessId pid, u32 signal)
+KernelSignalSend send_kernel_process_signal(
+    Kernel& kernel,
+    sched::ProcessId pid,
+    u32 signal,
+    PrivateChildExit::JobLinks* links
+)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     auto* recipient = kernel.scheduler().find(pid);
-    if (!recipient || recipient->execution() != sched::ProcessExecution::user_process
-        || recipient->state() == sched::ProcessState::created || jobctl_completed(*recipient))
+    if (!recipient || recipient->execution() != sched::ProcessExecution::user_process || recipient->created()
+        || jobctl_completed(*recipient))
     {
         return KernelSignalSend::departed;
     }
@@ -788,7 +1054,7 @@ KernelSignalSend send_kernel_process_signal(Kernel& kernel, sched::ProcessId pid
     {
         return KernelSignalSend::ignored;
     }
-    switch (private_generate_signal(kernel, *recipient, {{translated, 128, 0, 0}, 0, false, true, false}))
+    switch (private_generate_signal(kernel, *recipient, {{translated, 128, 0, 0}, 0, false, true, false, links}))
     {
         case JobSignalOutcome::accepted:
             return KernelSignalSend::sent;
@@ -797,6 +1063,7 @@ KernelSignalSend send_kernel_process_signal(Kernel& kernel, sched::ProcessId pid
         case JobSignalOutcome::retry:
             if (const auto* state = private_signal_find(pid); state && jobctl_owe(*state, translated))
             {
+                smp::return_work[0].post();
                 return KernelSignalSend::owed;
             }
             return KernelSignalSend::departed;
@@ -810,8 +1077,9 @@ KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId grou
     const SignalHold signal_hold; // Signal state (WP7b).
     // The group is enumerated and signalled under the task table (spec 4.7).
     const TaskTableHold table{kernel.scheduler().task_table_lock(), true};
+    GroupStopScope stops;
     // Snapshot PIDs only; each send may change the process table.
-    std::array<sched::ProcessId, sched::max_processes> targets{};
+    std::array<u32, sched::max_processes> targets;
     usize count = 0;
     for (const auto& process : kernel.scheduler().processes())
     {
@@ -821,7 +1089,7 @@ KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId grou
         }
     }
     KernelGroupSignal result{};
-    result.matched = static_cast<u8>(count);
+    result.matched = static_cast<u32>(count);
     for (usize i = 0; i < count; ++i)
     {
         switch (send_kernel_process_signal(kernel, targets[i], signal))
@@ -846,25 +1114,43 @@ KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId grou
 bool private_jobctl_service(Kernel& kernel)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
-    for (auto& entry : jobctl_owed)
+    // Resume at the first untried signal. Blocked and stale slots cost budget too.
+    static usize slot{}, first{};
+    usize budget = sched::job_signal_budget;
+    for (auto index : owed_slots.indices().from(slot))
     {
+        if (!budget)
+        {
+            slot = index;
+            first = 0;
+            return false;
+        }
+        auto& entry = jobctl_owed[index];
         if (!entry.bits)
         {
+            --budget;
+            owed_slots.set(index, false);
             continue;
         }
         auto* process = kernel.scheduler().find(entry.pid);
         const auto* state = private_signal_find(entry.pid);
         if (!process || jobctl_completed(*process) || !state || state->epoch != entry.epoch)
         {
+            --budget;
+            owed_slots.set(index, false);
             entry = {};
             continue;
         }
-        for (u32 signal = 1; signal < 32 && entry.bits; ++signal)
+        for (auto bit : sched::SlotIndices{entry.bits}.from(index == slot ? first : 0))
         {
-            if (!(entry.bits & (u32{1} << signal)))
+            if (!budget)
             {
-                continue;
+                slot = index;
+                first = bit;
+                return false;
             }
+            --budget;
+            const auto signal = static_cast<u32>(bit);
             const auto outcome = private_generate_signal(kernel, *process, {{signal, 128, 0, 0}, 0, false, true, true});
             if (outcome != JobSignalOutcome::retry)
             {
@@ -880,21 +1166,28 @@ bool private_jobctl_service(Kernel& kernel)
         }
         if (!entry.bits)
         {
+            owed_slots.set(index, false);
             entry = {};
         }
     }
+    slot = first = 0;
     // A completing wait already causes another step; owed work alone does not.
     return false;
 }
 
 void private_jobctl_retire(sched::ProcessId pid)
 {
-    for (auto& entry : jobctl_owed)
+    if (runtime_kernel)
     {
-        if (entry.pid == pid)
+        if (const auto slot = runtime_kernel->scheduler().slot_of(pid))
         {
-            entry = {};
+            settle_slots.set(*slot, false);
+            terminal_parks.set(*slot, false);
         }
+    }
+    if (auto* entry = jobctl_owed_find(pid))
+    {
+        *entry = {};
     }
 }
 
@@ -963,13 +1256,15 @@ BackgroundAccess private_terminal_background(
     {
         return BackgroundAccess::io_error;
     }
+    // A continue can run between this stop and the job-control park.
+    thread.terminal_gate_mark = kernel.scheduler().wait_snapshot(caller, thread).continue_generation;
     static_cast<void>(send_kernel_group_signal(kernel, group, signal));
     const auto* process = kernel.scheduler().find(caller.pid());
     if (!process || jobctl_completed(*process))
     {
         return BackgroundAccess::io_error;
     }
-    if (process->job_control().stopped)
+    if (jobctl_stop_decided(*process))
     {
         return BackgroundAccess::restart;
     }
@@ -992,11 +1287,12 @@ i64 private_job_control_park(
 )
 {
     const SignalHold signal_hold; // Signal state (WP7b).
-    auto ticket = kernel.scheduler().register_current_wait(sched::ThreadWaitReason::job_control, key);
+    auto ticket = register_terminal_wait(kernel.scheduler(), sched::ThreadWaitReason::job_control, key);
     if (!ticket)
     {
         return error(ticket.status());
     }
+    terminal_parks.set(process.process_slot(), true);
     thread.console_wait_epoch = 0;
     if (process.resources().personality == Personality::linux)
     {
@@ -1226,7 +1522,7 @@ struct PtyWaitAccess
         Selection& out
     )
     {
-        const auto object = pty_wait_object(process.pid(), thread.tid);
+        const auto object = thread_wait_object(pty_waits, thread);
         if (!object.pool)
         {
             return false;
@@ -1277,7 +1573,7 @@ struct PtyWaitAccess
     }
 
     template <typename Visit>
-    static bool with_binding(const Selection& selection, Visit&& visit)
+    static auto with_binding(const Selection& selection, Visit&& visit)
     {
         return selection.wait.writing ? visit(pty_write_origin_binding(selection.object, selection.wait))
                                       : visit(pty_read_origin_binding(selection.object, selection.wait));
@@ -1338,14 +1634,14 @@ struct ConsoleReadAccess
     }
 
     template <typename Visit>
-    static bool with_binding(const Selection& selection, Visit&& visit)
+    static auto with_binding(const Selection& selection, Visit&& visit)
     {
         return visit(selection.binding);
     }
 
     static void retire(Kernel&, sched::ThreadControlBlock& thread, const Selection& selection, i64)
     {
-        syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding);
+        syscall_origins.retire_binding(&thread, selection.binding);
         thread.console_wait_epoch = 0;
     }
 };
@@ -1370,7 +1666,7 @@ struct JobControlAccess
     )
     {
         const auto bound = syscall_origins.bound_terminal_control(origin, thread.native_frame);
-        if (!bound || bound->ticket != thread.wait_registration.ticket())
+        if (!bound)
         {
             return false;
         }
@@ -1394,14 +1690,14 @@ struct JobControlAccess
     }
 
     template <typename Visit>
-    static bool with_binding(const Selection& selection, Visit&& visit)
+    static auto with_binding(const Selection& selection, Visit&& visit)
     {
         return visit(selection.binding);
     }
 
     static void retire(Kernel&, sched::ThreadControlBlock& thread, const Selection& selection, i64)
     {
-        syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding);
+        syscall_origins.retire_binding(&thread, selection.binding);
     }
 };
 
@@ -1428,7 +1724,7 @@ struct ModuleCallAccess
     )
     {
         const auto bound = syscall_origins.bound_module_call(origin, thread.native_frame);
-        if (!bound || bound->ticket != thread.wait_registration.ticket())
+        if (!bound)
         {
             return false;
         }
@@ -1452,14 +1748,15 @@ struct ModuleCallAccess
     }
 
     template <typename Visit>
-    static bool with_binding(const Selection& selection, Visit&& visit)
+    static auto with_binding(const Selection& selection, Visit&& visit)
     {
         return visit(selection.binding);
     }
 
-    static void retire(Kernel&, sched::ThreadControlBlock& thread, const Selection& selection, i64)
+    static void retire(Kernel& kernel, sched::ThreadControlBlock& thread, const Selection& selection, i64)
     {
-        syscall_origins.retire_terminal(thread.owner, thread.tid, selection.binding);
+        syscall_origins.retire_binding(&thread, selection.binding);
+        cancel_lock_waits(kernel, thread.owner, thread.tid);
     }
 };
 
@@ -1485,10 +1782,8 @@ struct TerminalSignalFamily
         if (kernel.scheduler().find(process.pid()) != &process
             || kernel.scheduler().find_thread(process.pid(), thread.tid) != &thread
             || process.resources().personality != Personality::linux || thread.owner != process.pid()
-            || !thread.native_active || !thread.syscall_pending || process.state() == sched::ProcessState::zombie
-            || process.state() == sched::ProcessState::exited
-            || (thread.state != sched::ProcessState::blocked && thread.state != sched::ProcessState::runnable
-                && thread.state != sched::ProcessState::running))
+            || !thread.native_active || !thread.syscall_pending
+            || !kernel.scheduler().wait_snapshot(process, thread).live())
         {
             return false;
         }
@@ -1520,6 +1815,7 @@ struct TerminalSignalFamily
             return false;
         }
         constexpr u64 sa_restart = 0x10000000;
+        const auto ticket = Access::with_binding(selected.wait, [](const auto& binding) { return binding.ticket; });
         const bool restart = Access::restartable(selected.wait) && (selected.action.flags & sa_restart) != 0;
         const i64 result = Access::interrupted_result(selected.wait);
         const bool published = restart
@@ -1536,9 +1832,7 @@ struct TerminalSignalFamily
             return false;
         }
         // No scheduler or user boundary occurs from selection through handler setup.
-        const auto ticket = thread.wait_registration.ticket();
-        if (thread.wait_registration.active()
-            && !kernel.scheduler().complete_wait(ticket, sched::WaitCompletion::interrupted))
+        if (kernel.scheduler().signal_wait(ticket) == sched::SchedulerState::WaitClaim::stale)
         {
             runtime_failure = Status::fault("terminal signal lost current wait");
             started = false;
@@ -1576,6 +1870,55 @@ using ConsoleSignalFamily = TerminalSignalFamily<ConsoleReadAccess>;
 using JobControlSignalFamily = TerminalSignalFamily<JobControlAccess>;
 using ModuleCallSignalFamily = TerminalSignalFamily<ModuleCallAccess>;
 } // namespace
+
+bool private_fork_stop(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool& complete
+)
+{
+    const SignalHold signal_hold;
+    auto* state = private_signal_find(process.pid());
+    if (!state || state->group_kill || state->deferred_fatal)
+    {
+        return false;
+    }
+    const auto pending = JobPendingView{private_signal_queue(thread), &state->shared}.pending_mask();
+    const auto& n = jobctl_numbering(process);
+    for (const auto signal : {n.stop, n.tstp, n.ttin, n.ttou})
+    {
+        if (!pending.contains(signal) || thread.native_signal_mask.contains(signal))
+        {
+            continue;
+        }
+        const auto* action = state->table.find(signal);
+        if (!action || action->handler != sched::SignalAction::default_handler
+            || private_jobctl_discard_stop(kernel, process, signal))
+        {
+            continue;
+        }
+        // Leave both queues intact. Normal delivery must run earlier handlers first.
+        const sched::AddressSpaceGate::Hold hold(process.resources().mm);
+        const auto origin = syscall_origins.identity(process, thread);
+        if (origin.capture && jobctl_publish_restart(process, thread, origin, SyscallOrigins::ForkBinding{}))
+        {
+            thread.syscall_pending = false;
+            complete = false;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool publish_tcp_restart(
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    const SyscallOrigins::TcpBinding& binding
+)
+{
+    return jobctl_publish_restart(process, thread, syscall_origins.identity(process, thread), binding);
+}
 
 bool private_terminal_signal_owned(
     Kernel& kernel,
@@ -1640,30 +1983,39 @@ bool private_terminal_signal_complete(
 void private_terminal_park_settle(Kernel& kernel)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
-    for (auto& process : kernel.scheduler().processes())
+    for (auto& process : kernel.scheduler().processes_in(terminal_parks.indices()))
     {
-        if (process.resources().personality != Personality::linux || process.job_control().stopped)
+        const auto slot = process.process_slot();
+        terminal_parks.set(slot, false);
+        if (process.departed() || process.job_control().stopped)
         {
+            continue;
+        }
+        if (jobctl_stop_decided(process))
+        {
+            terminal_parks.set(slot, true);
             continue;
         }
         for (auto& thread : process.thread_records())
         {
-            if (thread.state != sched::ProcessState::blocked
-                || thread.wait_reason != sched::ThreadWaitReason::job_control || !thread.wait_registration.active())
+            const auto wait = kernel.scheduler().wait_snapshot(process, thread);
+            if (wait.view == sched::SchedulerState::WaitView::not_waiting
+                || wait.reason != sched::ThreadWaitReason::job_control)
             {
                 continue;
             }
             JobControlSignalFamily::Selected park;
             u32 signal{};
             sched::SignalAction action{};
-            if (!JobControlSignalFamily::owned(kernel, process, thread, park)
-                || private_signal_interrupting(kernel, process, thread, signal, action))
+            // A decided stop needs no restart binding. An early continue
+            // releases even an unbound park.
+            if (JobControlSignalFamily::owned(kernel, process, thread, park)
+                && private_signal_interrupting(kernel, process, thread, signal, action))
             {
+                terminal_parks.set(slot, true);
                 continue;
             }
-            static_cast<void>(
-                kernel.scheduler().complete_wait(thread.wait_registration.ticket(), sched::WaitCompletion::ready)
-            );
+            static_cast<void>(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready));
         }
     }
 }

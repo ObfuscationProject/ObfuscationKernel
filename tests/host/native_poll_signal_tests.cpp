@@ -3,6 +3,7 @@
 #define OK_PRIVATE_SIGNAL_DELIVERY_FIXTURE 1
 #define OK_SYSCALL_ORIGIN_MODEL 1
 #include "native_clock_model.hpp"
+#include "tcp_test_storage.hpp"
 
 #include <source_location>
 
@@ -94,7 +95,7 @@ void leader(Kernel& kernel, Group group)
 
 void arm(Kernel& kernel, Group group, i32 fd, unsigned kind, bool timed)
 {
-    constexpr std::array<u64, 4> numbers{7, 271, 23, 270}; // poll, ppoll, select, pselect6
+    constexpr std::array<u64, 12> numbers{7, 271, 23, 270, 232, 281, 42, 43, 0, 45, 1, 1};
     auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
     auto& f = thread->native_frame;
     f = {};
@@ -107,7 +108,30 @@ void arm(Kernel& kernel, Group group, i32 fd, unsigned kind, bool timed)
         f.fp_state[i] = static_cast<u8>(fp[i]);
     }
     f.registers[14] = numbers[kind];
-    if (kind < 2)
+    if (kind >= 7)
+    {
+        f.registers[9] = fd;
+        f.registers[10] = kind == 7 ? 0 : output;
+        f.registers[11] = kind == 7 ? 0 : 4;
+        f.registers[5] = kind == 9 ? 0x100 : 0;
+    }
+    else if (kind == 6)
+    {
+        put(output, 2, 2);
+        put(output + 2, 0x2823, 2);
+        put(output + 4, 0x0100007f, 4);
+        f.registers[9] = fd;
+        f.registers[10] = output;
+        f.registers[11] = 16;
+    }
+    else if (kind >= 4)
+    {
+        f.registers[9] = fd;
+        f.registers[10] = output;
+        f.registers[11] = 1;
+        f.registers[5] = timed ? 3000 : ~u64{0};
+    }
+    else if (kind < 2)
     {
         put(output, static_cast<u32>(fd), 4);
         put(output + 4, OK_POLLIN, 2);
@@ -178,14 +202,21 @@ void publication(Kernel& kernel, unsigned kind, bool timed, bool restart, unsign
     auto group = create(kernel);
     auto pipes = kernel.posix().pipe(0);
     CHECK(pipes);
-    arm(kernel, group, pipes.value()[0], kind, timed);
+    auto fd = pipes.value()[0];
+    if (kind >= 4)
+    {
+        fd = native::desktop_epoll_create(kernel, group.pid, false);
+        CHECK(fd >= 0);
+        expect(native::desktop_epoll_control(kernel, group.pid, fd, 1, pipes.value()[0], OK_POLLIN, 42) == 0);
+    }
+    arm(kernel, group, fd, kind, timed);
     caught(kernel, group, !restart);
     enqueue(kernel, group);
     caught(kernel, group, restart);
     auto* p = kernel.scheduler().find(group.pid);
     auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
     const auto object = native::poll_object(group.pid, group.waiter);
-    const auto wait = *native::poll_objects.resolve(object).value();
+    const auto& wait = *native::poll_objects.resolve(object).value();
     const auto frame = thread->native_frame;
     const auto description = wait.descriptions[0];
     expect(kernel.scheduler().open_description(description)->references == 2);
@@ -218,6 +249,254 @@ void publication(Kernel& kernel, unsigned kind, bool timed, bool restart, unsign
     retire(kernel, group);
 }
 
+void connect_signal(Kernel& kernel, bool timed, bool restart)
+{
+    auto group = create(kernel);
+    CHECK(kernel.activate_native_tcp());
+    auto& service = kernel.native_tcp();
+    auto listener = service.open();
+    auto first = service.open();
+    CHECK(listener && first);
+    const net::tcp::Endpoint local{{127, 0, 0, 1}, 9000};
+    CHECK(service.bind(listener.value(), local));
+    CHECK(service.listen(listener.value(), 1));
+    CHECK(service.bind(first.value(), {{127, 0, 0, 1}, 9001}));
+    CHECK(service.connect(first.value(), local, 50, service.now()));
+    CHECK(kernel.poll_network());
+    expect(service.readiness(listener.value()).value().accept_count == 1);
+    const auto fd = kernel.native_tcp_operations().open(group.pid);
+    CHECK(fd);
+    auto* p = kernel.scheduler().find(group.pid);
+    const auto id = p->fd_table().entry(fd.value())->description;
+    const auto handle = kernel.scheduler().open_description(id)->native_tcp_handle;
+    if (timed)
+    {
+        CHECK(service.set_options(handle, {.send_timeout_us = 1000000}));
+    }
+    // A full backlog keeps this SYN pending until a retransmission.
+    arm(kernel, group, fd.value(), 6, timed);
+    caught(kernel, group, restart);
+    enqueue(kernel, group);
+    auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
+    expect(native::private_poll_signal_ready(kernel, *p, *thread));
+    expect(native::private_poll_signal_complete(kernel, *p, *thread));
+    expect(kernel.scheduler().open_description(id)->references == 1);
+    expect(!thread->syscall_pending && !thread->wait_registration.active());
+    const bool retry = restart && !timed;
+    expect(thread->native_frame.pc == (retry ? site : site + 2));
+    expect(thread->native_frame.registers[14] == (retry ? 42 : static_cast<u64>(-4)));
+    expect(service.snapshot(handle).value().state == net::TcpSocketState::connecting);
+    CHECK(service.close(listener.value()));
+    CHECK(service.close(first.value()));
+    retire(kernel, group);
+    CHECK(kernel.poll_network());
+}
+
+void stream_signal(Kernel& kernel, unsigned kind, bool timed, bool restart)
+{
+    auto group = create(kernel);
+    auto& service = kernel.native_tcp();
+    const auto fd = kernel.native_tcp_operations().open(group.pid);
+    CHECK(fd);
+    auto* p = kernel.scheduler().find(group.pid);
+    const auto id = p->fd_table().entry(fd.value())->description;
+    const auto handle = kernel.scheduler().open_description(id)->native_tcp_handle;
+    const auto listener = service.open().value();
+    const net::tcp::Endpoint local{{127, 0, 0, 1}, 9000};
+    CHECK(service.bind(listener, local));
+    CHECK(service.listen(listener, 1));
+    const bool accept = kind == 7;
+    net::TcpStreamHandle peer{};
+    if (accept)
+    {
+        CHECK(service.bind(handle, {{127, 0, 0, 1}, 9001}));
+        CHECK(service.listen(handle, 2));
+    }
+    else
+    {
+        CHECK(service.bind(handle, {{127, 0, 0, 1}, 9001}));
+        CHECK(service.connect(handle, local, 100, service.now()));
+        CHECK(kernel.poll_network());
+        peer = service.accept(listener).value();
+        if (kind == 9)
+        {
+            const std::array<std::byte, 1> prefix{std::byte{17}};
+            CHECK(service.write(peer, prefix));
+            CHECK(kernel.poll_network());
+        }
+        if (kind == 10 || kind == 11)
+        {
+            const std::array<std::byte, 16384> full{};
+            CHECK(service.write(handle, full).value() == full.size());
+            CHECK(kernel.poll_network());
+            CHECK(service.write(handle, std::span{full}.first(kind == 10 ? full.size() : full.size() - 1)));
+            CHECK(kernel.poll_network());
+        }
+    }
+    if (timed)
+    {
+        CHECK(service.set_options(handle, {.send_timeout_us = 1000000, .receive_timeout_us = 1000000}));
+    }
+    arm(kernel, group, fd.value(), kind, timed);
+    caught(kernel, group, restart);
+    enqueue(kernel, group);
+    auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
+    CHECK(native::private_poll_signal_ready(kernel, *p, *thread));
+    CHECK(native::private_poll_signal_complete(kernel, *p, *thread));
+    expect(kernel.scheduler().open_description(id)->references == 1 && !thread->syscall_pending);
+    const bool partial = kind == 9 || kind == 11;
+    const bool retry = restart && !timed && !partial;
+    expect(thread->native_frame.pc == (retry ? site : site + 2));
+    expect(
+        thread->native_frame.registers[14]
+        == (retry     ? (accept      ? 43u
+                         : kind == 8 ? 0u
+                                     : 1u)
+            : partial ? 1
+                      : static_cast<u64>(-4))
+    );
+    if (!accept)
+    {
+        CHECK(service.close(peer));
+    }
+    CHECK(service.close(listener));
+    retire(kernel, group);
+    CHECK(kernel.poll_network());
+}
+
+void stream_sigpipe(Kernel& kernel, u32 number, bool suppress)
+{
+    auto group = create(kernel);
+    const auto fd = kernel.native_tcp_operations().open(group.pid).value();
+    auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
+    thread->native_signal_mask.set(13);
+    auto& f = thread->native_frame;
+    f = {};
+    f.flags = 0x202;
+    f.sp = hw::user_begin + 8192;
+    f.pc = site + 2;
+    f.registers[14] = number;
+    f.registers[9] = fd;
+    f.registers[10] = output;
+    f.registers[11] = number == 46 ? (suppress ? OK_MSG_NOSIGNAL : 0) : 1;
+    if (number == 44 && suppress)
+    {
+        f.registers[5] = OK_MSG_NOSIGNAL;
+    }
+    if (number == 46 || number == 20)
+    {
+        const auto vector = number == 20 ? output : output + 64;
+        if (number == 46)
+        {
+            for (usize i = 0; i < 7; ++i)
+            {
+                put(output + i * 8, 0);
+            }
+            put(output + 16, vector);
+            put(output + 24, 1);
+        }
+        put(vector, output + 128);
+        put(vector + 8, 1);
+    }
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    expect(native::step(kernel));
+    expect(!thread->syscall_pending && static_cast<i64>(f.registers[14]) == -32);
+    expect(native::private_signal_queue(*thread)->pending_mask().contains(13) == !suppress);
+    retire(kernel, group);
+}
+
+void retire_accept(Kernel& kernel, bool replace)
+{
+    const auto group = create(kernel);
+    auto& scheduler = kernel.scheduler();
+    auto* process = scheduler.find(group.pid);
+    auto* waiter = scheduler.find_thread(group.pid, group.waiter);
+    auto& operations = kernel.native_tcp_operations();
+    const auto fd = operations.open(group.pid).value();
+    CHECK(operations.bind(group.pid, fd, {{127, 0, 0, 1}, 9410}));
+    CHECK(operations.listen(group.pid, fd, 1));
+    const auto id = process->fd_table().entry(fd)->description;
+    arm(kernel, group, fd, 7, false);
+    const auto object = native::poll_object(group.pid, group.waiter);
+    const auto ticket = waiter->wait_registration.ticket();
+    const auto identity = native::syscall_origins.identity(*process, *waiter);
+    expect(native::syscall_origins.live(identity) && scheduler.open_description(id)->references == 2);
+    leader(kernel, group);
+    if (replace)
+    {
+        // Exercise the old-image cleanup used at exec commit.
+        native::syscall_origins.revoke_lease(waiter->entry_stack, {group.pid, group.waiter});
+        native::cancel_poll(kernel, group.pid);
+    }
+    else
+    {
+        CHECK(native::retire_native_thread(*waiter));
+        CHECK(scheduler.exit_thread(group.pid, group.waiter));
+        native::prune_poll_waits(kernel);
+    }
+    expect(!native::syscall_origins.live(identity) && !native::poll_objects.resolve(object));
+    expect(!scheduler.complete_wait(ticket, sched::WaitCompletion::ready));
+    expect(scheduler.open_description(id)->references == 1 && !kernel.native_tcp().prepared_accepts());
+    retire(kernel, group);
+}
+
+void two_acceptors(Kernel& kernel)
+{
+    auto group = create(kernel);
+    auto& service = kernel.native_tcp();
+    const auto listener = kernel.native_tcp_operations().open(group.pid).value();
+    const net::tcp::Endpoint local{{127, 0, 0, 1}, 9400};
+    CHECK(kernel.native_tcp_operations().bind(group.pid, listener, local));
+    CHECK(kernel.native_tcp_operations().listen(group.pid, listener, 4));
+    auto& scheduler = kernel.scheduler();
+    auto* process = scheduler.find(group.pid);
+    const auto id = process->fd_table().entry(listener)->description;
+    arm(kernel, group, listener, 7, false);
+    leader(kernel, group);
+    const auto second = scheduler.create_thread(group.pid, process->leader().context);
+    CHECK(second);
+    auto* other = scheduler.find_thread(group.pid, second.value());
+    CHECK(native::prepare_native_thread(*other));
+    other->native_active = true;
+    arm(kernel, {group.pid, second.value()}, listener, 7, false);
+    expect(scheduler.open_description(id)->references == 3 && !service.prepared_accepts());
+    auto connect = [&](u16 port)
+    {
+        const auto peer = service.open().value();
+        CHECK(service.bind(peer, {{127, 0, 0, 1}, port}));
+        CHECK(service.connect(peer, local, 100, service.now()));
+        CHECK(kernel.poll_network());
+        return peer;
+    };
+    auto resume = [&](sched::ThreadId tid)
+    {
+        CHECK(scheduler.activate_thread(group.pid, tid));
+        auto* thread = scheduler.find_thread(group.pid, tid);
+        bool complete = true;
+        const auto result = native::resume_owned_wait(kernel, *process, *thread, complete);
+        CHECK(result);
+        return thread->syscall_pending ? -1 : static_cast<i32>(result.value());
+    };
+    const auto first_peer = connect(9401);
+    const auto first = resume(group.waiter);
+    CHECK(first >= 3);
+    expect(resume(second.value()) == -1 && other->wait_registration.active());
+    expect(!service.prepared_accepts() && scheduler.open_description(id)->references == 2);
+    const auto second_peer = connect(9402);
+    const auto next = resume(second.value());
+    CHECK(next >= 3 && next != first);
+    auto port = [&](i32 fd)
+    {
+        const auto handle = scheduler.open_description(process->fd_table().entry(fd)->description)->native_tcp_handle;
+        return service.endpoints().state(*service.snapshot(handle).value().endpoint).value().peer.port;
+    };
+    expect(port(first) == 9401 && port(next) == 9402 && scheduler.open_description(id)->references == 1);
+    CHECK(service.close(first_peer));
+    CHECK(service.close(second_peer));
+    retire(kernel, group);
+    CHECK(kernel.poll_network());
+}
+
 void timeout_output(Kernel& kernel, unsigned kind)
 {
     auto group = create(kernel);
@@ -245,7 +524,7 @@ void eligibility(Kernel& kernel, unsigned mode)
     auto* p = kernel.scheduler().find(group.pid);
     auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
     const auto object = native::poll_object(group.pid, group.waiter);
-    const auto wait = *native::poll_objects.resolve(object).value();
+    const auto& wait = *native::poll_objects.resolve(object).value();
     if (mode == 0)
     {
         thread->native_signal_mask.set(10);
@@ -325,7 +604,7 @@ void recipient_step(Kernel& kernel, unsigned mode)
     enqueue(kernel, group);
     auto* p = kernel.scheduler().find(group.pid);
     auto* thread = kernel.scheduler().find_thread(group.pid, group.waiter);
-    const auto wait = *native::poll_objects.resolve(native::poll_object(group.pid, group.waiter)).value();
+    const auto& wait = *native::poll_objects.resolve(native::poll_object(group.pid, group.waiter)).value();
     if (mode == 1)
     {
         leader(kernel, group);
@@ -380,8 +659,9 @@ int main()
     static_assert(lu::configured_native_profile() == lu::Profile::x86_64);
     static Kernel kernel;
     CHECK(kernel.boot({}));
+    HostedTcpStorage storage{kernel.native_tcp()};
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
-    for (unsigned kind = 0; kind < 4; ++kind)
+    for (unsigned kind = 0; kind < 6; ++kind)
     {
         for (bool timed : {false, true})
         {
@@ -406,6 +686,28 @@ int main()
     for (unsigned mode = 0; mode < 5; ++mode)
     {
         recipient_step(kernel, mode);
+    }
+    for (bool timed : {false, true})
+    {
+        for (bool restart : {false, true})
+        {
+            connect_signal(kernel, timed, restart);
+            for (unsigned kind = 7; kind <= 11; ++kind)
+            {
+                stream_signal(kernel, kind, timed, restart);
+            }
+        }
+    }
+    two_acceptors(kernel);
+    retire_accept(kernel, true);
+    retire_accept(kernel, false);
+    for (u32 number : {1u, 20u, 44u, 46u})
+    {
+        stream_sigpipe(kernel, number, false);
+        if (number >= 44)
+        {
+            stream_sigpipe(kernel, number, true);
+        }
     }
     expect(native::entry_stacks.accounting().leased_slots == 0);
     expect(native::poll_objects.accounting().live_objects == 0);

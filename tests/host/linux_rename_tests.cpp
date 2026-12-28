@@ -380,11 +380,15 @@ void rename_profile(Kernel& kernel, sched::ProcessId pid)
     auto other = kernel.posix().open("other", posix::o_RDONLY | posix::o_DIRECTORY);
     CHECK(current && other);
     CHECK(call.renameat(current.value(), "target", other.value(), "moved") == 0);
-    CHECK(call.last_native == syscall::Number::renameat);
+    CHECK(
+        call.last_native
+        == (lu::Codec<P>::syscall_number(lu::Operation::renameat) ? syscall::Number::renameat
+                                                                  : syscall::Number::renameat2)
+    );
     CHECK(!kernel.posix().stat("target"));
     expect_contents(kernel, "other/moved", "new-data");
     CHECK(call.renameat(other.value(), "moved", other.value(), "final", 0, true) == 0);
-    CHECK(call.last_native == syscall::Number::renameat);
+    CHECK(call.last_native == syscall::Number::renameat2);
     CHECK(!kernel.posix().stat("other/moved"));
     expect_contents(kernel, "other/final", "new-data");
 
@@ -409,7 +413,25 @@ void rename_profile(Kernel& kernel, sched::ProcessId pid)
 
     create_file(kernel, "other/flag-source", "flag-src");
     create_file(kernel, "other/flag-target", "flag-dst");
-    for (u64 flags : {1u, 2u, 4u})
+    // NOREPLACE refuses every existing name and moves to a free one.
+    constexpr u64 no_replace = 1;
+    CHECK(kernel.posix().link("other/flag-source", "other/alias"));
+    CHECK(kernel.posix().mkdir("other/folder", 0755) && kernel.posix().mkdir("other/empty", 0755));
+    for (const char* taken : {"flag-target", "alias", "flag-source", "empty"})
+    {
+        CHECK(call.renameat(other.value(), "flag-source", other.value(), taken, no_replace, true) == -17);
+    }
+    CHECK(call.renameat(other.value(), "folder", other.value(), "empty", no_replace, true) == -17);
+    CHECK(call.renameat(other.value(), "absent", other.value(), "free", no_replace, true) == -2);
+    expect_contents(kernel, "other/flag-target", "flag-dst");
+    CHECK(kernel.posix().stat("other/alias").value().link_count == 2);
+    CHECK(call.renameat(other.value(), "folder", other.value(), "renamed", no_replace, true) == 0);
+    CHECK(kernel.posix().stat("other/renamed") && !kernel.posix().stat("other/folder"));
+    CHECK(call.renameat(other.value(), "alias", current.value(), "free", no_replace, true) == 0);
+    expect_contents(kernel, "free", "flag-src");
+    CHECK(kernel.posix().unlink("free"));
+    CHECK(kernel.posix().rmdir("other/renamed") && kernel.posix().rmdir("other/empty"));
+    for (u64 flags : {2u, 4u})
     {
         const auto before = call.forwarded;
         const auto copies = mock::copies;
@@ -428,7 +450,7 @@ void rename_profile(Kernel& kernel, sched::ProcessId pid)
         CHECK(mock::copies - copies == (P == lu::Profile::mips ? 1 : 0));
     }
     const auto before = call.forwarded;
-    CHECK(call.invoke(lu::Operation::renameat2, other.value(), 0, other.value(), 0, 1) == -95);
+    CHECK(call.invoke(lu::Operation::renameat2, other.value(), 0, other.value(), 0, 2) == -95);
     CHECK(call.invoke(lu::Operation::renameat2, other.value(), 0, other.value(), 0, 8) == -22);
     CHECK(call.forwarded == before);
     if constexpr (P == lu::Profile::mips)

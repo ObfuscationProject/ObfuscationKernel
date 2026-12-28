@@ -27,6 +27,12 @@ namespace detail
     return static_cast<u32>(cpu) + 1;
 }
 
+#if defined(OK_HOSTED_LOCK_MODEL)
+// Hosted race tests: called by a ServingGate holder just before it gives the
+// gate back, so that a test can place another CPU's step there.
+inline void (*hosted_gate_leaving)(LockRank){};
+#endif
+
 // Spins while `busy` holds, serving this CPU's interrupts.
 template <typename Busy>
 inline void gate_wait(Busy busy) noexcept
@@ -54,12 +60,15 @@ public:
 
     [[nodiscard]] Status enter() noexcept
     {
+        if (!check_class_wait("gate enter"))
+        {
+            return Status::denied("cannot wait for a gate in this context");
+        }
         const auto cpu = current_cpu();
         if (owner_.load(std::memory_order_relaxed) == detail::gate_owner(cpu))
         {
             return Status::busy("gate re-entered on its owning CPU");
         }
-        static_cast<void>(check_class_wait("gate entered under a spin lock"));
         lock_debug_may_wait(this, Rank);
         if (!take(cpu))
         {
@@ -72,6 +81,21 @@ public:
         }
         lock_debug_hold(this, Rank);
         return {};
+    }
+
+    // A nested scope borrows the outer hold. A refused acquisition cannot
+    // return to a caller that has no way to propagate failure.
+    [[nodiscard]] bool enter_scope() noexcept
+    {
+        if (owned_by_current_cpu())
+        {
+            return false;
+        }
+        if (!enter())
+        {
+            __builtin_trap();
+        }
+        return true;
     }
 
     // Never waits; false when the gate is held, here or elsewhere.
@@ -98,6 +122,12 @@ public:
             }
             return;
         }
+#if defined(OK_HOSTED_LOCK_MODEL)
+        if (detail::hosted_gate_leaving)
+        {
+            detail::hosted_gate_leaving(Rank);
+        }
+#endif
         lock_debug_release(this, Rank);
         owner_.store(0, std::memory_order_relaxed);
         taken_.clear(std::memory_order_release);
@@ -185,12 +215,15 @@ public:
 
     [[nodiscard]] Status enter_shared() noexcept
     {
+        if (!check_class_wait("gate enter_shared"))
+        {
+            return Status::denied("cannot wait for a gate in this context");
+        }
         const auto cpu = current_cpu();
         if (owned_by(cpu))
         {
             return Status::busy("shared gate re-entered on a holding CPU");
         }
-        static_cast<void>(check_class_wait("shared gate entered under a spin lock"));
         lock_debug_may_wait(this, Rank);
         if (!take_shared(cpu))
         {
@@ -229,12 +262,15 @@ public:
 
     [[nodiscard]] Status enter_exclusive() noexcept
     {
+        if (!check_class_wait("gate enter_exclusive"))
+        {
+            return Status::denied("cannot wait for a gate in this context");
+        }
         const auto cpu = current_cpu();
         if (owned_by(cpu))
         {
             return Status::busy("shared gate re-entered on a holding CPU");
         }
-        static_cast<void>(check_class_wait("shared gate entered under a spin lock"));
         lock_debug_may_wait(this, Rank);
         if (!take_exclusive(cpu, true))
         {

@@ -16,7 +16,9 @@ void copy_bytes(void* dst, const void* src, usize size)
     }
 }
 
+#if !defined(OK_KERNEL_FREESTANDING) && !defined(OK_HOSTED_OWNER_ROWS)
 alignas(4096) std::array<std::byte, memory::KernelEntryStackPool::arena_bytes> entry_stack_arena;
+#endif
 memory::KernelEntryStackPool entry_stacks;
 SyscallOrigins syscall_origins{entry_stacks};
 VfsStatContinuation<lu::configured_native_profile()> vfs_continuations{entry_stacks};
@@ -42,7 +44,7 @@ namespace
 Status shutdown_failure{};
 } // namespace
 
-std::array<QuarantinedEntryStack, memory::KernelEntryStackPool::capacity> stranded_entry_stacks{};
+memory::LeaseTable<QuarantinedEntryStack> stranded_entry_stacks{};
 
 Status cancel_native_vfs_thread(const sched::ThreadControlBlock& thread)
 {
@@ -109,14 +111,14 @@ Status retire_native_thread(
 #ifdef OK_PRIVATE_PPC32_SIGNAL
     private_ppc_revoke(thread);
 #endif
-    const auto retired = retire_entry_stack(entry_stacks, thread);
 #ifdef OK_PRIVATE_POLL_MASK
-    if (retired)
+    if (auto status = validate_entry_stack(entry_stacks, thread); !status)
     {
-        private_signal_thread_retire(thread.owner, thread.tid, signal_lease);
+        return status;
     }
+    private_signal_thread_retire(thread.owner, thread.tid, signal_lease);
 #endif
-    return retired;
+    return retire_entry_stack(entry_stacks, thread);
 }
 
 Status prepare_native_thread(sched::ThreadControlBlock& thread)
@@ -185,55 +187,6 @@ Status prepare_native_thread(sched::ThreadControlBlock& thread)
     return status;
 }
 
-void emit_entry_stack_stats()
-{
-    const auto stats = entry_stacks.accounting();
-    if (!stats.backing_bytes)
-    {
-        return; // Early scheduler diagnostics precede arena activation.
-    }
-    static memory::KernelEntryStackAccounting previous{};
-    static bool emitted{};
-    if (emitted && stats.reservations == previous.reservations && stats.releases == previous.releases
-        && stats.activations == previous.activations && stats.quarantined_slots == previous.quarantined_slots
-        && stats.active_slots == previous.active_slots)
-    {
-        return;
-    }
-    previous = stats;
-    emitted = true;
-    emit("\nOK_ENTRY_STACKS version=1 scope=actual-user cpu=0 capacity=");
-    emit_number(memory::KernelEntryStackPool::capacity);
-    emit(" usable_bytes=");
-    emit_number(memory::KernelEntryStackPool::usable_bytes);
-    emit(" backing_bytes=");
-    emit_number(stats.backing_bytes);
-    emit(" leased=");
-    emit_number(stats.leased_slots);
-    emit(" active=");
-    emit_number(stats.active_slots);
-    emit(" quarantine=");
-    emit_number(stats.quarantined_slots);
-    emit(" peak=");
-    emit_number(stats.peak_slots);
-    emit(" reservations=");
-    emit_number(stats.reservations);
-    emit(" releases=");
-    emit_number(stats.releases);
-    emit(" activations=");
-    emit_number(stats.activations);
-    emit(" syscalls=");
-    emit_number(entry_total(&EntryCpu::syscalls));
-    emit(" timers=");
-    emit_number(entry_total(&EntryCpu::timers));
-    emit(" faults=");
-    emit_number(entry_total(&EntryCpu::faults));
-    emit(" rejected=");
-    emit_number(entry_total(&EntryCpu::rejections));
-    emit(" guards=mapped-canaries smp=0\n");
-    report_interrupts();
-}
-
 namespace
 {
 Status validate_group_stacks(const sched::ProcessControlBlock& process)
@@ -272,24 +225,7 @@ Status retire_group_stacks(sched::ProcessControlBlock& process)
 
 Status string_from_user(const hw::AddressSpace& space, uptr address, FixedString<256>& result)
 {
-    result.clear();
-    for (usize i = 0; i < 256; ++i)
-    {
-        char c;
-        if (address + i < address || !uaccess::copy_from_user(space, &c, address + i, 1))
-        {
-            return Status::fault("invalid user string");
-        }
-        if (c == 0)
-        {
-            return Status::success();
-        }
-        if (auto status = result.append(c); !status.ok())
-        {
-            return status;
-        }
-    }
-    return Status::overflow("user string exceeds limit");
+    return uaccess::copy_string(space, address, result);
 }
 
 i64 error(Status status)
@@ -386,9 +322,7 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal)
         {
             return status;
         }
-        cancel_pipe_read(kernel, pid);
-        cancel_pipe_write(kernel, pid);
-        cancel_pty_waits(kernel, pid);
+        cancel_descriptor_waits(kernel, pid);
         cancel_child_wait(kernel, pid);
         retire_native_udp_receives(kernel, pid);
         const auto linux_udp_retired =
@@ -423,8 +357,7 @@ void finish(Kernel& kernel, sched::ProcessId pid, i32 code, u8 signal)
         release_process_memory(*process);
         if (!runtime_failure)
             return runtime_failure;
-        emit_pool_stats();
-        emit_entry_stack_stats();
+        report_exit();
         for (auto& thread : process->thread_records())
         {
             thread.native_deadline.cancel();
@@ -479,15 +412,7 @@ Status shutdown_runtime_owner(Kernel& kernel)
     {
         return Status::not_initialized("native shutdown has no original runtime owner");
     }
-    if (!shutdown_failure)
-    {
-        return shutdown_failure;
-    }
-    if (!runtime_failure)
-    {
-        return runtime_failure;
-    }
-    return {};
+    return shutdown_failure ? runtime_failure.snapshot() : shutdown_failure;
 }
 
 Status original_init_state(Kernel& kernel)
@@ -497,10 +422,10 @@ Status original_init_state(Kernel& kernel)
         kernel.scheduler().find_thread(original_shutdown_owner.process, original_shutdown_owner.leader);
     if (!process || !leader || process->pid() != 1 || process->parent_pid()
         || process->execution() != sched::ProcessExecution::user_process
-        || process->resources().personality != Personality::native || process->state() == sched::ProcessState::created
-        || process->state() == sched::ProcessState::zombie || process->state() == sched::ProcessState::exited
-        || leader->state == sched::ProcessState::exited || leader->owner != process->pid() || !leader->native_active
-        || !process->resources().native_space.root || process->resources().native_pages.empty())
+        || process->resources().personality != Personality::native || process->created() || process->departed()
+        || !kernel.scheduler().wait_snapshot(*process, *leader).live() || leader->owner != process->pid()
+        || !leader->native_active || !process->resources().native_space.root
+        || process->resources().native_pages.empty())
     {
         return Status::denied("shutdown original init is not a live native process");
     }
@@ -509,12 +434,7 @@ Status original_init_state(Kernel& kernel)
     {
         return Status::denied("shutdown original init requires all six root identities");
     }
-    usize live{};
-    for (const auto& thread : process->thread_records())
-    {
-        live += thread.state != sched::ProcessState::exited;
-    }
-    if (live != 1 || !leader->entry_stack.pool || !leader->kernel_stack_top)
+    if (process->live_count() != 1 || !leader->entry_stack.pool || !leader->kernel_stack_top)
     {
         return Status::denied("shutdown original init must retain its single leader");
     }
@@ -538,7 +458,7 @@ Status shutdown_quiesced_groups(Kernel& kernel, ShutdownOwner owner)
         {
             return Status::busy("native shutdown retains an unresolved original-init child");
         }
-        if (process.state() != sched::ProcessState::zombie && process.state() != sched::ProcessState::exited)
+        if (!process.departed())
         {
             return Status::busy("native shutdown requires quiesced user child groups");
         }
@@ -588,6 +508,10 @@ Result<ShutdownOwner> shutdown_owner(Kernel& kernel)
 
 Result<ShutdownCaller> shutdown_caller(Kernel& kernel)
 {
+    if (!smp::require_bkl("shutdown_caller"))
+    {
+        return Status::denied("power validation requires the kernel lock");
+    }
     if (auto status = shutdown_runtime_owner(kernel); !status)
     {
         return status;
@@ -596,15 +520,18 @@ Result<ShutdownCaller> shutdown_caller(Kernel& kernel)
     {
         return Status::busy("native shutdown caller admission is closed");
     }
+    const auto* thread = kernel.scheduler().current_thread();
+    const auto* process = kernel.scheduler().find(kernel.scheduler().current_pid());
+    if (!process || !thread || process->pid() != original_shutdown_owner.process
+        || thread != kernel.scheduler().find_thread(process->pid(), original_shutdown_owner.leader))
+    {
+        return Status::denied("shutdown caller is not the original init leader");
+    }
     if (auto status = original_init_state(kernel); !status)
     {
         return status;
     }
-    const auto* thread = kernel.scheduler().current_thread();
-    const auto* process = kernel.scheduler().find(kernel.scheduler().current_pid());
-    if (!process || !thread || process->pid() != original_shutdown_owner.process
-        || thread != kernel.scheduler().find_thread(process->pid(), original_shutdown_owner.leader)
-        || thread->state != sched::ProcessState::running || process->state() != sched::ProcessState::running)
+    if (thread->state != sched::ProcessState::running || process->state() != sched::ProcessState::running)
     {
         return Status::denied("shutdown caller is not the canonical running original init leader");
     }
@@ -640,7 +567,26 @@ Status shutdown_preflight(Kernel& kernel, ShutdownOwner owner)
     {
         return Status::busy("native shutdown reservation has an active entry");
     }
-    // Service children remain admissible until the OS has quiesced them.
+    return {};
+}
+
+Status shutdown_check_commit(Kernel& kernel, ShutdownOwner owner)
+{
+    if (auto status = shutdown_preflight(kernel, owner); !status)
+    {
+        return status;
+    }
+    if (auto status = shutdown_quiesced_groups(kernel, owner); !status)
+    {
+        return status;
+    }
+    // Releasing a lease during native retirement could restart scanout DMA.
+    if (display::seat().holder() || display::seat().retirement_pending())
+    {
+        return Status::busy("native shutdown requires completed display seat retirement");
+    }
+    // Only the single init leader remains. A live service could be changing
+    // its backend frame or wait records without the kernel lock.
     const auto report = shutdown_report(kernel);
     if (!report.failure)
     {
@@ -659,19 +605,6 @@ Status shutdown_preflight(Kernel& kernel, ShutdownOwner owner)
     {
         return Status::busy("native shutdown has borrowed or deferred origin retirement");
     }
-    return {};
-}
-
-Status shutdown_check_commit(Kernel& kernel, ShutdownOwner owner)
-{
-    if (auto status = shutdown_preflight(kernel, owner); !status)
-    {
-        return status;
-    }
-    if (auto status = shutdown_quiesced_groups(kernel, owner); !status)
-    {
-        return status;
-    }
     if (auto status = kernel.scheduler().shutdown_console_status(); !status)
     {
         return status;
@@ -686,6 +619,10 @@ Status shutdown_check_commit(Kernel& kernel, ShutdownOwner owner)
 
 Status shutdown_outer_boundary(Kernel& kernel)
 {
+    if (smp::current_cpu() != 0)
+    {
+        return Status::denied("only the boot CPU advances shutdown");
+    }
     if (auto status = shutdown_runtime_owner(kernel); !status)
     {
         return status;
@@ -696,11 +633,13 @@ Status shutdown_outer_boundary(Kernel& kernel)
         return status;
     }
 #endif
-    // Steps run without the kernel lock: other CPUs leave theirs, and their
-    // CPU slots, before anything is retired (spec 1.4).
+    // The BKL alone cannot exclude unlocked steps (spec 1.4).
     if (native_shutdown_pending() || shutdown_admission_closed)
     {
-        wait_other_steps(kernel);
+        if (auto status = wait_other_steps(kernel); !status)
+        {
+            return status;
+        }
     }
     if (any_step_active() || entry_stacks.accounting().active_slots)
     {
@@ -741,6 +680,7 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
     retain_failure(shutdown_runtime_owner(kernel));
     result.admission_closed = shutdown_admission_closed;
     result.step_active = any_step_active();
+    const bool quiesced = result.admission_closed && !result.step_active;
     result.retirement_started = shutdown_retirement_started;
     result.retirement_completed = shutdown_retirement_completed;
     for (const auto& process : kernel.scheduler().processes())
@@ -749,15 +689,17 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
         {
             continue;
         }
-        result.live_user_groups +=
-            process.state() != sched::ProcessState::zombie && process.state() != sched::ProcessState::exited;
+        result.live_user_groups += !process.departed();
         result.address_spaces += process.resources().native_space.root != 0;
         result.mapping_pages += process.resources().native_pages.size();
         for (const auto& thread : process.thread_records())
         {
             result.native_threads += thread.native_active;
-            result.wait_members +=
-                thread.wait_registration.active() || thread.native_deadline.armed() || thread.syscall_pending;
+            if (quiesced)
+            {
+                result.wait_members +=
+                    thread.wait_registration.active() || thread.native_deadline.armed() || thread.syscall_pending;
+            }
         }
     }
     const auto backend = hw::ownership_report();
@@ -787,24 +729,38 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
             }
         }
     }
-    auto members = [&](const auto& waits)
+    // Preflight can overlap free syscalls. Only their publication words are stable.
+    result.wait_members += file_request_count();
+    if (quiesced)
     {
-        for (const auto& entry : waits)
+        auto members = [&](const auto& waits)
         {
-            result.wait_members += entry.pid || entry.tid || entry.object.pool;
+            for (const auto& entry : waits)
+            {
+                result.wait_members += entry.pid || entry.tid || entry.object.pool;
+            }
+        };
+        members(poll_waits);
+        members(futex_waits);
+        for (const auto& row : lock_waits.rows)
+        {
+            for (const auto& wait : row)
+            {
+                result.wait_members += wait.description != sched::invalid_description;
+            }
         }
-    };
-    members(poll_waits);
-    members(futex_waits);
-    members(pipe_read_waits);
-    members(pipe_write_waits);
-    members(pty_waits);
-    members(child_waits);
-    members(native_udp_receive_waits);
-    members(linux_udp_receive_waits);
-    for (const auto& entry : linux_udp_receive_waits)
-    {
-        result.wait_members += entry.reservation != 0;
+        for (const auto& slot : pipe_slots)
+        {
+            result.wait_members += slot.pid || slot.call.object.pool;
+        }
+        members(pty_waits);
+        members(child_waits);
+        members(native_udp_receive_waits);
+        members(linux_udp_receive_waits);
+        for (const auto& entry : linux_udp_receive_waits)
+        {
+            result.wait_members += entry.reservation != 0;
+        }
     }
     retain_failure(linux_udp_receive_store.failure());
     if (linux_udp_receive_store.contained())
@@ -836,33 +792,37 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
     result.vfs_pending = continuations.pending;
     result.vfs_captures = continuations.captured;
 #ifdef OK_PRIVATE_POLL_MASK
-    for (const auto& entry : private_signal_actions)
     {
-        result.signal_owners +=
-            entry.pid || entry.shared.identity().process || entry.group_kill || entry.deferred_fatal;
-        for (auto word : entry.shared.pending_mask().words)
+        const SignalHold signal_hold;
+        for (const auto& entry : private_signal_actions)
         {
-            result.signal_owners += word != 0;
+            result.signal_owners +=
+                entry.pid || entry.shared.identity().process || entry.group_kill || entry.deferred_fatal;
+            for (auto word : entry.shared.pending_mask().words)
+            {
+                result.signal_owners += word != 0;
+            }
         }
-    }
-    for (usize i = 0; i < private_signal_queues.size(); ++i)
-    {
-        const auto& queue = private_signal_queues[i];
-        result.signal_owners += queue.identity().process != 0;
-        for (auto word : queue.pending_mask().words)
+        for (usize i = memory::table_next(private_signal_queues, 0); i < private_signal_queues.size();
+             i = memory::table_next(private_signal_queues, i + 1))
         {
-            result.signal_owners += word != 0;
+            const auto& queue = private_signal_queues[i];
+            result.signal_owners += queue.identity().process != 0;
+            for (auto word : queue.pending_mask().words)
+            {
+                result.signal_owners += word != 0;
+            }
+            const auto& stack = private_signal_altstacks[i];
+            result.signal_owners += stack.base || stack.size || stack.flags != sched::SignalAltstack::disable;
         }
-        const auto& stack = private_signal_altstacks[i];
-        result.signal_owners += stack.base || stack.size || stack.flags != sched::SignalAltstack::disable;
-    }
-    for (const auto& entry : poll_signal_masks.records())
-    {
-        result.signal_waits += entry.phase != PollSignalMasks::Phase::none;
-    }
-    for (const auto& entry : signal_waits.records())
-    {
-        result.signal_waits += entry.phase != decltype(signal_waits)::Phase::none;
+        for (const auto& entry : poll_signal_masks.records())
+        {
+            result.signal_waits += entry.phase != PollSignalMasks::Phase::none;
+        }
+        for (const auto& entry : signal_waits.records())
+        {
+            result.signal_waits += entry.phase != decltype(signal_waits)::Phase::none;
+        }
     }
 #endif
 #ifdef OK_PRIVATE_MIPS_O32_SIGNAL
@@ -980,6 +940,16 @@ Status shutdown_retire(Kernel& kernel)
     return {};
 }
 
+namespace
+{
+constinit bool mapped_data_lost{};
+} // namespace
+
+bool shutdown_data_lost()
+{
+    return mapped_data_lost;
+}
+
 Status shutdown_verify_drained(Kernel& kernel)
 {
     if (auto status = shutdown_outer_boundary(kernel); !status)
@@ -1002,6 +972,11 @@ Status shutdown_verify_drained(Kernel& kernel)
     {
         return hold_shutdown_failure(Status::busy("native shutdown retains a socket path reference"));
     }
+    // Unwritable file pages go here, so any frame still owned below is a leak.
+    if (auto status = shutdown_mapped_files(mapped_data_lost); !status)
+    {
+        return hold_shutdown_failure(status);
+    }
     const auto report = shutdown_report(kernel);
     if (auto status = native_retirement_empty(report); !status)
     {
@@ -1018,7 +993,7 @@ Status shutdown_verify_drained(Kernel& kernel)
 
 Status runtime_status()
 {
-    return shutdown_failure ? runtime_failure : shutdown_failure;
+    return shutdown_failure ? runtime_failure.snapshot() : shutdown_failure;
 }
 
 Status terminate_native_process(Kernel& kernel, u64 pid, u8 signal)
@@ -1065,7 +1040,7 @@ Status terminate_native_process(Kernel& kernel, u64 pid, u8 signal)
     usize live{};
     for (const auto& thread : process->thread_records())
     {
-        if (thread.state != sched::ProcessState::exited)
+        if (kernel.scheduler().wait_snapshot(*process, thread).live())
         {
             if (!thread.native_active || !thread.entry_stack.pool || !thread.kernel_stack_top)
             {
@@ -1098,9 +1073,7 @@ void release_process(Kernel& kernel, u64 pid)
     {
         return;
     }
-    cancel_pipe_read(kernel, pid);
-    cancel_pipe_write(kernel, pid);
-    cancel_pty_waits(kernel, pid);
+    cancel_descriptor_waits(kernel, pid);
     cancel_child_wait(kernel, pid);
     retire_native_udp_receives(kernel, pid);
     const auto linux_udp_retired = retire_linux_udp_receives(kernel, pid, {}, LinuxUdpReceiveRetirement::process_exit);

@@ -11,8 +11,10 @@
 // hosted models' in tests/host/cpu_hotplug_service_tests.cpp.
 
 #include "ok/core/types.hpp"
+#include "ok/memory/owner_rows.hpp"
 #include "ok/sched/wait_registration.hpp"
 #include "ok/smp/lock.hpp"
+#include "ok/smp/return_work.hpp"
 #include "ok/smp/smp.hpp"
 
 #include <array>
@@ -55,7 +57,7 @@ namespace hotplug
 // its lifetime, so it owns at most one request. The pass serves one request
 // at a time; when its writer leaves meanwhile, the record moves to one spare
 // past the slots, so the lease slot is free for its next owner at once.
-inline constexpr usize record_capacity = 128;
+inline constexpr usize record_capacity = 8192;
 
 inline constexpr i64 errno_busy = 16, errno_io = 5, errno_invalid = 22, errno_too_big = 7;
 // Linux accepts a write of at most a page to a sysfs attribute.
@@ -83,7 +85,12 @@ struct Record
     sched::WaitTicket ticket{};
     i64 count{};  // The write's byte count, the success result.
     i64 result{}; // Valid when done: count or a negative errno.
+    u32 previous{}, next{};
 };
+
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+inline constinit memory::OwnerColumn<Record, record_capacity> writer_records;
+#endif
 
 struct Request
 {
@@ -262,7 +269,18 @@ public:
             .count = request.count,
             .result = 0
         };
+        record.previous = last_;
+        if (last_)
+        {
+            records_[last_ - 1].next = slot + 1;
+        }
+        else
+        {
+            first_ = slot + 1;
+        }
+        last_ = slot + 1;
         pending_.store(pending_.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        return_work[0].post();
         return {true, 0};
     }
 
@@ -335,18 +353,12 @@ public:
         usize slot = record_capacity;
         {
             const typename Lock::Guard guard(lock_);
-            for (usize index = 0; index < record_capacity; ++index)
-            {
-                if (records_[index].state == RecordState::armed
-                    && (slot == record_capacity || records_[index].sequence - records_[slot].sequence > 0x8000'0000u))
-                {
-                    slot = index;
-                }
-            }
-            if (slot == record_capacity)
+            if (!first_)
             {
                 return false;
             }
+            slot = first_ - 1;
+            unlink_locked(records_[slot]);
             records_[slot].state = RecordState::running;
             pending_.store(pending_.load(std::memory_order_relaxed) - 1, std::memory_order_release);
             taken = records_[slot];
@@ -451,11 +463,33 @@ private:
     using Lock = FineLock<LockRank::hotplug_request>;
     static constexpr usize idle = record_capacity + 1;
 
+    void unlink_locked(Record& record)
+    {
+        if (record.previous)
+        {
+            records_[record.previous - 1].next = record.next;
+        }
+        else
+        {
+            first_ = record.next;
+        }
+        if (record.next)
+        {
+            records_[record.next - 1].previous = record.previous;
+        }
+        else
+        {
+            last_ = record.previous;
+        }
+        record.next = record.previous = 0;
+    }
+
     void free_locked(usize slot)
     {
         auto& record = records_[slot];
         if (record.state == RecordState::armed)
         {
+            unlink_locked(record);
             pending_.store(pending_.load(std::memory_order_relaxed) - 1, std::memory_order_release);
         }
         record.state = RecordState::free;
@@ -541,7 +575,20 @@ private:
 
     Lock lock_{};
     // The lease slots, then the spare.
+    u32 first_{}, last_{};
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_HOSTED_OWNER_ROWS)
+    struct Storage
+    {
+        Record abandoned{};
+
+        Record& operator[](usize slot)
+        {
+            return slot == spare ? abandoned : writer_records[slot];
+        }
+    } records_{};
+#else
     std::array<Record, record_capacity + 1> records_{};
+#endif
     std::array<std::atomic<bool>, record_capacity + 1> finished_{};
     usize serving_{idle}; // The record the pass runs, under the record lock.
     u32 sequence_{};

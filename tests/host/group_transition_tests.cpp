@@ -8,9 +8,14 @@
 // kernel lock, and the housekeeping turn's exclusion. Host threads stand in for
 // CPUs; no AP starts, no IPI is sent and no guest runs (scope=model).
 #include "../../src/user/runtime/step_lock.hpp"
+#include "../../src/user/signals/child_exit_lifecycle.hpp"
+#include "../../src/user/signals/process_pending.hpp"
+#include "ok/abi/linux_native.hpp"
 #include "ok/sched/group_quiesce.hpp"
 #include "ok/smp/kernel_lock.hpp"
+#include "ok/smp/rcu.hpp"
 #include "race_coverage.hpp"
+#include "rcu_trap.hpp"
 
 #include <array>
 #include <atomic>
@@ -185,6 +190,217 @@ struct ModelHost
 };
 
 static_assert(QuiesceHost<ModelHost>);
+
+#if defined(OK_LOCK_DEBUG)
+void reader_discipline()
+{
+    Fixture f;
+    const auto pid = f.process();
+    f.run(0, pid, pid);
+    const auto sibling = f.add_thread(pid);
+    f.run(1, pid, sibling);
+
+    struct Host : ModelHost
+    {
+        Scheduler* scheduler{};
+
+        void serve()
+        {
+            smp::ScopedHostedCpu other(1);
+            scheduler->put_prev(1);
+        }
+    } host;
+
+    host.scheduler = &f.scheduler;
+    smp::RcuReadGuard outer, inner;
+    CHECK(f.scheduler.register_current_wait(ThreadWaitReason::pipe_read, 1).status().code() == StatusCode::denied);
+    expect_trap([&] { wait_group_quiesced(f.scheduler, pid, pid, host); });
+    expect_trap([&] { f.scheduler.settle_park(0, WaitClass::none, false); });
+    expect_trap([&] { f.scheduler.put_prev(0); });
+    CHECK(!f.scheduler.pick(0));
+    const auto local = smp::rcu_diagnostics(0);
+    CHECK(local.counts[static_cast<usize>(smp::RcuCheck::block)] == 1);
+    CHECK(local.counts[static_cast<usize>(smp::RcuCheck::transition)] == 1);
+    CHECK(std::string_view(local.first_site) == "register_current_wait");
+}
+#endif
+
+// The signal gate does not exclude a pick on another CPU.
+void native_adoption_versus_pick()
+{
+    using namespace user::native;
+    using Life = ChildExitLifecycle<abi::linux_user::configured_native_profile()>;
+
+    struct Owner
+    {
+        ProcessId pid{};
+        u64 epoch{1};
+        ProcessPendingSignals<Life::Actions::max_signal, 32> shared{};
+        ChildExitLineage lineage{};
+    };
+
+    Fixture f;
+    auto& s = f.scheduler;
+    f.context.mode = arch::PrivilegeMode::user;
+    auto init = s.create_init_process(f.context);
+    CHECK(init);
+    f.thread(init.value()).native_active = true;
+    CHECK(s.set_cpu_affinity(init.value(), 2));
+    CHECK(s.set_runnable(init.value()));
+    const auto parent = f.process();
+    CHECK(s.activate(parent));
+    CHECK(s.set_cpu_affinity(parent, 2));
+    const auto child = s.fork_process(parent);
+    CHECK(child);
+    f.thread(child.value()).native_active = true;
+    std::array<Owner, 3> owners{};
+    owners[0].pid = init.value();
+    owners[1].pid = parent;
+    owners[2].pid = child.value();
+    owners[2].lineage = {parent, 1, parent, {}};
+    for (auto& owner : owners)
+    {
+        CHECK(owner.shared.reset({owner.pid, owner.pid, owner.epoch}));
+    }
+    auto lookup = [&](ProcessId id) -> Owner*
+    {
+        for (auto& owner : owners)
+        {
+            if (owner.pid == id)
+            {
+                return &owner;
+            }
+        }
+        return nullptr;
+    };
+    std::atomic<unsigned> picks{};
+    std::atomic<bool> done{};
+    std::thread runner(
+        [&]
+        {
+            const smp::ScopedHostedCpu hosted{1};
+            while (!done.load(std::memory_order_relaxed))
+            {
+                if (auto pick = s.pick(1))
+                {
+                    picks.fetch_or(pick->ref.pid == child.value() ? 1u : 2u, std::memory_order_relaxed);
+                    s.put_prev(1);
+                }
+            }
+        }
+    );
+    for (unsigned i = 0; picks.load(std::memory_order_relaxed) != 3; ++i)
+    {
+        CHECK(i < 1000000);
+        std::this_thread::yield();
+    }
+    Life::Adoption adoption{};
+    for (unsigned i = 0; i < 128; ++i)
+    {
+        CHECK(Life::prepare_adoption(s, parent, lookup, adoption));
+        CHECK(adoption.to_tid == init.value() && adoption.live_children.size() == 1);
+    }
+    CHECK(s.reparent_children(parent, init.value()));
+    CHECK(Life::commit_adoption(s, adoption, lookup));
+    CHECK(s.process_group_orphaned(parent));
+    done.store(true, std::memory_order_relaxed);
+    runner.join();
+    CHECK(owners[2].lineage.parent_tid == init.value());
+    expect_clean_checks();
+}
+
+// CPU 1 keeps changing its own binding while CPU 0 collects unrelated children.
+void exit_versus_remote_dispatch()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto parent = s.create_process("parent", f.context);
+    CHECK(parent && s.set_runnable(parent.value()) && s.activate(parent.value()));
+    const auto other = f.process();
+    std::atomic<bool> done{}, ran{};
+    std::thread runner(
+        [&]
+        {
+            const smp::ScopedHostedCpu cpu{1};
+            do
+            {
+                const auto pick = s.pick(1);
+                CHECK(pick && pick->ref.pid == other);
+                ran.store(true, std::memory_order_relaxed);
+                s.put_prev(1);
+            } while (!done.load(std::memory_order_relaxed));
+        }
+    );
+    while (!ran.load(std::memory_order_relaxed))
+    {
+        std::this_thread::yield();
+    }
+    for (unsigned i = 0; i < 128; ++i)
+    {
+        const auto child = s.fork_process(parent.value());
+        CHECK(child && s.exit_process(child.value(), 0));
+        if (i % 2)
+        {
+            CHECK(s.detach_completed_child_to_reaper(parent.value(), child.value()));
+            CHECK(s.reap_process(child.value()));
+        }
+        else
+        {
+            CHECK(s.wait_process(parent.value(), child.value()));
+        }
+    }
+    done.store(true, std::memory_order_relaxed);
+    runner.join();
+    CHECK(s.current_pid() == parent.value() && f.entries(other, other) == 1);
+    expect_clean_checks();
+}
+
+// Getters hold the table while the group or its nonleader retires under task.
+void lineage_versus_retirement()
+{
+    Fixture f;
+    auto& s = f.scheduler;
+    const auto caller = f.process();
+    for (bool whole : {false, true})
+    {
+        const auto pid = f.process();
+        const auto tid = f.add_thread(pid);
+        std::atomic<bool> ready{}, retired{};
+        std::thread reader(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                do
+                {
+                    const TaskTableLock::Guard table{s.task_table_lock()};
+                    const auto group = s.process_group(caller, tid);
+                    const auto session = s.session_id(caller, tid);
+                    CHECK(!group || group.value() == pid);
+                    CHECK(!session || session.value() == pid);
+                    CHECK(!s.session_id(caller, 1000000));
+                    ready.store(true, std::memory_order_relaxed);
+                } while (!retired.load(std::memory_order_relaxed));
+            }
+        );
+        while (!ready.load(std::memory_order_relaxed))
+        {
+            std::this_thread::yield();
+        }
+        if (whole)
+        {
+            CHECK(s.exit_process(pid, 0));
+        }
+        else
+        {
+            CHECK(s.exit_thread(pid, tid));
+        }
+        retired.store(true, std::memory_order_relaxed);
+        reader.join();
+        CHECK(!s.process_group(caller, tid) && !s.session_id(caller, tid));
+        CHECK(s.process_group(caller, pid) && s.session_id(caller, pid));
+    }
+    expect_clean_checks();
+}
 
 Scheduler* frozen_scheduler{};
 
@@ -976,9 +1192,9 @@ void sigcont_with_probe()
         Fixture f;
         const auto pid = f.process();
         f.run(0, pid, pid);
-        f.park(0, ThreadWaitReason::pipe_read, 7);
+        const auto ticket = f.park(0, ThreadWaitReason::pipe_read, 7);
         CHECK(f.scheduler.stop_process(pid, 19));
-        CHECK(f.scheduler.probe_parked(*f.scheduler.find(pid), f.thread(pid)));
+        CHECK(f.scheduler.probe_wait(ticket));
         CHECK(f.thread(pid).probe && f.entries(pid, pid) == 0);
         CHECK(!f.scheduler.pick(1));
         CHECK(f.scheduler.audit_queues() == 0); // A stopped group is not an orphan.
@@ -1006,10 +1222,7 @@ void sigcont_with_probe()
                 while (!go.load(std::memory_order_acquire))
                 {
                 }
-                probed.store(
-                    f.scheduler.probe_parked(*f.scheduler.find(pid), f.thread(pid)),
-                    std::memory_order_relaxed
-                );
+                probed.store(f.scheduler.probe_wait(ticket), std::memory_order_relaxed);
                 // Probed while stopped: no entry until the continue.
                 const auto pinned = f.scheduler.pin(pid);
                 unqueued.store(
@@ -1043,6 +1256,7 @@ void sigcont_with_probe()
         const smp::ScopedHostedCpu hosted{3};
         const auto picked = f.scheduler.pick(3);
         CHECK(picked && picked->probed);
+        f.scheduler.begin_probe(3);
         // The resume finds no signal: the wait parks again, unprobed.
         f.scheduler.put_prev(3);
         CHECK(f.entries(pid, pid) == 0 && f.thread(pid).wait_registration.pending(ticket));
@@ -1087,7 +1301,9 @@ void fork_versus_group_kill()
                 }
                 auto made = f.scheduler.fork_process(parent, false);
                 CHECK(made);
-                f.thread(made.value()).native_active = true;
+                auto* staged = f.scheduler.staged_fork(parent, made.value());
+                CHECK(staged);
+                staged->leader().native_active = true;
                 child.store(made.value(), std::memory_order_release);
                 published = f.scheduler.publish_fork(parent, made.value());
             }
@@ -1132,7 +1348,8 @@ void fork_versus_group_kill()
         {
             CHECK(published.code() == StatusCode::interrupted);
             ++refused;
-            CHECK(f.scheduler.exit_process(id, 127)); // The caller undoes the child.
+            CHECK(!f.scheduler.find(id) && f.scheduler.find(parent)->children().empty());
+            CHECK(f.scheduler.discard_fork(parent, id));
         }
         else
         {
@@ -1263,7 +1480,16 @@ void stop_continue_versus_wake()
 // those, for repeating one under a pinned or loaded host.
 int main(int argc, char** argv)
 {
-    constexpr std::array<std::pair<std::string_view, void (*)()>, 8> models{{
+#if defined(OK_LOCK_DEBUG)
+    if (argc < 2)
+    {
+        reader_discipline();
+    }
+#endif
+    constexpr std::array<std::pair<std::string_view, void (*)()>, 11> models{{
+        {"native_adoption_versus_pick", native_adoption_versus_pick},
+        {"exit_versus_remote_dispatch", exit_versus_remote_dispatch},
+        {"lineage_versus_retirement", lineage_versus_retirement},
         {"exec_quiesces_user_siblings", exec_quiesces_user_siblings},
         {"exec_quiesces_free_siblings", exec_quiesces_free_siblings},
         {"housekeeping_token_exclusion", housekeeping_token_exclusion},

@@ -1,4 +1,4 @@
-"""Producer/consumer SDK102 requeue contract models; no target execution."""
+"""Producer/consumer SDK103 requeue contract models; no target execution."""
 from pathlib import Path
 import importlib.util
 import hashlib
@@ -37,13 +37,13 @@ class FutexRequeueSdkContract(unittest.TestCase):
 
     def accepted(self):
         PRODUCER.validate_futex_requeue_profile(self.headers)
-        CONSUMER.validate_futex_requeue_profile(self.headers)
+        CONSUMER.validate_futex_requeue_profile(self.headers, waiter_capacity=1024)
 
     def refused(self, diagnostic="futex requeue"):
-        for validator in (PRODUCER.validate_futex_requeue_profile,
-                          CONSUMER.validate_futex_requeue_profile):
-            with self.assertRaisesRegex(ValueError, diagnostic):
-                validator(self.headers)
+        with self.assertRaisesRegex(ValueError, diagnostic):
+            PRODUCER.validate_futex_requeue_profile(self.headers)
+        with self.assertRaisesRegex(ValueError, diagnostic):
+            CONSUMER.validate_futex_requeue_profile(self.headers, waiter_capacity=1024)
 
     def test_exact_real_profile_admitted_at_both_boundaries(self):
         self.assertEqual(PRODUCER.FUTEX_REQUEUE_PROFILE_HEADERS,
@@ -80,7 +80,7 @@ class FutexRequeueSdkContract(unittest.TestCase):
         for mutated in SDK_FIXTURES.nondeclaration_marker_sources(DECLARATIONS):
             self.profile.write_text(mutated)
             with self.subTest(mutation=mutated):
-                self.refused("(?:futex requeue|SDK102 contract markers must be unconditional and free of local macros|SDK102 contract markers cannot use physical line continuations)")
+                self.refused("(?:futex requeue|SDK103 contract markers must be unconditional and free of local macros|SDK103 contract markers cannot use physical line continuations)")
         # A documentary raw literal cannot substitute for a declaration, and
         # does not hide the real canonical declaration placed after it.
         self.profile.write_text('constexpr auto example = R"example(\n' +
@@ -89,15 +89,16 @@ class FutexRequeueSdkContract(unittest.TestCase):
 
     def test_predecessor_future_and_broadened_contracts_are_refused(self):
         for before, after in (
-                ('module_abi = 102', 'module_abi = 66'),
-                ('module_abi = 102', 'module_abi = 103'),
+                ('module_abi = 103', 'module_abi = 66'),
+                ('module_abi = 103', 'module_abi = 102'),
+                ('module_abi = 103', 'module_abi = 104'),
                 ('native_futex_requeue_word_bits = 32', 'native_futex_requeue_word_bits = 33'),
                 ('native_futex_requeue_operation_count = 2', 'native_futex_requeue_operation_count = 3'),
                 ('native_futex_requeue_linux_operation = 3', 'native_futex_requeue_linux_operation = 4'),
                 ('native_futex_cmp_requeue_linux_operation = 4', 'native_futex_cmp_requeue_linux_operation = 5'),
                 ('native_futex_requeue_private_flag = 128', 'native_futex_requeue_private_flag = 129'),
                 ('native_futex_requeue_key_domains = 2', 'native_futex_requeue_key_domains = 3'),
-                ('native_futex_requeue_waiter_capacity = 64', 'native_futex_requeue_waiter_capacity = 65'),
+                ('native_futex_requeue_waiter_capacity = 1024', 'native_futex_requeue_waiter_capacity = 64'),
                 ('native_futex_requeue_sequence_bits = 64', 'native_futex_requeue_sequence_bits = 65'),
                 ('native_futex_requeue_original_continuation_preserved = 1', 'native_futex_requeue_original_continuation_preserved = 2'),
                 ('native_futex_requeue_same_key_sequence_preserved = 1', 'native_futex_requeue_same_key_sequence_preserved = 2'),
@@ -159,26 +160,27 @@ class FutexRequeueSdkContract(unittest.TestCase):
         fixture = self.full_fixture()
         name = 'include/' + PRODUCER.FUTEX_REQUEUE_PROFILE_HEADER
         path = fixture.sdk / name
-        for source in (DECLARATIONS.replace('module_abi = 102', 'module_abi = 66'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 84'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 85'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 86'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 87'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 88'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 89'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 90'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 91'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 92'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 93'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 94'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 95'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 96'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 97'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 98'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 99'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 100'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 101'),
-                       DECLARATIONS.replace('module_abi = 102', 'module_abi = 103'),
+        for source in (DECLARATIONS.replace('module_abi = 103', 'module_abi = 66'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 84'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 85'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 86'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 87'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 88'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 89'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 90'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 91'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 92'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 93'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 94'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 95'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 96'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 97'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 98'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 99'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 100'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 101'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 102'),
+                       DECLARATIONS.replace('module_abi = 103', 'module_abi = 104'),
                        DECLARATIONS.replace('native_futex_requeue_smp_atomic = 1', 'native_futex_requeue_smp_atomic = 0'),
                        DECLARATIONS.replace('native_futex_requeue_transfer_pin_owners_retained = 1', 'native_futex_requeue_transfer_pin_owners_retained = 0'),
                        DECLARATIONS + DECLARATIONS):
@@ -195,7 +197,7 @@ class FutexRequeueSdkContract(unittest.TestCase):
         args = types.SimpleNamespace(headers=fixture.sdk / 'include', mode='debug', arch='x86_64',
                                      define=['OK_NATIVE_SIGNAL_RUNTIME'], asflag=[], cxxflag=[])
         marker = args.headers / PRODUCER.FUTEX_REQUEUE_PROFILE_HEADER
-        for source in (None, '', DECLARATIONS.replace('module_abi = 102', 'module_abi = 66')):
+        for source in (None, '', DECLARATIONS.replace('module_abi = 103', 'module_abi = 66')):
             if source is None:
                 marker.unlink()
             else:

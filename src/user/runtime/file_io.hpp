@@ -1,0 +1,983 @@
+#pragma once
+
+#include "../../fs/split_sync.hpp"
+#include "ok/arch/clock.hpp"
+#include "ok/interrupt/platform.hpp"
+#include "ok/user/linux_file_io.hpp"
+#include "ok/user/linux_record_lock.hpp"
+#include "private.hpp"
+
+#include <new>
+
+namespace ok::user::native::runtime_detail
+{
+namespace file_io
+{
+enum class Kind : u8
+{
+    sequential,
+    positioned,
+    linux_positioned,
+    seek,
+    linux_seek,
+    wide_seek,
+    sync,
+    sync_persistent,
+    truncate,
+    ftruncate,
+    relative_lock
+};
+
+struct Call
+{
+    Kind kind{};
+    bool writing{};
+    uptr address{};
+    usize size{};
+    u64 offset{}, limit{};
+    PipeVectors vectors{};
+    lu::Call seek{};
+    std::array<u8, 36> record{};
+
+    bool syncing() const
+    {
+        return kind == Kind::sync || kind == Kind::sync_persistent;
+    }
+};
+
+struct Creation
+{
+    FixedString<256> path;
+    u32 flags, mode;
+    u64 maximum;
+};
+
+// Only the CPU running the thread (or its quiescer) changes the cursor.
+// The list publishes immutable ownership keys, never a stack or CPU binding.
+struct Request
+{
+    sched::ThreadRef caller{};
+    u32 index{};
+    i32 fd{};
+    u16 description{sched::invalid_description};
+    u64 writer{};
+    bool admitted{}, position{}, owns{}, contested{}, unlocked{};
+    Request* next{};
+    Request* polling_next{};
+    sched::WaitTicket ticket{};
+    fs::SyncTicket sync{};
+    posix::PosixService::Truncation truncation{};
+
+    // Only a missing target needs the pathname across an exec drain.
+    union
+    {
+        Call call{};
+        Creation creation;
+    };
+
+    linux_file_io::Progress progress{};
+    usize counted{}; // The progress that sync.joins counts from.
+
+    void target_truncation(sched::SchedulerState& scheduler, usize size)
+    {
+        ::new (&call) Call{.kind = Kind::truncate, .size = size};
+        description = truncation.description;
+        writer = truncation.node ? sched::lock_file_key(0, {.node = truncation.node})
+                                 : sched::lock_file_key(description, *scheduler.open_description(description));
+    }
+
+    u64 channel() const
+    {
+        return 0x5300000000000000ULL | caller.tid;
+    }
+};
+
+inline constinit ThreadTable<Request> requests{};
+using Lock = smp::FineLock<smp::LockRank::file_requests>;
+inline constinit Lock lock{};
+inline constinit Request* owners{};
+inline constinit ThreadTable<std::atomic<u32>> active{};
+inline constinit std::array<std::atomic<u32>, sched::max_processes> stops{};
+
+// Only a quiescer changes admission. Existing owners and contenders can drain.
+inline constinit std::array<bool, sched::max_processes> exec_drain{};
+
+inline u64 exec_channel(const sched::ProcessControlBlock& process)
+{
+    return 0x5400000000000000ULL | process.pid();
+}
+
+inline void end_drain(sched::SchedulerState& scheduler, const sched::ProcessControlBlock& process)
+{
+    if (std::exchange(exec_drain[process.process_slot()], false))
+    {
+        scheduler.wake_waiters(sched::ThreadWaitReason::device_read, exec_channel(process));
+    }
+}
+
+inline auto& stop_signal(const Request& request)
+{
+    return stops[request.index / sched::max_threads_per_process];
+}
+
+inline void publish(Request& request, sched::ThreadRef caller, u32 index)
+{
+    request.caller = caller;
+    request.index = index;
+    active[request.index].store(1, std::memory_order_release);
+}
+
+inline Status wait_for(sched::SchedulerState& scheduler, Request& owner, sched::WaitTicket& ticket)
+{
+    auto armed = scheduler.register_current_wait(
+        sched::ThreadWaitReason::device_read,
+        owner.channel(),
+        sched::WaitClass::deferred
+    );
+    if (!armed)
+    {
+        return armed.status();
+    }
+    owner.contested = true;
+    ticket = armed.value();
+    return {};
+}
+
+inline Status acquire(sched::SchedulerState& scheduler, Request& request)
+{
+    if (request.owns)
+    {
+        return {};
+    }
+    const Lock::Guard guard(lock);
+    if (stop_signal(request).load(std::memory_order_relaxed))
+    {
+        return {};
+    }
+    // Queue both claims together. Only older conflicts can block us.
+    auto** link = &owners;
+    Request* predecessor{};
+    while (*link && *link != &request)
+    {
+        auto* other = *link;
+        if ((request.position && other->position && other->description == request.description)
+            || (request.writer && request.writer == other->writer))
+        {
+            predecessor = other;
+        }
+        link = &other->next;
+    }
+    *link = &request;
+    if (predecessor)
+    {
+        return wait_for(scheduler, *predecessor, request.ticket);
+    }
+    request.owns = true;
+    return {};
+}
+
+inline u64 unlink(Request& request)
+{
+    auto** link = &owners;
+    while (*link && *link != &request)
+    {
+        link = &(*link)->next;
+    }
+    if (*link)
+    {
+        *link = request.next;
+        request.next = nullptr;
+    }
+    return std::exchange(request.contested, false) ? request.channel() : 0;
+}
+
+// Close admission before checking owners. Stopped contenders must not
+// reserve their place ahead of a process that could continue them.
+inline bool prepare_stop(sched::SchedulerState& scheduler, sched::ProcessControlBlock& process, u32 signal)
+{
+    std::array<u64, sched::max_threads_per_process> channels{};
+    usize count{};
+    bool ready = true;
+    {
+        const Lock::Guard guard(lock);
+        stops[process.process_slot()].store(signal, std::memory_order_release);
+        smp::return_work[0].post();
+        for (auto* item = owners; item;)
+        {
+            auto* next = item->next;
+            if (item->caller.pid == process.pid())
+            {
+                if (item->owns)
+                {
+                    ready = false;
+                }
+                else if (const auto channel = unlink(*item))
+                {
+                    channels[count++] = channel;
+                }
+            }
+            item = next;
+        }
+    }
+    for (usize i = 0; i < count; ++i)
+    {
+        scheduler.wake_waiters(sched::ThreadWaitReason::device_read, channels[i]);
+    }
+    return ready;
+}
+
+inline void drop_claims(sched::SchedulerState& scheduler, Request& request)
+{
+    u64 channel{};
+    {
+        const Lock::Guard guard(lock);
+        channel = unlink(request);
+    }
+    if (channel)
+    {
+        scheduler.wake_waiters(sched::ThreadWaitReason::device_read, channel);
+    }
+}
+
+inline void unpublish(Request& request)
+{
+    auto index = request.index;
+    request = {};
+    active[index].store(0, std::memory_order_release);
+}
+
+// Only registered waits are visible to the step poller. Removal precedes
+// ticket reuse and the last description release, including on group exit.
+using PollGate = smp::ServingGate<smp::LockRank::storage_poll>;
+inline constinit PollGate poll_gate{};
+inline constinit Request* polling{};
+
+inline bool complete_storage(sched::SchedulerState& scheduler, Request& request)
+{
+    const auto& sync = request.sync;
+    if (!sync.ready(sync.mount, sync.serial, sync.request))
+    {
+        return false;
+    }
+    static_cast<void>(scheduler.complete_wait(request.ticket, sched::WaitCompletion::ready));
+    return true;
+}
+
+inline void poll_storage(sched::SchedulerState& scheduler)
+{
+    if (!poll_gate.try_enter())
+    {
+        return;
+    }
+    auto** link = &polling;
+    while (auto* item = *link)
+    {
+        if (complete_storage(scheduler, *item))
+        {
+            *link = std::exchange(item->polling_next, nullptr);
+        }
+        else
+        {
+            link = &item->polling_next;
+        }
+    }
+    poll_gate.leave();
+}
+
+inline void unwatch(Request& request)
+{
+    if (request.sync.mount && request.ticket.thread)
+    {
+        const PollGate::Guard guard(poll_gate);
+        auto** link = &polling;
+        while (*link && *link != &request)
+        {
+            link = &(*link)->polling_next;
+        }
+        if (*link)
+        {
+            *link = std::exchange(request.polling_next, nullptr);
+        }
+    }
+}
+
+inline void publish_write(sched::SchedulerState& scheduler, Request& request)
+{
+    const auto& sync = request.sync;
+    if (request.call.kind == Kind::sequential)
+    {
+        auto* open = scheduler.open_description(request.description);
+        const sched::DescriptionPositionGuard position(scheduler.position_lock(open));
+        open->offset = sync.offset + sync.accepted;
+    }
+    request.progress.done += sync.accepted;
+}
+
+inline void release(sched::SchedulerState& scheduler, Request& request)
+{
+    unwatch(request);
+    if (request.sync.mount && !request.sync.retry && request.sync.poll(true) && request.sync.length)
+    {
+        publish_write(scheduler, request);
+    }
+    drop_claims(scheduler, request);
+    auto& pending = request.truncation;
+    if (pending.create_from && pending.create_from->node)
+    {
+        static_cast<void>(pending.create_from->node->release());
+    }
+    if (pending.slot)
+    {
+        scheduler.cancel_descriptor_slot(scheduler.find(request.caller.pid)->resources(), pending.slot);
+    }
+    if (pending.node)
+    {
+        static_cast<void>(pending.node->release());
+    }
+    if (request.description != sched::invalid_description)
+    {
+        static_cast<void>(scheduler.release_description(request.description));
+    }
+    unpublish(request);
+}
+
+inline void settle_stop([[maybe_unused]] Kernel& kernel, [[maybe_unused]] sched::ProcessControlBlock& process)
+{
+#ifdef OK_PRIVATE_POLL_MASK
+    auto& stop = stops[process.process_slot()];
+    if (stop.load(std::memory_order_acquire))
+    {
+        const SignalHold signals;
+        if (const auto signal = stop.load(std::memory_order_acquire))
+        {
+            private_jobctl_stop(kernel, process, signal);
+        }
+    }
+#endif
+}
+
+inline bool work_due(sched::SchedulerState& scheduler, u64 now)
+{
+    // An expired sleeper needs a housekeeping pass before it can be picked.
+#if defined(OK_KERNEL_FREESTANDING) || defined(OK_FILE_IRQ_MODEL)
+    // A masked line may still be at the controller, invisible to the router.
+    if (interrupt::platform_irqs_started())
+    {
+        return true;
+    }
+#endif
+    return scheduler.has_peer(smp::current_cpu()) || scheduler.earliest_deadline() <= now;
+}
+
+inline bool sync_slice(u64 start)
+{
+    const auto now = arch::monotonic_nanoseconds();
+    return now && now.value() - start >= 2'000'000 && runtime_kernel
+           && work_due(runtime_kernel->scheduler(), now.value());
+}
+
+inline i64 sync_result(Status status, bool persistent)
+{
+    if (status)
+    {
+        return 0;
+    }
+    return persistent && status.code() == StatusCode::unsupported ? -95 : error(status);
+}
+
+inline i64 park_sync(sched::SchedulerState& scheduler, Request& request, bool& complete)
+{
+    if (request.sync.waiting)
+    {
+        auto now = arch::monotonic_nanoseconds();
+        if (now)
+        {
+            auto ticket = scheduler.register_current_wait(
+                sched::ThreadWaitReason::vfs_operation,
+                request.sync.serial,
+                sched::WaitClass::deferred
+            );
+            if (ticket)
+            {
+                request.ticket = ticket.value();
+                if (!scheduler.arm_wait_deadline(request.ticket, now.value() + 1'000'000, sched::DeadlineAction::retry))
+                {
+                    static_cast<void>(scheduler.complete_wait(request.ticket, sched::WaitCompletion::ready));
+                }
+                else if (request.sync.ready)
+                {
+                    const PollGate::Guard guard(poll_gate);
+                    request.polling_next = polling;
+                    polling = &request;
+                    // Completion may have beaten wait registration.
+                    if (complete_storage(scheduler, request))
+                    {
+                        polling = std::exchange(request.polling_next, nullptr);
+                    }
+                }
+            }
+        }
+    }
+    complete = false;
+    return 0;
+}
+
+inline i64 run_sync(Kernel& kernel, Request& request, bool& complete)
+{
+    auto& scheduler = kernel.scheduler();
+    const bool persistent = request.call.kind == Kind::sync_persistent;
+    const auto status = [&]
+    {
+        auto& service = kernel.posix();
+        auto* open = scheduler.open_description(request.description);
+        const sched::PinnedDescription pin{scheduler, request.description, open, false};
+        const posix::PosixService::FileBinding binding(service, request.fd, &pin);
+        const fs::SyncScope scope(open->node, request.sync);
+        return persistent ? service.sync_persistent(request.fd) : service.fsync(request.fd);
+    }();
+    if (request.sync.mount)
+    {
+        return park_sync(scheduler, request, complete);
+    }
+    release(scheduler, request);
+    return sync_result(status, persistent);
+}
+
+struct Slice
+{
+    sched::SchedulerState& scheduler;
+    Request& request;
+    linux_file_io::Progress& progress{request.progress};
+    Result<u64> start{arch::monotonic_nanoseconds()};
+    bool yielded{};
+
+    bool stop()
+    {
+        if (scheduler.exit_pending(request.caller.pid) || stop_signal(request).load(std::memory_order_acquire))
+        {
+            return true;
+        }
+        if (scheduler.frozen(request.caller.pid))
+        {
+            yielded = true;
+            return true;
+        }
+        const auto now = arch::monotonic_nanoseconds();
+        if (start && now && now.value() - start.value() < 2'000'000)
+        {
+            return false;
+        }
+        yielded = work_due(scheduler, now ? now.value() : 0);
+        return yielded;
+    }
+};
+
+template <lu::Profile Profile = lu::configured_native_profile()>
+i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, bool& complete)
+{
+    auto& scheduler = kernel.scheduler();
+    // Captured calls wait outside the FIFO and cannot hold up exec.
+    if (!request.admitted && exec_drain[process.process_slot()])
+    {
+        const auto wait = scheduler.register_current_wait(
+            sched::ThreadWaitReason::device_read,
+            exec_channel(process),
+            sched::WaitClass::deferred
+        );
+        if (!wait)
+        {
+            release(scheduler, request);
+            return error(wait.status());
+        }
+        request.ticket = wait.value();
+        complete = false;
+        return 0;
+    }
+    request.admitted = true;
+    const auto fd = request.fd;
+    auto& pending = request.truncation;
+    if (pending.create_from)
+    {
+        const auto& open = request.creation;
+        const auto result =
+            kernel.posix().openat_limited(fd, open.path.view(), open.flags, open.mode, open.maximum, &pending);
+        if (!pending.slot)
+        {
+            release(scheduler, request);
+            return result ? static_cast<i64>(result.value()) : error(result.status());
+        }
+        // A file created during the drain still needs the writer claim.
+        request.target_truncation(scheduler, 0);
+    }
+    const auto& call = request.call;
+    auto& sync = request.sync;
+    if (const auto now = arch::monotonic_nanoseconds(); now)
+    {
+        sync.started = now.value();
+        sync.yield = sync_slice;
+    }
+    if (sync.mount)
+    {
+        const auto status = sync.poll();
+        if (sync.mount)
+        {
+            return park_sync(scheduler, request, complete);
+        }
+        if (!status || (call.syncing() && !sync.retry))
+        {
+            const auto done = request.progress.done;
+            const auto result = done ? static_cast<i64>(done) : sync_result(status, call.kind == Kind::sync_persistent);
+            release(scheduler, request);
+            return result;
+        }
+        if (!sync.retry && (call.kind == Kind::truncate || call.kind == Kind::ftruncate))
+        {
+            // The mount completed the shrink. Only descriptor publication remains.
+            const auto result =
+                call.kind == Kind::truncate ? kernel.posix().publish_truncate(pending) : Result<posix::Fd>{0};
+            release(scheduler, request);
+            return result ? static_cast<i64>(result.value()) : error(result.status());
+        }
+        if (sync.retry)
+        {
+            // The refused chunk moved nothing, and the transfer goes on there.
+            // Staging it may have crossed vectors: find the range anew.
+            request.progress.index = request.progress.start = 0;
+            sync.retry = false;
+            ++sync.joins;
+        }
+        else
+        {
+            publish_write(scheduler, request);
+            const auto done = request.progress.done;
+            if (sync.accepted < sync.length || done == call.size)
+            {
+                release(scheduler, request);
+                return static_cast<i64>(done);
+            }
+            sync.length = 0;
+        }
+    }
+    if (std::exchange(request.counted, request.progress.done) != request.progress.done)
+    {
+        sync.joins = 0;
+    }
+    if (request.owns && stop_signal(request).load(std::memory_order_acquire))
+    {
+        const auto done = request.progress.done;
+        if (!done)
+        {
+            // Helping a checkpoint did not execute the captured call.
+            drop_claims(scheduler, request);
+            request.owns = request.admitted = false;
+            complete = false;
+            return 0;
+        }
+        release(scheduler, request);
+        return static_cast<i64>(done);
+    }
+    if (const auto status = acquire(scheduler, request); !status)
+    {
+        release(scheduler, request);
+        return error(status);
+    }
+    if (!request.owns)
+    {
+        complete = false;
+        return 0;
+    }
+    if (call.syncing())
+    {
+        return run_sync(kernel, request, complete);
+    }
+    if (call.kind == Kind::truncate)
+    {
+        const auto result = [&]
+        {
+            auto* node = pending.slot ? scheduler.open_description(request.description)->node : pending.node;
+            const fs::SyncScope scope(node, sync);
+            return kernel.posix().finish_truncate(request.truncation, call.size);
+        }();
+        if (sync.mount)
+        {
+            return park_sync(scheduler, request, complete);
+        }
+        release(scheduler, request);
+        return result ? static_cast<i64>(result.value()) : error(result.status());
+    }
+    auto* open = scheduler.open_description(request.description);
+    if (call.kind == Kind::relative_lock)
+    {
+        i64 base{};
+        {
+            const sched::DescriptionPositionGuard position(scheduler.position_lock(open));
+            base = static_cast<i64>(open->offset);
+        }
+        drop_claims(scheduler, request);
+        // Keep the request published until the pin is released or transferred.
+        i64 result;
+        {
+            auto pin = sched::PinnedDescription{scheduler, request.description, open, true};
+            result = RecordLockCodec<Profile>::run(
+                scheduler,
+                kernel.posix(),
+                process,
+                fd,
+                call.size,
+                complete,
+                [&](std::span<u8> data)
+                {
+                    for (usize i = 0; i < data.size(); ++i)
+                    {
+                        data[i] = call.record[i];
+                    }
+                    return true;
+                },
+                [&](std::span<const u8> data)
+                {
+                    return uaccess::copy_to_user(
+                        process.resources().native_space,
+                        call.address,
+                        data.data(),
+                        data.size()
+                    );
+                },
+                nullptr,
+                &pin,
+                base
+            );
+        }
+        unpublish(request);
+        return result;
+    }
+    linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, open};
+    auto* const caller = scheduler.current_thread();
+    // Only this thread arms a new generation. A wake can beat the return.
+    const auto previous_generation = caller ? caller->wait_registration.ticket().generation : 0;
+    Slice slice{scheduler, request};
+    bool blocked{};
+    const auto transfer = [&]() -> i64
+    {
+        const fs::SyncScope scope(open->node, sync);
+        using Policy = posix::PositionedWritePolicy;
+        switch (call.kind)
+        {
+            case Kind::sequential:
+                if (call.vectors.count)
+                {
+                    return linux_file_io::vectored_rw(
+                        access,
+                        call.writing,
+                        fd,
+                        std::span<const PipeVector>{call.vectors.entries.data(), call.vectors.count},
+                        blocked,
+                        slice
+                    );
+                }
+                return linux_file_io::regular_rw(access, call.writing, fd, call.address, call.size, blocked, slice);
+            case Kind::positioned:
+                return linux_file_io::positioned_rw<
+                    Policy::native>(access, call.writing, fd, call.address, call.size, call.offset, call.limit, slice);
+            case Kind::linux_positioned:
+                return linux_file_io::positioned_rw<Policy::linux_append>(
+                    access,
+                    call.writing,
+                    fd,
+                    call.address,
+                    call.size,
+                    call.offset,
+                    call.limit,
+                    slice
+                );
+            default:
+                break;
+        }
+        const sched::PinnedDescription pin{scheduler, request.description, open, false};
+        const posix::PosixService::FileBinding binding(kernel.posix(), fd, &pin);
+        if (call.kind == Kind::ftruncate)
+        {
+            const auto status = kernel.posix().ftruncate(fd, call.size);
+            return status ? 0 : error(status);
+        }
+        if (call.kind == Kind::seek)
+        {
+            const auto result =
+                kernel.posix().seek(fd, static_cast<i64>(call.offset), static_cast<posix::SeekWhence>(call.limit));
+            return result ? static_cast<i64>(result.value()) : error(result.status());
+        }
+        return linux_file_io::linux_lseek<Profile>(access, call.kind == Kind::wide_seek, call.seek);
+    };
+    const i64 result = transfer();
+    if (sync.mount)
+    {
+        return park_sync(scheduler, request, complete);
+    }
+    if (slice.yielded)
+    {
+        complete = false;
+        return 0;
+    }
+    if (blocked && caller)
+    {
+        const auto wait = scheduler.wait_snapshot(process, *caller);
+        if (wait.ticket.generation != previous_generation)
+        {
+            // Staging may have crossed vectors before the first byte was accepted.
+            request.progress = {};
+            drop_claims(scheduler, request);
+            request.owns = false;
+            request.admitted = false;
+            request.ticket = wait.ticket;
+            complete = false;
+            return result;
+        }
+    }
+    release(scheduler, request);
+    return result;
+}
+
+template <lu::Profile Profile = lu::configured_native_profile()>
+i64 begin(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::PinnedDescription& pin,
+    i32 fd,
+    const Call& call,
+    bool& complete
+)
+{
+    auto& scheduler = kernel.scheduler();
+    auto* thread = scheduler.current_thread();
+    if (!thread || thread->owner != process.pid() || !pin)
+    {
+        return -9;
+    }
+    auto& request = requests[process.thread_index(*thread)];
+    if (request.caller.tid)
+    {
+        return -16;
+    }
+    if (auto status = scheduler.retain_description(pin.id()); !status)
+    {
+        return error(status);
+    }
+    publish(request, {process.pid(), thread->tid}, process.thread_index(*thread));
+    request.description = pin.id();
+    request.fd = fd;
+    request.call = call;
+    // Sync defers a stop while it can be the only finisher, without excluding transfers.
+    request.position = !call.syncing() && call.kind != Kind::positioned && call.kind != Kind::linux_positioned
+                       && call.kind != Kind::ftruncate;
+    request.writer = call.writing ? sched::lock_file_key(pin.id(), *pin.get()) : 0;
+    return run<Profile>(kernel, process, request, complete);
+}
+
+inline i64 sync(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, bool persistent, bool& complete)
+{
+    auto& service = kernel.posix();
+    const auto pin = service.pin(fd);
+    if (!pin || !pin->node)
+    {
+        const posix::PosixService::FileBinding binding(service, fd, &pin);
+        return sync_result(persistent ? service.sync_persistent(fd) : service.fsync(fd), persistent);
+    }
+    return begin(kernel, process, pin, fd, {.kind = persistent ? Kind::sync_persistent : Kind::sync}, complete);
+}
+
+template <lu::Profile Profile>
+i64 linux_offset(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    const sched::PinnedDescription& pin,
+    i32 fd,
+    const lu::Call& call,
+    bool seek,
+    bool wide,
+    bool writing,
+    bool& complete
+)
+{
+    linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, pin.get()};
+    if (seek)
+    {
+        if (!pin || (!pin->node && !pin->native_shared_file))
+        {
+            return linux_file_io::linux_lseek<Profile>(access, wide, call);
+        }
+        return begin<Profile>(
+            kernel,
+            process,
+            pin,
+            fd,
+            {.kind = wide ? Kind::wide_seek : Kind::linux_seek, .seek = call},
+            complete
+        );
+    }
+    return linux_file_io::linux_positioned_io<Profile>(
+        access,
+        writing,
+        call,
+        [&](i32, uptr address, usize size, u64 offset, u64 limit)
+        {
+            return begin<Profile>(
+                kernel,
+                process,
+                pin,
+                fd,
+                {Kind::linux_positioned, writing, address, size, offset, limit},
+                complete
+            );
+        }
+    );
+}
+
+struct FileCalls
+{
+    static i64 ftruncate(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, usize size, bool& complete)
+    {
+        const auto pin = kernel.posix().pin(fd);
+        if (!pin || !pin->writable)
+        {
+            return -9;
+        }
+        return begin(kernel, process, pin, fd, {.kind = Kind::ftruncate, .writing = true, .size = size}, complete);
+    }
+
+    template <class Prepare>
+    static i64 prepare(Kernel& kernel, sched::ProcessControlBlock& process, usize size, bool& complete, Prepare invoke)
+    {
+        auto& scheduler = kernel.scheduler();
+        auto* thread = scheduler.current_thread();
+        if (!thread || thread->owner != process.pid())
+        {
+            return -9;
+        }
+        auto& request = requests[process.thread_index(*thread)];
+        if (request.caller.tid)
+        {
+            return -16;
+        }
+        auto& pending = request.truncation;
+        const auto result = invoke(request);
+        if (!pending.node && !pending.slot && !pending.create_from)
+        {
+            return result;
+        }
+        publish(request, {process.pid(), thread->tid}, process.thread_index(*thread));
+        if (!pending.create_from)
+        {
+            request.target_truncation(scheduler, size);
+        }
+        return run(kernel, process, request, complete);
+    }
+
+    static i64 truncate(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        std::string_view path,
+        usize size,
+        bool& complete
+    )
+    {
+        return prepare(
+            kernel,
+            process,
+            size,
+            complete,
+            [&](Request& request)
+            {
+                const auto status = kernel.posix().truncate(path, size, &request.truncation);
+                return status ? 0 : error(status);
+            }
+        );
+    }
+
+    static i64 open(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        i32 dirfd,
+        std::string_view path,
+        u32 flags,
+        u32 mode,
+        u64 maximum,
+        bool& complete
+    )
+    {
+        return prepare(
+            kernel,
+            process,
+            0,
+            complete,
+            [&](Request& request)
+            {
+                auto& pending = request.truncation;
+                pending.defer_create = exec_drain[process.process_slot()];
+                const auto result = kernel.posix().openat_limited(dirfd, path, flags, mode, maximum, &pending);
+                if (pending.create_from)
+                {
+                    request.fd = dirfd;
+                    ::new (&request.creation) Creation{FixedString<256>{path}, flags, mode, maximum};
+                }
+                return result ? static_cast<i64>(result.value()) : error(result.status());
+            }
+        );
+    }
+
+    template <lu::Profile Profile>
+    static i64 relative(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        const sched::PinnedDescription& pin,
+        i32 fd,
+        u32 command,
+        uptr address,
+        const std::array<u8, 36>& data,
+        bool& complete
+    )
+    {
+        return begin<Profile>(
+            kernel,
+            process,
+            pin,
+            fd,
+            {.kind = Kind::relative_lock, .address = address, .size = command, .record = data},
+            complete
+        );
+    }
+};
+
+inline i64 resume(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    Request& request,
+    bool& complete
+)
+{
+    if (request.caller != sched::ThreadRef{process.pid(), thread.tid}
+        || (request.ticket.thread
+            && kernel.scheduler().observe_wait(
+                   process,
+                   thread,
+                   request.ticket,
+                   request.sync.mount ? sched::ThreadWaitReason::vfs_operation : sched::ThreadWaitReason::device_read
+               ) != sched::WaitCompletion::ready))
+    {
+        release(kernel.scheduler(), request);
+        return -125;
+    }
+    unwatch(request);
+    request.ticket = {};
+#ifdef OK_PRIVATE_POLL_MASK
+    private_condemn_pending(kernel, process, thread);
+#endif
+    if (kernel.scheduler().exit_pending(process.pid()))
+    {
+        const auto done = request.progress.done;
+        release(kernel.scheduler(), request);
+        return done ? static_cast<i64>(done) : -4;
+    }
+    return run(kernel, process, request, complete);
+}
+} // namespace file_io
+} // namespace ok::user::native::runtime_detail

@@ -730,7 +730,7 @@ void leaseless_leader_exec(Kernel& kernel)
     run_elsewhere(kernel, g.pid, g.sibling);
     const auto before = snapshot(kernel, g.pid, g.sibling);
     const auto leased = native::entry_stacks.accounting().leased_slots;
-    std::array<memory::KernelEntryStackHandle, memory::KernelEntryStackPool::capacity> holds{};
+    std::array<memory::KernelEntryStackHandle, memory::KernelEntryStackPool::fixture_slots> holds{};
     usize held{};
     for (; held < holds.size(); ++held)
     {
@@ -741,7 +741,7 @@ void leaseless_leader_exec(Kernel& kernel)
         }
         holds[held] = reserved.value();
     }
-    EXPECT(held && native::entry_stacks.accounting().leased_slots == memory::KernelEntryStackPool::capacity);
+    EXPECT(held && native::entry_stacks.accounting().leased_slots == memory::KernelEntryStackPool::fixture_slots);
     const auto full = snapshot(kernel, g.pid, g.sibling);
     bool complete{};
     {

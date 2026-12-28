@@ -19,17 +19,30 @@ Implemented baseline syscall groups:
 
 - FD I/O: `read`, `write`, `pread64`, `pwrite64`, `readv`, `writev`, `close`,
   `close_range`, `dup`, `dup2`, `dup3`, `fcntl`, `ioctl`.
+  Native `close_range` accepts inclusive ordered bounds and zero flags.
+  Numbers beyond the descriptor ceiling are ignored after validation.
 - Paths and metadata: `open`, `openat`, `creat`, `stat`, `lstat`, `fstat`,
   `newfstatat`, `mkdir`, `mkdirat`, `unlink`, `unlinkat`, `chdir`, `fchdir`,
   `getcwd`, `access`, `faccessat`, `faccessat2`, `getdents64`.
 - Time and identity: `getpid`, `getppid`, `gettid`, uid/gid queries,
   `clock_gettime`, `clock_getres`, `nanosleep`, `clock_nanosleep`,
-  `gettimeofday`, `time`, `uname`, `sysinfo`.
+  `gettimeofday`, `time`, `uname`, `sysinfo`. Native and Linux `sysinfo`
+  read uptime from the live monotonic accounting clock. Without a clock
+  sample the POSIX service uses its stored time, as in the hosted model.
 - glibc startup support: `brk`, `mmap`, `mprotect`, `munmap`, `arch_prctl`,
   `futex`, `getrandom`, `getrlimit`, `prlimit64`, `set_tid_address`,
   `set_robust_list`, `rseq`, `rt_sigaction`, `rt_sigprocmask`, `sched_yield`,
   `exit`, `exit_group`, `umask`.
 - Kernel debug: `ok_debug`.
+
+Native parents can poll [child events](process-resources.md#native-child-events)
+alongside other descriptors with `OK_SYS_CHILD_EVENTS` and `OK_SYS_POLL`.
+Collection remains with `OK_SYS_WAIT4`.
+
+[Native process jobs](process-jobs.md) add `OK_SYS_JOB_CREATE`,
+`OK_SYS_JOB_FORK`, `OK_SYS_JOB_SIGNAL` and `OK_SYS_JOB_QUERY`. System
+accounts outside a job can create one. A job fd reports readable while
+the job has no live members.
 
 Terminal ioctls, `/dev/ptmx` and `/dev/pts` opens, `OK_O_NOCTTY`, job-control
 waits and native SIG_DFL/SIG_IGN dispositions (UAPI 0.17, `ok/uapi/termios.h`
@@ -40,7 +53,9 @@ On x86_64, aarch64 and rv64 the native runtime runs the Linux `getpid`,
 `pwrite64`, `lseek`, `fsync` and `fdatasync` on ext4 regular files, as kernel
 sections without the big kernel lock when admission accepts them; every other
 call, and every declined one, runs under the lock. See
-[SMP](smp.md#kernel-sections).
+[SMP](smp.md#kernel-sections). Long scalar, vectored and positioned file
+calls can [resume on a later pick](scheduler.md#file-syscall-continuations).
+A locked call keeps its locked dispatch policy on resume.
 
 The number table reserves common POSIX/Linux-compatible syscall IDs to make the
 future user ABI predictable. File-oriented syscalls currently route into
@@ -52,3 +67,8 @@ syscall number in `rax`, arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, and
 `Status` values to negative `OK_E*` errno values. Unknown syscalls and reserved
 process/IPC syscalls that are not implemented in the current profile return
 `-OK_ENOSYS`.
+
+The Linux personality serves [getrusage, times, wait4 usage and CPU
+clocks](process-resources.md#cpu-accounting), [pipe controls](../abi/linux-pipes.md),
+[UNIX stream names, options and shutdown](../abi/linux-unix-pathname.md)
+and [advisory file locks](desktop-abi.md#advisory-file-locks).

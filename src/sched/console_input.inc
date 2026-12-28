@@ -22,14 +22,15 @@ Result<u32> SchedulerState::claim_console(ProcessId target)
     if (!caller || !console_input_.manager(caller->pid()))
         return Status::denied("console claim requires the running boot init");
     auto *child = find(target);
-    if (!child || child->parent_pid() != caller->pid() || child->console_epoch_ ||
-        child->execution() != ProcessExecution::user_process ||
-        child->state() == ProcessState::zombie || child->state() == ProcessState::exited ||
-        !child->children().empty())
+    if (!child || child->parent_pid() != caller->pid() || child->console_epoch_
+        || child->execution() != ProcessExecution::user_process || child->departed() || !child->children().empty())
+    {
         return Status::denied("console claim requires a new direct user child");
-    usize live = 0;
-    live += child->live_count();
-    if (live != 1) return Status::denied("console claim requires one live child thread");
+    }
+    if (child->live_count() != 1)
+    {
+        return Status::denied("console claim requires one live child thread");
+    }
     const TtyLock::Guard tty(tty_lock_);
     auto issued = console_input_.claim(caller->pid(), target);
     if (issued)
@@ -74,13 +75,10 @@ Status SchedulerState::flush_console(u32 expected_epoch)
 
 bool SchedulerState::console_authorized(ProcessId pid, u32 expected_epoch) const
 {
-    const auto live = [](const ProcessControlBlock *process) {
-        if (!process || process->execution() != ProcessExecution::user_process ||
-            process->state() == ProcessState::zombie || process->state() == ProcessState::exited)
-            return false;
-        for (const auto &thread : process->thread_records())
-            if (thread.state != ProcessState::exited) return true;
-        return false;
+    const auto live = [](const ProcessControlBlock* process)
+    {
+        return process && process->execution() == ProcessExecution::user_process && !process->departed()
+               && process->live_count();
     };
     const auto *process = find(pid);
     return live(process) && live(find(console_input_.leader())) &&
@@ -175,14 +173,15 @@ std::optional<TerminalRef> SchedulerState::controlling_terminal(const ProcessCon
 
 TerminalJobFacts SchedulerState::terminal_job_facts(ProcessId pid, TerminalRef ref) const
 {
-    const auto *process = find(pid);
-    // The terminal's association and foreground under tty (WP7a: a free
-    // terminal call checks them without the kernel lock).
+    // setpgid changes the caller's group under the task table.
     const TtyLock::Guard tty(tty_lock_);
+    const TableHold table{task_table_};
+    const auto* process = find(pid);
     const auto *target = terminal(ref);
     if (!process || !target) return {};
     const auto ctty = controlling_terminal(*process);
     TerminalJobFacts facts{};
+    facts.tostop = (target->termios.lflag & tty::lflag::tostop) != 0;
     facts.is_ctty = ctty && *ctty == ref;
     facts.has_foreground = target->foreground != 0;
     facts.pgrp = process->process_group_id();
@@ -206,6 +205,7 @@ Status SchedulerState::acquire_terminal(TerminalRef ref, ProcessControlBlock &ca
     if (owned) return Status::permission("terminal already belongs to another session");
     if (!readable && mode == AcquireMode::ioctl) return Status::permission("terminal acquisition needs a readable descriptor");
     {
+        PtyNotification notice;
         const TtyLock::Guard tty(tty_lock_);
         if (ref == console_terminal_ref)
         {
@@ -213,6 +213,7 @@ Status SchedulerState::acquire_terminal(TerminalRef ref, ProcessControlBlock &ca
                 return Status::permission("only the console lease leader may acquire it");
             target->console_epoch = console_input_.epoch();
         }
+        revoke_pty(ref, notice);
         target->session = caller.session_id();
         target->foreground = caller.process_group_id();
         // Linux __proc_set_tty drops tty_old_pgrp.
@@ -225,8 +226,9 @@ Status SchedulerState::acquire_terminal(TerminalRef ref, ProcessControlBlock &ca
 
 // The terminal no longer belongs to a session; callers parked by job control
 // re-run their check.
-void SchedulerState::clear_association(TerminalRef ref, Terminal &target)
+void SchedulerState::clear_association(TerminalRef ref, Terminal& target, PtyNotification& notice)
 {
+    revoke_pty(ref, notice);
     target.session = target.foreground = 0;
     target.console_epoch = 0;
     wake_waiters(ThreadWaitReason::job_control, job_control_key(ref));
@@ -240,9 +242,10 @@ void SchedulerState::clear_association(TerminalRef ref, Terminal &target)
 void SchedulerState::hangup_exiting_leader(ProcessControlBlock &process)
 {
     if (process.session_id() != process.pid()) return;
-    const auto ctty = controlling_terminal(process);
-    auto *target = ctty ? terminal(*ctty) : nullptr;
+    PtyNotification notice;
     const TtyLock::Guard tty(tty_lock_);
+    const auto ctty = controlling_terminal(process);
+    auto* target = ctty ? terminal(*ctty) : nullptr;
     const auto old = std::exchange(process.hangup_old_foreground_, ProcessId{});
     if (!target)
     {
@@ -252,7 +255,7 @@ void SchedulerState::hangup_exiting_leader(ProcessControlBlock &process)
         return;
     }
     static_cast<void>(target->owe(target->foreground, tty::TerminalSignal::hup, true));
-    clear_association(*ctty, *target);
+    clear_association(*ctty, *target, notice);
 }
 
 // Linux tty_signal_session_leader: the leader of a hung-up session keeps its
@@ -397,9 +400,15 @@ Result<TerminalReply> SchedulerState::terminal_control(const TerminalSubject &su
     }
     // The wakes below (terminal_changed, wake_pty, wake_waiters) take only
     // higher ranks (wait_hash, task, run_queue).
+    PtyNotification notice;
     const TtyLock::Guard guard(tty_lock_);
     const auto set_attributes = [&] {
         const auto old = tty.termios;
+        // Another way of reading is another question to the user.
+        if ((old.lflag ^ request.termios.lflag) & (tty::lflag::icanon | tty::lflag::echo))
+        {
+            revoke_pty(subject.terminal, notice);
+        }
         tty.termios = request.termios;
         tty.residue = request.residue;
         // Like n_tty_set_termios, wake readers and writers on every change:
@@ -447,6 +456,10 @@ Result<TerminalReply> SchedulerState::terminal_control(const TerminalSubject &su
         if (!same_session) return Status::permission("foreground group belongs to another session");
         // Background callers were gated before the copy-in (SIGTTOU). Blocked
         // readers keep their wait (Linux checks at entry); parked ones re-check.
+        if (tty.foreground != static_cast<ProcessId>(value))
+        {
+            revoke_pty(subject.terminal, notice);
+        }
         tty.foreground = static_cast<ProcessId>(value);
         wake_waiters(ThreadWaitReason::job_control, job_control_key(subject.terminal));
         return reply;
@@ -460,7 +473,7 @@ Result<TerminalReply> SchedulerState::terminal_control(const TerminalSubject &su
         {
             static_cast<void>(tty.owe(tty.foreground, tty::TerminalSignal::hup, true));
             static_cast<void>(tty.owe(tty.foreground, tty::TerminalSignal::cont, true));
-            clear_association(subject.terminal, tty);
+            clear_association(subject.terminal, tty, notice);
         }
         else
             caller->ctty_detached_ = true;
@@ -597,9 +610,14 @@ void SchedulerState::cancel_console_epoch(u32 epoch)
 {
     for (auto &process : process_range())
         for (auto &thread : process.thread_records())
-            if (thread.state == ProcessState::blocked && thread.wait_reason == ThreadWaitReason::console_read &&
-                thread.wait_key == epoch)
-                static_cast<void>(complete_wait(thread.wait_registration.ticket(), WaitCompletion::cancelled));
+        {
+            const auto wait = wait_snapshot(process, thread);
+            if (wait.active && wait.state == ProcessState::blocked && wait.reason == ThreadWaitReason::console_read
+                && wait.key == epoch)
+            {
+                static_cast<void>(complete_wait(wait.ticket, WaitCompletion::cancelled));
+            }
+        }
     // Polls watching the console channel see the lost authority (POLLHUP).
     wake_waiters(ThreadWaitReason::console_read, epoch);
 }

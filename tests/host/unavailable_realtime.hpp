@@ -16,6 +16,11 @@ Result<time::EpochTime> realtime()
     return Status::not_initialized("hosted RTC unavailable");
 }
 
+Result<time::RealtimeSample> realtime_sample()
+{
+    return Status::not_initialized("hosted RTC unavailable");
+}
+
 time::AnchorInfo realtime_info()
 {
     return {};

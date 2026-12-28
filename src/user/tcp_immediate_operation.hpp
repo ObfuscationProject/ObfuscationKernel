@@ -12,6 +12,14 @@
 
 namespace ok::user::native
 {
+[[nodiscard]] constexpr bool tcp_can_wait(abi::linux_user::TcpCall call)
+{
+    using Call = abi::linux_user::TcpCall;
+    return call == Call::connect || call == Call::accept || call == Call::accept4 || call == Call::read
+           || call == Call::write || call == Call::readv || call == Call::writev || call == Call::sendto
+           || call == Call::recvfrom || call == Call::sendmsg || call == Call::recvmsg;
+}
+
 [[nodiscard]] inline bool canonical_tcp_fd(
     const sched::SchedulerState& scheduler,
     const sched::ProcessControlBlock& process,
@@ -22,15 +30,8 @@ namespace ok::user::native
     {
         return false;
     }
-    const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-    const auto* description = slot && slot->used ? scheduler.open_description(slot->description) : nullptr;
-    const auto* service = scheduler.native_tcp_service();
-    return description && description->references && description->native_tcp_handle && service
-           && service->valid(description->native_tcp_handle) && !description->native_udp_handle
-           && !description->native_shared_file && !description->unix_endpoint && !description->node
-           && description->pipe == sched::invalid_description
-           && description->unix_write_pipe == sched::invalid_description && !description->console
-           && !description->input_console;
+    return scheduler.socket_provider(process.resources(), static_cast<i32>(fd))
+           == sched::SchedulerState::SocketProvider::tcp;
 }
 
 [[nodiscard]] inline abi::linux_user::TcpCall native_tcp_call(
@@ -142,7 +143,7 @@ requires abi::linux_user::SupportedProfile<Selected>
     if (operation == Call::bind || operation == Call::connect || operation == Call::getsockname
         || operation == Call::getpeername || operation == Call::read || operation == Call::write
         || operation == Call::readv || operation == Call::writev || operation == Call::sendto
-        || operation == Call::recvfrom)
+        || operation == Call::recvfrom || operation == Call::sendmsg || operation == Call::recvmsg)
     {
         return canonical_tcp_fd(scheduler, process, call.arguments[0]) ? operation : Call::none;
     }
@@ -151,7 +152,9 @@ requires abi::linux_user::SupportedProfile<Selected>
 
 // A legacy socketcall on a TCP stream (TcpSocketcall): the first two
 // argument words, copied once through `read`, decide whether TCP owns it.
-// A call TCP does not own stays with the UDP and UNIX paths.
+// A call TCP does not own stays with the UDP and UNIX paths, and so does an
+// unreadable array: whoever decodes the selector answers EFAULT. TCP answers
+// for the selectors only it decodes.
 template <abi::linux_user::Profile Selected, class Read>
 requires abi::linux_user::SupportedProfile<Selected> && requires(Read read, u64 address, std::span<std::byte> bytes) {
     { read(address, bytes) } -> std::same_as<bool>;
@@ -165,14 +168,14 @@ requires abi::linux_user::SupportedProfile<Selected> && requires(Read read, u64 
 {
     using Socketcall = TcpSocketcall<Selected>;
     const auto route = Socketcall::route(abi::linux_user::NativeBridge<Selected>::snapshot(frame));
-    if (route.call == abi::linux_user::TcpCall::none || !Socketcall::interval(route))
+    if (route.call == abi::linux_user::TcpCall::none)
     {
         return abi::linux_user::TcpCall::none;
     }
     std::array<std::byte, 8> head{};
-    if (!read(route.array, std::span<std::byte>{head}))
+    if (!Socketcall::interval(route) || !read(route.array, std::span<std::byte>{head}))
     {
-        return abi::linux_user::TcpCall::none;
+        return Socketcall::tcp_only(route.selector) ? route.call : abi::linux_user::TcpCall::none;
     }
     const auto first = Socketcall::word(std::span<const std::byte>{head}.first(4));
     const auto second = Socketcall::word(std::span<const std::byte>{head}.subspan(4, 4));
@@ -183,17 +186,13 @@ requires abi::linux_user::SupportedProfile<Selected> && requires(Read read, u64 
         [&](u64 fd)
         {
             using D = typename Socketcall::Descriptor;
-            if (canonical_tcp_fd(scheduler, process, fd))
-            {
-                return D::tcp;
-            }
             if (fd > static_cast<u64>(__INT32_MAX__))
             {
                 return D::other;
             }
-            const auto* slot = process.fd_table().entry(static_cast<i32>(fd));
-            const auto* description = slot && slot->used ? scheduler.open_description(slot->description) : nullptr;
-            return description && description->references && description->native_udp_handle ? D::udp : D::other;
+            using Provider = sched::SchedulerState::SocketProvider;
+            const auto provider = scheduler.socket_provider(process.resources(), static_cast<i32>(fd));
+            return provider == Provider::tcp ? D::tcp : provider == Provider::udp ? D::udp : D::other;
         }
     );
 }

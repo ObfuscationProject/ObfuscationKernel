@@ -299,7 +299,7 @@ void receive_order(Kernel& kernel)
     retire(kernel, g);
 }
 
-void original_reuse(Kernel& kernel)
+void original_reuse(Kernel& kernel, bool queued)
 {
     auto g = create(kernel, 55060);
     auto sibling = kernel.scheduler().create_thread_prepared(
@@ -320,10 +320,17 @@ void original_reuse(Kernel& kernel)
     auto fd = kernel.posix().install_native_udp(replacement.value(), false, false);
     CHECK(fd);
     expect(fd.value() == g.fd);
-    packet(kernel, g);
+    if (queued)
+    {
+        packet(kernel, g);
+    }
     CHECK(native::scan_linux_udp_receives(kernel));
     select(kernel, g);
     CHECK(native::resume_linux_udp_receive(kernel, process(kernel, g), thread(kernel, g), object));
+    expect(
+        static_cast<i64>(thread(kernel, g).native_frame.registers[14])
+        == (queued ? static_cast<i64>(bytes.size()) : error(E::e_badf))
+    );
     expect(!kernel.scheduler().open_description(g.description) && !kernel.native_udp().binding(g.endpoint));
     expect(kernel.native_udp().binding(replacement.value()).ok());
     retire(kernel, g);
@@ -794,7 +801,8 @@ int main()
     sender = opened.value();
     normal_and_rearm(kernel);
     receive_order(kernel);
-    original_reuse(kernel);
+    original_reuse(kernel, true);
+    original_reuse(kernel, false);
     staged_change_and_pressure(kernel);
     borrow_failure_and_publication(kernel);
     admission_immediate_and_changed_flags(kernel);

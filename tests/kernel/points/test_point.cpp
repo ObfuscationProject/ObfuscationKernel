@@ -1,10 +1,12 @@
 #include "ok/core/test_point.hpp"
 
+#include "../model/task_frames.hpp"
 #include "../model/vm_model.hpp"
 #include "ok/core/kernel.hpp"
 #include "ok/fs/ext4/layout.hpp"
 
 #if defined(OK_ENABLE_TEST_POINTS)
+#include "../model/audio.hpp"
 #include "archive_directory_checks.hpp"
 #include "checked_ownership_checks.hpp"
 #include "console_control_checks.hpp"
@@ -276,6 +278,11 @@ Status test_scheduler(TestPointRunner& runner)
         return status;
     }
     static sched::Scheduler scheduler;
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
+    {
+        return scheduler_tasks.status();
+    }
     if (auto status = runner.check_status("sched", "configure-cpus", scheduler.configure_cpus(2)); !status.ok())
     {
         return status;
@@ -470,6 +477,27 @@ Status test_filesystem(TestPointRunner& runner)
     auto read = vfs.read_file("/tmp/debug.txt");
     if (auto status = runner.check("fs", "read", read.ok() && read.value().size == text.size(), "VFS read failed");
         !status.ok())
+    {
+        return status;
+    }
+    // Exercise publication and invalidation on the boot CPU before SMP startup.
+    for (usize i = 0; i < 12; ++i)
+    {
+        auto info = vfs.stat("/tmp/debug.txt");
+        if (!info || info.value().size != text.size())
+        {
+            return Status::fault("warm RAM stat failed");
+        }
+    }
+    if (auto status = runner.check(
+            "fs",
+            "ram-directory-rename",
+            vfs.rename("/tmp/debug.txt", "/tmp/moved")
+                && vfs.stat("/tmp/debug.txt").status().code() == StatusCode::not_found && vfs.stat("/tmp/moved")
+                && vfs.unlink("/tmp/moved"),
+            "RAM lookup after rename failed"
+        );
+        !status)
     {
         return status;
     }
@@ -783,6 +811,10 @@ Result<usize> run_kernel_test_points(Kernel& kernel)
     if (auto status =
             runner.check_status("module-tasks", "tasks-waits-timers-workqueues-rcu", check_native_module_tasks(kernel));
         !status.ok())
+    {
+        return status;
+    }
+    if (auto status = runner.check_status("audio", "playback-model", audio::model::check_playback()); !status)
     {
         return status;
     }

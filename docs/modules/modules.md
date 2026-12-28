@@ -12,20 +12,29 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 100`;
+- `abi_version`, currently `kernel_module_abi_version == 103`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 102 with public UAPI 0.22.0 and SDK manifest
+The current contract is module ABI 103 with public UAPI 0.23.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
 cannot be reused. The native C++ ABI generation, the public user-space UAPI
 version and the manifest schema are three separate contracts. The generation
 history is recorded at the end of this document.
+
+The pending [process jobs](process-jobs.md) batch adds
+`native_process_jobs_profile` to the SDK manifest and
+`ok/user/native_process_jobs_profile.hpp` to the SDK. The exporter checks
+64 jobs, depth one, eight deliveries per pass and 1,024 process slots
+against the scheduler headers. The OS consumer must validate this profile
+separately from POSIX job control. The scheduler, PCB and open description
+changes share the batch version bump at merge. Rebuild the paired OS
+consumer against that SDK.
 
 The manager rejects unsupported ABI versions, duplicate module names, dependency
 cycles, missing required dependencies, missing required services, duplicate
@@ -113,23 +122,59 @@ relocatable objects placed, relocated and initialized at run time, with
 dependency counts and unload refusal) are `ok::NativeModuleLoader`; see
 `native-module-loader.md`.
 
-## Window service changes pending the merge ABI bump
+## Pending window service changes
+
+The window UAPI has one version, 3, with 56-byte events. Rebuild every
+endpoint, including the compositor. The service, desktop and window
+layouts change. Kernel window opens use `module_call_window_service`
+and `SchedulerState::allocate_description` gains a service argument.
+`ModuleMapping::service_picture` identifies the protected mapping.
+Include these exported header changes in the batch's single ABI bump
+at merge and export a fresh SDK per profile and mode.
+## Playback in ABI103
+
+The [audio service](audio.md) adds `ModuleDeviceClass::audio`, the
+`ok.audio.playback.v1` driver interface, an interrupt event source and
+the independently versioned `ok/uapi/audio.h`. The exporter checks the
+device class, interface name, completion records and flags, request values
+and C records. Each SDK
+includes the headers, their hashes and `native_audio_profile` in its
+manifest. Presence of the profile says nothing about attached hardware.
+
+The
+[integration checklist](../qualification/AUDIO_PLAYBACK.md) lists the
+matching declarations and consumer checks.
+
+## Window service changes in ABI103
 
 - `ok/display/device.hpp` adds protected nonvirtual `InputDevice::report_loss()`
-  and a private flag. This changes the base layout. The poll signature,
-  driver vtable and `ok.input.device.v1` name stay the same.
+  and a private flag. Drivers publish `ok.input.device.v2` and fill
+  `std::span<InputSample>` in `poll` so each record carries its wake origin.
 - `ok/display/seat.hpp` changes the seat layout and the kernel's
   `InputTaker` callbacks for device loss, retirement masks and actual blanking.
   `finish_input()` collects wakes after a handover. `Seat::retire` reports
   scanout and input errors separately.
   `revocation_pending(pid, display)` replaces `revoked()` and
-  `retirement_pending()` replaces `blank_pending()`.
+  `retirement_pending()` replaces `blank_pending()` and includes any
+  mapping revocation the input taker still has to finish.
 - `ok/window/service.hpp` changes the service and desktop state and splits
   scene capture from copy completion. Each serial tracks delivery, completion
-  and black substitutes. No new module export symbol, user
-  record, ioctl number or UAPI version is required.
+  and black substitutes.
 
 ## ABI history
+
+ABI103 combines playback, typed IRQ and shutdown interfaces, the window service and the changes to waits, shared memory,
+file calls, the name cache, program start and RCU. The layouts of
+`PageMapping`, `ThreadControlBlock`, `ProcessControlBlock`, `OpenFileDescription`,
+`SchedulerState` and `Kernel` change. The same generation covers the
+ext4 checkpoint state and durable report, plus the lock ranks for
+mapped files, providers and console writes.
+UAPI 0.23.0 adds `OK_SYS_CHILD_EVENTS`
+(1036, version 1) alongside the window requests through `GET_TITLE`.
+The OS must require ABI103 and UAPI 0.23.0 and rebuild modules with the matching
+SDK. The TCP profile has 192 streams, 160 connections, 32 listeners, a
+backlog of 64 and 16 KiB each for send and receive. The manifest schema
+stays at 1.
 
 ABI102 (`feat/window-compositor`) gives the compositor its scene
 (`window-service.md`) against ABI101. Public UAPI 0.22.0.
@@ -143,8 +188,8 @@ ABI102 (`feat/window-compositor`) gives the compositor its scene
   is queried at delivery. The seat reports lease loss, present progress and
   successful blanking to the window service.
 
-The markers, validators and contract tests move to 102 and refuse 84 to 101 and
-103. The OS requires 102 and 0.22.0.
+That release required ABI102 and UAPI 0.22.0. Its validators and contract
+tests rejected ABI84 through ABI101 and ABI103.
 
 ABI101 (`feat/window-input`) gives the window service the seat's input
 (`window-service.md`) against ABI100. Public UAPI 0.21.0.
@@ -169,10 +214,16 @@ module must hold no spin lock across it (`module-files.md`). Public UAPI stays
 0.20.0.
 
 Later in the same generation (`fix/stale-wait-prune`): `SchedulerState` gains
-the non-virtual `observe_wait`. No layout changes.
+the non-virtual `observe_wait`, without a layout change of its own.
 
-The markers, validators and contract tests move to 100 and refuse 84 to 99 and
-101. The OS requires 100 and 0.20.0.
+The markers, validators and contract tests moved to 100 and refuse 84 to 99 and
+101. The OS required 100 and 0.20.0.
+
+Since then the branches for waits, shared memory, split file calls and RCU
+changed exported layouts, among them `PageMapping`, `ThreadControlBlock`,
+`ProcessControlBlock`, `OpenFileDescription`, `SchedulerState` and `Kernel`. A
+module built against the released ABI100 SDK does not fit this kernel. Rebuild
+it against the combined ABI103 SDK.
 
 ABI99 (`feat/native-windows`) adds the window service (`window-service.md`)
 against ABI98. Public UAPI 0.20.0.
@@ -484,7 +535,7 @@ storage-durable at ABI86). ABI86 is `feat/storage-durable` (merged) and ABI87
 - Display and input mechanism. New `ok/display/device.hpp`
   (`ScanoutDevice`, `InputDevice` with `activate`/`deactivate`,
   `InputRecord`, `ScanoutMode`, the interface names `ok.display.scanout.v1`
-  and `ok.input.device.v1` as internal-linkage constants, so a module keeps
+  and `ok.input.device.v2` as internal-linkage constants, so a module keeps
   no vague-linkage copy of them, `lend_rescue_input`, `rescue_input_lent`) and
   `ok/display/seat.hpp` (`Seat`, `BufferRecord`, `BufferStorage`,
   `PresentResult`, `seat()`, `attach_module_scanout`,
@@ -619,7 +670,7 @@ onto 85.
 - Scheduler. `ok/sched/scheduler.hpp` changes its layout throughout: the new
   `ok/sched/task_table.hpp` (fixed process slots with `task` locks, pins,
   `ThreadHandle`), `wait_hash.hpp` and `group_quiesce.hpp`, and the indexed
-  deadline heap in `deadline.hpp`;
+  deadline tree in `active_tree.hpp`;
   per-CPU `CpuSlot`s, run queues with closed flags and count mirrors,
   per-thread affinity, the broken-affinity ring and an atomic online mask.
   `ok/sched/resources.hpp` adds the `files` and `mm` locks and the address

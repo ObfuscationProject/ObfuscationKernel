@@ -135,8 +135,17 @@ The native user runtime also provides a [bounded anonymous VM slice](../qualific
 and [copy-on-write fork](../qualification/NATIVE_COW_FORK.md), with eager fork copies
 behind `--native_cow_fork=n`.
 In kernel builds its page pool draws from the kernel allocator; hosted model
-builds keep a host-backed arena. Its hardware mappings and acceptance tests are
-distinct from the software VM models.
+builds keep a host-backed arena. The firmware pool may use free frames
+beyond the object reserve while the user quota stays fixed. Wait objects,
+their leases and generation numbers share demand-allocated pages. Each
+pool keeps only a pointer index and accounting when empty. Hardware
+mappings and acceptance tests are distinct from the software VM models.
+
+Contiguous frame searches start after the previous run and wrap once.
+They can use a freed run across the hint, never across a range boundary.
+On allocation pressure the native process and entry-stack providers drop
+the frame lock, trim empty wait pages and retry once. Live allocations
+stay put. Fragmentation can still prevent a sufficiently long run.
 
 ## Locks and user-access windows
 
@@ -149,7 +158,7 @@ the memory layer is safe for callers that do not hold the big kernel lock
 | 60 | `entry_stack` | `KernelEntryStackPool` records and per-CPU active slots; a slot is reserved under it, its canaries written and its backing cleared outside it |
 | 62 | `mm_retire` | the retirement quarantine's slot state words; a slot is popped (reserved or claimed busy) under it and its tables and frames are retired after unlocking |
 | 64 | `arch_spaces` | a backend's address-space slots, space ids and TLB generation bumps |
-| 66 | `shared_files` | the memfd file table, page indexes and retirement ledger; sizing stages its frames outside it |
+| 66 | `shared_files` | the memfd and named file table, mount charges, page indexes and retirement ledger; sizing stages its frames outside it |
 | 68 | `object_pool` | one `ObjectPool`'s pages, slot generations and counters |
 | 70 | `page_pool` | `NativePagePool` quotas, counters and the reference, pin and flag fields of native descriptors; object runs are reserved under it and zeroed after |
 | 72 | `slab` | the slab allocator |
@@ -165,7 +174,9 @@ from the current records so it keeps any changes a sibling made meanwhile.
 User translations are reached through windows (`ok/smp/bringup.hpp`). A user
 entry opens a user window, and every kernel user access (`copy_*_user`,
 `user_range`, `user_word`) a kernel window, before it validates its space in
-the slot table. On x86_64, aarch64 and rv64 the writer publishes initialized
+the slot table. The three fixed registries acquire pages up to 2,065 slots.
+A published page stays in place until idle shutdown. A failed expansion
+leaves the previous handles usable. On x86_64, aarch64 and rv64 the writer publishes initialized
 leaf tables with release stores. Software walks, including driver invalidation,
 load the directory entries with acquire ordering. To revoke access the writer
 updates or clears the leaf, advances the TLB generation and calls
@@ -208,3 +219,134 @@ qualify user mappings or DMA. The shared freestanding checks are also reached by
 `test_memory` through `kernel_main` in debug builds and `xmake qemu-test`. These
 are allocator bookkeeping checks even when run in QEMU; they do not establish
 real RAM discovery, hardware mappings or process isolation.
+
+## Linux file mappings
+
+The mmap and mmap2 adapters accept MAP_NORESERVE and discard the hint.
+The kernel has no swap reservation to waive. All other flag checks and
+resource limits still apply.
+
+The boot /dev/shm mount and memfds share the native file store. File growth
+allocates whole user frames on demand at resize or write time. The mount
+reserves its share before staging frames, including concurrent growth and
+frames awaiting retirement. If the last reference goes away while a frame
+is pinned, the pool carries the mount charge through the final unpin.
+The mount limit is half the managed frame count.
+The native user page quota still applies, preserving the kernel reserve.
+The charge belongs to the mount across changes of owner. Aliases share a
+canonical frame. Private copies and inaccessible mapping records use the
+process's user frames and count towards its address-space limits.
+
+MAP_SHARED on a named file uses the same frames as descriptor I/O. A
+read-only description cannot grant shared writes, including by mprotect.
+MAP_PRIVATE takes a snapshot. Fork inherits both kinds and each mapping
+keeps the file alive independently of its name and descriptors. Extending
+a named mapping with mremap is unsupported.
+
+Named-file shrink checks for pins on whole pages beyond the new end before
+changing translations. It revokes those pages under each address space's
+mm gate, drops the aliases and checks pins again before committing.
+Shared futex waiters pin their exact frames, so a shrink across a waiter
+returns EBUSY. A successful shrink zeroes the tail of the last partial
+file page. A whole page beyond EOF, including
+one mapped there initially, stays inaccessible. A user fault there takes
+the kernel's file-fault SIGBUS termination path (signal 10 on Linux MIPS,
+7 on the other Linux profiles). After regrowth a fault installs the new
+page or a fresh private snapshot. A kernel copy or futex lookup can restore
+the page without a preceding user access.
+A thread or signal handler whose code lies in such a page is entered once
+the page is back; past EOF the refused entry is a file fault like any other.
+Recovery for a kernel access walks the mapping records and ends at the first
+hole, so mapped pages bound its cost, never the requested length.
+The trap capture drops `mm` to make a socketcall's argument words readable
+before it reads them, as no page can be restored under `mm`.
+
+Until commit, the runtime keeps the old directories for rollback. A later
+space, an alias release or a new pin can refuse the shrink. The runtime
+then restores the original translations and aliases. If a sibling changed
+the directory or the backend refuses restoration, the next fault can
+restore the shared page or the original private contents. A refused
+release during rollback stays in the retirement quarantine for retry.
+After commit a failed canonical release stays charged in the old file
+index for retry.
+
+Invalidation needs a directory and a retirement slot for each affected
+space, plus one inaccessible frame per space with shared translations.
+Only these placeholders use the full 32-bit reference count, so a space
+can revoke more than 65,535 virtual pages together. The quarantine keeps
+one slot per process for a shrink beside the slots that mmap, exec and
+stack growth use, so a shrink cannot exhaust theirs. Allocation pressure
+can still refuse a shrink.
+
+Memfds retain their previous rules. Mapping a whole page past EOF is
+refused, and ftruncate returns EBUSY if it would drop an aliased or pinned
+page. A private memfd snapshot remains independent.
+
+### Ordinary shared files
+
+Writable durable ext4 mounts with a bound page cache accept MAP_SHARED
+on regular files, including read-only mappings. Other providers still
+refuse ordinary shared mappings. MAP_PRIVATE keeps its previous eager
+snapshot semantics, including its previous treatment of EOF. A descriptor
+must allow reading. Shared write permission, whether requested at mmap
+or later by mprotect, requires a writable description at mmap. Ext4
+also checks the inode and the range up to EOF before granting write
+authority. Unsupported flags such as noatime on an extent inode and
+ranges containing unwritten extents prevent writable shared mappings.
+A read-only mapping of such a range stays read-only.
+
+The runtime keeps one native frame per retained node and aligned 4 KiB
+offset. Hard links, independent opens and fork share that frame. The
+[provider rules](ext4-storage.md#mapped-file-io) make it authoritative until
+its last alias and pin go away and write-back succeeds. Unwritable pages
+are dropped once the file has no link, mapping or open description, and at
+[shutdown](ext4-storage.md#mapped-file-io). A private
+snapshot reads the current contents through the same provider. The shared
+frame uses the native user quota, with one address-space charge per alias.
+
+The fixed runtime tables hold 64 files, 1024 distinct pages and 4096
+aliases in total. Each process can hold at most 1024 aliases across
+ordinary shared files, including staged mappings and pages beyond EOF.
+Fork charges the child separately. Retirement and rollback return the
+alias slots. Unwritten pages retain their file slots even after close.
+With 64 such linked files, mapping a new shared file returns ENOMEM
+until a slot is reclaimed. All pages, including inaccessible ones, are allocated
+during mmap. Limits and failed staging return an error without publishing
+partial mappings. Clean unused frames are released on retirement. There is
+no eviction of live mappings or swap. mremap can shrink, but cannot
+extend or move these mappings.
+
+Writable access starts withheld in every new alias, including fork and
+mprotect. The existing fault and kernel copy recovery paths mark the
+page dirty before granting write access in place, even with eager fork.
+Write-back takes the current dirty list, clears each page's queued bit
+before rearming its aliases and quiesces the old translations. A writer
+that faults again queues the page for the next pass. Stores before
+revocation are visible to the provider. Stores racing the provider can
+also reach that pass, and the new dirty entry is preserved.
+
+Holes inside the file read as zero. A write fault does not reserve disk
+space. A later write-back may allocate all blocks covered by the page
+up to EOF. The last partial page is zero-filled and never extends the file.
+A whole page beyond EOF takes the same SIGBUS termination path as named
+shared memory. Shrink revokes whole pages under each owner's mm with one
+directory clone and one translation update per affected owner. It checks
+pins before calling the provider. A refusal leaves the old size
+and bytes available for fault recovery. Successful shrink clears the cut
+bytes and drops dirty entries for whole pages beyond EOF so that regrowth
+keeps those holes sparse. A captured shrink publishes these changes
+before its first wait. Completing later ext4 steps needs no VM frames.
+Growth clears the old partial tail again and
+makes the retained frames recoverable on a user or kernel fault.
+Revocation can fail under
+directory allocation pressure or with EBUSY on a pin.
+
+Linux msync accepts MS_SYNC, MS_ASYNC and MS_INVALIDATE. The two timing
+flags conflict. Both modes synchronously transfer dirty pages for each
+file selected by the range and run its mount-wide ext4 barrier. A failed
+file does not prevent the remaining syncs. The cache is coherent, so
+invalidate needs no reload.
+An unmapped page returns ENOMEM. Anonymous pages, private snapshots,
+memfds and named memory have no disk work. Driver mapping areas are
+outside this interface. See [locking](locking.md#ordinary-file-mappings)
+and `scripts/test_mapped_files.py` for the hosted integration checks.

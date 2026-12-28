@@ -130,9 +130,21 @@ ok_x86_trap_\vector:
     jmp ok_x86_trap_common
 .endm
 
+// NMI and machine check use IST even from ring 3. GS may belong to either side.
+.macro TRAP_FATAL vector
+.global ok_x86_trap_\vector
+ok_x86_trap_\vector:
+    cld
+    mov $\vector, %edi
+    mov (%rsp), %rsi
+    xor %edx, %edx
+    and $-16, %rsp
+    call ok_x86_fatal_trap
+.endm
+
 TRAP_NO_ERROR 0
 TRAP_NO_ERROR 1
-TRAP_NO_ERROR 2
+TRAP_FATAL 2
 TRAP_NO_ERROR 3
 TRAP_NO_ERROR 4
 TRAP_NO_ERROR 5
@@ -148,7 +160,7 @@ TRAP_ERROR 14
 TRAP_NO_ERROR 15
 TRAP_NO_ERROR 16
 TRAP_ERROR 17
-TRAP_NO_ERROR 18
+TRAP_FATAL 18
 TRAP_NO_ERROR 19
 TRAP_NO_ERROR 20
 TRAP_ERROR 21

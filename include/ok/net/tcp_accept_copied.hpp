@@ -132,11 +132,7 @@ public:
         const auto prepared = operation.prepare_child();
         if (!prepared)
         {
-            return prepared.code() == StatusCode::would_block && !(original.flags() & TcpStreamOperations::nonblock)
-                       ? Result<PreparedTcpAccept>{Status::unsupported(
-                             "blocking TCP accept requires a captured continuation"
-                         )}
-                       : Result<PreparedTcpAccept>{prepared};
+            return prepared;
         }
         if (address)
         {

@@ -22,7 +22,7 @@ namespace lu = ok::abi::linux_user;
 
 namespace mock
 {
-alignas(16) std::array<std::byte, 8192> memory{};
+alignas(16) std::array<std::byte, 16384> memory{};
 uptr forbidden{};
 usize copies{};
 usize outputs{};
@@ -291,6 +291,17 @@ void polls(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<i
                           u64 size = ((P == lu::Profile::mips || P == lu::Profile::mips64) ? 16 : 8))
         { return call(op, {ptr, n, precise ? time : timeout, sig, size}); };
         stamp(0, 0, width);
+        if constexpr (sched::max_process_fds == 1024)
+        {
+            for (usize i = 0; i < 1024; ++i)
+            {
+                put(8192 + 8 * i, 4, 1);
+                put(8196 + 8 * i, 2, 4);
+            }
+            CHECK(invoke(1024, 0, hw::user_begin + 8192) == 1024 && done);
+            CHECK(get(16382, 2) == 4);
+            CHECK(invoke(1024, 0, hw::user_begin + 8200) == -14);
+        }
         fd(0, -1, 0xffff);
         CHECK(invoke() == 0 && done && get(134, 2) == 0);
         CHECK(get(128, 4) == 0xffffffffU && get(132, 2) == 0xffff);

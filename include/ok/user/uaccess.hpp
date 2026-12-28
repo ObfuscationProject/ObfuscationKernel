@@ -1,10 +1,12 @@
 #pragma once
 
 #include "ok/arch/execution.hpp"
+#include "ok/core/fixed.hpp"
 #include "ok/smp/bringup.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/smp/lock.hpp"
 
+#include <array>
 #include <atomic>
 #include <type_traits>
 #include <utility>
@@ -125,10 +127,60 @@ inline Status recover(
 
 [[nodiscard]] inline Status copy_from_user(const hw::AddressSpace& space, void* destination, uptr source, usize size)
 {
-    static_cast<void>(smp::check_class_wait("copy_from_user under a spin lock"));
+    if (!smp::check_class_wait("copy_from_user under a spin lock"))
+    {
+        return Status::denied("cannot wait in this context");
+    }
     auto once = [&] { return hw::copy_from_user(space, destination, source, size); };
     auto status = once();
     return status ? status : detail::recover(space, source, size, false, Attempt{once}, status);
+}
+
+[[nodiscard]] inline Status copy_string(const hw::AddressSpace& space, uptr address, FixedString<256>& result)
+{
+    result.clear();
+    std::array<char, 256> chunk;
+    while (result.size() < chunk.size())
+    {
+        const auto at = address + result.size();
+        if (at < address)
+        {
+            return Status::fault("invalid user string");
+        }
+        const usize page = hw::page_size - at % hw::page_size;
+        const usize left = chunk.size() - result.size();
+        usize count = page < left ? page : left;
+        // Never fault in the next page speculatively. A short mapping can
+        // still contain a terminator before the refused part of this chunk.
+        while (!uaccess::copy_from_user(space, chunk.data(), at, count))
+        {
+            if (count == 1)
+            {
+                return Status::fault("invalid user string");
+            }
+            count /= 2;
+        }
+        usize used = 0;
+        while (used < count && chunk[used])
+        {
+            ++used;
+        }
+        if (auto status = result.append({chunk.data(), used}); !status)
+        {
+            return status;
+        }
+        if (used < count)
+        {
+            return {};
+        }
+    }
+    return Status::overflow("user string exceeds limit");
+}
+
+[[nodiscard]] inline Status copy_pathname(const hw::AddressSpace& space, uptr address, FixedString<256>& path)
+{
+    auto status = copy_string(space, address, path);
+    return status.code() == StatusCode::overflow ? Status::name_too_long("pathname exceeds capacity") : status;
 }
 
 [[nodiscard]] inline Status copy_to_user(
@@ -138,7 +190,10 @@ inline Status recover(
     usize size
 )
 {
-    static_cast<void>(smp::check_class_wait("copy_to_user under a spin lock"));
+    if (!smp::check_class_wait("copy_to_user under a spin lock"))
+    {
+        return Status::denied("cannot wait in this context");
+    }
     auto once = [&] { return hw::copy_to_user(space, destination, source, size); };
     auto status = once();
     return status ? status : detail::recover(space, destination, size, true, Attempt{once}, status);
@@ -148,7 +203,10 @@ inline Status recover(
 // write: the check a caller makes before committing to a later copy.
 [[nodiscard]] inline bool user_range(const hw::AddressSpace& space, uptr address, usize size, bool write = false)
 {
-    static_cast<void>(smp::check_class_wait("user_range under a spin lock"));
+    if (!smp::check_class_wait("user_range under a spin lock"))
+    {
+        return false;
+    }
     auto once = [&]
     { return hw::user_range(space, address, size, write) ? Status{} : Status::fault("user range is not accessible"); };
     auto status = once();
@@ -159,7 +217,10 @@ inline Status recover(
 // write. Valid only while the caller holds the owning mm.
 [[nodiscard]] inline Result<u32*> user_word(const hw::AddressSpace& space, uptr address, bool write)
 {
-    static_cast<void>(smp::check_class_wait("user_word under a spin lock"));
+    if (!smp::check_class_wait("user_word under a spin lock"))
+    {
+        return Status::denied("cannot wait in this context");
+    }
     Result<u32*> word = Status::fault();
     auto once = [&]() -> Status
     {

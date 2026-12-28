@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../model/task_frames.hpp"
 #include "ok/arch/pc8042_reset.hpp"
 #include "ok/arch/piix4_pm_poweroff.hpp"
 #include "ok/core/kernel.hpp"
@@ -82,7 +83,7 @@ struct ShutdownPiix4ModelPorts
     }
 };
 
-static_assert(OK_UAPI_VERSION_MAJOR == 0 && OK_UAPI_VERSION_MINOR == 22 && OK_UAPI_VERSION_PATCH == 0);
+static_assert(OK_UAPI_VERSION_MAJOR == 0 && OK_UAPI_VERSION_MINOR == 23 && OK_UAPI_VERSION_PATCH == 0);
 static_assert(OK_NATIVE_POWER_VERSION == user::native_power_version && OK_NATIVE_POWER_VERSION == 1);
 static_assert(OK_POWER_TOKEN_MAX == user::native_power_token_limit && OK_POWER_TOKEN_MAX == 0x3fffffffU);
 static_assert(OK_POWER_HALT == 1 && OK_POWER_REBOOT == 2 && OK_POWER_POWEROFF == 3);
@@ -212,6 +213,11 @@ inline Status check_shutdown_refusal_model(Kernel& kernel)
     }
     // Fresh scheduler: irreversible admission closure still permits owner drain.
     static sched::Scheduler scheduler;
+    const auto scheduler_tasks = tests::give_task_frames(scheduler);
+    if (!scheduler_tasks)
+    {
+        return scheduler_tasks.status();
+    }
     auto context = kernel.arch().make_kernel_context(0x1000, 0x8000);
     auto process = scheduler.create_process("shutdown-barrier-model", context);
     if (!process || !scheduler.set_runnable(process.value()))

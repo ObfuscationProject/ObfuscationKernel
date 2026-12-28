@@ -29,10 +29,11 @@ boundary.
 
 The durable ext4 writer (storage-durable, the default journalled root) admits
 it on writable volumes through `Ext4Node::sync_persistent`, which runs the
-clean-seal barrier of `sync` (ordered data home, commit, checkpoint, empty
-log, `needs_recovery` cleared, final device FLUSH) under the filesystem's
-operation gate. Unlike the mounted provider it does leave the volume clean
-until the next transaction. Read-only durable and non-journalled mounts keep
+barrier of `sync` (ordered data home, commit, checkpoint, empty log and
+final device FLUSH) under the filesystem's operation gate. It keeps
+`needs_recovery` set for a detached inode or reported mapped data loss.
+In particular, a directory barrier after replacing an open file preserves
+the orphan for recovery. Read-only durable and non-journalled mounts keep
 the refusal. The wire contract, the profile string below and the vtable slot
 are unchanged; the override only fills the existing slot.
 

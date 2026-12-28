@@ -89,6 +89,18 @@ void selects(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
         }
         return value;
     };
+    std::array<u8, 128> full{};
+    for (usize number : {31, 32, 63, 64, 127, 255, 1023})
+    {
+        const auto byte = number / 8;
+        full[byte / w * w + (big ? w - 1 - byte % w : byte % w)] |= 1u << (number % 8);
+    }
+    auto decoded = S::mask(full, 1024);
+    for (usize number : {31, 32, 63, 64, 127, 255, 1023})
+    {
+        CHECK(decoded.test(number));
+    }
+    CHECK(!decoded.test(1024) && !S::mask(full, 1023).test(1023));
     native::PollWait golden{};
     golden.select_sets = true;
     golden.big_endian = big;
@@ -237,11 +249,44 @@ void selects(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
             put_wide(s, write);
             put_wide(e, except);
         };
+        if constexpr (sched::max_process_fds == 1024)
+        {
+            constexpr std::array<i32, 7> high{32, 63, 64, 127, 255, 511, 1023};
+            const auto description = process->fd_table().entry(fd)->description;
+            for (auto number : high)
+            {
+                CHECK(kernel.scheduler().install_descriptor(process->resources(), number, description));
+            }
+            CHECK(!kernel.scheduler().install_descriptor(process->resources(), 1024, description));
+            for (usize i = 0; i < 128; i += w)
+            {
+                put(r + i, w, 0);
+            }
+            for (auto number : high)
+            {
+                const auto word = r + number / (8 * w) * w;
+                put(word, w, get(word, w) | (u64{1} << (number % (8 * w))));
+            }
+            CHECK(invoke(1025, r, 0, 0) == 7);
+            for (auto number : high)
+            {
+                const auto word = r + number / (8 * w) * w;
+                CHECK(get(word, w) & (u64{1} << (number % (8 * w))));
+                CHECK(kernel.posix().close(number));
+            }
+            for (auto address : {r, s, e})
+            {
+                for (usize i = 8; i < 128; i += w)
+                {
+                    put(address + i, w, 0);
+                }
+            }
+        }
         wide_sets(0, u64{1} << 31, 0);
         CHECK(invoke(0x7fffffff) == 1 && wide(s) == (u64{1} << 31)); // Clamp allocated table capacity.
         wide_sets(u64{1} << 40, (u64{1} << 40) | 2, 0);
         CHECK(invoke(41) == 3 && wide(r) == (u64{1} << 40) && wide(s) == ((u64{1} << 40) | 2) && wide(e) == 0);
-        CHECK(get(s + 8, 1) == 0x55);
+        CHECK(get(s + 8, 1) == (sched::max_process_fds == 64 ? 0x55u : 0u));
         // Independent byte goldens: bit40 is bit 8 of the second 32-bit word or of the 64-bit word's upper half.
         for (usize i = 0; i < 8; ++i)
         {
@@ -456,12 +501,12 @@ void select_lifetime(Kernel& kernel, sched::ProcessId pid)
     bool done = true;
     const auto before = kernel.scheduler().open_description(reader)->references;
     // Retain failure after an earlier successful pin rolls that pin back.
-    request.sets.interests[0] |= u32{1} << wr;
+    request.sets.interests[0].set(wr);
     auto* second = kernel.scheduler().open_description(writer);
     const auto saved = second->references;
     second->references = ~usize{0};
     CHECK(
-        native::begin_select(kernel, pid, request, done) == -75
+        native::begin_select(kernel, pid, request, done) == -9 // As if closed.
         && kernel.scheduler().open_description(reader)->references == before
     );
     second->references = saved;

@@ -66,7 +66,10 @@ ResourceLimit PosixService::resource_limit(u32 resource) const
         case 3:
             return ResourceLimit{.current = 8 * 1024 * 1024, .maximum = 8 * 1024 * 1024};
         case 7:
-            return ResourceLimit{.current = max_open_files, .maximum = max_open_files};
+        {
+            const auto& limit = resources().limits.open_files;
+            return ResourceLimit{.current = limit.current, .maximum = limit.maximum};
+        }
         default:
             return ResourceLimit{.current = ~u64{0}, .maximum = ~u64{0}};
     }
@@ -74,8 +77,10 @@ ResourceLimit PosixService::resource_limit(u32 resource) const
 
 SystemInfo PosixService::system_info() const
 {
+    // The runtime may return to user mode between housekeeping samples.
+    const auto now = scheduler_ ? scheduler_->accounting_now() : 0;
     return SystemInfo{
-        .uptime = clock_gettime().seconds,
+        .uptime = now ? static_cast<i64>(now / 1'000'000'000) : clock_gettime().seconds,
         .total_ram = 64 * 1024 * 1024,
         .free_ram = 32 * 1024 * 1024,
         .process_count = static_cast<u16>(scheduler_ == nullptr ? 0 : scheduler_->process_count()),

@@ -22,9 +22,9 @@ can still retire. Canary pages are mapped supervisor memory, not faulting guards
 
 Creation reserves a lease before runnable publication. Linux clone uses a
 constrained preparation callback on an unpublished TCB before parent-TID stores.
-Native fork leaves its child created until its address space is built, entry-stack
-preparation and return-frame setup succeed. Init likewise prepares before
-`set_runnable`. Resource failure leaves existing owners intact.
+Native fork keeps the child in a hidden embryo slot through entry-stack,
+address-space, return-frame and signal setup. A failed fork retires its
+lease before discarding that slot. Init prepares before `set_runnable`.
 
 Each boot-CPU entry validates its lease and canaries, activates one view and
 passes its top to the architecture backend. The trap records an actual privileged

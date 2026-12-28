@@ -1,11 +1,13 @@
 #pragma once
 #include "ok/arch/execution.hpp"
 #include "ok/core/fixed.hpp"
+#include "ok/core/lowest_bit.hpp"
 #include "ok/fs/control_node.hpp"
 #include "ok/fs/terminal_node.hpp"
 #include "ok/memory/memory.hpp"
 #include "ok/net/tcp_stream_handle.hpp"
 #include "ok/sched/desktop_objects.hpp"
+#include "ok/sched/file_limits.hpp"
 #include "ok/sched/module_file_handle.hpp"
 #include "ok/sched/raw_pty_transport.hpp"
 #include "ok/smp/gate.hpp"
@@ -23,15 +25,12 @@ class Node;
 namespace ok::sched
 {
 // A single surviving init may own every other process in the bounded table.
-inline constexpr usize max_process_children = 64;
+inline constexpr usize max_process_children = 1024;
 // Distinct VM areas per process (contiguous runs of mapped pages with one
 // access and sharing). A dynamically linked program holds its image, the musl
 // loader, RELRO splits, the heap, dlopen'ed objects and, per thread, a stack
 // and its guard page; a compositor adds client pools and shared buffers.
 inline constexpr usize max_memory_areas = 128;
-// Descriptors per process. libwayland duplicates the descriptor of every event
-// source, so a compositor holds two per input device and client connection.
-inline constexpr usize max_process_fds = 64;
 inline constexpr usize max_elf_load_segments = 8;
 
 struct SignalState
@@ -53,7 +52,7 @@ struct Session
 // The system-wide tables of open files. The desktop with one terminal, Settings
 // and the lock screen peaks at 66 descriptions, 24 endpoints and 18 stream
 // buffers; every further client adds a connection, two of each.
-inline constexpr usize max_open_descriptions = 512;
+inline constexpr usize max_open_descriptions = 4096;
 inline constexpr u16 invalid_description = 0xffffu;
 
 inline constexpr usize max_unix_endpoints = 128;
@@ -81,36 +80,113 @@ struct UnixPeerCredentials
     bool operator==(const UnixPeerCredentials&) const = default;
 };
 
+using UnixName = FixedString<109>;
+
+struct UnixOptions
+{
+    u32 send_buffer{212992}, receive_buffer{212992};
+    bool pass_credentials{};
+};
+
 struct UnixSocketReadiness
 {
     bool listening{}, readable{}, writable{}, hangup{}, error{};
+    u16 incoming{invalid_description}, outgoing{invalid_description};
 };
+
+struct OpenFileDescription;
 
 struct FileDescriptor
 {
     bool used{false};
-    u64 reservation{0}; // Private receive admission; zero is an available or published slot.
     bool close_on_exec{false};
     u16 description{invalid_description};
+    OpenFileDescription* open{}; // The installed reference keeps this page alive.
+    u64 reservation{0};
     u64 installation{0}; // Shared scheduler token; close/reinstall never inherits authority.
+};
+
+// One word shared across fork. Readers need a coherent value, including
+// where the position lock cannot nest (pipe, terminal and network paths).
+class DescriptionFlags
+{
+public:
+    constexpr DescriptionFlags(u32 value = 0)
+        : value_(value)
+    {
+    }
+
+    DescriptionFlags(const DescriptionFlags& other)
+        : DescriptionFlags(other.snapshot())
+    {
+    }
+
+    DescriptionFlags& operator=(const DescriptionFlags& other)
+    {
+        value_.store(other.snapshot(), std::memory_order_relaxed);
+        return *this;
+    }
+
+    [[nodiscard]] u32 snapshot() const
+    {
+        return value_.load(std::memory_order_relaxed);
+    }
+
+    operator u32() const
+    {
+        return snapshot();
+    }
+
+    void update(u32 mask, u32 bits)
+    {
+        auto old = snapshot();
+#if defined(OK_ARCH_TARGET_I386) && !defined(OK_ARCH_SMP_START)
+        // No CMPXCHG on this profile: it runs one CPU, and kernel code runs
+        // with interrupts masked, so nothing comes between load and store.
+        value_.store((old & ~mask) | (bits & mask), std::memory_order_relaxed);
+#else
+        while (!value_.compare_exchange_weak(old, (old & ~mask) | (bits & mask), std::memory_order_relaxed))
+        {
+        }
+#endif
+    }
+
+    void operator|=(u32 bits)
+    {
+        update(bits, bits);
+    }
+
+    void operator&=(u32 bits)
+    {
+        update(~bits, 0);
+    }
+
+private:
+    std::atomic<u32> value_;
 };
 
 struct OpenFileDescription
 {
     bool used{false};
+    u16 slot_id{invalid_description};
     u64 reservation{0}; // Unpublished canonical description, owned by one prepared operation.
     bool readable{false};
     bool writable{false};
     bool console{false};
     bool input_console{false};
-    bool large_file{false}; // Size policy admitted when opening the description.
-    u32 flags{0};
+    bool large_file{false};   // Size policy admitted when opening the description.
+    bool child_events{false}; // Process-local poll of waitable exits.
+    u16 process_job{};
+    DescriptionFlags flags{};
     usize offset{0};
     usize references{0};
     usize unix_queue_references{0}; // Included in references, but never an external collection root.
     u16 pipe{invalid_description};
     // AF_UNIX stream endpoints receive from pipe and transmit to unix_write_pipe.
     u16 unix_write_pipe{invalid_description};
+    UnixPeerCredentials pair_credentials{};
+    UnixOptions unix_options{};
+    u8 shutdown_mask{};
     private_pty::Handle pty_endpoint{}; // One canonical typed PTY endpoint; never console/pipe/UNIX backing.
     // The device node a path open converted (fstat reports it); none for raw
     // pairs and the boot stdio. Console I/O reads it only to exempt a
@@ -128,7 +204,34 @@ struct OpenFileDescription
     fs::Node* node{nullptr};
     usize mount_id{0};
     FixedString<96> path{};
+
+    [[nodiscard]] bool process_local() const
+    {
+        return child_events || process_job;
+    }
 };
+
+// The file a flock names (Linux locks the inode): the node, the shared file,
+// the pipe; any other description stands for itself.
+inline u64 lock_file_key(u16 id, const OpenFileDescription& description)
+{
+    if (description.node)
+    {
+        return 0x1000000000000000ULL ^ static_cast<u64>(reinterpret_cast<uptr>(description.node));
+    }
+    if (description.native_shared_file)
+    {
+        return 0x2000000000000000ULL | (description.native_shared_file.generation << 16)
+               | description.native_shared_file.slot;
+    }
+    // A UNIX socket can acquire transport pipes after a lock was taken.
+    if (!description.unix_endpoint && description.unix_write_pipe == invalid_description
+        && description.pipe != sched::invalid_description)
+    {
+        return 0x3000000000000000ULL | description.pipe;
+    }
+    return 0x4000000000000000ULL | id;
+}
 
 // Diagnostic counters saturate; they never grant or discharge a provider hold.
 struct ResourceDrainReport
@@ -142,39 +245,227 @@ struct ResourceDrainReport
     bool first_failed_cwd{}, active{};
 };
 
+class FilesLock;
+
+#if defined(OK_HOSTED_LOCK_MODEL)
+struct LookupCounts
+{
+    usize slots{}, leaves{}, descriptions{};
+};
+
+inline thread_local LookupCounts lookup_counts;
+#endif
+
 class FileDescriptorTable final
 {
+    // Stdio and early boot operations precede native frame activation.
+    static constexpr usize local = 8;
+    static constexpr usize width = 128;
+    static constexpr usize words = (max_process_fds + 31) / 32;
+    static_assert(words <= 32);
+    using Map = std::array<u32, words>;
+    using Leaf = std::array<FileDescriptor, width>;
+
+    struct Page
+    {
+        std::atomic<Leaf*> entries{};
+        FilePages* pool{};
+    };
+
+    std::array<FileDescriptor, local> small_{};
+    std::array<Page, (max_process_fds - local + width - 1) / width> pages_{};
+    Map used_{}, reserved_{}, exec_{};
+    u32 occupied_words_{}, exec_words_{}, full_words_{};
+    usize count_{};
+
+    static void set(u32& word, u32 bit, bool on)
+    {
+        if (on)
+        {
+            word |= bit;
+        }
+        else
+        {
+            word &= ~bit;
+        }
+    }
+
+    template <class Bits>
+    static i32 next(i32 start, i32 limit, u32 summary, Bits bits)
+    {
+        if (start < 0 || start >= limit || start >= static_cast<i32>(max_process_fds))
+        {
+            return -1;
+        }
+        auto candidates = summary & (~u32{0} << (start / 32));
+        while (candidates)
+        {
+            const auto word = lowest_bit(candidates);
+            if (word >= static_cast<i32>(words))
+            {
+                break;
+            }
+            auto mask = bits(word);
+            if (word == start / 32)
+            {
+                mask &= ~u32{0} << (start % 32);
+            }
+            if (mask)
+            {
+                const i32 fd = word * 32 + lowest_bit(mask);
+                return fd < limit && fd < static_cast<i32>(max_process_fds) ? fd : -1;
+            }
+            candidates &= candidates - 1;
+        }
+        return -1;
+    }
+
 public:
     using FdLike = i32;
-    // Legacy metadata helpers cannot release or copy scheduler-owned descriptions.
+    FileDescriptorTable() = default;
+    FileDescriptorTable(const FileDescriptorTable&) = delete;
+    FileDescriptorTable& operator=(const FileDescriptorTable&) = delete;
+
+    FileDescriptorTable(FileDescriptorTable&& other) noexcept
+    {
+        *this = std::move(other);
+    }
+
+    FileDescriptorTable& operator=(FileDescriptorTable&& other) noexcept;
+
+    ~FileDescriptorTable()
+    {
+        clear();
+    }
+
+    // Only after all users of the table have quiesced.
+    void clear();
+    Status ensure(i32 fd, FilePages* pool, FilesLock* lock = nullptr);
     Status open_slot(FdLike fd);
     Status close_slot(FdLike fd);
     Status clone_from(const FileDescriptorTable& source);
     [[nodiscard]] bool contains(FdLike fd) const;
-    [[nodiscard]] usize open_count() const;
 
-    [[nodiscard]] FileDescriptor* entry(FdLike fd)
+    [[nodiscard]] usize open_count() const
     {
-        return fd >= 0 && static_cast<usize>(fd) < entries_.size() ? &entries_[static_cast<usize>(fd)] : nullptr;
+        return count_;
     }
 
-    [[nodiscard]] const FileDescriptor* entry(FdLike fd) const
+    Status set_close_on_exec(FdLike fd, bool enabled)
     {
-        return fd >= 0 && static_cast<usize>(fd) < entries_.size() ? &entries_[static_cast<usize>(fd)] : nullptr;
+        const auto* slot = entry(fd);
+        if (!slot || !slot->used)
+        {
+            return Status::bad_descriptor("bad file descriptor");
+        }
+        auto changed = *slot;
+        changed.close_on_exec = enabled;
+        assign(fd, changed);
+        return {};
     }
 
-    [[nodiscard]] auto& entries()
+    [[nodiscard]] const FileDescriptor* entry(i32 fd) const
     {
-        return entries_;
-    }
-
-    [[nodiscard]] const auto& entries() const
-    {
-        return entries_;
+        return const_cast<FileDescriptorTable&>(*this).mutable_entry(fd);
     }
 
 private:
-    std::array<FileDescriptor, max_process_fds> entries_{};
+    friend class SchedulerState;
+
+    [[nodiscard]] FileDescriptor* mutable_entry(i32 fd)
+    {
+#if defined(OK_HOSTED_LOCK_MODEL)
+        ++lookup_counts.slots;
+#endif
+        const auto n = static_cast<usize>(fd);
+        if (n < local)
+        {
+            return &small_[n];
+        }
+        if (n >= max_process_fds)
+        {
+            return nullptr;
+        }
+#if defined(OK_HOSTED_LOCK_MODEL)
+        ++lookup_counts.leaves;
+#endif
+        auto* page = pages_[(n - local) / width].entries.load(std::memory_order_acquire);
+        return page ? &(*page)[(n - local) % width] : nullptr;
+    }
+
+    // Under files, or for a private snapshot. The slot and all maps change together.
+    void assign(i32 fd, FileDescriptor value)
+    {
+        const auto word = fd / 32;
+        const auto bit = 1u << (fd % 32);
+        count_ -= !!(used_[word] & bit);
+        count_ += value.used;
+        *mutable_entry(fd) = value;
+        set(used_[word], bit, value.used);
+        set(reserved_[word], bit, value.reservation != 0);
+        // Process-local watches close even after dup or F_SETFD clears the flag.
+        set(exec_[word], bit, value.used && (value.close_on_exec || (value.open && value.open->process_local())));
+        set(occupied_words_, 1u << word, used_[word] != 0);
+        set(exec_words_, 1u << word, exec_[word] != 0);
+        set(full_words_, 1u << word, (used_[word] | reserved_[word]) == ~u32{0});
+    }
+
+public:
+    [[nodiscard]] i32 lowest_free(i32 start, i32 limit) const
+    {
+        return next(start, limit, ~full_words_, [&](usize word) { return ~(used_[word] | reserved_[word]); });
+    }
+
+    [[nodiscard]] i32 next_open(i32 start, bool exec = false) const
+    {
+        return next(
+            start,
+            max_process_fds,
+            exec ? exec_words_ : occupied_words_,
+            [&](usize word) { return exec ? exec_[word] : used_[word]; }
+        );
+    }
+
+    [[nodiscard]] i32 missing_leaf(const FileDescriptorTable& source) const
+    {
+        for (usize start = local; start < max_process_fds; start += width)
+        {
+            if (!entry(start))
+            {
+                for (auto fd = source.next_open(start); fd >= 0 && static_cast<usize>(fd) < start + width;
+                     fd = source.next_open(fd + 1))
+                {
+                    const auto* open = source.entry(fd)->open;
+                    if (!open || !open->process_local())
+                    {
+                        return fd;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    [[nodiscard]] bool has_reservations() const
+    {
+        for (auto word : reserved_)
+        {
+            if (word)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <class Visitor>
+    void visit(Visitor&& visit) const
+    {
+        for (i32 fd = next_open(0); fd >= 0; fd = next_open(fd + 1))
+        {
+            visit(fd, *entry(fd));
+        }
+    }
 };
 
 class MemoryMap final
@@ -357,7 +648,7 @@ public:
     public:
         explicit Hold(AddressSpaceGate& gate) noexcept
             : gate_(gate)
-            , entered_(!gate.owned_by_current_cpu() && gate.enter().ok())
+            , entered_(gate.gate_.enter_scope())
         {
         }
 
@@ -433,6 +724,10 @@ struct ProcessResources
     usize unix_receive_operations{};        // Prepared UNIX receives/accepts prevent resource retirement.
     usize prepared_descriptor_operations{}; // PID-resolved TCP admission shares descriptor tokens with UNIX receive.
     UserPersonality personality{UserPersonality::native};
+    // The native SHM gate serializes membership and shrink rollback.
+    ProcessResources* shm_next{};
+    ProcessResources** shm_previous{};
+    void* shm_rollback{};
     arch::execution::AddressSpace native_space{};
     user::native::MappingPages native_pages{};
     FileDescriptorTable files{};
@@ -451,7 +746,15 @@ struct ProcessResources
     u32 file_mode_mask{0022};
     ResourceLimits limits{};
     AddressSpaceGate mm{};
-    FilesLock files_lock{};
+    mutable FilesLock files_lock{};
+
+    // The operation already pins the description. Check the installation as one unit.
+    [[nodiscard]] bool installed(i32 fd, u16 description, u64 token) const
+    {
+        const FilesLock::Lock::Guard guard(files_lock.lock());
+        const auto* slot = files.entry(fd);
+        return slot && slot->used && slot->description == description && slot->installation == token;
+    }
 };
 
 // The effective change of one of the process's own limits under the lock its
@@ -515,7 +818,10 @@ inline constexpr usize system_open_descriptions = 64;
 inline constexpr usize system_unix_endpoints = 32;
 inline constexpr usize system_process_pipes = 32;
 static_assert(system_unix_endpoints == system_process_pipes && system_open_descriptions >= system_unix_endpoints);
+// PIPE_BUF also bounds the per-call staging area and UNIX rings.
 inline constexpr usize pipe_capacity = 4096;
+inline constexpr usize max_pipe_capacity = 16 * pipe_capacity;
+inline constexpr usize pipe_extra_budget = 32 * (max_pipe_capacity - pipe_capacity);
 inline constexpr usize max_unix_rights = 8;
 inline constexpr usize max_unix_records = 8;
 
@@ -536,11 +842,82 @@ struct PipeBuffer
     bool used{false};
     u16 readers{0};
     u16 writers{0};
+    u16 closing{}; // Keep the channel reserved until all endpoint wakes finish.
+    bool shut{};
+
+    struct Writer
+    {
+        UnixPeerCredentials identity{};
+        usize end{};
+    };
+
+    std::array<Writer, 16> writers_by_range{};
+    usize ranges{};
+
+    [[nodiscard]] usize available() const
+    {
+        return ranges == writers_by_range.size() ? 0 : capacity - size;
+    }
+
+    bool mark_writer(UnixPeerCredentials identity, usize count)
+    {
+        if (!count || !identity.pid)
+        {
+            return true;
+        }
+        if (!ranges || writers_by_range[ranges - 1].identity != identity)
+        {
+            if (ranges == writers_by_range.size())
+            {
+                return false;
+            }
+            ++ranges;
+        }
+        writers_by_range[ranges - 1] = {identity, size + count};
+        return true;
+    }
+
+    void consume_writers(usize bytes)
+    {
+        usize kept{};
+        for (usize i = 0; i < ranges; ++i)
+        {
+            const auto& writer = writers_by_range[i];
+            if (writer.end > bytes)
+            {
+                writers_by_range[kept++] = {writer.identity, writer.end - bytes};
+            }
+        }
+        ranges = kept;
+    }
+
     u16 rights_count{0}; // Used rights records.
     u64 revision{1};
     usize head{0};
     usize size{0};
+    usize capacity{pipe_capacity};
+    u64 inode{};
+    u32 uid{}, gid{};
+    bool paged{};
+    std::array<uptr, max_pipe_capacity / pipe_capacity - 1> pages{};
     std::array<std::byte, pipe_capacity> data{};
+
+    // The address modulus stays fixed across F_SETPIPE_SZ.
+    [[nodiscard]] usize position(usize offset) const
+    {
+        return (head + offset) % (paged ? max_pipe_capacity : pipe_capacity);
+    }
+
+    std::byte& byte(usize offset)
+    {
+        const auto index = position(offset);
+        if (index < pipe_capacity)
+        {
+            return data[index];
+        }
+        return reinterpret_cast<std::byte*>(pages[index / pipe_capacity - 1])[index % pipe_capacity];
+    }
+
     std::array<UnixRightsRecord, max_unix_records> rights{};
 };
 enum class ThreadWaitReason : u8
@@ -569,7 +946,8 @@ enum class ThreadWaitReason : u8
     // A blocking read on a display or input descriptor, linked on the
     // channel keyed by its node (docs/modules/display-input.md); it
     // re-dispatches when the wait completes.
-    device_read = 17
+    device_read = 17,
+    job_empty = 18
 };
 
 struct ThreadLocalState

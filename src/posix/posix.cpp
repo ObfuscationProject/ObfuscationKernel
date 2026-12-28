@@ -1,5 +1,6 @@
 #include "ok/posix/posix.hpp"
 
+#include "../fs/path_metrics.hpp"
 #include "ok/smp/kernel_work.hpp"
 #include "ok/syscall/syscall.hpp"
 
@@ -199,6 +200,7 @@ sched::ThreadLocalState& PosixService::thread_local_state()
 
 user::Credentials PosixService::user_credentials() const
 {
+    OK_PATH_COUNT(credentials);
     if (const auto bound = caller(); bound.process)
     {
         return bound.process->credentials();
@@ -319,7 +321,7 @@ const PosixService::FileDescriptor* PosixService::descriptor(Fd fd) const
         return binding->pin_ ? binding->pin_->get() : nullptr;
     }
     const auto* slot = resources().files.entry(fd);
-    return scheduler_ && slot && slot->used ? scheduler_->open_description(slot->description) : nullptr;
+    return scheduler_ && slot && slot->used ? slot->open : nullptr;
 }
 
 sched::PinnedDescription PosixService::pin(Fd fd) const
@@ -335,7 +337,7 @@ sched::PinnedDescription PosixService::pin(Fd fd) const
     }
     // Only the caller's own thread closes a single-threaded process's slots.
     const auto bound = caller();
-    const bool shared = !bound.process || bound.process->live_count() > 1;
+    const bool shared = !bound.process || !scheduler_->single_threaded(*bound.process);
     return scheduler_->pin_descriptor(const_cast<sched::ProcessResources&>(resources()), fd, shared);
 }
 
@@ -345,12 +347,12 @@ Result<Fd> PosixService::allocate_fd(Fd minimum)
     {
         return Status::invalid_argument("negative minimum descriptor");
     }
-    for (usize i = static_cast<usize>(minimum); i < static_cast<usize>(resources().limits.descriptors()); ++i)
+    auto& owned = resources();
+    const sched::FilesLock::Lock::Guard files(owned.files_lock.lock());
+    const auto fd = owned.files.lowest_free(minimum, owned.limits.descriptors());
+    if (fd >= 0)
     {
-        if (!resources().files.contains(static_cast<Fd>(i)))
-        {
-            return static_cast<Fd>(i);
-        }
+        return fd;
     }
     return Status::process_file_limit("file descriptor table full");
 }

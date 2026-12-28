@@ -10,7 +10,6 @@
 #include <array>
 
 extern "C" void ok_aarch64_secondary_entry();
-extern "C" [[noreturn]] void ok_aarch64_secondary_start(ok::smp::CpuId cpu);
 
 // QEMU virt secondaries start through PSCI CPU_ON on the conduit the device
 // tree's /psci node names; IPIs are GICv2 SGIs and each CPU's local timer is
@@ -190,7 +189,7 @@ Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
         return status;
     }
     start.stack_top = stack_top;
-    start.entry = reinterpret_cast<uptr>(&ok_aarch64_secondary_start);
+    start.entry = reinterpret_cast<uptr>(&ok_smp_secondary_main);
     start.cpu = cpu;
     // The new CPU reads its start block with the MMU and caches off.
     clean_to_coherency(&start, sizeof(start));
@@ -206,6 +205,14 @@ Status start(ok::smp::CpuId cpu, u64 hardware_id, uptr, uptr stack_top)
         return Status::io_error("PSCI CPU_ON refused the CPU");
     }
     return Status::success();
+}
+
+void setup_local(ok::smp::CpuId cpu) noexcept
+{
+    GicV2::reset_cpu_lines();
+    GicV2::set_cpu_interface(cpu, own_interface());
+    asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
+    ok::arch::aarch64::prepare_local_tlb_tags();
 }
 
 void send_ipi(ok::smp::CpuId cpu, u64) noexcept
@@ -230,6 +237,8 @@ void wait_local() noexcept
     asm volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
     asm volatile("msr cntp_tval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(frequency / 100), "r"(u64{1}) : "memory");
     asm volatile("dsb sy; wfi" : : : "memory");
+    ok::smp::local_interrupt_wake();
+    ok::smp::rcu_resume();
     const u32 acknowledge = GicV2::claim();
     const u32 id = acknowledge & 0x3ff;
     if (id == GicV2::spurious_id)
@@ -279,8 +288,7 @@ void park_self(ok::smp::CpuId) noexcept
     }
 }
 
-// PSCI cannot stop another CPU: an abandoned one idles outside the online
-// mask, and AFFINITY_INFO keeps it from being restarted.
+// PSCI cannot stop another CPU: a late target must park itself.
 void abandon(ok::smp::CpuId, u64) noexcept
 {
 }
@@ -300,15 +308,3 @@ bool parked(ok::smp::CpuId, u64 hardware_id) noexcept
 }
 
 } // namespace ok::arch::smp
-
-// The first C++ a secondary CPU runs, on its own stack with its MMU, caches,
-// vectors and per-CPU block in place.
-extern "C" [[noreturn]] void ok_aarch64_secondary_start(ok::smp::CpuId cpu)
-{
-    using namespace ok::arch::smp;
-    GicV2::reset_cpu_lines();
-    GicV2::set_cpu_interface(cpu, own_interface());
-    asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
-    ok::arch::aarch64::prepare_local_tlb_tags();
-    ok_smp_secondary_main(cpu);
-}

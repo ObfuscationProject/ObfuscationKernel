@@ -18,7 +18,7 @@ struct PageCacheAccounting
 // kind `page_cache` from the kernel allocator, charged to the cache's page
 // account; the sorted page index lives in kernel objects charged to the same
 // owner in bytes. Per-page state is the frame's PageDescriptor: `flags` holds
-// uptodate/dirty, `pins` counts mappings and in-flight I/O.
+// uptodate/dirty/submitted, `pins` counts mappings and in-flight I/O.
 //
 // This is the skeleton later shared file mappings and storage write-back build
 // on: it never reads or writes the backing store itself. A page is created
@@ -48,6 +48,9 @@ public:
     );
     Status mark_uptodate(u64 index);
     Status mark_dirty(u64 index);
+    // A successful submission keeps the page dirty until the checkpoint.
+    Status mark_submitted(u64 index);
+    [[nodiscard]] bool submitted(u64 index) const;
     Status mark_clean(u64 index);
     [[nodiscard]] Result<u64> next_dirty(u64 from) const;
     Status pin(u64 index);
@@ -69,7 +72,7 @@ private:
         memory::PhysicalFrame frame{};
     };
 
-    static constexpr u8 uptodate_flag = 1, dirty_flag = 2;
+    static constexpr u8 uptodate_flag = 1, dirty_flag = 2, submitted_flag = 4;
 
     [[nodiscard]] usize position(u64 index) const;
     [[nodiscard]] memory::PageDescriptor* state(u64 index) const;
@@ -92,13 +95,16 @@ void set_storage_page_memory(memory::MemoryManager* memory);
 
 // Periodic work of the storage provider (the durable ext4 root commits an
 // idle batch by age and writes dirty pages home). One hook; the kernel main
-// loop calls run_storage_housekeeping() with the monotonic time and the hook
-// runs at most once per interval. A failing hook is reported once (returned)
+// loop starts one age check per interval. Pending checkpoints poll on each
+// pass. Joining someone else's checkpoint retries the hook on completion.
+// A failing hook is reported once (returned)
 // and dropped: the provider has quarantined itself and its next caller sees
 // the error too. Registration and calls are serialized by the main loop.
 using StorageHousekeeping = Status (*)(void* context, u64 now_ns);
 inline constexpr u64 storage_housekeeping_interval_ns = 1'000'000'000u;
 void set_storage_housekeeping(StorageHousekeeping hook, void* context);
 [[nodiscard]] Status run_storage_housekeeping(u64 now_ns);
+// Committed shutdown only. Stop age checks and finish the current checkpoint.
+[[nodiscard]] Status stop_storage_housekeeping();
 
 } // namespace ok::fs

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "font.hpp"
+#include "fw_cfg_write.hpp"
 #include "ok/core/types.hpp"
 #include "ok/driver/driver.hpp"
 
@@ -20,12 +21,16 @@ public:
     // A display driver module scanned the firmware framebuffer out from its own
     // memory while a seat lease was held; point the firmware back at this
     // console (docs/modules/display-input.md, ok_platform_display_reclaim).
-    static void reclaim()
+    static Status reclaim()
     {
-        if (ready_)
-        {
-            static_cast<void>(dma_write(ramfb_selector_, &ramfb_config_, ramfb_config_size));
-        }
+        return ready_ ? scanout_.restore(submit) : Status{};
+    }
+
+    // What reclaim() or the console's start left unfinished: a look at the
+    // transfer, or a bounded wait that also repeats a refused reclaim.
+    static Status settle(bool finish)
+    {
+        return finish ? scanout_.settle(submit) : scanout_.inspect();
     }
 
     static void clear()
@@ -247,13 +252,6 @@ public:
     }
 
 private:
-    struct DmaAccess
-    {
-        volatile u32 control;
-        volatile u32 length;
-        volatile u64 address;
-    };
-
     struct RamFbConfig
     {
         u64 address;
@@ -283,9 +281,6 @@ private:
     static constexpr usize pointer_pixels = static_cast<usize>(pointer_width) * pointer_height;
     static constexpr u16 fw_cfg_signature = 0x0000;
     static constexpr u16 fw_cfg_file_dir = 0x0019;
-    static constexpr u32 fw_cfg_dma_error = 1u << 0;
-    static constexpr u32 fw_cfg_dma_select = 1u << 3;
-    static constexpr u32 fw_cfg_dma_write = 1u << 4;
     static constexpr u32 ramfb_config_size = 28;
 
     static constexpr u16 bswap16(u16 value)
@@ -333,11 +328,6 @@ private:
         return *reinterpret_cast<volatile u16*>(address);
     }
 
-    static volatile u64& mmio64(uptr address)
-    {
-        return *reinterpret_cast<volatile u64*>(address);
-    }
-
     static void initialize()
     {
         if (initialized_)
@@ -354,7 +344,6 @@ private:
         {
             return;
         }
-        ramfb_selector_ = ramfb_selector;
         ramfb_config_ = RamFbConfig{
             .address = bswap64(reinterpret_cast<uptr>(pixels_)),
             .fourcc = bswap32(fourcc('X', 'R', '2', '4')),
@@ -363,8 +352,13 @@ private:
             .height = bswap32(framebuffer_height),
             .stride = bswap32(framebuffer_stride),
         };
-        ready_ = dma_write(ramfb_selector, &ramfb_config_, ramfb_config_size);
-        if (ready_)
+        scanout_.describe(ramfb_selector, reinterpret_cast<uptr>(&ramfb_config_), ramfb_config_size);
+        ready_ = scanout_.restore(submit).ok();
+        if (!ready_)
+        {
+            scanout_.forget();
+        }
+        else
         {
             draw_mouse_status();
             draw_pointer(false);
@@ -448,29 +442,6 @@ private:
             {
                 selector = file_selector;
                 return true;
-            }
-        }
-        return false;
-    }
-
-    static bool dma_write(u16 selector, const void* data, u32 length)
-    {
-        dma_access_.control = bswap32((static_cast<u32>(selector) << 16) | fw_cfg_dma_select | fw_cfg_dma_write);
-        dma_access_.length = bswap32(length);
-        dma_access_.address = bswap64(reinterpret_cast<uptr>(data));
-        asm volatile("" ::: "memory");
-        write_dma_address(reinterpret_cast<uptr>(&dma_access_));
-        for (usize attempt = 0; attempt < 1000000; ++attempt)
-        {
-            asm volatile("" ::: "memory");
-            const u32 control = bswap32(dma_access_.control);
-            if (control == 0)
-            {
-                return true;
-            }
-            if ((control & fw_cfg_dma_error) != 0)
-            {
-                return false;
             }
         }
         return false;
@@ -616,8 +587,9 @@ private:
         }
     }
 
-    static void write_dma_address(uptr address)
+    static void submit(const FwCfgWrite::Access* access)
     {
+        const auto address = reinterpret_cast<uptr>(access);
         if constexpr (IoPort)
         {
             const auto wide_address = static_cast<u64>(address);
@@ -629,7 +601,7 @@ private:
         }
         else
         {
-            mmio64(FwCfgBase + 16) = bswap64(address);
+            fw_cfg_notify_mmio(FwCfgBase + 16, address);
         }
     }
 
@@ -690,7 +662,6 @@ private:
 
     static inline bool initialized_{false};
     static inline bool ready_{false};
-    static inline u16 ramfb_selector_{0};
     static inline u32 cursor_column_{0};
     static inline u32 cursor_row_{0};
     static inline u32 pointer_x_{framebuffer_width / 2};
@@ -702,7 +673,7 @@ private:
     static inline i32 gui_delta_y_remainder_{0};
     static inline u32 pointer_saved_[pointer_pixels]{};
     alignas(4096) static inline u32 pixels_[framebuffer_pixels]{};
-    alignas(16) static inline volatile DmaAccess dma_access_{};
+    static inline FwCfgWrite scanout_{};
     alignas(16) static inline RamFbConfig ramfb_config_{};
 };
 

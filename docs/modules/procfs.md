@@ -28,6 +28,14 @@ Fields the kernel has no value for are zero (page faults, priorities, the
 controlling terminal). `VmSize` and `VmRSS` are equal, since native mappings
 are eager; a page shared after a fork counts in both processes.
 
+`/proc/stat` reports `btime` in whole Unix seconds. The kernel samples
+realtime and uptime together and subtracts uptime before rounding down.
+`btime` stays constant between clock settings and can change once per setting.
+It is zero if boot predates the Unix epoch or realtime is unavailable.
+`/proc/uptime` still reports monotonic time without a realtime clock.
+Field 22 of `PID/stat` records uptime at process creation in 1/100 s ticks
+and is independent of wall-clock settings.
+
 ## Who may read what
 
 Every file is 0444 and belongs to the process's effective user, so every user
@@ -46,38 +54,93 @@ another process's memory.
 
 ## Nodes and ended processes
 
-PIDs are not reused, so a node is bound to a PID. The provider keeps 80
-process nodes (the process table holds 64); one whose process ended is given
-away only when no descriptor holds it. A held descriptor then reads ESRCH,
-and its `fstat` is ENOENT; it never shows another process. Reads run under
-the kernel lock (`concurrent_io()` is false), so each call's text is one
-moment's; two reads of one file are two moments. Path walks, `stat` and
-directory listings run without the kernel lock: the process records are read
-under the task table, and which PID a node names under the provider's gate
-(rank `fs_provider`).
+The scheduler admits up to 1,024 processes. Directory cookies page through
+their PIDs independently of the 80 cached process nodes. A lookup can
+reuse an unreferenced node. A descriptor keeps its original PID even
+after that process ends. A held descriptor then reads ESRCH,
+and its `fstat` is ENOENT; it never shows another process. Scalar and
+vectored reads pin the description and check the node even when a sibling
+is retiring. They run under the kernel lock (`concurrent_io()` is false).
+Path walks, `stat` and directory listings run without it. The provider's
+gate (rank `fs_provider`) protects the PID a node names.
 
-A directory read continues by position. A process that ends between two
-`getdents64` calls of one listing can hide another from that listing.
+A process description pins the slot before taking `mm` for the page count,
+command name and argument bytes. Exec publishes the command under the same
+gate as the new image. The reader rechecks visibility under the task
+table, which protects lineage.
+The process's task lock protects the thread count, scheduling state and
+CPU accounting. The system counts sample process creation under the
+task table and take each process's task lock in turn for the running count.
+Separate reads may see different values.
+
+Native and Linux `getdents64` list the fixed names first, then PIDs in
+ascending order. Each provider page holds up to 32 entries. After a PID,
+the next page or call resumes strictly above the last PID returned, even
+if it has since been reaped. Removing an earlier entry cannot hide a live
+process. Treat the directory offset as an opaque continuation cookie.
+
+## Native shutdown enumeration
+
+With procfs mounted, PID 1 can enumerate shutdown targets without forking or
+scanning up to the highest PID ever issued.
+
+1. Open `/proc` with `OK_SYS_OPEN` and `OK_O_RDONLY | OK_O_DIRECTORY`.
+   Call `OK_SYS_GETDENTS64` (217) with the fd, a 4096-byte buffer and its
+   size until it returns zero. Each positive result is a byte count. Advance
+   by the native-endian uint16 length at offset 16 of each record. The
+   NUL-terminated name starts at offset 19. Check both fit in the returned
+   bytes. Parse only all-decimal names as positive PIDs and skip PID 1.
+2. Open and read `/proc/PID/status`. Use the first letter after `State:`
+   and whitespace. R, S and T are live targets, including stopped processes.
+   Skip I (kernel) and Z (already exited). `PPid:` identifies direct and
+   adopted children if needed. Close each file and the directory after use.
+3. A sweep is not a snapshot. A listed PID can disappear before the status
+   read or signal, and a fork after the last scan can escape the sweep.
+   Drain wait4 separately and repeat from a fresh directory open as needed.
+   Check the absolute shutdown deadline during each sweep. An enumeration
+   error does not establish an empty system.
 
 ## CPU time
 
-The scheduler charges time, not ticks: a thread's stretch on a CPU starts
-when the CPU slot is occupied and is added to its process and to the CPU when
-it leaves (`SchedulerState::occupy_locked`, `vacate_cpu_slot`), read from the
-clock the runtime sets once monotonic time works
-(`set_accounting_clock`). Other CPUs read a CPU's times under a seqcount of
-32-bit words (`CpuTimes`), since half of the profiles lack 64-bit atomics. A read adds the running stretch. It costs one clock
-read per side of a switch; a dispatch that stays on its CPU costs none.
+The scheduler charges an occupied slot to its process from
+`SchedulerState::occupy_locked` to `vacate_cpu_slot`. The runtime installs
+the monotonic clock with `set_accounting_clock`. The occupant, slot times
+and dispatch count share a sequence over 32-bit words (`CpuTimes`).
+Both endpoints take their timestamps inside the write sequence. A reader
+samples the running stretch inside that sequence and retries on change.
+A slice without a start timestamp contributes no time.
 
-- All of it is reported as user time (`utime`, the first `cpu` column); the
-  kernel does not separate its own share. The tick is 1/100 s.
-- Idle time is uptime minus busy time, so time a CPU was offline counts idle.
-- An ended process's time stays in its CPU's total. `cutime` and `cstime`
-  are 0.
+- `ctxt` includes dispatches on every configured CPU, even while offline.
+- `PID/stat` still reports the combined slot time in `utime`. The process
+  counters exclude the intervals between slots. `cutime` and `cstime` are zero.
+- `/proc/stat` uses separate CPU counters in 1/100 s ticks. User time spans
+  the entry attempt through trap return or refusal. Only a trapped
+  interval also contributes user time to the process and thread in
+  [Linux CPU accounting](process-resources.md#cpu-accounting).
+  Idle spans only the CPU 0 scheduler halt or
+  the secondary loop's local wait, including an ongoing wait. The interrupt
+  entry or the first code after a masked wait closes idle before timer,
+  device or IPI service, including mapping synchronization. The wait
+  return covers spurious wakes. The scheduler idle flag merely advertises
+  availability. Polling, device waits inside syscalls, bottom halves,
+  module work and all remaining online time count
+  as system. The scheduler's fair clock still measures slot time alone.
+- CPU 0 starts at boot. Secondaries accumulate online intervals across
+  restarts. Each CPU has one mode (offline, system, user or idle), one
+  timestamp and three totals. The owner opens a single sequence before
+  sampling time and charges the old mode. A reader samples its own clock
+  inside that sequence and retries on change, including across carries
+  between 32-bit words. No CPU total depends on the earlier uptime sample.
+  The aggregate adds the online CPUs before rounding and `/proc/uptime`
+  sums the same idle intervals. Ending a process preserves CPU history.
 
 ## Tests
 
 - `scripts/test_procfs.py --output DIR [--sanitize]`: the hosted model.
+- `scripts/test_linux_clock_set.py` checks the kernel procfs source with a
+  fractional boot anchor, epoch zero, a clock setting and unavailable realtime.
+- `scripts/test_native_job_control.py` exercises the kernel source with
+  hosted mappings and task lock contention.
 - `xmake test`: `verify_procfs` in `tests/kernel/roadmap/unix_vfs_tests.cpp`
   reads the running kernel through the provider on each profile.
 - ObfuscationOS `scripts/test_desktop_clipboard.py`: the task manager on

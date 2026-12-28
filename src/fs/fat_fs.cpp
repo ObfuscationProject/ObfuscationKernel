@@ -559,6 +559,10 @@ Result<u32> FatFileSystem::lookup(const FatNode& directory, std::string_view nam
     {
         return Status::not_directory();
     }
+    if (name.size() >= max_path_segment)
+    {
+        return Status::name_too_long("FAT name exceeds 31 bytes");
+    }
     const u32 parent = static_cast<u32>(&directory - nodes_.data());
     if (name == ".")
     {
@@ -1214,6 +1218,30 @@ Status FatFileSystem::persist_fat_hints()
     return {};
 }
 
+Status FatFileSystem::reclaim_orphan(FatNode& node)
+{
+    if (node.references_)
+    {
+        return Status::busy("FAT retained unlinked data prevents clean publication");
+    }
+    if (auto status = start_write(); !status)
+    {
+        return status;
+    }
+    const auto before = write_sequence_;
+    auto status = free_chain(node.first_, node.contiguous_, node.size_);
+    if (status)
+    {
+        node.first_ = 0;
+    }
+    else if (write_sequence_ != before)
+    {
+        // A partially freed chain cannot be walked again.
+        failed_ = true;
+    }
+    return status;
+}
+
 Status FatFileSystem::sync()
 {
     Guard guard(*this);
@@ -1229,11 +1257,25 @@ Status FatFileSystem::sync()
     {
         return device_->flush();
     }
+    // Refuse before the first write: an open deleted file keeps the volume dirty anyway.
     for (usize i = 1; i < used_; ++i)
     {
-        if (!nodes_[i].live_ && nodes_[i].references_ && nodes_[i].first_)
+        const auto& node = nodes_[i];
+        if (!node.live_ && node.first_ && node.references_)
         {
             return Status::busy("FAT retained unlinked data prevents clean publication");
+        }
+    }
+    for (usize i = 1; i < used_; ++i)
+    {
+        // An allocated orphan keeps its slot until reclamation succeeds.
+        auto& node = nodes_[i];
+        if (!node.live_ && node.first_)
+        {
+            if (auto status = reclaim_orphan(node); !status)
+            {
+                return status;
+            }
         }
     }
     if (auto st = persist_fat_hints(); !st)
@@ -1698,6 +1740,10 @@ Result<Node*> FatFileSystem::create(FatNode& parent, std::string_view name, cons
     {
         return Status::unsupported("FAT supports root-owned fixed 0644/0755 attributes");
     }
+    if (name.size() >= max_path_segment)
+    {
+        return Status::name_too_long("FAT name exceeds 31 bytes");
+    }
     if (!name_valid(name))
     {
         return Status::invalid_argument("invalid or out-of-profile FAT name");
@@ -1926,7 +1972,7 @@ Result<Node*> FatFileSystem::create(FatNode& parent, std::string_view name, cons
     return static_cast<Node*>(&node);
 }
 
-Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_directory)
+Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_directory, RemovalCheck* check)
 {
     if (name == "." || name == "..")
     {
@@ -1938,6 +1984,10 @@ Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_dir
         return found.status();
     }
     auto& node = nodes_[found.value()];
+    if (check && &check->victim != &node)
+    {
+        return check->conflict();
+    }
     if (node.directory_ != is_directory)
     {
         return Status::invalid_argument("FAT unlink type mismatch");
@@ -1952,7 +2002,7 @@ Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_dir
         {
             if (nodes_[i].live_ && nodes_[i].parent_ == found.value())
             {
-                return Status::busy("FAT directory not empty");
+                return Status::not_empty("FAT directory not empty");
             }
         }
     }
@@ -1989,6 +2039,12 @@ Status FatFileSystem::remove(FatNode& parent, std::string_view name, bool is_dir
 
 Metadata FatNode::metadata() const
 {
+    auto result = query_metadata();
+    return result ? result.value() : Metadata{};
+}
+
+Metadata FatNode::metadata_active() const
+{
     Metadata m;
     m.type = directory_ ? NodeType::directory : NodeType::regular;
     m.mode = mode_for(m.type, readonly_ ? (directory_ ? 0555u : 0444u) : (directory_ ? 0755u : 0644u));
@@ -2010,7 +2066,7 @@ Result<Metadata> FatNode::query_metadata() const
     {
         return guard.status;
     }
-    return live_ || references_ ? Result<Metadata>{metadata()} : Result<Metadata>{Status::not_found()};
+    return live_ || references_ ? Result<Metadata>{metadata_active()} : Result<Metadata>{Status::not_found()};
 }
 
 Result<FileBuffer> FatNode::read(usize offset, usize count) const
@@ -2109,21 +2165,7 @@ Status FatNode::release()
     --references_;
     if (!references_ && !live_ && first_)
     {
-        const auto before = fs_->write_sequence_;
-        auto status = fs_->start_write();
-        if (status)
-        {
-            status = fs_->free_chain(first_, contiguous_, size_);
-        }
-        if (status)
-        {
-            first_ = 0;
-        }
-        else if (fs_->write_sequence_ != before)
-        {
-            fs_->failed_ = true;
-        }
-        return status;
+        return fs_->reclaim_orphan(*this);
     }
     return {};
 }
@@ -2205,6 +2247,15 @@ Result<Node*> FatNode::create_child(std::string_view name, const InitialNodeAttr
     {
         return Status::not_found();
     }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("FAT operation already active");
+    }
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
+    }
     FatFileSystem::Guard guard(*fs_);
     if (!guard.status)
     {
@@ -2228,6 +2279,15 @@ Result<Node*> FatNode::create_child_retained(std::string_view name, const Initia
     if (!fs_)
     {
         return Status::not_found();
+    }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("FAT operation already active");
+    }
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
     }
     FatFileSystem::Guard guard(*fs_);
     if (!guard.status)
@@ -2255,9 +2315,23 @@ Status FatNode::create(std::string_view name, NodeType type)
 
 Status FatNode::remove(std::string_view name, bool directory)
 {
+    return remove_checked(name, directory, {});
+}
+
+Status FatNode::remove_checked(std::string_view name, bool directory, const ResolveContext&, RemovalCheck* check)
+{
     if (!fs_)
     {
         return Status::not_found();
+    }
+    if (fs_->gate_.owned_by_current_cpu())
+    {
+        return Status::busy("FAT operation already active");
+    }
+    const NameCommit commit;
+    if (!commit.status)
+    {
+        return commit.status;
     }
     FatFileSystem::Guard guard(*fs_);
     if (!guard.status)
@@ -2265,7 +2339,7 @@ Status FatNode::remove(std::string_view name, bool directory)
         return guard.status;
     }
     const auto before = fs_->write_sequence_;
-    auto result = fs_->remove(*this, name, directory);
+    auto result = fs_->remove(*this, name, directory, check);
     if (!result && fs_->write_sequence_ != before)
     {
         fs_->failed_ = true;
@@ -2323,7 +2397,7 @@ Result<DirectoryListing> FatNode::list_entries(usize start, bool paged) const
         }
         auto& e = out.entries[out.count++];
         static_cast<void>(e.name.assign(child.name_.view()));
-        e.metadata = child.metadata();
+        e.metadata = child.metadata_active();
     }
     return checked;
 }

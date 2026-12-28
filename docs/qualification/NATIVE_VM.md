@@ -17,13 +17,18 @@ virtual interface.
   `MAP_PRIVATE` of a readable regular file eagerly copies the requested pages,
   including nonzero page-aligned offsets and partial-EOF zero fill. It has no
   file-cache coherence. The length is nonzero and rounded up to 4096 bytes
-  with overflow checks.
+  with overflow checks. Shared mappings on cached durable ext4 use
+  [native file frames](../modules/memory.md#ordinary-shared-files) and
+  support Linux msync. The hosted runner is `scripts/test_mapped_files.py`.
   A nonzero address is an optional hint rounded down to a page boundary; an
   occupied or invalid hint falls back to first fit. Ordinary allocation starts
   16 MiB above the architecture's user window base. Every new backing page is
   zeroed before publication.
   `MAP_FIXED` requires an exact page-aligned address in the user window and
-  replaces existing backing atomically after final page-count admission.
+  replaces native backing atomically after final page-count admission.
+  An overlapping module area survives admission and staging failures.
+  Its translations must be removed before the final table update, so a
+  failure of that update can leave the module range unmapped.
 - `brk`: the initial break is derived from admitted ELF segment ends. Growth
   maps zeroed read/write pages; shrink retires complete pages. Growth rejects
   collisions, including `PROT_NONE` mappings. Failed Linux raw `brk` returns
@@ -37,9 +42,10 @@ virtual interface.
   window. Partial unmap splits existing mapped ranges. Already-unmapped pages
   are harmless, including a range spanning both mapped pages and holes.
 
-Unknown flags, ambiguous private/shared selection, invalid anonymous fd/offset
-and write-only requests fail with `EINVAL`. Shared file mappings are explicitly
-unsupported because there is no coherent page cache.
+Unknown flags, ambiguous private/shared selection and invalid anonymous
+fd/offset fail with `EINVAL`. A shared file mapping with write authority
+accepts `PROT_WRITE` as read/write. Ordinary files require a provider
+with mapped-file support. Only cached durable ext4 opts in today.
 
 Executable protection (shared-loader-support): a Linux-personality process
 may map or protect pages `PROT_EXEC` or `PROT_READ | PROT_EXEC`, which musl's
@@ -159,8 +165,8 @@ supported by all current backends.
 This is a bounded native VM slice, not completion of M1 or M5.
 Runtime-sized allocators and copy-on-write fork (the default; see
 [NATIVE_COW_FORK](NATIVE_COW_FORK.md)) arrived with `feat/mm-general`. Demand
-paging, coherent shared file mappings, file-fault `SIGBUS`, cross-process shared-frame futex keys, unbounded
-heap growth and reclaim/OOM policy remain separate work.
+paging, shared files on other providers, private file-fault `SIGBUS`,
+unbounded heap growth and reclaim/OOM policy remain separate work.
 
 ## Verification
 
@@ -171,6 +177,9 @@ python3 scripts/test_native_vm.py
 python3 scripts/test_native_vm.py --sanitize
 python3 scripts/test_native_mapping_pages.py
 python3 scripts/test_native_mapping_pages.py --sanitize
+python3 scripts/test_mapped_files.py
+python3 scripts/test_mapped_files.py --eager
+python3 scripts/test_split_file_io.py
 ```
 
 The table model checks publication order, table accounting on refusal and
@@ -178,7 +187,9 @@ device cache ownership across matching generations. The capture model covers
 entry retries and invalid frames. The VM test compiles the actual transaction
 helpers with a fault-injectable backend. It checks zeroing, protection metadata
 and filtering, partial unmap, holes, validation, allocation pressure, table and
-area capacity and failure rollback.
+area capacity and failure rollback. The mapped-file and split I/O models
+exercise a read-only module area beside shared ext4 pages through fork,
+exit, exec retirement and fixed replacement in both directions.
 It does not prove user privilege or hardware isolation. Sanitizer mode enables
 ASan/UBSan except unrelated virtual-device vptr instrumentation.
 

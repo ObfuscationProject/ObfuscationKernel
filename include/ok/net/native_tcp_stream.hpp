@@ -12,7 +12,7 @@ namespace ok::net
 struct TcpStreamCapacity
 {
     u64 generation_max{~u64{0}};
-    usize owners{16};
+    usize owners{192};
     u64 operation_max{~u64{0}};
 };
 
@@ -37,11 +37,12 @@ enum class TcpSocketState : u8
 struct TcpSocketOptions
 {
     bool reuse_address{}, keep_alive{}, no_delay{};
+    u64 send_timeout_us{}, receive_timeout_us{};
     friend constexpr bool operator==(const TcpSocketOptions&, const TcpSocketOptions&) = default;
 };
 
 // `family` is the socket() domain; an unbound local endpoint is its
-// unspecified address. `automatic` marks a local endpoint connect chose
+// unspecified address. `automatic` marks a local endpoint listen or connect chose
 // (inet_autobind); a disconnect drops it again.
 struct TcpStreamSnapshot
 {
@@ -66,8 +67,8 @@ struct TcpWaitObserver
 class NativeTcpStreamService final
 {
 public:
-    using Table = tcp::EndpointTable<>;
-    static constexpr usize stream_capacity = 16;
+    using Table = tcp::EndpointTable<160, 32, 64, 16384, 16384, 1460, 0>;
+    static constexpr usize stream_capacity = 192, user_streams = 128;
 
     explicit NativeTcpStreamService(
         tcp::TableIdentity identity,
@@ -97,7 +98,7 @@ public:
 
     [[nodiscard]] u64 now() const
     {
-        return table_.pools().monotonic_ms;
+        return table_.now();
     }
 
     [[nodiscard]] usize active_streams() const
@@ -122,12 +123,7 @@ public:
 
     [[nodiscard]] usize pending_closes() const
     {
-        usize count{};
-        for (const auto& entry : streams_)
-        {
-            count += entry.closing;
-        }
-        return count;
+        return closing_;
     }
 
     [[nodiscard]] bool valid(TcpStreamHandle handle) const
@@ -197,17 +193,18 @@ public:
         }
     }
 
-    Result<TcpStreamHandle> open(Family family = Family::ipv4)
+    Result<TcpStreamHandle> open(Family family = Family::ipv4, u32 uid = 0)
     {
         if (auto status = table_.status(); !status)
         {
             return status;
         }
-        auto selected = vacant();
+        auto selected = vacant(uid);
         if (!selected)
         {
             return selected.status();
         }
+        streams_[selected.value()].uid = uid;
         return allocate(selected.value(), {family == Family::ipv6 ? IpAddress{wire::Ipv6{}} : IpAddress{}, 0}, {});
     }
 
@@ -222,11 +219,16 @@ public:
         // endpoint release into this private record, which cannot be reused.
         entry->used = false;
         entry->closing = true;
+        ++closing_;
         return drain(*entry);
     }
 
     Status drain_closes()
     {
+        if (!closing_)
+        {
+            return {};
+        }
         Status first{};
         for (auto& entry : streams_)
         {
@@ -242,7 +244,7 @@ public:
         return first;
     }
 
-    Status bind(TcpStreamHandle handle, tcp::Endpoint local, bool automatic = false)
+    Status bind(TcpStreamHandle handle, tcp::Endpoint local, bool automatic = false, bool wildcard = false)
     {
         auto* entry = find(handle);
         if (!entry)
@@ -257,7 +259,8 @@ public:
         {
             return Status::invalid_argument("TCP endpoint family differs from the stream");
         }
-        if (!local.port || !local.address.unicast())
+        if (!local.port
+            || (!local.address.unicast() && !(wildcard && local.address.v4() && local.address.unspecified())))
         {
             return Status::invalid_argument("TCP bind requires a specified unicast endpoint");
         }
@@ -272,7 +275,7 @@ public:
         }
         for (const auto& other : streams_)
         {
-            if ((other.used || other.closing) && other.local == local)
+            if ((other.used || other.closing) && other.local.overlaps(local))
             {
                 return Status::already_exists("TCP local endpoint is reserved by a stream owner");
             }
@@ -293,7 +296,7 @@ public:
         {
             return Status::invalid_argument("TCP stream has already started");
         }
-        auto endpoint = table_.listen(entry->local, backlog);
+        auto endpoint = table_.listen(entry->local, backlog, entry->uid);
         if (!endpoint)
         {
             return endpoint.status();
@@ -302,7 +305,7 @@ public:
         return {};
     }
 
-    Status connect(TcpStreamHandle handle, tcp::Endpoint peer, u32 iss, u64 now)
+    Status connect(TcpStreamHandle handle, tcp::Endpoint peer, u32 iss, u64 now, IpAddress source = {})
     {
         auto* entry = find(handle);
         if (!entry)
@@ -317,7 +320,12 @@ public:
         {
             return Status::invalid_argument("TCP endpoint family differs from the stream");
         }
-        auto endpoint = table_.connect(entry->local, peer, iss, now);
+        auto local = entry->local;
+        if (local.address.unspecified() && source.family == entry->family)
+        {
+            local.address = source;
+        }
+        auto endpoint = table_.connect(local, peer, iss, now, entry->uid);
         if (!endpoint)
         {
             return endpoint.status();
@@ -363,12 +371,18 @@ public:
         }
         entry->endpoint.reset();
         entry->state = TcpSocketState::unconnected;
-        if (entry->automatic)
+        release_autobind(handle);
+        return {};
+    }
+
+    void release_autobind(TcpStreamHandle handle)
+    {
+        auto* entry = find(handle);
+        if (entry && entry->automatic && !entry->endpoint)
         {
             entry->local = {entry->family == Family::ipv6 ? IpAddress{wire::Ipv6{}} : IpAddress{}, 0};
             entry->automatic = false;
         }
-        return {};
     }
 
     Status set_options(TcpStreamHandle handle, TcpSocketOptions options)
@@ -389,7 +403,7 @@ public:
         {
             return endpoint.status();
         }
-        auto selected = vacant();
+        auto selected = vacant(find(listener)->uid);
         if (!selected)
         {
             return selected.status();
@@ -406,6 +420,7 @@ public:
             return state.status();
         }
         const auto options = find(listener)->options;
+        streams_[selected.value()].uid = find(listener)->uid;
         const auto stream = allocate(selected.value(), state.value().local, accepted.value());
         streams_[stream.slot].state = TcpSocketState::connected;
         streams_[stream.slot].options = options;
@@ -427,7 +442,7 @@ public:
         {
             return Status::overflow("TCP stream accept operation serial is exhausted");
         }
-        auto selected = vacant();
+        auto selected = vacant(find(listener)->uid);
         if (!selected)
         {
             return selected.status();
@@ -435,6 +450,7 @@ public:
         auto& entry = streams_[selected.value()];
         const auto operation = ++accept_operation_serial_;
         ++entry.generation;
+        entry.uid = find(listener)->uid;
         entry.reservation = operation;
         auto prepared = table_.prepare_accept(endpoint.value());
         if (!prepared)
@@ -533,14 +549,14 @@ public:
         return table_.take_error(endpoint.value(), soft);
     }
 
-    [[nodiscard]] Result<usize> peek(TcpStreamHandle handle, std::span<std::byte> bytes) const
+    [[nodiscard]] Result<usize> peek(TcpStreamHandle handle, std::span<std::byte> bytes, usize offset = 0) const
     {
         if (aliases({bytes.data(), bytes.size()}))
         {
             return Status::invalid_argument("TCP stream peek aliases its owner");
         }
         auto endpoint = endpoint_handle(handle);
-        return endpoint ? table_.peek(endpoint.value(), bytes) : Result<usize>{endpoint.status()};
+        return endpoint ? table_.peek(endpoint.value(), bytes, offset) : Result<usize>{endpoint.status()};
     }
 
     Result<usize> read(TcpStreamHandle handle, std::span<std::byte> bytes)
@@ -611,6 +627,7 @@ private:
     struct Stream
     {
         bool used{}, closing{};
+        u32 uid{};
         u64 generation{}, reservation{};
         tcp::Endpoint local{};
         std::optional<tcp::Handle> endpoint{};
@@ -654,6 +671,7 @@ private:
                 return status.code() == StatusCode::busy ? Status::success() : status;
             }
         }
+        --closing_;
         const auto generation = entry.generation;
         entry = {};
         entry.generation = generation;
@@ -690,11 +708,20 @@ private:
                    : Result<tcp::Handle>{Status::invalid_argument("TCP stream is not connected or listening")};
     }
 
-    Result<usize> vacant() const
+    Result<usize> vacant(u32 uid) const
     {
         if (!identity_ || !capacity_.generation_max || !capacity_.owners || capacity_.owners > streams_.size())
         {
             return Status::invalid_argument("invalid TCP stream owner capacity");
+        }
+        usize owned{};
+        for (const auto& entry : streams_)
+        {
+            owned += (entry.used || entry.reservation || entry.closing) && entry.uid == uid;
+        }
+        if (owned >= user_streams)
+        {
+            return Status::no_memory("TCP stream quota reached");
         }
         for (usize i = 0; i < capacity_.owners; ++i)
         {
@@ -724,6 +751,7 @@ private:
     Table table_;
     const u64 identity_;
     const TcpStreamCapacity capacity_;
+    usize closing_{};
     std::array<Stream, stream_capacity> streams_{};
     u64 accept_operation_serial_{};
     TcpWaitObserver observer_{};

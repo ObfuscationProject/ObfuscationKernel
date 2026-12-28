@@ -135,41 +135,37 @@ private:
     return text;
 }
 
-[[nodiscard]] u32 count_bits(u32 mask)
+ProcSystem::Times combined(const ProcSystem& system)
 {
-    u32 total = 0;
-    for (; mask; mask &= mask - 1)
-    {
-        ++total;
-    }
-    return total;
-}
-
-void system_stat(Text& text, const ProcSystem& system)
-{
-    // All time a thread occupies a CPU counts as user time; the kernel does
-    // not split it (docs/modules/procfs.md).
-    const auto line = [&](u64 busy, u64 elapsed)
-    {
-        text.put(' ').number(busy / tick_ns).put(" 0 0 ").number((elapsed > busy ? elapsed - busy : 0) / tick_ns);
-        text.put(" 0 0 0 0 0 0\n");
-    };
-    u64 busy = 0;
+    ProcSystem::Times sum{};
     for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
         if (system.online_cpus & (u32{1} << cpu))
         {
-            busy += system.cpu_busy_ns[cpu];
+            const auto& times = system.times[cpu];
+            sum.user += times.user;
+            sum.system += times.system;
+            sum.idle += times.idle;
         }
     }
+    return sum;
+}
+
+void system_stat(Text& text, const ProcSystem& system)
+{
+    const auto line = [&](ProcSystem::Times times)
+    {
+        text.put(' ').number(times.user / tick_ns).put(" 0 ").number(times.system / tick_ns);
+        text.put(' ').number(times.idle / tick_ns).put(" 0 0 0 0 0 0\n");
+    };
     text.put("cpu ");
-    line(busy, system.uptime_ns * count_bits(system.online_cpus));
+    line(combined(system));
     for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
     {
         if (system.online_cpus & (u32{1} << cpu))
         {
             text.put("cpu").number(cpu);
-            line(system.cpu_busy_ns[cpu], system.uptime_ns);
+            line(system.times[cpu]);
         }
     }
     text.put("ctxt ").number(system.switches).put("\nbtime ").number(system.boot_epoch_seconds);
@@ -393,7 +389,7 @@ ProcFileSystem::Entry* ProcFileSystem::entry_of(u64 pid)
     auto* entry = free ? free : idle;
     if (!entry)
     {
-        return nullptr; // every entry is open: more dead processes than the spare ones
+        return nullptr; // Every cached node is retained.
     }
     entry->pid = pid;
     entry->name = decimal(pid);
@@ -483,6 +479,17 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
     return entry ? &entry->directory : nullptr;
 }
 
+usize ProcFileSystem::ProcNode::next_directory_cookie(usize current, const DirectoryEntry& entry) const
+{
+    if (kind_ != Kind::root || entry.metadata.type != NodeType::directory)
+    {
+        return current + 1;
+    }
+    // The inode keeps the PID even if the process has already been reaped.
+    const auto pid = entry.metadata.attributes.inode / pid_inode_stride;
+    return system_file_count + (owner_->source_.self ? 1 : 0) + static_cast<usize>(pid);
+}
+
 Result<DirectoryListing> ProcFileSystem::ProcNode::list(DirectoryReadIntent intent) const
 {
     auto listing = list_from(0, intent);
@@ -490,7 +497,8 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list(DirectoryReadIntent inte
     {
         return listing;
     }
-    auto more = list_from(directory_listing_capacity, intent);
+    const auto next = next_directory_cookie(directory_listing_capacity - 1, listing.value().entries.back());
+    auto more = list_from(next, intent);
     if (!more)
     {
         return more.status();
@@ -508,11 +516,12 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
     Result<DirectoryListing> result{std::in_place};
     auto& listing = result.value();
     const auto& source = owner_->source_;
-    usize position = 0;
+    usize skip = start;
     const auto add = [&](std::string_view name, const Metadata& metadata)
     {
-        if (position++ < start || listing.count == listing.entries.size())
+        if (skip)
         {
+            --skip;
             return;
         }
         auto& entry = listing.entries[listing.count++];
@@ -536,7 +545,8 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         add(file.name(), file.metadata());
     }
     std::array<u64, 16> pids;
-    u64 after = 0;
+    // After the fixed names, the remainder is the last PID returned.
+    u64 after = std::exchange(skip, 0);
     while (source.pids && listing.count < listing.entries.size())
     {
         const usize count = source.pids(source.context, after, pids);
@@ -544,7 +554,7 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         {
             break;
         }
-        for (usize i = 0; i < count; ++i)
+        for (usize i = 0; i < count && listing.count < listing.entries.size(); ++i)
         {
             after = pids[i];
             ProcProcess process;
@@ -645,16 +655,7 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
         case Kind::uptime:
         {
             // Uptime, then the CPUs' idle time together, in seconds.
-            const u64 total = system.uptime_ns * count_bits(system.online_cpus);
-            u64 busy = 0;
-            for (u32 cpu = 0; cpu < smp::max_cpus; ++cpu)
-            {
-                if (system.online_cpus & (u32{1} << cpu))
-                {
-                    busy += system.cpu_busy_ns[cpu];
-                }
-            }
-            const u64 idle = total > busy ? total - busy : 0;
+            const auto idle = combined(system).idle;
             const auto seconds = [&](u64 value, char end)
             { text.number(value / 1000000000).put('.').number(value / 10000000 % 100, 2, '0').put(end); };
             seconds(system.uptime_ns, ' ');

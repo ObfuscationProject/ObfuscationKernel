@@ -4,7 +4,7 @@
 validity mask. An unavailable field has no asserted value. It is not a successful
 zero inode, device or epoch. SDK/module ABI14 carries the new C++ return layout;
 the native UAPI0.4.0 `ok_stat` record and its copyout size remain unchanged through
-an explicit field projection. Native Linux stat-family wire codecs remain disabled.
+an explicit field projection. Linux wire layouts are selected by the stat codec.
 
 Every VFS assigns nonzero monotonically allocated RAM inode numbers, including
 archive-backed RAM nodes. Hard links, renames and retained unlinked nodes keep the
@@ -15,7 +15,9 @@ Sequence exhaustion is checked before object publication and never wraps.
 A bounded VFS-owned registry assigns major0/nonzero anonymous minor pairs to live
 provider instances. The internal `filesystem_identity()` token is only a lookup
 key; no exported number is derived from its address. Aliases of one provider share
-the device pair within that VFS; distinct registered providers differ. Registrations
+the device pair within that VFS. Distinct registered providers differ. The VFS
+publishes a new registration with the mount after validation and temporary
+reference cleanup succeed. Failed attempts consume no numbers. Registrations
 are retained for the entire VFS lifetime, including covered roots and retained
 paths/descriptions. The provider backing must outlive the VFS and all its retained
 references and must not be reconstructed at a registered address. Numbers are
@@ -34,16 +36,16 @@ identity is attached by checked VFS/POSIX composition, not fabricated by a Node.
 The default writable ext4 policy does not maintain timestamps; its times are unavailable
 from mount time, including before the first mutation. SDK20 adds an explicit
 opt-in [maintained policy](../qualification/MAINTAINED_EXT4_TIMESTAMPS.md), qualified by separate
-event/fault, native/musl and Linux interoperability gates. RAM and archive-v1 have no
-epoch source and also leave times unavailable. Pipe and console records remain
-explicitly incomplete because they have no qualified identity providers in this
-slice. Since WT2.2 a terminal description (the boot stdio console included)
+event/fault, native/musl and Linux interoperability gates. The /dev/shm RAM mount uses a fixed kernel epoch. Other RAM and
+archive-v1 nodes leave times unavailable. Anonymous pipes have their own provider. Both endpoints
+share a FIFO inode, creator credentials, one link and zero size and blocks.
+Their statx mask excludes timestamps. Since WT2.2 a terminal description (the boot stdio console included)
 reports the device node it was opened from once the attached device filesystem
 is mounted, and device nodes carry their own number in `FileAttributes::special`
 (`Attribute::special_device`, Linux `st_rdev`); see the
-[terminal contract](tty.md). Existing native block accounting remains
-unchanged and is not thereby
-qualified as Linux `st_blocks`.
+[terminal contract](tty.md). The native `blocks_for_size` helper rounds a byte
+length up to 512-byte units across the full `usize` range. A length-based
+count alone does not qualify as allocated Linux `st_blocks`.
 
 The checked active realtime service and administrative software selection are
 documented in [REALTIME_SETTING.md](../qualification/REALTIME_SETTING.md). Availability of that

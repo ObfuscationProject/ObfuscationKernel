@@ -39,9 +39,10 @@ public:
         return backend_.executor_status();
     }
 
-    Result<net::NativeUdpLink> link()
+    template <class Live>
+    Status activate_network(Live live)
     {
-        return backend_.link();
+        return backend_.activate_network(live);
     }
 
     bool current(const sched::ProcessControlBlock& process)

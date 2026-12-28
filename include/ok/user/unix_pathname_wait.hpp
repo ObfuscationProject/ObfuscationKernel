@@ -23,7 +23,8 @@ struct UnixWaitChannel
 inline UnixWaitChannel unix_wait_channel(
     const sched::SchedulerState& scheduler,
     abi::linux_user::UnixPathCall operation,
-    u16 description
+    u16 description,
+    u64 connect_key
 )
 {
     using Call = abi::linux_user::UnixPathCall;
@@ -39,11 +40,7 @@ inline UnixWaitChannel unix_wait_channel(
         case Call::accept4:
             return {Reason::pipe_read, sched::SchedulerState::unix_listener_wait_key(description)};
         case Call::connect:
-            if (const auto key = scheduler.unix_connect_wait(description))
-            {
-                return {Reason::pipe_write, *key};
-            }
-            return {};
+            return connect_key ? UnixWaitChannel{Reason::pipe_write, connect_key} : UnixWaitChannel{};
         case Call::recvfrom:
             if (open->pipe != sched::invalid_description)
             {
@@ -81,17 +78,18 @@ i64 run_unix_path_call(
 )
 {
     constexpr i64 would_wait = -11; // Generic EAGAIN.
-    auto result = run();
+    u64 connect_key{};
+    auto result = run(connect_key);
     // A connect may find another listener full each time it looks.
     for (unsigned attempt = 0; attempt < 8 && result == would_wait && !dontwait; ++attempt)
     {
         const auto* slot = process.fd_table().entry(static_cast<i32>(static_cast<u32>(fd)));
-        const auto* open = slot && slot->used ? scheduler.open_description(slot->description) : nullptr;
+        const auto* open = slot && slot->used ? slot->open : nullptr;
         if (!open || (open->flags & posix::o_NONBLOCK))
         {
             return result;
         }
-        const auto channel = unix_wait_channel(scheduler, operation, slot->description);
+        const auto channel = unix_wait_channel(scheduler, operation, slot->description, connect_key);
         if (!channel)
         {
             return result;
@@ -101,14 +99,40 @@ i64 run_unix_path_call(
         {
             return result;
         }
-        result = run();
-        if (result == would_wait && unix_wait_channel(scheduler, operation, slot->description) == channel)
+        if (operation == abi::linux_user::UnixPathCall::connect)
         {
+            // A peer can connect this client to a different listener.
+            static_cast<void>(scheduler.watch_channel(
+                ticket.value(),
+                channel.reason,
+                sched::SchedulerState::unix_connect_wait_key(slot->description)
+            ));
+        }
+        connect_key = 0;
+        result = run(connect_key);
+        if (result == would_wait && unix_wait_channel(scheduler, operation, slot->description, connect_key) == channel)
+        {
+            if (operation == abi::linux_user::UnixPathCall::connect)
+            {
+                auto& client = scheduler.current_thread()->unix_connect;
+                client = {static_cast<i32>(fd), slot->description, slot->installation};
+            }
             complete = false;
             return result;
         }
-        static_cast<void>(scheduler.complete_wait(ticket.value(), sched::WaitCompletion::cancelled));
+        scheduler.cancel_current_wait(ticket.value());
     }
     return result;
+}
+
+inline bool unix_connect_replaced(const sched::ProcessControlBlock& process, const sched::ThreadControlBlock& thread)
+{
+    const auto& client = thread.unix_connect;
+    if (client.fd < 0)
+    {
+        return false;
+    }
+    const auto* slot = process.fd_table().entry(client.fd);
+    return !slot || !slot->used || slot->description != client.description || slot->installation != client.installation;
 }
 } // namespace ok::user::native

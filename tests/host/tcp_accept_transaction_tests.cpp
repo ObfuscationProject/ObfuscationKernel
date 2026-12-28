@@ -1,5 +1,6 @@
 #include <ok/net/tcp_accept_copied.hpp>
 #include "../../src/user/tcp_original_ofd.hpp"
+#include "tcp_test_storage.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -79,6 +80,7 @@ struct Fixture
 {
     sched::Scheduler scheduler{};
     NativeTcpStreamService service;
+    HostedTcpStorage storage{service};
     TcpStreamOperations operations{scheduler, service};
     arch::CpuContext context{arch::configured_arch_operations().make_kernel_context(4096, 32768)};
     Status failure{};
@@ -162,6 +164,7 @@ struct Fixture
     {
         CHECK(service.endpoints().pools().unaccepted == 1 && service.endpoints().pools().accept_holds == 0);
         CHECK(service.prepared_accepts() == 0 && service.active_streams() == 1);
+        CHECK(!service.endpoints().prepared());
         CHECK(process().resources().prepared_descriptor_operations == 0 && process().fd_table().open_count() == 4);
     }
 };
@@ -278,6 +281,7 @@ void successful_publication_and_lifecycle()
     TcpAcceptCopied<host_profile> adapter{f.operations};
     auto prepared = adapter.prepare(f.pid, f.fd, 4608, 4352, 0, false, true, copy, original);
     CHECK(prepared);
+    CHECK(f.service.endpoints().prepared());
     CHECK(copy.calls == 6 && f.service.prepared_accepts() == 1 && f.service.endpoints().pools().unaccepted == 1);
     CHECK(f.scheduler.open_description(f.id)->references == 3);
     const auto reserved = prepared.value().descriptor();
@@ -501,7 +505,7 @@ void malformed_controls_and_empty_queue()
     Original blocking_original{e.scheduler, e.service, e.failure};
     e.capture(blocking_original);
     auto blocking = empty_adapter.prepare(e.pid, e.fd, 0, 0, 0, false, true, copy, blocking_original);
-    CHECK(!blocking && blocking.status().code() == StatusCode::unsupported);
+    CHECK(!blocking && blocking.status().code() == StatusCode::would_block);
     CHECK(blocking_original.release());
 }
 
@@ -543,7 +547,7 @@ void capacity_and_shared_tokens()
             {
                 if (auto* open = f.scheduler.open_description(id); open && !open->references)
                 {
-                    *open = {};
+                    f.scheduler.discard_description(id);
                 }
             }
         }

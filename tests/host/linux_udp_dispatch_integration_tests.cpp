@@ -217,7 +217,24 @@ void plain_nonblock_and_idle(Kernel& kernel)
     const auto entries = mock::entries, decodes = mock::syscall_decodes;
     expect(!native::step(kernel)); // Advisory idle result; the external poll loop continues.
     expect(mock::entries == entries && mock::syscall_decodes == decodes && thread(kernel, g).syscall_pending);
+    {
+        const net::ServiceScope service;
+        auto& stale = *native::linux_udp_receive_objects.resolve(object).value();
+        const auto deadline = stale.deadline;
+        ++stale.ticket.generation;
+        stale.deadline = 1;
+        expect(!native::linux_udp_receive_post_arm(kernel, stale));
+        stale.deadline = deadline;
+        --stale.ticket.generation;
+    }
     packet(kernel, g);
+    // The retry expiry won between queue evaluation and the packet wake.
+    const auto& wait = *native::linux_udp_receive_objects.resolve(object).value();
+    CHECK(kernel.scheduler().complete_wait(wait.ticket, sched::WaitCompletion::ready));
+    {
+        const net::ServiceScope service;
+        CHECK(native::linux_udp_receive_post_arm(kernel, wait));
+    }
     drive(kernel);
     expect(
         !thread(kernel, g).syscall_pending && result(kernel, g) == 3

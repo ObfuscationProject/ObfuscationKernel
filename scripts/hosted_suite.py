@@ -54,6 +54,7 @@ TOOLCHAIN = {
     'persistent_sync_cross': ['--toolchain-root', '{tc}'],
     'power_uapi_cross': ['--toolchain-root', '{tc}'],
     'shutdown_cross': ['--toolchain-root', '{tc}'],
+    'idle_timer_cross': ['--toolchain-root', '{tc}'],
     'linux_bootstrap': ['--toolchain-root', '{tc}'],
     'service_stack': ['--toolchains', '{tc}'],
     'module_loader': ['--toolchain-root', '{tc}'],
@@ -63,7 +64,7 @@ TOOLCHAIN = {
 # '{clean_image}' is the clean journalled image from make_clean_ext4_fixture.py.
 FIXTURE = {name: ['--clean-image', '{clean_image}'] for name in (
     'checked_ownership', 'ext4_directory_mode', 'ext4_journalled_mode', 'ext4_mounted',
-    'ext4_mounted_create', 'ext4_owned', 'ext4_owned_edges', 'ext4_transaction')}
+    'ext4_mounted_create', 'ext4_mounted_rename', 'ext4_owned', 'ext4_owned_edges', 'ext4_transaction')}
 
 EXT4_EVIDENCE = ('hash-pinned ext4 images from a prior slice receipt, the source-hash manifest, '
                  'host g++ and toolchain root (ObfuscationEvidence receipts)')
@@ -96,33 +97,19 @@ INPUTS = {
     'native_object_isolation': 'toolchain root and one QEMU directory holding all ten qemu-system binaries',
     'native_process_memory_failure': 'per-architecture SDK matrix and toolchain root',
     'native_signal_ppc32': 'Linux and native PPC ELFs and an ELF corpus',
-    'native_signal_production': 'production mode selection (--mode) with its SDK pair',
+    'native_signal_production': 'production signal configuration (--mode debug or --mode release)',
     'ppc_tlb': 'ppc kernel image and QEMU (--kernel, --qemu)',
     'native_firmware_handoff': 'toolchain root and one QEMU directory holding all ten qemu-system binaries',
     'native_qualified_memory': 'toolchain root at KERNEL_ROOT/toolchains with the pinned compiler identity',
     'native_runtime_frames': 'toolchain root at KERNEL_ROOT/toolchains with the pinned compiler identity',
+    'exit_report_consumers': 'ObfuscationOS checkout (--os-root) with guest qualification runners',
     'tty_sdk_contract': 'ObfuscationOS checkout (--os-root) whose tools/kernel_sdk.py consumes this SDK',
     'jbd2': 'generated JBD2 fixture tests/fixtures/jbd2_v3.bin (scripts/generate_jbd2_fixture.py)',
     'jbd2_replay': 'generated JBD2 fixture tests/fixtures/jbd2_v3.bin (scripts/generate_jbd2_fixture.py)',
 }
 
-# Known failures on main. Each names the observed failure and its owner.
-QUARANTINE = {
-    'native_signal_exec': 'fatal-new/fatal-old: exec retires robust lists and clear-TID only after the '
-                          'close-on-exec descriptors retire; Linux runs mm_release before do_close_on_exec',
-    'native_poll_objects': 'mapping records now require their exact pool frame, so the kernel-page '
-                           'admission case must be rebuilt on frame tokens',
-    'native_shutdown_runtime': 'shared mode: hosted memfd ftruncate fails since shared memory files '
-                               'moved onto the page pool object reserve',
-    'linux_udp_sockname': 'capture model: exact sockaddr copy check fails',
-    'linux_udp_signal': 'captured decode model: access check fails',
-    'ext4_directory_mode': 'with the generated clean image, change_mode_at("/alias/seed", 06754) is refused; '
-                           'not yet compared against the Linux-mounted baseline-clean.img',
-    'ext4_journalled_mode': 'with the generated clean image, change_mode_at("/alias/seed", 06754) is refused; '
-                            'not yet compared against the Linux-mounted baseline-clean.img',
-    'ext4_transaction': 'with the generated clean image the preview model stops at its writer report; '
-                        'not yet compared against the Linux-mounted baseline-clean.img',
-}
+# Record the observed failure for each runner while it is quarantined.
+QUARANTINE = {}
 
 _REQUIRED = re.compile(r"add_argument\(\s*['\"](--[a-z0-9-]+)['\"][^)]*required\s*=\s*True")
 _OPTION = re.compile(r"add_argument\(\s*['\"](--[a-z0-9-]+)['\"]")

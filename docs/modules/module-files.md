@@ -44,7 +44,16 @@ bounded by the capacities above.
 The kernel's own services use the same table and page runs for their nodes
 (`window-service.md`). They own slot 16 (`kernel_file_slot`,
 `kernel_memory_slot`), which no module context can name, with files of their
-own, so neither side can use up the other's.
+own, so neither side can use up the other's. The window node refuses
+ordinary opens once 220 of its 256 files are open, its services' included. Root and manager-designated
+service opens can reach the reserve. The node checks authorization
+again before taking a reserved file. Poll and epoll pass the waiting
+process's identity to the window node even on a rescan from another task.
+
+The table reserves misc 10:244 and the top-level name `audio0` for kernel
+playback. Root may use checked chown and chmod on that node to assign a
+dedicated mixer account. The table holds the credentials with the node,
+so withdrawal clears them. Other module nodes retain their fixed access.
 
 ### The operations (a runtime boundary)
 
@@ -124,10 +133,18 @@ published device).
 
 `PosixService::openat_limited` asks the node for its module device
 (`Node::module_device()`, beside `terminal_node()` and `display_node()`).
-After the ordinary permission check:
+The final path lookup captures the identity before querying the leaf.
+Open compares it with both answers around the access metadata query and
+resolves the path again with the same symlink policy. The second walk
+must reach the same node and mount. A change of identity, even
+from an empty slot to a device, fails with `ENXIO`. A withdrawn devfs slot
+still identifies a module node. Its zero generation also fails with `ENXIO`
+if metadata succeeded. Only a checked, nonzero generation reaches the table.
+After the check:
 
 1. the table allocates a file for the region and minor and takes a reference
-   on the region (`ENXIO` if the region is gone or the node withdrawn,
+   on the region (`ENXIO` if the region is gone, or the node withdrawn or
+   replaced by another one in its slot,
    `ENFILE` when the file table is full);
 2. the kernel calls `open(file, call)` with no lock held; a failure frees the
    file and is the open's result;
@@ -144,32 +161,45 @@ After the ordinary permission check:
 | `poll`, `select`, `ppoll`, `pselect6`, `epoll_wait` | the file's `poll` in the readiness pass; the wait watches the file's channel | the same readiness pass (the Linux bits are mapped as for every descriptor) |
 | `mmap` | `module_file_mmap` (row 15) before the display path, under the kernel lock like every file mapping | through the shared native `mmap` |
 | `pread64`, `pwrite64` | the module's `read`/`write` with `position` = the offset (the description has no position); a blocking `pread64` parks like `read` | forwarded to the native calls with the decoded 64-bit offset |
-| `readv`, `writev` | one module `read`/`write` per segment, the position advancing by what moved (Linux's `do_loop_readv_writev`); only the first segment of a blocking read parks, a later `-EAGAIN` or short transfer ends the call | same |
+| `readv`, `writev` | One module call per segment, skipping empty segments in a multi-vector request. The position advances by the bytes transferred. A blocking read can park on the first nonempty segment. After any progress, `-EAGAIN` or a short transfer returns the byte count. | same |
 | `lseek` | Linux's `noop_llseek` (DRM's): 0 for `SEEK_SET`, `SEEK_CUR`, `SEEK_END`, `EINVAL` otherwise | `lseek` and `_llseek` the same in the adapter (`_llseek` stores 0) |
 | `fstat` | anonymous files: anon_inode style (row 14) | the same status (`FileStatusProvider::anonymous_inode`), encoded for `fstat`, `newfstatat` and `statx` |
 | `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD)`, `SCM_RIGHTS`, `fork`, `close`, `close_range`, exec with `O_CLOEXEC`, exit | the open description's references: the file is released once, when its description's last reference goes | same |
+
+Playback also tracks the opener's last descriptor independently of release.
+Close, replacement and range close check for another descriptor naming the
+same module file under the files lock. The removed description pins the
+file while playback retires the lease and wakes polls outside that lock.
+Final release still waits for the last reference.
 
 A module file is never a console, terminal, pipe or socket, so no other path
 sees it.
 
 ### Locking: off the big kernel lock
 
-GPU ioctls sleep for milliseconds, so module files never run under the big
-kernel lock on the paths a process uses (`locking.md`):
+GPU ioctls can sleep for milliseconds. With unlocked dispatch enabled,
+fresh module transfers and ioctls run without the big kernel lock
+(`locking.md`).
 
-- **The route.** `ioctl`, `read` and `write` on a module file are free calls
-  even when the caller has sibling threads. The route pins the description
-  (`pin_descriptor` with a reference when a sibling could close the slot),
-  marks the route `module_file` and runs `free_module_call`, which hands the
-  pinned description to the handler; no other lookup of the descriptor
-  happens. `poll` and `epoll_wait` keep their family's rule (free for a
-  caller without siblings).
+- **The route.** Fresh `ioctl`, `read`, `write`, `pread64`, `pwrite64`,
+  `readv` and `writev` calls run free even beside sibling threads. The route
+  pins the description with a reference when a sibling could close the slot.
+  Scalar and vectored transfers pass that description straight to the module
+  handler, and held file routes keep the same pin. A missing description
+  gives `EBADF`. The device node's `concurrent_io()` does not apply to the
+  module's callbacks, which can wait for work on CPU 0. Linux ioctl
+  forwarding and native handlers borrow the route pin through
+  `PosixService::FileBinding`. A parked poll retains its own references and
+  links channels before checking readiness. Epoll waits enter under the
+  kernel lock because the set can change.
 - **The handlers** take a reference on the file (under `module_files`), drop
   the lock and call the module with no kernel lock held: no BKL, no class A
   lock, no class B gate. The module serializes itself with its own mutexes
   and spin locks (rows 10 and 11). A handler that is reached under the BKL
   anyway (a continuation, the `smp_unlocked=n` arm) works the same way; the
-  module must not assume either.
+  module must not assume either. A secondary holding the BKL cannot wait
+  for CPU 0 to dispatch work. Check `native_module_may_wait()` and defer
+  blocking work to an unlocked context when the check fails.
 - **`module_files`** (rank 45, class A, one lock) guards the three tables:
   slot allocation, generations, reference counts, region and node state.
   It is a leaf: no other lock is taken inside it, no module code runs under
@@ -181,13 +211,18 @@ kernel lock on the paths a process uses (`locking.md`):
   device filesystem, so the table must have one layout in both.
 - **Release** runs from the unlocked phase of `release_description` (no
   scheduler lock held), which may be a free close, a locked close or process
-  teardown under the BKL. `release` may wait (a DRM release takes mutexes).
+  teardown under the BKL. The same wait restrictions apply to `release`.
 - **Waits.** A read asks the module first. When a blocking read gets
   `-EAGAIN`, it links the caller's wait on the file's channel
   (`ThreadWaitReason::device_read`, key `0x4d46 << 48 | generation << 16 |
   slot`) and asks again: a wake between the first `-EAGAIN` and the link is
   seen by the second read (spec 4.3 A3), which either parks the caller or
   cancels the wait and returns. A read that finds data costs no wait.
+  Close and replacement wake the old channel at descriptor retirement,
+  even when a duplicate survives. After linking and again on redispatch
+  the read checks the file slot and generation. A changed file gives
+  `EBADF`. An unchanged file can park again. The thread stores only the
+  identity, so interruption and exit retain no file reference.
   `native_module_file_wake(file)` wakes the channel; it takes the wait hash
   buckets (`wait_hash`, 50) and task locks, so it may be called from any
   context except an interrupt top half, holding no lock ranked at or above
@@ -259,7 +294,9 @@ outcome:
   `docs/qualification/NATIVE_RESTART_PUBLICATION.md`): the call parks on the
   file's channel (`device_read`, the file's key) with a retry deadline of one
   millisecond and binds a `ModuleCallBinding` (ticket, descriptor, key) to
-  its origin. The park's owner check finds the binding, so the wait is
+  its origin. A notification that completes the exact ticket READY before
+  the deadline is installed leaves the same restart decision in force.
+  The park's owner check finds the binding, so the wait is
   interruptible and the pending signal probes it at once; the resume
   (`ModuleCallAccess`, in the terminal signal family) then publishes the
   restart (the original frame, its program counter on the system call
@@ -278,11 +315,14 @@ binding names the descriptor, and the captured frame must be the call on it.
 **A parked read.** A blocking read that got `-EAGAIN` links its wait on the
 file's channel and, in a Linux process with a captured origin, binds the same
 `ModuleCallBinding` (a re-dispatched read rebinds each wait it arms, as a
-console read does). A caught signal therefore interrupts it: `EINTR`, or the
-restart with `SA_RESTART`. The resume never asks the module (no module code
-runs under the signal gate), so a signal that arrives with the module's wake
-wins over the data; the module still holds what it would have returned, the
-next read gets it, and the interruption changes no module state. A native
+console read does). If the post-link read returns `module_restart_syscall`
+without progress, the caller retires the ticket and resumes running before
+arming the restart wait, even if a notification already completed the first
+ticket. A caught signal gives `EINTR` or the restart with `SA_RESTART`.
+The resume never asks the module for data under the signal gate. A signal
+that arrives with the module's wake wins over the data. The module still
+holds the data for the next read and the interruption changes no module
+state. A native
 process's parked read ends only by its wake or its exit.
 
 ### Module lifetime
@@ -415,7 +455,8 @@ the module keeps a frame it answered until it zapped it or the object's last
   personality may ask `PROT_EXEC` (not with `PROT_WRITE`). The module's
   `mmap` runs with no table lock held; then the kernel places an area
   (`native_mmap_module`, `src/user/runtime/vm.cpp`): the first fit that no
-  record and no other area occupies, or the `MAP_FIXED` range after an
+  record and no other area occupies (`past` sorts the 32 nearest areas in each
+  pass, since slots have no order), or the `MAP_FIXED` range after an
   unmap of what was there, under one hold of `mm`. The new area's slot is
   taken before the unmap (`reserve`, `fill`): a few spare slots serve a
   replacement in a full table while a fault keeps the old area's slot.
@@ -434,9 +475,9 @@ the module keeps a frame it answered until it zapped it or the object's last
   immediately and each removed area stays charged through its last pin.
   Two pools remain available when ordinary slots fill. The kernel window
   node's permanently read-only grants have 256 slots for compositor views,
-  enough for one full scene. The node marks direct mappings of a greeter
-  desktop's own buffers with `ModuleMapping::greeter`. These have eight
-  slots regardless of UID. Both reserves apply to mmap and MAP_FIXED.
+  enough for one full scene. The node marks the first direct mapping of a
+  protected service picture with `ModuleMapping::service_picture`. These
+  have 34 slots regardless of UID, two per shell and engine. Both reserves apply to mmap and MAP_FIXED.
   Further grants, split tails and fork copies use ordinary slots. Retained
   mappings still occupy their slots across restarts. All three pools
   share eight temporary slots for replacing whole areas in the same account.
@@ -492,10 +533,13 @@ the module keeps a frame it answered until it zapped it or the object's last
   object pages it moves the zap count and clears the translations
   (`hw::clear_device_pages`, under the backend's page-table lock where
   other CPUs run). The entire scan holds the lock so a split cannot place
-  a tail behind the cursor. The scan collects distinct roots, at most one
-  per process slot. After dropping the lock it runs `quiesce_root` for each
-  root. A fault callback runs without `mm` or `module_maps`. A commit
-  after a zap sees the changed count and asks again. A zap may wait, so
+  a tail behind the cursor. The scan collects up to eight distinct roots.
+  After dropping the lock it runs `quiesce_root` for each, or one
+  `quiesce_root(0)` covering every CPU window if there were more.
+  No allocation or process-sized array is needed during revocation. A fault
+  callback runs without `mm` or `module_maps`. A commit after a zap sees the
+  changed count and asks again. `zap_file` does the same for everything one
+  file maps, in one traversal. A zap may wait, so
   no spin lock may be held across it.
 - **Teardown, fork, exec, mprotect.** `munmap` (and `MAP_FIXED`) trims an
   area, splits it in two (the tail is a new area: `map_open`) or removes it
@@ -512,8 +556,11 @@ the module keeps a frame it answered until it zapped it or the object's last
   `MAP_FIXED` of memory over an area removes the area just before the
   page tables change. If that update runs out of memory the range is
   left unmapped.
-  These operations hold the process's `mm` and batch up to sixteen calls
-  (`ModulePendingCalls`). A close deferred to a fault runs outside `mm`.
+  Changes to a live space hold the process's `mm`. A fixed module mapping
+  that replaces shared file pages drains their deferred releases after
+  dropping `mm`. Exit marks the space dead, drops `mm`, drains mapped files
+  and then detaches the module areas. Callbacks run in batches of up to
+  sixteen (`ModulePendingCalls`). A close deferred to a fault runs outside `mm`.
 - **Other mappings.** `mmap`, `munmap`, `mprotect` and `brk` elsewhere in the
   process update its space in place (`update_space`) and leave driver-backed
   translations alone. A space built from records (`create_space`: exec and
@@ -526,8 +573,8 @@ the module keeps a frame it answered until it zapped it or the object's last
   one, which survives table growth. They clear the key before slot reuse.
   Generations still validate handles and may coincide across live slots.
   The cache (`DevicePageCache`, `ok/arch/execution_spaces.hpp`,
-  256 pages per backend, shared by all spaces) evicts its oldest page when
-  full; the page faults again when touched. No profile refuses `mmap` of a
+  8,192 pages or 32 MiB per backend, shared by all spaces, found through hash
+  chains) evicts its oldest page when full; the page faults again when touched. No profile refuses `mmap` of a
   module file, so `ENODEV` from `mmap` only means the module has no `mmap`.
   The hosted stub backend (`execution_stub.cpp`) installs nothing.
 
@@ -545,18 +592,22 @@ Hosted models (scope=model):
   `linux_desktop_tests.cpp` does: a test module object registers 226:0 and
   226:128 nodes; both personalities open them, ioctl with a user pointer (the
   module copies in and out, a bad pointer is `EFAULT`), read (blocking read
-  parks and the module's wake completes it), poll and epoll readiness, an
+  parks and the module's wake completes it), blocking and nonblocking
+  `readv` with a leading empty vector, poll and epoll readiness, an
   anonymous file installed by an ioctl, `fget` back through a second ioctl,
   `dup`, `SCM_RIGHTS` to a socket pair, close and process exit releasing
-  every file exactly once. The runtime model also checks failed fork cleanup
-  at the UID and global limits and admission to both window reserves.
+  every file exactly once. It replaces a routed descriptor before dispatch
+  and checks that module and display calls keep their original files.
+  A successful fork publishes one child with its mappings. Refusal at the
+  UID or global limit leaves no child or exit wake. The model also checks
+  admission to both window reserves.
 - `tests/host/module_mappings_tests.cpp` (same runner, plus a race build):
   row 15's table with a recording page-table backend -- faults in two
   processes, a zap that clears both and quiesces both spaces, a fault racing
   a zap (the commit is stale and the fault asks again), `munmap` trimming
   and splitting an area (`map_open` for the tail), `fork`, `mprotect`, exit
   and exec closing every mapping once, sparse pages shared across owners,
-  owner, UID and system exhaustion, compositor and greeter capacity, failed
+  owner, UID and system exhaustion, compositor and service picture capacity, failed
   growth at a page boundary and balanced file references. Guarded pages
   detect scans of unrelated owners and recounts within a fork batch.
   A split during the first quiescence puts the ninth root's tail into
@@ -571,8 +622,8 @@ Hosted models (scope=model):
   release after a refused callback or a touch with no access.
 - `tests/host/module_file_signal_tests.cpp` (same runner, the runtime built
   with the signal runtime and syscall origins, "Signals"): a Linux process's
-  parked read interrupted by a caught signal (EINTR; the SA_RESTART restart
-  end to end through `step()`, then the restarted read gets the data); the
+  parked `read` and `readv` interrupted by a caught signal (EINTR or
+  SA_RESTART through `step()`, then the restarted read gets the data), the
   module's wake racing the signal (EINTR, the bytes stay queued and the next
   read returns them); ioctls waiting in place on a completion (-ERESTARTSYS:
   restart or EINTR, the restarted ioctl takes the completion), an
@@ -652,7 +703,7 @@ personalities, are the ObfuscationOS module files gate's.
 ## Not yet
 
 - Row 15: device memory (a BAR aperture) as a fault answer; more than 4,096
-  ordinary areas, or 256 cached driver-backed pages on the record-refill profiles;
+  ordinary areas, or 8,192 cached driver-backed pages on the record-refill profiles;
   `mremap` of an area; a kernel copy racing a zap of its page may fail with
   `EFAULT`; `mmap` of a module file runs under the kernel lock; the
   write-combining and uncached encodings are not yet checked on hardware

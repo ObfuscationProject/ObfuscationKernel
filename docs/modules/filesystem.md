@@ -8,12 +8,29 @@ drivers, disk-image creation and root-selection policy.
 
 ## VFS and file semantics
 
-The mount table holds eight roots. Lookup normalizes `.` and `..` before
-selecting the longest matching mount path, so `/mount/../tmp` resolves through
-the parent namespace. Lookup, creation, directory listing, removal, metadata,
+The mount table holds eight roots. The namespace gate protects the root
+mount ID and a bitmap of attached slots. Walks visit only attached slots.
+The last operation to leave wakes only queued waiters, tracked separately
+from ready tickets under the VFS bookkeeping lock.
+Lookup handles `.` and `..` during the walk. It crosses a mount at the
+covered node in its parent mount, so `/mount/../tmp` resolves through the
+parent namespace. Borrowed, owned and RAM mounts reject an attached path or a
+resolved mount root with `busy`. This includes FAT case variants and 8.3
+aliases. The same provider can still be mounted at distinct points.
+Removal and rename protect covered directories and their ancestors through
+every alias. Each mount supplies its own ancestor walk up to the local
+root. A quarantined ext4 volume does not prevent changes on a separate
+FAT volume, even when one attachment of that volume is under ext4.
+
+The VFS registers a provider device number when it publishes the first
+mount of that provider. Failed attempts consume neither registry capacity
+nor numbers. Detach keeps published identities for the VFS lifetime.
+
+Lookup, creation, directory listing, removal, metadata,
 read/write, truncate, rename, hard links and sync delegate to the selected filesystem's nodes.
-Mounted nodes are not cast to `RamNode`. Unmount and user-facing mount syscalls
-are not implemented.
+Mounted nodes are not cast to `RamNode`. The kernel can detach an owned mount. Detach
+of cached ext4 flushes mapped data and returns EBUSY while a mapping
+still holds the filesystem.
 
 The kernel `DeviceFileSystem`, which ObfuscationOS mounts at `/dev`, provides
 `null`, `zero` and `full` and the terminal nodes `tty`, `console`, `ptmx` and
@@ -29,6 +46,38 @@ paths, resolving `..` and rejecting cross-mount rename/link operations. Boot
 root selection explicitly rebinds the kernel service cwd to the selected root;
 ordinary covered directory handles remain unreachable by pathname.
 
+Linux pathname copies and native string arguments, including both rename
+paths and unlink, use checked copies bounded by the current page and the
+remaining 256-byte capacity. A refused range is retried in smaller pieces.
+A copy may include bytes beyond the terminator on the same page. A NUL
+ends the walk before the next page. Both pathname boundaries report
+ENAMETOOLONG if no NUL appears in the first 256 bytes. Other native strings
+retain their overflow status. Native dispatch clears only the admitted
+output range. An open has no output buffer to clear, and stat clears
+the size of its ABI record.
+
+Symlink creation returns the provider's publication status without looking
+up the new name again. A concurrent unlink cannot turn that success into
+a missing-name error. Releasing the retained parent can still report a
+cleanup failure.
+
+The resolver reads the caller's pathname view until a symlink requires
+expansion. It advances past separators once and keeps the original suffix
+for the expansion length check, including repeated and trailing slashes.
+
+A successful open transfers the pending description reference to its
+reserved descriptor slot. If publication fails the opener still owns the
+reference. Deferred truncation keeps it in the request until completion
+or cancellation.
+
+An exclusive create of an ordinary leaf uses the no-follow creation walk
+after reserving the descriptor. Special components, trailing separators and
+deferred creation retain the preliminary lookup. Rename shares the retained
+parent for identical prefixes with ordinary leaves, matching roots, starting
+handles and search credentials. Both parent access checks still run. Mount
+protection skips regular nodes in the local RAM pool, including replacement
+targets. Only directories can cover a mount or be an ancestor of one.
+
 `FileSystemMode` records the configured stack rather than performing a mount:
 
 - `ram_only`: the initial built-in VFS tree.
@@ -42,23 +91,137 @@ create and removal require write/execute access on the parent directory. `/tmp`
 is initialized as `01777`. RAM file buffers are separate from node metadata:
 the RAM filesystems of a VFS share 512 nodes (`max_ram_nodes`) and 48 writable
 payload buffers of 4096 bytes, with at most 64 children per directory. A
-directory entry is a list record embedded in its node (320 bytes per
-node on LP64); only a further hard link takes one of 64 pooled records.
+directory entry is a list record embedded in its node. Only a further hard
+link takes one of 64 pooled records. The boot mount at /dev/shm uses separate
+storage for regular files.
+Allocation tries the last released unlinked RAM node index first and wraps once
+through the pool. This hint owns no reference. A reusable node can keep
+its payload slot for the next writable file. Configuration clears it once
+before publication, including when it came from another node.
 Exhaustion of any of these is ENOSPC, as on tmpfs, and `statfs` (`df -i /tmp`)
 reports the free nodes and buffers. The boot archive may take at most
 `max_ram_nodes - ram_runtime_reserve` (256) nodes and is refused at boot
 beyond that, so that userland keeps room for sockets and runtime directories.
 Until ABI97 the tree had 128 nodes of 3320 bytes: the OS compositor fixture's
 105 archive entries and the boot-time nodes filled it exactly, and `mkdir`
-failed with ENOMEM. RAM, SimpleFS, boot-archive and FAT names
-are limited to 31 bytes (`max_path_segment`); a longer valid component is
-ENAMETOOLONG there, for lookups as for creations.
+failed with ENOMEM. RAM, SimpleFS and FAT names are limited to 31 bytes
+(`max_path_segment`). Lookup and creation return ENAMETOOLONG for longer
+components. The boot archive parser treats a component over 31 bytes as
+malformed input and rejects the archive with EINVAL.
+
+## RAM timestamps
+
+A RAM node carries the epoch time of its creation, its last change of contents
+or entries, and its last inode change (mode, owner, link count or name), read
+from the clock the runtime installs with `VirtualFileSystem::set_ram_clock`.
+Nodes made before that clock exists, or while no epoch time is known, report
+zero. Reading never changes the access time. `utimensat` sets both times.
+Without them a Linux program could not `stat` anything under `/run`: the Linux
+encoder refuses times of unknown origin.
+
+## Retained RAM lookup
+
+The built-in RAM tree and owned RAM mounts, including `/dev/shm`, support
+an optional positive directory index. DeviceFileSystem has its own implementation.
+Namespace admission, parent retention, mount crossing, permissions and
+child references are unchanged. Direct borrowed `RamNode::lookup()`, dot
+components, symlinks, misses and failed validation use the locked path.
+The borrowed `VirtualFileSystem::lookup()` walks retained components that
+can use the index before exposing the final identity.
+
+A retained lookup in the local RAM pool returns the child type under the
+child lock on both paths. Ordinary walks query full metadata once per
+parent for search permission and once on the final file for stat or open.
+POSIX stat holds one namespace admission through resolution, final metadata
+and release. Each access decision takes both effective IDs from one snapshot.
+Ordinary RAM stat and open use 2, 4 and 7 queries at depths 1, 3 and 6.
+Symlinks still need a size check. Other providers keep their checked child metadata query.
+
+The first build takes eight successful non-symlink component lookups without
+an entry change. An entry change resets partial progress. If the index served
+an ordinary read, invalidation restores the threshold to eight. Otherwise
+invalidation doubles it up to 128. Mutation hits alone do not cancel this
+backoff. Reusing the node for a new directory also restores the initial
+threshold.
+
+At the threshold the locked walk tries to build an immutable hash table
+in a reserved slot.
+It copies names and inode numbers under the directory and node locks. A failed
+try-lock, foreign child or pool pressure leaves the directory uncached. A
+reader searches under [RCU](rcu.md), tries the parent lock, rechecks the
+publication and parent inode, then tries the child lock and validates the
+inode before retaining it. No stale reader can touch a reused slot through
+an invalidated index. The guard ends before fallback or further traversal.
+
+During an entry change, successful intermediate lookups can warm stable
+ancestors. Final lookups, including destination and victim checks, do not
+advance construction. This also applies to the hard-link source and the
+initial lookup and retry of an `O_CREAT` open, even when the file exists.
+Mutation intent is independent of symlink policy. Hard links retain the
+final symlink itself and open still honors `O_NOFOLLOW` and `O_EXCL`.
+Mutation walks try the parent lock before loading and searching a published
+table. This keeps it alive without entering RCU for each ancestor. They use
+the same inode and reference checks and fall back to topology on contention.
+
+Every entry change clears the publication before editing the list, once its
+entry and access checks have passed. A repeated walk after a name conflict
+uses these lookups again, and the commit compares the retained nodes, so an
+index never decides which node a change applies to. Rename
+holds both directories across both invalidations and the move. New walks
+rebuild only after the directory warms up again. Reconfiguration drops any
+index on the reused node. Read-only replacement preserves the regular
+file's identity. The old index is queued after releasing the writer locks.
+Callbacks return only global storage, so mount retirement and VFS teardown
+need no callback into dead nodes. One pool of 32 slots covers all VFS
+instances, including construction and pending callbacks. Slots include
+the retirement head and are bounded by 4096 bytes each. At 24 charged
+slots optional builds stop until a slot is released. The maximum slot
+charge excludes the pool lock, counter, occupancy map and pool padding.
+
+`scripts/test_ram_directory.py` exercises retained lookup with simulated
+CPU identities, forced interleavings, concurrent writers and readers,
+mount retirement and pressure with a held reader. It reports both the
+full pool size and maximum slot charge. The direct VFS model starts with
+four uncached RAM ancestors and counts lookup topology acquisitions over
+32 create, rename and unlink cycles without preliminary reads. It then
+repeats 32 cycles per case with zero, seven or eight reads of a stable
+sibling before each mutation. A barrier after each mutation isolates the
+work from pool pressure. The model counts builds, invalidations, callbacks
+and sibling locks per mutation. RCU hits and lookup topology counts cover
+just the mutation walks. Separate cases measure rebuilding after ordinary
+hits, hard-link source resolution and POSIX `open(O_CREAT)`. Opening an
+existing file leaves the entry unchanged, so that case follows the open
+with a creation to count any retirement.
+
+### Measuring RAM lookup
+
+The default is locked lookup (`--ram_directory_index=n`). Opt in with
+`--ram_directory_index=y`. Both use the same node layout and admission.
+After runtime checks are armed, debug builds count ordinary retained RAM
+components per CPU. The runtime interrupt report prints cumulative
+`OK_SMP_RAM_LOOKUP` totals and the `indexed` setting. On 32-bit profiles
+the owner increments a high word on carry. A sequence counter lets a
+report retry if it overlaps the carry.
+
+| Fields | Population |
+| --- | --- |
+| `components`, `ram_topology` | Ordinary RAM lookups and their topology acquisitions, including misses |
+| `eligible`, `eligible_topology` | Successful non-symlink components and their topology acquisitions, including cold and refused indexes |
+
+A fallback takes one topology hold across node retries. Both pairs include
+retained components of borrowed VFS walks and mutation walks according
+to the populations above. They exclude direct borrowed node lookups, dot
+components and the locks that commit mutations. Compare deltas of
+`eligible_topology / eligible` for matching warm runs. The separate
+`OK_SMP_LOCKS` total includes non-lookup acquisitions. Compare throughput
+and mutation cost in release builds without lookup counters.
 
 ## Names, directory pages and sockets
 
 Pathname components and directory entries hold up to 255 bytes
 (`max_name_length`, Linux `NAME_MAX`); each filesystem refuses names beyond
-its own limit with ENAMETOOLONG, and ext4 stores the full 255 bytes (lookup,
+its own limit with ENAMETOOLONG. The ext4 block writer stores the full 255
+bytes (lookup,
 create, rename, link, unlink, readdir, htree and the durable writer's
 directory entries; statfs reports `name_max` 255). Before
 `fix/ext4-names-and-sockets` the single constant `max_path_segment = 32`
@@ -68,12 +231,47 @@ parser and the ext4 provider.
 `DirectoryListing` is one page of `directory_listing_capacity` (32) entries
 of 255-byte names, 12.6 KiB, near the old 64-entry, 31-byte page (10.5 KiB),
 because getdents and the providers keep a page on the 64 KiB kernel entry
-stacks. Larger directories are read in pages through `Node::list_from`
-(getdents does); RAM, FAT and ext4 directories page, devfs and sysfs
-directories fit one page (static assertions), and `Node::list()` of a larger
-directory fails with overflow. `VirtualFileSystem::list(path)` returns the
-first page: the rescue shell, the rescue file manager and the OS system GUI
-show at most 32 entries of a directory.
+stacks. Directory streams start at `Node::list_from(0)` and commit the
+provider's `next_directory_cookie` after each complete entry. RAM, FAT and
+ext4 advance by index. [Procfs](procfs.md#nodes-and-ended-processes) resumes
+by PID. Devfs and sysfs directories fit one page (static assertions).
+`Node::list()` of a larger directory fails with overflow.
+`VirtualFileSystem::list(path)` returns the first page. The rescue shell,
+the rescue file manager and the OS system GUI show at most 32 entries of a
+directory.
+
+RAM unlink, rmdir and rename act on the entries the VFS checked or start
+again. After four conflicts the fifth attempt excludes other RAM name
+changes. This includes rename on a RAM tree mounted through another VFS.
+Creation returns its own file even if its name is gone already. Nothing is
+created in a removed directory. A page of a directory is one consistent
+state. RAM creation, hard link, removal and rename check parent write and
+search access again at commit for callers subject to permission checks.
+Removal and rename also use the current owners and sticky bits. See
+[locking](locking.md).
+
+The VFS passes both retained entries (including an absent destination) and
+both resolution contexts to `Node::rename_checked`. Providers must verify
+the entries and permissions while committing. A provider with only the
+direct, name-based `rename` returns `Status::unsupported` through the VFS,
+which the Linux syscall interface maps to ENOSYS. Both ext4
+providers verify the inodes and parent access under their own serialization.
+A changed entry restarts the VFS walk. After four conflicts the fifth
+attempt excludes all RAM, ext4 and FAT name changes. The mounted metadata
+provider still requires a free destination for a cross-directory move
+and returns EEXIST if the checked destination exists.
+
+Unlink and rmdir pass the retained victim to `Node::remove_checked` outside
+the local RAM pool. Both ext4 providers and FAT compare it with the live
+entry under provider serialization before any write. A replacement restarts
+the walk as for rename. FAT creation and removal also take the name gate.
+At commit, ext4 and FAT return ENOTEMPTY if a directory has children,
+even if it grew after inspection or spans multiple listing pages.
+Mount protection still returns EBUSY.
+Providers with only name-based removal return ENOSYS through the VFS.
+For checked callers, ext4 also verifies parent write and search permission
+at commit for creation, hard links and removal where supported. Removal
+checks sticky ownership against the current victim.
 
 AF_UNIX pathname sockets bind in the RAM namespace and, with the durable
 ext4 writer, on ext4: `bind` creates a socket inode (mode `S_IFSOCK`, directory
@@ -83,28 +281,37 @@ retained, so `connect` finds the listener by identity), and the binding's
 release releases it like any retained path, outside the scheduler's
 `ofd_table` lock. `unlink` removes the inode like a blockless file. The
 read-only and non-durable ext4 profiles and the mounted-metadata lane refuse
-socket creation (EOPNOTSUPP); the mounted-metadata lane also keeps its own
-31-byte namespace planner limit (`include/ok/fs/ext4/dir.hpp`).
+socket creation (EOPNOTSUPP). The mounted metadata provider enforces its
+31-byte planner limit at lookup, creation, rename and removal
+(`include/ok/fs/ext4/dir.hpp`).
 
 Overwrites preserve bytes beyond the written range, zero-length writes preserve
 file size, reads beyond EOF return zero, and extension fills holes with zeros.
 `O_TRUNC` and whole-file replacement explicitly truncate. Native `readv`/`writev`
 use checked user buffers; `pread`/`pwrite` preserve the shared open-file offset.
 `fsync` and `fdatasync` reach the node's synchronization operation. RAM nodes
-have no persistent backing; ext4 issues device FLUSH.
+have no persistent backing. Durable ext4 can [split automatic commits, truncate and sync](ext4-storage.md#split-checkpoints-on-a-durable-mount)
+and waits for device FLUSH. Long file transfers use [scheduler
+continuations](scheduler.md#file-syscall-continuations).
 
 ## Page cache skeleton
 
 `fs::FilePageCache` (`ok/fs/page_cache.hpp`) holds the page-sized contents of
-one file and is owned by its VFS node; `Node::page_cache()` exposes it and
-returns null for providers that keep uncached `read`/`write`. No provider binds
-one yet: it is the base for shared file mappings and storage write-back, and it
-never performs backing-store I/O itself.
+one file and is owned by its VFS node. `Node::page_cache()` exposes it and
+returns null for providers without mapped-file support. Only writable
+durable ext4 with page memory supplied at mount currently opts in.
+A frozen mount stops exposing its caches. The cache
+stays under provider control. It never performs backing-store I/O itself.
+The [shared mapping contract](memory.md#ordinary-shared-files) uses a
+native frame for each mapped page and the provider's ordinary write path
+to transfer changes to its storage cache.
 
 Pages are frames of kind `page_cache` from the kernel allocator, charged to the
 cache's page account; the sorted page index grows through the kernel slab and
 is charged to the cache in bytes. Per-page state is the frame's descriptor:
-uptodate and dirty flags and a pin count for mappings and in-flight I/O.
+uptodate, dirty and submitted flags and a pin count for mappings and in-flight I/O.
+A submitted page stays dirty until the provider marks it clean. A new dirty
+mark cancels the submission even when the page was already dirty.
 `obtain()` returns an existing page or a new zeroed one that is not uptodate;
 only an uptodate page can become dirty; `next_dirty()` walks dirty pages in file
 order for write-back, which then marks them clean. `evict_clean()` releases
@@ -130,10 +337,12 @@ inline extents with at most four physical runs. Journals, metadata checksums,
 writes. See [Device-backed ext4](ext4-storage.md) for the complete format and
 capacity limits.
 
-Before mutation, ext4 marks the superblock unclean and flushes it. Successful
-synchronization marks it clean only when no unlinked open inode remains.
-Interrupted mutation requires offline `e2fsck` before a writable mount; the
-implementation does not provide journal recovery or crash-atomic updates.
+Before mutation, the non-journalled writer marks the superblock unclean
+and flushes it. Sync marks it clean only when no unlinked open inode
+remains. Interrupted mutation requires offline `e2fsck` before a writable
+mount. The [durable writer](ext4-storage.md) checkpoints the journal on
+sync and retains the recovery marker while an open orphan still needs
+reclamation, including after rename over an open file.
 
 ObfuscationOS supplies real Virtio disk transports for i386, x86_64, arm32,
 aarch64, rv32, rv64, loongarch64, mips, mips64 and ppc. Device and reboot-persistence
@@ -154,3 +363,44 @@ provide the distribution's mounted writable root.
 validates the superblock and reads raw blocks from an image span or block
 device; inode traversal and writable VFS nodes are implemented by
 `Ext4FileSystem`, not by this older reader.
+
+## Shared memory directory
+
+After root selection the kernel mounts a root-owned RAM filesystem at
+`/dev/shm` with mode 01777. Devfs provides the empty mount point.
+ObfuscationOS must supply that directory when it supplies its own
+`/dev`. If a foreign namespace lacks the mount point, boot continues
+without the mount and logs one `OK_SHM skipped` line.
+
+Only the kernel's bare RAM root with its own uncovered `/dev` creates
+a missing directory. The exclusive namespace gate protects the free mount
+slot through creation and attachment. A failed attachment removes the new
+directory. Shutdown detaches the mount after draining process resources.
+
+When the native runtime mounts /dev/shm, each new regular file in its tree
+gets a shared-memory file from the native memfd store. The runtime binds
+the page pool and registers the store with the scheduler before mounting.
+The boot entropy hook can create and size files on the mounted tree.
+The RAM inode supplies the name, owner, mode, fixed timestamps and link
+count. Directory listing,
+exclusive creation, sticky-directory checks, hard links and rename use the
+usual RAM paths. All opens share the same contents and size. Truncation,
+positioned I/O and append operate on the backing file. F_GET_SEALS returns
+F_SEAL_SEAL (1), as on Linux tmpfs. Further seals are refused.
+
+An empty file uses no payload frames. Growth allocates a zeroed frame per
+additional page and clears newly exposed bytes in the old partial page,
+even if a mapping wrote past EOF. A positioned write beyond EOF leaves a
+zero-filled gap. A zero-length append leaves the description offset unchanged.
+The allocated count in stat uses 512-byte units. Statfs
+reports a mount budget of half the managed native frames in 4096-byte
+blocks, with the existing RAM node limits. Unlink or rename over the last
+name preserves the data and its charge through the last open reference and
+[mapping](memory.md#linux-file-mappings). A pinned frame still counts
+against the mount until the pool frees it. Recreating the name creates a
+different file. Shutdown detaches the mount before checking the shared
+file ledger.
+
+Standalone VFS users that mount without the native store keep the buffer
+implementation, including its limit of 16 of the 48 RAM buffers. Other RAM
+mounts and non-regular nodes keep their existing storage.

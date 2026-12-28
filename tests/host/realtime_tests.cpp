@@ -1,4 +1,6 @@
+#include "../../src/arch/ppc/rtc.hpp"
 #include "ok/time/epoch.hpp"
+#include "ok/time/public_clock.hpp"
 #include "ok/time/rtc.hpp"
 
 #include <array>
@@ -16,7 +18,7 @@ struct Bus
     std::array<u32, 1024> words{};
     std::array<u32, 1024> trace{};
     usize count{};
-    bool tear{}, stop{}, goldfish{};
+    bool stop{}, goldfish{};
     u64 goldfish_value{};
     u32 latched{};
 
@@ -32,10 +34,6 @@ struct Bus
         if (goldfish && offset == 4)
         {
             return latched;
-        }
-        if (tear && offset == 0x2c)
-        {
-            return (words[offset / 4] += 16);
         }
         if (stop && count > 9 && offset == 0x0c)
         {
@@ -88,25 +86,357 @@ void registers()
         assert(value.value().time.nanoseconds == raw % 1000000000);
         assert(fish.count == 2 && fish.trace[0] == 0 && fish.trace[1] == 4);
     }
+}
 
-    Bus loong{};
-    assert(read_ls7a(loong).status().code() == StatusCode::unsupported);
-    loong = {};
-    loong.words[0x40 / 4] = (1 << 11) | (1 << 8);
-    loong.words[0x30 / 4] = 124;
-    loong.words[0x2c / 4] = (2u << 26) | (29u << 21) | (12u << 16) | (34u << 10) | (56u << 4) | 15;
-    value = read_ls7a(loong);
-    assert(value && value.value().time == (EpochTime{1709210096, 0}));
-    loong.count = 0;
-    loong.words[0x30 / 4] = 200;
-    assert(read_ls7a(loong).status().code() == StatusCode::invalid_argument); // 2100 is not leap.
-    loong.count = 0;
-    loong.words[0x30 / 4] = 0xffffffff;
-    assert(read_ls7a(loong).status().code() == StatusCode::overflow);
-    loong.count = 0;
-    loong.words[0x30 / 4] = 124;
-    loong.tear = true;
-    assert(read_ls7a(loong).status().code() == StatusCode::io_error && loong.count == 257);
+struct Toy
+{
+    Calendar now{2024, 2, 29, 12, 34, 56};
+    u32 control{}, writes{}, reads{}, tick_at{};
+    bool absent{}, stop{}, tear{}, stop_first_pair{};
+
+    void write(u32 offset, u32 value)
+    {
+        assert(offset == 0x40 && (control & 0x900) != 0x900 && value == (control | 0x900));
+        ++writes;
+        assert(writes == 1);
+        if (!absent)
+        {
+            control = value;
+        }
+    }
+
+    u32 read(u32 offset)
+    {
+        if (offset == 0x40)
+        {
+            return (stop && reads) || (stop_first_pair && reads == 4) ? control & ~0x100u : control;
+        }
+        ++reads;
+        assert((control & 0x900) == 0x900 && reads <= 256);
+        if (reads == tick_at)
+        {
+            now = {2000, 1, 1, 0, 0, 0};
+        }
+        if (offset == 0x30)
+        {
+            return now.year - 1900;
+        }
+        assert(offset == 0x2c);
+        const u32 seconds = tear ? reads % 60 : now.second;
+        return (now.month << 26) | (now.day << 21) | (now.hour << 16) | (now.minute << 10) | (seconds << 4)
+               | (reads & 15);
+    }
+};
+
+void check_source(Result<EpochReading> value, EpochSource source, i64 seconds)
+{
+    assert(value && value.value().time == (EpochTime{seconds, 0}));
+    assert(value.value().source == source && value.value().resolution_ns == nanoseconds_per_second);
+    RealtimeClock clock;
+    assert(clock.initialize_boot(value.value(), {1, 1}, {2, 1}, 1));
+    assert(clock.boot_info().source == source);
+    const auto later = clock.read({1000000002, 1});
+    assert(later && later.value().origin == RealtimeOrigin::boot_rtc && later.value().value.seconds == seconds + 1);
+    assert(clock.set({1893456000, 250000000}, {1000000002, 1}, 1));
+    const auto adjusted = clock.read({2000000002, 1});
+    assert(adjusted && adjusted.value().origin == RealtimeOrigin::administrator_software);
+    assert((adjusted.value().value == EpochTime{1893456001, 250000000}) && clock.boot_info().source == source);
+    const auto legacy = native_time_seconds<4>(value.value().time);
+    if (seconds > 2147483647)
+    {
+        assert(legacy.status().code() == StatusCode::overflow);
+    }
+    else
+    {
+        assert(legacy && legacy.value() == seconds);
+    }
+}
+
+void toy_registers()
+{
+    Bus read_only{};
+    assert(read_ls7a(read_only).status().code() == StatusCode::unsupported);
+    for (u32 initial : {0u, 0x2100u, 0x800u, 0x2900u})
+    {
+        Toy toy{.control = initial};
+        check_source(read_ls7a(toy), EpochSource::ls7a, 1709210096);
+        assert(toy.control == (initial | 0x900) && toy.writes == (initial != 0x2900));
+    }
+    Toy missing{.absent = true};
+    assert(read_ls7a(missing).status().code() == StatusCode::unsupported && !missing.reads);
+    Toy floating{.control = ~u32{0}};
+    assert(!read_ls7a(floating) && !floating.writes && !floating.reads);
+    Toy stopped{.stop = true};
+    assert(!read_ls7a(stopped));
+    Toy interrupted{.tick_at = 2, .stop_first_pair = true};
+    assert(read_ls7a(interrupted).status().code() == StatusCode::io_error && interrupted.reads == 4);
+    Toy unstable{.tear = true};
+    assert(read_ls7a(unstable).status().code() == StatusCode::io_error && unstable.reads == 256);
+    for (u32 tick = 1; tick <= 4; ++tick)
+    {
+        Toy toy{.now = {1999, 12, 31, 23, 59, 59}, .tick_at = tick};
+        check_source(read_ls7a(toy), EpochSource::ls7a, 946684800);
+    }
+    for (auto invalid : {Calendar{1969, 12, 31}, Calendar{2100, 2, 29}, Calendar{2024, 0, 1}, Calendar{2024, 1, 1, 24}})
+    {
+        Toy toy{.now = invalid};
+        assert(read_ls7a(toy).status().code() == StatusCode::invalid_argument);
+    }
+    Toy overflow{.now = {1899, 1, 1}};
+    assert(read_ls7a(overflow).status().code() == StatusCode::overflow);
+    Toy too_late{.now = {10000, 1, 1}};
+    assert(read_ls7a(too_late).status().code() == StatusCode::overflow);
+}
+
+// Byte transfers at the MPC controller, including the dummy read and STOP.
+// The DS1338 address pointer must be the only byte sent to the slave.
+struct Mpc
+{
+    std::array<u8, 8> rtc{0x56, 0x34, 0x12, 5, 0x29, 2, 0x24, 0};
+    u8 status{0x81}, control{}, data{}, fault{};
+    unsigned fail_at{}, tick_at{}, bytes{}, starts{}, stops{}, received{}, polls{};
+    bool unstable{}, delay{};
+    bool latch{};
+    std::array<u8, 8> captured{};
+
+    void transfer()
+    {
+        assert(!(status & 2));
+        ++bytes;
+        status = bytes == fail_at ? fault : 0xa2;
+        delay = true;
+    }
+
+    void write(u32 offset, u8 value)
+    {
+        if (offset == 0x0c)
+        {
+            assert(!(value & 0x12));
+            status = value;
+            return;
+        }
+        if (offset == 0x08)
+        {
+            if (value == 0xb0)
+            {
+                assert(control == 0x80 && !(status & 0x20));
+                ++starts;
+                bytes = 0;
+                status |= 0x20;
+            }
+            else if (value == 0x80)
+            {
+                if (control & 0x20)
+                {
+                    ++stops;
+                }
+                status &= ~0x20;
+            }
+            else
+            {
+                assert(
+                    (value == 0xb4 && bytes == 2) || (value == 0xa0 && bytes == 3) || (value == 0xa8 && bytes == 10)
+                );
+            }
+            control = value;
+            return;
+        }
+        constexpr u8 sent[]{0xd0, 0, 0xd1};
+        assert(offset == 0x10 && bytes < 3 && value == sent[bytes]);
+        assert(control == (bytes == 2 ? 0xb4 : 0xb0));
+        if (bytes == 2)
+        {
+            captured = rtc;
+        }
+        transfer();
+    }
+
+    u8 read(u32 offset)
+    {
+        if (offset == 0x0c)
+        {
+            ++polls;
+            assert(polls < 5000);
+            if (delay)
+            {
+                delay = false;
+                return 0x20;
+            }
+            return status;
+        }
+        assert(offset == 0x10 && !(status & 2));
+        u8 result = data;
+        if (bytes == 11)
+        {
+            assert(control == 0x80);
+            return result;
+        }
+        assert(bytes >= 3 && bytes < 11 && control == (bytes == 10 ? 0xa8 : 0xa0));
+        if (++received == tick_at)
+        {
+            rtc = {0, 0, 0, 2, 1, 1, 0x24, 0};
+        }
+        data = unstable && bytes == 3 ? starts : (latch ? captured : rtc)[bytes - 3];
+        transfer();
+        return result;
+    }
+};
+
+void diagnostic_reading()
+{
+    using arch::ppc::read_ds1338;
+    for (bool busy : {false, true})
+    {
+        Mpc bus{.status = static_cast<u8>(busy ? 0x20 : 0x81)};
+        RealtimeClock clock;
+        const auto diagnostic = read_ds1338(bus);
+        assert(diagnostic.ok() != busy && clock.boot_info().state == AnchorState::uninitialized);
+        std::printf("RTC_ANCHOR available=%d skipped uninitialized\n", diagnostic.ok());
+
+        bus.status = busy ? 0x81 : 0x20;
+        const auto reading = read_ds1338(bus);
+        if (busy)
+        {
+            assert(reading && clock.initialize_boot(reading.value(), {1, 1}, {2, 1}, 1));
+            assert(clock.boot_info().state == AnchorState::ready);
+            std::puts("RTC_ANCHOR available=0 idle ready");
+        }
+        else
+        {
+            assert(!reading && !clock.reject_boot(reading.status()));
+            assert(clock.boot_info().state == AnchorState::unavailable);
+            std::puts("RTC_ANCHOR available=1 busy unavailable");
+        }
+    }
+}
+
+void ds1338_registers()
+{
+    using arch::ppc::read_ds1338;
+    Mpc mpc{};
+    check_source(read_ds1338(mpc), EpochSource::ds1338, 1709210096);
+    assert(mpc.starts == 2 && mpc.stops == 2 && mpc.received == 16);
+    for (u8 status : {0xff, 0x20})
+    {
+        Mpc busy{.status = status};
+        assert(!read_ds1338(busy) && !busy.control && !busy.starts);
+    }
+    for (unsigned byte = 1; byte <= 11; ++byte)
+    {
+        // Stuck, arbitration lost, missing transfer complete, lost bus.
+        for (u8 status : {0x20, 0xb2, 0x22, 0x82})
+        {
+            Mpc bad{.fault = status, .fail_at = byte};
+            assert(!read_ds1338(bad) && bad.stops == 1 && bad.bytes == byte);
+        }
+        if (byte <= 3)
+        {
+            for (u8 status : {0x21, 0xa3})
+            {
+                Mpc nack{.fault = status, .fail_at = byte};
+                assert(!read_ds1338(nack) && nack.stops == 1 && nack.bytes == byte);
+            }
+        }
+    }
+
+    for (auto [index, value] : std::initializer_list<std::pair<unsigned, u8>>{
+             {0, 0x80},
+             {0, 0x60},
+             {0, 0x1a},
+             {1, 0x60},
+             {1, 0x0f},
+             {2, 0x24},
+             {2, 0x40},
+             {2, 0x53},
+             {2, 0x92},
+             {3, 0},
+             {3, 8},
+             {3, 4},
+             {4, 0x30},
+             {5, 0x82},
+             {6, 0x23},
+             {6, 0xfa},
+             {7, 0x20},
+             {7, 0x40}
+         })
+    {
+        Mpc corrupt{};
+        corrupt.rtc[index] = value;
+        assert(!read_ds1338(corrupt));
+    }
+    Mpc leap{.rtc = {0, 0, 0x52, 3, 0x29, 2, 0, 0x93}};
+    check_source(read_ds1338(leap), EpochSource::ds1338, 951782400);
+    Mpc noon{.rtc = {0, 0, 0x72, 3, 0x29, 2, 0, 0}};
+    check_source(read_ds1338(noon), EpochSource::ds1338, 951825600);
+    Mpc last{.rtc = {0x59, 0x59, 0x23, 5, 0x31, 0x12, 0x99, 0}};
+    check_source(read_ds1338(last), EpochSource::ds1338, 4102444799);
+    // Outside its era QEMU can encode 1970 as 66, but retains Thursday.
+    Mpc wrapped{.rtc = {0, 0, 0, 5, 1, 1, 0x66, 0}};
+    assert(!read_ds1338(wrapped));
+    for (unsigned tick = 1; tick <= 9; ++tick)
+    {
+        Mpc roll{.rtc = {0x59, 0x59, 0x23, 1, 0x31, 0x12, 0x23, 0}, .tick_at = tick};
+        check_source(read_ds1338(roll), EpochSource::ds1338, 1704067200);
+        assert(roll.starts == roll.stops);
+    }
+    for (unsigned tick = 1; tick <= 8; ++tick)
+    {
+        Mpc roll{.rtc = {0x59, 0x59, 0x23, 1, 0x31, 0x12, 0x23, 0}, .tick_at = tick, .latch = true};
+        check_source(read_ds1338(roll), EpochSource::ds1338, 1704067200);
+        assert(roll.starts == 3 && roll.stops == 3);
+    }
+    // A later good pair cannot restore confidence after a reported stop.
+    for (unsigned field : {0u, 7u})
+    {
+        Mpc interrupted{.tick_at = 5, .latch = true};
+        interrupted.rtc[field] |= field == 0 ? 0x80 : 0x20;
+        assert(read_ds1338(interrupted).status().code() == StatusCode::io_error && interrupted.stops == 1);
+    }
+    Mpc unstable{.unstable = true};
+    assert(!read_ds1338(unstable) && unstable.starts == 8 && unstable.stops == 8);
+}
+
+void board_vector(Calendar date, i64 expected)
+{
+    if (date.year >= 1970)
+    {
+        Toy toy{.now = date};
+        check_source(read_ls7a(toy), EpochSource::ls7a, expected);
+    }
+    if (date.year >= 2000 && date.year <= 2099)
+    {
+        const auto bcd = [](u32 value) { return static_cast<u8>(16 * (value / 10) + value % 10); };
+        const auto weekday = static_cast<u8>((expected / 86400 + 4) % 7 + 1);
+        Mpc mpc{
+            .rtc = {
+                bcd(date.second),
+                bcd(date.minute),
+                bcd(date.hour),
+                weekday,
+                bcd(date.day),
+                bcd(date.month),
+                bcd(date.year - 2000),
+                0
+            }
+        };
+        check_source(arch::ppc::read_ds1338(mpc), EpochSource::ds1338, expected);
+    }
+}
+
+void time32_boundary()
+{
+    for (u32 second : {7u, 8u})
+    {
+        const i64 expected = 2147483640LL + second;
+        Toy toy{.now = {2038, 1, 19, 3, 14, second}};
+        check_source(read_ls7a(toy), EpochSource::ls7a, expected);
+        Mpc mpc{.rtc = {static_cast<u8>(second), 0x14, 3, 3, 0x19, 1, 0x38, 0}};
+        check_source(arch::ppc::read_ds1338(mpc), EpochSource::ds1338, expected);
+    }
+    Toy last{.now = {2106, 2, 7, 6, 28, 15}};
+    check_source(read_ls7a(last), EpochSource::ls7a, 4294967295);
+    Toy next{.now = {2106, 2, 7, 6, 28, 16}};
+    check_source(read_ls7a(next), EpochSource::ls7a, 4294967296);
 }
 
 // An MC146818 behind its index pair: a calendar shown in one of the four
@@ -419,6 +749,10 @@ void anchors()
 int main()
 {
     registers();
+    toy_registers();
+    diagnostic_reading();
+    ds1338_registers();
+    time32_boundary();
     cmos_registers();
     anchors();
     for (Calendar bad :
@@ -441,6 +775,7 @@ int main()
     {
         auto actual = calendar_epoch({year, month, day, hour, minute, second});
         assert(actual && actual.value().seconds == expected && actual.value().nanoseconds == 0);
+        board_vector({year, month, day, hour, minute, second}, expected);
         cmos_vector({year, month, day, hour, minute, second}, expected);
         ++count;
     }

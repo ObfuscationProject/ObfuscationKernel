@@ -197,6 +197,7 @@ void operations(const Bytes& clean)
     auto& service = s->service;
     auto before = service.stat("/journal/seed");
     CHECK(before);
+    CHECK(before.value().uid == 1000 && before.value().gid == 1001);
     CHECK(before.value().blocks == 8 && before.value().attributes.has(Attribute::blocks512));
     CHECK(before.value().attributes.access.source == TimestampSource::maintained_ext4);
     const auto fd = service.open("/journal/seed", posix::o_RDONLY);

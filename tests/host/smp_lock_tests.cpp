@@ -679,9 +679,15 @@ void check_rank_table()
     static_assert(smp::lock_class(smp::LockRank::files) == smp::LockClass::spin);
     static_assert(
         smp::LockRank::vfs_namespace < smp::LockRank::ofd_position
-        && smp::LockRank::ofd_position < smp::LockRank::fs_provider
+        && smp::LockRank::ofd_position < smp::LockRank::mapped_file
+        && smp::LockRank::mapped_file < smp::LockRank::fs_provider
         && smp::LockRank::fs_provider < smp::LockRank::block_request && smp::LockRank::block_request < smp::LockRank::mm
-        && smp::LockRank::mm < smp::LockRank::files
+        && smp::LockRank::mm < smp::LockRank::console_writer && smp::LockRank::console_writer < smp::LockRank::files
+    );
+    static_assert(
+        smp::LockRank::page_cache < smp::LockRank::window && smp::LockRank::window < smp::LockRank::module_maps
+        && smp::LockRank::module_maps < smp::LockRank::module_files
+        && smp::LockRank::window < smp::LockRank::monotonic_clock
     );
     static_assert(
         smp::LockRank::futex_bucket < smp::LockRank::futex_bucket_second
@@ -696,6 +702,7 @@ void check_rank_table()
         && smp::LockRank::hotplug_request < smp::LockRank::console
         && smp::LockRank::console < smp::LockRank::runtime_status
         && smp::LockRank::runtime_status < smp::LockRank::driver_abi
+        && smp::LockRank::driver_abi < smp::LockRank::pci_config
     );
     static_assert(smp::bottom_half_floor == smp::LockRank::device && smp::top_half_floor == smp::LockRank::irq_router);
     static_assert(

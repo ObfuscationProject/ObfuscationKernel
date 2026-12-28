@@ -174,14 +174,26 @@ struct CountedNode final : fs::Node
         return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
     }
 
-    Status rename(std::string_view, fs::Node&, std::string_view) override
+    Result<bool> rename_checked(
+        std::string_view old_name,
+        fs::Node& destination,
+        std::string_view new_name,
+        const fs::RenameCheck& check
+    ) override
     {
+        CHECK(lookup(old_name) == &check.source && destination.lookup(new_name) == check.target);
         ++mutations;
-        return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
+        return fail_mutation ? Result<bool>{Status::no_space("primary mutation failure")} : Result<bool>{true};
     }
 
-    Status remove(std::string_view, bool) override
+    Status remove_checked(
+        std::string_view name,
+        bool,
+        const ok::fs::ResolveContext&,
+        ok::fs::RemovalCheck* check
+    ) override
     {
+        CHECK(check && lookup(name) == &check->victim);
         ++mutations;
         return fail_mutation ? Status::no_space("primary mutation failure") : Status{};
     }
