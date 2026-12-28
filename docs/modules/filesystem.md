@@ -109,6 +109,16 @@ failed with ENOMEM. RAM, SimpleFS and FAT names are limited to 31 bytes
 components. The boot archive parser treats a component over 31 bytes as
 malformed input and rejects the archive with EINVAL.
 
+## RAM timestamps
+
+A RAM node carries the epoch time of its creation, its last change of contents
+or entries, and its last inode change (mode, owner, link count or name), read
+from the clock the runtime installs with `VirtualFileSystem::set_ram_clock`.
+Nodes made before that clock exists, or while no epoch time is known, report
+zero. Reading never changes the access time. `utimensat` sets both times.
+Without them a Linux program could not `stat` anything under `/run`: the Linux
+encoder refuses times of unknown origin.
+
 ## Retained RAM lookup
 
 The built-in RAM tree and owned RAM mounts, including `/dev/shm`, support
