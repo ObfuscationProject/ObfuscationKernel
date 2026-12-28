@@ -1437,22 +1437,21 @@ i64 dispatch(
                 return -9;
             }
             auto* open = pin.get();
+            std::array<u8, 4> bytes{};
+            const auto address = static_cast<uptr>(a[2] & Codec::word_mask);
+            // Linux takes FIONBIO on every open file, sockets and terminals
+            // included; it is F_SETFL for the one flag.
+            if (request_number == Pipe::fionbio)
+            {
+                if (!uaccess::copy_from_user(space, bytes.data(), address, 4))
+                {
+                    return -14;
+                }
+                open->flags.update(posix::o_NONBLOCK, lu::UnixPathCodec<Profile>::load(bytes) ? posix::o_NONBLOCK : 0);
+                return 0;
+            }
             if (open->pipe != sched::invalid_description && open->unix_write_pipe == sched::invalid_description)
             {
-                std::array<u8, 4> bytes{};
-                const auto address = static_cast<uptr>(a[2] & Codec::word_mask);
-                if (request_number == Pipe::fionbio)
-                {
-                    if (!uaccess::copy_from_user(space, bytes.data(), address, 4))
-                    {
-                        return -14;
-                    }
-                    open->flags.update(
-                        posix::o_NONBLOCK,
-                        lu::UnixPathCodec<Profile>::load(bytes) ? posix::o_NONBLOCK : 0
-                    );
-                    return 0;
-                }
                 const auto info = kernel.scheduler().pipe_readiness(open->pipe);
                 if (!info)
                 {

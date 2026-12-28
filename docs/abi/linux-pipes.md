@@ -30,6 +30,7 @@ at most PIPE_BUF (4096) reserves space for the whole request before
 publishing any byte. Larger writes can commit a prefix. FIONREAD copies
 the unread byte count to a target int. FIONBIO changes O_NONBLOCK on
 the open description, including its duplicates and inherited descriptors.
+Every open file takes it, sockets and terminals included, as in Linux.
 It updates only that bit in the shared atomic status word. F_GETFL decodes
 one snapshot, and pipe I/O checks the same word before parking.
 
