@@ -100,7 +100,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: hosted-suite-shard-${{ matrix.shard }}
-          path: ${{ runner.temp }}/hosted-suite/*.log
+          path: ${{ runner.temp }}/hosted-suite/**/*.log
   build-and-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 90

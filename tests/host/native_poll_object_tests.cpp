@@ -338,6 +338,7 @@ struct Owner
 {
     ProcessId pid{};
     std::array<ThreadId, sched::max_threads_per_process> tids{};
+    usize threads{};
     i32 read_fd{}, write_fd{};
     u16 read_description{}, write_description{};
 };
@@ -354,6 +355,7 @@ Owner create_owner(Kernel& kernel, usize threads)
     auto* process = kernel.scheduler().find(owner.pid);
     CHECK(native::prepare_native_thread(process->leader()));
     owner.tids[0] = process->leader().tid;
+    owner.threads = threads;
     for (usize i = 1; i < threads; ++i)
     {
         auto peer = kernel.scheduler().create_thread_prepared(
@@ -551,7 +553,7 @@ void pressure_and_cleanup(Kernel& kernel)
     const auto ready_outputs = mock::outputs;
     CHECK(kernel.scheduler().close_descriptor(kernel.scheduler().find(owners[1].pid)->resources(), owners[1].write_fd));
     CHECK(mock::outputs == ready_outputs);
-    for (auto tid : owners[1].tids)
+    for (auto tid : std::span(owners[1].tids).first(owners[1].threads))
     {
         CHECK(
             kernel.scheduler().find_thread(owners[1].pid, tid)->wait_registration.completion()
@@ -568,7 +570,7 @@ void pressure_and_cleanup(Kernel& kernel)
     CHECK(mock::outputs == ready_outputs + 8);
     CHECK(native::poll_objects.accounting().live_objects == held.size() + 49);
     CHECK(kernel.scheduler().open_description(owners[1].read_description)->references == 1);
-    for (auto tid : owners[1].tids)
+    for (auto tid : std::span(owners[1].tids).first(owners[1].threads))
     {
         CHECK(!native::poll_object(owners[1].pid, tid).pool);
     }
@@ -601,7 +603,7 @@ void pressure_and_cleanup(Kernel& kernel)
         CHECK(native::step(kernel));
         CHECK(mock::outputs == exec_outputs);
     }
-    for (auto tid : owners[3].tids)
+    for (auto tid : std::span(owners[3].tids).first(owners[3].threads))
     {
         CHECK(!native::poll_object(owners[3].pid, tid).pool);
     }
