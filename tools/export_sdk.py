@@ -469,6 +469,68 @@ def require_uapi_records(code: str, records: dict[str, str], label: str) -> None
             raise ValueError(f"kernel SDK {label} UAPI record mismatch: " + name)
 
 
+NATIVE_AUDIO_PROFILE = "ok.audio.playback.v1"
+NATIVE_AUDIO_HEADERS = (
+    "ok/audio/device.hpp", "ok/audio/service.hpp", "ok/audio/node.hpp",
+    "ok/core/module_abi.hpp", "ok/uapi/audio.h", "ok/arch/pci_config.hpp",
+    "ok/interrupt/platform.hpp", "ok/interrupt/irq_chip.hpp",
+)
+NATIVE_AUDIO_DEFINES = {
+    "OK_AUDIO_UAPI_VERSION": "1U", "OK_AUDIO_S16LE": "1U", "OK_AUDIO_RATE": "48000U",
+    "OK_AUDIO_CHANNELS": "2U", "OK_AUDIO_PERIOD_FRAMES": "960U", "OK_AUDIO_PERIOD_BYTES": "3840U",
+    "OK_AUDIO_PERIODS": "6U", "OK_AUDIO_TARGET": "5U", "OK_AUDIO_REFILL": "3U",
+    "OK_AUDIO_ACQUIRED": "1U", "OK_AUDIO_CONFIGURED": "2U", "OK_AUDIO_PREPARED": "3U",
+    "OK_AUDIO_RUNNING": "4U", "OK_AUDIO_DRAINING": "5U", "OK_AUDIO_XRUN": "6U",
+    "OK_AUDIO_POSITION_UNCERTAIN": "1U",
+    "OK_AUDIO_IOC_GET_INFO": "0x6f410001U", "OK_AUDIO_IOC_ACQUIRE": "0x6f410002U",
+    "OK_AUDIO_IOC_CONFIGURE": "0x6f410003U", "OK_AUDIO_IOC_PREPARE": "0x6f410004U",
+    "OK_AUDIO_IOC_START": "0x6f410005U", "OK_AUDIO_IOC_GET_STATUS": "0x6f410006U",
+    "OK_AUDIO_IOC_DRAIN": "0x6f410007U", "OK_AUDIO_IOC_DROP": "0x6f410008U",
+    "OK_AUDIO_IOC_RELEASE": "0x6f410009U", "OK_AUDIO_IOC_SESSION": "0x6f41000aU",
+}
+NATIVE_AUDIO_RECORDS = {
+    "ok_audio_info": "{ uint32_t size; uint32_t version; uint64_t session; uint32_t active; "
+                     "uint32_t format; uint32_t rate; uint32_t channels; uint32_t period_frames; "
+                     "uint32_t periods; uint32_t target; uint32_t refill; char name[48]; uint32_t reserved[2]; }",
+    "ok_audio_session": "{ uint32_t size; uint32_t version; uint64_t generation; uint32_t active; uint32_t reserved; }",
+    "ok_audio_lease": "{ uint32_t size; uint32_t version; uint64_t session; uint64_t generation; uint32_t reserved[2]; }",
+    "ok_audio_config": "{ uint32_t size; uint32_t version; uint64_t session; uint64_t generation; uint32_t format; "
+                       "uint32_t rate; uint32_t channels; uint32_t period_frames; uint32_t periods; uint32_t reserved; }",
+    "ok_audio_status": "{ uint32_t size; uint32_t version; uint64_t session; uint64_t generation; uint64_t epoch; "
+                       "uint64_t submitted_frames; uint64_t completed_frames; uint64_t discarded_frames; "
+                       "uint64_t underruns; uint64_t missed_refills; uint64_t timestamp_ns; uint32_t state; "
+                       "uint32_t queued_periods; uint32_t available_periods; uint32_t latency_frames; "
+                       "uint32_t error; uint32_t flags; }",
+}
+
+
+def validate_native_audio_profile(headers: Path) -> None:
+    """Require the playback publication and the matching fixed-width mixer interface."""
+    for name in NATIVE_AUDIO_HEADERS:
+        if not (headers / name).is_file():
+            raise ValueError("kernel SDK audio header missing: " + name)
+    device = shared_file_contract_code((headers / "ok/audio/device.hpp").read_text())
+    interface = re.findall(r'constexpr\s+std::string_view\s+playback_interface\{"([^"]+)"\};', device)
+    if interface != [NATIVE_AUDIO_PROFILE] or "class PlaybackDevice" not in device:
+        raise ValueError("kernel SDK audio playback interface mismatch")
+    compact = " ".join(device.split())
+    for declaration in ("constexpr u32 position_uncertain = 1;", "constexpr u32 position_underrun = 2;",
+                        "enum class Outcome : u32 { consumed, underrun, lost, missed_refill, };",
+                        "struct Position { u64 submitted; u64 completed; u64 timestamp_ns; u32 available; "
+                        "u32 latency_frames; u32 flags{}; };"):
+        if compact.count(declaration) != 1:
+            raise ValueError("kernel SDK audio completion contract mismatch")
+    abi = (headers / "ok/core/module_abi.hpp").read_text()
+    classes = re.findall(r'enum class ModuleDeviceClass\s*:\s*u8\s*\{([^{}]+)\}', abi)
+    if len(classes) != 1 or re.findall(r'\w+', classes[0]) != [
+            "generic", "entropy", "block", "network", "display", "input", "audio"]:
+        raise ValueError("kernel SDK audio device class mismatch")
+    code, directives = uapi_contract_directives(headers / "ok/uapi/audio.h", "OK_UAPI_AUDIO_H",
+                                                ["#ifndef OK_UAPI_AUDIO_H", "#endif"], "audio")
+    require_uapi_defines(directives, NATIVE_AUDIO_DEFINES, "audio")
+    require_uapi_records(code, NATIVE_AUDIO_RECORDS, "audio")
+
+
 def validate_native_tty_profile(headers: Path) -> None:
     """Admit the bounded N_TTY terminal set: the console and eight PTY slaves."""
     for name in NATIVE_TTY_HEADERS:
@@ -569,7 +631,7 @@ def validate_native_process_jobs_profile(headers: Path) -> None:
         '#pragma once', '#include "ok/core/types.hpp"', '#include <string_view>', 'namespace ok::user', '{',
         f'inline constexpr std::string_view native_process_jobs_profile = "{NATIVE_PROCESS_JOBS_PROFILE}";',
         'inline constexpr u32 native_process_jobs_version = 1;',
-        'inline constexpr u32 native_process_jobs_module_abi = 100;',
+        'inline constexpr u32 native_process_jobs_module_abi = 103;',
         'inline constexpr u32 native_process_jobs_capacity = 64;',
         'inline constexpr u32 native_process_jobs_depth = 1;',
         'inline constexpr u32 native_process_jobs_process_capacity = 1024;',
@@ -1712,6 +1774,7 @@ def export(args: argparse.Namespace) -> None:
     validate_native_process_jobs_profile(args.headers)
     validate_boot_archive_directory_profile(args.headers)
     validate_native_termination_profile(args.headers)
+    validate_native_audio_profile(args.headers)
     _, directives = uapi_contract_directives(args.headers / "ok/uapi/syscall.h", "OK_UAPI_SYSCALL_H",
                                              ["#ifndef OK_UAPI_SYSCALL_H", "#endif"], "child events")
     require_uapi_defines(directives, {"OK_SYS_CHILD_EVENTS": "1036ULL", "OK_NATIVE_CHILD_EVENTS_VERSION": "1U"},
@@ -1743,6 +1806,7 @@ def export(args: argparse.Namespace) -> None:
             "schema": 1, "kernel_version": args.version, "abi_version": 103,
             "arch": args.arch, "mode": args.mode, "triple": args.triple,
             "native_signal_profile": profile,
+            "native_audio_profile": NATIVE_AUDIO_PROFILE,
             "native_init_profile": "designated-pid1-native-linux-adoption-v2",
             "native_termination_profile": NATIVE_TERMINATION_PROFILE,
             "native_credentials_profile": NATIVE_CREDENTIALS_PROFILE,

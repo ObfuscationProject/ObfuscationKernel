@@ -50,6 +50,11 @@ service opens can reach the reserve. The node checks authorization
 again before taking a reserved file. Poll and epoll pass the waiting
 process's identity to the window node even on a rescan from another task.
 
+The table reserves misc 10:244 and the top-level name `audio0` for kernel
+playback. Root may use checked chown and chmod on that node to assign a
+dedicated mixer account. The table holds the credentials with the node,
+so withdrawal clears them. Other module nodes retain their fixed access.
+
 ### The operations (a runtime boundary)
 
 `ModuleFileOperations` is an abstract class the module implements, one
@@ -160,6 +165,12 @@ After the check:
 | `lseek` | Linux's `noop_llseek` (DRM's): 0 for `SEEK_SET`, `SEEK_CUR`, `SEEK_END`, `EINVAL` otherwise | `lseek` and `_llseek` the same in the adapter (`_llseek` stores 0) |
 | `fstat` | anonymous files: anon_inode style (row 14) | the same status (`FileStatusProvider::anonymous_inode`), encoded for `fstat`, `newfstatat` and `statx` |
 | `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD)`, `SCM_RIGHTS`, `fork`, `close`, `close_range`, exec with `O_CLOEXEC`, exit | the open description's references: the file is released once, when its description's last reference goes | same |
+
+Playback also tracks the opener's last descriptor independently of release.
+Close, replacement and range close check for another descriptor naming the
+same module file under the files lock. The removed description pins the
+file while playback retires the lease and wakes polls outside that lock.
+Final release still waits for the last reference.
 
 A module file is never a console, terminal, pipe or socket, so no other path
 sees it.

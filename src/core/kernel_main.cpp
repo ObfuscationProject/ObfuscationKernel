@@ -2,6 +2,7 @@
 #include "ok/arch/clock.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/arch/terminal_power.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/boot/boot_memory.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/native_shutdown.hpp"
@@ -142,6 +143,7 @@ namespace ok::detail
     // vectors, so the native runtime starts the interrupt service before it
     // mounts the root.
     ok::u64 ui_tick_counter = 0;
+    bool audio_pending = false;
     for (;;)
     {
         shutdown_boundary();
@@ -159,7 +161,30 @@ namespace ok::detail
         {
             ok::smp::bkl_unlock();
         }
-        static_cast<void>(ok::interrupt::drain_platform_irqs());
+        if (!native_shutdown_pending() && ok::audio::drain_pending())
+        {
+            // Keep accepting IRQs without halting on a possibly stopped timer.
+            ok::interrupt::service_slice_interrupts();
+        }
+        else
+        {
+            static_cast<void>(ok::interrupt::drain_platform_irqs());
+        }
+        if (!native_shutdown_pending())
+        {
+            if (ok::audio::lifecycle)
+            {
+                const bool notified = ok::interrupt::take_event(ok::interrupt::EventSource::audio) || audio_pending;
+                if (notified || ok::audio::drain_pending())
+                {
+                    audio_pending = !ok::audio::poll_device(notified);
+                }
+            }
+            else
+            {
+                ok::interrupt::discard_event(ok::interrupt::EventSource::audio);
+            }
+        }
         // Retain link failure in the executor; unrelated tasks keep running.
         if (!native_shutdown_pending())
         {
@@ -207,7 +232,8 @@ namespace ok::detail
             ok_platform_debug_exit(0x11u);
             halt_forever();
         }
-        bool did_work = tasks_worked || ok::sched::kernel_tasks_pending();
+        bool did_work =
+            audio_pending || ok::audio::drain_pending() || tasks_worked || ok::sched::kernel_tasks_pending();
         // A driven source is read only after its interrupt posted it; the
         // platform posts it again while bytes remain.
         using ok::interrupt::EventSource;
@@ -264,7 +290,7 @@ namespace ok::detail
             const auto target = timers < network ? timers : network;
             if (!native_shutdown_pending() && target && (!native_userland_started || ok::ok_userland_idle())
                 && !ok::sched::kernel_tasks_pending() && !ok::interrupt::events_posted() && !ok::smp::hotplug::pending()
-                && ok::sched::idle_window.valid())
+                && !ok::audio::drain_pending() && ok::sched::idle_window.valid())
             {
                 waited = ok::interrupt::idle_until_interrupt(target);
             }

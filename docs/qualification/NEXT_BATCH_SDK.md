@@ -2,7 +2,8 @@
 
 The joined kernel exports **module ABI 103 and UAPI 0.23.0** with manifest
 schema 1. It combines the window and file interfaces, child events (1036,
-version 1), desktop services, 1,024 process slots and larger TCP tables.
+version 1), process jobs (1037 to 1040, version 1), playback v1, desktop
+services, 1,024 process slots and larger TCP tables.
 The futex requeue guarantee is 1,024 even with more runtime thread slots.
 Keep the following checks together when regenerating the SDK.
 
@@ -18,10 +19,10 @@ Keep the following checks together when regenerating the SDK.
 | `fs/` | `ext4_directory_create_sdk_profile.hpp`, `ext4_mounted_common_profile.hpp` |
 | `net/` | `native_tcp_sdk_profile.hpp`, `native_udp_sdk_profile.hpp` |
 | `sched/` | `unix_pathname_sdk_profile.hpp` |
-| `user/` | `native_console_control_profile.hpp`, `native_group_signal_profile.hpp`, `native_job_control_profile.hpp`, `native_metadata_profile.hpp`, `native_pty_profile.hpp`, `native_sessions_profile.hpp`, `native_tty_profile.hpp` |
+| `user/` | `native_console_control_profile.hpp`, `native_group_signal_profile.hpp`, `native_job_control_profile.hpp`, `native_metadata_profile.hpp`, `native_process_jobs_profile.hpp`, `native_pty_profile.hpp`, `native_sessions_profile.hpp`, `native_tty_profile.hpp` |
 | `user/` | `native_futex_requeue_sdk_profile.hpp`, `native_futex_wake_operation_sdk_profile.hpp`, `native_shared_files_sdk_profile.hpp` |
 
-- Check `tools/export_sdk.py` in the UAPI define table, all 15 profile
+- Check `tools/export_sdk.py` in the UAPI define table, all 16 profile
   literals, `validate_module_abi`, `validate_uapi_version`, SDK and ABI
   diagnostics (including contract parsing and init/adoption checks) and
   the manifest's `abi_version`. Retain the child-events directive checks.

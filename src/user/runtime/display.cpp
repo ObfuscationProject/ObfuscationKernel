@@ -378,12 +378,11 @@ i64 display_control(
 // The owed mark distinguishes an in-flight wake from a lost one.
 constinit u64 serviced_ns{};
 
-bool update_service_due()
+void update_service_due()
 {
     const auto& seat = display::seat();
     const bool due = seat.holder() || seat.retirement_pending();
     service_due.store(due, std::memory_order_release);
-    return due;
 }
 
 u64 node_key(fs::DisplayNode node)

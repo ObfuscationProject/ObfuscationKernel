@@ -196,8 +196,8 @@ using IrqHandler = void (*)(void* context, IrqLine line);
 //
 // unbind() removes the handler under the lock and then waits, outside it and
 // serving this CPU's interrupts, until no other CPU runs the line's handlers,
-// so the caller may free the handler's context once it returns. A handler that
-// unbinds its own line does not wait for itself.
+// so the caller may free the context after success. A local snapshot must
+// finish before removing any of its handlers.
 template <IrqChip Chip>
 class IrqRouter final : private NonCopyable
 {
@@ -381,7 +381,7 @@ private:
 
 public:
     // Removes one handler; the line is masked when its last handler goes.
-    Status unbind(IrqLine line, IrqHandler handler, void* context, const void* binding = nullptr)
+    Status unbind(IrqLine line, IrqHandler handler, void* context, const void* binding = nullptr, bool try_only = false)
     {
         if (line >= max_irq_lines)
         {
@@ -402,9 +402,9 @@ public:
                 {
                     continue;
                 }
-                if (binding && running_here(line))
+                if (running_here(line) || (try_only && running(line)))
                 {
-                    return Status::busy("local drain still owns device callback");
+                    return Status::busy("drain still owns device callback");
                 }
                 if (entry.count == 1)
                 {
@@ -418,7 +418,7 @@ public:
                 break;
             }
         }
-        if (result.code() != StatusCode::not_found)
+        if (!try_only && result.code() != StatusCode::not_found)
         {
             wait_not_running(entry);
         }

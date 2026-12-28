@@ -119,7 +119,8 @@ public:
     // Bit (1 << OK_INPUT_TYPE_*) for every event type the device reports.
     [[nodiscard]] virtual u32 capabilities() const = 0;
     // Moves the events the hardware has delivered since the last call into
-    // `events` (never more than its size) and returns the count. Zero confirms an empty backlog.
+    // `events` (never more than its size) and returns how many it wrote.
+    // Only zero confirms an empty backlog.
     virtual usize poll(std::span<InputSample> events) = 0;
 
     // A lease starts or ends. A device that shares hardware with the kernel

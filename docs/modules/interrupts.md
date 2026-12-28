@@ -59,7 +59,10 @@ lines on chips that lose masked edges.
 one lowers it. A sharer joining later waits for the next interrupt.
 The last unbind drops the pending event and marks the line `retired`,
 so a drain still running the old handlers cannot unmask a new binding.
-The driver still quiesces its device before it unbinds.
+The driver still quiesces its device before it unbinds. Even raw removal
+returns busy inside a local snapshot of the line. Defer removal of self
+or peer until the snapshot finishes. A failed final mask leaves the
+handler registered for retry.
 
 If the line is already running, a drain leaves it pending. Both that
 path and the two-pass limit republish the summary and post CPU 0.
@@ -82,8 +85,8 @@ Once checks are armed a missing lock returns denied before touching the
 router. For delayed attachment embed
 `DeviceIrq<Kind>` with the owner and handler. Call `bind_device_irq` and
 `unbind_device_irq` under the network service gate for transmit and under
-the handle's own `request_gate()` for block and entropy. Use that same
-gate for requests. Leave attachment retryable after a gate refusal.
+the handle's own `request_gate()` for block and entropy. Only these two
+bindings store a request gate. Use that same gate for requests. Leave attachment retryable after a gate refusal.
 The router matches the binding identity as well as handler and device.
 Removal refuses local snapshots and waits for remote ones. Keep the device
 and binding alive through removal.
@@ -213,10 +216,24 @@ pending again and its handlers run once more. At the two-pass limit a
 drain leaves a further edge pending and posts CPU 0 again. Level-triggered
 lines are masked as on the other chips.
 
+## Device IRQ ownership
+
+A playback module owns a stable `DeviceIrq<DeviceWait::audio>` and binds it
+under the kernel lock during probe. Removal runs under the audio gate on
+device loss or shutdown, or the kernel lock during unattached teardown.
+The binding uses the board's usual routing and leaves other handlers on
+a shared line intact. The driver must first mask its source or establish
+reset. Playback removal refuses a local snapshot and bounds retries for a
+remote snapshot. Failure retains the binding, callback and module pin.
+The loader counts the driver function, context and binding.
+Queries of bound lines take the same router lock as removal.
+Playback interrupt handlers acknowledge and post without taking the audio
+gate or a block request gate.
+
 ## Device event sources
 
 `EventSource` names what the kernel loop serves for devices: the console, the
-kernel's input devices and the network link. A driver whose line is bound
+kernel's input devices, the network link and optional audio playback. A driver whose line is bound
 calls `drive_events()` once; its bottom half then posts the source and the
 loop serves it after a post. The first network pass samples the ring for
 initial credit even on an already bound line. Later passes without a post
@@ -239,6 +256,23 @@ handler fills it, and the console is read outside the handler only to refill
 a ring that overflowed. Both paths serialize bytes, FIFO access, backlog
 and receive masking under one device lock. Whichever refill drains the
 FIFO unmasks reception. Notifications follow lock release.
+
+A playback driver can use `EventSource::audio` to coalesce completion
+notifications (see [audio](audio.md)). The outer loop retains a local retry
+if the playback gate is busy. DRAIN vetoes idle and checks time without
+synthesizing device posts. The loop continues to accept local IRQs. The
+optional audio counters appear in
+`OK_IRQ_EVENTS` only when driven or polled.
+
+A completion and a repost can run simultaneously on different CPUs. Each
+CPU counts its own posts, served passes and polls. The report sums
+64-bit event totals on read, so a live snapshot can span several posts.
+Concurrent posts set one pending bit per source. The consumer exchanges
+that bit before checking the driven flag to acquire a racing first post.
+Every post also marks CPU 0's return work before the wake decision. This
+includes a coalesced post in a new turn. CPU 0 clears the mark at runtime step entry before
+checking sources and tests it again before entering idle. The periodic
+maintenance tick still services polled playback.
 
 `sched::WaitRegistration` records the `WakeSource` that completed a wait:
 another thread, a timer (every timeout), an interrupt-driven device event, or

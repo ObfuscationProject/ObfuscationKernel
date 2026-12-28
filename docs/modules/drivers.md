@@ -71,10 +71,14 @@ possible extent even when it starts in its own slot. Only a known placement
 whose size was checked can rely on the slot limit.
 
 The LoongArch rescue input probe saves the command and BAR0, BAR1, BAR4
-and BAR5. It disables decoding and bus mastering for BAR writes. On
-capability, device kind or queue setup failure it restores these BARs
-and then the command. All these failures precede queue publication.
-It skips slots it already claimed.
+and BAR5. It skips unreadable commands and unsupported BAR types.
+It checks that decoding and bus mastering are off before BAR
+writes, then verifies BAR1 and both halves of BAR4 with the saved
+attributes, and checks the final command before MMIO. On failed placement,
+capability, kind or queue setup it verifies rollback, restoring the
+command only after confirming any changed BARs. These failures precede
+queue publication. A failed rollback retains the slot and saved values
+for retry at shutdown. Other probes skip claimed slots.
 
 Distribution drivers own rollback across discovery and attachment. The
 kernel PCI service has no saved configuration to restore if a later

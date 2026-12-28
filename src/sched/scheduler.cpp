@@ -1,6 +1,7 @@
 // clang-format off: the order of these includes matters
 #include "ok/user/native_signal_config.hpp"
 #include "ok/sched/scheduler.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/net/native_udp.hpp"
 #include "ok/net/native_tcp_stream.hpp"
@@ -868,10 +869,11 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock&
             lag_after_sleep(thread.fair_lag_ns, now > thread.fair_slept_ns ? now - thread.fair_slept_ns : 0);
         thread.fair_slept_ns = 0;
     }
+    const bool refill = handle.tid == audio::refill_tid.load(std::memory_order_relaxed);
     for (;;)
     {
         const auto cpu = select_from(thread, allowed);
-        if (run_queues_.get(cpu).push(thread.queue_node, handle, thread.fair_lag_ns))
+        if (run_queues_.get(cpu).push(thread.queue_node, handle, thread.fair_lag_ns, refill))
         {
             set_queued_locked(slot, thread, cpu);
             if (cpu != 0 && (allowed & 1) && thread.on_cpu == no_cpu)
@@ -1291,6 +1293,7 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
     usize budget = own.size() + 1;
     u32 tried = 1u << cpu;
     const u64 served = cpu_slots_[cpu].times.read().busy_ns;
+    const u32 preferred = audio::refill_tid.load(std::memory_order_relaxed);
     for (;;)
     {
         std::optional<ThreadHandle> handle{};
@@ -1299,7 +1302,7 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
         if (budget != 0)
         {
             --budget;
-            handle = own.pop(&lag, served);
+            handle = own.pop(&lag, served, preferred);
             if (!handle)
             {
                 budget = 0;
@@ -1392,6 +1395,10 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
         notify_cpu(placed);
         if (picked)
         {
+            if (preferred == handle->tid)
+            {
+                audio::refill_tid.store(0, std::memory_order_relaxed);
+            }
             if (source != cpu)
             {
                 smp::detail::owner_add(smp::evidence_cpus[cpu].steals);
@@ -3566,6 +3573,11 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
     );
     process->set_address_space_id(next_address_space_id_++);
     process->has_execed_ = true;
+    // The old image cannot resume. Exec reuses the native_space storage.
+    if (audio::lifecycle.exit)
+    {
+        audio::lifecycle.exit(static_cast<u32>(pid));
+    }
     // The exec runs on the caller's CPU, whose slot names the process: the
     // leader takes that slot (a sibling caller's record was freed above) and
     // stays on this CPU until the step's put_prev queues it. Picks run

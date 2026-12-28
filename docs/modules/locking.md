@@ -75,6 +75,7 @@ has them all.
 | 21 | `shm` | B (gate) | 1 | Named mapping owners, mapping publication, fork, teardown and truncate invalidation |
 | 22 | `mm` | B (gate) | per process | VM records, `native_space` publication, brk, memory limits, `dead`; held across `quiesce_root` |
 | 23 | `console_writer` | B (gate) | console | A whole write or writev through its last flush, and the echo around it. Input only tries it. Page resolution runs outside the gate (`tty.md`) |
+| 24 | `audio` | B (gate) | single output | Playback lease, open records, counters and driver calls. Poll loads a 32-bit ready mask. User copies and pinned file wakes run outside the gate. |
 | 30 | `files` | A | per process | Descriptor table, reservations, cwd, umask |
 | 32 | `ofd_table` | A | 1 | Description allocation and references, per-UID pipe capacity, POSIX record locks and their wait graph, AF_UNIX endpoints, rights records and their garbage collection marks (shutdown checks live endpoints and reservations under one hold); the desktop objects (epoll registrations, eventfd counters, timerfd timers, signalfd masks, flock locks, `desktop-abi.md`), whose parking calls register their wait (task, wait_hash) inside the hold; a timerfd reader arms its wait deadline (deadline) after the hold |
 | 34 | `pipe` | A | per pipe | Ring, sender ranges, shutdown, reader and writer counts, prefix revision and on-demand pages (inner lock `page_pool`) |
@@ -573,7 +574,8 @@ So does every syscall whose `bkl_required` row is `unlocked`
 2. **Modules and extensions.** Module load and unload, driver attach,
    and rebinding of the UDP, TCP and shared-memory services.
    Delayed NIC IRQ binding takes `net_service`. Delayed block and RNG
-   binding take the device's `block_request` gate.
+   binding take the device's `block_request` gate. Playback removal uses
+   the audio gate or the BKL during unattached teardown.
    The native module loader (`NativeModuleLoader`: load, load by
    VFS path, unload, device publication, acquisition and release) checks it
    at every entry (`check_bkl("module.*")`); its code publication reaches

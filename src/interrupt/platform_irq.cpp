@@ -4,6 +4,7 @@
 #include "idle_deadline.hpp"
 #include "isa_irq.hpp"
 #include "ok/arch/clock.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/net/service_gate.hpp"
 #include "ok/sched/idle_window.hpp"
@@ -692,11 +693,26 @@ Status bind_platform_irq(IrqLine line, IrqTrigger trigger, IrqHandler handler, v
     return bind_line(line, trigger, handler, context);
 }
 
+bool DeviceBinding::serialized() const
+{
+    if (kind_ == DeviceWait::audio)
+    {
+        // Boot and unattached teardown hold the BKL. Playback runs outside it.
+        return audio::service_gate.owned_by_current_cpu() || smp::require_bkl("audio IRQ binding");
+    }
+    if (kind_ == DeviceWait::transmit)
+    {
+        return net::service_gate.owned_by_current_cpu();
+    }
+    // Only DeviceIrq<Kind> constructs a binding with that kind.
+    const auto& gate = kind_ == DeviceWait::block ? static_cast<const DeviceIrq<DeviceWait::block>&>(*this).gate_
+                                                  : static_cast<const DeviceIrq<DeviceWait::entropy>&>(*this).gate_;
+    return gate.owned_by_current_cpu();
+}
+
 Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger)
 {
-    const bool held = binding.kind_ == DeviceWait::transmit ? net::service_gate.owned_by_current_cpu()
-                                                            : binding.gate_.owned_by_current_cpu();
-    if (!held)
+    if (!binding.serialized())
     {
         return Status::denied("IRQ attachment requires the device gate");
     }
@@ -712,15 +728,37 @@ Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger)
 
 Status unbind_device_irq(DeviceBinding& binding)
 {
-    const bool held = binding.kind_ == DeviceWait::transmit ? net::service_gate.owned_by_current_cpu()
-                                                            : binding.gate_.owned_by_current_cpu();
-    if (!held)
+    if (binding.bound_ && router.running_here(binding.line_))
+    {
+        return Status::busy("local IRQ snapshot");
+    }
+    if (!binding.serialized())
     {
         return Status::denied("IRQ removal requires the device gate");
     }
     if (!binding.bound_)
     {
         return Status::not_found("device has no IRQ");
+    }
+    if (binding.kind_ == DeviceWait::audio)
+    {
+        // A stuck remote handler must keep its module pin even without a clock.
+        const smp::SpinningScope spinning;
+        for (u32 attempt = 0; attempt < 65536; ++attempt)
+        {
+            auto status = router.unbind(binding.line_, binding.handler_, binding.device_, &binding, true);
+            if (status.code() != StatusCode::busy)
+            {
+                if (status)
+                {
+                    binding.bound_ = false;
+                }
+                return status;
+            }
+            smp::serve_while_spinning();
+            arch::ArchOperations::spin_pause();
+        }
+        return Status::busy("device IRQ handler still active");
     }
     auto status = router.unbind(binding.line_, binding.handler_, binding.device_, &binding);
     if (status)

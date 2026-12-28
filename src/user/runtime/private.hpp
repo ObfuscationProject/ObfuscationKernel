@@ -1666,7 +1666,7 @@ bool display_read(
 // The service pass (housekeeping, under the kernel lock): drains seat0's
 // input devices, acts on the rescue chord and wakes the readers and polls of
 // readable nodes on their device_read channel. Returns the sample for heap
-// expiry. While a lease is held, display_service_due() keeps the pass going.
+// expiry. While a lease is held or retiring, display_service_due() keeps the pass going.
 Result<u64> display_service(Kernel& kernel);
 void display_poll_timeout(Kernel& kernel, u64 now);
 [[nodiscard]] bool display_service_due();

@@ -37,6 +37,7 @@ enum class LockRank : u8
     shm = 21,
     mm = 22,             // One process's address space records; held across quiesce_root.
     console_writer = 23, // One console write with its echo; no user page is resolved inside.
+    audio = 24,          // Playback state and bounded device calls.
     files = 30,          // One process's descriptor table.
     ofd_table = 32,
     pipe = 34,

@@ -41,6 +41,7 @@ enum class ModuleDeviceClass : u8
     network,
     display,
     input,
+    audio,
 };
 
 // The kernel's handle for one loaded module, passed to init and exit. Objects

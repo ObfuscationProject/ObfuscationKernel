@@ -63,8 +63,9 @@ The [network count](network.md) includes packets held for neighbour resolution,
 discarded queued frames and unconfirmed TX owners at COMMIT. On success
 storage is sealed. On failure CPU 0 reports clean=0 before dispatching the
 same committed action once. A refusal before commitment
-never reaches this backend. The requests take no lock (the
-lock-rank table is unchanged) and write only the discovered registers. A
+never reaches this backend. PCI configuration access on Malta and the optional
+PIIX4 path takes the shared `pci_config` leaf lock. Requests write only the
+discovered registers. A
 request that returns (the firmware or board ignored it) leaves the CPU in the
 terminal hold, as before.
 

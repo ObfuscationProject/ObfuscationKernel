@@ -6,6 +6,7 @@
 #include "ok/arch/clock.hpp"
 #include "ok/arch/smp.hpp"
 #include "ok/arch/terminal_power.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/core/entry.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/core/native_shutdown.hpp"
@@ -2724,6 +2725,13 @@ Status Kernel::shutdown_stop_producers()
         return Status::denied("kernel producer retirement is not admitted");
     }
     shutdown_stop_started_ = true;
+    if (audio::lifecycle)
+    {
+        if (auto status = audio::lifecycle.shutdown(); !status)
+        {
+            return status;
+        }
+    }
     if (auto status = ok_platform_shutdown_input(true); !status)
     {
         return status;

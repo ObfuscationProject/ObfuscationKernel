@@ -309,17 +309,34 @@ static void check_irq_retirement()
         interrupt::IrqRouter<interrupt::ModelIrqChip>& router;
         Serviced& next;
         interrupt::IrqHandler handler{};
+        std::atomic<bool> entered{};
     } state{router, replacement};
 
     state.handler = [](void* data, interrupt::IrqLine line)
     {
         auto& self = *static_cast<Rebind*>(data);
-        CHECK(self.router.unbind(line, self.handler, data));
+        self.entered = true;
+        while (self.router.bound(line))
+        {
+            std::this_thread::yield();
+        }
         CHECK(self.router.bind(line, level, service, &self.next));
         CHECK(self.router.top_half(line));
     };
     CHECK(router.bind(5, level, state.handler, &state));
+    std::thread retire(
+        [&]
+        {
+            smp::ScopedHostedCpu hosted(1);
+            while (!state.entered)
+            {
+                std::this_thread::yield();
+            }
+            CHECK(router.unbind(5, state.handler, &state));
+        }
+    );
     CHECK(router.top_half(5) && router.drain() == 2);
+    retire.join();
     CHECK(replacement.calls == 1 && replacement.masked_during && !chip.masked(5));
 }
 
@@ -479,8 +496,10 @@ public:
 
     Status mask(interrupt::IrqLine line)
     {
-        return chip_.mask(line);
+        return fail_mask ? Status::io_error("model mask") : chip_.mask(line);
     }
+
+    bool fail_mask{};
 
     Status unmask(interrupt::IrqLine line)
     {
@@ -735,8 +754,10 @@ public:
 
     Status mask(interrupt::IrqLine line)
     {
-        return chip_.mask(line);
+        return fail_mask ? Status::io_error("model mask") : chip_.mask(line);
     }
+
+    bool fail_mask{};
 
     Status unmask(interrupt::IrqLine line)
     {
@@ -918,30 +939,38 @@ static void check_irq_unbind_waits_for_running()
     CHECK(router.controller_errors() == 0);
 }
 
-// A handler that unbinds its own line does not wait for itself.
-static void self_unbinding_service(void* context, interrupt::IrqLine line);
-
-struct SelfUnbinding
-{
-    interrupt::IrqRouter<EdgeModelIrqChip>* router{};
-    bool unbound{};
-};
-
-static void self_unbinding_service(void* context, interrupt::IrqLine line)
-{
-    auto& state = *static_cast<SelfUnbinding*>(context);
-    state.unbound = state.router->unbind(line, self_unbinding_service, context).ok();
-}
-
+// Both contexts must survive the local snapshot, including its later callback.
 static void check_irq_self_unbind()
 {
     EdgeModelIrqChip chip;
     interrupt::IrqRouter<EdgeModelIrqChip> router(chip);
-    CHECK(chip.initialize().ok());
-    SelfUnbinding state{&router};
-    CHECK(router.bind(7, interrupt::IrqTrigger::level, self_unbinding_service, &state).ok());
+    CHECK(chip.initialize());
+
+    struct Shared
+    {
+        interrupt::IrqRouter<EdgeModelIrqChip>& router;
+        interrupt::IrqHandler first{};
+        interrupt::IrqHandler peer{};
+        int calls{};
+    } state{router};
+
+    state.first = [](void* context, interrupt::IrqLine line)
+    {
+        auto& s = *static_cast<Shared*>(context);
+        CHECK(s.router.unbind(line, s.peer, context).code() == StatusCode::busy);
+        CHECK(s.router.unbind(line, s.first, context).code() == StatusCode::busy);
+    };
+    state.peer = [](void* context, interrupt::IrqLine) { ++static_cast<Shared*>(context)->calls; };
+    CHECK(router.bind(7, interrupt::IrqTrigger::level, state.first, &state));
+    CHECK(router.bind(7, interrupt::IrqTrigger::level, state.peer, &state));
     smp::ScopedHostedCpu hosted(1);
-    CHECK(router.top_half(7) && router.drain() == 1 && state.unbound && !router.bound(7) && !router.running());
+    CHECK(router.top_half(7) && router.drain() == 1 && state.calls == 1 && !router.running());
+    CHECK(router.unbind(7, state.first, &state));
+    chip.fail_mask = true;
+    CHECK(router.unbind(7, state.peer, &state).code() == StatusCode::io_error && router.bound(7));
+    chip.fail_mask = false;
+    CHECK(router.top_half(7) && router.drain() == 1 && state.calls == 2);
+    CHECK(router.unbind(7, state.peer, &state) && !router.bound(7));
 }
 
 // A device that edges on every handler run (an unmasked edge line under a
@@ -1165,9 +1194,73 @@ static void check_event_consumer_ipi()
         CHECK(model_ipis[0] == 2);
     }
     CHECK(interrupt::take_event(EventSource::console));
+    CHECK(interrupt::take_event(EventSource::audio));
+    interrupt::drive_events(EventSource::audio);
+    CHECK(!interrupt::take_event(EventSource::audio));
+    auto& work = smp::return_work[interrupt::event_consumer];
+    work.begin();
+    CHECK(work.try_idle());
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept
+    {
+        CHECK(smp::return_work[cpu].pending());
+        ++model_ipis[cpu];
+    };
+    {
+        smp::ScopedHostedCpu secondary(1);
+        interrupt::post_event(EventSource::audio);
+    }
+    // A new turn can begin before the pending bit has been consumed.
+    CHECK(!work.try_idle());
+    work.begin();
+    {
+        smp::ScopedHostedCpu secondary(1);
+        interrupt::post_event(EventSource::audio);
+        CHECK(work.pending());
+    }
+    CHECK(model_ipis[0] == 3 && !interrupt::take_event(EventSource::network));
+    CHECK(interrupt::events_posted() && interrupt::take_event(EventSource::audio));
+    CHECK(!interrupt::events_posted() && !interrupt::take_event(EventSource::audio));
     smp::detail::ipi_sender = nullptr;
     smp::detail::online.store(1);
     smp::cpu_record(0).ipi_pending.store(0);
+}
+
+// A driver completion and a consumer repost can race without the kernel lock.
+static void check_audio_reposts()
+{
+    using interrupt::EventSource;
+    constexpr usize count = 100000;
+    const auto before = interrupt::event_statistics(EventSource::audio);
+    const auto polls = interrupt::event_statistics(EventSource::input).polled;
+    interrupt::post_event(EventSource::audio);
+    std::atomic<bool> go{};
+    const auto post = [&]
+    {
+        for (usize i = 0; i < count; ++i)
+        {
+            interrupt::post_event(EventSource::audio);
+            // Stress both CPUs' pass counters independently of the driven source.
+            CHECK(interrupt::take_event(EventSource::input));
+        }
+    };
+    std::thread producer(
+        [&]
+        {
+            smp::ScopedHostedCpu secondary(1);
+            go.store(true, std::memory_order_release);
+            post();
+        }
+    );
+    while (!go.load(std::memory_order_acquire))
+    {
+        std::this_thread::yield();
+    }
+    post();
+    producer.join();
+    CHECK(interrupt::take_event(EventSource::audio) && !interrupt::take_event(EventSource::audio));
+    const auto after = interrupt::event_statistics(EventSource::audio);
+    CHECK(after.posted - before.posted == 2 * count + 1 && after.served == before.served + 1);
+    CHECK(interrupt::event_statistics(EventSource::input).polled - polls == 2 * count);
 }
 
 struct ModelUart
@@ -2099,6 +2192,7 @@ int main()
     check_console_ring();
     // Drives the console source, which check_console_ring() expects undriven.
     check_event_consumer_ipi();
+    check_audio_reposts();
     check_one_shots();
     check_calibrated_clock();
     check_interval_timer();

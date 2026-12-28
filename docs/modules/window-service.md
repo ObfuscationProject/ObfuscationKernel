@@ -51,6 +51,10 @@ the opening PID. Even with the same PID a new image needs a fresh open.
 Retiring a program with a pending or live field or an unread reset ends
 that connection with POLLHUP. Windows and private input are withdrawn.
 Ordinary program files without private input retain their usual lifetime.
+The node revokes [playback](audio.md) when the visible desktop changes,
+including when a lock selects the greeter. It also revokes on manager close
+or seat loss. The device operation runs outside the window lock. Neither
+showing a desktop nor unlocking one grants playback.
 
 ## Rules
 

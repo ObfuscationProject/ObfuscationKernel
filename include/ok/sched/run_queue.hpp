@@ -377,7 +377,9 @@ public:
         return Capacity;
     }
 
-    Status push(Node& node, Entry ref, i64 lag = 0)
+    // `preferred`: a later pop that names the entry's thread takes it first
+    // among the entries within the fair granule.
+    Status push(Node& node, Entry ref, i64 lag = 0, bool preferred = false)
     {
         const typename Lock::Guard guard(lock_);
         if (closed_.load(std::memory_order_relaxed))
@@ -389,6 +391,10 @@ public:
             return Status::overflow("duplicate or full run queue");
         }
         tree_.set(node, ref, clock_ + bounded_lag(lag));
+        if (preferred)
+        {
+            preferred_ = &node;
+        }
         count_.store(tree_.size(), std::memory_order_relaxed);
         return {};
     }
@@ -400,11 +406,12 @@ public:
         {
             return false;
         }
+        forget(node);
         count_.store(tree_.size(), std::memory_order_relaxed);
         return true;
     }
 
-    std::optional<Entry> pop(i64* lag = nullptr, u64 served = 0)
+    std::optional<Entry> pop(i64* lag = nullptr, u64 served = 0, u32 preferred_tid = 0)
     {
         const typename Lock::Guard guard(lock_);
         if (served > served_)
@@ -418,7 +425,12 @@ public:
         {
             return {};
         }
-        auto* node = tree_.first(tree_.root()->minimum + fair_granule_ns);
+        const auto limit = tree_.root()->minimum + fair_granule_ns;
+        auto* node = tree_.first(limit);
+        if (preferred_tid && preferred_ && preferred_->value.tid == preferred_tid && preferred_->key <= limit)
+        {
+            node = preferred_;
+        }
         if (node->key > clock_)
         {
             clock_ = node->key;
@@ -514,6 +526,14 @@ public:
     }
 
 private:
+    void forget(const Node& node)
+    {
+        if (preferred_ == &node)
+        {
+            preferred_ = nullptr;
+        }
+    }
+
     Entry take(Node* n, i64* lag)
     {
         auto value = n->value;
@@ -522,11 +542,13 @@ private:
             *lag = n->key - clock_;
         }
         tree_.remove(*n);
+        forget(*n);
         count_.store(tree_.size(), std::memory_order_relaxed);
         return value;
     }
 
     RunTree tree_{};
+    Node* preferred_{};
     mutable Lock lock_{};
     std::atomic<usize> count_{};
     std::atomic<bool> closed_{};

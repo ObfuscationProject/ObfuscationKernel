@@ -5,6 +5,8 @@
 #include "ok/smp/gate.hpp"
 #include "ok/time/latency_histogram.hpp"
 
+#include <type_traits>
+
 namespace ok::display
 {
 class InputDevice;
@@ -203,8 +205,9 @@ enum class EventSource : u8
     console,
     input,
     network,
+    audio,
 };
-inline constexpr usize event_source_count = 3;
+inline constexpr usize event_source_count = 4;
 
 struct EventStatistics
 {
@@ -254,6 +257,7 @@ enum class DeviceWait : u8
     block,
     entropy,
     transmit,
+    audio,
 };
 inline constexpr usize device_wait_count = 3;
 
@@ -262,7 +266,7 @@ Status bind_device_irq(DeviceBinding& binding, IrqLine line, IrqTrigger trigger)
 Status unbind_device_irq(DeviceBinding& binding);
 
 // Keep the request gate, device and completion kind together across delayed attachment.
-class DeviceBinding
+class DeviceBinding : private NonCopyable
 {
 public:
     using RequestGate = smp::ServingGate<smp::LockRank::block_request>;
@@ -295,10 +299,10 @@ private:
     {
     }
 
+    bool serialized() const;
     const DeviceWait kind_;
     void* const device_;
     const IrqHandler handler_;
-    RequestGate gate_{};
     IrqLine line_{};
     bool bound_{};
 };
@@ -306,7 +310,10 @@ private:
 template <DeviceWait Kind>
 class DeviceIrq final : public DeviceBinding
 {
-    static_assert(Kind == DeviceWait::block || Kind == DeviceWait::entropy || Kind == DeviceWait::transmit);
+    static_assert(
+        Kind == DeviceWait::block || Kind == DeviceWait::entropy || Kind == DeviceWait::transmit
+        || Kind == DeviceWait::audio
+    );
 
 public:
     template <class Owner>
@@ -316,10 +323,20 @@ public:
     }
 
     RequestGate& request_gate()
-    requires(Kind != DeviceWait::transmit)
+    requires(Kind == DeviceWait::block || Kind == DeviceWait::entropy)
     {
         return gate_;
     }
+
+private:
+    friend class DeviceBinding;
+
+    struct NoGate
+    {
+    };
+
+    [[no_unique_address]] std::
+        conditional_t<Kind == DeviceWait::block || Kind == DeviceWait::entropy, RequestGate, NoGate> gate_{};
 };
 
 struct DeviceWaitStatistics

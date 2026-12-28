@@ -6,6 +6,8 @@
 #define OK_ENABLE_TEST_POINTS 1
 #include "native_clock_model.hpp"
 #include "native_power_backend_model.hpp"
+#include "ok/arch/dma.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/core/shutdown_storage.hpp"
 #include "ok/fs/devfs.hpp"
@@ -15,16 +17,118 @@
 
 #include <chrono>
 #include <csetjmp>
+#include <string>
 #include <string_view>
+
+namespace
+{
+std::string* shutdown_trace{};
+} // namespace
+
+extern "C" void ok_platform_console_write_char(char c)
+{
+    if (shutdown_trace)
+    {
+        shutdown_trace->push_back(c);
+    }
+}
 
 namespace ok
 {
-// Populate the real loader without executing an ELF image.
+// Seed real loader records without executing a module image.
 struct HostedModuleInventory
 {
+    using Cache = arch::DmaCache<arch::Architecture::x86_64>;
+    static inline memory::DmaCoherentBuffer dma{};
+    static inline unsigned capabilities{}, preflights{}, stops{}, resets{};
+    static inline bool fail_reset{}, attached{};
+
+    static Status reset()
+    {
+        if (!dma.cpu)
+        {
+            return {};
+        }
+        ++resets;
+        if (fail_reset)
+        {
+            return Status::io_error();
+        }
+        CHECK(native_module_loader().module_memory().dma_free_coherent<Cache>(dma));
+        dma = {};
+        return {};
+    }
+
+    static Status callback(ModuleShutdownPhase phase)
+    {
+        auto& loader = native_module_loader();
+        CHECK(!loader.shutdown_preflight(false));
+        CHECK(!loader.publish_device({0, 1}, ModuleDeviceClass::audio, "late", "fake", &dma));
+        if (phase == ModuleShutdownPhase::stop)
+        {
+            ++stops;
+            CHECK(!attached || resets == 1);
+            return reset();
+        }
+        CHECK(dma.cpu && !resets);
+        ++(phase == ModuleShutdownPhase::capability ? capabilities : preflights);
+        return {};
+    }
+
+    static void seed(std::string_view mode)
+    {
+        auto& loader = native_module_loader();
+        auto& entry = loader.modules_[0];
+        entry.state = NativeModuleState::initializing;
+        CHECK(entry.name.assign("sound"));
+        entry.generation = 1;
+        const NativeModuleContext context{0, 1};
+        CHECK(!native_module_register_shutdown(context, nullptr));
+        if (mode != "module-unknown")
+        {
+            CHECK(native_module_register_shutdown(context, callback));
+            CHECK(!native_module_register_shutdown(context, callback));
+        }
+        constexpr usize pages = 64;
+        alignas(65536) static std::byte ram[pages * 4096];
+        static memory::FrameMetadataStorage<pages> metadata;
+        static memory::FrameAllocator frames;
+        const memory::MemoryRegion region{reinterpret_cast<uptr>(ram), sizeof(ram), memory::RegionType::usable};
+        CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+        auto& memory = loader.module_memory();
+        CHECK(memory.bind(frames, nullptr, 0));
+        auto buffer = memory.dma_allocate_coherent<Cache>(0, 61440, ~u64{});
+        CHECK(buffer && memory.usage(0).pages == 16);
+        dma = buffer.value();
+        if (mode == "module-defunct")
+        {
+            CHECK(!loader.discard(entry, 0, true) && entry.state == NativeModuleState::defunct);
+            return;
+        }
+        entry.state = NativeModuleState::live;
+        CHECK(!native_module_register_shutdown(context, callback));
+        fail_reset = mode == "module-reset";
+        attached = mode == "module-attached";
+        if (attached)
+        {
+            audio::lifecycle.shutdown = reset;
+        }
+    }
+
+    static void add_failure(NativeModuleLoader& loader, ModuleShutdown callback)
+    {
+        auto& entry = loader.modules_[1];
+        CHECK(entry.name.assign("speaker"));
+        entry.state = NativeModuleState::initializing;
+        entry.generation = 1;
+        CHECK(loader.register_shutdown({1, 1}, callback));
+        entry.state = NativeModuleState::live;
+    }
+
     static void seed(NativeModuleLoader& loader, ModuleShutdown callback)
     {
         auto& entry = loader.modules_[0];
+        CHECK(entry.name.assign("keyboard"));
         entry.state = NativeModuleState::initializing;
         entry.generation = 1;
         NativeModuleContext context{0, 1};
@@ -324,6 +428,38 @@ void unchanged(Kernel& kernel, usize preflights)
     CHECK(!report.retirement_started && report.native_threads == 1 && report.address_spaces == 1);
     CHECK(report.leased_entries == 1 && mock::shutdown_backend_owners == 1);
     CHECK(storage_preflights == preflights && !storage_seals && !mock::entries && !mock::copies && !mock::outputs);
+}
+
+void module_shutdown(Kernel& kernel, std::string_view mode)
+{
+    using Owner = HostedModuleInventory;
+    auto& loader = native_module_loader();
+    Owner::seed(mode);
+    CHECK(!loader.shutdown_stop());
+    if (mode == "module-defunct" || mode == "module-unknown")
+    {
+        CHECK(prepare(kernel) == -95 && commit(kernel) == -22);
+        unchanged(kernel, 0);
+        CHECK(!Owner::resets && !Owner::stops && !Owner::capabilities);
+    }
+    else
+    {
+        CHECK(prepare(kernel) == 1 && Owner::capabilities == 1 && !Owner::preflights && !Owner::resets);
+        CHECK(commit(kernel) == 0 && !Owner::resets);
+        advance(kernel);
+        CHECK(Owner::preflights == 1 && Owner::stops == 1 && Owner::resets == 1);
+        CHECK(!loader.shutdown_stop() && !loader.unload("sound"));
+        if (!Owner::fail_reset)
+        {
+            CHECK(boundary_status && boundary_action == SystemPowerAction::halt && storage_seals == 1);
+            CHECK(!Owner::dma.cpu && loader.module_memory().clean(0));
+            return;
+        }
+        CHECK(!boundary_status && boundary_action == SystemPowerAction::halt && !storage_seals);
+    }
+    const auto retained = loader.info("sound");
+    CHECK(retained && retained.value().memory.pages == 16 && loader.module_count() == 1);
+    CHECK(Owner::dma.cpu && loader.module_memory().page_references(Owner::dma.head).value() == 1);
 }
 
 void wire(Kernel& kernel)
@@ -1432,29 +1568,55 @@ int main(int argc, char** argv)
     {
         preflight(kernel);
     }
+    else if (
+        mode == "module-defunct" || mode == "module-attached" || mode == "module-unattached" || mode == "module-reset"
+    )
+    {
+        module_shutdown(kernel, mode);
+    }
     else if (mode.starts_with("module-"))
     {
         auto& loader = native_module_loader();
         static usize probes{}, checks{}, stops{};
+        std::string trace;
+        shutdown_trace = &trace;
         static bool fail{};
         fail = mode == "module-failure";
         const auto hook = +[](ModuleShutdownPhase phase) -> Status
         {
             if (phase == ModuleShutdownPhase::capability)
             {
+                CHECK(shutdown_trace->ends_with("phase=capability module=keyboard\n"));
                 ++probes;
                 return {};
             }
             if (phase == ModuleShutdownPhase::preflight)
             {
+                CHECK(shutdown_trace->ends_with("phase=preflight module=keyboard\n"));
                 ++checks;
                 return {};
             }
+            CHECK(shutdown_trace->ends_with("phase=stop module=keyboard\n"));
             ++stops;
             CHECK(!storage_seals && !interrupt::platform_irqs_started());
             return fail ? Status::fault("reset failed") : Status{};
         };
         HostedModuleInventory::seed(loader, mode == "module-unknown" ? nullptr : hook);
+        if (fail)
+        {
+            HostedModuleInventory::add_failure(
+                loader,
+                [](ModuleShutdownPhase phase) -> Status
+                {
+                    if (phase != ModuleShutdownPhase::stop)
+                    {
+                        return {};
+                    }
+                    CHECK(!stops && shutdown_trace->ends_with("phase=stop module=speaker\n"));
+                    return Status::io_error("speaker refused");
+                }
+            );
+        }
         CHECK(!loader.shutdown_stop());
         if (mode == "module-unknown")
         {
@@ -1469,7 +1631,12 @@ int main(int argc, char** argv)
             CHECK(checks == 1 && stops == 1 && !loader.shutdown_stop());
             CHECK(!loader.acquire_device(ModuleDeviceClass::input, "keyboard", "model"));
             CHECK(boundary_status.ok() != fail && storage_seals == (!fail ? 1u : 0u));
+            CHECK(
+                !fail
+                || (boundary_status.code() == StatusCode::io_error && boundary_status.message() == "speaker refused")
+            );
         }
+        shutdown_trace = nullptr;
     }
     else if (mode == "pending")
     {

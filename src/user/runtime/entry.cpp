@@ -3,6 +3,7 @@
 #include "deadline_service.hpp"
 #include "dispatch_policy.hpp"
 #include "file_io.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/memory/task_runs.hpp"
@@ -2024,6 +2025,11 @@ Status start(Kernel& kernel, fs::BootArchive archive)
     {
         return status;
     }
+    // The distribution preloads optional drivers while selecting the root.
+    if (auto playback = audio::start_service(); !playback)
+    {
+        emit("OK_AUDIO unavailable\n");
+    }
     // Root selection can cover the directory retained by early diagnostics.
     // Kernel GUI/services must start in the selected root as well as /init.
     if (auto status = kernel.posix().activate(0); !status.ok())
@@ -3683,8 +3689,6 @@ std::atomic<bool> interrupt_reported{}, timer_reported{};
 
 // The last step found nothing, and nothing was queued here since: CPU 0's
 // loop may complete waits between its step and its idle wait.
-// Display work does not count: it is due on the clock, and the idle tick ends
-// the wait in time for it. A held lease must not keep the CPU awake.
 bool idle()
 {
     const auto cpu = smp::current_cpu();

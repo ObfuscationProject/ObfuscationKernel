@@ -197,7 +197,7 @@ CPU once its device is acquired.
   objects;
 - libgcc helpers on the 32-bit profiles;
 - the clock and the CPU index (inline on AArch64);
-- the platform interrupt service that drivers use. Debug builds add the
+- serialized PCI configuration access and typed device IRQ binding. Debug builds add the
 in-guest check's callback. Adding an export widens the module ABI; the SDK
 exporter reads the table back from the shipped `kernel.elf` into
 `module/exports.txt`.
@@ -375,9 +375,19 @@ Every live native module registers one `native_module_register_shutdown`
 callback during init to qualify for shutdown. It covers all devices and tasks,
 even an enabled queue without a consumer. Missing callbacks, defunct owners
 and failed checks refuse shutdown. Under the BKL and network gate the loader
-asks for read-only capability during PREPARE and rechecks at final preflight.
-It freezes the inventory on successful final inspection. After IRQ retirement
-and the extension stop, each callback gets one stop in descending slot order.
-No ordering between dependent drivers is guaranteed. Retain references and
+asks for immutable capability during PREPARE and checks mutable state only
+in final preflight after requests drain. Recursive checks and changes to
+the inventory or device publications are refused during inspection.
+It freezes the inventory on successful final inspection. `Kernel`
+owns both checks and the stop walk. After IRQ retirement it stops attached
+playback, platform input and the extension before calling the loader once
+in descending slot order. An attached driver must tolerate the earlier
+service reset. An unacknowledged reset prevents a clean storage seal.
+The loader prints `OK_MODULE_SHUTDOWN phase=… module=…` before each
+synchronous call. Each module must bound its own waits. A hung callback
+leaves its name on the console and prevents further progress. Native
+callbacks cannot be cancelled safely. A returned stop failure leaves the
+inventory sealed. The loader continues independent stops and returns the
+first failure. No ordering between dependent drivers is guaranteed. Retain references and
 storage, avoid exit or unload, and return reset failures. An owner delegated
 to the distribution checks that delegation and leaves storage usable for seal.

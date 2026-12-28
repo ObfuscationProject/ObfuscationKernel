@@ -10,6 +10,7 @@
 #include "ok/window/node.hpp"
 
 #include "ok/arch/clock.hpp"
+#include "ok/audio/node.hpp"
 #include "ok/core/module_files.hpp"
 #include "ok/core/module_loader.hpp"
 #include "ok/display/seat.hpp"
@@ -228,11 +229,19 @@ template <typename Request>
 Status run(Request&& request)
 {
     Retired retired{};
+    bool switched{};
     const Status status = [&]
     {
         const Guard guard(lock);
-        return request(retired);
+        const auto previous = service.shown();
+        const auto result = request(retired);
+        switched = previous != service.shown();
+        return result;
     }();
+    if (switched)
+    {
+        audio::revoke_session();
+    }
     discard(retired);
     wake();
     return status;
@@ -854,9 +863,11 @@ public:
     void release(ModuleFile& file) override
     {
         auto* connection = static_cast<Connection*>(file.private_data);
+        bool manager{};
         static_cast<void>(run(
             [&](Retired& retired)
             {
+                manager = connection->role == OK_WINDOW_ROLE_MANAGER;
                 if (connection->role == OK_WINDOW_ROLE_COMPOSITOR && !connection->ended)
                 {
                     decoders = {};
@@ -869,6 +880,10 @@ public:
                 return Status::success();
             }
         ));
+        if (manager)
+        {
+            audio::revoke_session();
+        }
         discard(connection->snapshot);
         discard(connection);
     }
@@ -1227,6 +1242,7 @@ public:
 
     void seat_lost(u32 pending, bool blanked) override
     {
+        audio::revoke_session();
         // Redirect faults first. Keep the scene until every translation is gone.
         const ModuleFile* mapped{};
         {

@@ -6,6 +6,7 @@
 #include "ok/fs/ext4/layout.hpp"
 
 #if defined(OK_ENABLE_TEST_POINTS)
+#include "../model/audio.hpp"
 #include "archive_directory_checks.hpp"
 #include "checked_ownership_checks.hpp"
 #include "console_control_checks.hpp"
@@ -810,6 +811,10 @@ Result<usize> run_kernel_test_points(Kernel& kernel)
     if (auto status =
             runner.check_status("module-tasks", "tasks-waits-timers-workqueues-rcu", check_native_module_tasks(kernel));
         !status.ok())
+    {
+        return status;
+    }
+    if (auto status = runner.check_status("audio", "playback-model", audio::model::check_playback()); !status)
     {
         return status;
     }

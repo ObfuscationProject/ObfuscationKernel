@@ -199,8 +199,15 @@ threads and forked children start at their creator's lag. An entry's position
 does not move while it waits and the clock reaches it after a bounded amount of
 others' work, so no thread that spins, sleeps and wakes, or forks starves
 another. A steal takes the entry the victim would run next and carries its lag
-over. Without an accounting clock (the hosted models) the order is plain FIFO.
-There is no weight or priority: `priority` still orders kernel records only.
+over. Without an accounting clock (the hosted models) the default is FIFO.
+The `priority` field still orders kernel records only.
+
+Playback refill can break a FIFO tie once. On the running stream's writable
+edge the node names the last writer by its non-reused thread ID. A local pick
+may prefer that thread within the same 2 ms granule. It keeps its normal
+charge and quantum. Steals keep the usual ordering. Picking the writer,
+leaving refill readiness or revoking playback clears the hint. The hint is
+advisory and a racing pick can miss it. File wakeups are independent.
 
 ### Bounded return on CPU 0
 

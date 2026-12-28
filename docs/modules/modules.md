@@ -131,6 +131,19 @@ and `SchedulerState::allocate_description` gains a service argument.
 `ModuleMapping::service_picture` identifies the protected mapping.
 Include these exported header changes in the batch's single ABI bump
 at merge and export a fresh SDK per profile and mode.
+## Playback in ABI103
+
+The [audio service](audio.md) adds `ModuleDeviceClass::audio`, the
+`ok.audio.playback.v1` driver interface, an interrupt event source and
+the independently versioned `ok/uapi/audio.h`. The exporter checks the
+device class, interface name, completion records and flags, request values
+and C records. Each SDK
+includes the headers, their hashes and `native_audio_profile` in its
+manifest. Presence of the profile says nothing about attached hardware.
+
+The
+[integration checklist](../qualification/AUDIO_PLAYBACK.md) lists the
+matching declarations and consumer checks.
 
 ## Window service changes in ABI103
 
@@ -150,7 +163,7 @@ at merge and export a fresh SDK per profile and mode.
 
 ## ABI history
 
-ABI103 combines the window service with the changes to waits, shared memory,
+ABI103 combines playback, typed IRQ and shutdown interfaces, the window service and the changes to waits, shared memory,
 file calls, the name cache, program start and RCU. The layouts of
 `PageMapping`, `ThreadControlBlock`, `ProcessControlBlock`, `OpenFileDescription`,
 `SchedulerState` and `Kernel` change. The same generation covers the
@@ -205,6 +218,12 @@ the non-virtual `observe_wait`, without a layout change of its own.
 
 The markers, validators and contract tests moved to 100 and refuse 84 to 99 and
 101. The OS required 100 and 0.20.0.
+
+Since then the branches for waits, shared memory, split file calls and RCU
+changed exported layouts, among them `PageMapping`, `ThreadControlBlock`,
+`ProcessControlBlock`, `OpenFileDescription`, `SchedulerState` and `Kernel`. A
+module built against the released ABI100 SDK does not fit this kernel. Rebuild
+it against the combined ABI103 SDK.
 
 ABI99 (`feat/native-windows`) adds the window service (`window-service.md`)
 against ABI98. Public UAPI 0.20.0.

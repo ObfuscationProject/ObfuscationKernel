@@ -13,6 +13,7 @@
 #include "ok/net/service_gate.hpp"
 // clang-format on
 #include "../fs/path_metrics.hpp"
+#include "ok/audio/node.hpp"
 
 namespace ok::sched
 {
@@ -176,6 +177,43 @@ using OfdGuard = OfdTableLock::Guard;
 using PipeGuard = PipeLock::Guard;
 using FilesGuard = FilesLock::Lock::Guard;
 
+// Decide at removal, before a concurrent install can restore a name.
+// The removed description pins the file through the unlocked callback.
+struct LastModuleDescriptor
+{
+    ModuleFileHandle file{};
+
+    void removed(const SchedulerState& scheduler, const ProcessResources& resources, u16 description)
+    {
+        if (!audio::lifecycle.last_close)
+        {
+            return;
+        }
+        const auto* open = scheduler.open_description(description);
+        if (!open || !open->module_file)
+        {
+            return;
+        }
+        for (auto fd = resources.files.next_open(0); fd >= 0; fd = resources.files.next_open(fd + 1))
+        {
+            const auto* other = scheduler.open_description(resources.files.entry(fd)->description);
+            if (other && other->module_file == open->module_file)
+            {
+                return;
+            }
+        }
+        file = open->module_file;
+    }
+
+    void retire(const ProcessResources& resources) const
+    {
+        if (file)
+        {
+            audio::lifecycle.last_close(&resources.native_space, file);
+        }
+    }
+};
+
 // The descriptions one files-lock hold took out of their slots, released
 // after the lock is dropped (spec 3.6). A pass over more slots than fit stops
 // at its cursor, releases the batch and continues there (the Linux
@@ -185,6 +223,7 @@ struct RetireList
 {
     std::array<u16, Capacity> descriptions{};
     std::array<i32, Capacity> fds{};
+    std::array<LastModuleDescriptor, Capacity> closed{};
     usize count{};
 
     [[nodiscard]] bool full() const
@@ -321,6 +360,7 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
     }
     FileDescriptor previous{};
     bool installed{};
+    LastModuleDescriptor closed{};
     {
         const FilesGuard files(resources.files_lock.lock());
         if (!slot->reservation
@@ -338,6 +378,10 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
                     .installation = token.value()
                 }
             );
+            if (previous.used)
+            {
+                closed.removed(*this, resources, previous.description);
+            }
         }
     }
     if (!installed)
@@ -347,6 +391,7 @@ Status SchedulerState::install_descriptor(ProcessResources& resources, i32 fd, u
     }
     if (previous.used)
     {
+        closed.retire(resources);
         static_cast<void>(retire_closed_slot(resources, fd, previous.description));
     }
     return Status::success();
@@ -782,6 +827,7 @@ Status SchedulerState::retire_closed_slot(ProcessResources& resources, i32 fd, u
 
 Status SchedulerState::close_descriptor(ProcessResources& resources, i32 fd)
 {
+    LastModuleDescriptor closed{};
     auto* slot = resources.files.entry(fd);
     u16 description = invalid_description;
     {
@@ -792,7 +838,9 @@ Status SchedulerState::close_descriptor(ProcessResources& resources, i32 fd)
         }
         description = slot->description;
         resources.files.assign(fd, {});
+        closed.removed(*this, resources, description);
     }
+    closed.retire(resources);
     return retire_closed_slot(resources, fd, description);
 }
 
@@ -820,13 +868,16 @@ Status SchedulerState::close_descriptors(ProcessResources& resources, i32 first,
                     cursor = last + 1;
                     break;
                 }
-                batch.push(fd, resources.files.entry(fd)->description);
+                const auto description = resources.files.entry(fd)->description;
                 resources.files.assign(fd, {});
+                batch.closed[batch.count].removed(*this, resources, description);
+                batch.push(fd, description);
                 cursor = fd + 1;
             }
         }
         for (usize index = 0; index < batch.count; ++index)
         {
+            batch.closed[index].retire(resources);
             const auto released = retire_closed_slot(resources, batch.fds[index], batch.descriptions[index]);
             if (result && !released)
             {
