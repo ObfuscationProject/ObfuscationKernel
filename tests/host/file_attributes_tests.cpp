@@ -18,17 +18,17 @@ using namespace ok;
         }                                                                                                              \
     } while (false)
 
-void absent_times(const fs::FileAttributes& value)
+// The model has no clock, so the maintained times are the epoch.
+void ram_times(const fs::FileAttributes& value)
 {
     CHECK(
-        !value.has(fs::Attribute::access_time) && !value.has(fs::Attribute::modification_time)
-        && !value.has(fs::Attribute::change_time)
+        value.has(fs::Attribute::access_time) && value.has(fs::Attribute::modification_time)
+        && value.has(fs::Attribute::change_time)
     );
-    CHECK(
-        value.access.source == fs::TimestampSource::unavailable
-        && value.modification.source == fs::TimestampSource::unavailable
-        && value.change.source == fs::TimestampSource::unavailable
-    );
+    for (const auto* time : {&value.access, &value.modification, &value.change})
+    {
+        CHECK(time->source == fs::TimestampSource::maintained_ram && time->seconds == 0);
+    }
 }
 
 struct Fixture
@@ -60,7 +60,7 @@ struct Fixture
             attributes.has(fs::Attribute::inode) && attributes.inode != 0 && attributes.has(fs::Attribute::device)
             && attributes.device.minor != 0
         );
-        absent_times(attributes);
+        ram_times(attributes);
         return attributes;
     }
 
@@ -69,7 +69,7 @@ struct Fixture
         auto status = service.fstat(fd);
         CHECK(status);
         CHECK(status.value().attributes.inode == expected.inode && status.value().attributes.device == expected.device);
-        absent_times(status.value().attributes);
+        ram_times(status.value().attributes);
     }
 };
 
@@ -169,7 +169,10 @@ void provider_aliases()
     fs::RamNode standalone;
     CHECK(standalone.configure("unknown", fs::NodeType::directory, nullptr));
     auto incomplete = namespace_->query_metadata(standalone);
-    CHECK(incomplete && incomplete.value().attributes.valid == 0);
+    CHECK(
+        incomplete && !incomplete.value().attributes.has(fs::Attribute::inode)
+        && !incomplete.value().attributes.has(fs::Attribute::device)
+    );
     CHECK(!namespace_->mount("/one", standalone));
     CHECK(namespace_->stat("/one/file").value().attributes.device == first.value().attributes.device);
 }
