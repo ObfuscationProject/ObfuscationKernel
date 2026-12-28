@@ -1019,14 +1019,22 @@ void audio_waits(Kernel& kernel)
     scheduler.put_prev(0);
     activate(manager.value());
     CHECK(scheduler.close_descriptor(process.resources(), fd) && output.depth == audio::periods);
+    // A closed slot wakes blocked readers. The poll finds nothing and parks again.
+    activate(mixer.value());
+    scheduler.settle_wait_links(0);
+    bool complete = true;
+    auto resumed = native::resume_owned_wait(kernel, process, thread, complete);
+    CHECK(resumed && !*resumed && !complete);
     CHECK(thread.wait_registration.completion() != sched::WaitCompletion::ready);
+    scheduler.put_prev(0);
+    activate(manager.value());
     CHECK(scheduler.close_descriptor(process.resources(), alias.value()));
     CHECK(!output.depth && !audio::playback().owner().file);
     CHECK(thread.wait_registration.completion() == sched::WaitCompletion::ready);
     activate(mixer.value());
     scheduler.settle_wait_links(0);
-    bool complete = true;
-    auto resumed = native::resume_owned_wait(kernel, process, thread, complete);
+    complete = true;
+    resumed = native::resume_owned_wait(kernel, process, thread, complete);
     CHECK(resumed && *resumed == 1 && complete && get<ok_pollfd>(128).revents == OK_POLLHUP);
 
     for (bool replace : {false, true})

@@ -506,7 +506,7 @@ void select_lifetime(Kernel& kernel, sched::ProcessId pid)
     const auto saved = second->references;
     second->references = ~usize{0};
     CHECK(
-        native::begin_select(kernel, pid, request, done) == -75
+        native::begin_select(kernel, pid, request, done) == -9 // As if closed.
         && kernel.scheduler().open_description(reader)->references == before
     );
     second->references = saved;
