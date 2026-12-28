@@ -94,7 +94,7 @@ previously had no working runner. Use `scripts/hosted_suite.py --list` for
 the current classifications.
 
 CI (`.github/workflows/kernel.yml`): job `hosted-suite` runs the self and
-fixture classes in eight shards; every `build-and-test` job runs
+fixture classes in eleven shards; every `build-and-test` job runs
 `xmake native-probe`, the configured architecture's QEMU execution probe
 (`scope=hardware`; mips64 has none) with the SysToolchain package's compiler and
 QEMU. Toolchain runners that need all ten cross toolchains at once run in the
