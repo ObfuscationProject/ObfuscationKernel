@@ -430,6 +430,8 @@ void delay(usize round)
     }
 }
 
+// Both threads start together. They yield while they wait: with fewer free
+// CPUs than threads each round would otherwise burn a time slice.
 template <typename F>
 void on_threads(F&& first, F&& second)
 {
@@ -441,6 +443,7 @@ void on_threads(F&& first, F&& second)
             ready.fetch_add(1);
             while (ready.load() < 2)
             {
+                std::this_thread::yield();
             }
             first();
         }
@@ -452,6 +455,7 @@ void on_threads(F&& first, F&& second)
             ready.fetch_add(1);
             while (ready.load() < 2)
             {
+                std::this_thread::yield();
             }
             second();
         }
@@ -487,6 +491,7 @@ usize race_compare_and_queue(usize rounds)
             while (wait.state.load() == 0)
             {
                 CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5)); // A lost wake.
+                std::this_thread::yield();
             }
         };
         std::function<void()> waker = [&]
