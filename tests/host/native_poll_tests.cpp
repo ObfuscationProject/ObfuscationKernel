@@ -7,10 +7,12 @@
 #include "ok/uapi/job_control.h"
 #include "ok/user/linux_bootstrap.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 using namespace ok;
 namespace native = ok::user::native;
@@ -241,6 +243,62 @@ void vblank_wait(Kernel& kernel, sched::ProcessControlBlock& process)
     CHECK(kernel.posix().close(fd.value()));
 }
 
+// Every level watches twelve duplicates of the next: 20,736 paths, five instances.
+void nested_duplicates(Kernel& kernel, sched::ProcessControlBlock& process)
+{
+    auto& posix = kernel.posix();
+    const auto pid = process.pid();
+    const auto pipe = posix.pipe(posix::o_NONBLOCK);
+    CHECK(pipe);
+    std::vector<i32> open{pipe.value()[0], pipe.value()[1]};
+    std::vector<i32> below{pipe.value()[0]};
+    for (usize level = 0; level < sched::max_epoll_depth; ++level)
+    {
+        const auto epoll = static_cast<i32>(native::desktop_epoll_create(kernel, pid, false));
+        CHECK(epoll >= 0);
+        for (const auto fd : below)
+        {
+            CHECK(native::desktop_epoll_control(kernel, pid, epoll, 1, fd, OK_POLLIN, 1) == 0);
+        }
+        open.push_back(epoll);
+        below = {epoll};
+        while (level + 1 < sched::max_epoll_depth && below.size() < 12)
+        {
+            const auto copy = posix.duplicate(epoll);
+            CHECK(copy);
+            open.push_back(copy.value());
+            below.push_back(copy.value());
+        }
+    }
+    ok_pollfd watch{below.front(), OK_POLLIN, 0};
+    const auto begin = [&](uptr timeout, bool& complete)
+    {
+        std::memcpy(mock::memory.data(), &watch, sizeof(watch));
+        complete = true;
+        return native::dispatch(kernel, pid, {OK_SYS_POLL, {hw::user_begin, 1, timeout}}, complete);
+    };
+    bool complete{};
+    const auto start = std::chrono::steady_clock::now();
+    for (usize i = 0; i < 200; ++i)
+    {
+        CHECK(begin(0, complete) == 0 && complete);
+    }
+    CHECK(begin(~uptr{0}, complete) == 0 && !complete);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5));
+    const std::byte byte{1};
+    CHECK(posix.write(pipe.value()[1], {&byte, 1}));
+    CHECK(process.leader().wait_registration.completion() == sched::WaitCompletion::ready);
+    CHECK(posix.activate(pid));
+    complete = true;
+    CHECK(native::resume_owned_wait(kernel, process, process.leader(), complete) == 1 && complete);
+    std::memcpy(&watch, mock::memory.data(), sizeof(watch));
+    CHECK(watch.revents == OK_POLLIN);
+    for (const auto fd : open)
+    {
+        CHECK(posix.close(fd));
+    }
+}
+
 void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
 {
     struct Keyboard final : display::InputDevice
@@ -461,6 +519,7 @@ void seat_wakes(Kernel& kernel, sched::ProcessControlBlock& process)
             CHECK(device.read_display_events(process.pid(), 0, mock::now, flips).value() == 1);
         }
         CHECK(kernel.posix().close(timer) && kernel.posix().close(epoll));
+        nested_duplicates(kernel, process);
         CHECK(device.destroy_buffer(process.pid(), 0, handle, [](auto) { return Status{}; }));
         CHECK(kernel.posix().close(fd.value()));
         // A key is waiting at the device when housekeeping finds the poll overdue.

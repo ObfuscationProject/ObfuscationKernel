@@ -397,14 +397,23 @@ struct ChannelScan
     std::array<Instance, sched::max_epoll_objects> instances{};
     usize instance_count{};
 
-    void remember(u16 description, u32 revision)
+    [[nodiscard]] bool known(u16 description) const
     {
         for (usize i = 0; i < instance_count; ++i)
         {
             if (instances[i].description == description)
             {
-                return;
+                return true;
             }
+        }
+        return false;
+    }
+
+    void remember(u16 description, u32 revision)
+    {
+        if (known(description))
+        {
+            return;
         }
         if (instance_count == instances.size())
         {
@@ -501,6 +510,10 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
         else if (handle.kind == sched::DesktopKind::timerfd)
         {
             scan.add(Reason::device_read, sched::timerfd_wait_key(handle));
+        }
+        else if (handle.kind == sched::DesktopKind::epoll && scan.known(id))
+        {
+            // Its channels are in the set. Duplicates must not multiply the walk per level.
         }
         else if (handle.kind == sched::DesktopKind::epoll && depth < sched::max_epoll_depth)
         {
@@ -841,12 +854,25 @@ Result<bool> desktop_readiness(Kernel& kernel, PollWait& wait, usize index, u16&
     }
     if (description->desktop.kind == sched::DesktopKind::epoll)
     {
-        const auto nested = nested_epoll_events(kernel, wait, id, timer);
-        if (!nested)
+        auto& results = *wait.nested;
+        if (const auto* known = results.find(id))
         {
-            return nested.status();
+            events = known->events;
+            timer = known->timer;
         }
-        events = nested.value();
+        else
+        {
+            const auto nested = nested_epoll_events(kernel, wait, id, timer);
+            if (!nested)
+            {
+                return nested.status();
+            }
+            events = nested.value();
+            if (results.count < results.entries.size())
+            {
+                results.entries[results.count++] = {id, events, timer};
+            }
+        }
         // The nested check may have accounted a lazy expiry: the revision
         // stands beside the latest wake.
         if (wait.epoll && !(wait.reports[index].stamp_now & sched::epoll_edge_valid))
@@ -863,6 +889,11 @@ Result<bool> desktop_readiness(Kernel& kernel, PollWait& wait, usize index, u16&
 
 Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
 {
+    if (!wait.nesting)
+    {
+        wait.results.count = 0;
+        wait.nested = &wait.results;
+    }
     wait.timer_deadline = 0;
     if (wait.epoll && !wait.nesting && wait.epoll_revision != kernel.scheduler().epoll_revision(wait.epoll_description))
     {
@@ -1237,6 +1268,7 @@ Result<u16> nested_epoll_events(Kernel& kernel, PollWait& outer, u16 id, bool& t
     inner.epoll = true;
     inner.epoll_description = id;
     inner.nesting = static_cast<u8>(outer.nesting + 1);
+    inner.nested = outer.nested;
     sched::EpollCursor cursor{.more = true};
     Result<u16> result{u16{0}};
     while (cursor.more)

@@ -743,6 +743,34 @@ Status retire_native_thread(
 );
 Status prepare_native_thread(sched::ThreadControlBlock& thread);
 
+// One readiness pass evaluates an epoll instance once, however many
+// registrations and paths lead to it. Walking every path would multiply the
+// duplicates of each level.
+struct NestedResults
+{
+    struct Entry
+    {
+        u16 description{};
+        u16 events{};
+        bool timer{};
+    };
+
+    std::array<Entry, sched::max_epoll_objects> entries{};
+    usize count{};
+
+    [[nodiscard]] const Entry* find(u16 description) const
+    {
+        for (usize i = 0; i < count; ++i)
+        {
+            if (entries[i].description == description)
+            {
+                return &entries[i];
+            }
+        }
+        return nullptr;
+    }
+};
+
 // Poll retains descriptions and copied requests. The owner rechecks every user
 // range on completion, including payloads that could not yet be queued.
 struct PollWait
@@ -796,6 +824,9 @@ struct PollWait
 
     // An epoll instance's registrations evaluated as a descriptor: depth.
     u8 nesting{};
+    // The outermost wait's.
+    NestedResults results{};
+    NestedResults* nested{};
     SelectSets sets{};
     std::array<SelectMask, 3> ready_sets{};
     // Earliest timerfd expiry in the last readiness pass, including nested epoll.
