@@ -837,6 +837,8 @@ public:
             return Status::no_memory("window account");
         }
         candidate->pid = call.pid;
+        // This file and every other service's use the same table.
+        const auto held = static_cast<u32>(fs::kernel_module_files.files_of(fs::kernel_file_slot));
         const auto status = run(
             [&](Retired&)
             {
@@ -844,7 +846,7 @@ public:
                 {
                     return Status::permission("expired service grant");
                 }
-                return service.open(*connection, call.euid, &file, candidate);
+                return service.open(*connection, call.euid, &file, candidate, held ? held - 1 : 0);
             }
         );
         if (connection->account != candidate)
@@ -867,7 +869,8 @@ public:
         static_cast<void>(run(
             [&](Retired& retired)
             {
-                manager = connection->role == OK_WINDOW_ROLE_MANAGER;
+                // A retired manager stopped the sound then. Its file can close under the next one.
+                manager = connection->role == OK_WINDOW_ROLE_MANAGER && !connection->ended;
                 if (connection->role == OK_WINDOW_ROLE_COMPOSITOR && !connection->ended)
                 {
                     decoders = {};
@@ -1371,13 +1374,18 @@ bool reserved_open(u32 pid, u32 uid)
 
 void retire_process(u64 pid)
 {
+    bool manager{};
     static_cast<void>(run(
         [&](Retired& retired)
         {
-            service.retire_process(static_cast<u32>(pid), retired);
+            manager = service.retire_process(static_cast<u32>(pid), retired);
             return Status::success();
         }
     ));
+    if (manager)
+    {
+        audio::revoke_session();
+    }
 }
 
 Status start_service()

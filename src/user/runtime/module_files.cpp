@@ -680,10 +680,12 @@ bool module_file_poll_events(Kernel& kernel, sched::ProcessId pid, u16 descripti
     }
     // A rescan can run on behalf of a different task.
     ModuleCall identity{};
-    if (file.value()->major == fs::window_major && file.value()->minor == fs::window_minor)
+    const auto major = file.value()->major;
+    if ((major == fs::window_major && file.value()->minor == fs::window_minor) || major == fs::audio_major)
     {
         if (const auto* owner = kernel.scheduler().find(pid))
         {
+            identity.space = &owner->resources().native_space;
             identity.pid = static_cast<u32>(pid);
             identity.euid = owner->credentials().euid;
         }

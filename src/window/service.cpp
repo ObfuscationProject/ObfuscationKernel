@@ -523,7 +523,7 @@ Designation* Service::pending_open(u32 pid, u32 uid, Connection* connection)
     return nullptr;
 }
 
-Status Service::open(Connection& connection, u32 uid, void* file, Account* candidate)
+Status Service::open(Connection& connection, u32 uid, void* file, Account* candidate, u32 files)
 {
     auto* grant = pending_open(candidate ? candidate->pid : 0, uid, &connection);
     u32 open = 0, total = 0, protected_opens = 0, managers = 0;
@@ -540,7 +540,9 @@ Status Service::open(Connection& connection, u32 uid, void* file, Account* candi
                                && other->reserved_desktop == connection.reserved_desktop;
             managers += other->reserved_role == OK_WINDOW_ROLE_MANAGER;
         }
+        files -= files != 0;
     }
+    total += files; // The files left are other services'.
     if (grant && protected_opens >= 2)
     {
         return Status::no_space("service files still held");
@@ -592,8 +594,9 @@ Status Service::open(Connection& connection, u32 uid, void* file, Account* candi
     return Status::success();
 }
 
-void Service::retire_process(u32 pid, Retired& retired)
+bool Service::retire_process(u32 pid, Retired& retired)
 {
+    bool manager = false;
     // Quotas stay with the opening PID. Authority ends with the process image.
     for (auto* at = connections_; at; at = at->next)
     {
@@ -608,6 +611,7 @@ void Service::retire_process(u32 pid, Retired& retired)
             else if (at == manager_)
             {
                 manager_ = nullptr;
+                manager = true;
                 at->ended = true;
                 at->desktops_unread = false;
                 notify(*at);
@@ -635,6 +639,7 @@ void Service::retire_process(u32 pid, Retired& retired)
             }
         }
     }
+    return manager;
 }
 
 // Keep the open file, mappings and their charges until the last reference.

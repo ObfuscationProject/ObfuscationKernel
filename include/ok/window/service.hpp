@@ -436,9 +436,11 @@ public:
     // `uid`: the caller's effective user, here and in connect. `seat`: whether the
     // caller holds the seat lease.
     // The node lends a fresh account. Only the first open retains it.
-    Status open(Connection& connection, u32 uid, void* file, Account* candidate = nullptr);
+    // `files`: open files in the shared table, without this one.
+    Status open(Connection& connection, u32 uid, void* file, Account* candidate = nullptr, u32 files = 0);
     Designation* pending_open(u32 pid, u32 uid, Connection* connection = nullptr);
-    void retire_process(u32 pid, Retired& retired);
+    // True when the process was the manager.
+    bool retire_process(u32 pid, Retired& retired);
     void close(Connection& connection, Retired& retired);
     Status connect(Connection& connection, u32 uid, const ok_window_connect& request, bool seat = false);
 

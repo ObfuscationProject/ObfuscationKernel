@@ -548,11 +548,16 @@ void opening_identity()
     Connection passed{}, fresh{};
     CHECK(desk.service.open(passed, 1000, nullptr, &old));
     Retired retired{};
-    desk.service.retire_process(9, retired);
+    CHECK(!desk.service.retire_process(9, retired));
     CHECK(!passed.opened_by(9, 1000));
     CHECK(desk.service.open(fresh, 1000, nullptr, &next));
     CHECK(fresh.account == &old && old.connections == 2);
     CHECK(fresh.opened_by(9, 1000) && !passed.opened_by(9, 1000));
+    // Files of other services count: the reserve stays for the window services.
+    Connection full{};
+    CHECK(code(desk.service.open(full, 1000, nullptr, nullptr, ordinary_connections + 2)) == StatusCode::no_space);
+    CHECK(desk.service.open(full, 1000, nullptr, nullptr, ordinary_connections - 1));
+    desk.close(full);
     desk.close(passed);
     desk.close(fresh);
 }
