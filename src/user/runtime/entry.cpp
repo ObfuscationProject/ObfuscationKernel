@@ -439,6 +439,74 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
     auto& space = process->resources().native_space;
     const auto number = static_cast<N>(call.number);
     const auto& a = call.arguments;
+    if (number >= N::job_create && number <= N::job_query)
+    {
+        if (process->resources().personality != Personality::native)
+        {
+            return -38;
+        }
+        if (a[3] || a[4] || a[5] || (number != N::job_query && a[2])
+            || ((number == N::job_create || number == N::job_fork) && a[1]))
+        {
+            return -22;
+        }
+        auto& scheduler = kernel.scheduler();
+        if (number == N::job_create)
+        {
+            if (a[0] > OK_JOB_KILL_ON_CLOSE)
+            {
+                return -22;
+            }
+            auto fd = scheduler.create_job(pid, a[0] != 0);
+            return fd ? static_cast<i64>(fd.value()) : error(fd.status());
+        }
+        if (a[0] >= sched::max_process_fds)
+        {
+            return -9;
+        }
+        const auto fd = static_cast<i32>(a[0]);
+        if (number == N::job_fork)
+        {
+            // Keep this exact job through VM preparation and the final admission check.
+            auto control = scheduler.pin_descriptor(process->resources(), fd, true);
+            if (!control || !control->process_job)
+            {
+                return -9;
+            }
+            return fork_process(kernel, pid, process, calling_tid, complete, &control);
+        }
+        if (number == N::job_signal)
+        {
+            if (!sched::job_signal_supported(a[1]))
+            {
+                return -22;
+            }
+#ifndef OK_PRIVATE_POLL_MASK
+            if (a[1] != OK_SIGKILL)
+            {
+                return -95;
+            }
+#endif
+            auto status = scheduler.signal_job(pid, fd, static_cast<u32>(a[1]));
+            return status ? 0 : error(status);
+        }
+        if (a[2] != sizeof(ok_job_info))
+        {
+            return -22;
+        }
+        auto result = scheduler.job_status(pid, fd);
+        if (!result)
+        {
+            return error(result.status());
+        }
+        const auto state = result.value();
+        const ok_job_info info{
+            state.live,
+            (state.kill_on_close ? OK_JOB_KILL_ON_CLOSE : 0U) | (state.sealed ? OK_JOB_SEALED : 0U)
+                | (state.sending ? OK_JOB_SENDING : 0U)
+        };
+        return uaccess::copy_to_user(space, a[1], &info, sizeof(info)) ? 0 : -14;
+    }
     if (number == N::child_events)
     {
         if (process->resources().personality != Personality::native)
@@ -2269,6 +2337,45 @@ struct ServingAcquire
 
 using StepLock = BasicStepLock<ServingAcquire>;
 
+// Job snapshots seal under task_table. Deliver outside it under the signal
+// gate, with a fixed budget even when every member is parked.
+void service_job_signals(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    for (usize sent = 0; sent < sched::job_signal_budget && scheduler.job_work_pending(); ++sent)
+    {
+        const auto next = scheduler.take_job_signal();
+        if (!next)
+        {
+            break;
+        }
+        if (next->signal == OK_SIGKILL)
+        {
+            // No signal queue, allocation or disposition can refuse a kill.
+#ifdef OK_PRIVATE_POLL_MASK
+            if (auto* state = private_signal_find(next->pid))
+            {
+                state->group_kill = true;
+            }
+#endif
+            request_group_exit(kernel, next->pid, {0, OK_SIGKILL});
+        }
+#ifdef OK_PRIVATE_POLL_MASK
+        else if (auto* recipient = scheduler.find(next->pid))
+        {
+            static_cast<void>(generate_native_process_signal(
+                kernel,
+                *recipient,
+                next->signal,
+                next->sender_pid,
+                next->sender_uid,
+                true
+            ));
+        }
+#endif
+    }
+}
+
 // Housekeeping (spec 4.10): pending process work and the global
 // wait tables, run by one CPU at a time (the try-only housekeeping token)
 // under the kernel lock, which their tables still need. CPU 0 runs them on
@@ -2287,7 +2394,7 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         const SignalHold signals;
         scheduler.expire_wait_deadlines(now);
     }
-    bool due = cpu == 0 || scheduler.earliest_deadline() <= now;
+    bool due = cpu == 0 || scheduler.earliest_deadline() <= now || scheduler.job_work_pending();
 #if defined(OK_STEP_SIGNALS)
     due = due || private_timer_review_pending();
 #endif
@@ -2303,6 +2410,7 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     // Timers, the tty outbox, owed signals, settle, reap and the signal audit
     // read or write signal state (WP7b).
     const SignalHold signals;
+    service_job_signals(kernel);
     // Retained owner/pin cleanup, only while something is retained.
     if (auto retired = retry_quarantined_retirement(); !retired)
     {
@@ -3527,7 +3635,7 @@ struct ReturnBudget
             auto& scheduler = kernel.scheduler();
             if (!scheduler.run_queue(0).empty() || scheduler.has_peer(0) || interrupt::platform_irq_pending()
                 || interrupt::events_posted() || smp::hotplug::pending() || sched::kernel_tasks_pending()
-                || display_service_due())
+                || display_service_due() || scheduler.job_work_pending())
             {
                 return false;
             }
@@ -3581,7 +3689,7 @@ bool idle()
 {
     const auto cpu = smp::current_cpu();
     // A held display lease does not count: the halt limit paces its service.
-    if (!runtime_kernel || smp::return_work[cpu].pending())
+    if (!runtime_kernel || smp::return_work[cpu].pending() || runtime_kernel->scheduler().job_work_pending())
     {
         return false;
     }
@@ -3721,14 +3829,14 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
         const auto check = kernel.scheduler().enter_idle(cpu);
         if (check == sched::SchedulerState::IdleCheck::halt)
         {
-            return waiting_deadline;
+            return waiting_deadline || kernel.scheduler().job_work_pending();
         }
         picked = kernel.scheduler().pick(cpu);
         // Another queue's entries only hint at a steal: without one this CPU
         // halts with its flag still published.
         if (!picked && check == sched::SchedulerState::IdleCheck::steal_hint)
         {
-            return waiting_deadline;
+            return waiting_deadline || kernel.scheduler().job_work_pending();
         }
     }
     if (!picked)

@@ -7,6 +7,24 @@
 #include "native_pending_exit.hpp"
 #include "ok/fs/procfs.hpp"
 
+#include <algorithm>
+
+#ifdef OK_NATIVE_COW_FORK
+namespace ok::arch::execution
+{
+// The fixture uses the runtime's own mapping records as its translations.
+Status remap(const AddressSpace& space, const PageMapping& mapping)
+{
+    return space.root && mapping.physical_address ? Status{} : Status::fault();
+}
+
+Status protect(const AddressSpace& space, MappingView mappings)
+{
+    return space.root && mappings.valid() ? Status{} : Status::fault();
+}
+} // namespace ok::arch::execution
+#endif
+
 namespace
 {
 using N = syscall::Number;
@@ -1140,6 +1158,67 @@ void signal_during_arm(Kernel& kernel)
     release(kernel, pid);
 }
 
+// A blocked prefix must not consume every retry pass.
+void retry_budget(Kernel& kernel)
+{
+    struct Waiter
+    {
+        u64 pid;
+        sched::WaitTicket ticket;
+    };
+
+    std::array<Waiter, 6> waits{};
+    constexpr std::array<u32, 3> signals{OK_SIGHUP, OK_SIGINT, OK_SIGQUIT};
+    for (auto& waiter : waits)
+    {
+        waiter.pid = create(kernel);
+        waiter.ticket = park(kernel, waiter.pid);
+        for (auto signal : signals)
+        {
+            handle(kernel, waiter.pid, signal);
+            expect(native::send_kernel_process_signal(kernel, waiter.pid, signal) == native::KernelSignalSend::owed);
+        }
+    }
+    std::sort(
+        waits.begin(),
+        waits.end(),
+        [&](auto a, auto b) { return kernel.scheduler().slot_of(a.pid) < kernel.scheduler().slot_of(b.pid); }
+    );
+    auto resume = [&](usize first, usize end)
+    {
+        for (auto i = first; i < end; ++i)
+        {
+            unpark(kernel, waits[i].pid, waits[i].ticket);
+        }
+    };
+    auto pass = [&]
+    {
+        expect(!native::private_jobctl_service(kernel));
+        usize count{};
+        for (const auto& waiter : waits)
+        {
+            for (auto signal : signals)
+            {
+                count += shared(waiter.pid).pending_mask().contains(signal);
+            }
+        }
+        return count;
+    };
+    resume(3, 6);
+    // Nine signals still blocked, nine ready. Split a slot across passes.
+    expect(pass() == 0);
+    expect(pass() == 7);
+    expect(pass() == 9);
+    resume(0, 3);
+    expect(pass() == 17);
+    expect(pass() == 18);
+    for (const auto& waiter : waits)
+    {
+        drain(waiter.pid);
+        release(kernel, waiter.pid);
+    }
+}
+
 // Kernel senders: a caught signal no thread can take is owed and drained once
 // a wait completes; SIG_IGN, CONT, pid-slot reuse and an exec into another
 // personality drop it, a same-personality exec keeps it.
@@ -1480,6 +1559,248 @@ void fork_with_pending_fatal(Kernel& kernel)
     release(kernel, parent);
 }
 
+void process_jobs(Kernel& kernel)
+{
+    auto& scheduler = kernel.scheduler();
+    const auto service = create(kernel);
+    for (auto number : {N::job_create, N::job_fork, N::job_signal, N::job_query})
+    {
+        expect(native_call(kernel, service, number, {}) == -38);
+    }
+    scheduler.find(service)->resources().personality = sched::UserPersonality::native;
+    auto& controller = *scheduler.find(service);
+    controller.set_credentials(user::default_user_credentials());
+    expect(native_call(kernel, service, N::job_create, {}) == -13);
+    controller.set_credentials({.uid = 73, .euid = 42});
+    expect(native_call(kernel, service, N::job_create, {2}) == -22);
+    expect(native_call(kernel, service, N::job_fork, {1}) == -9);
+    expect(native_call(kernel, service, N::job_signal, {1, 9}) == -9);
+    const auto opened = native_call(kernel, service, N::job_create, {OK_JOB_KILL_ON_CLOSE});
+    expect(opened >= 0);
+    const auto fd = static_cast<uptr>(opened);
+    auto query = [&]
+    {
+        expect(native_call(kernel, service, N::job_query, {fd, status_at, sizeof(ok_job_info)}) == 0);
+        ok_job_info info{};
+        std::memcpy(&info, mock::memory.data() + status_at - hw::user_begin, sizeof(info));
+        return info;
+    };
+    expect(query().live == 0 && query().flags == OK_JOB_KILL_ON_CLOSE);
+    expect(native_call(kernel, service, N::job_query, {fd, status_at, 7}) == -22);
+    expect(native_call(kernel, service, N::job_query, {fd, 0, 8}) == -14);
+    expect(native_call(kernel, service, N::job_signal, {fd, 0}) == -22);
+    expect(native_call(kernel, service, N::job_signal, {fd, 32}) == -22);
+    for (uptr unsupported : {2, 10, 12, 16, OK_SIGCONT, OK_SIGSTOP, 20, 21, 22, 31})
+    {
+        expect(native_call(kernel, service, N::job_signal, {fd, unsupported}) == -22);
+    }
+    expect(native_call(kernel, service, N::job_signal, {fd, (uptr{1} << 32) | OK_SIGKILL}) == -22);
+    expect(native_call(kernel, service, N::job_fork, {fd, 1}) == -22);
+    const auto before = scheduler.process_count();
+    auto refused = [&]
+    {
+        const auto stacks = native::entry_stacks.accounting().leased_slots;
+        const auto objects = native::page_pool.object_count();
+        const auto users = native::page_pool.user_count();
+        expect(native_call(kernel, service, N::job_fork, {fd}) < 0);
+        expect(query().live == 0 && scheduler.process_count() == before && scheduler.find(service)->children().empty());
+        expect(stacks == native::entry_stacks.accounting().leased_slots && objects == native::page_pool.object_count());
+        expect(users == native::page_pool.user_count() && native::runtime_status().ok());
+    };
+    mock::spaces_enabled = true;
+    std::array<memory::KernelEntryStackHandle, memory::KernelEntryStackPool::fixture_slots> leases{};
+    usize n{};
+    while (auto lease = native::entry_stacks.reserve({900000, n + 1}))
+    {
+        leases[n++] = lease.value();
+    }
+    expect(n > 0);
+    refused();
+    while (n)
+    {
+        CHECK(native::entry_stacks.release(leases[n - 1], {900000, n}));
+        --n;
+    }
+    // Refuse each of the mapping-record and frame-token runs in turn.
+    static std::array<native::NativePagePool::Lease, native::kernel_reserve_pages> held{};
+    while (auto page = native::page_pool.allocate_kernel_page())
+    {
+        held[n++] = std::move(page.value());
+    }
+    expect(n > 1);
+    refused();
+    CHECK(native::page_pool.release_kernel_page(held[--n]));
+    refused();
+    while (n)
+    {
+        CHECK(native::page_pool.release_kernel_page(held[--n]));
+    }
+    if constexpr (!native::copy_on_write_fork)
+    {
+        static std::array<memory::PhysicalFrame, native::hosted_page_count> borrowed{};
+        while (auto frame = native::page_pool.allocate_frame())
+        {
+            borrowed[n++] = frame.value();
+        }
+        expect(n > 0);
+        refused();
+        while (n)
+        {
+            CHECK(native::page_pool.release_reference(borrowed[--n]));
+        }
+    }
+    mock::spaces_enabled = false;
+    refused();
+    mock::spaces_enabled = true;
+    // Refuse the signal owner after building the child's address space.
+    std::array<u64, sched::max_processes> epochs{};
+    auto& owners = native::private_signal_actions;
+    for (usize i = 0; i < owners.size(); ++i)
+    {
+        epochs[i] = owners[i].epoch;
+        if (!owners[i].pid || !scheduler.visible_process(owners[i].pid))
+        {
+            owners[i].epoch = ~u64{};
+        }
+    }
+    refused();
+    for (usize i = 0; i < owners.size(); ++i)
+    {
+        owners[i].epoch = epochs[i];
+    }
+    const auto result = native_call(kernel, service, N::job_fork, {fd});
+    expect(result > 0);
+    const auto leader = static_cast<u64>(result);
+    auto& first = *scheduler.find(leader);
+    expect(!first.fd_table().contains(fd) && first.leader().native_frame.registers[0] == 0);
+    expect(query().live == 1);
+    expect(native_call(kernel, leader, N::job_create, {}) == -13);
+    first.resources().personality = sched::UserPersonality::linux;
+    first.set_credentials({.uid = 500, .euid = 500});
+    auto send = [&](u32 signal) { return native_call(kernel, service, N::job_signal, {fd, signal}); };
+    auto batch = [&]
+    {
+        const native::SignalHold signals;
+        native::service_job_signals(kernel);
+    };
+    // The credential change denies a direct kill. The controller still owns the job.
+    expect(native_kill(kernel, service, leader, OK_SIGTERM) == -1);
+    handle(kernel, leader, OK_SIGTERM);
+    handle(kernel, leader, OK_SIGHUP);
+    for (u32 signal : {OK_SIGTERM, OK_SIGHUP})
+    {
+        sched::WaitTicket wait{};
+        if (signal == OK_SIGHUP)
+        {
+            wait = park(kernel, leader);
+        }
+        expect(send(signal) == 0);
+        controller.set_credentials({.uid = 74, .euid = 42});
+        batch();
+        if (signal == OK_SIGHUP)
+        {
+            expect(scheduler.find_thread(leader, leader)->wait_registration.active());
+            unpark(kernel, leader, wait);
+        }
+        activate(kernel, leader, leader);
+        auto& thread = first.leader();
+        const auto pc = thread.native_frame.pc;
+        expect(native::private_signal_deliver(kernel, first, thread) && thread.native_frame.pc == handler);
+        auto& registers = thread.native_frame.registers;
+        const auto info = registers[10];
+        expect(registers[9] == signal && get64(info) == signal && get64(info + 8) == 0);
+        expect(get64(info + 16) == (service | (u64{73} << 32)));
+        thread.native_frame.sp += 8;
+        registers[14] = 15;
+        bool done = true;
+        i64 result = -1;
+        expect(native::private_signal_call(kernel, first, thread, done, result) && !done && !result);
+        expect(thread.native_frame.pc == pc && !thread.native_signal_mask.contains(signal));
+        controller.set_credentials({.uid = 73, .euid = 42});
+    }
+    CHECK(scheduler.create_session(leader));
+    activate(kernel, leader, leader);
+    auto frame = first.leader().native_frame;
+    frame.registers[14] = *lu::Codec<lu::Profile::x86_64>::syscall_number(lu::Operation::vfork);
+    bool complete = true;
+    const auto child = user::linux_bootstrap::dispatch<lu::Profile::x86_64>(
+        kernel,
+        leader,
+        frame,
+        complete,
+        [&](hw::Syscall request, bool& done) { return native::dispatch(kernel, leader, request, done); }
+    );
+    expect(child > 0 && complete && query().live == 2);
+    std::array<u64, sched::job_signal_budget + 3> members{leader, static_cast<u64>(child)};
+    for (usize i = 2; i < members.size(); ++i)
+    {
+        members[i] = fork(kernel, members[i - 1]);
+    }
+    for (auto pid : members)
+    {
+        handle(kernel, pid, OK_SIGTERM);
+        CHECK(scheduler.stop_process(pid, OK_SIGSTOP));
+    }
+    expect(query().live == members.size() && send(OK_SIGTERM) == 0);
+    batch();
+    usize queued{};
+    for (auto pid : members)
+    {
+        queued += shared(pid).pending_mask().contains(OK_SIGTERM);
+    }
+    expect(queued == sched::job_signal_budget && (query().flags & OK_JOB_SENDING));
+    expect(send(OK_SIGHUP) == -16);
+    batch();
+    expect(scheduler.stopped_processes() == members.size() && query().live == members.size());
+    expect(send(OK_SIGHUP) == 0);
+    expect(send(OK_SIGKILL) == 0 && send(OK_SIGKILL) == 0 && (query().flags & OK_JOB_SEALED));
+    expect(send(OK_SIGTERM) == -13);
+    expect(
+        native_call(kernel, service, N::job_fork, {fd}) == -13 && scheduler.process_count() == before + members.size()
+    );
+    batch();
+    expect(scheduler.job_work_pending());
+    batch();
+    expect(!scheduler.job_work_pending());
+    CHECK(kernel.posix().activate(0));
+    expect(native::deliver_pending_exits(kernel) == members.size());
+    expect(query().live == 0);
+    for (auto member : members)
+    {
+        expect(scheduler.find(member) && scheduler.find(member)->wait_status() == OK_SIGKILL);
+        release(kernel, member);
+    }
+    // A stopped pre-setsid child cannot keep its controller alive. Run the
+    // actual housekeeping and pending-exit path with the controller gone.
+    const auto guard = native_call(kernel, service, N::job_create, {OK_JOB_KILL_ON_CLOSE});
+    expect(guard >= 0);
+    const auto launch = native_call(kernel, service, N::job_fork, {static_cast<uptr>(guard)});
+    expect(launch > 0);
+    const auto stopped = static_cast<u64>(launch);
+    CHECK(scheduler.stop_process(stopped, OK_SIGSTOP));
+    auto pin = scheduler.pin_descriptor(scheduler.find(service)->resources(), static_cast<i32>(guard), true);
+    raw_exit(kernel, service, service, 1, true);
+    expect(pin && scheduler.job_status(*pin.get()).sealed && scheduler.job_work_pending());
+    CHECK(kernel.posix().activate(0));
+    for (unsigned step = 0; step < 16 && scheduler.job_status(*pin.get()).live; ++step)
+    {
+        CHECK(native::step(kernel));
+    }
+    expect(!scheduler.job_status(*pin.get()).live && !scheduler.job_work_pending());
+    CHECK(pin.reset());
+    if (scheduler.find(stopped))
+    {
+        expect(scheduler.find(stopped)->wait_status() == OK_SIGKILL);
+        release(kernel, stopped);
+    }
+    if (scheduler.find(service))
+    {
+        release(kernel, service);
+    }
+    expect(native::runtime_status().ok());
+    std::puts("PASS native jobs: fork, Linux vfork, caught TERM/HUP, stopped kill, seal, query, rollback");
+}
+
 // Shutdown's terminate path completes a stopped process.
 void shutdown_stopped(Kernel& kernel)
 {
@@ -1534,6 +1855,7 @@ int main()
     udp_membership_gate();
     signal_during_arm(kernel);
     owed(kernel);
+    retry_budget(kernel);
     acted_not_refused(kernel);
     timer_retry(kernel);
     same_step_fatal(kernel);
@@ -1543,6 +1865,7 @@ int main()
     stopped_fork(kernel, lu::Operation::clone, OK_SIGTSTP, 0x4100 | sigchld, hw::user_begin + 4096);
     stopped_fork(kernel, lu::Operation::clone, OK_SIGSTOP, 0x4100 | sigchld, hw::user_begin + 4096, true);
     fork_with_pending_fatal(kernel);
+    process_jobs(kernel);
     shutdown_stopped(kernel);
     expect(native::runtime_status().ok() && kernel.scheduler().stopped_processes() == 0);
     expect(kernel.scheduler().find(init)->state() != sched::ProcessState::zombie);

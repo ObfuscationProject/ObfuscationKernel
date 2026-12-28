@@ -409,6 +409,34 @@ Status verify_process_lifecycle(Kernel& kernel, std::span<const std::byte> elf, 
         return Status::fault("process lifecycle did not release inherited canonical description references");
     }
 
+    auto& scheduler = processes.scheduler();
+    if (scheduler.create_job(user.value(), true).status().code() != StatusCode::denied)
+    {
+        return Status::fault("ordinary account could create a job");
+    }
+    user_process->set_credentials(user::root_credentials());
+    const auto job = scheduler.create_job(user.value(), true);
+    if (!job)
+    {
+        return job.status();
+    }
+    auto control = scheduler.pin_descriptor(user_process->resources(), job.value(), true);
+    auto member = scheduler.fork_process(user.value(), false);
+    if (!control || !member || !scheduler.publish_fork(user.value(), member.value(), &control)
+        || scheduler.create_job(member.value(), false).status().code() != StatusCode::denied
+        || scheduler.job_status(*control.get()).live != 1
+        || !scheduler.close_descriptor(user_process->resources(), job.value()))
+    {
+        return Status::fault("job fork or control close failed");
+    }
+    const auto delivery = scheduler.take_job_signal();
+    if (!delivery || delivery->pid != member.value() || delivery->signal != sched::job_kill
+        || !scheduler.terminate_process(delivery->pid, delivery->signal) || scheduler.job_status(*control.get()).live
+        || !scheduler.wait_process(user.value(), member.value()) || !control.reset())
+    {
+        return Status::fault("job membership outlived the process");
+    }
+
     if (auto status = processes.exit(user.value(), 0); !status.ok())
     {
         return Status::fault("user process lifecycle exit failed");

@@ -15,6 +15,7 @@
 #include "ok/sched/job_control.hpp"
 #include "ok/sched/owed_wakes.hpp"
 #include "ok/sched/process_charges.hpp"
+#include "ok/sched/process_jobs.hpp"
 #include "ok/sched/pty_pair.hpp"
 #include "ok/sched/record_locks.hpp"
 #include "ok/sched/resources.hpp"
@@ -817,6 +818,7 @@ private:
     }
 
     u16 process_slot_{invalid_process_slot};
+    JobId process_job_{};
     std::array<ThreadControlBlock, max_threads_per_process> threads_{};
 };
 
@@ -1380,6 +1382,24 @@ public:
     [[nodiscard]] usize flock_count() const;
     Result<DescriptorReservation> prepare_descriptor(u64 pid);
     Result<i32> create_child_events(ProcessId pid);
+    Result<i32> create_job(ProcessId pid, bool kill_on_close);
+    Status signal_job(ProcessId pid, i32 fd, u32 signal);
+    Result<JobStatus> job_status(ProcessId pid, i32 fd);
+    [[nodiscard]] JobStatus job_status(const OpenFileDescription& pinned) const;
+
+    [[nodiscard]] bool job_work_pending() const
+    {
+        return process_jobs_.pending();
+    }
+
+    struct JobDelivery
+    {
+        ProcessId pid;
+        u8 signal;
+        u32 sender_pid, sender_uid;
+    };
+
+    [[nodiscard]] std::optional<JobDelivery> take_job_signal();
     Result<PreparedPtyPair> prepare_pty_pair(u64 pid, u32 flags = 0);
     using PreparedPtyRead = private_pty::RawPtyTable<>::PreparedRead;
     // `timer_expired`: a retry after the reader's VTIME timer ran out.
@@ -2321,7 +2341,7 @@ public:
     // Fork publication (spec 4.12): under the task table, the parent's task
     // lock refuses a parent with a pending exit (the child is undone and the
     // call restarts); otherwise the child becomes runnable.
-    Status publish_fork(ProcessId parent, ProcessId child);
+    Status publish_fork(ProcessId parent, ProcessId child, const PinnedDescription* control = nullptr);
 
     // The task table lock (rank 46): lineage, group enumeration, and signal
     // generation of the stop family and SIGCONT (spec 4.7).
@@ -2651,6 +2671,9 @@ private:
     Status finish_process(ProcessId pid, i32 code, u8 signal);
     void change_process_group(ProcessControlBlock& process, ProcessId group);
     void wake_job_waiters(const ProcessControlBlock& process);
+    void close_job_control(JobId id);
+    void release_job_control(JobId id);
+    void leave_process_job(ProcessControlBlock& process);
     [[nodiscard]] ProcessControlBlock* console_caller();
     void retire_console_process(ProcessId pid);
     void cancel_console_epoch(u32 epoch);
@@ -2864,6 +2887,7 @@ private:
     }
 
     TaskBits<max_processes> staged_forks_{};
+    ProcessJobs process_jobs_{};
 
     [[nodiscard]] ProcessIndices occupied_slots() const
     {

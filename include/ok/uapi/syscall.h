@@ -202,6 +202,17 @@
 #define OK_SYS_CHILD_EVENTS 1036ULL
 #define OK_NATIVE_CHILD_EVENTS_VERSION 1U
 
+/* Native only. Unused words must be zero. Job descriptors stay in the
+ * creator, close on exec and report POLLIN while the live count is zero. */
+#define OK_SYS_JOB_CREATE 1037ULL /* (flags) -> fd */
+#define OK_SYS_JOB_FORK 1038ULL   /* (fd) -> PID in parent, zero in child */
+#define OK_SYS_JOB_SIGNAL 1039ULL /* (fd, signal) -> zero on acceptance */
+#define OK_SYS_JOB_QUERY 1040ULL  /* (fd, output, sizeof(struct ok_job_info)) -> zero */
+#define OK_NATIVE_PROCESS_JOBS_VERSION 1U
+#define OK_JOB_KILL_ON_CLOSE 1U
+#define OK_JOB_SEALED 2U
+#define OK_JOB_SENDING 4U
+
 // Native only. Argument 0 is a nonnegative fd; arguments 1..5 must be zero.
 // Success is zero after the live retained provider completes its journal work
 // and backing-device FLUSH. Volatile/unqualified providers return EOPNOTSUPP.
@@ -419,6 +430,14 @@ struct ok_mount_info
     uint32_t path_length;
     char path[OK_MOUNT_INFO_PATH_CAPACITY];
 };
+
+struct ok_job_info
+{
+    uint32_t live;
+    uint32_t flags;
+};
+
+typedef char ok_job_info_size_check[sizeof(struct ok_job_info) == 8 ? 1 : -1];
 
 struct ok_pollfd
 {

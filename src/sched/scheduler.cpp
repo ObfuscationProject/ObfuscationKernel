@@ -2851,6 +2851,117 @@ Status SchedulerState::activate_thread(ProcessId pid, ThreadId tid, smp::CpuId c
     return selected ? Status::success() : selected.status();
 }
 
+Result<i32> SchedulerState::create_job(ProcessId pid, bool kill_on_close)
+{
+    auto* creator = find(pid);
+    if (!creator || creator->execution() != ProcessExecution::user_process || creator->process_job_
+        || !user::is_system_uid(creator->credential_word(ProcessControlBlock::CredentialWord::euid)))
+    {
+        return Status::denied("job creation requires a system account outside a job");
+    }
+    auto slot = prepare_descriptor(pid);
+    if (!slot)
+    {
+        return slot.status();
+    }
+    JobId id{};
+    {
+        const TableHold table{task_table_};
+        auto result = process_jobs_.create(pid, kill_on_close);
+        if (!result)
+        {
+            return result.status();
+        }
+        id = result.value();
+    }
+    return slot.value().publish_checked({.process_job = id}, true);
+}
+
+Status SchedulerState::signal_job(ProcessId pid, i32 fd, u32 signal)
+{
+    auto* owner = find(pid);
+    auto pin = owner ? pin_descriptor(owner->resources(), fd, true) : PinnedDescription{};
+    if (!pin || !pin->process_job)
+    {
+        return Status::bad_descriptor("not a job control descriptor");
+    }
+    {
+        const TableHold table{task_table_};
+        if (auto status = process_jobs_.signal(pid, pin->process_job, signal, owner->credentials().uid); !status)
+        {
+            return status;
+        }
+    }
+    notify_cpu(0);
+    return {};
+}
+
+Result<JobStatus> SchedulerState::job_status(ProcessId pid, i32 fd)
+{
+    auto* owner = find(pid);
+    auto pin = owner ? pin_descriptor(owner->resources(), fd, true) : PinnedDescription{};
+    if (!pin || !pin->process_job)
+    {
+        return Status::bad_descriptor("not a job control descriptor");
+    }
+    return job_status(*pin.get());
+}
+
+JobStatus SchedulerState::job_status(const OpenFileDescription& pinned) const
+{
+    const TableHold table{task_table_};
+    return process_jobs_.status(pinned.process_job);
+}
+
+void SchedulerState::close_job_control(JobId id)
+{
+    {
+        const TableHold table{task_table_};
+        process_jobs_.close(id);
+    }
+    if (job_work_pending())
+    {
+        notify_cpu(0);
+    }
+}
+
+void SchedulerState::release_job_control(JobId id)
+{
+    const TableHold table{task_table_};
+    process_jobs_.unbind(id);
+}
+
+void SchedulerState::leave_process_job(ProcessControlBlock& process)
+{
+    OwedWakeBatch owed{owed_wakes_};
+    const auto id = process.process_job_;
+    {
+        const TableHold table{task_table_};
+        process.process_job_ = 0;
+        if (!process_jobs_.depart(id, process.process_slot()))
+        {
+            return;
+        }
+        owed.owe(static_cast<u8>(ThreadWaitReason::job_empty), id);
+    }
+    wake_waiters(ThreadWaitReason::job_empty, id);
+}
+
+std::optional<SchedulerState::JobDelivery> SchedulerState::take_job_signal()
+{
+    const TableHold table{task_table_};
+    if (const auto delivery = process_jobs_.take())
+    {
+        return JobDelivery{
+            slots_[delivery->slot].block().pid(),
+            delivery->signal,
+            delivery->sender_pid,
+            delivery->sender_uid
+        };
+    }
+    return {};
+}
+
 Status SchedulerState::inherit_descriptors(ProcessResources& parent, FileDescriptorTable& child)
 {
     for (;;)
@@ -2877,9 +2988,9 @@ Status SchedulerState::inherit_descriptors(ProcessResources& parent, FileDescrip
                         result = Status::bad_descriptor("fork found a stale open description");
                         break;
                     }
-                    if (open->child_events)
+                    if (open->process_local())
                     {
-                        continue;
+                        continue; // The child gets no copy and no reference.
                     }
                     if (open->references == ~usize{0})
                     {
@@ -3062,7 +3173,7 @@ Status SchedulerState::discard_fork(ProcessId parent, ProcessId child)
     return {};
 }
 
-Status SchedulerState::publish_fork(ProcessId parent, ProcessId child)
+Status SchedulerState::publish_fork(ProcessId parent, ProcessId child, const PinnedDescription* control)
 {
     auto* process = staged_fork(parent, child);
     if (!process)
@@ -3089,9 +3200,27 @@ Status SchedulerState::publish_fork(ProcessId parent, ProcessId child)
                 return Status::interrupted("fork parent has a pending exit");
             }
         }
+        const auto inherited = source->block().process_job_;
+        const JobId selected = control && *control ? (*control)->process_job : 0;
+        if (control && !selected)
+        {
+            return Status::bad_descriptor("job fork requires a control descriptor");
+        }
+        if (inherited || selected)
+        {
+            if (auto status = process_jobs_.admit(parent, inherited, selected); !status)
+            {
+                return status;
+            }
+        }
         if (auto status = source->block().append_child(child); !status)
         {
             return status;
+        }
+        if (inherited || selected)
+        {
+            process->process_job_ = selected ? selected : inherited;
+            process_jobs_.attach(process->process_job_, process->process_slot());
         }
         process->group_ = source->block().group_;
         process->session_ = source->block().session_;
@@ -3551,6 +3680,10 @@ Status SchedulerState::finish_process(ProcessId pid, i32 code, u8 signal)
             forget_queued_locked(*slot, thread);
         }
         slot->lifecycle.store(static_cast<u32>(ProcessLifecycle::zombie), std::memory_order_release);
+    }
+    if (process->process_job_)
+    {
+        leave_process_job(*process);
     }
     track_orphan(*process);
     // A zombie keeps no channel entry and no timer deadline.

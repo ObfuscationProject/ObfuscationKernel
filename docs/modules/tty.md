@@ -713,7 +713,11 @@ TIOCNOTTY from another member only detaches that member.
   continues the process. The signals queue and the call returns 0.
   For waits that reject a user signal, the kernel retries its own signals
   until the wait completes. These owed signals stay out of `rt_sigpending`
-  and survive exec only within the same personality.
+  and survive exec only within the same personality. Each housekeeping
+  pass retries at most eight signals, resuming at the next process slot
+  and signal number so a blocked prefix cannot starve later recipients.
+  [Process job broadcasts](process-jobs.md) use the shared pending queue
+  for caught HUP and TERM, including across these waits.
 - `kill(-1)` returns EOPNOTSUPP.
 - Since S7 a Linux console read and PTY read or write blocked in its syscall
   is an interruptible wait (§9.9): a caught signal is accepted (0) and a

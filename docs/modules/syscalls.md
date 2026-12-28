@@ -39,6 +39,11 @@ Native parents can poll [child events](process-resources.md#native-child-events)
 alongside other descriptors with `OK_SYS_CHILD_EVENTS` and `OK_SYS_POLL`.
 Collection remains with `OK_SYS_WAIT4`.
 
+[Native process jobs](process-jobs.md) add `OK_SYS_JOB_CREATE`,
+`OK_SYS_JOB_FORK`, `OK_SYS_JOB_SIGNAL` and `OK_SYS_JOB_QUERY`. System
+accounts outside a job can create one. A job fd reports readable while
+the job has no live members.
+
 Terminal ioctls, `/dev/ptmx` and `/dev/pts` opens, `OK_O_NOCTTY`, job-control
 waits and native SIG_DFL/SIG_IGN dispositions (UAPI 0.17, `ok/uapi/termios.h`
 and `ok/uapi/job_control.h`) are described in the [terminal contract](tty.md).

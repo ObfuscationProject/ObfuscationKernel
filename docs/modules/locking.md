@@ -605,7 +605,8 @@ So does every syscall whose `bkl_required` row is `unlocked`
    hotplug turn alone (WP7b).
 7. **Syscalls still marked `bkl_required`.**
    - The process lifetime calls: fork, clone, vfork, execve, exit,
-     exit_group, wait4, waitid and child_events. They reach scheduler entry points
+     exit_group, wait4, waitid, child_events and the four [process job
+     calls](process-jobs.md). They reach scheduler entry points
      that require the BKL: `fork_process`, `replace_image`,
      `finish_process`, `create_*`, `exit_thread` and `reap_process`.
    - setpgid, setsid, the credential setters, getresuid and getresgid.
@@ -625,7 +626,7 @@ So does every syscall whose `bkl_required` row is `unlocked`
      scalar I/O on concurrent regular files and fresh module calls;
    - a file mapping;
    - a call in progress outside the retained pipe, UNIX stream and free
-     file paths, or a poll of child events;
+     file paths, or a poll of child events or process jobs;
    - console operations other than ordinary write and writev to a writable
      console, or a background terminal call requiring job control;
    - a desktop, display, input or seat descriptor (seat0's lease, buffers,

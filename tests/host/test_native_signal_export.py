@@ -104,6 +104,27 @@ GROUP_SIGNAL_HEADER = '#pragma once\n#include "ok/core/types.hpp"\n#include <str
 SESSIONS_DEFINITIONS = (("OK_NATIVE_SESSIONS_VERSION", "4"), ("OK_SYS_SETPGID", "109ULL"), ("OK_SYS_GETPGRP", "111ULL"), ("OK_SYS_SETSID", "112ULL"), ("OK_SYS_GETPGID", "121ULL"), ("OK_SYS_GETSID", "124ULL"), ("OK_ESRCH", "3"))
 UAPI_HEADER = UAPI_HEADER.replace("#endif", "".join("#define " + n + " " + v + "\n" for n,v in SESSIONS_DEFINITIONS) + "#endif")
 
+JOB_UAPI = """#define OK_SYS_JOB_CREATE 1037ULL
+#define OK_SYS_JOB_FORK 1038ULL
+#define OK_SYS_JOB_SIGNAL 1039ULL
+#define OK_SYS_JOB_QUERY 1040ULL
+#define OK_NATIVE_PROCESS_JOBS_VERSION 1U
+#define OK_JOB_KILL_ON_CLOSE 1U
+#define OK_JOB_SEALED 2U
+#define OK_JOB_SENDING 4U
+struct ok_job_info { uint32_t live; uint32_t flags; };
+"""
+UAPI_HEADER = UAPI_HEADER.replace("#endif", JOB_UAPI + "#endif")
+
+
+def write_job_headers(headers):
+    for name in ("ok/user/native_process_jobs_profile.hpp", "ok/sched/process_jobs.hpp",
+                 "ok/sched/task_table.hpp", "ok/syscall/syscall.hpp"):
+        path = headers / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text((ROOT / "include" / name).read_text())
+
+
 def write_pathname_and_directory_headers(headers):
     for name in CREDENTIALS_HEADERS:
         path = headers / name
@@ -683,6 +704,38 @@ class NativeSignalProfile(unittest.TestCase):
                     export_sdk.native_signal_profile('release', [RUNTIME],
                         [flag] if target == 'asflags' else [], 'x86_64', [flag] if target == 'cxxflags' else [])
 
+    def test_process_jobs_contract(self):
+        export_sdk.validate_native_process_jobs_profile(ROOT / "include")
+        with tempfile.TemporaryDirectory() as directory:
+            headers = Path(directory)
+            write_job_headers(headers)
+            uapi = headers / "ok/uapi/syscall.h"
+            uapi.parent.mkdir()
+            uapi.write_text(UAPI_HEADER)
+            export_sdk.validate_native_process_jobs_profile(headers)
+            for field, replacement in (("1037ULL", "4294968333ULL"), ("1038ULL", "1036ULL"),
+                                       ("1039ULL", "1040ULL"), ("1040ULL", "1039ULL"),
+                                       ("uint32_t live", "uint64_t live"),
+                                       ("OK_JOB_KILL_ON_CLOSE 1U", "OK_JOB_KILL_ON_CLOSE 2U")):
+                uapi.write_text(UAPI_HEADER.replace(field, replacement))
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, "process jobs"):
+                    export_sdk.validate_native_process_jobs_profile(headers)
+            uapi.write_text(UAPI_HEADER)
+            for name, old, new in (("ok/syscall/syscall.hpp", "job_fork = 1038", "job_fork = 1040"),
+                                   ("ok/user/native_process_jobs_profile.hpp", "depth = 1", "depth = 2"),
+                                   ("ok/sched/process_jobs.hpp", "max_process_jobs = 64", "max_process_jobs = 32"),
+                                   ("ok/sched/process_jobs.hpp", "max_job_depth = 1", "max_job_depth = 8"),
+                                   ("ok/sched/process_jobs.hpp", "job_signal_budget = 8", "job_signal_budget = 9"),
+                                   ("ok/sched/task_table.hpp", "max_processes = 1024", "max_processes = 512"),
+                                   ("ok/sched/process_jobs.hpp", "usize max_job_depth", "u32 max_job_depth")):
+                path = headers / name
+                source = path.read_text()
+                self.assertIn(old, source)
+                path.write_text(source.replace(old, new))
+                with self.subTest(name=name, field=old), self.assertRaisesRegex(ValueError, "process jobs"):
+                    export_sdk.validate_native_process_jobs_profile(headers)
+                path.write_text(source)
+
     def test_emitted_manifest_capability_and_artifact_hashes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -713,6 +766,7 @@ class NativeSignalProfile(unittest.TestCase):
                 header.parent.mkdir(parents=True, exist_ok=True)
                 header.write_text(SHARED_FILE_HEADER if name == export_sdk.SHARED_FILE_PROFILE_HEADER else name)
             write_pathname_and_directory_headers(headers)
+            write_job_headers(headers)
             payload = root / 'payload'
             payload.write_bytes(b'non-executed packaging fixture')
             args = argparse.Namespace(output=root / 'sdk', mode='release', define=[RUNTIME],
@@ -750,6 +804,7 @@ class NativeSignalProfile(unittest.TestCase):
             self.assertEqual(manifest['native_pty_profile'], export_sdk.NATIVE_PTY_PROFILE)
             self.assertEqual(manifest['native_tty_profile'], export_sdk.NATIVE_TTY_PROFILE)
             self.assertEqual(manifest['native_job_control_profile'], export_sdk.NATIVE_JOB_CONTROL_PROFILE)
+            self.assertEqual(manifest['native_process_jobs_profile'], 'creator-fd-fork-seal-empty-poll-v1')
             for name in export_sdk.NATIVE_TTY_HEADERS + export_sdk.NATIVE_JOB_CONTROL_HEADERS:
                 self.assertIn('include/' + name, manifest['files'])
             self.assertEqual(manifest['native_sessions_profile'], export_sdk.NATIVE_SESSIONS_PROFILE)

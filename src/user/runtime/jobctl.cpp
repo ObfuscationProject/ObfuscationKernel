@@ -896,7 +896,7 @@ JobSignalOutcome generate_signal(Kernel& kernel, sched::ProcessControlBlock& rec
             return JobSignalOutcome::accepted;
         }
         const bool acted = !request.replay && (signal == numbering.cont || job::stop_family(numbering, signal));
-        if (!acted && !(init && default_action))
+        if (!acted && !request.broadcast && !(init && default_action))
         {
             return request.kernel ? JobSignalOutcome::retry : JobSignalOutcome::refused;
         }
@@ -1114,11 +1114,21 @@ KernelGroupSignal send_kernel_group_signal(Kernel& kernel, sched::ProcessId grou
 bool private_jobctl_service(Kernel& kernel)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
-    for (auto index : owed_slots.indices())
+    // Resume at the first untried signal. Blocked and stale slots cost budget too.
+    static usize slot{}, first{};
+    usize budget = sched::job_signal_budget;
+    for (auto index : owed_slots.indices().from(slot))
     {
+        if (!budget)
+        {
+            slot = index;
+            first = 0;
+            return false;
+        }
         auto& entry = jobctl_owed[index];
         if (!entry.bits)
         {
+            --budget;
             owed_slots.set(index, false);
             continue;
         }
@@ -1126,16 +1136,21 @@ bool private_jobctl_service(Kernel& kernel)
         const auto* state = private_signal_find(entry.pid);
         if (!process || jobctl_completed(*process) || !state || state->epoch != entry.epoch)
         {
+            --budget;
             owed_slots.set(index, false);
             entry = {};
             continue;
         }
-        for (u32 signal = 1; signal < 32 && entry.bits; ++signal)
+        for (auto bit : sched::SlotIndices{entry.bits}.from(index == slot ? first : 0))
         {
-            if (!(entry.bits & (u32{1} << signal)))
+            if (!budget)
             {
-                continue;
+                slot = index;
+                first = bit;
+                return false;
             }
+            --budget;
+            const auto signal = static_cast<u32>(bit);
             const auto outcome = private_generate_signal(kernel, *process, {{signal, 128, 0, 0}, 0, false, true, true});
             if (outcome != JobSignalOutcome::retry)
             {
@@ -1155,6 +1170,7 @@ bool private_jobctl_service(Kernel& kernel)
             entry = {};
         }
     }
+    slot = first = 0;
     // A completing wait already causes another step; owed work alone does not.
     return false;
 }

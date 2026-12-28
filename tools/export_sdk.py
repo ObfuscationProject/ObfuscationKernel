@@ -552,6 +552,54 @@ def validate_native_tty_profile(headers: Path) -> None:
     validate_native_console_control_profile(headers)
 
 
+NATIVE_PROCESS_JOBS_PROFILE = "creator-fd-fork-seal-empty-poll-v1"
+NATIVE_PROCESS_JOBS_HEADER = "ok/user/native_process_jobs_profile.hpp"
+NATIVE_PROCESS_JOBS_CALLS = {"job_create": 1037, "job_fork": 1038, "job_signal": 1039, "job_query": 1040}
+
+
+def validate_native_process_jobs_profile(headers: Path) -> None:
+    """Keep both syscall tables, the native record and the advertised limits together."""
+    for name in (NATIVE_PROCESS_JOBS_HEADER, "ok/sched/process_jobs.hpp", "ok/sched/task_table.hpp",
+                 "ok/syscall/syscall.hpp", "ok/uapi/syscall.h"):
+        if not (headers / name).is_file():
+            raise ValueError("kernel SDK process jobs header missing: " + name)
+    source = (headers / NATIVE_PROCESS_JOBS_HEADER).read_text()
+    lines = [" ".join(line.split()) for line in source.split("\n") if line.strip()]
+    if lines != [
+        '#pragma once', '#include "ok/core/types.hpp"', '#include <string_view>', 'namespace ok::user', '{',
+        f'inline constexpr std::string_view native_process_jobs_profile = "{NATIVE_PROCESS_JOBS_PROFILE}";',
+        'inline constexpr u32 native_process_jobs_version = 1;',
+        'inline constexpr u32 native_process_jobs_module_abi = 100;',
+        'inline constexpr u32 native_process_jobs_capacity = 64;',
+        'inline constexpr u32 native_process_jobs_depth = 1;',
+        'inline constexpr u32 native_process_jobs_process_capacity = 1024;',
+        'inline constexpr u32 native_process_jobs_info_bytes = 8;',
+        'inline constexpr u32 native_process_jobs_delivery_budget = 8;',
+        '} // namespace ok::user',
+    ]:
+        raise ValueError("kernel SDK native process jobs profile mismatch")
+    jobs = shared_file_contract_code((headers / "ok/sched/process_jobs.hpp").read_text(), preserve_strings=False)
+    tasks = shared_file_contract_code((headers / "ok/sched/task_table.hpp").read_text(), preserve_strings=False)
+    for code, name, field in ((jobs, "max_process_jobs", "capacity"),
+                              (jobs, "max_job_depth", "depth"),
+                              (jobs, "job_signal_budget", "delivery_budget"),
+                              (tasks, "max_processes", "process_capacity")):
+        values = re.findall(rf"(?m)^\s*inline\s+constexpr\s+usize\s+{name}\s*=\s*([0-9]+)\s*;", code)
+        if len(values) != 1 or f"inline constexpr u32 native_process_jobs_{field} = {values[0]};" not in lines:
+            raise ValueError("kernel SDK process jobs scheduler limit mismatch: " + name)
+    code, directives = uapi_contract_directives(headers / "ok/uapi/syscall.h", "OK_UAPI_SYSCALL_H",
+                                                ["#ifndef OK_UAPI_SYSCALL_H", "#endif"], "process jobs")
+    defines = {"OK_SYS_" + name.upper(): str(value) + "ULL" for name, value in NATIVE_PROCESS_JOBS_CALLS.items()}
+    require_uapi_defines(directives, {**defines, "OK_NATIVE_PROCESS_JOBS_VERSION": "1U",
+                                     "OK_JOB_KILL_ON_CLOSE": "1U", "OK_JOB_SEALED": "2U",
+                                     "OK_JOB_SENDING": "4U"}, "process jobs")
+    require_uapi_records(code, {"ok_job_info": "{ uint32_t live; uint32_t flags; }"}, "process jobs")
+    table = shared_file_contract_code((headers / "ok/syscall/syscall.hpp").read_text())
+    for name, number in NATIVE_PROCESS_JOBS_CALLS.items():
+        if re.findall(r"(?m)^\s*" + name + r"\s*=\s*([^,]+),", table) != [str(number)]:
+            raise ValueError("kernel SDK process jobs syscall mismatch: " + name)
+
+
 NATIVE_JOB_CONTROL_PROFILE = "bootcpu-overlay-stop-cont-wuntraced-wcontinued-pgrp-wait-nocldstop-owed-kernel-v1"
 NATIVE_JOB_CONTROL_PROFILE_HEADER = "ok/user/native_job_control_profile.hpp"
 NATIVE_JOB_CONTROL_HEADERS = (
@@ -1661,6 +1709,7 @@ def export(args: argparse.Namespace) -> None:
     validate_native_pty_profile(args.headers)
     validate_native_tty_profile(args.headers)
     validate_native_job_control_profile(args.headers)
+    validate_native_process_jobs_profile(args.headers)
     validate_boot_archive_directory_profile(args.headers)
     validate_native_termination_profile(args.headers)
     _, directives = uapi_contract_directives(args.headers / "ok/uapi/syscall.h", "OK_UAPI_SYSCALL_H",
@@ -1708,6 +1757,7 @@ def export(args: argparse.Namespace) -> None:
             "native_pty_profile": NATIVE_PTY_PROFILE,
             "native_tty_profile": NATIVE_TTY_PROFILE,
             "native_job_control_profile": NATIVE_JOB_CONTROL_PROFILE,
+            "native_process_jobs_profile": NATIVE_PROCESS_JOBS_PROFILE,
             "terminal_reboot_backend": reboot_backend,
             "terminal_poweroff_backend": poweroff_backend,
             "boot_archive_directory_profile": BOOT_ARCHIVE_DIRECTORY_PROFILE,

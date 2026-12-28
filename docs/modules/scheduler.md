@@ -492,6 +492,8 @@ the previous action back to the caller fails.
     listener, the PTY transfers, a slave open, the outbox drain and a lost
     console authority. Wakes issued while still holding the tty lock (console
     input, termios changes, flushes) have no window and need no mark.
+    The last member leaving a [process job](process-jobs.md) marks its
+    job-empty channel under the task table lock and wakes after release.
     For [child events](process-resources.md#native-child-events), exit holds
     the kernel lock through adoption and the any-child wake. The poll audit
     takes the same lock, so it cannot observe a pending wake in between.
@@ -501,6 +503,11 @@ the previous action back to the caller fails.
 - The explicit `enqueue_thread`, `dequeue_thread`, `mark_on_cpu` and
   `clear_on_cpu` remain for the hosted models; they take the same task
   locks.
+
+[Process jobs](process-jobs.md) use the same fork publication lock as
+group signals. Membership follows a process across exec and reparenting.
+Housekeeping services up to eight recipients per pass, including while
+other work is idle. SIGKILL seals admission before scheduling any exits.
 
 Group transitions (spec 4.8, `src/sched/group_transition.inc`,
 `include/ok/sched/group_quiesce.hpp`): exec and exit_group claim their

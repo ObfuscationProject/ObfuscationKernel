@@ -445,11 +445,12 @@ void description_channels(Kernel& kernel, const PollWait& wait, u16 id, u16 requ
     const auto write_normal = depth ? 0x100 : wait.write_normal;
     const bool output = (requested & (OK_POLLOUT | write_normal)) != 0;
     const auto read_normal = depth ? 0x40 : wait.read_normal;
-    if (description->child_events)
+    if (description->process_local())
     {
         if (requested & (OK_POLLIN | read_normal))
         {
-            scan.add(Reason::child, child_wait_key(any_exit));
+            const auto job = description->process_job;
+            scan.add(job ? Reason::job_empty : Reason::child, job ? job : child_wait_key(any_exit));
         }
     }
     else if (description->module_file)
@@ -779,11 +780,12 @@ Result<posix::DescriptorReadiness> retained_description_readiness(
     {
         return posix::DescriptorReadiness{.events = posix::ReadyEvents::invalid};
     }
-    if (description->child_events)
+    if (description->process_local())
     {
         using Events = posix::ReadyEvents;
-        const bool ready =
-            (requested & Events::readable) != Events::none && child_wait_probe(kernel, pid, any_exit) > 0;
+        const bool ready = (requested & Events::readable) != Events::none
+                           && (description->process_job ? !kernel.scheduler().job_status(*description).live
+                                                        : child_wait_probe(kernel, pid, any_exit) > 0);
         return posix::DescriptorReadiness{.events = ready ? Events::readable : Events::none};
     }
     if (!description->native_tcp_handle && !description->native_udp_handle)
@@ -2003,7 +2005,7 @@ static i64 begin_readiness_wait(
             return finish(-22);
         }
     }
-    // Child, console and display checks need the kernel lock. An epoll
+    // Process-local, console and display checks need the kernel lock. An epoll
     // set can acquire any of them after this scan. Retry before pinning.
     if (!original && smp::in_kernel_free())
     {
@@ -2018,7 +2020,7 @@ static i64 begin_readiness_wait(
             {
                 if (const auto* open = pin.get();
                     open
-                    && (open->child_events || open->console || open->input_console
+                    && (open->process_local() || open->console || open->input_console
                         || open->desktop.kind == sched::DesktopKind::epoll
                         || (open->node && open->node->display_node().kind != fs::DisplayNodeKind::none))
                     && smp::request_locked_retry())

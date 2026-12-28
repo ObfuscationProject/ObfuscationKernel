@@ -2414,12 +2414,23 @@ struct JobSignalRequest
     bool kernel{};           // A caught signal no thread can take now is retried, not refused.
     bool replay{};           // Owed retry: the CONT/stop side effects already ran.
     PrivateChildExit::JobLinks* links{};
+    bool broadcast{}; // An accepted job signal can wait in the shared queue.
 };
 
 JobSignalOutcome private_generate_signal(
     Kernel& kernel,
     sched::ProcessControlBlock& recipient,
     const JobSignalRequest& request
+);
+
+// Permission comes from kill's credential check or the job controller.
+JobSignalOutcome generate_native_process_signal(
+    Kernel& kernel,
+    sched::ProcessControlBlock& recipient,
+    u32 signal,
+    u32 sender_pid,
+    u32 sender_uid,
+    bool broadcast = false
 );
 
 // kill/tkill/tgkill errno of an outcome.
@@ -5014,7 +5025,8 @@ i64 fork_process(
     sched::ProcessId pid,
     sched::ProcessControlBlock* process,
     sched::ThreadId calling_tid,
-    bool& complete
+    bool& complete,
+    const sched::PinnedDescription* control = nullptr
 );
 i64 exec_image(
     Kernel& kernel,

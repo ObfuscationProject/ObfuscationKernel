@@ -51,8 +51,8 @@ enum class LockMode : u8
 
 inline constexpr usize linux_operation_count = static_cast<usize>(lu::Operation::count);
 inline constexpr usize profile_count = static_cast<usize>(lu::Profile::count);
-// Native syscall numbers are sparse; child_events is the highest.
-inline constexpr usize native_syscall_limit = static_cast<usize>(syscall::Number::child_events) + 1;
+// Native syscall numbers are sparse; job_query is the highest.
+inline constexpr usize native_syscall_limit = static_cast<usize>(syscall::Number::job_query) + 1;
 
 using LinuxLockTable = std::array<LockMode, linux_operation_count>;
 using NativeLockTable = std::array<LockMode, native_syscall_limit>;
@@ -529,6 +529,10 @@ inline constexpr std::array converted_families{
             return Family::wait;
         case N::exit:
         case N::exit_group:
+        case N::job_create:
+        case N::job_fork:
+        case N::job_signal:
+        case N::job_query:
         case N::fork:
         case N::execve:
         case N::getppid:

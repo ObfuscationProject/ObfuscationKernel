@@ -3272,7 +3272,8 @@ i64 fork_process(
     sched::ProcessId pid,
     sched::ProcessControlBlock* process,
     [[maybe_unused]] sched::ThreadId calling_tid,
-    bool& complete
+    bool& complete,
+    const sched::PinnedDescription* control
 )
 {
     // A vfork-style clone's child stack (linux_vfork), taken before any
@@ -3512,7 +3513,7 @@ i64 fork_process(
         }
     }
 #endif
-    if (auto status = kernel.scheduler().publish_fork(pid, child_pid); !status)
+    if (auto status = kernel.scheduler().publish_fork(pid, child_pid, control); !status)
     {
         rollback();
         if (status.code() != StatusCode::interrupted)

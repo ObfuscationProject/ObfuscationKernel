@@ -176,6 +176,7 @@ struct OpenFileDescription
     bool input_console{false};
     bool large_file{false};   // Size policy admitted when opening the description.
     bool child_events{false}; // Process-local poll of waitable exits.
+    u16 process_job{};
     DescriptionFlags flags{};
     usize offset{0};
     usize references{0};
@@ -203,6 +204,11 @@ struct OpenFileDescription
     fs::Node* node{nullptr};
     usize mount_id{0};
     FixedString<96> path{};
+
+    [[nodiscard]] bool process_local() const
+    {
+        return child_events || process_job;
+    }
 };
 
 // The file a flock names (Linux locks the inode): the node, the shared file,
@@ -397,8 +403,8 @@ private:
         *mutable_entry(fd) = value;
         set(used_[word], bit, value.used);
         set(reserved_[word], bit, value.reservation != 0);
-        // Child events close even after dup or F_SETFD clears the flag.
-        set(exec_[word], bit, value.used && (value.close_on_exec || (value.open && value.open->child_events)));
+        // Process-local watches close even after dup or F_SETFD clears the flag.
+        set(exec_[word], bit, value.used && (value.close_on_exec || (value.open && value.open->process_local())));
         set(occupied_words_, 1u << word, used_[word] != 0);
         set(exec_words_, 1u << word, exec_[word] != 0);
         set(full_words_, 1u << word, (used_[word] | reserved_[word]) == ~u32{0});
@@ -430,7 +436,7 @@ public:
                      fd = source.next_open(fd + 1))
                 {
                     const auto* open = source.entry(fd)->open;
-                    if (!open || !open->child_events)
+                    if (!open || !open->process_local())
                     {
                         return fd;
                     }
@@ -940,7 +946,8 @@ enum class ThreadWaitReason : u8
     // A blocking read on a display or input descriptor, linked on the
     // channel keyed by its node (docs/modules/display-input.md); it
     // re-dispatches when the wait completes.
-    device_read = 17
+    device_read = 17,
+    job_empty = 18
 };
 
 struct ThreadLocalState

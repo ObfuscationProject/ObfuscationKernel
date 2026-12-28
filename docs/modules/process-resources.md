@@ -55,15 +55,17 @@ keeping descriptor flags and tables independent. Public slot views are
 read-only. Under the files lock, `assign` updates the slot, count and
 bitmaps together. `F_SETFD` changes only the descriptor flag. The exec
 bitmap also selects every [child event descriptor](#native-child-events)
-regardless of that flag.
+and [job control descriptor](process-jobs.md) regardless of that flag.
 
 Fork prepares leaves in the hidden child, allocating outside the locks and
 rechecking under the parent's files lock. A leaf containing only reservations
-or child events needs no allocation. With the files and open-description
-locks held together, fork walks installed slots in order, checks each ID
-against its pointer and takes one reference per inherited slot. It skips
-child events and leaves unpublished numbers free in the child. A prepared
-descriptor operation or UNIX receive makes fork return busy.
+or these process-local descriptors needs no allocation. With the files and
+open-description locks held together, fork walks installed slots in order,
+checks each ID against its pointer and takes one reference per inherited
+slot. It skips process-local descriptors and leaves unpublished numbers free
+in the child. Job membership itself passes to the child at publication and
+lasts until exit. A prepared descriptor operation or UNIX receive makes fork
+return busy.
 
 A stale description or reference overflow reverses the increments under
 the same locks while the parent still holds each reference. Failed setup

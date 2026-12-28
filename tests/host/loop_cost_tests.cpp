@@ -170,6 +170,33 @@ void bounds()
         CHECK(mock::entries == before + count);
     };
     mock::entry_trap = {hw::TrapKind::syscall, 256};
+    // begin() consumes the original wake, but one member still needs dispatch.
+    const auto fd = s.create_job(pid, false).value();
+    auto control = s.pin_descriptor(p.resources(), fd, true);
+    std::array<sched::ProcessId, sched::job_signal_budget + 1> members{};
+    for (auto& member : members)
+    {
+        member = s.fork_process(pid, false).value();
+        CHECK(s.publish_fork(pid, member, &control) && s.stop_process(member, OK_SIGSTOP));
+    }
+    pass(); // Drain stale run queue entries before testing admission.
+    expect_entries(8);
+    CHECK(s.signal_job(pid, fd, OK_SIGTERM) && smp::return_work[0].pending());
+    expect_entries(1);
+    CHECK(s.job_work_pending());
+    expect_entries(8);
+    CHECK(!s.job_work_pending());
+    CHECK(s.stop_process(pid, OK_SIGSTOP) && s.signal_job(pid, fd, OK_SIGHUP));
+    CHECK(native::step(kernel) && s.job_work_pending() && s.cpu_idle(0));
+    smp::return_work[0].begin();
+    CHECK(!native::idle());
+    CHECK(!native::step(kernel) && !s.job_work_pending() && native::idle());
+    CHECK(s.continue_process(pid));
+    for (auto member : members)
+    {
+        CHECK(s.exit_process(member, 0) && s.reap_process(member));
+    }
+    CHECK(s.close_descriptor(p.resources(), fd) && control.reset());
     const auto waiter = create(kernel);
     activate(kernel, waiter, waiter);
     const auto ticket = s.register_current_wait(sched::ThreadWaitReason::child, 0);
