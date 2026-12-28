@@ -14,6 +14,7 @@
 #include <functional>
 #include <thread>
 #include <utility>
+#include <vector>
 using namespace ok;
 namespace native = ok::user::native;
 namespace hw = ok::arch::execution;
@@ -452,6 +453,105 @@ usize offset_of(Kernel& kernel, sched::ProcessId pid, posix::Fd fd)
 {
     const auto* slot = kernel.scheduler().find(pid)->fd_table().entry(fd);
     return kernel.scheduler().open_description(slot->description)->offset;
+}
+
+// sendfile and copy_file_range between RAM files: positions, offsets of both
+// widths, short ends and the refusals that send a caller back to read and write.
+template <lu::Profile P>
+void file_copies(Model<P>& model, posix::PosixService& posix)
+{
+    using O = lu::Operation;
+    using Codec = lu::Codec<P>;
+    constexpr usize size = 70000;
+    std::vector<std::byte> bytes(size);
+    for (usize i = 0; i < size; ++i)
+    {
+        bytes[i] = static_cast<std::byte>(i * 7 + i / 251);
+    }
+    const auto create = [&](const char* path, u32 flags = 0)
+    { return posix.open(path, posix::o_CREAT | posix::o_TRUNC | posix::o_RDWR | flags, 0600); };
+    const auto from = create("/copy-from"), to = create("/copy-to"), tail = create("/copy-tail", posix::o_APPEND);
+    CHECK(from && to && tail && posix.write(from.value(), bytes).value() == size);
+    const u64 in = static_cast<u64>(from.value()), out = static_cast<u64>(to.value());
+    const uptr place = output;
+    const auto put = [&](uptr address, usize width, u64 value)
+    {
+        for (usize i = 0; i < width; ++i)
+        {
+            mock::memory[address - hw::user_begin + i] =
+                static_cast<std::byte>(value >> (8 * (Codec::profile.big_endian ? width - i - 1 : i)));
+        }
+    };
+    const auto get = [&](uptr address, usize width)
+    {
+        u64 value = 0;
+        for (usize i = 0; i < width; ++i)
+        {
+            value |= std::to_integer<u64>(mock::memory[address - hw::user_begin + i])
+                     << (8 * (Codec::profile.big_endian ? width - i - 1 : i));
+        }
+        return value;
+    };
+    const auto call = [&](O operation, std::array<u64, 6> args) { return model.locked(model.frame(operation, args)); };
+    const auto holds = [&](usize count)
+    {
+        std::vector<std::byte> read(count + 1);
+        return posix.fstat(to.value()).value().size == count && posix.pread(to.value(), read, 0).value() == count
+               && std::equal(read.begin(), read.end() - 1, bytes.begin());
+    };
+    CHECK(posix.seek(from.value(), 0, posix::SeekWhence::set));
+    // A call moves 64 KiB; the next one ends at the end of the file.
+    CHECK(call(O::copy_file_range, {in, 0, out, 0, 100000, 0}) == 65536);
+    CHECK(call(O::copy_file_range, {in, 0, out, 0, 100000, 0}) == static_cast<i64>(size - 65536));
+    CHECK(call(O::copy_file_range, {in, 0, out, 0, 100000, 0}) == 0 && holds(size));
+    // Offsets move instead of the positions.
+    CHECK(
+        posix.ftruncate(to.value(), 0) && posix.seek(to.value(), 0, posix::SeekWhence::set)
+        && posix.seek(from.value(), 11, posix::SeekWhence::set)
+    );
+    put(place, 8, 0);
+    put(place + 8, 8, 0);
+    CHECK(call(O::copy_file_range, {in, place, out, place + 8, 5000, 0}) == 5000 && holds(5000));
+    CHECK(get(place, 8) == 5000 && get(place + 8, 8) == 5000);
+    CHECK(
+        posix.seek(from.value(), 0, posix::SeekWhence::current).value() == 11
+        && posix.seek(to.value(), 0, posix::SeekWhence::current).value() == 0
+    );
+    // Without a copy the offsets stay.
+    CHECK(call(O::copy_file_range, {in, place, out, place + 8, 10, 1}) == -22 && get(place, 8) == 5000);
+    CHECK(call(O::copy_file_range, {in, 0, in, 0, 10, 0}) == -22);
+    put(place, 8, 0);
+    CHECK(call(O::copy_file_range, {in, place, in, 0, 12, 0}) == -22);
+    CHECK(call(O::copy_file_range, {in, 0, static_cast<u64>(tail.value()), 0, 10, 0}) == -9);
+    CHECK(call(O::copy_file_range, {in, 8, out, 0, 10, 0}) == -14);
+    for (const bool wide : {false, true})
+    {
+        const auto operation = wide ? O::sendfile64 : O::sendfile;
+        if (!Codec::syscall_number(operation))
+        {
+            continue;
+        }
+        const usize width = wide ? 8 : Codec::profile.word_bytes;
+        CHECK(
+            posix.ftruncate(to.value(), 0) && posix.seek(to.value(), 0, posix::SeekWhence::set)
+            && posix.seek(from.value(), 0, posix::SeekWhence::set)
+        );
+        CHECK(call(operation, {out, in, 0, 3000}) == 3000 && holds(3000));
+        put(place, 8, 0x1122334455667788);
+        put(place, width, 3000);
+        CHECK(call(operation, {out, in, place, 6000}) == 6000 && holds(9000) && get(place, width) == 9000);
+        CHECK(width == 8 || get(place + 4, 4) == (Codec::profile.big_endian ? 0x55667788u : 0x11223344u));
+        CHECK(posix.seek(from.value(), 0, posix::SeekWhence::current).value() == 3000);
+        put(place, width, ~u64{0});
+        CHECK(call(operation, {out, in, place, 1}) == -22);
+        CHECK(call(operation, {static_cast<u64>(tail.value()), in, 0, 1}) == -22);
+        CHECK(call(operation, {out, 63, 0, 1}) == -9);
+        const auto pipe = posix.pipe();
+        CHECK(pipe && call(operation, {static_cast<u64>(pipe.value()[1]), in, 0, 1}) == -22);
+        CHECK(posix.close(pipe.value()[0]) && posix.close(pipe.value()[1]));
+    }
+    CHECK(posix.close(from.value()) && posix.close(to.value()) && posix.close(tail.value()));
+    CHECK(posix.unlink("/copy-from") && posix.unlink("/copy-to") && posix.unlink("/copy-tail"));
 }
 
 template <lu::Profile P>
@@ -1104,6 +1204,7 @@ void equivalence(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::a
     description(b.value())->node = rb;
     CHECK(kernel.posix().close(a.value()) && kernel.posix().close(b.value()));
     CHECK(kernel.posix().unlink("/file-io-a") && kernel.posix().unlink("/file-io-b"));
+    file_copies(model, kernel.posix());
     t.state = saved_state;
     t.native_active = saved_active;
     process.resources().personality = saved_personality;

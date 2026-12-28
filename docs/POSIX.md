@@ -145,6 +145,18 @@ The positioned-I/O and synchronization entry points distinguish bad descriptors
 synchronization targets (`EINVAL`). These cases are checked by the userland
 acceptance program and the host process-resource model tests.
 
+## Copies between files
+
+`sendfile`, `sendfile64` and `copy_file_range` copy between two regular files of
+any mounted filesystems. One call moves at most 64 KiB, as a short count, so the
+kernel lock is not held for a whole file; programs already loop on it. The
+position of a descriptor, or the caller's offset in its place, moves by the bytes
+that were written. A pipe, socket or device at either end returns `EINVAL`, and
+overlapping ranges of one file are refused.
+
+Creating a regular file by a name with a trailing slash returns `EISDIR`; `bind`,
+`mknod` and `symlink` return `ENOENT`.
+
 ## Namespace operations
 
 `rename`/`renameat` and `link`/`linkat` operate on RAM and writable ext4 mounts.

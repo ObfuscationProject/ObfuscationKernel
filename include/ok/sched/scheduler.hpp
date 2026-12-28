@@ -1736,7 +1736,8 @@ public:
         u16 description,
         std::optional<u32> send = {},
         std::optional<u32> receive = {},
-        std::optional<bool> pass = {}
+        std::optional<bool> pass = {},
+        std::optional<bool> reuse = {}
     );
     Status shutdown_unix(u16 description, u32 how);
     Status connect_unix_socket(

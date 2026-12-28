@@ -2145,7 +2145,7 @@ Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) c
     const auto* entry = pinned.get();
     if (entry == nullptr || !entry->used)
     {
-        return Status::invalid_argument("bad file descriptor");
+        return Status::bad_descriptor("bad file descriptor");
     }
     if (auto terminal = scheduler_->terminal_status(pinned.id()); terminal)
     {

@@ -79,7 +79,8 @@ SO_SNDBUF and SO_RCVBUF store doubled, clamped buffer
 requests per open description. The transport still has a 4096-byte ring per
 direction. A blocking sendmsg or recvmsg waits like
 send and recv, and recvmsg reports the peer's name. A name given to sendmsg on
-a stream returns EISCONN. SO_PASSCRED causes recvmsg to put SCM_CREDENTIALS before SCM_RIGHTS.
+a stream returns EISCONN. SO_REUSEADDR is stored and read back
+and has no other effect: a name in use still returns EADDRINUSE. SO_PASSCRED causes recvmsg to put SCM_CREDENTIALS before SCM_RIGHTS.
 The kernel tracks up to 16 consecutive runs of sender PID and real UID/GID
 per ring. A full table applies backpressure. A receive reporting credentials
 stops at a change of sender. Short control buffers set MSG_CTRUNC.

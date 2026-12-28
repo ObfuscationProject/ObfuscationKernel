@@ -10,6 +10,7 @@
 
 #include <array>
 #include <concepts>
+#include <optional>
 
 // Regular-file I/O and clock records of the Linux personality, shared by the
 // kernel-lock syscall path and the free path that runs the same calls
@@ -358,6 +359,200 @@ i64 linux_positioned_io(A& access, bool writing, const lu::Call& call)
                 posix::PositionedWritePolicy::linux_append>(access, writing, fd, address, size, offset, limit);
         }
     );
+}
+
+// One end of a copy between files: its own position, or an offset the caller
+// passed, which moves in its place.
+struct CopyEnd
+{
+    sched::OpenFileDescription* entry{};
+    std::optional<u64> offset{};
+};
+
+inline constexpr usize maximum_file_copy = 64 * 1024;
+
+[[nodiscard]] inline bool copies(const sched::OpenFileDescription* entry)
+{
+    if (!entry || !entry->used || !entry->node || entry->module_file || entry->pipe != sched::invalid_description
+        || entry->console || entry->input_console)
+    {
+        return false;
+    }
+    const auto metadata = entry->node->query_metadata();
+    return metadata && metadata.value().type == fs::NodeType::regular;
+}
+
+// sendfile and copy_file_range between regular files. A call moves at most
+// maximum_file_copy bytes, as it may on Linux, so the kernel lock is not held for
+// a whole file. A chunk that was read and not written is given back.
+inline i64 copy_between(posix::PosixService& posix, CopyEnd& in, CopyEnd& out, usize requested, u64 limit)
+{
+    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer{};
+    usize total = 0;
+    requested = requested < maximum_file_copy ? requested : maximum_file_copy;
+    while (total < requested)
+    {
+        const std::span<std::byte> chunk{
+            buffer.data(),
+            requested - total < buffer.size() ? requested - total : buffer.size()
+        };
+        const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
+        for (const auto* end : {&in, &out})
+        {
+            if (end->offset && (*end->offset > limit || chunk.size() > limit - *end->offset))
+            {
+                return stopped(-75);
+            }
+        }
+        // The two position locks have one rank, so they are never held together.
+        Result<usize> read = usize{0};
+        if (in.offset)
+        {
+            read = posix.pread(*in.entry, chunk, static_cast<usize>(*in.offset));
+        }
+        else
+        {
+            const sched::DescriptionPositionGuard position(posix.file_position_lock(in.entry, false));
+            read = posix.read_held(*in.entry, chunk);
+            in.entry->offset += read ? read.value() : 0;
+        }
+        if (!read || !read.value())
+        {
+            return read ? static_cast<i64>(total) : stopped(failure(read.status()));
+        }
+        const std::span<const std::byte> bytes{buffer.data(), read.value()};
+        Result<usize> written = usize{0};
+        {
+            const sched::DescriptionPositionGuard position(
+                out.offset ? nullptr : posix.file_position_lock(out.entry, true)
+            );
+            const posix::FileWriteGuard writer(out.entry);
+            written = !writer.status() ? Result<usize>{writer.status()}
+                      : out.offset     ? posix.pwrite_held<posix::PositionedWritePolicy::linux_append>(
+                                             *out.entry,
+                                             bytes,
+                                             static_cast<usize>(*out.offset),
+                                             limit,
+                                             false
+                                         )
+                                       : posix.write_held(*out.entry, bytes, false);
+        }
+        const usize count = written ? written.value() : 0;
+        if (in.offset)
+        {
+            *in.offset += count;
+        }
+        else if (count < bytes.size())
+        {
+            const sched::DescriptionPositionGuard position(posix.file_position_lock(in.entry, false));
+            in.entry->offset -= bytes.size() - count;
+        }
+        if (out.offset)
+        {
+            *out.offset += count;
+        }
+        total += count;
+        if (!written)
+        {
+            return stopped(failure(written.status()));
+        }
+        if (count < bytes.size())
+        {
+            break;
+        }
+    }
+    return static_cast<i64>(total);
+}
+
+// sendfile(out, in, offset, count) and copy_file_range(in, offset, out, offset,
+// count, flags). A pipe, a socket or a device at either end returns EINVAL, and
+// the caller copies with read and write.
+template <lu::Profile Profile>
+i64 linux_copy_file(
+    posix::PosixService& posix,
+    const hw::AddressSpace& space,
+    const std::array<u64, 6>& a,
+    bool range,
+    bool wide
+)
+{
+    using Codec = lu::Codec<Profile>;
+    const usize width = range || wide ? 8 : Codec::profile.word_bytes;
+    const auto in_pin = posix.pin(static_cast<i32>(static_cast<u32>(a[range ? 0 : 1])));
+    const auto out_pin = posix.pin(static_cast<i32>(static_cast<u32>(a[range ? 2 : 0])));
+    CopyEnd in{in_pin.get()}, out{out_pin.get()};
+    if (!in.entry || !in.entry->used || !out.entry || !out.entry->used || !in.entry->readable || !out.entry->writable)
+    {
+        return -9;
+    }
+    if (range && static_cast<u32>(a[5]))
+    {
+        return -22;
+    }
+    constexpr u64 limit = Codec::word_mask >> 1;
+    const u64 count = a[range ? 4 : 3] & Codec::word_mask;
+    if (count > limit || !copies(in.entry) || !copies(out.entry))
+    {
+        return -22;
+    }
+    if (out.entry->flags & posix::o_APPEND)
+    {
+        return range ? -9 : -22;
+    }
+    const auto load = [&](u64 address, CopyEnd& end) -> i64
+    {
+        std::array<u8, 8> bytes{};
+        if (!address)
+        {
+            return 0;
+        }
+        if (!uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), width))
+        {
+            return -14;
+        }
+        u64 value = 0;
+        for (usize i = 0; i < width; ++i)
+        {
+            value |= u64{bytes[i]} << (8 * (Codec::profile.big_endian ? width - i - 1 : i));
+        }
+        if (value >> (8 * width - 1))
+        {
+            return -22;
+        }
+        end.offset = value;
+        return 0;
+    };
+    const u64 in_address = a[range ? 1 : 2] & Codec::word_mask, out_address = range ? a[3] & Codec::word_mask : 0;
+    for (const auto error : {load(in_address, in), load(out_address, out)})
+    {
+        if (error)
+        {
+            return error;
+        }
+    }
+    if (in.entry->node == out.entry->node)
+    {
+        const u64 from = in.offset.value_or(in.entry->offset), to = out.offset.value_or(out.entry->offset);
+        if (in.entry == out.entry || (from < to ? to - from : from - to) < count)
+        {
+            return -22;
+        }
+    }
+    const auto moved = copy_between(posix, in, out, static_cast<usize>(count), limit);
+    const auto store = [&](u64 address, const CopyEnd& end)
+    {
+        std::array<u8, 8> bytes{};
+        for (usize i = 0; address && i < width; ++i)
+        {
+            bytes[i] = static_cast<u8>(*end.offset >> (8 * (Codec::profile.big_endian ? width - i - 1 : i)));
+        }
+        return !address || uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), width);
+    };
+    if (moved > 0 && !(store(in_address, in) && store(out_address, out)))
+    {
+        return -14;
+    }
+    return moved;
 }
 
 // lseek and _llseek (linux_bootstrap::dispatch): Linux checks the descriptor,

@@ -54,6 +54,7 @@ struct UnixPathCodec final
     static constexpr u32 sndbuf = tcp_so_sndbuf[static_cast<usize>(Selected)],
                          rcvbuf = tcp_so_rcvbuf[static_cast<usize>(Selected)];
     static constexpr u32 passcred = peercred - 1;
+    static constexpr u32 reuseaddr = Native ? OK_SO_REUSEADDR : tcp_so_reuseaddr[static_cast<usize>(Selected)];
 
     static constexpr bool range(u64 address, usize bytes)
     {

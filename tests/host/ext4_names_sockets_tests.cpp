@@ -243,6 +243,8 @@ void mutate(Fixture& f)
     auto stat = s.stat("wayland-0");
     CHECK(stat && stat.value().type == fs::NodeType::socket && stat.value().size == 0);
     CHECK((stat.value().mode & fs::mode_type_mask) == fs::mode_socket);
+    // Linux stat needs a block count.
+    CHECK(stat.value().attributes.has(fs::Attribute::blocks512) && !stat.value().blocks);
     // A server narrows its address after bind, as multiprocessing does.
     CHECK(s.change_mode_at(posix::at_FDCWD, "wayland-0", 0600).ok());
     CHECK(s.stat("wayland-0").value().mode == (fs::mode_socket | 0600));

@@ -974,6 +974,10 @@ requires requires(DataRange range, u32 start, u32 count) {
     const auto unsupported = [] { return Status::unsupported("ext4 allocated block layout unavailable"); };
     constexpr u32 extents = 0x80000;
     const u32 type = r16(0) & mode_type_mask, size = r32(4), sectors = r32(28), flags = r32(32);
+    if (type == mode_socket)
+    {
+        return u64{0}; // It names an address and owns no block.
+    }
     if (type != mode_regular && type != mode_directory && type != mode_symlink)
     {
         return unsupported();

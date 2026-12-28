@@ -85,6 +85,7 @@ struct UnixOptions
 {
     u32 send_buffer{212992}, receive_buffer{212992};
     bool pass_credentials{};
+    bool reuse_address{}; // Remembered; a pathname is never reused.
 };
 
 struct UnixSocketReadiness

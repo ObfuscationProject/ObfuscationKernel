@@ -956,7 +956,7 @@ void test_unified_path_resolver()
     CHECK(error(f.posix.open("broken-parent", posix::o_CREAT | posix::o_RDWR).status()) == 2);
     CHECK(!f.posix.stat("missing-directory"));
     CHECK(f.posix.symlinkat("trailing-target/", held.value(), "trailing-link"));
-    CHECK(error(f.posix.open("trailing-link", posix::o_CREAT | posix::o_RDWR).status()) == 20);
+    CHECK(error(f.posix.open("trailing-link", posix::o_CREAT | posix::o_RDWR).status()) == 21);
     CHECK(!f.posix.stat("trailing-target"));
     CHECK(!f.posix.unlink(".") && !f.posix.rename(".", "bad") && !f.posix.mkdir("."));
     CHECK(f.posix.stat(".").value().type == fs::NodeType::directory);

@@ -1190,6 +1190,14 @@ i64 dispatch(
     {
         count = 2;
     }
+    else if (is(Operation::sendfile) || is(Operation::sendfile64))
+    {
+        count = 4;
+    }
+    else if (is(Operation::copy_file_range))
+    {
+        count = 6;
+    }
     else if (is(Operation::pread64) || is(Operation::pwrite64))
     {
         count = Codec::profile.word_bytes == 8 ? 4 : (Codec::profile.aligned_64bit_pairs ? 6 : 5);
@@ -1971,6 +1979,16 @@ i64 dispatch(
             }
         );
         return result ? static_cast<i64>(result.value()) : -syscall::ErrnoMapper::errno_for(result.status());
+    }
+    if (is(Operation::sendfile) || is(Operation::sendfile64) || is(Operation::copy_file_range))
+    {
+        return linux_file_io::linux_copy_file<Profile>(
+            kernel.posix(),
+            space,
+            a,
+            is(Operation::copy_file_range),
+            is(Operation::sendfile64)
+        );
     }
     if (is(Operation::pread64) || is(Operation::pwrite64) || is(Operation::lseek) || is(Operation::_llseek))
     {

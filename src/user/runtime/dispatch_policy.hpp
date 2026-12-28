@@ -134,6 +134,9 @@ inline constexpr std::array converted_families{
         case O::write:
         case O::pread64:
         case O::pwrite64:
+        case O::sendfile:
+        case O::sendfile64:
+        case O::copy_file_range:
         case O::lseek:
         case O::_llseek:
         case O::fsync:

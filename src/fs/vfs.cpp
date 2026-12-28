@@ -2804,7 +2804,9 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
             auto* parent = resolved.object.node;
             if (resolved.trailing_slash && type != NodeType::directory)
             {
-                return Status::not_directory("trailing slash requires a directory");
+                // open answers EISDIR; bind, mknod and symlink answer ENOENT.
+                return type == NodeType::regular ? Status::is_directory("a trailing slash names a directory")
+                                                 : Status::not_found("a trailing slash names a directory");
             }
             auto parent_metadata = parent->query_metadata();
             if (!parent_metadata)

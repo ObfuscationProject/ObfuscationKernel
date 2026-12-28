@@ -335,7 +335,8 @@ Result<UnixOptions> SchedulerState::unix_options(
     u16 description,
     std::optional<u32> send,
     std::optional<u32> receive,
-    std::optional<bool> pass
+    std::optional<bool> pass,
+    std::optional<bool> reuse
 )
 {
     const OfdGuard table(ofd_table_);
@@ -355,6 +356,10 @@ Result<UnixOptions> SchedulerState::unix_options(
     if (pass)
     {
         options.pass_credentials = *pass;
+    }
+    if (reuse)
+    {
+        options.reuse_address = *reuse;
     }
     return options;
 }
