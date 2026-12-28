@@ -14,7 +14,6 @@
 #include <functional>
 #include <thread>
 #include <utility>
-#include <vector>
 using namespace ok;
 namespace native = ok::user::native;
 namespace hw = ok::arch::execution;
@@ -224,7 +223,7 @@ namespace
 class MemoryNode final : public fs::Node
 {
 public:
-    std::array<std::byte, 32 * 1024> bytes{};
+    std::array<std::byte, 80 * 1024> bytes{};
     usize size{};
     usize syncs{};
     bool concurrent{true};
@@ -460,18 +459,30 @@ usize offset_of(Kernel& kernel, sched::ProcessId pid, posix::Fd fd)
 template <lu::Profile P>
 void file_copies(Model<P>& model, posix::PosixService& posix)
 {
+    static MemoryNode source, target;
     using O = lu::Operation;
     using Codec = lu::Codec<P>;
     constexpr usize size = 70000;
-    std::vector<std::byte> bytes(size);
+    source.size = size;
+    target.size = 0;
+    const auto& bytes = source.bytes;
     for (usize i = 0; i < size; ++i)
     {
-        bytes[i] = static_cast<std::byte>(i * 7 + i / 251);
+        source.bytes[i] = static_cast<std::byte>(i * 7 + i / 251);
     }
     const auto create = [&](const char* path, u32 flags = 0)
     { return posix.open(path, posix::o_CREAT | posix::o_TRUNC | posix::o_RDWR | flags, 0600); };
     const auto from = create("/copy-from"), to = create("/copy-to"), tail = create("/copy-tail", posix::o_APPEND);
-    CHECK(from && to && tail && posix.write(from.value(), bytes).value() == size);
+    CHECK(from && to && tail);
+    // A RAM file holds one page, so the copied files are model nodes.
+    const auto description = [&](posix::Fd fd)
+    {
+        auto& scheduler = model.kernel.scheduler();
+        return scheduler.open_description(scheduler.find(model.pid)->fd_table().entry(fd)->description);
+    };
+    auto *ram_from = description(from.value())->node, *ram_to = description(to.value())->node;
+    description(from.value())->node = &source;
+    description(to.value())->node = &target;
     const u64 in = static_cast<u64>(from.value()), out = static_cast<u64>(to.value());
     const uptr place = output;
     const auto put = [&](uptr address, usize width, u64 value)
@@ -494,10 +505,11 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
     };
     const auto call = [&](O operation, std::array<u64, 6> args) { return model.locked(model.frame(operation, args)); };
     const auto holds = [&](usize count)
+    { return target.size == count && std::equal(bytes.begin(), bytes.begin() + count, target.bytes.begin()); };
+    const auto restart = [&]
     {
-        std::vector<std::byte> read(count + 1);
-        return posix.fstat(to.value()).value().size == count && posix.pread(to.value(), read, 0).value() == count
-               && std::equal(read.begin(), read.end() - 1, bytes.begin());
+        target.size = 0;
+        return posix.seek(to.value(), 0, posix::SeekWhence::set).ok();
     };
     CHECK(posix.seek(from.value(), 0, posix::SeekWhence::set));
     // A call moves 64 KiB; the next one ends at the end of the file.
@@ -505,10 +517,7 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
     CHECK(call(O::copy_file_range, {in, 0, out, 0, 100000, 0}) == static_cast<i64>(size - 65536));
     CHECK(call(O::copy_file_range, {in, 0, out, 0, 100000, 0}) == 0 && holds(size));
     // Offsets move instead of the positions.
-    CHECK(
-        posix.ftruncate(to.value(), 0) && posix.seek(to.value(), 0, posix::SeekWhence::set)
-        && posix.seek(from.value(), 11, posix::SeekWhence::set)
-    );
+    CHECK(restart() && posix.seek(from.value(), 11, posix::SeekWhence::set));
     put(place, 8, 0);
     put(place + 8, 8, 0);
     CHECK(call(O::copy_file_range, {in, place, out, place + 8, 5000, 0}) == 5000 && holds(5000));
@@ -524,6 +533,13 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
     CHECK(call(O::copy_file_range, {in, place, in, 0, 12, 0}) == -22);
     CHECK(call(O::copy_file_range, {in, 0, static_cast<u64>(tail.value()), 0, 10, 0}) == -9);
     CHECK(call(O::copy_file_range, {in, 8, out, 0, 10, 0}) == -14);
+    // The target is full after one chunk: what was read and not written is given back.
+    CHECK(restart() && posix.seek(from.value(), 0, posix::SeekWhence::set));
+    CHECK(posix.seek(to.value(), target.bytes.size() - 5000, posix::SeekWhence::set));
+    CHECK(call(O::copy_file_range, {in, 0, out, 0, 10000, 0}) == static_cast<i64>(sched::pipe_capacity));
+    CHECK(posix.seek(from.value(), 0, posix::SeekWhence::current).value() == sched::pipe_capacity);
+    CHECK(call(O::copy_file_range, {in, 0, out, 0, 10000, 0}) == -28);
+    CHECK(posix.seek(from.value(), 0, posix::SeekWhence::current).value() == sched::pipe_capacity);
     for (const bool wide : {false, true})
     {
         const auto operation = wide ? O::sendfile64 : O::sendfile;
@@ -532,10 +548,7 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
             continue;
         }
         const usize width = wide ? 8 : Codec::profile.word_bytes;
-        CHECK(
-            posix.ftruncate(to.value(), 0) && posix.seek(to.value(), 0, posix::SeekWhence::set)
-            && posix.seek(from.value(), 0, posix::SeekWhence::set)
-        );
+        CHECK(restart() && posix.seek(from.value(), 0, posix::SeekWhence::set));
         CHECK(call(operation, {out, in, 0, 3000}) == 3000 && holds(3000));
         put(place, 8, 0x1122334455667788);
         put(place, width, 3000);
@@ -550,6 +563,8 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
         CHECK(pipe && call(operation, {static_cast<u64>(pipe.value()[1]), in, 0, 1}) == -22);
         CHECK(posix.close(pipe.value()[0]) && posix.close(pipe.value()[1]));
     }
+    description(from.value())->node = ram_from;
+    description(to.value())->node = ram_to;
     CHECK(posix.close(from.value()) && posix.close(to.value()) && posix.close(tail.value()));
     CHECK(posix.unlink("/copy-from") && posix.unlink("/copy-to") && posix.unlink("/copy-tail"));
 }
