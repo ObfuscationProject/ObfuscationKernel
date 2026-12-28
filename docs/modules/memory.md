@@ -226,12 +226,12 @@ The mmap and mmap2 adapters accept MAP_NORESERVE and discard the hint.
 The kernel has no swap reservation to waive. All other flag checks and
 resource limits still apply.
 
-The boot /dev/shm mount and memfds share the native file store. File growth
-allocates whole user frames on demand at resize or write time. The mount
-reserves its share before staging frames, including concurrent growth and
+The regular files of all RAM filesystems and memfds share the native file store. File growth
+allocates whole user frames on demand at resize or write time. These
+filesystems reserve their share before staging frames, including concurrent growth and
 frames awaiting retirement. If the last reference goes away while a frame
 is pinned, the pool carries the mount charge through the final unpin.
-The mount limit is half the managed frame count.
+Their limit is half the managed frame count.
 The native user page quota still applies, preserving the kernel reserve.
 The charge belongs to the mount across changes of owner. Aliases share a
 canonical frame. Private copies and inaccessible mapping records use the

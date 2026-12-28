@@ -36,8 +36,8 @@ identity is attached by checked VFS/POSIX composition, not fabricated by a Node.
 The default writable ext4 policy does not maintain timestamps; its times are unavailable
 from mount time, including before the first mutation. SDK20 adds an explicit
 opt-in [maintained policy](../qualification/MAINTAINED_EXT4_TIMESTAMPS.md), qualified by separate
-event/fault, native/musl and Linux interoperability gates. The /dev/shm RAM mount uses a fixed kernel epoch. Other RAM and
-archive-v1 nodes leave times unavailable. Anonymous pipes have their own provider. Both endpoints
+event/fault, native/musl and Linux interoperability gates. RAM nodes, `/dev/shm` included, keep
+[maintained times](filesystem.md#ram-timestamps). Archive-v1 nodes leave times unavailable. Anonymous pipes have their own provider. Both endpoints
 share a FIFO inode, creator credentials, one link and zero size and blocks.
 Their statx mask excludes timestamps. Since WT2.2 a terminal description (the boot stdio console included)
 reports the device node it was opened from once the attached device filesystem

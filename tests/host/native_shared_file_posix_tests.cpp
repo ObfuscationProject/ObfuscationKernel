@@ -182,9 +182,98 @@ void named_files(Fixture& f)
     CHECK(f.vfs.detach_shm() && !f.pool.user_count() && !f.store.mount_usage().used);
 }
 
+// With the storage bound every RAM directory keeps files of any size and any
+// number of names, not only /dev/shm.
+void large_ram_filesystem(LargeFixture& f)
+{
+    using namespace posix;
+    auto& service = f.service;
+    const auto before = f.vfs.lookup("/tmp")->filesystem_statistics().value();
+    CHECK(before.files == fs::built_in_ram_nodes);
+    CHECK(f.vfs.mount_shm(f.store.storage()));
+    const auto user = f.scheduler.create_user_process(
+        "ram-owner",
+        arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0})
+    );
+    CHECK(user && service.activate(user.value()));
+    CHECK(f.vfs.lookup("/tmp")->filesystem_statistics().value().files == fs::max_ram_nodes);
+
+    // One file of twenty pages: across a page, a hole, its size, no loss.
+    const auto fd = service.open("/tmp/large", o_CREAT | o_EXCL | o_RDWR, 0600).value();
+    CHECK(service.pwrite(fd, bytes("edge"), 4094).value() == 4);
+    CHECK(service.pwrite(fd, bytes("end"), 20 * 4096 - 3).value() == 3);
+    std::array<std::byte, 4> data{};
+    CHECK(service.pread(fd, data, 4094).value() == 4 && !std::memcmp(data.data(), "edge", 4));
+    CHECK(service.pread(fd, data, 10 * 4096).value() == 4 && data[0] == std::byte{});
+    const auto status = service.fstat(fd).value();
+    CHECK(status.size == 20 * 4096 && status.block_size == 4096);
+    CHECK(status.attributes.modification.source == fs::TimestampSource::maintained_ram);
+    CHECK(
+        f.vfs.lookup("/tmp")->filesystem_statistics().value().free_blocks
+        < before.free_blocks + f.store.mount_usage().limit
+    );
+    CHECK(service.close(fd) && service.unlink("/tmp/large") && !f.pool.user_count());
+
+    // A directory of more names than an index holds, and than the VFS's own nodes.
+    constexpr usize names = 900;
+    char path[40];
+    CHECK(service.mkdir("/tmp/many"));
+    const auto name = [&](usize i) -> const char*
+    {
+        std::snprintf(path, sizeof(path), "/tmp/many/n%zu", i);
+        return path;
+    };
+    for (usize round = 0; round < 2; ++round)
+    {
+        for (usize i = 0; i < names; ++i)
+        {
+            CHECK(f.vfs.create(name(i), i % 3 ? fs::NodeType::regular : fs::NodeType::directory));
+        }
+        CHECK(f.vfs.create(name(5), fs::NodeType::regular).code() == StatusCode::already_exists);
+        const auto pages = f.vfs.ram_node_pages();
+        CHECK(pages && pages < 60);
+        usize seen = 0;
+        for (;;)
+        {
+            const auto part = f.vfs.lookup("/tmp/many")->list_from(seen);
+            CHECK(part);
+            seen += part.value().count;
+            if (!part.value().count)
+            {
+                break;
+            }
+        }
+        CHECK(seen == names);
+        // Every name is found, renamed within the directory and removed.
+        for (usize i = 0; i < names; ++i)
+        {
+            CHECK(f.vfs.stat(name(i)).value().type == (i % 3 ? fs::NodeType::regular : fs::NodeType::directory));
+            CHECK(i % 3 ? service.unlink(name(i)) : service.rmdir(name(i)));
+        }
+        CHECK(f.vfs.ram_node_pages() == pages && !f.store.ledger().files);
+    }
+    CHECK(service.rmdir("/tmp/many"));
+
+    // Contents left at shutdown go back; a second pass finds nothing.
+    const auto left = service.open("/tmp/left", o_CREAT | o_RDWR, 0600).value();
+    CHECK(service.write(left, bytes("left")).value() == 4 && service.close(left) && f.pool.user_count() == 1);
+    CHECK(f.vfs.retire_ram_contents() && !f.pool.user_count() && !f.store.ledger().files);
+    CHECK(f.vfs.retire_ram_contents());
+
+    // A mounted tree with nested directories is taken down without a list.
+    const auto mount = f.vfs.mount_ram_owned("/tmp");
+    CHECK(mount && service.mkdir("/tmp/a") && service.mkdir("/tmp/a/b") && service.mkdir("/tmp/a/b/c"));
+    CHECK(f.vfs.create("/tmp/a/b/x", fs::NodeType::regular) && f.vfs.create("/tmp/a/y", fs::NodeType::regular));
+    CHECK(service.mkdir("/tmp/d") && f.vfs.create("/tmp/d/z", fs::NodeType::regular));
+    const auto free = f.vfs.lookup("/")->filesystem_statistics().value().free_files;
+    CHECK(f.vfs.detach(mount.value()) && !f.store.ledger().files);
+    CHECK(f.vfs.lookup("/")->filesystem_statistics().value().free_files == free + 8);
+}
+
 int main()
 {
     test(named_files);
+    test<LargeFixture>(large_ram_filesystem);
     test(
         [](Fixture& f)
         {

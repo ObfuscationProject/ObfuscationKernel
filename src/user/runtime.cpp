@@ -845,7 +845,8 @@ NativeShutdownReport shutdown_report(Kernel& kernel)
                                 || entry.readiness.transaction() != PrivatePpcReadiness::Transaction::none;
     }
 #endif
-    result.pool_pages = page_pool.used_count();
+    // Pages of RAM nodes belong to the VFS, which outlives the runtime.
+    result.pool_pages = page_pool.used_count() - kernel.vfs().ram_node_pages();
     result.user_pages = page_pool.user_count();
     result.pool_pins = page_pool.pinned_count();
     result.pending_pages = page_pool.pending_count();

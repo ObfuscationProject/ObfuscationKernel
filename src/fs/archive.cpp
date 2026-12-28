@@ -47,7 +47,7 @@ Status mount_archive(VirtualFileSystem& vfs, std::span<const std::byte> archive)
     {
         return Status::invalid_argument("invalid boot archive header");
     }
-    if (read32(archive, 8) > max_ram_nodes - ram_runtime_reserve)
+    if (read32(archive, 8) > built_in_ram_nodes - ram_runtime_reserve)
     {
         return Status::no_space("boot archive leaves too few RAM nodes for the running system");
     }

@@ -21,9 +21,9 @@ struct RamDirectoryIndex final : smp::RcuHead
     };
 
     u64 directory{};
-    std::array<Entry, max_child_nodes> entries{};
+    std::array<Entry, indexed_child_nodes> entries{};
     // One-based offsets. A half-full table always has a terminator.
-    static constexpr usize buckets = 2 * max_child_nodes;
+    static constexpr usize buckets = 2 * indexed_child_nodes;
     std::array<u8, buckets> table{};
 
     [[nodiscard]] usize bucket(std::string_view name) const
@@ -97,7 +97,8 @@ inline RamDirectoryIndex::Retirement::~Retirement()
 inline void RamDirectoryIndex::remember(RamNode& parent, RamNode& held)
 {
     // Avoid building for one-off walks and repeatedly modified directories.
-    if (parent.index_hits_ >= indexed || ++parent.index_hits_ < parent.index_threshold_)
+    if (parent.child_count_ > indexed_child_nodes || parent.index_hits_ >= indexed
+        || ++parent.index_hits_ < parent.index_threshold_)
     {
         return;
     }

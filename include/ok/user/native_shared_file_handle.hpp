@@ -19,7 +19,9 @@ struct SharedFileHandle
     [[nodiscard]] bool operator==(const SharedFileHandle&) const = default;
 };
 
-// Optional RAM mount provider. Standalone VFS users need no frame allocator.
+// Optional provider of the RAM filesystems: contents of regular files, and
+// zeroed pages for more nodes, which stay until the VFS goes away. Standalone
+// VFS users need no frame allocator.
 class SharedMemoryFiles;
 
 struct ShmStorage
@@ -43,5 +45,7 @@ struct ShmStorage
     Status (*write)(SharedMemoryFiles&, SharedFileHandle, usize, std::span<const std::byte>){};
     Result<usize> (*append)(SharedMemoryFiles&, SharedFileHandle, std::span<const std::byte>){};
     Status (*resize)(SharedMemoryFiles&, SharedFileHandle, usize){};
+    void* (*take_page)(SharedMemoryFiles&){};
+    void (*return_page)(SharedMemoryFiles&, void*){};
 };
 } // namespace ok::user::native

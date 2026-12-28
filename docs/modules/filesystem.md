@@ -88,19 +88,26 @@ targets. Only directories can cover a mount or be an ancestor of one.
 Metadata carries Unix type/permission bits, uid/gid, link count, block size and
 allocated block count. The POSIX service checks effective uid/gid permissions;
 create and removal require write/execute access on the parent directory. `/tmp`
-is initialized as `01777`. RAM file buffers are separate from node metadata:
-the RAM filesystems of a VFS share 512 nodes (`max_ram_nodes`) and 48 writable
-payload buffers of 4096 bytes, with at most 64 children per directory. A
-directory entry is a list record embedded in its node. Only a further hard
-link takes one of 64 pooled records. The boot mount at /dev/shm uses separate
-storage for regular files.
-Allocation tries the last released unlinked RAM node index first and wraps once
-through the pool. This hint owns no reference. A reusable node can keep
-its payload slot for the next writable file. Configuration clears it once
-before publication, including when it came from another node.
+is initialized as `01777`.
+
+The RAM filesystems of a VFS share at most 4096 nodes (`max_ram_nodes`). The
+first 512 (`built_in_ram_nodes`) are part of the VFS. Once the runtime has
+bound its [storage](#contents-of-ram-files), more come one page at a time, and
+these pages stay until the VFS goes away. A directory holds as many names as
+there are nodes. Its entry is a list record embedded in the node, and only a
+further hard link takes one of 64 pooled records.
+
+A symlink's target takes one of 48 buffers of 4096 bytes. Without the storage,
+as in a standalone VFS and for files made earlier in the boot, a writable
+regular file takes such a buffer too and cannot grow beyond it. A reusable node
+can keep its buffer for the next user. Configuration clears it once before
+publication, including when it came from another node.
+
+Allocation starts at the last released node, or behind the last one it took,
+and wraps once through the pool. This hint owns no reference.
 Exhaustion of any of these is ENOSPC, as on tmpfs, and `statfs` (`df -i /tmp`)
-reports the free nodes and buffers. The boot archive may take at most
-`max_ram_nodes - ram_runtime_reserve` (256) nodes and is refused at boot
+reports the free nodes and blocks. The boot archive may take at most
+`built_in_ram_nodes - ram_runtime_reserve` (256) nodes and is refused at boot
 beyond that, so that userland keeps room for sockets and runtime directories.
 Until ABI97 the tree had 128 nodes of 3320 bytes: the OS compositor fixture's
 105 archive entries and the boot-time nodes filled it exactly, and `mkdir`
@@ -377,12 +384,16 @@ a missing directory. The exclusive namespace gate protects the free mount
 slot through creation and attachment. A failed attachment removes the new
 directory. Shutdown detaches the mount after draining process resources.
 
-When the native runtime mounts /dev/shm, each new regular file in its tree
-gets a shared-memory file from the native memfd store. The runtime binds
-the page pool and registers the store with the scheduler before mounting.
-The boot entropy hook can create and size files on the mounted tree.
-The RAM inode supplies the name, owner, mode, fixed timestamps and link
-count. Directory listing,
+## Contents of RAM files
+
+When the native runtime mounts /dev/shm, it also binds the storage of every
+RAM filesystem of the VFS. From then on each new regular file, in `/tmp` and
+`/run` as well as in `/dev/shm`, gets a shared-memory file from the native
+memfd store. The runtime binds the page pool and registers the store with the
+scheduler before mounting. The boot entropy hook can create and size files on
+the mounted tree. The RAM inode supplies the name, owner, mode, timestamps and
+link count. A write or truncation sets the times. A store through a mapping
+does not. Directory listing,
 exclusive creation, sticky-directory checks, hard links and rename use the
 usual RAM paths. All opens share the same contents and size. Truncation,
 positioned I/O and append operate on the backing file. F_GET_SEALS returns
@@ -393,14 +404,13 @@ additional page and clears newly exposed bytes in the old partial page,
 even if a mapping wrote past EOF. A positioned write beyond EOF leaves a
 zero-filled gap. A zero-length append leaves the description offset unchanged.
 The allocated count in stat uses 512-byte units. Statfs
-reports a mount budget of half the managed native frames in 4096-byte
-blocks, with the existing RAM node limits. Unlink or rename over the last
+reports one budget for all RAM filesystems, half the managed native frames in
+4096-byte blocks, with the RAM node limits. Unlink or rename over the last
 name preserves the data and its charge through the last open reference and
 [mapping](memory.md#linux-file-mappings). A pinned frame still counts
 against the mount until the pool frees it. Recreating the name creates a
-different file. Shutdown detaches the mount before checking the shared
-file ledger.
+different file. Shutdown detaches the mount and releases the contents of all
+RAM files (`retire_ram_contents`) before checking the shared file ledger.
 
 Standalone VFS users that mount without the native store keep the buffer
-implementation, including its limit of 16 of the 48 RAM buffers. Other RAM
-mounts and non-regular nodes keep their existing storage.
+implementation with its 48 buffers.

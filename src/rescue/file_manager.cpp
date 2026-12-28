@@ -230,7 +230,7 @@ Status KernelFileManager::open(
     {
         return status;
     }
-    selected_entry_ = fs::max_child_nodes;
+    selected_entry_ = no_entry;
     file_scroll_ = 0;
 
     if (surface_id_ != 0 && !compositor.surface_info(surface_id_))
@@ -328,7 +328,7 @@ void KernelFileManager::mark_closed()
 {
     surface_id_ = 0;
     process_id_ = 0;
-    selected_entry_ = fs::max_child_nodes;
+    selected_entry_ = no_entry;
     file_scroll_ = 0;
     key_escape_state_ = 0;
 }
@@ -554,7 +554,7 @@ Status KernelFileManager::handle_key(GuiCompositor& compositor, fs::VirtualFileS
         key_escape_state_ = 0;
         if (key == 'A' && count != 0)
         {
-            if (selected_entry_ == fs::max_child_nodes || selected_entry_ == 0)
+            if (selected_entry_ == no_entry || selected_entry_ == 0)
             {
                 selected_entry_ = count - 1;
             }
@@ -566,7 +566,7 @@ Status KernelFileManager::handle_key(GuiCompositor& compositor, fs::VirtualFileS
         }
         else if (key == 'B' && count != 0)
         {
-            if (selected_entry_ == fs::max_child_nodes || selected_entry_ + 1 >= count)
+            if (selected_entry_ == no_entry || selected_entry_ + 1 >= count)
             {
                 selected_entry_ = 0;
             }

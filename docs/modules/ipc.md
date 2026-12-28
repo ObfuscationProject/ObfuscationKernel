@@ -27,7 +27,7 @@ words and signals. Each path has its own locks ([locking](locking.md)):
 | UDP and TCP | the network service gate (`net_service`, 13), then `net_stack` (38) | WP7a |
 | Futex | 64 bucket locks (42, and 43 for the second bucket of a pair); WAKE_OP and CMP_REQUEUE also hold the caller's `mm` | WP6 |
 | Signals | the signal gate (`signal`, 12); kill's lookups and group enumeration under the task table | WP7b |
-| Shared memory (memfd and /dev/shm) | `shm_gate` (21) for named mapping changes, `shared_files` (66) for the tables and ledgers | File mmap still takes the kernel lock |
+| Shared memory (memfd and files of the RAM filesystems) | `shm_gate` (21) for named mapping changes, `shared_files` (66) for the tables and ledgers | File mmap still takes the kernel lock |
 
 A free call that would block parks its thread on a wait channel and returns
 to the step; the waker completes the wait by ticket under the waiter's `task`

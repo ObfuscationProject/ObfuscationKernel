@@ -130,7 +130,7 @@ struct ListingMounted
 // parsing, rather than by changing the provider's listing capacity.
 static Bytes hard_link_directory(Bytes image, usize entries)
 {
-    CHECK(entries == max_child_nodes || entries == max_child_nodes + 1);
+    CHECK(entries == indexed_child_nodes || entries == indexed_child_nodes + 1);
     const usize size = block_size(image), inode = inode_offset(image, 2);
     const usize block = r32(image, inode + 60) * size;
     CHECK(size == 1024 && block + size <= image.size());
@@ -213,7 +213,7 @@ static void checked_list_results(const Bytes& original)
             }
         }
         CHECK(found);
-        if (listed.value().count < max_child_nodes)
+        if (listed.value().count < indexed_child_nodes)
         {
             CHECK(listed.value().entries[listed.value().count].name.empty());
         }
@@ -230,19 +230,19 @@ static void checked_list_results(const Bytes& original)
         CHECK(!mounted->mount.report().reading);
         mounted->close();
     }
-    for (usize count : {max_child_nodes, max_child_nodes + 1})
+    for (usize count : {indexed_child_nodes, indexed_child_nodes + 1})
     {
         auto mounted = std::make_unique<ListingMounted>(hard_link_directory(original, count));
         auto root = mounted->vfs.resolve({}, "/");
         CHECK(root);
         const auto listed = root.value().node()->list();
-        if (count == max_child_nodes)
+        if (count == indexed_child_nodes)
         {
-            CHECK(listed && listed.value().count == max_child_nodes);
+            CHECK(listed && listed.value().count == indexed_child_nodes);
             for (usize index = 1; index < listed.value().count; ++index)
             {
                 CHECK(listed.value().entries[index].metadata.attributes.inode == 12);
-                CHECK(listed.value().entries[index].metadata.link_count == max_child_nodes - 1);
+                CHECK(listed.value().entries[index].metadata.link_count == indexed_child_nodes - 1);
             }
         }
         else
@@ -310,7 +310,7 @@ static void list_cleanup_priority(const Bytes& original)
     for (bool benign_failure : {false, true})
     {
         auto mounted = std::make_unique<ListingMounted>(
-            benign_failure ? hard_link_directory(original, max_child_nodes + 1) : original
+            benign_failure ? hard_link_directory(original, indexed_child_nodes + 1) : original
         );
         auto victim = mounted->mount.node(12, "seed");
         CHECK(victim);

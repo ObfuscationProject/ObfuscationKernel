@@ -303,7 +303,7 @@ void sockets_do_not_use_file_buffers_and_failed_creation_reclaims()
     }
     CHECK(!vfs.create("/tmp/no-buffer", NodeType::regular));
     CHECK(vfs.create("/run/sub", NodeType::directory));
-    for (usize i = 0; i < max_child_nodes - 1; ++i)
+    for (usize i = 0; i < indexed_child_nodes - 1; ++i)
     {
         char path[32];
         std::snprintf(path, sizeof(path), "/run/s%zu", i);
@@ -331,16 +331,16 @@ void exhausted_node_publication_has_no_namespace_effect()
     auto& vfs = *storage;
     CHECK(vfs.create("/run", NodeType::directory));
     const auto inode = vfs.stat("/run").value().attributes.inode;
-    // Full directories of max_child_nodes entries: /tmp/d0 holds d0's 64, and so on.
+    // Full directories of indexed_child_nodes entries: /tmp/d0 holds d0's 64, and so on.
     usize free = vfs.lookup("/tmp")->filesystem_statistics().value().free_files;
-    CHECK(free == max_ram_nodes - 4);
+    CHECK(free == built_in_ram_nodes - 4);
     for (usize i = 0; free; ++i)
     {
         char path[32];
         std::snprintf(path, sizeof(path), "/tmp/d%zu", i);
         CHECK(vfs.create(path, NodeType::directory));
         --free;
-        for (usize j = 0; free && j < max_child_nodes; ++j, --free)
+        for (usize j = 0; free && j < indexed_child_nodes; ++j, --free)
         {
             std::snprintf(path, sizeof(path), "/tmp/d%zu/e%zu", i, j);
             CHECK(vfs.create(path, NodeType::directory));

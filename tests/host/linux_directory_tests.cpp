@@ -591,7 +591,7 @@ void directory(Kernel& kernel, sched::ProcessId parent, usize number_slot, std::
     fault_provider.fail_list = true;
     rejects(-5);
     fault_provider.fail_list = false;
-    fault_provider.entries.count = fs::max_child_nodes + 1;
+    fault_provider.entries.count = fs::indexed_child_nodes + 1;
     rejects(-5);
     fault_provider.entries.count = 0;
     fault_provider.fail_parent = true;

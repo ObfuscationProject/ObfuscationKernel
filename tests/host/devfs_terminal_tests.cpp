@@ -240,14 +240,14 @@ void shm_mount_admission()
     for (usize i = 0; root->filesystem_statistics().value().free_files > 1; ++i)
     {
         char name[32];
-        const auto directory = i / fs::max_child_nodes;
-        if (i % fs::max_child_nodes == 0)
+        const auto directory = i / fs::indexed_child_nodes;
+        if (i % fs::indexed_child_nodes == 0)
         {
             std::snprintf(name, sizeof(name), "/d%zu", directory);
             CHECK(vfs->create(name, fs::NodeType::directory));
             continue;
         }
-        std::snprintf(name, sizeof(name), "/d%zu/n%zu", directory, i % fs::max_child_nodes);
+        std::snprintf(name, sizeof(name), "/d%zu/n%zu", directory, i % fs::indexed_child_nodes);
         CHECK(vfs->create(name, fs::NodeType::directory));
     }
     // The mount point fits, its RAM root does not.
@@ -273,7 +273,7 @@ bool mounted()
     CHECK(f->vfs.mount_shm());
     CHECK(f->vfs.stat("/dev/shm").value().mode == (fs::mode_directory | 01777u));
     std::array<char, 11> file{"/dev/shm/a"};
-    for (usize i = 0; i < fs::max_shm_buffers; ++i)
+    for (usize i = 0; i < fs::max_ram_file_buffers; ++i)
     {
         file[9] = static_cast<char>('a' + i);
         CHECK(f->vfs.create(file.data(), fs::NodeType::regular));
@@ -283,7 +283,7 @@ bool mounted()
     CHECK(held && f->posix.ftruncate(held.value(), 4096));
     const auto statistics = f->posix.statfs(held.value(), "");
     CHECK(
-        statistics && statistics.value().type == 0x01021994 && statistics.value().blocks == fs::max_shm_buffers
+        statistics && statistics.value().type == 0x01021994 && statistics.value().blocks == fs::max_ram_file_buffers
         && !statistics.value().free_blocks
     );
     std::array<u8, 256> stat{};

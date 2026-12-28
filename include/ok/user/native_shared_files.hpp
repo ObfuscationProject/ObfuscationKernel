@@ -1,6 +1,7 @@
 #pragma once
 #include "ok/core/fixed.hpp"
 #include "ok/fs/attributes.hpp"
+#include "ok/sched/file_pages.hpp"
 #include "ok/smp/gate.hpp"
 #include "ok/smp/lock.hpp"
 #include "ok/user/native_page_pool.hpp"
@@ -293,7 +294,11 @@ public:
                 auto appended = files.append(handle, data);
                 return appended ? Result<usize>{appended.value().offset} : Result<usize>{appended.status()};
             },
-            [](SharedMemoryFiles& files, SharedFileHandle handle, usize size) { return files.resize(handle, size); }
+            [](SharedMemoryFiles& files, SharedFileHandle handle, usize size) { return files.resize(handle, size); },
+            [](SharedMemoryFiles& files) -> void*
+            { return sched::acquire_file_page<std::array<std::byte, page_size>>(files.pool_); },
+            [](SharedMemoryFiles& files, void* page)
+            { sched::release_file_page(files.pool_, static_cast<std::array<std::byte, page_size>*>(page)); }
         };
     }
 

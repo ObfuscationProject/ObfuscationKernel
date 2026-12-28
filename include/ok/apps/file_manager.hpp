@@ -62,10 +62,12 @@ private:
     Status open_parent(gui::GuiCompositor& compositor, fs::VirtualFileSystem& vfs);
     Status render(gui::GuiCompositor& compositor, fs::VirtualFileSystem& vfs);
 
+    static constexpr usize no_entry = ~usize{0};
+
     gui::SurfaceId surface_id_{0};
     FixedString<96> path_{"/"};
     usize render_count_{0};
-    usize selected_entry_{fs::max_child_nodes};
+    usize selected_entry_{no_entry};
     usize file_scroll_{0};
     sched::ProcessId process_id_{0};
     user::Credentials credentials_{user::kernel_credentials()};

@@ -127,6 +127,10 @@ public:
         {
             return status;
         }
+        if (auto status = kernel->vfs().retire_ram_contents(); !status)
+        {
+            return status;
+        }
         return native::shutdown_verify_drained(*kernel);
     }
 
