@@ -157,6 +157,67 @@ Status RamNode::configure_locked(std::string_view name, NodeType type, FileBuffe
     references_ = 0;
     parent_ = nullptr;
     first_child_ = last_child_ = nullptr;
+    // A node's first owner is set after this: it stamps the node then.
+    metadata_.attributes.access = metadata_.attributes.modification = metadata_.attributes.change = now();
+    return Status::success();
+}
+
+EpochTimestamp RamNode::now() const
+{
+    EpochTimestamp time{};
+    const auto clock = owner_ ? owner_->ram_clock_.load(std::memory_order_acquire) : nullptr;
+    if (!clock || !clock(time))
+    {
+        time = {};
+    }
+    time.source = TimestampSource::maintained_ram;
+    return time;
+}
+
+void RamNode::changed_locked(bool contents)
+{
+    const auto time = now();
+    metadata_.attributes.change = time;
+    if (contents)
+    {
+        metadata_.attributes.modification = time;
+    }
+}
+
+Status RamNode::set_times(TimestampChange access, TimestampChange modification)
+{
+    using Kind = TimestampChange::Kind;
+    for (const auto& change : {access, modification})
+    {
+        if (change.kind == Kind::value && change.nanoseconds >= 1000000000u)
+        {
+            return Status::invalid_argument("timestamp nanoseconds out of range");
+        }
+    }
+    smp::ScopedSpinLock guard(lock_);
+    if (shm_)
+    {
+        return Status::unsupported("shared memory files have fixed timestamps");
+    }
+    if (!used_ || (!metadata_.link_count && !references_))
+    {
+        return Status::not_found("RAM node is unlinked and closed");
+    }
+    const auto time = now();
+    const auto apply = [&](EpochTimestamp& field, const TimestampChange& change)
+    {
+        if (change.kind == Kind::now)
+        {
+            field = time;
+        }
+        else if (change.kind == Kind::value)
+        {
+            field = {change.seconds, change.nanoseconds, TimestampSource::maintained_ram};
+        }
+    };
+    apply(metadata_.attributes.access, access);
+    apply(metadata_.attributes.modification, modification);
+    metadata_.attributes.change = time;
     return Status::success();
 }
 
@@ -456,6 +517,7 @@ Status RamNode::attach_child(RamNode& child, std::string_view name, const Resolv
     }
     retired.invalidate(*this);
     append_child(*entry, name, child);
+    changed_locked(true);
     if (child.metadata_.type == NodeType::directory)
     {
         ++metadata_.link_count;
@@ -507,6 +569,8 @@ Result<bool> RamNode::detach_child(std::string_view name, const Node& expected, 
             --child.metadata_.link_count;
         }
         unlink_child(*entry);
+        changed_locked(true);
+        child.changed_locked(false);
         removed.handle = child.take_backing_locked();
         return true;
     }
@@ -574,6 +638,8 @@ Status RamNode::link_checked(std::string_view name, Node& target, const ResolveC
     retired.invalidate(*this);
     append_child(*entry, name, inode);
     ++inode.metadata_.link_count;
+    changed_locked(true);
+    inode.changed_locked(false);
     return Status::success();
 }
 
@@ -720,6 +786,7 @@ Result<bool> RamNode::move_child(
             --target->metadata_.link_count;
         }
         new_parent.unlink_child(*target_entry);
+        target->changed_locked(false);
         removed.handle = target->take_backing_locked();
     }
     if (&new_parent == this)
@@ -737,7 +804,10 @@ Result<bool> RamNode::move_child(
             ++new_parent.metadata_.link_count;
             source->parent_ = &new_parent;
         }
+        new_parent.changed_locked(true);
     }
+    source->changed_locked(false);
+    changed_locked(true);
     return true;
 }
 
@@ -794,6 +864,11 @@ Metadata RamNode::metadata() const
         smp::ScopedSpinLock guard(lock_);
         out = metadata_;
         out.blocks = blocks_for_size(out.size);
+        for (const auto field :
+             {Attribute::blocks512, Attribute::access_time, Attribute::modification_time, Attribute::change_time})
+        {
+            out.attributes.mark(field);
+        }
         if (!shm_)
         {
             return out;
@@ -809,14 +884,10 @@ Metadata RamNode::metadata() const
     }
     // Like devfs, this volatile mount has a fixed epoch.
     out.block_size = max_file_data;
-    out.attributes.mark(Attribute::blocks512);
     for (auto* time : {&out.attributes.access, &out.attributes.modification, &out.attributes.change})
     {
-        time->source = TimestampSource::kernel_fixed;
+        *time = {.source = TimestampSource::kernel_fixed};
     }
-    out.attributes.mark(Attribute::access_time);
-    out.attributes.mark(Attribute::modification_time);
-    out.attributes.mark(Attribute::change_time);
     return out;
 }
 
@@ -956,6 +1027,7 @@ Status RamNode::write_locked(usize offset, std::span<const std::byte> data)
         metadata_.blocks = blocks_for_size(metadata_.size);
         data_->size = metadata_.size;
     }
+    changed_locked(true);
     return Status::success();
 }
 
@@ -987,6 +1059,7 @@ Status RamNode::truncate(usize size)
     }
     data_->size = metadata_.size = size;
     metadata_.blocks = blocks_for_size(size);
+    changed_locked(true);
     return Status::success();
 }
 
@@ -1199,6 +1272,7 @@ Status RamNode::chmod(u32 mode)
 {
     smp::ScopedSpinLock guard(lock_);
     metadata_.mode = node_type_mode(metadata_.type) | (mode & mode_permission_mask);
+    changed_locked(false);
     return Status::success();
 }
 
@@ -1215,6 +1289,7 @@ ModeChangeResult RamNode::change_mode(u32 mode, user::Credentials caller)
         return ModeChangeResult::failure(Status::permission("only the owner can chmod a RAM node"));
     }
     metadata_.mode = node_type_mode(metadata_.type) | decision.permissions;
+    changed_locked(false);
     return ModeChangeResult::applied();
 }
 
@@ -1239,6 +1314,7 @@ ModeChangeResult RamNode::change_owner(u32 uid, u32 gid, user::Credentials calle
     {
         metadata_.mode = node_type_mode(metadata_.type) | decision.permissions;
     }
+    changed_locked(false);
     return ModeChangeResult::applied();
 }
 
@@ -1247,6 +1323,7 @@ Status RamNode::chown(u32 uid, u32 gid)
     smp::ScopedSpinLock guard(lock_);
     metadata_.uid = uid;
     metadata_.gid = gid;
+    changed_locked(false);
     return Status::success();
 }
 
@@ -4309,6 +4386,8 @@ RamNode* VirtualFileSystem::allocate_node(std::string_view name, NodeType type, 
         smp::ScopedSpinLock guard(node.lock_);
         node.shm_ = shm;
         node.owner_ = this;
+        auto& attributes = node.metadata_.attributes;
+        attributes.access = attributes.modification = attributes.change = node.now();
         node.metadata_.attributes.inode = identity.value();
         node.metadata_.attributes.mark(Attribute::inode);
         return &node;

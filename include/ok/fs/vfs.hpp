@@ -902,6 +902,8 @@ public:
     ModeChangeResult change_mode(u32 mode, user::Credentials caller) override;
     ModeChangeResult change_owner(u32 uid, u32 gid, user::Credentials caller) override;
     Status chown(u32 uid, u32 gid) override;
+    // Reading leaves the access time alone; only creation and this set it.
+    Status set_times(TimestampChange access, TimestampChange modification) override;
     [[nodiscard]] Result<DirectoryListing> list(DirectoryReadIntent = DirectoryReadIntent::access) const override;
     [[nodiscard]] Result<DirectoryListing> list_from(
         usize start,
@@ -933,6 +935,9 @@ private:
     void discard();
     Status configure_locked(std::string_view name, NodeType type, FileBuffer* data);
     Status write_locked(usize offset, std::span<const std::byte> data);
+    [[nodiscard]] EpochTimestamp now() const;
+    // Under lock_: a change of the contents (or entries), or of the inode only.
+    void changed_locked(bool contents);
     template <typename Operation>
     Result<Node*> with_child_identity(std::string_view child, Operation&& operation);
     template <bool Changing>
@@ -985,6 +990,13 @@ class VirtualFileSystem final
 {
 public:
     VirtualFileSystem();
+
+    // RAM nodes made or changed from now on carry this clock's time.
+    void set_ram_clock(EpochClock clock)
+    {
+        ram_clock_.store(clock, std::memory_order_release);
+    }
+
     ~VirtualFileSystem();
     VirtualFileSystem(const VirtualFileSystem&) = delete;
     VirtualFileSystem& operator=(const VirtualFileSystem&) = delete;
@@ -1407,6 +1419,7 @@ private:
     // create, unlink, rename and link) and locked lookup fallback.
     // One lock for every RAM tree of this VFS.
     mutable smp::RankedSpinLock<smp::LockRank::ram_topology> ram_topology_{};
+    std::atomic<EpochClock> ram_clock_{};
     // The RAM node and file-buffer pools (an unranked leaf).
     mutable smp::SpinLock ram_pool_{};
     Status mount_cleanup_failure_{};

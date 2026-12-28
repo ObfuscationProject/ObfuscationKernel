@@ -728,8 +728,84 @@ void replacement()
 #endif
 } // namespace
 
+// Every change of a RAM node moves the times a Unix program expects to move.
+namespace
+{
+i64 epoch = 100;
+
+struct Times
+{
+    i64 access{}, modification{}, change{};
+    bool operator==(const Times&) const = default;
+};
+
+Times times(const RamNode& node)
+{
+    const auto a = node.metadata().attributes;
+    assert(a.has(Attribute::access_time) && a.has(Attribute::modification_time) && a.has(Attribute::change_time));
+    assert(a.has(Attribute::blocks512) && a.change.source == TimestampSource::maintained_ram);
+    assert(a.access.source == a.change.source && a.modification.source == a.change.source);
+    return {a.access.seconds, a.modification.seconds, a.change.seconds};
+}
+
+void timestamps()
+{
+    auto fs = std::make_unique<VirtualFileSystem>();
+    auto& root = *fs->root_;
+    assert(times(root) == Times{});
+    assert(fs->create("/early", NodeType::regular) && times(*lookup(root, "early")) == Times{});
+    fs->set_ram_clock(
+        [](EpochTimestamp& now)
+        {
+            now.seconds = epoch;
+            now.nanoseconds = 7;
+            return true;
+        }
+    );
+    assert(fs->create("/a", NodeType::directory) && fs->create("/b", NodeType::directory));
+    auto &a = *lookup(root, "a"), &b = *lookup(root, "b");
+    assert((times(root) == Times{0, 100, 100} && times(a) == Times{100, 100, 100}));
+    epoch = 101;
+    assert(fs->create("/a/file", NodeType::regular));
+    auto& file = *lookup(a, "file");
+    assert((times(a) == Times{100, 101, 101} && times(file) == Times{101, 101, 101}));
+    epoch = 102;
+    const std::array data{std::byte{1}, std::byte{2}};
+    assert(file.write(0, data) && (times(file) == Times{101, 102, 102}));
+    epoch = 103;
+    assert(file.write(0, {}) && (times(file) == Times{101, 102, 102})); // Nothing written.
+    assert(file.append(data) && (times(file) == Times{101, 103, 103}));
+    epoch = 104;
+    assert(file.truncate(1) && (times(file) == Times{101, 104, 104}));
+    epoch = 105;
+    assert(file.chmod(0600) && (times(file) == Times{101, 104, 105}));
+    epoch = 106;
+    assert(file.chown(5, 6) && (times(file) == Times{101, 104, 106}));
+    epoch = 107;
+    assert(fs->link("/a/file", "/b/alias"));
+    assert((times(file) == Times{101, 104, 107} && times(b) == Times{100, 107, 107}));
+    epoch = 108;
+    assert(fs->rename("/a/file", "/b/moved"));
+    assert((times(file) == Times{101, 104, 108} && times(a) == Times{100, 108, 108} && times(b) == times(a)));
+    epoch = 109;
+    assert(fs->unlink("/b/alias") && (times(file) == Times{101, 104, 109} && times(b) == Times{100, 109, 109}));
+    epoch = 110;
+    using Kind = TimestampChange::Kind;
+    assert(file.set_times({Kind::value, -5, 9}, {}) && (times(file) == Times{-5, 104, 110}));
+    epoch = 111;
+    assert(file.set_times({}, {Kind::now}) && (times(file) == Times{-5, 111, 111}));
+    assert(!file.set_times({Kind::value, 1, 1000000000}, {Kind::now}) && (times(file) == Times{-5, 111, 111}));
+    assert(file.metadata().attributes.modification.nanoseconds == 7);
+    // Another file in the place of a removed one starts with its own times.
+    assert(fs->unlink("/b/moved"));
+    epoch = 112;
+    assert(fs->create("/b/next", NodeType::regular) && (times(*lookup(b, "next")) == Times{112, 112, 112}));
+}
+} // namespace
+
 int main()
 {
+    timestamps();
 #if defined(OK_RAM_DIRECTORY_INDEX)
     for (auto test :
          {walk_cost,
