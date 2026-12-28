@@ -277,10 +277,18 @@ public:
 
     // Ends the holder's lease and starts retiring its active scanouts.
     // A blank or deactivate failure is reported after releasing the lease.
+    // Without the lease the answer tells whether an ended one's picture is gone.
     Status release(SeatPid pid)
     {
         if (!pid || holder_ != pid)
         {
+            for (const auto& slot : scanouts_)
+            {
+                if (slot.state == ScanoutState::blank)
+                {
+                    return Status::would_block("an earlier picture is still displayed");
+                }
+            }
             return Status::denied("caller does not hold the seat lease");
         }
         const auto [scanout, input] = end_lease();

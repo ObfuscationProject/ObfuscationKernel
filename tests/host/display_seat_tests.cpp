@@ -638,8 +638,12 @@ void readiness_and_revocation(display::Seat& seat, FakeScanout& scanout, FakeInp
     CHECK(seat.present(33, 0, last.value()->handle, 0, now, page_of));
     scanout.flush_status = Status::io_error("blank");
     CHECK(seat.release(33).code() == StatusCode::io_error && !seat.holder() && seat.retirement_pending());
+    // Its picture can still be seen: a former holder can ask until it is gone.
+    CHECK(seat.release(33).code() == StatusCode::would_block);
+    CHECK(!seat.service(now) && seat.release(33).code() == StatusCode::would_block);
     scanout.flush_status = {};
     CHECK(!seat.service(now) && !seat.retirement_pending());
+    CHECK(seat.release(33).code() == StatusCode::denied);
     CHECK(seat.acquire(33, alive_set({33})));
     CHECK(seat.present(33, 0, last.value()->handle, 0, now, page_of));
     scanout.flush_status = Status::io_error("blank");

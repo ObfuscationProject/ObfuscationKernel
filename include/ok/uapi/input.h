@@ -96,7 +96,9 @@ struct ok_input_axis_info
 /* Seat leases (/dev/seat0): one process owns display scanout and input
  * delivery at a time. ACQUIRE fails with EBUSY while another live process
  * holds the lease. RELEASE and exit give it back even if the kernel must
- * retry blanking or deactivating a display. */
+ * retry blanking or deactivating a display. A caller without the lease gets
+ * EAGAIN from RELEASE while the last picture of an ended lease can still be
+ * on a display, and EACCES when none can. */
 #define OK_SEAT_UAPI_VERSION 1
 
 struct ok_seat_lease
