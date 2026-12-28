@@ -176,6 +176,87 @@ int device_keys()
     return 0;
 }
 
+// A model of the cache with random work, then a whole picture walked by columns.
+int device_page_cache()
+{
+    constexpr usize entries = 61;
+    hw::DevicePageCache<entries> cache;
+    std::map<std::pair<uptr, uptr>, uptr> model;
+    ok::u32 state = 7;
+    const auto next = [&](ok::u32 limit)
+    {
+        state = state * 1103515245u + 12345u;
+        return (state >> 16) % limit;
+    };
+    usize evicted = 0;
+    for (ok::u32 step = 1; step < 40000; ++step)
+    {
+        // Slot keys are small, root tables are page addresses.
+        const uptr key = next(2) ? next(4) + 1 : (next(4) + 1) * page_size;
+        const uptr page = user_begin + next(40) * page_size;
+        if (next(4))
+        {
+            const bool known = model.contains({key, page});
+            const auto displaced = cache.insert(key, {page, step * page_size});
+            CHECK(!displaced.key || (!known && model.size() == entries));
+            if (displaced.key)
+            {
+                CHECK(model.erase({displaced.key, displaced.page.virtual_address}) == 1);
+                ++evicted;
+            }
+            model[{key, page}] = step * page_size;
+        }
+        else
+        {
+            const usize pages = next(3) ? next(90) : 0;
+            usize seen = 0;
+            const auto cleared = cache.clear(
+                key,
+                page,
+                pages,
+                [&](const auto& entry)
+                {
+                    const uptr at = entry.page.virtual_address;
+                    seen += entry.key == key && (!pages || (at >= page && at < page + pages * page_size))
+                            && model.erase({key, at});
+                }
+            );
+            CHECK(cleared == seen);
+            for (const auto& [name, physical] : model)
+            {
+                CHECK(name.first != key || (pages && (name.second < page || name.second >= page + pages * page_size)));
+            }
+        }
+        CHECK(cache.live() == model.size() && cache.evictions() == evicted);
+        const auto* found = cache.find(key, page + 5);
+        const auto expected = model.find({key, page});
+        CHECK(
+            (found != nullptr) == (expected != model.end()) && (!found || found->physical_address == expected->second)
+        );
+    }
+    CHECK(evicted > 100);
+
+    // Two processes show two 1024x768 pictures each: every page stays.
+    static hw::DevicePageCache<hw::device_page_cache_entries> desktop;
+    usize faults = 0;
+    for (usize column = 0; column < 4; ++column)
+    {
+        for (uptr key : {uptr{1}, uptr{2}})
+        {
+            for (uptr page = user_begin; page < user_begin + 2 * 768 * page_size; page += page_size)
+            {
+                if (!desktop.find(key, page))
+                {
+                    ++faults;
+                    desktop.insert(key, {page, page});
+                }
+            }
+        }
+    }
+    CHECK(faults == 4 * 768 && !desktop.evictions());
+    return 0;
+}
+
 struct LeafTable
 {
     uptr entries[page_size / sizeof(uptr)];
@@ -544,7 +625,8 @@ int main()
     {
         return 1;
     }
-    if (device_keys() || publication() || data_addition() || refusal() || updates() || live_pages)
+    if (device_keys() || device_page_cache() || publication() || data_addition() || refusal() || updates()
+        || live_pages)
     {
         return 1;
     }

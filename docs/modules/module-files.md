@@ -573,8 +573,8 @@ the module keeps a frame it answered until it zapped it or the object's last
   one, which survives table growth. They clear the key before slot reuse.
   Generations still validate handles and may coincide across live slots.
   The cache (`DevicePageCache`, `ok/arch/execution_spaces.hpp`,
-  256 pages per backend, shared by all spaces) evicts its oldest page when
-  full; the page faults again when touched. No profile refuses `mmap` of a
+  8,192 pages or 32 MiB per backend, shared by all spaces, found through hash
+  chains) evicts its oldest page when full; the page faults again when touched. No profile refuses `mmap` of a
   module file, so `ENODEV` from `mmap` only means the module has no `mmap`.
   The hosted stub backend (`execution_stub.cpp`) installs nothing.
 
@@ -703,7 +703,7 @@ personalities, are the ObfuscationOS module files gate's.
 ## Not yet
 
 - Row 15: device memory (a BAR aperture) as a fault answer; more than 4,096
-  ordinary areas, or 256 cached driver-backed pages on the record-refill profiles;
+  ordinary areas, or 8,192 cached driver-backed pages on the record-refill profiles;
   `mremap` of an area; a kernel copy racing a zap of its page may fail with
   `EFAULT`; `mmap` of a module file runs under the kernel lock; the
   write-combining and uncached encodings are not yet checked on hardware

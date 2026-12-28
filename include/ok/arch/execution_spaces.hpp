@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <new>
 #include <type_traits>
@@ -642,11 +643,13 @@ inline void prepare_device_code(const AddressSpace&)
 // Driver-backed pages (insert_device_page) of a uniprocessor backend whose
 // refill or user copies read records: one cache for every space, keyed by a
 // value that names one live space (a slot key or root table address), so a
-// page costs no per-space storage. Entries are found by a linear scan that
-// runs only after the records missed. A full cache evicts round robin; the
-// backend clears an evicted page's leaf where it has tables, and the page
-// faults again when touched. Serialized by the backend's caller (these
-// profiles run one CPU; the runtime holds module_maps).
+// page costs no per-space storage. Entries are found through hash chains; a
+// refill gets here only after the records missed. A full cache evicts round
+// robin; the backend clears an evicted page's leaf where it has tables, and
+// the page faults again when touched. That is slow for a program that walks
+// more pages than fit, so N covers the pictures of a whole desktop.
+// Serialized by the backend's caller (these profiles run one CPU; the
+// runtime holds module_maps).
 template <usize N>
 class DevicePageCache
 {
@@ -662,15 +665,8 @@ public:
 
     [[nodiscard]] const PageMapping* find(uptr key, uptr address) const
     {
-        const uptr page = address & ~uptr{page_size - 1};
-        for (const auto& entry : entries_)
-        {
-            if (key && entry.key == key && entry.page.virtual_address == page)
-            {
-                return &entry.page;
-            }
-        }
-        return nullptr;
+        const u16 found = key ? lookup(key, address & ~uptr{page_size - 1}) : u16{0};
+        return found ? &slots_[found - 1].entry.page : nullptr;
     }
 
     // Places `page` for `key`, replacing that page's entry if present, else a
@@ -678,28 +674,32 @@ public:
     // when none: a free slot or the same page).
     Entry insert(uptr key, const PageMapping& page)
     {
-        Entry* slot = nullptr;
-        for (auto& entry : entries_)
+        if (const u16 found = lookup(key, page.virtual_address))
         {
-            if (entry.key == key && entry.page.virtual_address == page.virtual_address)
-            {
-                entry.page = page;
-                return {};
-            }
-            else if (!slot && !entry.key)
-            {
-                slot = &entry;
-            }
+            slots_[found - 1].entry.page = page;
+            return {};
         }
         Entry displaced{};
-        if (!slot)
+        u16 slot = free_;
+        if (slot)
         {
-            slot = &entries_[next_];
+            free_ = slots_[slot - 1].next;
+        }
+        else if (used_ < N)
+        {
+            slot = static_cast<u16>(++used_);
+        }
+        else
+        {
+            slot = static_cast<u16>(next_ + 1);
             next_ = (next_ + 1) % N;
-            displaced = *slot;
+            displaced = slots_[slot - 1].entry;
+            unlink(slot);
             ++evictions_;
         }
-        *slot = {key, page};
+        auto& head = heads_[bucket(key, page.virtual_address)];
+        slots_[slot - 1] = {{key, page}, head};
+        head = slot;
         return displaced;
     }
 
@@ -709,16 +709,38 @@ public:
     usize clear(uptr key, uptr address, usize pages, F&& each)
     {
         usize cleared = 0;
-        for (auto& entry : entries_)
+        if (!key)
         {
-            if (key && entry.key == key
+            return 0;
+        }
+        const auto drop = [&](u16 slot)
+        {
+            each(slots_[slot - 1].entry);
+            unlink(slot);
+            slots_[slot - 1] = {{}, free_};
+            free_ = slot;
+            ++cleared;
+        };
+        if (pages && pages < used_)
+        {
+            for (usize i = 0; i < pages; ++i)
+            {
+                if (const u16 found = lookup(key, address + i * page_size))
+                {
+                    drop(found);
+                }
+            }
+            return cleared;
+        }
+        for (usize i = 0; i < used_; ++i)
+        {
+            const auto& entry = slots_[i].entry;
+            if (entry.key == key
                 && (pages == 0
                     || (entry.page.virtual_address >= address
                         && (entry.page.virtual_address - address) / page_size < pages)))
             {
-                each(entry);
-                entry = {};
-                ++cleared;
+                drop(static_cast<u16>(i + 1));
             }
         }
         return cleared;
@@ -727,9 +749,9 @@ public:
     [[nodiscard]] usize live() const
     {
         usize count = 0;
-        for (const auto& entry : entries_)
+        for (usize i = 0; i < used_; ++i)
         {
-            count += entry.key ? 1 : 0;
+            count += slots_[i].entry.key ? 1 : 0;
         }
         return count;
     }
@@ -740,10 +762,50 @@ public:
     }
 
 private:
-    std::array<Entry, N> entries_{};
-    usize next_{};
+    static_assert(N > 0 && N < 0xffff, "slot numbers are 16 bits, 0 for none");
+    static constexpr usize buckets = std::bit_ceil(N);
+
+    struct Slot
+    {
+        Entry entry{};
+        u16 next{}; // in its chain or among the free ones: slot + 1, 0 at the end
+    };
+
+    // Neighbouring pages of one space never share a chain.
+    static usize bucket(uptr key, uptr page)
+    {
+        const u32 space = static_cast<u32>(key ^ (key >> 12)) * 0x9e3779b1u;
+        return (static_cast<u32>(page / page_size) + (space >> 16)) & (buckets - 1);
+    }
+
+    u16 lookup(uptr key, uptr page) const
+    {
+        u16 slot = heads_[bucket(key, page)];
+        while (slot && (slots_[slot - 1].entry.key != key || slots_[slot - 1].entry.page.virtual_address != page))
+        {
+            slot = slots_[slot - 1].next;
+        }
+        return slot;
+    }
+
+    void unlink(u16 slot)
+    {
+        const auto& entry = slots_[slot - 1].entry;
+        u16* link = &heads_[bucket(entry.key, entry.page.virtual_address)];
+        while (*link != slot)
+        {
+            link = &slots_[*link - 1].next;
+        }
+        *link = slots_[slot - 1].next;
+    }
+
+    std::array<Slot, N> slots_{};
+    std::array<u16, buckets> heads_{};
+    u16 free_{};
+    usize used_{}, next_{};
     usize evictions_{};
 };
 
-inline constexpr usize device_page_cache_entries = 256;
+// 32 MiB: about ten full-screen pictures of 1024x768.
+inline constexpr usize device_page_cache_entries = 8192;
 } // namespace ok::arch::execution
