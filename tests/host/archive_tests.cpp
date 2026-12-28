@@ -126,7 +126,7 @@ void test_archive_does_not_use_writable_file_pool()
 // whole; the largest admitted one leaves the reserve free.
 void test_archive_leaves_the_runtime_reserve()
 {
-    constexpr usize most = fs::max_ram_nodes - fs::ram_runtime_reserve;
+    constexpr usize most = fs::built_in_ram_nodes - fs::ram_runtime_reserve;
     for (const usize count : {most, most + 1})
     {
         auto blob = header(static_cast<u32>(count));
@@ -136,7 +136,7 @@ void test_archive_leaves_the_runtime_reserve()
             const auto parent = "/d" + std::to_string(directory);
             record(blob, parent, {}, fs::mode_directory | 0755);
             ++records;
-            for (usize file = 0; file < fs::max_child_nodes && records < count; ++file, ++records)
+            for (usize file = 0; file < fs::indexed_child_nodes && records < count; ++file, ++records)
             {
                 record(blob, parent + "/f" + std::to_string(file), {}, fs::mode_regular | 0444);
             }
@@ -144,7 +144,7 @@ void test_archive_leaves_the_runtime_reserve()
         auto vfs = std::make_unique<fs::VirtualFileSystem>();
         const auto status = fs::mount_archive(*vfs, blob);
         const auto statistics = vfs->lookup("/tmp")->filesystem_statistics();
-        CHECK(statistics && statistics.value().files == fs::max_ram_nodes);
+        CHECK(statistics && statistics.value().files == fs::built_in_ram_nodes);
         if (count == most)
         {
             // The constructor's root, /dev and /tmp come out of the reserve.
@@ -154,7 +154,7 @@ void test_archive_leaves_the_runtime_reserve()
         {
             CHECK(
                 status.code() == StatusCode::no_space && !vfs->lookup("/d0")
-                && statistics.value().free_files == fs::max_ram_nodes - 3
+                && statistics.value().free_files == fs::built_in_ram_nodes - 3
             );
         }
     }

@@ -253,6 +253,7 @@ void limits(Kernel& kernel, sched::ProcessId parent, usize number_slot, std::arr
     constexpr usize word = Codec::profile.word_bytes;
     constexpr uptr in = hw::user_begin + 256, out = hw::user_begin + 512;
     constexpr u64 most = ~u64{0}, files = mips ? 5 : 7, space = mips ? 6 : 9, processes = mips ? 8 : 6;
+    constexpr u64 open_max = sched::max_process_fds;
     auto pid = parent;
     auto raw = [&](O operation, std::array<u64, 4> args)
     {
@@ -303,23 +304,23 @@ void limits(Kernel& kernel, sched::ProcessId parent, usize number_slot, std::arr
         return raw(O::prlimit64, {0, resource, in, 0});
     };
     // The caller under its own number, its limits and what is not enforced.
-    CHECK(get(files, 64, 64) && get(3, 8u << 20, most) && get(2, most, most) && get(space, most, most));
+    CHECK(get(files, open_max, open_max) && get(3, 8u << 20, most) && get(2, most, most) && get(space, most, most));
     CHECK(get(processes, most, most) && get(0, most, most) && get(4, 0, 0) && get(15, most, most));
-    CHECK(raw(O::prlimit64, {pid, files, 0, out}) == 0 && got(8, false) == 64);
+    CHECK(raw(O::prlimit64, {pid, files, 0, out}) == 0 && got(8, false) == open_max);
     CHECK(raw(O::prlimit64, {pid + 1000, files, 0, out}) == -3 && raw(O::prlimit64, {0, 16, 0, out}) == -22);
     CHECK(raw(O::prlimit64, {0, files, 0, 0}) == 0);
     CHECK(raw(O::prlimit64, {0, files, 0, 8}) == -14 && raw(O::prlimit64, {0, files, 8, 0}) == -14);
     // Rules: soft above hard, the table's size, what nothing enforces.
-    CHECK(set(files, 9, 8) == -22 && set(files, 64, 65) == -1 && get(files, 64, 64));
+    CHECK(set(files, 9, 8) == -22 && set(files, open_max, open_max + 1) == -1 && get(files, open_max, open_max));
     CHECK(set(4, 0, most) == 0 && set(4, most, most) == -22 && set(0, 5, 5) == -22 && set(0, most, most) == 0);
     // Old and new in one call.
-    put(8, 6, 64);
-    CHECK(raw(O::prlimit64, {0, files, in, out}) == 0 && got(8, false) == 64 && get(files, 6, 64));
+    put(8, 6, open_max);
+    CHECK(raw(O::prlimit64, {0, files, in, out}) == 0 && got(8, false) == open_max && get(files, 6, open_max));
     // The soft limit bounds every number handed out; a child inherits it.
     auto child = kernel.posix().fork(parent);
     CHECK(child && kernel.posix().activate(child.value()));
     pid = child.value();
-    CHECK(get(files, 6, 64));
+    CHECK(get(files, 6, open_max));
     std::array<posix::Fd, 8> opened{};
     usize count = 0;
     for (;;)
@@ -341,18 +342,18 @@ void limits(Kernel& kernel, sched::ProcessId parent, usize number_slot, std::arr
     // What needs no new number works at the limit: the same descriptor, a path.
     if (Codec::syscall_number(O::dup2))
     {
-        CHECK(set(files, 1, 64) == 0 && held >= 1);
+        CHECK(set(files, 1, open_max) == 0 && held >= 1);
         CHECK(raw(O::dup2, {held, held, 0, 0}) == static_cast<i64>(held) && raw(O::dup2, {held, 6, 0, 0}) == -9);
-        CHECK(raw(O::dup3, {held, held, 0, 0}) == -22 && set(files, 6, 64) == 0);
+        CHECK(raw(O::dup3, {held, held, 0, 0}) == -22 && set(files, 6, open_max) == 0);
     }
     CHECK(!kernel.posix().open("/", posix::o_RDONLY | posix::o_DIRECTORY));
     CHECK(kernel.posix().truncate("/", 0).code() == StatusCode::is_directory);
     CHECK(kernel.posix().truncate("/absent", 0).code() == StatusCode::not_found);
-    CHECK(set(files, 7, 7) == 0 && raw(O::dup, {held, 0, 0, 0}) == 6 && set(files, 7, 64) == 0);
+    CHECK(set(files, 7, 7) == 0 && raw(O::dup, {held, 0, 0, 0}) == 6 && set(files, 7, open_max) == 0);
     CHECK(kernel.posix().exit(pid, 3) && kernel.posix().activate(parent));
     pid = parent;
     CHECK(kernel.posix().wait(parent, child.value()).value() == 3);
-    CHECK(get(files, 6, 64) && set(files, 64, 64) == 0);
+    CHECK(get(files, 6, open_max) && set(files, open_max, open_max) == 0);
     // The calls with the profile's word.
     constexpr u64 fits = word == 8 ? most : mips ? 0x7fffffff : 0xffffffff;
     for (const auto operation : {O::getrlimit, O::ugetrlimit})
@@ -363,7 +364,7 @@ void limits(Kernel& kernel, sched::ProcessId parent, usize number_slot, std::arr
         }
         const u64 saturated = word == 4 && operation == O::getrlimit ? 0x7fffffff : fits;
         CHECK(raw(operation, {3, out, 0, 0}) == 0 && got(word, false) == 8u << 20 && got(word, true) == saturated);
-        CHECK(raw(operation, {files, out, 0, 0}) == 0 && got(word, false) == 64);
+        CHECK(raw(operation, {files, out, 0, 0}) == 0 && got(word, false) == open_max);
         CHECK(raw(operation, {files, 0, 0, 0}) == -14 && raw(operation, {16, out, 0, 0}) == -22);
     }
     if (Codec::syscall_number(O::setrlimit))
@@ -392,7 +393,7 @@ void limits(Kernel& kernel, sched::ProcessId parent, usize number_slot, std::arr
     auto& scheduler = kernel.scheduler();
     auto sibling = scheduler.create_thread(pid, kernel.arch().make_user_context({hw::user_begin, hw::user_end - 8192}));
     CHECK(sibling && sibling.value() != pid);
-    CHECK(raw(O::prlimit64, {sibling.value(), files, 0, out}) == 0 && got(8, false) == 64);
+    CHECK(raw(O::prlimit64, {sibling.value(), files, 0, out}) == 0 && got(8, false) == open_max);
     CHECK(raw(O::prlimit64, {~u64{0}, files, 0, out}) == -3);
     CHECK(scheduler.exit_thread(pid, sibling.value(), 0));
     CHECK(raw(O::prlimit64, {sibling.value() + 1, files, 0, out}) == -3);

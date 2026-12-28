@@ -1892,6 +1892,12 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
     notify_cpu(placed);
 }
 
+void SchedulerState::name_thread(ProcessControlBlock& process, ThreadControlBlock& thread, std::string_view name)
+{
+    TaskHold hold{task_slot(process)};
+    process.name_thread(thread, name);
+}
+
 u64 SchedulerState::process_cpu_ns(const ProcessControlBlock& process)
 {
     if (!in_table(process))
@@ -3129,6 +3135,15 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
             calling_thread = &thread;
         }
     }
+    MemoryMap memory;
+    {
+        // Another thread's fault may grow the stack and replace the map.
+        const AddressSpaceGate::Hold hold(source->resources().mm);
+        if (auto status = memory.clone_from(source->resources().memory); !status)
+        {
+            return status;
+        }
+    }
     if (source->resources().cwd_node)
     {
         if (auto status = source->resources().cwd_node->retain(); !status.ok())
@@ -3147,7 +3162,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     }
     ++next_task_id_;
     auto* child = &slot.value()->block();
-    child->command_name_ = source->command_name_;
+    child->name_thread(child->leader(), source->thread_name(*calling_thread));
     child->command_line_ = source->command_line_;
     child->command_line_size_ = source->command_line_size_;
     // Native runtime materializes distinct mappings and tables before it makes
@@ -3155,7 +3170,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     const auto& parent_resources = source->resources();
     auto& child_resources = child->resources();
     child_resources.personality = parent_resources.personality;
-    child_resources.memory = parent_resources.memory;
+    child_resources.memory = std::move(memory);
     child_resources.mappings = parent_resources.mappings;
     child_resources.cwd = parent_resources.cwd;
     child_resources.cwd_node = parent_resources.cwd_node;
@@ -3561,6 +3576,12 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
             return Status::busy("entry stack references must be escrowed before exec");
         }
     }
+    // The last refusal: a copy, as `memory` may be the process's own.
+    MemoryMap next;
+    if (auto status = next.clone_from(memory); !status)
+    {
+        return status;
+    }
     if (native_tcp_service_)
     {
         const net::ServiceScope net;
@@ -3572,7 +3593,7 @@ Status SchedulerState::replace_image(ProcessId pid, arch::CpuContext context, co
     {
         static_cast<void>(close_on_exec_descriptors(process->resources()));
     }
-    process->memory_map() = memory;
+    process->memory_map() = std::move(next);
     // Ordinary successful exec retains effective IDs and refreshes saved IDs.
     // Executable set-ID bits and secure-exec are not enabled by this transition.
     auto credentials = process->credentials();

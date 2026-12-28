@@ -163,15 +163,16 @@ void mounts_and_capacity()
     CHECK(vfs.rename("/tmp/replacement", "/parent").code() == StatusCode::busy);
     CHECK(vfs.unlink("/tmp/replacement"));
     CHECK(vfs.create("/full", NodeType::directory));
-    for (unsigned i = 0; i < max_child_nodes; ++i)
+    for (unsigned i = 0; i < indexed_child_nodes; ++i)
     {
         char name[32];
         std::snprintf(name, sizeof(name), "/full/d%u", i);
         CHECK(vfs.create(name, NodeType::directory));
     }
     CHECK(vfs.create("/tmp/source", NodeType::directory));
-    CHECK(!vfs.rename("/tmp/source", "/full/overflow"));
-    CHECK(vfs.lookup("/tmp/source") && !vfs.lookup("/full/overflow"));
+    // A directory takes more names than its index holds.
+    CHECK(vfs.rename("/tmp/source", "/full/further"));
+    CHECK(!vfs.lookup("/tmp/source") && vfs.lookup("/full/further"));
     CHECK(vfs.rename("/full/d0", "/full/renamed"));
     CHECK(!vfs.lookup("/full/d0") && vfs.lookup("/full/renamed"));
     CHECK(covered->release());
@@ -262,7 +263,7 @@ void statistics()
     auto& vfs = *storage;
     const auto now = [&] { return vfs.lookup("/tmp")->filesystem_statistics().value(); };
     const auto empty = now();
-    CHECK(empty.files == max_ram_nodes && empty.free_files == max_ram_nodes - 3 && empty.name_max == 31);
+    CHECK(empty.files == built_in_ram_nodes && empty.free_files == built_in_ram_nodes - 3 && empty.name_max == 31);
     CHECK(empty.blocks == max_ram_file_buffers && empty.free_blocks == max_ram_file_buffers);
     CHECK(vfs.create("/tmp/f", NodeType::regular) && vfs.create("/tmp/d", NodeType::directory));
     CHECK(now().free_files == empty.free_files - 2 && now().free_blocks == empty.free_blocks - 1);

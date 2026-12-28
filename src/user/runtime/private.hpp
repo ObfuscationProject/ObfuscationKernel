@@ -805,6 +805,7 @@ struct PollWait
     {
         u64 data{}, edge{}, stamp_now{};
         u32 events{};
+        bool timer{}; // The last readiness pass found an expiry in this entry.
     };
 
     sched::FileBuffer<Report, sched::descriptor_ceiling, 8> reports{};

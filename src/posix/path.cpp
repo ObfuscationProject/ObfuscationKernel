@@ -349,12 +349,20 @@ Status PosixService::faccessat(Fd dirfd, std::string_view path, u32 mode, u32 fl
                 return mode ? Status::unsupported("special descriptor access metadata is unqualified")
                             : Status::success();
             }
-            auto status = fstat(dirfd);
+            auto status = fstat(pinned);
             if (!status)
             {
                 return status.status();
             }
             const auto& metadata = status.value();
+            // Nor do sockets and anonymous inodes: their mode and owner are the
+            // ones Linux shows, not a permission kept here.
+            if (metadata.provider == FileStatusProvider::anonymous_socket
+                || metadata.provider == FileStatusProvider::anonymous_inode)
+            {
+                return mode ? Status::unsupported("special descriptor access metadata is unqualified")
+                            : Status::success();
+            }
             return permitted(
                 fs::Metadata{.type = metadata.type, .mode = metadata.mode, .uid = metadata.uid, .gid = metadata.gid}
             );

@@ -790,9 +790,13 @@ void check_backend_and_metadata_limits()
     {
         CHECK(hw::destroy_space(space));
     }
+    // The model has fewer frames than a process may have areas: the areas
+    // past the fixture's stand in the map alone.
     for (usize i = 0; i < sched::max_memory_areas - 2; ++i)
     {
-        CHECK(fixture.map(4096, hw::user_begin + 0x2000000 + i * 8192));
+        CHECK(resources.memory.add_area(
+            {hw::user_begin + 0x2000000 + i * 8192, 4096, memory::page_read | memory::page_user}
+        ));
     }
     CHECK(resources.memory.area_count() == sched::max_memory_areas);
     const auto previous = resources.native_space;
@@ -800,6 +804,9 @@ void check_backend_and_metadata_limits()
     CHECK(fixture.map(4096, hw::user_begin + 0x4000000).status().code() == StatusCode::no_memory);
     CHECK(mock::used_frames() == count && mock::live_spaces() == 1);
     CHECK(resources.native_space.root == previous.root && resources.native_space.generation == previous.generation);
+    CHECK(resources.memory.area_count() == sched::max_memory_areas);
+    CHECK(native::page_memory_map(resources.native_pages, resources.memory = sched::MemoryMap{&native::page_pool}));
+    CHECK(fixture.map(4096, hw::user_begin + 0x4000000) && resources.memory.area_count() == 3);
 }
 
 void check_pool_failure_rolls_back_partial_allocation()
@@ -2438,6 +2445,20 @@ void check_fixed_map_keeps_modules_on_refusal()
     resources.limits.address_space.current = 0;
     CHECK(!native::native_mmap(resources, address, hw::page_size, 3, 0x32, ~uptr{0}, 0));
     CHECK(areas.areas_of(&resources) == 1);
+    // Nor when the new memory map has no room for one more area.
+    resources.limits.address_space.current = resources.limits.address_space.maximum;
+    for (usize i = 0; resources.memory.area_count() < sched::max_memory_areas; ++i)
+    {
+        CHECK(resources.memory.add_area(
+            {address + (i + 1) * 2 * hw::page_size, hw::page_size, memory::page_read | memory::page_user}
+        ));
+    }
+    CHECK(
+        native::native_mmap(resources, address, hw::page_size, 3, 0x32, ~uptr{0}, 0).status().code()
+        == StatusCode::no_memory
+    );
+    CHECK(areas.areas_of(&resources) == 1);
+    CHECK(native::page_memory_map(resources.native_pages, resources.memory = sched::MemoryMap{&native::page_pool}));
     CHECK(!areas.detach(&resources) && !areas.areas_of(&resources));
 }
 

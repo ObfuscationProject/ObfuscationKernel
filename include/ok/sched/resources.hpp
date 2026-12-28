@@ -30,7 +30,9 @@ inline constexpr usize max_process_children = 1024;
 // access and sharing). A dynamically linked program holds its image, the musl
 // loader, RELRO splits, the heap, dlopen'ed objects and, per thread, a stack
 // and its guard page; a compositor adds client pools and shared buffers.
-inline constexpr usize max_memory_areas = 128;
+// munmap in the middle of an area needs one more, and a program cannot recover
+// when that is refused.
+inline constexpr usize max_memory_areas = 4096;
 inline constexpr usize max_elf_load_segments = 8;
 
 struct SignalState
@@ -468,9 +470,42 @@ public:
     }
 };
 
+// The areas ascend and do not overlap. They move, so that publishing a map
+// that was built cannot fail; only clone_from() copies.
 class MemoryMap final
 {
+    // An executed image fits without a page: its load segments, those of an
+    // interpreter, the stack and the kernel's own pages.
+    static constexpr usize local = 24;
+    static_assert(local >= 2 * max_elf_load_segments + 4);
+
 public:
+    MemoryMap() = default;
+
+    // The areas past the local ones take pages from `pool`.
+    explicit MemoryMap(FilePages* pool)
+        : pool_(pool)
+    {
+    }
+
+    MemoryMap(MemoryMap&& other) noexcept
+        : areas_(std::move(other.areas_))
+        , count_(std::exchange(other.count_, 0))
+        , pool_(other.pool_)
+    {
+    }
+
+    MemoryMap& operator=(MemoryMap&& other) noexcept
+    {
+        if (this != &other)
+        {
+            areas_ = std::move(other.areas_);
+            count_ = std::exchange(other.count_, 0);
+            pool_ = other.pool_;
+        }
+        return *this;
+    }
+
     Status add_area(memory::VmArea area);
     Status clone_from(const MemoryMap& source);
     Status replace_with(memory::VmArea area);
@@ -480,13 +515,20 @@ public:
 
     [[nodiscard]] usize area_count() const
     {
-        return areas_.size();
+        return count_;
     }
 
     [[nodiscard]] const memory::VmArea* area(usize index) const;
 
 private:
-    StaticVector<memory::VmArea, max_memory_areas> areas_;
+    // The first area that begins above `address`.
+    [[nodiscard]] usize above(uptr address) const;
+    [[nodiscard]] const memory::VmArea* containing(uptr address, usize length) const;
+    [[nodiscard]] const memory::VmArea* ending_at(uptr address) const;
+
+    FileBuffer<memory::VmArea, max_memory_areas, local> areas_{};
+    usize count_{};
+    FilePages* pool_{};
 };
 
 struct MemoryMapping

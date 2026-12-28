@@ -464,6 +464,35 @@ int main()
         }
         CHECK(kernel.scheduler().open_description(writer)->references == refs);
     }
+    // fstat of descriptors without a file: sockets have a type and an inode
+    // each, epoll, eventfd and timerfd are Linux's anonymous inodes.
+    {
+        constexpr usize record = 3072, mode_at = record + 24, inode_at = record + 8;
+        const auto mode_of = [&](i64 fd)
+        {
+            CHECK(fd >= 0 && linux_call(5, static_cast<u64>(fd), ua(record)) == 0 && done);
+            CHECK(get<u64>(inode_at) != 0 && get<u64>(record + 16) == 1 && get<u64>(record + 48) == 0);
+            return get<u32>(mode_at);
+        };
+        const i64 counter = linux_call(D::eventfd2, 0, 0), timer = linux_call(D::timerfd_create, 1, 0);
+        CHECK(mode_of(epfd) == 0600u && mode_of(counter) == 0600u && mode_of(timer) == 0600u);
+        CHECK(linux_call(53, 1, 1, 0, ua(record)) == 0); // socketpair(AF_UNIX, SOCK_STREAM)
+        const i64 left = get<i32>(record), right = get<i32>(record + 4), copy = linux_call(32, static_cast<u64>(left));
+        CHECK(mode_of(left) == (fs::mode_socket | 0777u));
+        const auto inode = get<u64>(inode_at);
+        CHECK(mode_of(copy) == (fs::mode_socket | 0777u) && get<u64>(inode_at) == inode);
+        CHECK(mode_of(right) == (fs::mode_socket | 0777u) && get<u64>(inode_at) != inode);
+        const i64 unbound = linux_call(41, 1, 1, 0); // socket(AF_UNIX, SOCK_STREAM)
+        CHECK(mode_of(unbound) == (fs::mode_socket | 0777u));
+        for (const i64 fd : {counter, timer, left, right, copy, unbound})
+        {
+            // faccessat2 with AT_EMPTY_PATH: the shown mode grants nothing.
+            put(record, u64{0});
+            CHECK(linux_call(439, static_cast<u64>(fd), ua(record), 1, 0x1000) == -38);
+            CHECK(linux_call(439, static_cast<u64>(fd), ua(record), 0, 0x1000) == 0);
+            CHECK(kernel.posix().close(static_cast<i32>(fd)));
+        }
+    }
     // A different owner edits the instance while epoll_wait is asleep.
     {
         const auto counter = linux_call(D::eventfd2, 1, D::nonblock);

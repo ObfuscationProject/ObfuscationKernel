@@ -651,7 +651,7 @@ struct Image
 #endif
         personality = other.personality;
         frame = other.frame;
-        memory = other.memory;
+        memory = std::move(other.memory);
         program_break = other.program_break;
         stack_begin = other.stack_begin;
         stack_end = other.stack_end;
@@ -1304,7 +1304,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
 #endif
     // The areas so far admitted the segments one by one; from here on they are
     // the directory's.
-    image.memory = {};
+    image.memory = sched::MemoryMap{&page_pool};
     if (auto status = page_memory_map(image.pages, image.memory); !status)
     {
         return fail(status);
@@ -1425,7 +1425,7 @@ Status install(
         return status;
     }
     const auto previous_thread = thread;
-    const auto previous_memory = resources.memory;
+    auto previous_memory = std::move(resources.memory);
     const auto previous_space = resources.native_space;
     const auto previous_personality = resources.personality;
     const auto previous_break_base = resources.program_break_base;
@@ -1445,7 +1445,7 @@ Status install(
         }
         vfs_continuations.revoke(thread);
         thread = previous_thread;
-        resources.memory = previous_memory;
+        resources.memory = std::move(previous_memory);
         sched::publish_native_space(resources, previous_space);
         resources.personality = previous_personality;
         resources.program_break_base = previous_break_base;
@@ -1509,7 +1509,7 @@ Status install(
     thread.syscall_pending = false;
     thread.native_deadline.cancel();
     thread.wait_registration.cancel();
-    process.memory_map() = image.memory;
+    process.memory_map() = std::move(image.memory);
     if (auto status = syscall_origins.prepare(thread); !status)
     {
         return fail_prepare(status);

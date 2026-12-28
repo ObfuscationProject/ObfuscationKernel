@@ -156,14 +156,14 @@ struct Fixture
     {
         CHECK(vfs.mount_shm());
         CHECK(vfs.chmod("/tmp", 01777));
-        free_nodes = vfs.ram_statistics(false).free_files;
+        free_nodes = vfs.ram_statistics().free_files;
     }
 
     // Every node a test made is free again, and no lock was taken out of order.
     ~Fixture()
     {
         CHECK(stops.empty());
-        CHECK(vfs.ram_statistics(false).free_files == free_nodes);
+        CHECK(vfs.ram_statistics().free_files == free_nodes);
         for (smp::CpuId cpu = 0; cpu < smp::max_cpus; ++cpu)
         {
             CHECK(smp::lock_violation_count(cpu) == 0);
@@ -571,13 +571,12 @@ void nothing_is_created_in_a_removed_directory()
             CHECK(f.vfs.create(parent, NodeType::directory));
             auto held = f.vfs.resolve({}, parent);
             CHECK(held);
-            const bool shm = parent.starts_with("/dev/shm/");
-            const auto before = f.vfs.ram_statistics(shm);
+            const auto before = f.vfs.ram_statistics();
             at(ADDRESS(RamNode::attach_child), false, [&] { CHECK(f.vfs.rmdir(parent)); });
             CHECK(f.vfs.create({}, parent + "/C", type, 0755, 0, 0, "target").code() == StatusCode::not_found);
             CHECK(held.value().node()->metadata().link_count == 0);
             CHECK(held.value().node()->list_from(0).value().count == 0);
-            const auto after = f.vfs.ram_statistics(shm);
+            const auto after = f.vfs.ram_statistics();
             CHECK(after.free_files == before.free_files && after.free_blocks == before.free_blocks);
         }
     }
@@ -1204,7 +1203,7 @@ void random_names_match_a_serial_order(std::string_view base, usize rounds, u64 
         {
             CHECK(held.release());
         }
-        CHECK(vfs.ram_statistics(false).free_files == run.f.free_nodes);
+        CHECK(vfs.ram_statistics().free_files == run.f.free_nodes);
     }
     for (auto& thread : threads)
     {

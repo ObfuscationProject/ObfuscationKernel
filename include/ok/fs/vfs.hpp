@@ -42,18 +42,21 @@ inline constexpr usize name_capacity = max_name_length + 1;
 // 64-entry, 31-byte page (10.5 KiB) on the 64 KiB kernel entry stacks.
 inline constexpr usize directory_listing_capacity = 32;
 // The RAM namespace's pools, shared by every RAM filesystem of one VFS.
-// Exhaustion is ENOSPC, as on tmpfs. Each node's
-// directory entry is embedded, and only a further hard link takes one of
-// max_ram_link_entries.
-inline constexpr usize max_ram_nodes = 512;
+// Exhaustion is ENOSPC, as on tmpfs. The first nodes are part of the VFS; the
+// others come in pages from the storage mount_shm binds, as they are used.
+// Each node's directory entry is embedded, and only a further hard link takes
+// one of max_ram_link_entries. A buffer holds a symlink's target or, without
+// that storage, a regular file of at most max_file_data bytes.
+inline constexpr usize built_in_ram_nodes = 512;
+inline constexpr usize max_ram_nodes = 4096;
 inline constexpr usize max_ram_link_entries = 64;
 inline constexpr usize max_ram_file_buffers = 48;
-inline constexpr usize max_shm_buffers = 16;
 // Nodes the boot archive must leave for the running system: sockets, runtime
 // directories, module mounts and boot-time files. A larger archive is refused
 // at boot instead of starving userland later.
 inline constexpr usize ram_runtime_reserve = 256;
-inline constexpr usize max_child_nodes = 64;
+// A larger RAM directory has no index; its lookups walk the list.
+inline constexpr usize indexed_child_nodes = 64;
 inline constexpr usize max_file_data = 4096;
 
 enum class NodeType : u8
@@ -630,6 +633,19 @@ public:
     {
         return current + 1;
     }
+
+    constexpr Node() = default;
+
+private:
+    friend class RamNode;
+    friend class VirtualFileSystem;
+
+    constexpr explicit Node(bool ram)
+        : ram_(ram)
+    {
+    }
+
+    bool ram_{}; // A RamNode. No provider can claim this for its own nodes.
 };
 
 struct PathHandle
@@ -839,7 +855,10 @@ struct RamDirectoryIndex;
 class RamNode final : public Node
 {
 public:
-    RamNode() = default;
+    constexpr RamNode()
+        : Node(true)
+    {
+    }
 
     Status configure(std::string_view name, NodeType type, FileBuffer* data);
     Status configure_readonly(std::string_view name, std::span<const std::byte> data, u32 mode);
@@ -940,6 +959,10 @@ private:
     [[nodiscard]] EpochTimestamp now() const;
     // Under lock_: a change of the contents (or entries), or of the inode only.
     void changed_locked(bool contents);
+    // After a write or truncation in the store, begun at `times`: times that
+    // were set explicitly since then are later ones and stay.
+    [[nodiscard]] user::native::SharedFileHandle backing(u32& times) const;
+    void stored(u32 times);
     template <typename Operation>
     Result<Node*> with_child_identity(std::string_view child, Operation&& operation);
     template <bool Changing>
@@ -966,12 +989,13 @@ private:
     VirtualFileSystem* owner_{nullptr};
     RamNode* parent_{nullptr};
     u32 references_{0};
+    u32 times_set_{}; // Counts set_times.
+    u16 pool_index_{};
     bool used_{false};
     bool borrowed_identity_exposed_{false};
     FixedString<max_path_segment> name_{};
     Metadata metadata_{};
     FileBuffer* data_{nullptr};
-    bool shm_{};
     user::native::SharedFileHandle backing_{};
     [[nodiscard]] user::native::SharedFileHandle backing() const;
     user::native::SharedFileHandle take_backing_locked();
@@ -1034,7 +1058,17 @@ public:
         u32 uid = default_uid,
         u32 gid = default_gid
     );
+    // Also binds the storage every RAM filesystem of this VFS uses from now on.
     Status mount_shm(user::native::ShmStorage storage = {});
+    // Shutdown: gives back what the RAM files hold, once nothing has them open.
+    Status retire_ram_contents();
+
+    // The pages of the storage that hold nodes; they stay until the VFS ends.
+    [[nodiscard]] usize ram_node_pages() const
+    {
+        smp::ScopedSpinLock pool(ram_pool_);
+        return (node_count_ - built_in_ram_nodes + nodes_per_page - 1) / nodes_per_page;
+    }
 
     // The caller retains the node through use of the handle.
     [[nodiscard]] user::native::SharedFileHandle shm_file(Node* node)
@@ -1367,9 +1401,19 @@ private:
     [[nodiscard]] Status parent_access(const ResolveContext& context, PathHandle parent, Node* victim = nullptr);
     [[nodiscard]] Result<bool> protects_mount(Node& node);
     [[nodiscard]] Node* lookup_unlocked(std::string_view path, usize* mount_id = nullptr);
-    [[nodiscard]] RamNode* allocate_node(std::string_view name, NodeType type, bool readonly = false, bool shm = false);
-    [[nodiscard]] FilesystemStatistics ram_statistics(bool shm) const;
-    usize shm_buffers() const;
+    [[nodiscard]] RamNode* allocate_node(std::string_view name, NodeType type, bool readonly = false);
+    [[nodiscard]] RamNode* take_node_locked(std::string_view name, NodeType type, bool readonly, usize& seen);
+    bool grow_nodes(usize seen);
+    Status release_contents();
+    [[nodiscard]] FilesystemStatistics ram_statistics() const;
+
+    [[nodiscard]] RamNode& pooled_node(usize index) const
+    {
+        return index < built_in_ram_nodes ? const_cast<RamNode&>(nodes_[index])
+                                          : node_pages_[(index - built_in_ram_nodes) / nodes_per_page]
+                                                       [(index - built_in_ram_nodes) % nodes_per_page];
+    }
+
     [[nodiscard]] FileBuffer* allocate_file_buffer(NodeType type);
     void release_file_buffer(FileBuffer* buffer);
     [[nodiscard]] Node* parent_for(std::string_view path, FixedString<name_capacity>& leaf, usize* mount_id = nullptr);
@@ -1409,7 +1453,12 @@ private:
     TerminalNamespace* terminals_{};
     IdentitySequence<> inode_sequence_{};
     FileSystemMode mode_{FileSystemMode::ram_only};
-    std::array<RamNode, max_ram_nodes> nodes_{};
+    std::array<RamNode, built_in_ram_nodes> nodes_{};
+    static constexpr usize nodes_per_page = 4096 / sizeof(RamNode);
+    // Under ram_pool_: pages are added and stay, so that a node of a page once
+    // seen may be read under its own lock.
+    std::array<RamNode*, (max_ram_nodes - built_in_ram_nodes + nodes_per_page - 1) / nodes_per_page> node_pages_{};
+    usize node_count_{built_in_ram_nodes};                            // Under ram_pool_.
     std::array<RamNode::Child, max_ram_link_entries> link_entries_{}; // under ram_topology_
     std::array<FileBuffer, max_ram_file_buffers> file_buffers_{};
     std::array<bool, max_ram_file_buffers> file_buffer_used_{};

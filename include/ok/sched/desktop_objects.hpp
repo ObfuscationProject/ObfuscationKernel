@@ -135,7 +135,9 @@ struct EpollObject
 
     auto& bucket(u16 target, i32 fd)
     {
-        return buckets[(target * 31u + static_cast<u32>(fd)) % buckets.size()];
+        // Descriptors made in pairs advance both numbers evenly; the product
+        // spreads them over the buckets.
+        return buckets[((target * 31u + static_cast<u32>(fd)) * 0x9e3779b1u >> 16) % buckets.size()];
     }
 
     EpollRegistration* find(u16 target, i32 fd)

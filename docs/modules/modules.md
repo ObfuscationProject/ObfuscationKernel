@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 104`;
+- `abi_version`, currently `kernel_module_abi_version == 105`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 104 with public UAPI 0.23.0 and SDK manifest
+The current contract is module ABI 105 with public UAPI 0.23.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -171,7 +171,7 @@ ext4 checkpoint state and durable report, plus the lock ranks for
 mapped files, providers and console writes.
 UAPI 0.23.0 adds `OK_SYS_CHILD_EVENTS`
 (1036, version 1) alongside the window requests through `GET_TITLE`.
-The OS must require ABI104 and UAPI 0.23.0 and rebuild modules with the matching
+The OS must require ABI105 and UAPI 0.23.0 and rebuild modules with the matching
 SDK. The TCP profile has 192 streams, 160 connections, 32 listeners, a
 backlog of 64 and 16 KiB each for send and receive. The manifest schema
 stays at 1.
@@ -1081,3 +1081,11 @@ object pools. `max_process_pipes`, `max_unix_endpoints` and
 leaves the static table. Processes carry supplementary groups, which
 `fs::Credentials` refers to. `native_job_control_waitid_profiles` (10) replaces
 `native_job_control_waitid_rv32_only`. The public UAPI stays 0.23.0.
+
+ABI 105 raises `max_process_fds`, `posix::max_open_files` and
+`max_epoll_entries` from 64 to 1024 and `max_memory_areas` from 128 to 4096.
+`MemoryMap` keeps 24 areas in place and the others in pages; it moves and no
+longer copies, so take a copy with `clone_from`. A `ThreadControlBlock` carries
+the thread's name. `FileDescriptorTable`, `ProcessResources`, `EpollObject`,
+`ThreadControlBlock` and `SchedulerState` change layout. The public UAPI stays
+0.23.0.

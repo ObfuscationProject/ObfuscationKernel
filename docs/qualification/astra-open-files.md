@@ -1,9 +1,11 @@
 # Open files and readiness
 
-Steps 3–6 keep the kernel descriptor and epoll ceilings at 64. The hosted
-override `-DOK_HOSTED_MAX_PROCESS_FDS=1024` must apply to the test and every
-linked translation unit. Use separate object directories for the two builds.
-The paired OS must handle high inherited descriptors before activation.
+Steps 3–6 kept the kernel descriptor and epoll ceilings at 64. Module ABI 105
+raises both to 1024, the default soft limit of Linux; `RLIMIT_NOFILE` can lower
+the first. The hosted override `-DOK_HOSTED_MAX_PROCESS_FDS=64` builds a model
+with the old one; it must apply to the test and every linked translation unit.
+The 4096 open descriptions of the system are unchanged, with the slots kept for
+system accounts, so no user can shut the system's services out by opening files.
 
 ## Storage at rest
 

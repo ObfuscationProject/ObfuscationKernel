@@ -653,6 +653,27 @@ Result<u64> edge_stamp(Kernel& kernel, const PollWait& wait, usize index)
     return stamp;
 }
 
+// The stamp an earlier edge-triggered registration of the same nested epoll
+// instance took in this pass. Taking one walks every registration of that
+// instance, and it depends on nothing of the watching one.
+std::optional<u64> nested_stamp(Kernel& kernel, const PollWait& wait, usize index)
+{
+    const auto id = wait.descriptions[index];
+    const auto* description = kernel.scheduler().referenced_description(id);
+    if (!description || description->desktop.kind != sched::DesktopKind::epoll)
+    {
+        return {};
+    }
+    for (usize i = 0; i < index; ++i)
+    {
+        if (wait.descriptions[i] == id && (wait.reports[i].events & 0x80000000u) && wait.fds[i].fd >= 0)
+        {
+            return wait.reports[i].stamp_now;
+        }
+    }
+    return {};
+}
+
 // How soon a poll some of whose sources have no channel re-evaluates.
 constexpr u64 poll_retry_ns = 10'000'000;
 
@@ -953,8 +974,6 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
     }
     usize count = 0;
     wait.ready_sets = {};
-    static_assert(sched::max_process_fds <= 64);
-    u64 timer_reports = 0;
     usize timers = 0;
     // Sample channel stamps before checking readiness.
     if (wait.epoll)
@@ -962,9 +981,15 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
         for (usize i = 0; i < wait.count; ++i)
         {
             wait.reports[i].stamp_now = sched::epoll_edge_valid;
+            wait.reports[i].timer = false;
             if ((wait.reports[i].events & 0x80000000u) && wait.fds[i].fd >= 0
                 && wait.descriptions[i] != sched::invalid_description)
             {
+                if (const auto same = nested_stamp(kernel, wait, i); same)
+                {
+                    wait.reports[i].stamp_now = *same;
+                    continue;
+                }
                 auto stamp = edge_stamp(kernel, wait, i);
                 if (!stamp)
                 {
@@ -1028,8 +1053,11 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
                 entry.revents = static_cast<i16>(result);
                 if (timer && (result & (OK_POLLIN | wait.read_normal)))
                 {
-                    timer_reports |= u64{1} << i;
                     ++timers;
+                    if (wait.epoll)
+                    {
+                        wait.reports[i].timer = true;
+                    }
                 }
                 if (wait.select_sets)
                 {
@@ -1222,9 +1250,9 @@ Result<usize> poll_ready(Kernel& kernel, PollWait& wait)
             {
                 wait.fds[i].revents = 0;
                 --count;
-                timers -= (timer_reports >> i) & 1;
+                timers -= wait.reports[i].timer;
             }
-            else if (!woken && !((timer_reports >> i) & 1))
+            else if (!woken && !wait.reports[i].timer)
             {
                 // No channel of the set moved: an expiry in it is the edge,
                 // whatever else in the set is still ready.

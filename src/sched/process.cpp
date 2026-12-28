@@ -238,68 +238,108 @@ Status MemoryMap::add_area(memory::VmArea area)
     {
         return Status::invalid_argument("memory map area wraps address space");
     }
-    for (const auto& existing : areas_)
+    const auto position = above(area.base);
+    if ((position && ranges_overlap(areas_[position - 1], area))
+        || (position < count_ && ranges_overlap(areas_[position], area)))
     {
-        if (ranges_overlap(existing, area))
-        {
-            return Status::already_exists("memory map area overlaps an existing area");
-        }
+        return Status::already_exists("memory map area overlaps an existing area");
     }
-    return areas_.push_back(area);
+    if (count_ == max_memory_areas)
+    {
+        return Status::overflow("memory map area capacity exceeded");
+    }
+    if (!areas_.ensure(pool_, count_ + 1))
+    {
+        return Status::no_memory("memory map page unavailable");
+    }
+    for (usize i = count_; i > position; --i)
+    {
+        areas_[i] = areas_[i - 1];
+    }
+    areas_[position] = area;
+    ++count_;
+    return Status::success();
 }
 
 Status MemoryMap::clone_from(const MemoryMap& source)
 {
-    areas_ = {};
-    for (const auto& area : source.areas_)
+    MemoryMap copy{source.pool_};
+    if (!copy.areas_.ensure(copy.pool_, source.count_))
     {
-        if (auto status = areas_.push_back(area); !status.ok())
-        {
-            return status;
-        }
+        return Status::no_memory("memory map page unavailable");
     }
+    for (usize i = 0; i < source.count_; ++i)
+    {
+        copy.areas_[i] = source.areas_[i];
+    }
+    copy.count_ = source.count_;
+    *this = std::move(copy);
     return Status::success();
 }
 
 Status MemoryMap::replace_with(memory::VmArea area)
 {
-    MemoryMap replacement;
+    MemoryMap replacement{pool_};
     if (auto status = replacement.add_area(area); !status.ok())
     {
         return status;
     }
-    areas_ = replacement.areas_;
+    *this = std::move(replacement);
     return Status::success();
 }
 
 const memory::VmArea* MemoryMap::area(usize index) const
 {
-    return index < areas_.size() ? &areas_[index] : nullptr;
+    return index < count_ ? &areas_[index] : nullptr;
+}
+
+usize MemoryMap::above(uptr address) const
+{
+    if (!count_ || areas_[count_ - 1].base <= address)
+    {
+        return count_; // A map is built upwards.
+    }
+    usize low = 0, high = count_ - 1;
+    while (low < high)
+    {
+        const auto middle = low + (high - low) / 2;
+        if (areas_[middle].base <= address)
+        {
+            low = middle + 1;
+        }
+        else
+        {
+            high = middle;
+        }
+    }
+    return low;
+}
+
+const memory::VmArea* MemoryMap::containing(uptr address, usize length) const
+{
+    const auto position = above(address);
+    return position && areas_[position - 1].contains(address, length) ? &areas_[position - 1] : nullptr;
+}
+
+// An empty range at the end of an area belongs to that area, too.
+const memory::VmArea* MemoryMap::ending_at(uptr address) const
+{
+    const auto position = above(address);
+    return position > 1 && areas_[position - 2].contains(address, 0) ? &areas_[position - 2] : nullptr;
 }
 
 bool MemoryMap::contains(uptr address, usize length) const
 {
-    for (const auto& area : areas_)
-    {
-        if (area.contains(address, length))
-        {
-            return true;
-        }
-    }
-    return false;
+    return containing(address, length) || (!length && ending_at(address));
 }
 
 bool MemoryMap::allows_user_access(uptr address, usize length, usize permissions) const
 {
-    for (const auto& area : areas_)
+    const auto allows = [&](const memory::VmArea* area)
     {
-        if (area.contains(address, length) && (area.permissions & memory::page_user) != 0
-            && (area.permissions & permissions) == permissions)
-        {
-            return true;
-        }
-    }
-    return false;
+        return area && (area->permissions & memory::page_user) != 0 && (area->permissions & permissions) == permissions;
+    };
+    return allows(containing(address, length)) || (!length && allows(ending_at(address)));
 }
 
 Status MemoryMap::require_user_access(uptr address, usize length, usize permissions) const
@@ -371,6 +411,7 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
     state_ = TaskState::created;
     exit_code_ = 0;
     termination_signal_ = 0;
+    command_named_ = false;
     return name_.assign(name);
 }
 
@@ -708,7 +749,7 @@ Result<ProcessId> ProcessManager::create_user_process(
         return pid.status();
     }
     auto* process = find(pid.value());
-    process->memory_map() = map.value();
+    process->memory_map() = std::move(map.value());
     process->set_credentials(user::default_user_credentials());
     static_cast<void>(scheduler_->set_runnable(pid.value()));
     return pid;

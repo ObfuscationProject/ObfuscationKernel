@@ -554,10 +554,11 @@ void retained_payload_cleanup()
 
 void ram_listing_storage()
 {
-    static_assert(fs::max_child_nodes == 64);
+    constexpr usize count = 3 * fs::directory_listing_capacity + 5; // More than an index holds.
+    static_assert(count > fs::indexed_child_nodes);
     auto vfs = std::make_unique<fs::VirtualFileSystem>();
     auto root = std::make_unique<fs::RamNode>();
-    auto children = std::make_unique<std::array<fs::RamNode, fs::max_child_nodes + 1>>();
+    auto children = std::make_unique<std::array<fs::RamNode, count>>();
     CHECK(root->configure("/", fs::NodeType::directory, nullptr));
     CHECK(vfs->mount("/", *root));
     auto empty_direct = root->list();
@@ -572,17 +573,9 @@ void ram_listing_storage()
         CHECK(std::snprintf(name, sizeof(name), "entry-%02zu", i) > 0);
         CHECK((*children)[i].configure_readonly(name, std::span(data).first(i % 5), 0600 | (i % 8)));
         CHECK((*children)[i].chown(1000 + i, 2000 + i));
-        auto attached = root->attach_child((*children)[i]);
-        if (i < fs::max_child_nodes)
-        {
-            CHECK(attached);
-        }
-        else
-        {
-            CHECK(!attached && attached.code() == StatusCode::no_space);
-        }
+        CHECK(root->attach_child((*children)[i]));
     }
-    // 64 children exceed one 32-entry page: list() refuses, the VFS returns
+    // The children exceed one 32-entry page: list() refuses, the VFS returns
     // the first page, and list_from pages through all of them in order.
     auto full_direct = root->list();
     CHECK(!full_direct && full_direct.status().code() == StatusCode::overflow);
@@ -603,8 +596,8 @@ void ram_listing_storage()
             break;
         }
     }
-    CHECK(paged.size() == fs::max_child_nodes);
-    for (usize i = 0; i < fs::max_child_nodes; ++i)
+    CHECK(paged.size() == count);
+    for (usize i = 0; i < count; ++i)
     {
         char name[16];
         CHECK(std::snprintf(name, sizeof(name), "entry-%02zu", i) > 0);
