@@ -54,7 +54,7 @@ SyscallOrigins::FutexBinding futex_origin_binding(memory::ObjectHandle object, c
     };
 }
 
-constinit FutexObjects futex_objects{page_pool, sched::max_thread_slots};
+constinit FutexObjects futex_objects{page_pool, sched::max_user_threads};
 constinit FutexIndexTable futex_waits{};
 constinit FutexBucketTable futex_buckets{};
 

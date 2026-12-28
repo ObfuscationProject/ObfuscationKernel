@@ -55,9 +55,8 @@ struct Session
 inline constexpr usize max_open_descriptions = 4096;
 inline constexpr u16 invalid_description = 0xffffu;
 
-inline constexpr usize max_unix_endpoints = 128;
-// The cap of listen()'s backlog. A queued connection holds two of the 128
-// stream buffers, so one listener that never accepts takes a quarter of them.
+inline constexpr usize max_unix_endpoints = 512;
+// The cap of listen()'s backlog. A queued connection holds two stream buffers.
 inline constexpr usize max_unix_backlog = 16;
 
 struct UnixEndpointHandle
@@ -810,7 +809,7 @@ inline void publish_native_space(ProcessResources& resources, const arch::execut
     }
 }
 
-inline constexpr usize max_process_pipes = 128;
+inline constexpr usize max_process_pipes = 512;
 // The last slots of each table are claimed only by system accounts
 // (user::is_system_uid), so that an ordinary user's programs cannot keep the
 // greeter, sessiond or PID1 from connecting: sixteen connections' worth.
@@ -900,7 +899,8 @@ struct PipeBuffer
     u32 uid{}, gid{};
     bool paged{};
     std::array<uptr, max_pipe_capacity / pipe_capacity - 1> pages{};
-    std::array<std::byte, pipe_capacity> data{};
+    // The first page. It belongs to the slot (SchedulerState::pipe_rings_).
+    std::byte* data{};
 
     // The address modulus stays fixed across F_SETPIPE_SZ.
     [[nodiscard]] usize position(usize offset) const

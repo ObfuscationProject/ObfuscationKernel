@@ -259,7 +259,7 @@ void ranges()
     }
     check(live.size() == 2 && live_sum == 25, "live slots skip exited, embryo and free");
     check(records.size() == 4 && record_sum == 50, "records hold live and exited slots");
-    static_assert(thread_index(1023, 7) == 8191 && max_thread_slots == 8192);
+    static_assert(thread_index(1023, 31) == 32767 && max_thread_slots == 32768);
     constexpr ThreadHandle none{};
     static_assert(!none.valid() && ThreadHandle{5, 9}.valid() && !ThreadHandle{5, 0}.valid());
 }

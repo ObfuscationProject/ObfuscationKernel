@@ -326,7 +326,7 @@ Status check_runtime_objects()
         record.pid = static_cast<sched::ProcessId>(count + 1);
         record.fds[0].fd = static_cast<i32>(count + 117);
     }
-    if (result && samples == sched::max_thread_slots)
+    if (result && samples == sched::max_user_threads)
     {
         auto excess = poll_objects.create();
         if (excess)

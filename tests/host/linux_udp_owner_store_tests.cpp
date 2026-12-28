@@ -86,7 +86,7 @@ struct Provider
 };
 
 using Store = native::LinuxUdpReceiveOwnerStore<profile, Provider>;
-static_assert(memory::ObjectPageProvider<Provider> && Store::limit == sched::max_thread_slots);
+static_assert(memory::ObjectPageProvider<Provider> && Store::limit == sched::max_user_threads);
 static_assert(!std::is_copy_constructible_v<Store> && !std::is_move_constructible_v<Store>);
 template <class T>
 concept Resettable = requires(T& store) { store.reset(); };

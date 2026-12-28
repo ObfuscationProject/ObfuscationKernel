@@ -12,14 +12,14 @@ Each module exposes a `ModuleManifest` with:
 - dependency, exported-service, and required-service lists;
 - `ModuleExecution`, either `inline_core` or `kernel_process`;
 - `ModuleThreading`, either `single_threaded` or `per_cpu`;
-- `abi_version`, currently `kernel_module_abi_version == 103`;
+- `abi_version`, currently `kernel_module_abi_version == 104`;
 - a capability mask declaring service export/use, kernel-process ownership,
   per-CPU workers, user ABI, driver ABI, or GUI behavior;
 - `ModuleRestartPolicy`;
 - `ModuleResourceBudget` for maximum threads, services, memory pages, and
   handles.
 
-The current contract is module ABI 103 with public UAPI 0.23.0 and SDK manifest
+The current contract is module ABI 104 with public UAPI 0.23.0 and SDK manifest
 schema 1. The exporter writes the same generation into every SDK manifest, and
 the OS consumer rejects a mismatched generation before linking. Rebuild native
 extensions against the exact architecture/mode/compiler SDK; older generations
@@ -1071,3 +1071,13 @@ The private ABI61 successor reserves matching module and SDK markers for bounded
 legacy ext4 writes on checksum-v3 media with an optional revoke bit. Actual
 active revoke records remain refused. Linux UAPI remains 0.7.0; this source
 change does not qualify target execution or persistent Notes durability.
+
+ABI 104 raises `max_threads_per_process` from 8 to 32. A process block holds the
+first eight TCBs; `ProcessControlBlock::thread_slot` reaches the banks that come
+with the ninth, seventeenth and twenty-fifth thread, so a TCB array is no longer
+contiguous. `max_user_threads` (8192, one per entry stack) bounds the per-thread
+object pools. `max_process_pipes`, `max_unix_endpoints` and
+`unix_pathname_endpoint_capacity` grow from 128 to 512 and a pipe's first page
+leaves the static table. Processes carry supplementary groups, which
+`fs::Credentials` refers to. `native_job_control_waitid_profiles` (10) replaces
+`native_job_control_waitid_rv32_only`. The public UAPI stays 0.23.0.

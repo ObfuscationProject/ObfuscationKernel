@@ -10,7 +10,7 @@ namespace ok::user::native
 {
 inline namespace runtime_detail
 {
-constinit PollObjects poll_objects{page_pool, sched::max_thread_slots};
+constinit PollObjects poll_objects{page_pool, sched::max_user_threads};
 WaitTable<PollWaitIndex> poll_waits{};
 
 SyscallOrigins::ChildBinding child_origin_binding(memory::ObjectHandle object, const ChildWait& wait)

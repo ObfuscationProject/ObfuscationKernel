@@ -97,6 +97,58 @@ void charged_process_lifetime()
     CHECK(frames.free_frames() == pages + 1);
 }
 
+// A process pays for more TCBs with its ninth thread, keeps them through exec
+// and gives them back when it is reaped.
+void thread_banks()
+{
+    constexpr usize block = (((sizeof(ProcessControlBlock) + 63) & ~usize{63}) + 64 + 4095) / 4096;
+    constexpr usize bank = (thread_bank_slots * sizeof(ThreadControlBlock) + 4095) / 4096;
+    constexpr usize pages = block + 2 * bank + 1;
+    alignas(4096) static std::array<std::byte, pages * 4096> ram;
+    static memory::FrameMetadataStorage<pages> metadata;
+    const memory::MemoryRegion map{reinterpret_cast<uptr>(ram.data()), ram.size(), memory::RegionType::usable};
+    memory::FrameAllocator frames;
+    CHECK(frames.initialize({&map, 1}, 4096, metadata.bytes));
+    Fixture f;
+    CHECK(f.scheduler.bind_process_frames(frames, pages, 1));
+    const auto pid = f.process();
+    auto* process = f.scheduler.find(pid);
+    const auto alone = frames.free_frames();
+    std::array<ThreadId, 3 * thread_bank_slots> tids{pid};
+    std::array<ThreadControlBlock*, tids.size()> tcbs{&process->leader()};
+    for (usize i = 1; i < tids.size(); ++i)
+    {
+        CHECK(process->thread_slots() == (i + thread_bank_slots - 1) / thread_bank_slots * thread_bank_slots);
+        tids[i] = f.peer(pid);
+        tcbs[i] = f.scheduler.find_thread(pid, tids[i]);
+        CHECK(tcbs[i] && tcbs[i] == &process->thread_slot(i) && process->slot_of(*tcbs[i]) == i);
+        CHECK(f.scheduler.find_thread_by_tid(tids[i]) == tcbs[i]);
+        CHECK(frames.free_frames() == alone - i / thread_bank_slots * bank);
+    }
+    const ThreadControlBlock foreign{};
+    CHECK(process->slot_of(foreign) == max_threads_per_process);
+    // Without memory for the fourth bank the caller may try again later.
+    const auto refused = f.scheduler.create_thread(pid, f.context);
+    CHECK(!refused && refused.status().code() == StatusCode::would_block);
+    usize seen = 0;
+    for (auto& thread : process->live_threads())
+    {
+        CHECK(&thread == tcbs[seen] && thread.tid == tids[seen]);
+        ++seen;
+    }
+    CHECK(seen == tids.size() && process->live_count() == seen);
+    // A thread of the last bank runs, and its record is reused in place.
+    CHECK(f.scheduler.activate_thread(pid, tids.back()) && f.scheduler.current_tid(0) == tids.back());
+    CHECK(f.scheduler.exit_thread(pid, tids.back()).value() == tids.size() - 1);
+    const auto fresh = f.peer(pid);
+    CHECK(f.scheduler.find_thread(pid, fresh) == tcbs.back());
+    CHECK(f.scheduler.replace_image(pid, f.context, {}));
+    CHECK(process->record_count() == 1 && process->thread_slots() == tids.size());
+    CHECK(f.scheduler.find_thread(pid, f.peer(pid)) == tcbs[1] && frames.free_frames() == alone - 2 * bank);
+    CHECK(f.scheduler.exit_process(pid, 0) && f.scheduler.reap_process(pid));
+    CHECK(frames.free_frames() == pages);
+}
+
 void identities_and_reuse()
 {
     Fixture f;
@@ -204,9 +256,9 @@ void capacity_and_cpu_ownership()
     CHECK(f.scheduler.find_thread(pid, tids[1])->state == ProcessState::running);
     CHECK(f.scheduler.current_tid(1) == tids[1]);
     CHECK(f.scheduler.activate_thread(pid, tids[2], 0));
-    CHECK(f.scheduler.exit_thread(pid, tids[2], 0).value() == 7);
+    CHECK(f.scheduler.exit_thread(pid, tids[2], 0).value() == tids.size() - 1);
     CHECK(f.scheduler.current_tid(1) == tids[1] && f.scheduler.find(pid)->state() == ProcessState::running);
-    CHECK(f.scheduler.exit_thread(pid, tids[1], 1).value() == 6);
+    CHECK(f.scheduler.exit_thread(pid, tids[1], 1).value() == tids.size() - 2);
     CHECK(f.scheduler.current_tid(1) == 0 && f.scheduler.cpu_stats(1).current_tid == 0);
     CHECK(!f.scheduler.exit_thread(pid, 999999));
     CHECK(!f.scheduler.exit_thread(next, pid));
@@ -573,7 +625,7 @@ void exited_slot_iteration()
     // Exec keeps slot 0 and frees every sibling slot in place.
     CHECK(f.scheduler.replace_image(pid, f.context, {}));
     CHECK(process->record_count() == 1 && process->live_count() == 1 && process->main_thread() == tcbs[0]);
-    for (usize i = 1; i < max_threads_per_process; ++i)
+    for (usize i = 1; i < process->thread_slots(); ++i)
     {
         CHECK(process->thread_slot(i).slot_state == ThreadSlotState::free);
     }
@@ -706,6 +758,7 @@ int main()
     full_table_reuse();
     full_adoption();
     charged_process_lifetime();
+    thread_banks();
     identities_and_reuse();
     peer_lifetime_and_group_boundary();
     capacity_and_cpu_ownership();

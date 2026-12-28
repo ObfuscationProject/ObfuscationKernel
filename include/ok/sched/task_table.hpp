@@ -17,15 +17,22 @@
 #include <concepts>
 #include <memory>
 #include <optional>
+#include <type_traits>
 
 namespace ok::sched
 {
 
 inline constexpr usize max_processes = 1024;
-inline constexpr usize max_threads_per_process = 8;
+inline constexpr usize max_threads_per_process = 32;
+// A process block holds the first bank of TCBs. The others come with its
+// ninth, seventeenth and twenty-fifth thread and stay until it is released.
+inline constexpr usize thread_bank_slots = 8;
 inline constexpr usize max_thread_slots = max_processes * max_threads_per_process;
+// Every user thread needs an entry stack, and the pool leases this many.
+inline constexpr usize max_user_threads = 8192;
 inline constexpr u16 invalid_process_slot = 0xffff;
 static_assert(max_processes < invalid_process_slot);
+static_assert(max_threads_per_process % thread_bank_slots == 0 && max_user_threads <= max_thread_slots);
 static_assert(max_thread_slots < invalid_thread_index);
 using TaskDirectory = TaskIndex<max_processes, max_threads_per_process>;
 using ProcessIndices = TaskBits<max_processes>::Range;
@@ -579,8 +586,11 @@ private:
     ProcessIndices indices_;
 };
 
-// A range over a fixed TCB array that yields the slots whose state passes
+// A range over a fixed TCB array, or a process's banks of them, that yields the slots whose state passes
 // `Filter` (live threads, or every record), in slot order.
+template <typename Tcb>
+using ThreadControlBank = std::remove_const_t<Tcb>* const*;
+
 template <typename Tcb, typename Filter>
 class ThreadSlotRange final
 {
@@ -597,8 +607,10 @@ public:
         }
     }
 
-    ThreadSlotRange(Tcb* slots, u32 mask, usize count)
+    // `banks` holds the banks after the first; the mask names backed slots only.
+    ThreadSlotRange(Tcb* slots, ThreadControlBank<Tcb> banks, u32 mask, usize count)
         : slots_(slots)
+        , banks_(banks)
         , bits_(mask)
         , count_(count)
     {
@@ -611,8 +623,9 @@ public:
         using difference_type = std::ptrdiff_t;
         Iterator() = default;
 
-        Iterator(Tcb* slots, u32 bits)
+        Iterator(Tcb* slots, ThreadControlBank<Tcb> banks, u32 bits)
             : slots_(slots)
+            , banks_(banks)
             , remaining_(bits)
         {
             skip();
@@ -620,7 +633,9 @@ public:
 
         Tcb& operator*() const
         {
-            return slots_[*remaining_];
+            const auto slot = *remaining_;
+            return banks_ && slot >= thread_bank_slots ? banks_[slot / thread_bank_slots - 1][slot % thread_bank_slots]
+                                                       : slots_[slot];
         }
 
         Tcb* operator->() const
@@ -647,24 +662,25 @@ public:
     private:
         void skip()
         {
-            while (remaining_ != remaining_.end() && !Filter{}(slots_[*remaining_].slot_state))
+            while (remaining_ != remaining_.end() && !Filter{}((**this).slot_state))
             {
                 ++remaining_;
             }
         }
 
         Tcb* slots_{};
+        ThreadControlBank<Tcb> banks_{};
         SlotIndices remaining_{};
     };
 
     Iterator begin() const
     {
-        return {slots_, bits_};
+        return {slots_, banks_, bits_};
     }
 
     Iterator end() const
     {
-        return {slots_, 0};
+        return {slots_, banks_, 0};
     }
 
     usize size() const
@@ -688,6 +704,7 @@ public:
 
 private:
     Tcb* slots_;
+    ThreadControlBank<Tcb> banks_{};
     u32 bits_{};
     std::optional<usize> count_{};
 };

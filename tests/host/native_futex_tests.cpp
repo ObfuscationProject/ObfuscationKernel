@@ -356,19 +356,19 @@ void pressure(Kernel& kernel)
         CHECK(made);
         object = made.value();
     }
-    std::array<memory::ObjectHandle, sched::max_thread_slots> polls{};
+    std::array<memory::ObjectHandle, sched::max_user_threads> polls{};
     for (auto& p : polls)
     {
         auto object = native::poll_objects.create();
         CHECK(object);
         p = object.value();
     }
-    constexpr usize groups = sched::max_processes / sched::max_threads_per_process;
+    constexpr usize groups = sched::max_processes / 8;
     std::array<Owner, groups + 1> owners{};
     std::array<memory::ObjectHandle, sched::max_processes> waits{};
     put(128, 4, 7);
     const auto before = native::futex_objects.accounting();
-    std::array<memory::ObjectHandle, sched::max_thread_slots - sched::max_processes> held{};
+    std::array<memory::ObjectHandle, sched::max_user_threads - sched::max_processes> held{};
     for (auto& object : held)
     {
         const auto extra = native::futex_objects.create();
@@ -421,8 +421,8 @@ void pressure(Kernel& kernel)
     }
     CHECK(native::futex_objects.trim_empty_pages());
     CHECK(!native::futex_objects.accounting().live_objects && !native::futex_objects.accounting().backing_pages);
-    CHECK(native::futex_objects.accounting().allocations - before.allocations == sched::max_thread_slots + 1);
-    CHECK(native::futex_objects.accounting().destructions - before.destructions == sched::max_thread_slots + 1);
+    CHECK(native::futex_objects.accounting().allocations - before.allocations == sched::max_user_threads + 1);
+    CHECK(native::futex_objects.accounting().destructions - before.destructions == sched::max_user_threads + 1);
     CHECK(native::page_pool.free_count() == native::futex_object_pages);
     for (auto p : polls)
     {

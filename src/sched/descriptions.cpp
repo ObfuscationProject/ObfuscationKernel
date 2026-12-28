@@ -1258,10 +1258,19 @@ Status SchedulerState::claim_pipes(std::span<u16> claimed)
     const auto limit = claimable(pipes_.size(), system_process_pipes);
     for (usize i = 0; i < limit && found != claimed.size(); ++i)
     {
-        if (!pipes_[i].used)
+        if (pipes_[i].used)
         {
-            claimed[found++] = static_cast<u16>(i);
+            continue;
         }
+        if (!pipe_rings_[i])
+        {
+            pipe_rings_[i] = reinterpret_cast<std::byte*>(allocate_run(1));
+        }
+        if (!pipe_rings_[i])
+        {
+            break;
+        }
+        claimed[found++] = static_cast<u16>(i);
     }
     if (found != claimed.size())
     {
@@ -1272,7 +1281,7 @@ Status SchedulerState::claim_pipes(std::span<u16> claimed)
     {
         pipe_use_.claimed(pipe);
         const PipeGuard guard(pipe_locks_[pipe]);
-        pipes_[pipe] = PipeBuffer{.used = true};
+        pipes_[pipe] = PipeBuffer{.used = true, .data = pipe_rings_[pipe]};
     }
     return {};
 }

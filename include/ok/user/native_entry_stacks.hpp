@@ -162,7 +162,7 @@ inline Status prepare_entry_stacks(
         return Status::invalid_argument("exec has no leader slot");
     }
     // Every slot, in place: records need not be contiguous.
-    const usize count = sched::max_threads_per_process;
+    const usize count = process.thread_slots();
     for (usize i = 0; i < count; ++i)
     {
         const auto& thread = process.thread_slot(i);
@@ -210,7 +210,7 @@ EntryStackReplacement commit_entry_stacks(
     BeforeRetire&& before_retire
 )
 {
-    if (plan.pool_ != &pool || plan.count_ != sched::max_threads_per_process)
+    if (plan.pool_ != &pool || plan.count_ != process.thread_slots())
     {
         return {Status::fault("entry stack plan does not match the thread group")};
     }
