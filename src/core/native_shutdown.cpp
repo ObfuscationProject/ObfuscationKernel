@@ -149,7 +149,11 @@ public:
             return status;
         }
         const ShutdownStorageBarrier barrier{ticket};
-        return kernel->extension()->shutdown_storage_seal(kernel->vfs(), barrier);
+        if (auto status = kernel->extension()->shutdown_storage_seal(kernel->vfs(), barrier); !status)
+        {
+            return status;
+        }
+        return kernel->shutdown_playback_status();
     }
 };
 } // namespace ok::user

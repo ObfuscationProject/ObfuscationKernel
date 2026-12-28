@@ -49,7 +49,7 @@ Keep an acknowledgement path pinned if masking and reset both fail.
 Return `Status::busy()` from reset for deferred IRQ synchronization.
 After loss the service retries only this result, once at committed
 shutdown after CPU parking and IRQ retirement. A second failure prevents
-a clean seal. Even successful retirement leaves the output lost and pinned.
+a clean shutdown claim, not the storage seal. Even successful retirement leaves the output lost and pinned.
 Use `ok/arch/pci_config.hpp` for serialized configuration access.
 
 The single output accepts 48,000 frames/s, stereo interleaved left then right,
@@ -254,7 +254,9 @@ a fresh lease in the same active session after owner exit.
 
 Native process teardown retires playback before releasing the address space.
 The committed native shutdown stops playback and resets the driver in the
-producer stop phase. Failed quiescence prevents a clean shutdown claim.
+producer stop phase. A device that does not stop
+prevents a clean shutdown claim, but the other producers stop and storage
+is sealed all the same. Its buffers are never freed.
 The runtime part of `scripts/test_module_files.py` drives the actual dispatch,
 poll channels, window service, SCM_RIGHTS and process cleanup with a hosted
 copy backend and a fake device.

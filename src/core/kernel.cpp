@@ -2727,10 +2727,9 @@ Status Kernel::shutdown_stop_producers()
     shutdown_stop_started_ = true;
     if (audio::lifecycle)
     {
-        if (auto status = audio::lifecycle.shutdown(); !status)
-        {
-            return status;
-        }
+        // An output touches only its own buffers, which stay allocated. One that
+        // does not stop must not cost the files: seal them, then report it.
+        shutdown_playback_ = audio::lifecycle.shutdown();
     }
     if (auto status = ok_platform_shutdown_input(true); !status)
     {
@@ -2769,6 +2768,11 @@ Status Kernel::shutdown_stop_producers()
     }
     shutdown_producers_stopped_ = true;
     return {};
+}
+
+Status Kernel::shutdown_playback_status() const
+{
+    return shutdown_playback_;
 }
 
 Status Kernel::shutdown_verify_producers_stopped() const

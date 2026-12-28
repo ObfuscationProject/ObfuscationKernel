@@ -239,6 +239,8 @@ public:
     Status shutdown_close_admission();
     Status shutdown_stop_producers();
     [[nodiscard]] Status shutdown_verify_producers_stopped() const;
+    // The failure of an output that did not stop, reported after the seal.
+    [[nodiscard]] Status shutdown_playback_status() const;
 
     [[nodiscard]] bool booted() const
     {
@@ -524,6 +526,7 @@ private:
     bool shutdown_admission_closed_{};
     bool shutdown_stop_started_{};
     bool shutdown_producers_stopped_{};
+    Status shutdown_playback_{};
     u64 task_manager_next_refresh_tick_{0};
     KernelTestReport test_report_{};
     KernelConfig config_{};

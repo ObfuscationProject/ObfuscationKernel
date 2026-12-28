@@ -68,6 +68,10 @@ struct HostedModuleInventory
         {
             ++stops;
             CHECK(!attached || resets == 1);
+            if (attached && fail_reset)
+            {
+                return {}; // The service reports its device.
+            }
             return reset();
         }
         CHECK(dma.cpu && !resets);
@@ -107,8 +111,8 @@ struct HostedModuleInventory
         }
         entry.state = NativeModuleState::live;
         CHECK(!native_module_register_shutdown(context, callback));
-        fail_reset = mode == "module-reset";
-        attached = mode == "module-attached";
+        fail_reset = mode == "module-reset" || mode == "module-stuck";
+        attached = mode == "module-attached" || mode == "module-stuck";
         if (attached)
         {
             audio::lifecycle.shutdown = reset;
@@ -455,7 +459,9 @@ void module_shutdown(Kernel& kernel, std::string_view mode)
             CHECK(!Owner::dma.cpu && loader.module_memory().clean(0));
             return;
         }
-        CHECK(!boundary_status && boundary_action == SystemPowerAction::halt && !storage_seals);
+        CHECK(!boundary_status && boundary_action == SystemPowerAction::halt);
+        // A stuck output costs the clean verdict, not the files.
+        CHECK(boundary_status.code() == StatusCode::io_error && storage_seals == Owner::attached);
     }
     const auto retained = loader.info("sound");
     CHECK(retained && retained.value().memory.pages == 16 && loader.module_count() == 1);
@@ -1570,6 +1576,7 @@ int main(int argc, char** argv)
     }
     else if (
         mode == "module-defunct" || mode == "module-attached" || mode == "module-unattached" || mode == "module-reset"
+        || mode == "module-stuck"
     )
     {
         module_shutdown(kernel, mode);
