@@ -25,9 +25,10 @@ std::span<const std::byte> bytes(std::string_view text)
     return {reinterpret_cast<const std::byte*>(text.data()), text.size()};
 }
 
-struct Fixture
+template <usize Pages>
+struct FixtureWith
 {
-    alignas(4096) std::array<std::byte, 64 * 4096> backing{};
+    alignas(4096) std::array<std::byte, Pages * 4096> backing{};
     memory::FrameAllocator frames;
     memory::FrameMetadataStorage<2048> frames_metadata;
     user::native::NativePagePool pool;
@@ -37,7 +38,7 @@ struct Fixture
     driver::ConsoleDriver console;
     posix::PosixService service;
 
-    Fixture()
+    FixtureWith()
     {
         const memory::MemoryRegion region{
             reinterpret_cast<uptr>(backing.data()),
@@ -46,7 +47,7 @@ struct Fixture
         };
         CHECK(frames.initialize({&region, 1}, 4096, frames_metadata.bytes));
         CHECK(
-            pool.activate(frames, user::native::NativePagePool::Source::linker_reserved, 32)
+            pool.activate(frames, user::native::NativePagePool::Source::linker_reserved, Pages - 32)
         ); // The object tables come from the reserve.
         CHECK(store.bind(pool) && alternative.bind(pool));
         CHECK(scheduler.set_shared_memory_files(store));
@@ -54,7 +55,7 @@ struct Fixture
         CHECK(service.set_identity(1200, 1300));
     }
 
-    ~Fixture()
+    ~FixtureWith()
     {
         CHECK(scheduler.drain_all_resources());
         const auto ledger = store.ledger();
@@ -80,13 +81,17 @@ struct Fixture
     }
 };
 
-template <class Function>
+using Fixture = FixtureWith<64>;
+// Room for the objects of a full descriptor table.
+using LargeFixture = FixtureWith<1024>;
+
+template <class Used = Fixture, class Function>
 void test(Function function)
 {
-    alignas(Fixture) static std::array<std::byte, sizeof(Fixture)> storage{};
-    auto& fixture = *::new (storage.data()) Fixture;
+    alignas(Used) static std::array<std::byte, sizeof(Used)> storage{};
+    auto& fixture = *::new (storage.data()) Used;
     function(fixture);
-    fixture.~Fixture();
+    fixture.~Used();
 }
 
 void named_files(Fixture& f)
@@ -368,8 +373,8 @@ int main()
             CHECK(f.service.fcntl(fd, posix::f_ADD_SEALS, 0).status().code() == StatusCode::permission);
         }
     );
-    test(
-        [](Fixture& f)
+    test<LargeFixture>(
+        [](LargeFixture& f)
         {
             // The object table grows with the files: a process runs out of
             // descriptors first, and a closed file's descriptor and slot return.
@@ -417,8 +422,8 @@ int main()
             CHECK(f.service.activate(parent.value()));
         }
     );
-    test(
-        [](Fixture& f)
+    test<LargeFixture>(
+        [](LargeFixture& f)
         {
             const auto fd = f.file();
             while (f.service.duplicate(fd))
