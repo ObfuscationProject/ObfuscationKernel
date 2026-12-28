@@ -2134,6 +2134,9 @@ FileStatus PosixService::terminal_file_status(const sched::TerminalStatus& termi
     return status;
 }
 
+// The first inode number of sockets; the slot of the open description follows.
+static constexpr u64 socket_inode_base = 0x0a120000;
+
 Result<FileStatus> PosixService::fstat(Fd fd) const
 {
     // Pinned across the provider and service queries below.
@@ -2189,26 +2192,29 @@ Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) c
             .provider = FileStatusProvider::volatile_shared_file
         };
     }
-    if (scheduler_->is_unix_socket(pinned.id()))
+    // Linux's sockfs: mode 0777 and an inode of its own for every socket. The
+    // open description is the socket here, so its slot tells sockets apart, and
+    // dup and fork keep the number.
+    if (scheduler_->is_unix_socket(pinned.id()) || entry->unix_write_pipe != sched::invalid_description
+        || entry->native_udp_handle || entry->native_tcp_handle)
     {
+        fs::FileAttributes attributes{};
+        attributes.inode = socket_inode_base + pinned.id();
+        attributes.mark(fs::Attribute::inode);
         return FileStatus{
             .type = fs::NodeType::socket,
-            .mode = fs::mode_socket | 0600u,
+            .size = 0,
+            .mode = fs::mode_socket | 0777u,
+            .uid = 0,
+            .gid = 0,
             .link_count = 1,
-            .block_size = fs::metadata_block_size
+            .block_size = fs::metadata_block_size,
+            .attributes = attributes,
+            .provider = FileStatusProvider::anonymous_socket
         };
     }
     if (entry->pipe != sched::invalid_description)
     {
-        if (entry->unix_write_pipe != sched::invalid_description)
-        {
-            return FileStatus{
-                .type = fs::NodeType::device,
-                .mode = fs::mode_socket | 0600u,
-                .link_count = 1,
-                .block_size = fs::metadata_block_size
-            };
-        }
         const auto info = scheduler_->pipe_readiness(entry->pipe);
         if (!info)
         {
@@ -2228,19 +2234,11 @@ Result<FileStatus> PosixService::fstat(const sched::PinnedDescription& pinned) c
             .provider = FileStatusProvider::anonymous_pipe
         };
     }
-    if (entry->native_udp_handle)
-    {
-        return FileStatus{
-            .type = fs::NodeType::device,
-            .mode = fs::mode_socket | 0600u,
-            .link_count = 1,
-            .block_size = fs::metadata_block_size
-        };
-    }
     // An anonymous module file (module-files.md row 14) answers as Linux's
     // anon_inode files (a dma-buf, a sync_file): no file type bits, mode
-    // 0600, root-owned, one inode shared by every such file, size 0.
-    if (entry->module_file && entry->node == nullptr)
+    // 0600, root-owned, one inode shared by every such file, size 0. So do
+    // epoll instances, eventfd counters, timers and signal descriptors.
+    if ((entry->module_file || entry->desktop) && entry->node == nullptr)
     {
         fs::FileAttributes attributes{};
         attributes.inode = fs::anonymous_module_file_inode;

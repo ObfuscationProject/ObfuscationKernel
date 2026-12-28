@@ -145,6 +145,15 @@ The positioned-I/O and synchronization entry points distinguish bad descriptors
 synchronization targets (`EINVAL`). These cases are checked by the userland
 acceptance program and the host process-resource model tests.
 
+## Status of descriptors without a file
+
+`fstat` and `statx` answer for them as Linux does. A socket of any family has
+the type `S_IFSOCK`, mode 0777 and an inode number no other open socket has;
+`dup` and `fork` keep it. An epoll instance, an eventfd, a timerfd and a
+signalfd have no type bits, mode 0600 and one inode number for all. All belong
+to user 0, because the kernel does not keep who made them, and have no times:
+`statx` leaves these out of its mask.
+
 ## Names of threads
 
 `prctl` knows `PR_SET_NAME` and `PR_GET_NAME`; every other option returns `EINVAL`.

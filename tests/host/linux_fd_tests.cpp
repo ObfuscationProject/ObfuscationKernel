@@ -733,7 +733,8 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
         CHECK(thread.native_deadline.arm(10, 0, 7, false));
         process->set_cpu_affinity_mask(2);
         const auto previous_thread = thread;
-        const auto previous_memory = resources.memory;
+        sched::MemoryMap previous_memory;
+        CHECK(previous_memory.clone_from(resources.memory));
         const auto previous_personality = resources.personality;
         const auto previous_break_base = resources.program_break_base;
         const auto previous_break = resources.program_break;

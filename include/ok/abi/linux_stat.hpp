@@ -99,6 +99,7 @@ struct StatCodec final
                 status.provider == posix::FileStatusProvider::volatile_shared_file
                         || status.provider == posix::FileStatusProvider::anonymous_pipe
                         || status.provider == posix::FileStatusProvider::anonymous_inode
+                        || status.provider == posix::FileStatusProvider::anonymous_socket
                     ? 0x71f
                     : 0x7ff);
             put(4, 4, status.block_size);
@@ -181,6 +182,17 @@ private:
                 || !a.has(fs::Attribute::blocks512) || a.has(fs::Attribute::special_device))
             {
                 return Status::unsupported("invalid anonymous pipe identity");
+            }
+            return {};
+        }
+        if (status.provider == posix::FileStatusProvider::anonymous_socket)
+        {
+            const auto& a = status.attributes;
+            if (status.type != fs::NodeType::socket || status.mode != (fs::mode_socket | 0777u) || status.size
+                || status.blocks || status.link_count != 1 || !a.has(fs::Attribute::inode) || !a.inode
+                || a.has(fs::Attribute::special_device) || a.device.major || a.device.minor)
+            {
+                return Status::unsupported("invalid socket identity");
             }
             return {};
         }

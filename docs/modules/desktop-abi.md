@@ -150,10 +150,7 @@ uses the temporary mask of `epoll_pwait` where supported.
 
 ## Not implemented
 
-- Linux `stat`/`fstat` of boot-archive (RAM) nodes is `EOPNOTSUPP`: they
-  carry no timestamps or inode the Linux record needs and the kernel invents
-  none (programs that only need a directory test can `open` it with
-  `O_DIRECTORY`). A private memfd mapping does not follow later writes to the
+- A private memfd mapping does not follow later writes to the
   file (POSIX leaves that unspecified; Linux would until the first write).
 - A process holds at most 4096 VM areas (contiguous runs of mapped pages with
   one access and sharing; `sched::max_memory_areas`, 16 before this branch,
