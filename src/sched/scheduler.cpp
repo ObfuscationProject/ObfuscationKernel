@@ -735,7 +735,12 @@ void SchedulerState::drain_queue(smp::CpuId cpu)
             {
                 continue;
             }
-            auto& thread = slot.block().thread_slot(handle->index % max_threads_per_process);
+            auto* const stored = slot.block().stored_slot(handle->index % max_threads_per_process);
+            if (!stored)
+            {
+                continue;
+            }
+            auto& thread = *stored;
             if (thread.slot_state == ThreadSlotState::free || thread.tid != handle->tid || thread.queued_cpu != cpu
                 || thread.queue_sequence != handle->sequence)
             {
@@ -1169,7 +1174,12 @@ std::optional<ThreadRef> SchedulerState::dequeue_thread(smp::CpuId cpu)
             {
                 continue;
             }
-            auto& thread = slot.block().thread_slot(handle->index % max_threads_per_process);
+            auto* const stored = slot.block().stored_slot(handle->index % max_threads_per_process);
+            if (!stored)
+            {
+                continue;
+            }
+            auto& thread = *stored;
             auto* process = &slot.block();
             if (thread.slot_state == ThreadSlotState::free || thread.tid != handle->tid || thread.queued_cpu != cpu
                 || thread.queue_sequence != handle->sequence)
@@ -1234,7 +1244,12 @@ std::optional<ThreadRef> SchedulerState::dequeue_thread(smp::CpuId cpu)
             {
                 continue;
             }
-            auto& thread = slot.block().thread_slot(stolen->index % max_threads_per_process);
+            auto* const stored = slot.block().stored_slot(stolen->index % max_threads_per_process);
+            if (!stored)
+            {
+                continue;
+            }
+            auto& thread = *stored;
             if (thread.tid != stolen->tid || thread.queued_cpu != victim || thread.queue_sequence != stolen->sequence)
             {
                 continue;
@@ -1351,7 +1366,12 @@ std::optional<SchedulerState::Picked> SchedulerState::pick(smp::CpuId cpu)
             {
                 continue;
             }
-            auto& thread = slot.block().thread_slot(handle->index % max_threads_per_process);
+            auto* const stored = slot.block().stored_slot(handle->index % max_threads_per_process);
+            if (!stored)
+            {
+                continue;
+            }
+            auto& thread = *stored;
             // A reused slot holds another tid: the entry is stale.
             if (thread.slot_state == ThreadSlotState::free || thread.tid != handle->tid)
             {
@@ -2384,10 +2404,10 @@ ThreadControlBlock* SchedulerState::thread_at(ThreadHandle handle)
     {
         return nullptr;
     }
-    auto& thread = slot.block().thread_slot(handle.index % max_threads_per_process);
-    return state != ProcessLifecycle::free && state != ProcessLifecycle::embryo
-                   && thread.slot_state != ThreadSlotState::free && thread.tid == handle.tid
-               ? &thread
+    auto* const thread = slot.block().stored_slot(handle.index % max_threads_per_process);
+    return thread && state != ProcessLifecycle::free && state != ProcessLifecycle::embryo
+                   && thread->slot_state != ThreadSlotState::free && thread->tid == handle.tid
+               ? thread
                : nullptr;
 }
 

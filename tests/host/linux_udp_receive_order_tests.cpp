@@ -543,6 +543,25 @@ void messages()
     const auto sent = decode(memory, false, 0);
     CHECK(sent && sent.value().call == UdpCall::sendto && sent.value().count == 8);
     CHECK(sent.value().address == source_at && sent.value().address_length == 16 && sent.value().message == header_at);
+
+    // No name has no length, a name without one is none, and a named length has a sign.
+    struct Name
+    {
+        u64 address;
+        u32 length;
+        bool accepted;
+    };
+
+    for (const auto name :
+         {Name{0, ~u32{0}, true}, Name{0, 16, true}, Name{source_at, 0, true}, Name{source_at, ~u32{0}, false}})
+    {
+        Memory other;
+        layout(other, name.address, name.length);
+        const auto plain = decode(other, false, 0);
+        CHECK(plain.ok() == name.accepted);
+        CHECK(!plain || (!plain.value().address && !plain.value().address_length));
+        CHECK(decode(other, true, 0).ok() == name.accepted);
+    }
     std::array<std::byte, 8> gathered{};
     for (usize at = 0; at < 8; ++at)
     {

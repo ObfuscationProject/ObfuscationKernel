@@ -281,7 +281,12 @@ public:
         result.flags = static_cast<u32>(a[2]);
         result.message = a[1];
         result.address = field(0);
-        const i32 name_length = signed32(field(Message::name_length_offset, 4));
+        // As on Linux: no name has no length, and a name without one is none.
+        const i32 name_length = result.address ? signed32(field(Message::name_length_offset, 4)) : 0;
+        if (!name_length && !receive)
+        {
+            result.address = 0;
+        }
         if (receive)
         {
             // No control data ever arrives, so none has a flag to carry.

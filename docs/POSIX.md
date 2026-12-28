@@ -148,11 +148,11 @@ acceptance program and the host process-resource model tests.
 ## Copies between files
 
 `sendfile`, `sendfile64` and `copy_file_range` copy between two regular files of
-any mounted filesystems. One call moves at most 64 KiB, as a short count, so the
-kernel lock is not held for a whole file; programs already loop on it. The
+any mounted filesystems. A copy is a request like `read` and `write`: it owns both
+positions and the target's writer while it waits for a commit or yields. The
 position of a descriptor, or the caller's offset in its place, moves by the bytes
 that were written. A pipe, socket or device at either end returns `EINVAL`, and
-overlapping ranges of one file are refused.
+`copy_file_range` refuses overlapping ranges of one file.
 
 Creating a regular file by a name with a trailing slash returns `EISDIR`; `bind`,
 `mknod` and `symlink` return `ENOENT`.

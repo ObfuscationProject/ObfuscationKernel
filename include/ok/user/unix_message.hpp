@@ -58,7 +58,7 @@ i64 unix_message(
     {
         return error(Status::unsupported("native UNIX messages have no name"));
     }
-    if (header.name_length > 0x7fffffffU)
+    if (header.name && header.name_length > 0x7fffffffU) // Without a name the length counts for nothing.
     {
         return -22;
     }

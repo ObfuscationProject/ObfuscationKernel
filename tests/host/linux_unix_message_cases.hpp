@@ -188,6 +188,8 @@ void unix_messages(Kernel& kernel, sched::ProcessId pid, usize number_slot, std:
         CHECK(mock::memory[name_at] == std::byte{} && mock::memory[data_at] == std::byte{'s'});
         word(header_at + C::name_length_offset, 0x80000000U, 4);
         CHECK(call(true) == -22);
+        word(header_at, 0);
+        CHECK(call(true) == -11);
     }
     std::array<u8, C::max_control_bytes> encoded{};
     std::array<i32, 1> fd_values{3};

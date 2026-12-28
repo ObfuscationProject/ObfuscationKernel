@@ -1982,13 +1982,20 @@ i64 dispatch(
     }
     if (is(Operation::sendfile) || is(Operation::sendfile64) || is(Operation::copy_file_range))
     {
-        return linux_file_io::linux_copy_file<Profile>(
-            kernel.posix(),
-            space,
-            a,
-            is(Operation::copy_file_range),
-            is(Operation::sendfile64)
-        );
+        const bool range = is(Operation::copy_file_range), wide = is(Operation::sendfile64);
+        if constexpr (!std::is_void_v<FileCalls>)
+        {
+            return linux_file_io::linux_copy_file<Profile>(
+                kernel.posix(),
+                space,
+                a,
+                range,
+                wide,
+                [&](const auto& source, const auto& target, const auto& copy, usize size, u64 limit)
+                { return FileCalls::copy(kernel, *process, source, target, copy, size, limit, complete); }
+            );
+        }
+        return linux_file_io::linux_copy_file<Profile>(kernel.posix(), space, a, range, wide);
     }
     if (is(Operation::pread64) || is(Operation::pwrite64) || is(Operation::lseek) || is(Operation::_llseek))
     {

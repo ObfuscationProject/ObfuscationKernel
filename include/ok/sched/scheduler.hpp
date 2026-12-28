@@ -711,6 +711,13 @@ public:
                                         : banks_[slot / thread_bank_slots - 1][slot % thread_bank_slots];
     }
 
+    // The slot a queue entry names, null without storage: the entry of an
+    // exited process may outlive it, and a new process there has one bank.
+    [[nodiscard]] ThreadControlBlock* stored_slot(usize slot)
+    {
+        return slot < thread_slots() ? &thread_slot(slot) : nullptr;
+    }
+
     [[nodiscard]] const ThreadControlBlock& thread_slot(usize slot) const
     {
         return const_cast<ProcessControlBlock*>(this)->thread_slot(slot);

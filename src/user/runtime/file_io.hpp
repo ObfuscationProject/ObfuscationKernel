@@ -25,7 +25,8 @@ enum class Kind : u8
     sync_persistent,
     truncate,
     ftruncate,
-    relative_lock
+    relative_lock,
+    copy
 };
 
 struct Call
@@ -38,6 +39,7 @@ struct Call
     PipeVectors vectors{};
     lu::Call seek{};
     std::array<u8, 36> record{};
+    linux_file_io::FileCopy copy{};
 
     bool syncing() const
     {
@@ -60,8 +62,9 @@ struct Request
     u32 index{};
     i32 fd{};
     u16 description{sched::invalid_description};
+    u16 source{sched::invalid_description}; // A copy reads this one.
     u64 writer{};
-    bool admitted{}, position{}, owns{}, contested{}, unlocked{};
+    bool admitted{}, position{}, source_position{}, owns{}, contested{}, unlocked{};
     Request* next{};
     Request* polling_next{};
     sched::WaitTicket ticket{};
@@ -84,6 +87,11 @@ struct Request
         description = truncation.description;
         writer = truncation.node ? sched::lock_file_key(0, {.node = truncation.node})
                                  : sched::lock_file_key(description, *scheduler.open_description(description));
+    }
+
+    bool positions(u16 id) const
+    {
+        return (position && description == id) || (source_position && source == id);
     }
 
     u64 channel() const
@@ -160,7 +168,8 @@ inline Status acquire(sched::SchedulerState& scheduler, Request& request)
     while (*link && *link != &request)
     {
         auto* other = *link;
-        if ((request.position && other->position && other->description == request.description)
+        if ((request.position && other->positions(request.description))
+            || (request.source_position && other->positions(request.source))
             || (request.writer && request.writer == other->writer))
         {
             predecessor = other;
@@ -304,7 +313,7 @@ inline void unwatch(Request& request)
 inline void publish_write(sched::SchedulerState& scheduler, Request& request)
 {
     const auto& sync = request.sync;
-    if (request.call.kind == Kind::sequential)
+    if (request.call.kind == Kind::sequential || (request.call.kind == Kind::copy && !request.call.copy.target_placed))
     {
         auto* open = scheduler.open_description(request.description);
         const sched::DescriptionPositionGuard position(scheduler.position_lock(open));
@@ -319,6 +328,17 @@ inline void release(sched::SchedulerState& scheduler, Request& request)
     if (request.sync.mount && !request.sync.retry && request.sync.poll(true) && request.sync.length)
     {
         publish_write(scheduler, request);
+    }
+    if (request.source != sched::invalid_description)
+    {
+        // Before the claims go: the next owner starts at the new position.
+        auto* source = scheduler.open_description(request.source);
+        linux_file_io::settle_source(
+            scheduler.position_lock(source),
+            *source,
+            request.call.copy,
+            request.progress.done
+        );
     }
     drop_claims(scheduler, request);
     auto& pending = request.truncation;
@@ -337,6 +357,10 @@ inline void release(sched::SchedulerState& scheduler, Request& request)
     if (request.description != sched::invalid_description)
     {
         static_cast<void>(scheduler.release_description(request.description));
+    }
+    if (request.source != sched::invalid_description)
+    {
+        static_cast<void>(scheduler.release_description(request.source));
     }
     unpublish(request);
 }
@@ -473,7 +497,7 @@ struct Slice
 };
 
 template <lu::Profile Profile = lu::configured_native_profile()>
-i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, bool& complete)
+i64 advance(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, bool& complete)
 {
     auto& scheduler = kernel.scheduler();
     // Captured calls wait outside the FIFO and cannot hold up exec.
@@ -570,6 +594,10 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
             // Helping a checkpoint did not execute the captured call.
             drop_claims(scheduler, request);
             request.owns = request.admitted = false;
+            if (call.kind == Kind::copy)
+            {
+                request.call.copy.started = false; // The positions are free to move.
+            }
             complete = false;
             return 0;
         }
@@ -689,6 +717,26 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
                     call.limit,
                     slice
                 );
+            case Kind::copy:
+            {
+                auto& source = *scheduler.open_description(request.source);
+                const auto read = [&](std::span<std::byte> bytes, usize at)
+                {
+                    // The read may meet a checkpoint as well; it parks the same way.
+                    const fs::SyncScope reading(source.node, sync);
+                    return kernel.posix().pread(source, bytes, at);
+                };
+                return linux_file_io::copy_files(
+                    kernel.posix(),
+                    source,
+                    *open,
+                    request.call.copy,
+                    request.call.size,
+                    call.limit,
+                    read,
+                    slice
+                );
+            }
             default:
                 break;
         }
@@ -737,13 +785,27 @@ i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, b
 }
 
 template <lu::Profile Profile = lu::configured_native_profile()>
+i64 run(Kernel& kernel, sched::ProcessControlBlock& process, Request& request, bool& complete)
+{
+    if (request.truncation.create_from || request.call.kind != Kind::copy)
+    {
+        return advance<Profile>(kernel, process, request, complete);
+    }
+    // The request is gone when the call completes.
+    const auto copy = request.call.copy;
+    const auto result = advance<Profile>(kernel, process, request, complete);
+    return complete ? linux_file_io::store_offsets(process.resources().native_space, copy, result) : result;
+}
+
+template <lu::Profile Profile = lu::configured_native_profile()>
 i64 begin(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     const sched::PinnedDescription& pin,
     i32 fd,
     const Call& call,
-    bool& complete
+    bool& complete,
+    const sched::PinnedDescription* source = nullptr
 )
 {
     auto& scheduler = kernel.scheduler();
@@ -761,13 +823,23 @@ i64 begin(
     {
         return error(status);
     }
+    if (source)
+    {
+        if (auto status = scheduler.retain_description(source->id()); !status)
+        {
+            static_cast<void>(scheduler.release_description(pin.id()));
+            return error(status);
+        }
+    }
     publish(request, {process.pid(), thread->tid}, process.thread_index(*thread));
     request.description = pin.id();
+    request.source = source ? source->id() : sched::invalid_description;
+    request.source_position = source && !call.copy.source_placed;
     request.fd = fd;
     request.call = call;
     // Sync defers a stop while it can be the only finisher, without excluding transfers.
     request.position = !call.syncing() && call.kind != Kind::positioned && call.kind != Kind::linux_positioned
-                       && call.kind != Kind::ftruncate;
+                       && call.kind != Kind::ftruncate && !(source && call.copy.target_placed);
     request.writer = call.writing ? sched::lock_file_key(pin.id(), *pin.get()) : 0;
     return run<Profile>(kernel, process, request, complete);
 }
@@ -833,6 +905,28 @@ i64 linux_offset(
 
 struct FileCalls
 {
+    static i64 copy(
+        Kernel& kernel,
+        sched::ProcessControlBlock& process,
+        const sched::PinnedDescription& source,
+        const sched::PinnedDescription& target,
+        const linux_file_io::FileCopy& copy,
+        usize size,
+        u64 limit,
+        bool& complete
+    )
+    {
+        return begin(
+            kernel,
+            process,
+            target,
+            -1,
+            {.kind = Kind::copy, .writing = true, .size = size, .limit = limit, .copy = copy},
+            complete,
+            &source
+        );
+    }
+
     static i64 ftruncate(Kernel& kernel, sched::ProcessControlBlock& process, i32 fd, usize size, bool& complete)
     {
         const auto pin = kernel.posix().pin(fd);

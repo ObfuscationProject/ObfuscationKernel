@@ -512,8 +512,8 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
         return posix.seek(to.value(), 0, posix::SeekWhence::set).ok();
     };
     CHECK(posix.seek(from.value(), 0, posix::SeekWhence::set));
-    // A call moves 64 KiB; the next one ends at the end of the file.
-    CHECK(call(O::copy_file_range, {in, 0, out, 0, 100000, 0}) == 65536);
+    // The copy ends at the end of the file.
+    CHECK(call(O::copy_file_range, {in, 0, out, 0, 65536, 0}) == 65536);
     CHECK(call(O::copy_file_range, {in, 0, out, 0, 100000, 0}) == static_cast<i64>(size - 65536));
     CHECK(call(O::copy_file_range, {in, 0, out, 0, 100000, 0}) == 0 && holds(size));
     // Offsets move instead of the positions.
@@ -563,6 +563,11 @@ void file_copies(Model<P>& model, posix::PosixService& posix)
         CHECK(pipe && call(operation, {static_cast<u64>(pipe.value()[1]), in, 0, 1}) == -22);
         CHECK(posix.close(pipe.value()[0]) && posix.close(pipe.value()[1]));
     }
+    // One descriptor at both ends, with ranges that do not meet; the count is cut to the file.
+    put(place, 8, size - 10);
+    put(place + 8, 8, size);
+    CHECK(call(O::copy_file_range, {in, place, in, place + 8, 5000, 0}) == 10);
+    CHECK(source.size == size + 10 && std::equal(&bytes[size - 10], &bytes[size], &bytes[size]));
     description(from.value())->node = ram_from;
     description(to.value())->node = ram_to;
     CHECK(posix.close(from.value()) && posix.close(to.value()) && posix.close(tail.value()));
