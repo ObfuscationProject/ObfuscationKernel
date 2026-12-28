@@ -4,6 +4,7 @@
 #include "ok/core/fixed.hpp"
 #include "ok/core/types.hpp"
 
+#include <array>
 #include <string_view>
 
 namespace ok::sched
@@ -46,6 +47,26 @@ static_assert(
         && offsetof(Credentials, kernel_space) == 16,
     "SDK29 credential layout must be consistent across native profiles"
 );
+
+// The supplementary groups of a process. musl's NGROUPS_MAX is 32.
+struct GroupList
+{
+    static constexpr usize capacity = 32;
+    std::array<GroupId, capacity> ids{};
+    usize count{};
+
+    [[nodiscard]] constexpr bool contains(GroupId group) const
+    {
+        for (usize index = 0; index < count; ++index)
+        {
+            if (ids[index] == group)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+};
 
 [[nodiscard]] constexpr Credentials kernel_credentials()
 {

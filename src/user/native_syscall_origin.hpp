@@ -924,7 +924,8 @@ public:
         {
             using Call = abi::linux_user::UnixPathCall;
             if (unix_operation == Call::accept || unix_operation == Call::accept4 || unix_operation == Call::connect
-                || unix_operation == Call::sendto || unix_operation == Call::recvfrom)
+                || unix_operation == Call::sendto || unix_operation == Call::recvfrom || unix_operation == Call::sendmsg
+                || unix_operation == Call::recvmsg)
             {
                 capture_restart(
                     *record,
@@ -934,9 +935,9 @@ public:
                     process,
                     view,
                     scheduler,
-                    unix_operation == Call::recvfrom ? Adapter::Family::pipe_read
-                    : unix_operation == Call::sendto ? Adapter::Family::pipe_write
-                                                     : Adapter::Family::module_call
+                    unix_operation == Call::recvfrom || unix_operation == Call::recvmsg ? Adapter::Family::pipe_read
+                    : unix_operation == Call::sendto || unix_operation == Call::sendmsg ? Adapter::Family::pipe_write
+                                                                                        : Adapter::Family::module_call
                 );
             }
             return {};
@@ -995,8 +996,9 @@ public:
             record->live = true;
             return {};
         }
-        const auto socket_operation = raw_call ? linux_udp_immediate_operation_for_frame<Selected>(observation.frame())
-                                               : LinuxUdpImmediateOperation::none;
+        const auto socket_operation =
+            raw_call ? linux_udp_immediate_operation_for_call<Selected>(observation.frame(), scheduler, process)
+                     : LinuxUdpImmediateOperation::none;
         if (socket_operation != LinuxUdpImmediateOperation::none && Adapter::syscall_trap(observation.trap()))
         {
             record->identity.capture = sequence;
@@ -1011,7 +1013,8 @@ public:
             record->family = Adapter::Family::none;
             record->site = {};
             record->opcode = {};
-            if (Adapter::family(observation.frame()) == Adapter::Family::linux_udp_receive)
+            if (socket_operation == LinuxUdpImmediateOperation::recvmsg
+                || Adapter::family(observation.frame()) == Adapter::Family::linux_udp_receive)
             {
                 const auto plan = Adapter::prepare_copy(
                     observation.frame(),
@@ -1025,7 +1028,8 @@ public:
                             return Status::fault("Linux UDP restart opcode is not completely executable");
                         }
                         return uaccess::copy_from_user(observation.space(), bytes.data(), address, bytes.size());
-                    }
+                    },
+                    Adapter::Family::linux_udp_receive
                 );
                 if (plan)
                 {
@@ -1267,9 +1271,13 @@ public:
         else
         {
             const auto& operation = binding.operation;
-            const auto call = Adapter::Bridge::decode_call(record->frame, operation.siginfo ? 5 : 4);
+            // O32 passes waitid's rusage on the user stack. A restarted call
+            // reads it again, so it needs no copy here.
+            constexpr bool stacked = Selected == abi::linux_user::Profile::mips;
+            const auto call = Adapter::Bridge::decode_call(record->frame, operation.siginfo && !stacked ? 5 : 4);
             if (!call || operation.big_endian != Adapter::Codec::profile.big_endian
-                || (operation.usage && operation.word_bytes != Adapter::Codec::profile.word_bytes))
+                || ((operation.usage || operation.siginfo)
+                    && operation.word_bytes != Adapter::Codec::profile.word_bytes))
             {
                 return false;
             }
@@ -1277,11 +1285,10 @@ public:
             if (operation.siginfo)
             {
                 const auto number = Adapter::Codec::syscall_number(abi::linux_user::Operation::waitid);
-                if (Selected != abi::linux_user::Profile::rv32 || !number || call.value().number != *number
-                    || static_cast<u32>(a[0]) != operation.idtype
+                if (!number || call.value().number != *number || static_cast<u32>(a[0]) != operation.idtype
                     || (operation.idtype && static_cast<u32>(a[1]) != static_cast<u32>(operation.selector))
                     || a[2] != operation.output || static_cast<u32>(a[3]) != operation.raw_options
-                    || a[4] != operation.usage)
+                    || (!stacked && a[4] != operation.usage))
                 {
                     return false;
                 }

@@ -20,7 +20,9 @@ enum class UnixPathCall : u8
     getpeername,
     shutdown,
     sendto,
-    recvfrom
+    recvfrom,
+    sendmsg,
+    recvmsg
 };
 
 // Linux sockaddr_un has a two-byte target-endian family and 108 pathname bytes
@@ -52,6 +54,7 @@ struct UnixPathCodec final
     static constexpr u32 sndbuf = tcp_so_sndbuf[static_cast<usize>(Selected)],
                          rcvbuf = tcp_so_rcvbuf[static_cast<usize>(Selected)];
     static constexpr u32 passcred = peercred - 1;
+    static constexpr u32 reuseaddr = Native ? OK_SO_REUSEADDR : tcp_so_reuseaddr[static_cast<usize>(Selected)];
 
     static constexpr bool range(u64 address, usize bytes)
     {
@@ -97,6 +100,17 @@ struct UnixPathCodec final
             return Status::unsupported("bounded UNIX pathname sockets require stream type");
         }
         return ((type & nonblock) ? posix::o_NONBLOCK : 0u) | ((type & cloexec) ? posix::o_CLOEXEC : 0u);
+    }
+
+    // The size counts the NUL that ends a pathname; an empty name is unnamed.
+    static usize encode_address(std::span<u8, address_capacity + 1> bytes, std::string_view name)
+    {
+        store(bytes.first(2), 1);
+        for (usize i = 0; i < name.size(); ++i)
+        {
+            bytes[2 + i] = static_cast<u8>(name[i]);
+        }
+        return 2 + name.size() + (!name.empty() && name.front() != 0);
     }
 
     static Result<sched::UnixName> decode_address(std::span<const u8> bytes)

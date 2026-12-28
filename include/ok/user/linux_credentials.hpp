@@ -122,4 +122,87 @@ i64 dispatch(sched::ProcessControlBlock& process, Call call, const std::array<u6
     return 0;
 }
 
+// getgroups and setgroups, with the 16-bit IDs of the old calls where a
+// profile has newer ones. Null for another call.
+template <abi::linux_user::Profile Profile, typename CopyIn, typename CopyOut>
+std::optional<i64> groups(
+    sched::ProcessControlBlock& process,
+    u64 number,
+    const std::array<u64, 6>& arguments,
+    CopyIn&& copy_in,
+    CopyOut&& copy_out
+)
+{
+    using C = abi::linux_user::Codec<Profile>;
+    using O = abi::linux_user::Operation;
+    const auto is = [&](O operation)
+    {
+        const auto expected = C::syscall_number(operation);
+        return expected && number == *expected;
+    };
+    const bool set = is(O::setgroups) || is(O::setgroups32);
+    if (!set && !is(O::getgroups) && !is(O::getgroups32))
+    {
+        return std::nullopt;
+    }
+    const bool legacy16 = C::syscall_number(O::getgroups32).has_value() && (is(O::getgroups) || is(O::setgroups));
+    const usize width = legacy16 ? 2 : 4;
+    const i32 size = static_cast<i32>(static_cast<u32>(arguments[0]));
+    std::array<u8, 4 * user::GroupList::capacity> bytes{};
+    if (!set)
+    {
+        const auto& held = process.groups();
+        if (size < 0 || (size && static_cast<usize>(size) < held.count))
+        {
+            return -22;
+        }
+        if (!size || !held.count)
+        {
+            return static_cast<i64>(held.count);
+        }
+        for (usize index = 0; index < held.count; ++index)
+        {
+            const u32 id = legacy16 && held.ids[index] > 65535 ? 65534 : held.ids[index];
+            for (usize at = 0; at < width; ++at)
+            {
+                bytes[index * width + at] = static_cast<u8>(id >> (8 * (C::profile.big_endian ? width - at - 1 : at)));
+            }
+        }
+        return copy_out(arguments[1], std::span<const u8>{bytes}.first(held.count * width))
+                   ? static_cast<i64>(held.count)
+                   : -14;
+    }
+    if (process.credentials().euid != root_uid)
+    {
+        return -1;
+    }
+    if (size < 0 || static_cast<usize>(size) > user::GroupList::capacity)
+    {
+        return -22;
+    }
+    // The list is the process's, as its IDs are (dispatch above).
+    if (process.live_count() != 1)
+    {
+        return -95;
+    }
+    user::GroupList next{.count = static_cast<usize>(size)};
+    if (size && !copy_in(arguments[1], std::span<u8>{bytes}.first(next.count * width)))
+    {
+        return -14;
+    }
+    for (usize index = 0; index < next.count; ++index)
+    {
+        for (usize at = 0; at < width; ++at)
+        {
+            next.ids[index] |= u32{bytes[index * width + at]} << (8 * (C::profile.big_endian ? width - at - 1 : at));
+        }
+        if (!legacy16 && next.ids[index] == unchanged_id)
+        {
+            return -22;
+        }
+    }
+    process.set_groups(next);
+    return 0;
+}
+
 } // namespace ok::user::linux_credentials

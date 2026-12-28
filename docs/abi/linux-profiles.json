@@ -455,7 +455,15 @@
         "prlimit64": 340,
         "getrlimit": 76,
         "ugetrlimit": 191,
-        "setrlimit": 75
+        "setrlimit": 75,
+        "sched_yield": 158,
+        "getgroups": 80,
+        "setgroups": 81,
+        "getgroups32": 205,
+        "setgroups32": 206,
+        "sendfile": 187,
+        "sendfile64": 239,
+        "copy_file_range": 377
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1007,7 +1015,15 @@
         "prlimit64",
         "getrlimit",
         "ugetrlimit",
-        "setrlimit"
+        "setrlimit",
+        "sched_yield",
+        "getgroups",
+        "setgroups",
+        "getgroups32",
+        "setgroups32",
+        "sendfile",
+        "sendfile64",
+        "copy_file_range"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1241,7 +1257,15 @@
         "prlimit64": 302,
         "getrlimit": 97,
         "ugetrlimit": null,
-        "setrlimit": 160
+        "setrlimit": 160,
+        "sched_yield": 24,
+        "getgroups": 115,
+        "setgroups": 116,
+        "getgroups32": null,
+        "setgroups32": null,
+        "sendfile": 40,
+        "sendfile64": null,
+        "copy_file_range": 326
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1756,7 +1780,12 @@
         "pause",
         "prlimit64",
         "getrlimit",
-        "setrlimit"
+        "setrlimit",
+        "sched_yield",
+        "getgroups",
+        "setgroups",
+        "sendfile",
+        "copy_file_range"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1990,7 +2019,15 @@
         "prlimit64": 261,
         "getrlimit": 163,
         "ugetrlimit": null,
-        "setrlimit": 164
+        "setrlimit": 164,
+        "sched_yield": 124,
+        "getgroups": 158,
+        "setgroups": 159,
+        "getgroups32": null,
+        "setgroups32": null,
+        "sendfile": 71,
+        "sendfile64": null,
+        "copy_file_range": 285
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2478,7 +2515,12 @@
         "getcpu",
         "prlimit64",
         "getrlimit",
-        "setrlimit"
+        "setrlimit",
+        "sched_yield",
+        "getgroups",
+        "setgroups",
+        "sendfile",
+        "copy_file_range"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2712,7 +2754,15 @@
         "prlimit64": 369,
         "getrlimit": null,
         "ugetrlimit": 191,
-        "setrlimit": 75
+        "setrlimit": 75,
+        "sched_yield": 158,
+        "getgroups": 80,
+        "setgroups": 81,
+        "getgroups32": 205,
+        "setgroups32": 206,
+        "sendfile": 187,
+        "sendfile64": 239,
+        "copy_file_range": 391
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3259,7 +3309,15 @@
         "pause",
         "prlimit64",
         "ugetrlimit",
-        "setrlimit"
+        "setrlimit",
+        "sched_yield",
+        "getgroups",
+        "setgroups",
+        "getgroups32",
+        "setgroups32",
+        "sendfile",
+        "sendfile64",
+        "copy_file_range"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -3493,7 +3551,15 @@
         "prlimit64": 261,
         "getrlimit": 163,
         "ugetrlimit": null,
-        "setrlimit": 164
+        "setrlimit": 164,
+        "sched_yield": 124,
+        "getgroups": 158,
+        "setgroups": 159,
+        "getgroups32": null,
+        "setgroups32": null,
+        "sendfile": 71,
+        "sendfile64": null,
+        "copy_file_range": 285
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3980,7 +4046,12 @@
         "getcpu",
         "prlimit64",
         "getrlimit",
-        "setrlimit"
+        "setrlimit",
+        "sched_yield",
+        "getgroups",
+        "setgroups",
+        "sendfile",
+        "copy_file_range"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4214,7 +4285,15 @@
         "prlimit64": 261,
         "getrlimit": null,
         "ugetrlimit": null,
-        "setrlimit": null
+        "setrlimit": null,
+        "sched_yield": 124,
+        "getgroups": 158,
+        "setgroups": 159,
+        "getgroups32": null,
+        "setgroups32": null,
+        "sendfile": null,
+        "sendfile64": 71,
+        "copy_file_range": 285
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4697,7 +4776,12 @@
         "sched_getaffinity",
         "sched_setaffinity",
         "getcpu",
-        "prlimit64"
+        "prlimit64",
+        "sched_yield",
+        "getgroups",
+        "setgroups",
+        "sendfile64",
+        "copy_file_range"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4931,7 +5015,15 @@
         "prlimit64": 261,
         "getrlimit": null,
         "ugetrlimit": null,
-        "setrlimit": null
+        "setrlimit": null,
+        "sched_yield": 124,
+        "getgroups": 158,
+        "setgroups": 159,
+        "getgroups32": null,
+        "setgroups32": null,
+        "sendfile": 71,
+        "sendfile64": null,
+        "copy_file_range": 285
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5414,7 +5506,12 @@
         "sched_getaffinity",
         "sched_setaffinity",
         "getcpu",
-        "prlimit64"
+        "prlimit64",
+        "sched_yield",
+        "getgroups",
+        "setgroups",
+        "sendfile",
+        "copy_file_range"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5648,7 +5745,15 @@
         "prlimit64": 4338,
         "getrlimit": 4076,
         "ugetrlimit": null,
-        "setrlimit": 4075
+        "setrlimit": 4075,
+        "sched_yield": 4162,
+        "getgroups": 4080,
+        "setgroups": 4081,
+        "getgroups32": null,
+        "setgroups32": null,
+        "sendfile": 4207,
+        "sendfile64": 4237,
+        "copy_file_range": 4360
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6185,7 +6290,13 @@
         "pause",
         "prlimit64",
         "getrlimit",
-        "setrlimit"
+        "setrlimit",
+        "sched_yield",
+        "getgroups",
+        "setgroups",
+        "sendfile",
+        "sendfile64",
+        "copy_file_range"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6419,7 +6530,15 @@
         "prlimit64": 5297,
         "getrlimit": 5095,
         "ugetrlimit": null,
-        "setrlimit": 5155
+        "setrlimit": 5155,
+        "sched_yield": 5023,
+        "getgroups": 5113,
+        "setgroups": 5114,
+        "getgroups32": null,
+        "setgroups32": null,
+        "sendfile": 5039,
+        "sendfile64": null,
+        "copy_file_range": 5320
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6936,7 +7055,12 @@
         "pause",
         "prlimit64",
         "getrlimit",
-        "setrlimit"
+        "setrlimit",
+        "sched_yield",
+        "getgroups",
+        "setgroups",
+        "sendfile",
+        "copy_file_range"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -7170,7 +7294,15 @@
         "prlimit64": 325,
         "getrlimit": 76,
         "ugetrlimit": 190,
-        "setrlimit": 75
+        "setrlimit": 75,
+        "sched_yield": 158,
+        "getgroups": 80,
+        "setgroups": 81,
+        "getgroups32": null,
+        "setgroups32": null,
+        "sendfile": 186,
+        "sendfile64": 226,
+        "copy_file_range": 379
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7705,7 +7837,13 @@
         "prlimit64",
         "getrlimit",
         "ugetrlimit",
-        "setrlimit"
+        "setrlimit",
+        "sched_yield",
+        "getgroups",
+        "setgroups",
+        "sendfile",
+        "sendfile64",
+        "copy_file_range"
       ],
       "linux_errno_crosschecks": [
         "EPERM",

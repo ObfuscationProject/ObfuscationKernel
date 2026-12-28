@@ -36,6 +36,7 @@ inline constexpr u32 o_DIRECTORY = 0x0200000;
 inline constexpr Fd at_FDCWD = -100;
 inline constexpr u32 at_SYMLINK_NOFOLLOW = 0x0100;
 inline constexpr u32 at_EACCESS = 0x0200;
+inline constexpr u32 at_SYMLINK_FOLLOW = 0x0400;
 inline constexpr u32 at_EMPTY_PATH = 0x1000;
 
 inline constexpr u32 r_OK = 4;
@@ -330,8 +331,11 @@ public:
     [[nodiscard]] fs::Credentials credentials() const
     {
         const auto ids = user_credentials();
-        return {.uid = ids.euid, .gid = ids.egid};
+        return {.uid = ids.euid, .gid = ids.egid, .groups = groups()};
     }
+
+    // The caller's supplementary groups; null outside a process.
+    [[nodiscard]] const user::GroupList* groups() const;
 
     [[nodiscard]] user::Credentials user_credentials() const;
     Status activate(sched::ProcessId pid);

@@ -359,6 +359,13 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
     signals_ = {};
     resources_ = {};
     threads_ = {};
+    for (auto* bank : banks_)
+    {
+        for (usize i = 0; bank && i < thread_bank_slots; ++i)
+        {
+            bank[i] = {};
+        }
+    }
     live_mask_ = record_mask_ = live_count_ = record_count_ = 0;
     children_.clear();
     state_ = TaskState::created;

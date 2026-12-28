@@ -55,6 +55,11 @@ template <abi::linux_user::Profile Target, CapturedArgumentAccess Access>
     {
         return Decoder::decode_socketcall(snapshot, copy);
     }
+    if (access.operation() == LinuxUdpImmediateOperation::sendmsg
+        || access.operation() == LinuxUdpImmediateOperation::recvmsg)
+    {
+        return Decoder::decode_message(snapshot, access.operation() == LinuxUdpImmediateOperation::recvmsg, copy);
+    }
     std::array<u8, 24> copied_stack{};
     if constexpr (Target == lu::Profile::mips)
     {

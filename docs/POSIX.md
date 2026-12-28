@@ -145,6 +145,18 @@ The positioned-I/O and synchronization entry points distinguish bad descriptors
 synchronization targets (`EINVAL`). These cases are checked by the userland
 acceptance program and the host process-resource model tests.
 
+## Copies between files
+
+`sendfile`, `sendfile64` and `copy_file_range` copy between two regular files of
+any mounted filesystems. A copy is a request like `read` and `write`: it owns both
+positions and the target's writer while it waits for a commit or yields. The
+position of a descriptor, or the caller's offset in its place, moves by the bytes
+that were written. A pipe, socket or device at either end returns `EINVAL`, and
+`copy_file_range` refuses overlapping ranges of one file.
+
+Creating a regular file by a name with a trailing slash returns `EISDIR`; `bind`,
+`mknod` and `symlink` return `ENOENT`.
+
 ## Namespace operations
 
 `rename`/`renameat` and `link`/`linkat` operate on RAM and writable ext4 mounts.
@@ -173,7 +185,9 @@ The common [resolver](PATH_RESOLUTION.md) supports 255-byte paths and up to
 are implemented, while ext4 link representation remains outstanding.
 
 Rename requires write/search access to both parents and honors sticky-directory
-ownership. Both naming calls check search permission on every traversed directory,
-starting at root for absolute paths or the held cwd/dirfd for relative paths. `linkat` currently accepts only flags zero; symlink-follow and empty-path
-extensions are rejected with `EINVAL`. The native acceptance covers these calls
+ownership. Access checks count the process's supplementary groups: `setgroups`
+(root with a single thread) stores up to 32, fork and exec keep them. chmod by a
+member of only a supplementary group still loses the setgid bit. Both naming calls check search permission on every traversed directory,
+starting at root for absolute paths or the held cwd/dirfd for relative paths. `linkat` accepts
+`AT_SYMLINK_FOLLOW`; the empty-path extension is rejected with `EINVAL`. The native acceptance covers these calls
 on all profiles, with hosted tests for permissions and failure semantics.

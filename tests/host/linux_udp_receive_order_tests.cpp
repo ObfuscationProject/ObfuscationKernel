@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <type_traits>
 using namespace ok;
 using namespace ok::net;
@@ -33,7 +34,7 @@ struct Memory
     };
 
     std::array<std::byte, 4096> bytes{};
-    std::array<Event, 8> events{};
+    std::array<Event, 16> events{};
     usize calls{}, fail{}, revoke{};
     bool active{true};
     void* context{};
@@ -437,18 +438,184 @@ void profile()
     ipv6_sources<Target>();
 }
 
+// recvmsg and sendmsg as a target program lays them out in memory.
+template <Profile Target>
+void messages()
+{
+    using Message = UnixMessageCodec<Target>;
+    using Decoder = UdpCallDecoder<Target>;
+    constexpr u64 header_at = 2048, vector_at = 2176, first_at = 2304, second_at = 2400;
+    constexpr usize word = Message::word_bytes;
+    const auto put = [](Memory& memory, u64 at, u64 value, usize size = Message::word_bytes)
+    { Message::store({reinterpret_cast<u8*>(memory.bytes.data()) + at, size}, value); };
+    const auto get = [](Memory& memory, u64 at, usize size)
+    { return Message::load({reinterpret_cast<const u8*>(memory.bytes.data()) + at, size}); };
+    const auto layout = [&](Memory& memory, u64 name, u32 capacity)
+    {
+        put(memory, header_at, name);
+        put(memory, header_at + Message::name_length_offset, capacity, 4);
+        put(memory, header_at + Message::vectors_offset, vector_at);
+        put(memory, header_at + Message::vector_count_offset, 3);
+        put(memory, header_at + Message::control_offset, 0);
+        put(memory, header_at + Message::control_length_offset, 0);
+        put(memory, vector_at, first_at);
+        put(memory, vector_at + word, 3);
+        put(memory, vector_at + 2 * word, 0);
+        put(memory, vector_at + 3 * word, 0);
+        put(memory, vector_at + 4 * word, second_at);
+        put(memory, vector_at + 5 * word, 5);
+    };
+    const auto decode = [&](Memory& memory, bool receive, u32 flags)
+    {
+        RegisterFile frame{};
+        frame.integer[Codec<Target>::profile.number_register] =
+            receive ? Message::numbers.recvmsg : Message::numbers.sendmsg;
+        const std::array<u64, 3> arguments{7, header_at, flags};
+        for (usize index = 0; index < arguments.size(); ++index)
+        {
+            frame.integer[static_cast<usize>(Codec<Target>::profile.argument_registers[index])] = arguments[index];
+        }
+        auto copy = [&](u64 address, std::span<u8> bytes)
+        { return memory.read(address, std::as_writable_bytes(bytes)); };
+        const auto request = Decoder::decode_message(frame, receive, copy);
+        memory.calls = 0;
+        return request;
+    };
+    Fixture f;
+    const auto receive = [&](Memory& memory, const UdpRequest& request)
+    {
+        return f.scratch.receive<Target>(
+            f.service,
+            f.endpoint,
+            memory,
+            {.count = request.count,
+             .source = request.address,
+             .source_length = request.source_length,
+             .flags = request.flags,
+             .message = request.message,
+             .vectors = request.vectors,
+             .vector_count = request.vector_count}
+        );
+    };
+    for (usize size : {usize{0}, usize{2}, usize{8}, usize{11}})
+    {
+        f.enqueue(size);
+        Memory memory;
+        layout(memory, source_at, 128);
+        const auto request = decode(memory, true, Message::cmsg_cloexec | ReceiveScratch::dontwait);
+        CHECK(request && request.value().call == UdpCall::recvfrom && request.value().fd == 7);
+        CHECK(request.value().count == 8 && request.value().flags == ReceiveScratch::dontwait);
+        const auto value = receive(memory, request.value());
+        CHECK(value && value.value() == (size < 8 ? size : 8) && !f.queued());
+        for (usize at = 0; at < value.value(); ++at)
+        {
+            CHECK(memory.bytes[at < 3 ? first_at + at : second_at + at - 3] == f.data[at]);
+        }
+        CHECK(memory.bytes[first_at + 3] == std::byte{0xa5} && memory.bytes[second_at + 5] == std::byte{0xa5});
+        CHECK(get(memory, header_at + Message::name_length_offset, 4) == 16);
+        CHECK(get(memory, header_at + Message::flags_offset, 4) == (size > 8 ? ReceiveScratch::trunc : 0));
+        CHECK(!get(memory, header_at + Message::control_length_offset, word));
+        std::array<u8, 16> expected{};
+        CHECK(Ipv4SocketAddressCodec<Target>::encode(expected, {2, 41000, udp_link.peer_ip}));
+        CHECK(memory.bytes[source_at + 3] == std::byte{expected[3]});
+    }
+    // Without a name buffer its length is left alone.
+    {
+        f.enqueue(4);
+        Memory memory;
+        layout(memory, 0, 77);
+        const auto request = decode(memory, true, 0);
+        CHECK(request && receive(memory, request.value()));
+        CHECK(get(memory, header_at + Message::name_length_offset, 4) == 77);
+    }
+    // Vectors another thread shortened during the call.
+    {
+        f.enqueue(8);
+        Memory memory;
+        layout(memory, 0, 0);
+        const auto request = decode(memory, true, 0);
+        CHECK(request);
+        put(memory, vector_at + 5 * word, 1);
+        CHECK(receive(memory, request.value()).status().code() == StatusCode::fault);
+    }
+    Memory memory;
+    layout(memory, source_at, 16);
+    const auto sent = decode(memory, false, 0);
+    CHECK(sent && sent.value().call == UdpCall::sendto && sent.value().count == 8);
+    CHECK(sent.value().address == source_at && sent.value().address_length == 16 && sent.value().message == header_at);
+
+    // No name has no length, a name without one is none, and a named length has a sign.
+    struct Name
+    {
+        u64 address;
+        u32 length;
+        bool accepted;
+    };
+
+    for (const auto name :
+         {Name{0, ~u32{0}, true}, Name{0, 16, true}, Name{source_at, 0, true}, Name{source_at, ~u32{0}, false}})
+    {
+        Memory other;
+        layout(other, name.address, name.length);
+        const auto plain = decode(other, false, 0);
+        CHECK(plain.ok() == name.accepted);
+        CHECK(!plain || (!plain.value().address && !plain.value().address_length));
+        CHECK(decode(other, true, 0).ok() == name.accepted);
+    }
+    std::array<std::byte, 8> gathered{};
+    for (usize at = 0; at < 8; ++at)
+    {
+        memory.bytes[at < 3 ? first_at + at : second_at + at - 3] = f.data[at];
+    }
+    const auto gather = [&](std::span<std::byte> bytes)
+    {
+        return each_vector<Target>(
+            memory,
+            sent.value().vectors,
+            sent.value().vector_count,
+            bytes,
+            [&](u64 address, std::span<std::byte> piece) { return memory.read(address, piece); }
+        );
+    };
+    CHECK(gather(gathered));
+    CHECK(std::memcmp(gathered.data(), f.data.data(), 8) == 0);
+    put(memory, header_at + Message::name_length_offset, 4000, 4);
+    CHECK(decode(memory, false, 0).value().address_length == 128);
+    put(memory, header_at + Message::name_length_offset, 0x80000000U, 4);
+    CHECK(decode(memory, false, 0).status().code() == StatusCode::invalid_argument);
+    layout(memory, 0, 0);
+    put(memory, header_at + Message::control_length_offset, 16);
+    CHECK(decode(memory, false, 0).status().code() == StatusCode::unsupported);
+    CHECK(decode(memory, true, 0));
+    put(memory, header_at + Message::vector_count_offset, 1025);
+    CHECK(decode(memory, true, 0).status().code() == StatusCode::message_size);
+    layout(memory, 0, 0);
+    put(memory, vector_at + word, Codec<Target>::word_mask >> 1);
+    CHECK(!decode(memory, true, 0));
+}
+
 int main()
 {
     profile<Profile::i386>();
+    messages<Profile::i386>();
     profile<Profile::x86_64>();
+    messages<Profile::x86_64>();
     profile<Profile::aarch64>();
+    messages<Profile::aarch64>();
     profile<Profile::arm32>();
+    messages<Profile::arm32>();
     profile<Profile::rv64>();
+    messages<Profile::rv64>();
     profile<Profile::rv32>();
+    messages<Profile::rv32>();
     profile<Profile::loongarch64>();
+    messages<Profile::loongarch64>();
     profile<Profile::mips>();
+    messages<Profile::mips>();
     profile<Profile::mips64>();
+    messages<Profile::mips64>();
     profile<Profile::ppc>();
+    messages<Profile::ppc>();
     std::printf(
         "LINUX_UDP_RECEIVE_ORDER_MODEL_PASS checks=%zu profiles=10 hosted=1 usercopy=synthetic syscall=0 guest=0 "
         "actual_nic=0\n",

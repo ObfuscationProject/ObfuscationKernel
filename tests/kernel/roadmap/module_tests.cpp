@@ -352,7 +352,7 @@ std::array<std::byte, 1024> make_fake_linux_ko()
 
 Status test_module_abi_contract()
 {
-    static_assert(kernel_module_abi_version == 103, "the retired ABI controls require the coherent ABI103 header");
+    static_assert(kernel_module_abi_version == 104, "the retired ABI controls require the coherent ABI104 header");
     // This exercises compiled ModuleManifest admission by the real manager.
     // It does not load a binary module or parse an external metadata record.
     {
@@ -384,7 +384,7 @@ Status test_module_abi_contract()
             || admission_manager.started_count() != 0 || admission_manager.find("current-abi74") != &current_abi
             || admission_manager.find("previous-abi64") != nullptr || previous_abi.state() != ModuleState::failed)
         {
-            return Status::fault("compiled current ABI103 module admission control failed");
+            return Status::fault("compiled current ABI104 module admission control failed");
         }
     }
     for (const u32 version :

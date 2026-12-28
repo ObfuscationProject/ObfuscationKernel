@@ -511,6 +511,17 @@ public:
         return credentials_;
     }
 
+    // Read by the process's own calls; replaced while it has one thread.
+    [[nodiscard]] const user::GroupList& groups() const
+    {
+        return groups_;
+    }
+
+    void set_groups(const user::GroupList& groups)
+    {
+        groups_ = groups;
+    }
+
     // Word stores: the process's own threads read single ids without the
     // kernel lock (credential_word, WP7b) while a sibling's setuid, under the
     // lock, replaces them.
@@ -636,23 +647,23 @@ public:
     // Threads that have not exited, in slot order.
     [[nodiscard]] LiveThreads live_threads()
     {
-        return {threads_.data(), live_mask_, live_count_};
+        return {threads_.data(), banks_.data(), live_mask_, live_count_};
     }
 
     [[nodiscard]] ConstLiveThreads live_threads() const
     {
-        return {threads_.data(), live_mask_, live_count_};
+        return {threads_.data(), banks_.data(), live_mask_, live_count_};
     }
 
     // Live threads and exited records, in slot order: what still holds a slot.
     [[nodiscard]] ThreadRecords thread_records()
     {
-        return {threads_.data(), record_mask_, record_count_};
+        return {threads_.data(), banks_.data(), record_mask_, record_count_};
     }
 
     [[nodiscard]] ConstThreadRecords thread_records() const
     {
-        return {threads_.data(), record_mask_, record_count_};
+        return {threads_.data(), banks_.data(), record_mask_, record_count_};
     }
 
     [[nodiscard]] usize live_count() const
@@ -682,26 +693,54 @@ public:
     [[nodiscard]] ThreadControlBlock* main_thread();
     [[nodiscard]] const ThreadControlBlock* main_thread() const;
 
-    // A slot by position, whatever its state (tests and slot walks).
+    // The slots that have storage now: a multiple of thread_bank_slots.
+    [[nodiscard]] usize thread_slots() const
+    {
+        usize count = thread_bank_slots;
+        for (const auto* bank : banks_)
+        {
+            count += bank ? thread_bank_slots : 0;
+        }
+        return count;
+    }
+
+    // A slot below thread_slots() by position, whatever its state.
     [[nodiscard]] ThreadControlBlock& thread_slot(usize slot)
     {
-        return threads_[slot];
+        return slot < thread_bank_slots ? threads_[slot]
+                                        : banks_[slot / thread_bank_slots - 1][slot % thread_bank_slots];
+    }
+
+    // The slot a queue entry names, null without storage: the entry of an
+    // exited process may outlive it, and a new process there has one bank.
+    [[nodiscard]] ThreadControlBlock* stored_slot(usize slot)
+    {
+        return slot < thread_slots() ? &thread_slot(slot) : nullptr;
     }
 
     [[nodiscard]] const ThreadControlBlock& thread_slot(usize slot) const
     {
-        return threads_[slot];
+        return const_cast<ProcessControlBlock*>(this)->thread_slot(slot);
     }
 
     // The position of a TCB of this process; max_threads_per_process otherwise.
     [[nodiscard]] usize slot_of(const ThreadControlBlock& thread) const
     {
-        const auto bytes = reinterpret_cast<uptr>(&thread) - reinterpret_cast<uptr>(threads_.data());
-        if (bytes >= sizeof(threads_) || bytes % sizeof(thread))
+        const auto* bank = threads_.data();
+        for (usize first = 0; bank; bank = banks_[first / thread_bank_slots - 1])
         {
-            return max_threads_per_process;
+            const auto bytes = reinterpret_cast<uptr>(&thread) - reinterpret_cast<uptr>(bank);
+            if (bytes < sizeof(threads_) && bytes % sizeof(thread) == 0)
+            {
+                return first + bytes / sizeof(thread);
+            }
+            first += thread_bank_slots;
+            if (first == max_threads_per_process)
+            {
+                break;
+            }
         }
-        return bytes / sizeof(thread);
+        return max_threads_per_process;
     }
 
     // The process slot the scheduler placed this PCB in; 0xffff outside one.
@@ -710,7 +749,7 @@ public:
         return process_slot_;
     }
 
-    // A thread's ThreadHandle index (process slot * 8 + thread slot).
+    // A thread's ThreadHandle index (process slot * 32 + thread slot).
     [[nodiscard]] u32 thread_index(const ThreadControlBlock& thread) const
     {
         const auto slot = slot_of(thread);
@@ -719,15 +758,15 @@ public:
                    : sched::thread_index(process_slot_, slot);
     }
 
-    // The first free slot, or null when all eight hold a record.
+    // The first free slot, or null when all that have storage hold a record.
     [[nodiscard]] ThreadControlBlock* free_thread_slot()
     {
-        const SlotIndices free{(~record_mask_) & ((u32{1} << max_threads_per_process) - 1)};
-        return free == free.end() ? nullptr : &threads_[*free];
+        const SlotIndices free{u64{~record_mask_} & ((u64{1} << thread_slots()) - 1)};
+        return free == free.end() ? nullptr : &thread_slot(*free);
     }
 
 private:
-    static_assert(max_threads_per_process < 32);
+    static_assert(max_threads_per_process <= 32);
     u32 live_mask_{}, record_mask_{};
     usize live_count_{}, record_count_{};
 
@@ -796,6 +835,7 @@ private:
     u64 address_space_id_{0};
     ProcessCharges* charges_{};
     user::Credentials credentials_{user::kernel_credentials()};
+    user::GroupList groups_{};
     u8 priority_{scheduler_default_priority};
     u16 cpu_affinity_mask_{cpu_affinity_any};
     u64 dispatch_count_{0};
@@ -819,7 +859,8 @@ private:
 
     u16 process_slot_{invalid_process_slot};
     JobId process_job_{};
-    std::array<ThreadControlBlock, max_threads_per_process> threads_{};
+    std::array<ThreadControlBlock, thread_bank_slots> threads_{};
+    std::array<ThreadControlBlock*, max_threads_per_process / thread_bank_slots - 1> banks_{};
 };
 
 using ProcessSlot = BasicProcessSlot<ProcessControlBlock, true>;
@@ -1078,6 +1119,8 @@ public:
     }
 
     Status bind_process_frames(memory::FrameAllocator& frames, usize limit, usize reserve = 32);
+    // Gives back the pages of the pipes nobody uses.
+    void release_idle_pipe_pages();
 
     ProcessRows& process_fields()
     {
@@ -1168,6 +1211,10 @@ public:
             }
         }
         ThreadControlBlock* slot = retired ? retired : process->free_thread_slot();
+        if (!slot)
+        {
+            slot = grow_threads(*process);
+        }
         if (!slot)
         {
             return Status::would_block("thread table capacity exceeded");
@@ -1698,7 +1745,8 @@ public:
         u16 description,
         std::optional<u32> send = {},
         std::optional<u32> receive = {},
-        std::optional<bool> pass = {}
+        std::optional<bool> pass = {},
+        std::optional<bool> reuse = {}
     );
     Status shutdown_unix(u16 description, u32 how);
     Status connect_unix_socket(
@@ -2593,6 +2641,11 @@ private:
     void release_process_slot(ProcessSlot& slot);
     // Clears an exited sibling's slot (exec): it holds no resource any more.
     void free_thread_slot(ProcessControlBlock& process, ThreadControlBlock& thread);
+    // Another bank of TCBs; its first slot, or null at the limit or without memory.
+    ThreadControlBlock* grow_threads(ProcessControlBlock& process);
+    // Whole pages for a process: its block, more threads or wait links. Zero without memory.
+    uptr allocate_run(usize pages);
+    void release_run(uptr base, usize pages);
     void vacate_cpu_slot(usize cpu);
     void occupy_cpu(smp::CpuId cpu, ProcessControlBlock& process, ThreadControlBlock& thread);
 
@@ -2814,6 +2867,9 @@ private:
     Status prepare_pipe_pages(PipeBuffer& buffer, usize count);
     void trim_pipe_pages(PipeBuffer& buffer);
     std::array<PipeBuffer, max_process_pipes> pipes_{};
+    // A slot's first page, allocated when it is first claimed and then kept:
+    // claims take the lowest free slot, so this is the peak use.
+    std::array<std::byte*, max_process_pipes> pipe_rings_{};
     mutable std::array<PipeLock, max_process_pipes> pipe_locks_{};
     DescriptionStore descriptions_{};
     mutable OfdTableLock ofd_table_{};

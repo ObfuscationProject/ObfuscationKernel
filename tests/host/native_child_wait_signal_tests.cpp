@@ -556,13 +556,14 @@ void waitid_zombie(Kernel& kernel)
     retire(kernel, g);
 }
 
-template <lu::Profile P>
+template <lu::Profile P, bool siginfo>
 void adapters(Kernel& kernel, usize number, std::array<int, 6> slots)
 {
     using Codec = lu::Codec<P>;
     using Origin = native::SyscallOriginTable<P>;
     using Restart = native::RestartAdapter<P>;
-    constexpr bool siginfo = P == lu::Profile::rv32;
+    constexpr bool mips = P == lu::Profile::mips || P == lu::Profile::mips64;
+    constexpr usize payload = Codec::profile.word_bytes == 8 ? 16 : 12;
     const auto g = create(kernel);
     auto setup = [&](i32 selector, u32 options, uptr destination = output)
     {
@@ -597,7 +598,7 @@ void adapters(Kernel& kernel, usize number, std::array<int, 6> slots)
         if constexpr (Codec::profile.word_bytes == 8)
         {
             f.registers[slots[0]] |= u64{1} << 32;
-            f.registers[slots[2]] |= u64{1} << 32;
+            f.registers[slots[siginfo ? 3 : 2]] |= u64{1} << 32; // The options are an int.
         }
         if constexpr (P == lu::Profile::arm32)
         {
@@ -620,6 +621,12 @@ void adapters(Kernel& kernel, usize number, std::array<int, 6> slots)
     bool complete = true;
     auto f = setup(g.child, 1);
     mock::memory.fill(std::byte{0x5a});
+    // O32 takes waitid's fifth argument from the user stack: no rusage here.
+    constexpr bool stacked = siginfo && P == lu::Profile::mips;
+    if constexpr (stacked)
+    {
+        std::memset(mock::memory.data() + 7168 + 16, 0, 4);
+    }
     expect(call(f, complete) == 0 && complete);
     expect(!native::child_wait_object(g.pid, g.waiter).pool);
     for (usize i = 0; i < (siginfo ? 128 : 4); ++i)
@@ -654,14 +661,16 @@ void adapters(Kernel& kernel, usize number, std::array<int, 6> slots)
     const auto reads = mock::copies;
     f = setup(-1, 1, output + 512);
     expect(call(f, complete) == (siginfo ? 0 : static_cast<i64>(g.child)) && complete);
-    expect(mock::copies == reads);
+    expect(mock::copies == reads + stacked);
     expect(!kernel.scheduler().find(g.child));
-    expect(get32(output + (siginfo ? 20 : 0), Codec::profile.big_endian) == (siginfo ? 63U : 63U << 8));
+    expect(get32(output + (siginfo ? payload + 8 : 0), Codec::profile.big_endian) == (siginfo ? 63U : 63U << 8));
     if constexpr (siginfo)
     {
-        expect(get32(output) == 17);
-        expect(get32(output + 12) == g.child);
-        expect(get32(output + 16) == 9876);
+        constexpr bool big = Codec::profile.big_endian;
+        expect(get32(output, big) == (mips ? 18 : 17));
+        expect(get32(output + (mips ? 4 : 8), big) == 1 && get32(output + (mips ? 8 : 4), big) == 0);
+        expect(get32(output + payload, big) == g.child);
+        expect(get32(output + payload + 4, big) == 9876);
     }
     CHECK(user::linux_bootstrap::complete<P>(f, -4));
     auto returned = lu::NativeBridge<P>::decode_return(f);
@@ -756,6 +765,7 @@ void adapters(Kernel& kernel, usize number, std::array<int, 6> slots)
         {
             binding.operation.idtype = any ? 0 : 1;
             binding.operation.raw_options = 4;
+            binding.operation.word_bytes = Codec::profile.word_bytes;
         }
         auto bad = binding;
         ++bad.operation.output;
@@ -852,16 +862,25 @@ int main()
     {
         teardown(kernel, mode);
     }
-    adapters<lu::Profile::i386>(kernel, 7, {4, 6, 5, 1, 0, 2});
-    adapters<lu::Profile::x86_64>(kernel, 14, {9, 10, 11, 5, 7, 6});
-    adapters<lu::Profile::aarch64>(kernel, 8, {0, 1, 2, 3, 4, 5});
-    adapters<lu::Profile::arm32>(kernel, 7, {0, 1, 2, 3, 4, 5});
-    adapters<lu::Profile::rv64>(kernel, 17, {10, 11, 12, 13, 14, 15});
-    adapters<lu::Profile::rv32>(kernel, 17, {10, 11, 12, 13, 14, 15});
-    adapters<lu::Profile::loongarch64>(kernel, 11, {4, 5, 6, 7, 8, 9});
-    adapters<lu::Profile::mips>(kernel, 2, {4, 5, 6, 7, -1, -1});
-    adapters<lu::Profile::mips64>(kernel, 2, {4, 5, 6, 7, 8, 9});
-    adapters<lu::Profile::ppc>(kernel, 0, {3, 4, 5, 6, 7, 8});
+    adapters<lu::Profile::i386, false>(kernel, 7, {4, 6, 5, 1, 0, 2});
+    adapters<lu::Profile::i386, true>(kernel, 7, {4, 6, 5, 1, 0, 2});
+    adapters<lu::Profile::x86_64, false>(kernel, 14, {9, 10, 11, 5, 7, 6});
+    adapters<lu::Profile::x86_64, true>(kernel, 14, {9, 10, 11, 5, 7, 6});
+    adapters<lu::Profile::aarch64, false>(kernel, 8, {0, 1, 2, 3, 4, 5});
+    adapters<lu::Profile::aarch64, true>(kernel, 8, {0, 1, 2, 3, 4, 5});
+    adapters<lu::Profile::arm32, false>(kernel, 7, {0, 1, 2, 3, 4, 5});
+    adapters<lu::Profile::arm32, true>(kernel, 7, {0, 1, 2, 3, 4, 5});
+    adapters<lu::Profile::rv64, false>(kernel, 17, {10, 11, 12, 13, 14, 15});
+    adapters<lu::Profile::rv64, true>(kernel, 17, {10, 11, 12, 13, 14, 15});
+    adapters<lu::Profile::rv32, true>(kernel, 17, {10, 11, 12, 13, 14, 15});
+    adapters<lu::Profile::loongarch64, false>(kernel, 11, {4, 5, 6, 7, 8, 9});
+    adapters<lu::Profile::loongarch64, true>(kernel, 11, {4, 5, 6, 7, 8, 9});
+    adapters<lu::Profile::mips, false>(kernel, 2, {4, 5, 6, 7, -1, -1});
+    adapters<lu::Profile::mips, true>(kernel, 2, {4, 5, 6, 7, -1, -1});
+    adapters<lu::Profile::mips64, false>(kernel, 2, {4, 5, 6, 7, 8, 9});
+    adapters<lu::Profile::mips64, true>(kernel, 2, {4, 5, 6, 7, 8, 9});
+    adapters<lu::Profile::ppc, false>(kernel, 0, {3, 4, 5, 6, 7, 8});
+    adapters<lu::Profile::ppc, true>(kernel, 0, {3, 4, 5, 6, 7, 8});
     expect(native::entry_stacks.accounting().leased_slots == 0);
     expect(native::child_wait_objects.accounting().allocations == native::child_wait_objects.accounting().destructions);
     std::printf("CHILD_WAIT_SIGNAL_PASS hosted=1 native=0 checks=%zu\n", checks);

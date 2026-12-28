@@ -723,9 +723,7 @@ struct Executable
         {
             return Status::denied("file is not executable");
         }
-        if (auto status =
-                fs::require_access(metadata, {kernel.posix().euid(), kernel.posix().egid()}, fs::access_execute);
-            !status)
+        if (auto status = fs::require_access(metadata, kernel.posix().credentials(), fs::access_execute); !status)
         {
             return status;
         }
@@ -2082,14 +2080,13 @@ i64 exec_image(
     {
         return error(status);
     }
-    // Every slot in place; a free one names no owner.
-    const std::span<const sched::ThreadControlBlock> old_threads{
-        &process->thread_slot(0),
-        sched::max_threads_per_process
-    };
-    if (auto status = validate_quiesced_leases(old_threads); !status)
+    // Every slot in place, bank by bank; a free one names no owner.
+    for (usize first = 0; first < process->thread_slots(); first += sched::thread_bank_slots)
     {
-        return error(status);
+        if (auto status = validate_quiesced_leases({&process->thread_slot(first), sched::thread_bank_slots}); !status)
+        {
+            return error(status);
+        }
     }
     // These predict retirement and install steps whose failure is an invariant
     // breach that stops the runtime; finding it first stops it the same way.

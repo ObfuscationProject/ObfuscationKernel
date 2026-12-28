@@ -12,7 +12,8 @@ struct ModePolicyDecision
     u32 permissions{};
 };
 
-// The current flat credential domain has no supplementary groups or fsuid.
+// Supplementary groups grant access (has_access) but do not count here: a
+// member by one of them loses the setgid bit it asks for. There is no fsuid.
 // Provider/type admission and the checked metadata commit surround this policy.
 [[nodiscard]] constexpr ModePolicyDecision mode_change_policy(
     u32 inode_owner,

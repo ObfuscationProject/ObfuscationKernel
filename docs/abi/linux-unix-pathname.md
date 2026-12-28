@@ -38,10 +38,10 @@ compile kernel source.
 
 ## Connections and ownership
 
-There are 128 endpoint owners. A listener queues as many children as `listen`
+There are 512 endpoint owners. A listener queues as many children as `listen`
 asked for, at least one and at most 16 (`sched::max_unix_backlog`). The
-128 transport buffers, shared with pipes and socket pairs, limit connected pairs
-to 64. The last 32 of each, and the last 64 of the 4096 open file descriptions,
+512 transport buffers, shared with pipes and socket pairs, limit connected pairs
+to 256. A buffer's page is allocated with the first use of its slot and kept. The last 32 of each, and the last 64 of the 4096 open file descriptions,
 are claimed only by a caller whose effective uid is below 1000: root and the
 system services. An ordinary user's programs therefore get `ENFILE` while the
 greeter can still connect to sessiond. The reserve is shared by all programs of
@@ -77,7 +77,10 @@ and GID. SO_PEERCRED returns three target-endian 32-bit fields, or
 zero pending error. SO_DOMAIN returns AF_UNIX and SO_PROTOCOL returns zero.
 SO_SNDBUF and SO_RCVBUF store doubled, clamped buffer
 requests per open description. The transport still has a 4096-byte ring per
-direction. SO_PASSCRED causes recvmsg to put SCM_CREDENTIALS before SCM_RIGHTS.
+direction. A blocking sendmsg or recvmsg waits like
+send and recv, and recvmsg reports the peer's name. A name given to sendmsg on
+a stream returns EISCONN. SO_REUSEADDR is stored and read back
+and has no other effect: a name in use still returns EADDRINUSE. SO_PASSCRED causes recvmsg to put SCM_CREDENTIALS before SCM_RIGHTS.
 The kernel tracks up to 16 consecutive runs of sender PID and real UID/GID
 per ring. A full table applies backpressure. A receive reporting credentials
 stops at a change of sender. Short control buffers set MSG_CTRUNC.

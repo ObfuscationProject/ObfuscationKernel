@@ -338,6 +338,7 @@ struct Owner
 {
     ProcessId pid{};
     std::array<ThreadId, sched::max_threads_per_process> tids{};
+    usize threads{};
     i32 read_fd{}, write_fd{};
     u16 read_description{}, write_description{};
 };
@@ -354,6 +355,7 @@ Owner create_owner(Kernel& kernel, usize threads)
     auto* process = kernel.scheduler().find(owner.pid);
     CHECK(native::prepare_native_thread(process->leader()));
     owner.tids[0] = process->leader().tid;
+    owner.threads = threads;
     for (usize i = 1; i < threads; ++i)
     {
         auto peer = kernel.scheduler().create_thread_prepared(
@@ -409,18 +411,19 @@ ObjectHandle wait(Kernel& kernel, const Owner& owner, usize thread_index)
 
 void pressure_and_cleanup(Kernel& kernel)
 {
-    static_assert(native::child_wait_capacity == sched::max_thread_slots);
-    static_assert(native::pipe_read_capacity == sched::max_thread_slots);
-    static_assert(native::pipe_write_capacity == sched::max_thread_slots);
-    static_assert(native::pty_wait_capacity == sched::max_thread_slots);
-    static_assert(native::native_udp_receive_capacity == sched::max_thread_slots);
-    static_assert(native::LinuxUdpReceiveStore::limit == sched::max_thread_slots);
-    static_assert(native::FutexObjects::capacity >= sched::max_thread_slots);
-    static_assert(sizeof(native::PollObjects) < 2 * sizeof(void*) * sched::max_thread_slots);
+    static_assert(native::child_wait_capacity == sched::max_user_threads);
+    static_assert(native::pipe_read_capacity == sched::max_user_threads);
+    static_assert(native::pipe_write_capacity == sched::max_user_threads);
+    static_assert(native::pty_wait_capacity == sched::max_user_threads);
+    static_assert(native::native_udp_receive_capacity == sched::max_user_threads);
+    static_assert(native::LinuxUdpReceiveStore::limit == sched::max_user_threads);
+    static_assert(native::FutexObjects::capacity >= sched::max_user_threads);
+    static_assert(sizeof(native::PollObjects) < 2 * sizeof(void*) * sched::max_user_threads);
     constexpr usize owner_count = 8;
-    constexpr usize live = owner_count * sched::max_threads_per_process;
-    static_assert(live < sched::max_thread_slots);
-    static_assert(native::PollObjects::capacity >= sched::max_thread_slots);
+    constexpr usize threads_per_owner = 8;
+    constexpr usize live = owner_count * threads_per_owner;
+    static_assert(live < sched::max_user_threads);
+    static_assert(native::PollObjects::capacity >= sched::max_user_threads);
     std::array<uptr, native::hosted_page_count> users{};
     const auto quota = native::page_pool.user_capacity_count();
     for (usize i = 0; i < quota; ++i)
@@ -470,7 +473,7 @@ void pressure_and_cleanup(Kernel& kernel)
     CHECK(baseline.live_objects == 0 && baseline.backing_pages == 0);
     std::array<Owner, owner_count + 1> owners{};
     std::array<ObjectHandle, live> handles{};
-    std::array<ObjectHandle, sched::max_thread_slots - live> held{};
+    std::array<ObjectHandle, sched::max_user_threads - live> held{};
     for (auto& object : held)
     {
         auto reservation = native::poll_objects.create();
@@ -480,8 +483,8 @@ void pressure_and_cleanup(Kernel& kernel)
     usize count = 0;
     for (usize i = 0; i < owner_count; ++i)
     {
-        owners[i] = create_owner(kernel, sched::max_threads_per_process);
-        for (usize thread = 0; thread < sched::max_threads_per_process; ++thread)
+        owners[i] = create_owner(kernel, threads_per_owner);
+        for (usize thread = 0; thread < threads_per_owner; ++thread)
         {
             handles[count++] = wait(kernel, owners[i], thread);
         }
@@ -550,7 +553,7 @@ void pressure_and_cleanup(Kernel& kernel)
     const auto ready_outputs = mock::outputs;
     CHECK(kernel.scheduler().close_descriptor(kernel.scheduler().find(owners[1].pid)->resources(), owners[1].write_fd));
     CHECK(mock::outputs == ready_outputs);
-    for (auto tid : owners[1].tids)
+    for (auto tid : std::span(owners[1].tids).first(owners[1].threads))
     {
         CHECK(
             kernel.scheduler().find_thread(owners[1].pid, tid)->wait_registration.completion()
@@ -567,7 +570,7 @@ void pressure_and_cleanup(Kernel& kernel)
     CHECK(mock::outputs == ready_outputs + 8);
     CHECK(native::poll_objects.accounting().live_objects == held.size() + 49);
     CHECK(kernel.scheduler().open_description(owners[1].read_description)->references == 1);
-    for (auto tid : owners[1].tids)
+    for (auto tid : std::span(owners[1].tids).first(owners[1].threads))
     {
         CHECK(!native::poll_object(owners[1].pid, tid).pool);
     }
@@ -600,7 +603,7 @@ void pressure_and_cleanup(Kernel& kernel)
         CHECK(native::step(kernel));
         CHECK(mock::outputs == exec_outputs);
     }
-    for (auto tid : owners[3].tids)
+    for (auto tid : std::span(owners[3].tids).first(owners[3].threads))
     {
         CHECK(!native::poll_object(owners[3].pid, tid).pool);
     }
@@ -623,8 +626,8 @@ void pressure_and_cleanup(Kernel& kernel)
     CHECK(
         native::poll_objects.accounting().backing_pages == 0 && native::poll_objects.accounting().quarantined_pages == 0
     );
-    CHECK(native::poll_objects.accounting().allocations - baseline.allocations == sched::max_thread_slots + 1);
-    CHECK(native::poll_objects.accounting().destructions - baseline.destructions == sched::max_thread_slots + 1);
+    CHECK(native::poll_objects.accounting().allocations - baseline.allocations == sched::max_user_threads + 1);
+    CHECK(native::poll_objects.accounting().destructions - baseline.destructions == sched::max_user_threads + 1);
     CHECK(native::page_pool.object_count() == 0 && native::page_pool.user_count() == quota);
     CHECK(native::page_pool.free_count() == native::kernel_reserve_pages && !native::page_pool.allocate());
     CHECK(!native::poll_objects.resolve(resumed));

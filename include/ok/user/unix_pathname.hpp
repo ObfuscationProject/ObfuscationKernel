@@ -99,13 +99,7 @@ i64 unix_pathname(
             return -22;
         }
         std::array<u8, C::address_capacity + 1> bytes{};
-        C::store(std::span<u8>{bytes}.first(2), 1);
-        const auto path = name.value().view();
-        for (usize i = 0; i < path.size(); ++i)
-        {
-            bytes[2 + i] = static_cast<u8>(path[i]);
-        }
-        const usize size = 2 + path.size() + (!path.empty() && path.front() != 0);
+        const usize size = C::encode_address(bytes, name.value().view());
         const usize count = capacity < size ? capacity : size;
         if (!writable(length, 4) || (count && (!C::range(address, count) || !writable(address, count))))
         {
@@ -366,6 +360,7 @@ i64 unix_pathname(
         }
         const bool credentials = option == C::peercred;
         const bool send = option == C::sndbuf, receive = option == C::rcvbuf, pass = option == C::passcred;
+        const bool reuse = option == C::reuseaddr;
         if (operation == Call::setsockopt)
         {
             if (static_cast<i32>(arguments[4]) < 4)
@@ -381,18 +376,19 @@ i64 unix_pathname(
             {
                 return -9;
             }
-            if (!send && !receive && !pass)
+            if (!send && !receive && !pass && !reuse)
             {
                 return -92;
             }
             const auto value = static_cast<u32>(C::load(input));
             const u32 doubled = value > 212992 ? 425984 : value * 2;
-            const auto result = pass   ? scheduler.unix_options(id, {}, {}, value != 0)
+            const auto result = reuse  ? scheduler.unix_options(id, {}, {}, {}, value != 0)
+                                : pass ? scheduler.unix_options(id, {}, {}, value != 0)
                                 : send ? scheduler.unix_options(id, doubled < 4608 ? 4608 : doubled)
                                        : scheduler.unix_options(id, {}, doubled < 2304 ? 2304 : doubled);
             return result ? 0 : failure(result.status());
         }
-        if (!credentials && !send && !receive && !pass && option != C::so_type && option != C::so_error
+        if (!credentials && !send && !receive && !pass && !reuse && option != C::so_type && option != C::so_error
             && option != C::so_domain && option != C::so_protocol)
         {
             return -92;
@@ -459,6 +455,7 @@ i64 unix_pathname(
                 send                     ? values.send_buffer
                 : receive                ? values.receive_buffer
                 : pass                   ? values.pass_credentials
+                : reuse                  ? values.reuse_address
                 : option == C::so_type   ? C::stream
                 : option == C::so_domain ? OK_AF_UNIX
                                          : 0

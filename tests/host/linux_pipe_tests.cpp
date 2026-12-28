@@ -609,6 +609,22 @@ void socket_pairs(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
     const std::array<std::byte, 2> payload{std::byte{'a'}, std::byte{'b'}};
     CHECK(kernel.posix().write(3, payload).value() == 2);
     CHECK(kernel.posix().read(4, read).value() == 2 && read[0] == std::byte{'a'});
+    // FIONBIO is not a pipe's request alone: asyncio sets its socket pair,
+    // and curses its terminal, with it. Descriptor 0 is the console.
+    for (const i32 fd : {3, 0})
+    {
+        const auto old = kernel.posix().fcntl(fd, posix::f_GETFL, 0).value();
+        for (const u32 value : {0u, 2u})
+        {
+            lu::UnixPathCodec<P>::store({reinterpret_cast<u8*>(mock::memory.data()) + 256, 4}, value);
+            const std::array<uptr, 4>
+                arguments{static_cast<uptr>(fd), lu::PipeCodec<P>::fionbio, hw::user_begin + 256, 0};
+            CHECK(call(lu::Codec<P>::syscall_number(lu::Operation::ioctl).value(), arguments) == 0);
+            const auto want = static_cast<i64>(value ? posix::o_NONBLOCK : 0u);
+            CHECK((kernel.posix().fcntl(fd, posix::f_GETFL, 0).value() & posix::o_NONBLOCK) == want);
+        }
+        CHECK(kernel.posix().fcntl(fd, posix::f_SETFL, static_cast<uptr>(old)));
+    }
     close();
     if constexpr (Sockets::numbers.legacy_socketcall != 0)
     {

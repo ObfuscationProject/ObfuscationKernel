@@ -132,9 +132,9 @@ Status PosixService::link(std::string_view oldpath, std::string_view newpath)
 
 Status PosixService::linkat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, std::string_view newpath, u32 flags)
 {
-    if (flags)
+    if (flags & ~at_SYMLINK_FOLLOW)
     {
-        return Status::invalid_argument("linkat flags are unsupported");
+        return Status::invalid_argument("unsupported linkat flags");
     }
     auto source = path_context(olddirfd, oldpath);
     if (!source)
@@ -146,7 +146,8 @@ Status PosixService::linkat(Fd olddirfd, std::string_view oldpath, Fd newdirfd, 
     {
         return target.status();
     }
-    return vfs_->link(source.value(), oldpath, target.value(), newpath);
+    const auto policy = flags & at_SYMLINK_FOLLOW ? fs::FinalComponent::follow : fs::FinalComponent::no_follow;
+    return vfs_->link(source.value(), oldpath, target.value(), newpath, policy);
 }
 
 Status PosixService::rename(std::string_view oldpath, std::string_view newpath)
@@ -321,8 +322,7 @@ Status PosixService::faccessat(Fd dirfd, std::string_view path, u32 mode, u32 fl
         return Status::invalid_argument("unsupported access flags");
     }
     const auto ids = user_credentials();
-    const fs::Credentials selected =
-        flags & at_EACCESS ? fs::Credentials{ids.euid, ids.egid} : fs::Credentials{ids.uid, ids.gid};
+    const fs::Credentials selected = flags & at_EACCESS ? credentials() : fs::Credentials{ids.uid, ids.gid, groups()};
     const auto permitted = [&](const fs::Metadata& metadata)
     {
         // Root can bypass DAC, but a regular file still needs an execute bit.
@@ -619,7 +619,7 @@ Status PosixService::utimensat(
             {
                 return Status::permission("explicit timestamps require the owner");
             }
-            if (auto status = fs::require_access(metadata.value(), {euid(), egid()}, fs::access_write); !status)
+            if (auto status = fs::require_access(metadata.value(), credentials(), fs::access_write); !status)
             {
                 return status;
             }

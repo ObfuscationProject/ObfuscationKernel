@@ -70,7 +70,7 @@ void metadata_permissions_and_rebind()
     CHECK(search_only && search_only.value().release());
     CHECK(vfs.chmod("/run", 01777));
     CHECK(vfs.create_socket(owner, "/run/service", 0600).status().code() == StatusCode::already_exists);
-    CHECK(vfs.create_socket(owner, "/run/trailing/", 0600).status().code() == StatusCode::not_directory);
+    CHECK(vfs.create_socket(owner, "/run/trailing/", 0600).status().code() == StatusCode::not_found);
     CHECK(!vfs.resolve({}, "/run/trailing"));
     CHECK(vfs.create_socket(ids(101, 43), "/run/no-write", 0600));
     CHECK(vfs.remove(ids(102, 43), "/run/no-write", false).code() == StatusCode::permission);

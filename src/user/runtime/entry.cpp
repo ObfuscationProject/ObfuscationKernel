@@ -821,7 +821,8 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
             { return uaccess::copy_from_user(space, bytes.data(), address, bytes.size()); },
             [&](u64 address, std::span<const u8> bytes)
             { return uaccess::copy_to_user(space, address, bytes.data(), bytes.size()); },
-            [&](u64 address, usize length) { return uaccess::user_range(space, address, length, true); }
+            [&](u64 address, usize length) { return uaccess::user_range(space, address, length, true); },
+            []() -> Result<sched::UnixName> { return Status::not_found("native messages have no name"); }
         );
     }
     if (number == N::socketpair)
@@ -2915,7 +2916,7 @@ std::optional<smp::KernelFamily> linux_socket_family(
     {
         return F::unix_socket;
     }
-    if (linux_udp_frame(thread.native_frame) || tcp_immediate_frame(kernel, process, thread))
+    if (linux_udp_frame(kernel, process, thread) || tcp_immediate_frame(kernel, process, thread))
     {
         return F::net;
     }
@@ -3540,7 +3541,7 @@ i64 free_call(
         net_service.emplace();
     }
     if (route.family == smp::KernelFamily::net
-        && (tcp_immediate_frame(kernel, process, thread) || (linux && linux_udp_frame(thread.native_frame))))
+        && (tcp_immediate_frame(kernel, process, thread) || (linux && linux_udp_frame(kernel, process, thread))))
     {
         return -9;
     }
@@ -4632,7 +4633,8 @@ user_entry:
                     }
                 }
                 else if (
-                    tcp_immediate_frame(kernel, *process, *running) || (linux && linux_udp_frame(running->native_frame))
+                    tcp_immediate_frame(kernel, *process, *running)
+                    || (linux && linux_udp_frame(kernel, *process, *running))
                 )
                 {
                     // A replacement cannot supply a missing trap capture.

@@ -1454,6 +1454,123 @@ void competing_calls(Kernel& kernel, const std::vector<std::byte>& image, memory
     std::puts("PASS competing writers, descriptor replacement, truncate and joining fsync (hosted)");
 }
 
+// A copy and a write that share the target's description, in both orders. Every
+// write waits for its own commit, so the second call always meets a parked owner.
+void copied_files(Kernel& kernel, const std::vector<std::byte>& image, memory::MemoryManager& memory)
+{
+    auto& s = kernel.scheduler();
+    constexpr usize copied = 2 * page + 100;
+    for (const bool copy_first : {false, true})
+    {
+        for (const bool placed : {false, true})
+        {
+            Disk disk(image);
+            disk.delay = 4;
+            auto volume = std::make_unique<fs::Ext4FileSystem>();
+            CHECK(volume->mount(
+                disk,
+                fs::Ext4MountOptions{.page_memory = &memory, .batch_operations = 1, .submission = &disk}
+            ));
+            auto* root = volume->root();
+            CHECK(root->create("from", fs::NodeType::regular) && root->create("to", fs::NodeType::regular));
+            auto *from = root->lookup("from"), *to = root->lookup("to");
+            for (usize i = 0; i < copied + 8; ++i)
+            {
+                *user(output + i) = static_cast<std::byte>(i / 7 + i);
+            }
+            std::memset(user(input), 'A', page);
+            CHECK(from && to && from->write(0, {user(output), copied + 8}) && from->sync() && to->sync());
+            const auto pid = create(kernel);
+            const auto tid = peer(kernel, pid);
+            auto& p = *s.find(pid);
+            auto& copier = p.leader();
+            auto& writer = *s.find_thread(pid, tid);
+            const auto source = s.allocate_description({.readable = true, .offset = placed ? 3u : 8u, .node = from});
+            const auto target = s.allocate_description({.writable = true, .node = to});
+            CHECK(source && target && s.install_descriptor(p.resources(), 4, source.value()));
+            CHECK(s.install_descriptor(p.resources(), 5, target.value()));
+            const u64 start = 8;
+            std::memcpy(user(info_address), &start, sizeof(start));
+            const auto copy = [&]
+            {
+                activate(kernel, pid, copier.tid);
+                copier.syscall_pending = true;
+                bool complete = true;
+                user::linux_file_io::FileCopy plan{.width = 8, .range = true};
+                if (placed)
+                {
+                    plan.source_address = info_address;
+                    plan.source_offset = 8;
+                    plan.source_placed = true;
+                }
+                {
+                    const auto in = kernel.posix().pin(4), out = kernel.posix().pin(5);
+                    // More than the file holds: the copy ends with it.
+                    const auto result =
+                        io::FileCalls::copy(kernel, p, in, out, plan, 2 * copied, ~u64{0} >> 1, complete);
+                    CHECK(!result && !complete);
+                }
+                CHECK(kernel.posix().activate(0));
+            };
+            const auto write = [&]
+            {
+                activate(kernel, pid, writer.tid);
+                writer.syscall_pending = true;
+                bool complete = true;
+                CHECK(native::dispatch(kernel, pid, {static_cast<uptr>(N::write), {5, input, page}}, complete) == 0);
+                CHECK(!complete && kernel.posix().activate(0));
+            };
+            if (copy_first)
+            {
+                copy();
+                write();
+            }
+            else
+            {
+                write();
+                copy();
+            }
+            const auto& second = io::requests[p.thread_index(copy_first ? writer : copier)];
+            CHECK(disk.active && !second.owns && second.ticket.thread);
+            for (usize turn = 0; (copier.syscall_pending || writer.syscall_pending) && turn < 512; ++turn)
+            {
+                io::poll_storage(s);
+                for (auto* t : {&copier, &writer})
+                {
+                    if (!t->syscall_pending || t->wait_registration.active())
+                    {
+                        continue;
+                    }
+                    activate(kernel, pid, t->tid);
+                    s.settle_wait_links(0);
+                    bool complete = true;
+                    const auto result = io::resume(kernel, p, *t, io::requests[p.thread_index(*t)], complete);
+                    CHECK(kernel.posix().activate(0));
+                    t->syscall_pending = !complete;
+                    CHECK(!complete || result == static_cast<i64>(t == &copier ? copied : page));
+                }
+            }
+            CHECK(!copier.syscall_pending && !writer.syscall_pending && !io::owners && !io::polling);
+            CHECK(s.open_description(target.value())->offset == copied + page && to->metadata().size == copied + page);
+            CHECK(s.open_description(source.value())->offset == (placed ? 3 : copied + 8));
+            const u64 end = placed ? copied + 8 : 8;
+            CHECK(!std::memcmp(user(info_address), &end, sizeof(end)));
+            std::vector<std::byte> all(copied + page), expected(copied + page, std::byte{'A'});
+            std::memcpy(expected.data() + (copy_first ? 0 : page), user(output + 8), copied);
+            for (usize at = 0; at < all.size();)
+            {
+                const auto part = to->read(at, page);
+                CHECK(part && part.value().size && part.value().size <= all.size() - at);
+                std::memcpy(all.data() + at, part.value().data.data(), part.value().size);
+                at += part.value().size;
+            }
+            CHECK(all == expected && !native::file_request_count());
+            release(kernel, pid);
+        }
+    }
+    std::puts("PASS a copy and a write of one description keep each other's bytes (hosted)");
+}
+
 // A commit that starts between two chunks delays a read. It is not the end of the file.
 void joined_read(Kernel& kernel, const std::vector<std::byte>& image)
 {
@@ -2249,6 +2366,7 @@ void checkpoints(Kernel& kernel, const char* path, const char* legacy)
     }
     automatic_writes(kernel, image, memory);
     competing_calls(kernel, image, memory);
+    copied_files(kernel, image, memory);
     joined_read(kernel, image);
     passed_by(kernel, image);
     stopped_truncation(kernel, image, memory);

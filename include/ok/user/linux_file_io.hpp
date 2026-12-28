@@ -10,6 +10,7 @@
 
 #include <array>
 #include <concepts>
+#include <optional>
 
 // Regular-file I/O and clock records of the Linux personality, shared by the
 // kernel-lock syscall path and the free path that runs the same calls
@@ -356,6 +357,256 @@ i64 linux_positioned_io(A& access, bool writing, const lu::Call& call)
         {
             return positioned_rw<
                 posix::PositionedWritePolicy::linux_append>(access, writing, fd, address, size, offset, limit);
+        }
+    );
+}
+
+// A copy between two files. An end with an offset of its own (placed) leaves
+// its description's position alone; the base of the other end is that position.
+struct FileCopy
+{
+    u64 source_offset{}, target_offset{};
+    uptr source_address{}, target_address{}; // Where the caller's offsets go back.
+    u8 width{};
+    bool big_endian{}, range{}, source_placed{}, target_placed{}, started{};
+};
+
+[[nodiscard]] inline bool copies(const sched::OpenFileDescription* entry)
+{
+    if (!entry || !entry->used || !entry->node || entry->module_file || entry->pipe != sched::invalid_description
+        || entry->console || entry->input_console)
+    {
+        return false;
+    }
+    const auto metadata = entry->node->query_metadata();
+    return metadata && metadata.value().type == fs::NodeType::regular;
+}
+
+// The bytes from slice.progress.done to `size`. The source is read at its base
+// plus the bytes written, so a chunk that was read and not written, or not yet,
+// is read again. The caller owns both positions and the target's writer between
+// invocations, and moves the source's position at the end (settle_source).
+template <class Read, class Slice = Unbounded>
+i64 copy_files(
+    posix::PosixService& posix,
+    sched::OpenFileDescription& source,
+    sched::OpenFileDescription& target,
+    FileCopy& copy,
+    usize& size,
+    u64 limit,
+    Read&& read,
+    Slice&& slice = {}
+)
+{
+    auto& total = slice.progress.done;
+    const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
+    if (!copy.started)
+    {
+        // One after the other: the two position locks have one rank.
+        const auto base = [&](sched::OpenFileDescription& entry, bool writing, bool placed, u64& offset)
+        {
+            if (!placed)
+            {
+                const sched::DescriptionPositionGuard position(posix.file_position_lock(&entry, writing));
+                offset = entry.offset;
+            }
+        };
+        base(source, false, copy.source_placed, copy.source_offset);
+        base(target, true, copy.target_placed, copy.target_offset);
+        if (copy.range && source.node == target.node)
+        {
+            const auto metadata = source.node->query_metadata();
+            if (!metadata)
+            {
+                return failure(metadata.status());
+            }
+            const u64 from = copy.source_offset, to = copy.target_offset, end = metadata.value().size;
+            const u64 left = from < end ? end - from : 0;
+            // It ends where the file ended, not in the bytes it appends.
+            size = size < left ? size : static_cast<usize>(left);
+            if ((from < to ? to - from : from - to) < size)
+            {
+                return -22;
+            }
+        }
+        copy.started = true;
+    }
+    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer{};
+    while (total < size)
+    {
+        const usize wanted = size - total < buffer.size() ? size - total : buffer.size();
+        const u64 from = copy.source_offset + total, to = copy.target_offset + total;
+        if (from > limit || wanted > limit - from || to > limit || wanted > limit - to)
+        {
+            return stopped(-75);
+        }
+        const auto got = read(std::span<std::byte>{buffer.data(), wanted}, static_cast<usize>(from));
+        if (!got || !got.value())
+        {
+            return got ? static_cast<i64>(total) : stopped(failure(got.status()));
+        }
+        const std::span<const std::byte> bytes{buffer.data(), got.value()};
+        const sched::DescriptionPositionGuard position(
+            copy.target_placed ? nullptr : posix.file_position_lock(&target, true)
+        );
+        const posix::FileWriteGuard writer(&target);
+        if (!writer.status())
+        {
+            return stopped(failure(writer.status()));
+        }
+        constexpr auto policy = posix::PositionedWritePolicy::linux_append;
+        const auto moved = copy.target_placed
+                               ? posix.pwrite_held<policy>(target, bytes, static_cast<usize>(to), limit, false)
+                               : posix.write_held(target, bytes, false);
+        if (!moved)
+        {
+            return stopped(failure(moved.status()));
+        }
+        total += moved.value();
+        if (moved.value() < bytes.size() || (total < size && slice.stop()))
+        {
+            break;
+        }
+    }
+    return static_cast<i64>(total);
+}
+
+inline void settle_source(
+    sched::DescriptionPositionLock* lock,
+    sched::OpenFileDescription& source,
+    const FileCopy& copy,
+    usize done
+)
+{
+    if (done && !copy.source_placed)
+    {
+        const sched::DescriptionPositionGuard position(lock);
+        source.offset = copy.source_offset + done;
+    }
+}
+
+// The offsets the caller passed, moved by the bytes copied; the result.
+inline i64 store_offsets(const hw::AddressSpace& space, const FileCopy& copy, i64 result)
+{
+    const auto store = [&](bool placed, uptr address, u64 offset)
+    {
+        std::array<u8, 8> bytes{};
+        const u64 value = offset + static_cast<u64>(result);
+        for (usize i = 0; i < copy.width; ++i)
+        {
+            bytes[i] = static_cast<u8>(value >> (8 * (copy.big_endian ? copy.width - i - 1 : i)));
+        }
+        return !placed || uaccess::copy_to_user(space, address, bytes.data(), copy.width);
+    };
+    return result <= 0
+                   || (store(copy.source_placed, copy.source_address, copy.source_offset)
+                       && store(copy.target_placed, copy.target_address, copy.target_offset))
+               ? result
+               : -14;
+}
+
+// sendfile(out, in, offset, count) and copy_file_range(in, offset, out, offset,
+// count, flags) between regular files. A pipe, a socket or a device at either
+// end returns EINVAL, and the caller copies with read and write.
+template <lu::Profile Profile, class Transfer>
+i64 linux_copy_file(
+    posix::PosixService& posix,
+    const hw::AddressSpace& space,
+    const std::array<u64, 6>& a,
+    bool range,
+    bool wide,
+    Transfer transfer
+)
+{
+    using Codec = lu::Codec<Profile>;
+    const auto source = posix.pin(static_cast<i32>(static_cast<u32>(a[range ? 0 : 1])));
+    const auto target = posix.pin(static_cast<i32>(static_cast<u32>(a[range ? 2 : 0])));
+    if (!source || !source->used || !target || !target->used || !source->readable || !target->writable)
+    {
+        return -9;
+    }
+    if (range && static_cast<u32>(a[5]))
+    {
+        return -22;
+    }
+    constexpr u64 limit = Codec::word_mask >> 1;
+    const u64 count = a[range ? 4 : 3] & Codec::word_mask;
+    if (count > limit || !copies(source.get()) || !copies(target.get()))
+    {
+        return -22;
+    }
+    if (target->flags & posix::o_APPEND)
+    {
+        return range ? -9 : -22;
+    }
+    FileCopy copy{
+        .source_address = static_cast<uptr>(a[range ? 1 : 2] & Codec::word_mask),
+        .target_address = static_cast<uptr>(range ? a[3] & Codec::word_mask : 0),
+        .width = static_cast<u8>(range || wide ? 8 : Codec::profile.word_bytes),
+        .big_endian = Codec::profile.big_endian,
+        .range = range
+    };
+    const auto load = [&](uptr address, bool& placed, u64& offset) -> i64
+    {
+        std::array<u8, 8> bytes{};
+        if (!address)
+        {
+            return 0;
+        }
+        if (!uaccess::copy_from_user(space, bytes.data(), address, copy.width))
+        {
+            return -14;
+        }
+        for (usize i = 0; i < copy.width; ++i)
+        {
+            offset |= u64{bytes[i]} << (8 * (copy.big_endian ? copy.width - i - 1 : i));
+        }
+        placed = true;
+        return offset >> (8 * copy.width - 1) ? -22 : 0;
+    };
+    if (const auto error = load(copy.source_address, copy.source_placed, copy.source_offset))
+    {
+        return error;
+    }
+    if (const auto error = load(copy.target_address, copy.target_placed, copy.target_offset))
+    {
+        return error;
+    }
+    if (source.get() == target.get() && !copy.source_placed && !copy.target_placed)
+    {
+        return -22; // One position cannot be both ends.
+    }
+    return transfer(source, target, copy, static_cast<usize>(count), limit);
+}
+
+// Without a request queue: one invocation, whose position moves at its end.
+template <lu::Profile Profile>
+i64 linux_copy_file(
+    posix::PosixService& posix,
+    const hw::AddressSpace& space,
+    const std::array<u64, 6>& a,
+    bool range,
+    bool wide
+)
+{
+    return linux_copy_file<Profile>(
+        posix,
+        space,
+        a,
+        range,
+        wide,
+        [&](const auto& source, const auto& target, FileCopy& copy, usize size, u64 limit)
+        {
+            const auto read = [&](std::span<std::byte> bytes, usize at)
+            { return posix.pread(*source.get(), bytes, at); };
+            const auto moved = copy_files(posix, *source.get(), *target.get(), copy, size, limit, read);
+            settle_source(
+                posix.file_position_lock(source.get(), false),
+                *source.get(),
+                copy,
+                moved > 0 ? static_cast<usize>(moved) : 0
+            );
+            return store_offsets(space, copy, moved);
         }
     );
 }

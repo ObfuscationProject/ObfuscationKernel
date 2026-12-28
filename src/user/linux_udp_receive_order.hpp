@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/abi/linux_udp_address.hpp"
+#include "ok/abi/linux_udp_call.hpp"
 #include "ok/net/native_udp.hpp"
 
 #include <bit>
@@ -13,7 +14,38 @@ struct ReceiveOutput
 {
     u64 payload{}, count{}, source{}, source_length{};
     u32 flags{};
+    // A message's header and vectors (UdpRequest); `payload` is unused then.
+    u64 message{}, vectors{};
+    u32 vector_count{};
 };
+
+// Moves `bytes` from or to the vectors of a message, in their order, with
+// `move(address, piece)`.
+template <abi::linux_user::Profile Target, class Access, typename Byte, class Move>
+Status each_vector(Access& access, u64 vectors, u32 count, std::span<Byte> bytes, Move&& move)
+{
+    auto copy = [&](u64 address, std::span<u8> output) { return access.read(address, std::as_writable_bytes(output)); };
+    for (u32 index = 0; index < count && !bytes.empty(); ++index)
+    {
+        const auto vector = abi::linux_user::UdpCallDecoder<Target>::message_vector(vectors, index, copy);
+        if (!vector)
+        {
+            return vector.status();
+        }
+        const auto length = vector.value().length;
+        const usize piece = length < bytes.size() ? static_cast<usize>(length) : bytes.size();
+        if (piece)
+        {
+            if (auto status = move(vector.value().address, bytes.first(piece)); !status)
+            {
+                return status;
+            }
+        }
+        bytes = bytes.subspan(piece);
+    }
+    // The total was counted when the call was decoded.
+    return bytes.empty() ? Status{} : Status::fault("Linux UDP message vectors shrank during the call");
+}
 
 template <class Access>
 concept ReceiveAccess =
@@ -92,7 +124,17 @@ public:
             {
                 return Status::fault("Linux UDP receive image access expired");
             }
-            if (auto status = access.write(output.payload, {payload_.data(), copied}); !status)
+            const std::span<const std::byte> bytes{payload_.data(), copied};
+            const auto status = output.message ? each_vector<Target>(
+                                                     access,
+                                                     output.vectors,
+                                                     output.vector_count,
+                                                     bytes,
+                                                     [&](u64 address, std::span<const std::byte> piece)
+                                                     { return access.write(address, piece); }
+                                                 )
+                                               : access.write(output.payload, bytes);
+            if (!status)
             {
                 return status;
             }
@@ -140,10 +182,37 @@ public:
                 return Status::fault("Linux UDP receive image access expired");
             }
         }
+        if (output.message)
+        {
+            if (auto status = message_result<Target>(access, output.message, copied < actual); !status)
+            {
+                return status;
+            }
+        }
         return output.flags & trunc ? actual : copied;
     }
 
 private:
+    // msg_flags and the length of the control data, of which there is none.
+    template <abi::linux_user::Profile Target, class Access>
+    static Status message_result(Access& access, u64 header, bool truncated)
+    {
+        using Message = abi::linux_user::UnixMessageCodec<Target>;
+        std::array<u8, Message::word_bytes> control{};
+        std::array<u8, 4> flags{};
+        Message::store(flags, truncated ? trunc : 0);
+        if (auto status = access.write(header + Message::flags_offset, std::as_bytes(std::span{flags})); !status)
+        {
+            return status;
+        }
+        if (auto status = access.write(header + Message::control_length_offset, std::as_bytes(std::span{control}));
+            !status)
+        {
+            return status;
+        }
+        return access.live() ? Status{} : Status::fault("Linux UDP receive image access expired");
+    }
+
     class Scope final
     {
     public:
