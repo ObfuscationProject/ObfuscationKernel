@@ -182,6 +182,18 @@ void named_files(Fixture& f)
     CHECK(f.vfs.detach_shm() && !f.pool.user_count() && !f.store.mount_usage().used);
 }
 
+// The files of a VFS that goes away while the store lives go back.
+void ram_files_end_with_their_filesystem(Fixture& f)
+{
+    {
+        auto vfs = std::make_unique<fs::VirtualFileSystem>();
+        CHECK(vfs->mount_shm(f.store.storage()));
+        CHECK(vfs->create("/tmp/file", fs::NodeType::regular) && vfs->write_file("/tmp/file", bytes("file")));
+        CHECK(f.pool.user_count() == 1);
+    }
+    CHECK(!f.pool.used_count() && !f.store.ledger().files);
+}
+
 // With the storage bound every RAM directory keeps files of any size and any
 // number of names, not only /dev/shm.
 void large_ram_filesystem(LargeFixture& f)
@@ -190,7 +202,14 @@ void large_ram_filesystem(LargeFixture& f)
     auto& service = f.service;
     const auto before = f.vfs.lookup("/tmp")->filesystem_statistics().value();
     CHECK(before.files == fs::built_in_ram_nodes);
-    CHECK(f.vfs.mount_shm(f.store.storage()));
+    static bool refuse_release;
+    auto storage = f.store.storage();
+    storage.release = [](Store& files, user::native::SharedFileHandle handle) -> Status
+    {
+        const auto status = files.storage().release(files, handle);
+        return refuse_release ? Status::fault("injected release refusal") : status;
+    };
+    CHECK(f.vfs.mount_shm(storage));
     const auto user = f.scheduler.create_user_process(
         "ram-owner",
         arch::configured_arch_operations().make_user_context({0x400000, 0x800000, 0})
@@ -212,7 +231,11 @@ void large_ram_filesystem(LargeFixture& f)
         f.vfs.lookup("/tmp")->filesystem_statistics().value().free_blocks
         < before.free_blocks + f.store.mount_usage().limit
     );
-    CHECK(service.close(fd) && service.unlink("/tmp/large") && !f.pool.user_count());
+    // Emptied, the file keeps neither pages nor their index.
+    CHECK(service.ftruncate(fd, 0) && !f.pool.user_count());
+    const auto emptied = f.pool.used_count();
+    CHECK(service.write(fd, bytes("again")).value() == 5 && service.ftruncate(fd, 0));
+    CHECK(f.pool.used_count() == emptied && service.close(fd) && service.unlink("/tmp/large"));
 
     // A directory of more names than an index holds, and than the VFS's own nodes.
     constexpr usize names = 900;
@@ -268,12 +291,27 @@ void large_ram_filesystem(LargeFixture& f)
     const auto free = f.vfs.lookup("/")->filesystem_statistics().value().free_files;
     CHECK(f.vfs.detach(mount.value()) && !f.store.ledger().files);
     CHECK(f.vfs.lookup("/")->filesystem_statistics().value().free_files == free + 8);
+
+    // A refused release of contents is reported, and the tree is still gone.
+    const auto refused = f.vfs.mount_ram_owned("/tmp");
+    CHECK(
+        refused && f.vfs.create("/tmp/kept", fs::NodeType::regular) && f.vfs.create("/tmp/after", fs::NodeType::regular)
+    );
+    CHECK(f.vfs.write_file("/tmp/kept", bytes("kept")));
+    refuse_release = true;
+    CHECK(!f.vfs.detach(refused.value()) && !f.vfs.stat("/tmp/kept"));
+    CHECK(f.vfs.ram_mount_count() == 1); // /dev/shm
+
+    refuse_release = false;
+    CHECK(!f.pool.user_count() && !f.store.ledger().files);
+    CHECK(!f.vfs.shutdown_reference_status()); // Kept for the shutdown report.
 }
 
 int main()
 {
     test(named_files);
     test<LargeFixture>(large_ram_filesystem);
+    test(ram_files_end_with_their_filesystem);
     test(
         [](Fixture& f)
         {

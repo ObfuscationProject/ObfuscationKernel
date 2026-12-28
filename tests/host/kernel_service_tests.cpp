@@ -1,10 +1,12 @@
 #include "hosted_extension.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/core/kernel.hpp"
+#include "ok/user/native_shared_files.hpp"
 #include "ok/user/runtime.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 using namespace ok;
 #define CHECK(condition)                                                                                               \
@@ -16,6 +18,58 @@ using namespace ok;
             std::abort();                                                                                              \
         }                                                                                                              \
     } while (false)
+
+// The rescue shell copies and moves whole files, not only their first page.
+void shell_files(Kernel& kernel)
+{
+    constexpr usize pages = 256;
+    alignas(4096) static std::array<std::byte, pages * 4096> backing{};
+    static memory::FrameAllocator frames;
+    static memory::FrameMetadataStorage<2048> metadata;
+    static user::native::NativePagePool pool;
+    static user::native::SharedMemoryFiles store;
+    const memory::MemoryRegion region{
+        reinterpret_cast<uptr>(backing.data()),
+        backing.size(),
+        memory::RegionType::usable
+    };
+    CHECK(frames.initialize({&region, 1}, 4096, metadata.bytes));
+    CHECK(pool.activate(frames, user::native::NativePagePool::Source::linker_reserved, pages / 2) && store.bind(pool));
+    auto& vfs = kernel.vfs();
+    CHECK(vfs.mount_shm(store.storage()));
+    CHECK(kernel.posix().set_identity(0, 0));
+    static std::array<std::byte, 3 * 4096 + 5> data{};
+    for (usize i = 0; i < data.size(); ++i)
+    {
+        data[i] = static_cast<std::byte>(i * 7 + i / 4096);
+    }
+    CHECK(vfs.create("/tmp/long", fs::NodeType::regular) && vfs.write_file("/tmp/long", data));
+    const auto same = [&](std::string_view path)
+    {
+        const auto file = kernel.posix().open(path, posix::o_RDONLY);
+        CHECK(file && kernel.posix().fstat(file.value()).value().size == data.size());
+        static std::array<std::byte, data.size()> read{};
+        usize done{};
+        while (done < read.size())
+        {
+            const auto count = kernel.posix().read(file.value(), std::span{read}.subspan(done));
+            CHECK(count && count.value());
+            done += count.value();
+        }
+        CHECK(kernel.posix().close(file.value()));
+        return !std::memcmp(read.data(), data.data(), data.size());
+    };
+    auto& shell = kernel.debug_shell();
+    static_cast<void>(shell.execute("cp /tmp/long /tmp/copy"));
+    CHECK(same("/tmp/long") && same("/tmp/copy"));
+    static_cast<void>(shell.execute("cp /tmp/long /tmp/long"));
+    CHECK(same("/tmp/long"));
+    static_cast<void>(shell.execute("mv /tmp/long /tmp/moved"));
+    CHECK(!vfs.stat("/tmp/long") && same("/tmp/moved"));
+    static_cast<void>(shell.execute("mv /tmp/moved /dev/shm/other"));
+    CHECK(!vfs.stat("/tmp/moved") && same("/dev/shm/other"));
+    CHECK(vfs.unlink("/dev/shm/other") && vfs.unlink("/tmp/copy") && !pool.user_count());
+}
 
 class ServiceExtension final : public HostedExtension
 {
@@ -126,6 +180,7 @@ int main()
         blocked->state() == sched::ProcessState::blocked
         && blocked->leader().wait_reason == sched::ThreadWaitReason::child && blocked->leader().wait_key == 77
     );
+    shell_files(kernel);
     static fs::VirtualFileSystem selected_root;
     CHECK(selected_root.create("/selected", fs::NodeType::regular));
     CHECK(kernel.posix().set_identity(0, 0) && kernel.posix().chdir("/"));

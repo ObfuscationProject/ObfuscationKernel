@@ -310,7 +310,9 @@ void sockets_do_not_use_file_buffers_and_failed_creation_reclaims()
         auto socket = vfs.create_socket({}, path, 0600);
         CHECK(socket && socket.value().release());
     }
-    CHECK(vfs.create_socket({}, "/run/overflow", 0600).status().code() == StatusCode::no_space);
+    // More names than the directory's index holds.
+    auto further = vfs.create_socket({}, "/run/further", 0600);
+    CHECK(further && further.value().release());
     CHECK(!vfs.socket_path_reference_count());
     for (usize i = 0; i < 16; ++i)
     {

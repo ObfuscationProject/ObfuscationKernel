@@ -414,36 +414,85 @@ Status KernelDebugShell::command_cp(std::string_view args)
     {
         return in.status();
     }
-    std::array<std::byte, fs::max_file_data> buffer{};
-    auto read = kernel_->posix().read(in.value(), buffer);
-    static_cast<void>(kernel_->posix().close(in.value()));
-    if (!read)
+    auto& posix = kernel_->posix();
+    const auto copy = [&]() -> Status
     {
-        return read.status();
-    }
-    auto out = kernel_->posix().open(resolved_target.view(), posix::o_CREAT | posix::o_WRONLY | posix::o_TRUNC);
-    if (!out)
-    {
-        return out.status();
-    }
-    auto written = kernel_->posix().write(out.value(), std::span<const std::byte>{buffer.data(), read.value()});
-    if (!written)
-    {
-        static_cast<void>(kernel_->posix().close(out.value()));
-        return written.status();
-    }
-    return kernel_->posix().close(out.value());
+        const auto from = posix.fstat(in.value());
+        if (!from)
+        {
+            return from.status();
+        }
+        // Opening the target for writing empties it.
+        if (const auto to = posix.stat(resolved_target.view());
+            to && to.value().attributes.has(fs::Attribute::inode) && from.value().attributes.has(fs::Attribute::inode)
+            && to.value().attributes.inode == from.value().attributes.inode
+            && to.value().attributes.device == from.value().attributes.device)
+        {
+            return Status::invalid_argument("source and destination are the same file");
+        }
+        auto out = posix.open(resolved_target.view(), posix::o_CREAT | posix::o_WRONLY | posix::o_TRUNC);
+        if (!out)
+        {
+            return out.status();
+        }
+        std::array<std::byte, fs::max_file_data> buffer{};
+        Status status{};
+        while (status)
+        {
+            const auto read = posix.read(in.value(), buffer);
+            if (!read || !read.value())
+            {
+                status = read.status();
+                break;
+            }
+            for (usize done = 0; status && done < read.value();)
+            {
+                const auto written =
+                    posix.write(out.value(), std::span<const std::byte>{buffer}.subspan(done, read.value() - done));
+                status = written && !written.value() ? Status::no_space("nothing written") : written.status();
+                done += written ? written.value() : 0;
+            }
+        }
+        const auto closed = posix.close(out.value());
+        return status ? closed : status;
+    };
+    const auto status = copy();
+    static_cast<void>(posix.close(in.value()));
+    return status;
 }
 
 Status KernelDebugShell::command_mv(std::string_view args)
 {
+    if (kernel_ == nullptr)
+    {
+        return Status::not_initialized("shell has no kernel");
+    }
     const auto source_path = first_word(args);
     const auto target_path = trim(after_first_word(args));
     if (source_path.empty() || target_path.empty())
     {
         return Status::invalid_argument("mv requires a source and destination");
     }
-    if (auto status = command_cp(args); !status.ok())
+    FixedString<96> source;
+    if (auto resolved = resolve_path(source_path); !resolved)
+    {
+        return resolved.status();
+    }
+    else if (auto status = source.assign(resolved.value()); !status)
+    {
+        return status;
+    }
+    const auto target = resolve_path(target_path);
+    if (!target)
+    {
+        return target.status();
+    }
+    const auto renamed = kernel_->posix().rename(source.view(), target.value());
+    if (renamed || (renamed.code() != StatusCode::cross_device && renamed.code() != StatusCode::unsupported))
+    {
+        return renamed;
+    }
+    if (auto status = command_cp(args); !status)
     {
         return status;
     }

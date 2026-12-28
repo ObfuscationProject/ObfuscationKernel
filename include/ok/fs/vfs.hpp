@@ -633,6 +633,19 @@ public:
     {
         return current + 1;
     }
+
+    constexpr Node() = default;
+
+private:
+    friend class RamNode;
+    friend class VirtualFileSystem;
+
+    constexpr explicit Node(bool ram)
+        : ram_(ram)
+    {
+    }
+
+    bool ram_{}; // A RamNode. No provider can claim this for its own nodes.
 };
 
 struct PathHandle
@@ -842,7 +855,10 @@ struct RamDirectoryIndex;
 class RamNode final : public Node
 {
 public:
-    RamNode() = default;
+    constexpr RamNode()
+        : Node(true)
+    {
+    }
 
     Status configure(std::string_view name, NodeType type, FileBuffer* data);
     Status configure_readonly(std::string_view name, std::span<const std::byte> data, u32 mode);
@@ -943,6 +959,10 @@ private:
     [[nodiscard]] EpochTimestamp now() const;
     // Under lock_: a change of the contents (or entries), or of the inode only.
     void changed_locked(bool contents);
+    // After a write or truncation in the store, begun at `times`: times that
+    // were set explicitly since then are later ones and stay.
+    [[nodiscard]] user::native::SharedFileHandle backing(u32& times) const;
+    void stored(u32 times);
     template <typename Operation>
     Result<Node*> with_child_identity(std::string_view child, Operation&& operation);
     template <bool Changing>
@@ -969,6 +989,7 @@ private:
     VirtualFileSystem* owner_{nullptr};
     RamNode* parent_{nullptr};
     u32 references_{0};
+    u32 times_set_{}; // Counts set_times.
     u16 pool_index_{};
     bool used_{false};
     bool borrowed_identity_exposed_{false};
@@ -1381,8 +1402,9 @@ private:
     [[nodiscard]] Result<bool> protects_mount(Node& node);
     [[nodiscard]] Node* lookup_unlocked(std::string_view path, usize* mount_id = nullptr);
     [[nodiscard]] RamNode* allocate_node(std::string_view name, NodeType type, bool readonly = false);
-    [[nodiscard]] RamNode* take_node_locked(std::string_view name, NodeType type, bool readonly, bool& grow);
-    bool grow_nodes();
+    [[nodiscard]] RamNode* take_node_locked(std::string_view name, NodeType type, bool readonly, usize& seen);
+    bool grow_nodes(usize seen);
+    Status release_contents();
     [[nodiscard]] FilesystemStatistics ram_statistics() const;
 
     [[nodiscard]] RamNode& pooled_node(usize index) const

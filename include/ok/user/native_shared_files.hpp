@@ -1404,7 +1404,14 @@ private:
         }
         file.pending_end = file.pages;
         file.pages = pages;
-        static_cast<void>(release_tail(file));
+        if (release_tail(file) && !pages && file.index_pages)
+        {
+            // An empty file has no index: many of them may be kept.
+            static_cast<void>(retire_run(reinterpret_cast<uptr>(file.frames), file.index_pages));
+            file.frames = nullptr;
+            file.page_aliases = nullptr;
+            file.index_pages = 0;
+        }
         if (pages && size % page_size && size < file.size)
         {
             auto* bytes = reinterpret_cast<std::byte*>(file.frames[pages - 1].address);
