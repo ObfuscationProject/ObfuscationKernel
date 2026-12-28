@@ -1286,6 +1286,18 @@ Status SchedulerState::claim_pipes(std::span<u16> claimed)
     return {};
 }
 
+void SchedulerState::release_idle_pipe_pages()
+{
+    const OfdGuard table(ofd_table_);
+    for (usize i = 0; i < pipes_.size(); ++i)
+    {
+        if (pipe_rings_[i] && !pipes_[i].used)
+        {
+            release_run(reinterpret_cast<uptr>(std::exchange(pipe_rings_[i], nullptr)), 1);
+        }
+    }
+}
+
 void SchedulerState::unclaim_pipe(u16 pipe)
 {
     if (pipe >= pipes_.size())

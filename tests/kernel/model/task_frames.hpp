@@ -49,6 +49,7 @@ public:
                 smp::count_check(smp::KernelCheck::pin, "model task retirement failed");
             }
         }
+        scheduler_.release_idle_pipe_pages();
     }
 
     explicit operator bool() const

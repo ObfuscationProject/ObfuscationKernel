@@ -1,6 +1,7 @@
 #pragma once
 #include <ok/fs/vfs.hpp>
 #include <ok/sched/scheduler.hpp>
+#include "../model/task_frames.hpp"
 
 #include <new>
 
@@ -24,6 +25,11 @@ inline Status check_unix_path_ownership_model()
     const auto result = [&]() -> Status
     {
         auto& scheduler = fixture.scheduler;
+        const auto tasks = give_task_frames(scheduler);
+        if (!tasks)
+        {
+            return tasks.status();
+        }
         auto& resources = scheduler.boot_resources();
         const auto baseline = scheduler.open_description_count();
         fs::ResolveContext context{.credentials = {0, 0}, .check_search = true};

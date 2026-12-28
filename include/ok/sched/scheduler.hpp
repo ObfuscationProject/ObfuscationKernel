@@ -1119,6 +1119,8 @@ public:
     }
 
     Status bind_process_frames(memory::FrameAllocator& frames, usize limit, usize reserve = 32);
+    // Gives back the pages of the pipes nobody uses.
+    void release_idle_pipe_pages();
 
     ProcessRows& process_fields()
     {
