@@ -358,7 +358,13 @@ void orphan_oracle()
     // 358 group/session pairs x 5^5 parent vectors without self-parenting.
     CHECK(assignments == 358U * 3125U);
     static constexpr std::array<sched::JobMember, 2> held{{{2, 3, 2, 1, true}, {3, 1, 3, 1, true}}};
-    static_assert(
+#if defined(__SANITIZE_ADDRESS__)
+    // GCC 13 cannot compare an instrumented address in a constant expression.
+#define ORPHAN_CHECK(...) CHECK(__VA_ARGS__)
+#else
+#define ORPHAN_CHECK(...) static_assert(__VA_ARGS__)
+#endif
+    ORPHAN_CHECK(
         sched::job_group_orphaned(
             held,
             2,
