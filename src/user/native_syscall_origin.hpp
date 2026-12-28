@@ -1267,9 +1267,13 @@ public:
         else
         {
             const auto& operation = binding.operation;
-            const auto call = Adapter::Bridge::decode_call(record->frame, operation.siginfo ? 5 : 4);
+            // O32 passes waitid's rusage on the user stack. A restarted call
+            // reads it again, so it needs no copy here.
+            constexpr bool stacked = Selected == abi::linux_user::Profile::mips;
+            const auto call = Adapter::Bridge::decode_call(record->frame, operation.siginfo && !stacked ? 5 : 4);
             if (!call || operation.big_endian != Adapter::Codec::profile.big_endian
-                || (operation.usage && operation.word_bytes != Adapter::Codec::profile.word_bytes))
+                || ((operation.usage || operation.siginfo)
+                    && operation.word_bytes != Adapter::Codec::profile.word_bytes))
             {
                 return false;
             }
@@ -1277,11 +1281,10 @@ public:
             if (operation.siginfo)
             {
                 const auto number = Adapter::Codec::syscall_number(abi::linux_user::Operation::waitid);
-                if (Selected != abi::linux_user::Profile::rv32 || !number || call.value().number != *number
-                    || static_cast<u32>(a[0]) != operation.idtype
+                if (!number || call.value().number != *number || static_cast<u32>(a[0]) != operation.idtype
                     || (operation.idtype && static_cast<u32>(a[1]) != static_cast<u32>(operation.selector))
                     || a[2] != operation.output || static_cast<u32>(a[3]) != operation.raw_options
-                    || a[4] != operation.usage)
+                    || (!stacked && a[4] != operation.usage))
                 {
                     return false;
                 }

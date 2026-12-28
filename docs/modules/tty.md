@@ -578,8 +578,8 @@ handler runs under it after the continue.
   INT_MIN gives ESRCH. See [CPU accounting](process-resources.md#cpu-accounting) for `rusage`.
 - Status: stopped `(sig<<8)|0x7f`; continued `0xffff`; exit and termination
   unchanged, with the termination signal translated to the parent's numbering.
-- RV32 `waitid`: WEXITED 4, WSTOPPED 2, WCONTINUED 8, WNOWAIT 0x01000000;
-  P_PID, P_PGID (0 = own group) and P_ALL. Other profiles keep ENOSYS. A group
+- `waitid`: WEXITED 4, WSTOPPED 2, WCONTINUED 8, WNOWAIT 0x01000000;
+  P_PID, P_PGID (0 = own group) and P_ALL, on every profile. A group
   selector compares each child's group when the wait is checked. Without
   WEXITED a zombie child is no candidate, so a caller with only zombies gets
   ECHILD instead of 0 or a wait.
@@ -844,7 +844,7 @@ from 80, and the paired OS consumer declares 81 and refuses 80 and 82.
 | 1 | A deliverable stop is decided at generation. File owners settle before the report. While stopped, `sigtimedwait`, `epoll_wait` and similar calls keep waiting instead of returning EINTR on continue. | landed (S2, S3) |
 | 2 | Kernel signals to threads in waits that allow neither interruption nor deferred delivery are retried (owed) and stay out of `sigpending`. An exec into the other personality drops them. A user's caught signal other than SIGCONT and the stops gets EOPNOTSUPP in that case. | landed (S3) |
 | 3 | Native personality: SIG_DFL/SIG_IGN only, no masks, SIGCHLD SIG_IGN refused (an inherited one reverts at exec), tgkill to native refused. A native child sends no SIGCHLD. A native recipient records the first terminating default at generation instead of queueing it. | landed (S3) |
-| 4 | No ptrace stops, no `kill(-1)`, no core bit. `waitid` is RV32-only. | landed (S3) |
+| 4 | No ptrace stops, no `kill(-1)`, no core bit. | landed (S3) |
 | 5 | No devpts filesystem: no mount options, no `newinstance`, no `/dev/pts/ptmx`. `st_dev(/dev/pts/N) == st_dev(/dev)`. The gid policy is the opener's egid. | landed (S6) |
 | 6 | 8 PTYs, shared with raw pairs. | landed (S5, S6) |
 | 7 | No console vhangup. VTIME on the console is treated as 0 (PTY slaves run it, S7). IXON output stop works on PTY slaves only. | VTIME landed (S4, S7); IXON landed (S5); hangup landed (S8) |
@@ -948,7 +948,7 @@ SIGSTOP stops a native process (from itself, its parent, directed or to the
 group, or a Linux sender's SIGSTOP), native and Linux TSTP/TTIN/TTOU are
 dropped, and Linux recipients stop on Linux SIGSTOP only.
 `test_native_child_wait_signal.py` also covers caught-signal interruption of
-group waits and RV32 `waitid` without WEXITED.
+group waits and `waitid` without WEXITED.
 
 S4 adds two runners on the actual runtime (x86_64 hosted backends):
 

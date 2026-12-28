@@ -40,6 +40,7 @@
 #include "ok/user/native_futex.hpp"
 #include "ok/user/native_owned_stat_request.hpp"
 #include "ok/user/native_select.hpp"
+#include "ok/user/native_signal_info.hpp"
 #include "ok/user/native_signal_mask.hpp"
 #include "ok/user/native_sleep.hpp"
 #include "ok/user/uaccess.hpp"
@@ -2847,44 +2848,39 @@ i64 dispatch(
     }
     if (is(Operation::waitid))
     {
-        // RV32 musl implements waitpid through waitid: P_ALL, P_PID and
-        // P_PGID (0 = the caller's group); WEXITED 4, WSTOPPED 2, WCONTINUED
-        // 8, WNOHANG 1 and WNOWAIT 0x01000000.
-        if constexpr (Profile != lu::Profile::rv32)
+        // P_ALL, P_PID and P_PGID (0 = the caller's group); WEXITED 4,
+        // WSTOPPED 2, WCONTINUED 8, WNOHANG 1 and WNOWAIT 0x01000000. RV32
+        // musl implements waitpid through this call.
+        const u32 kind = static_cast<u32>(a[0]), id = static_cast<u32>(a[1]);
+        const u32 options = static_cast<u32>(a[3]);
+        constexpr u32 nowait = 0x01000000U;
+        if (kind > 2 || (kind == 1 && (id == 0 || id > 0x7fffffffU)) || (kind == 2 && id > 0x7fffffffU)
+            || (options & ~(15U | nowait)) || !(options & 14U))
         {
-            return -38;
+            return -22;
         }
-        else
+        native::ChildWaitRequest request{
+            kind == 0 ? -1 : static_cast<i32>(id),
+            static_cast<uptr>(a[2]),
+            (options & 1U) != 0,
+            true,
+            Codec::profile.big_endian
+        };
+        if (kind == 2)
         {
-            const u32 kind = static_cast<u32>(a[0]), id = static_cast<u32>(a[1]);
-            const u32 options = static_cast<u32>(a[3]);
-            constexpr u32 nowait = 0x01000000U;
-            if (kind > 2 || (kind == 1 && (id == 0 || id > 0x7fffffffU)) || (kind == 2 && id > 0x7fffffffU)
-                || (options & ~(15U | nowait)) || !(options & 14U))
-            {
-                return -22;
-            }
-            native::ChildWaitRequest request{
-                kind == 0 ? -1 : static_cast<i32>(id),
-                static_cast<uptr>(a[2]),
-                (options & 1U) != 0,
-                true,
-                Codec::profile.big_endian
-            };
-            if (kind == 2)
-            {
-                request.group = id ? id : process->process_group_id();
-            }
-            request.exited = (options & 4U) != 0;
-            request.stopped = (options & 2U) != 0;
-            request.continued = (options & 8U) != 0;
-            request.nowait = (options & nowait) != 0;
-            request.idtype = static_cast<u8>(kind);
-            request.raw_options = options;
-            request.usage = static_cast<uptr>(a[4]);
-            request.word_bytes = Codec::profile.word_bytes;
-            return native::begin_child_wait(kernel, pid, request, complete);
+            request.group = id ? id : process->process_group_id();
         }
+        request.exited = (options & 4U) != 0;
+        request.stopped = (options & 2U) != 0;
+        request.continued = (options & 8U) != 0;
+        request.nowait = (options & nowait) != 0;
+        request.idtype = static_cast<u8>(kind);
+        request.raw_options = options;
+        request.usage = static_cast<uptr>(a[4]);
+        request.word_bytes = Codec::profile.word_bytes;
+        request.siginfo_code = static_cast<u8>(native::SignalInfoCodec<Profile>::code_offset);
+        request.child_signal = static_cast<u8>(user::job::linux_numbering<Profile>.child);
+        return native::begin_child_wait(kernel, pid, request, complete);
     }
     if (is(Operation::openat) || is(Operation::open) || is(Operation::creat))
     {

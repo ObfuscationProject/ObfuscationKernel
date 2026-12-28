@@ -1460,7 +1460,7 @@ namespace
 {
 bool child_wait_output_valid(const sched::ProcessControlBlock& process, const ChildWaitRequest& request)
 {
-    return !request.siginfo && !request.output
+    return !request.output
                ? true
                : uaccess::user_range(process.resources().native_space, request.output, request.siginfo ? 128 : 4, true);
 }
@@ -1728,11 +1728,13 @@ i64 complete_child_wait(
         }
         if (request.siginfo)
         {
-            field(0, 17);
-            field(8, code);
-            field(12, static_cast<u32>(ready));
-            field(16, uid);
-            field(20, value);
+            // The union after the three codes has the word's alignment.
+            const usize payload = request.word_bytes == 8 ? 16 : 12;
+            field(0, request.child_signal);
+            field(request.siginfo_code, code);
+            field(payload, static_cast<u32>(ready));
+            field(payload + 4, uid);
+            field(payload + 8, value);
         }
         else
         {
@@ -1762,7 +1764,7 @@ i64 complete_child_wait(
     {
         return -3;
     }
-    if (request.siginfo || (ready && request.output))
+    if (request.output && (request.siginfo || ready))
     {
         if (!uaccess::copy_to_user(
                 parent->resources().native_space,

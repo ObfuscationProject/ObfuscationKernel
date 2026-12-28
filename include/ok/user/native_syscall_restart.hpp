@@ -128,8 +128,7 @@ struct RestartAdapter
         }
         const auto wait4 = Codec::syscall_number(abi::linux_user::Operation::wait4);
         const auto waitid = Codec::syscall_number(abi::linux_user::Operation::waitid);
-        if ((wait4 && call.value().number == *wait4)
-            || (Selected == Profile::rv32 && waitid && call.value().number == *waitid))
+        if ((wait4 && call.value().number == *wait4) || (waitid && call.value().number == *waitid))
         {
             return Family::child_wait;
         }

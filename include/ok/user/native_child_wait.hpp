@@ -13,8 +13,8 @@ class Kernel;
 namespace ok::user::native
 {
 // Copied scalar request. No process or user-buffer pointer is retained across
-// blocking. Siginfo output is RV32 waitid. The selector is the raw wait4 pid
-// (or waitid id); a non-zero `group` selects children by process group, which
+// blocking. Siginfo output is waitid. The selector is the raw wait4 pid (or
+// waitid id); a non-zero `group` selects children by process group, which
 // for selector 0 or P_PGID 0 is the caller's group at call time. Appended
 // fields keep older brace-initializers valid.
 struct ChildWaitRequest
@@ -29,6 +29,8 @@ struct ChildWaitRequest
     u32 raw_options{}; // Exact options word, revalidated by the restart binding.
     uptr usage{};
     u8 word_bytes{sizeof(uptr)};
+    u8 siginfo_code{8};  // Offset of si_code; MIPS has it before si_errno.
+    u8 child_signal{17}; // SIGCHLD in the caller's numbering.
     [[nodiscard]] constexpr bool operator==(const ChildWaitRequest&) const = default;
 };
 
