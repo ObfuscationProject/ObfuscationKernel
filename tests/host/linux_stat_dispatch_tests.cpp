@@ -530,11 +530,12 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     }
     {
         reset();
-        name("/");
+        name("/"); // a RAM directory has every basic attribute, its times too
         auto a = basic;
         a[4] = 0;
-        CHECK(statx(a) == -95);
+        CHECK(statx(a) == -14);
         unchanged();
+        CHECK(statx(basic) == 0);
     }
     {
         reset();
