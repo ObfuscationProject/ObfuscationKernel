@@ -1,3 +1,4 @@
+#include "ok/core/lowest_bit.hpp"
 #include "ok/window/service.hpp"
 
 namespace ok::window
@@ -242,7 +243,7 @@ bool Service::update_work(Desktop& desktop, bool screen_changed)
     {
         for (auto bits = desktop.maximized[i]; bits; bits &= bits - 1)
         {
-            auto& window = *desktop.index->slots[32 * i + __builtin_ctz(bits)];
+            auto& window = *desktop.index->slots[32 * i + lowest_bit(bits)];
             fill_screen(window);
             index_window(window); // fit_popups visits the children once.
         }

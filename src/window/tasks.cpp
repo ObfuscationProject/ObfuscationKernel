@@ -1,3 +1,4 @@
+#include "ok/core/lowest_bit.hpp"
 #include "ok/window/service.hpp"
 
 namespace ok::window
@@ -49,7 +50,7 @@ Status Service::get_toplevel(const Connection& shell, ok_window_toplevel& reques
         const auto mask = word == start / 32 ? ~0U << (start % 32) : ~0U;
         if (const auto bits = desktop.toplevels[word] & mask)
         {
-            const auto slot = 32 * word + __builtin_ctz(bits);
+            const auto slot = 32 * word + lowest_bit(bits);
             const auto& window = *desktop.index->slots[slot];
             request.cursor = slot + 1;
             request.window = window.number;
