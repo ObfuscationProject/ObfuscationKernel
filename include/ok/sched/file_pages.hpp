@@ -2,6 +2,7 @@
 #include "ok/user/native_page_pool.hpp"
 
 #include <new>
+#include <utility>
 
 namespace ok::sched
 {
@@ -60,13 +61,43 @@ class FileBuffer final : private NonCopyable
     FilePages* pool_{};
     usize allocated_{};
 
-public:
-    ~FileBuffer()
+    void take(FileBuffer& other)
+    {
+        local_ = other.local_;
+        pages_ = other.pages_;
+        pool_ = other.pool_;
+        allocated_ = std::exchange(other.allocated_, 0);
+    }
+
+    void release()
     {
         while (allocated_)
         {
             release_file_page(pool_, pages_[--allocated_]);
         }
+    }
+
+public:
+    FileBuffer() = default;
+
+    FileBuffer(FileBuffer&& other) noexcept
+    {
+        take(other);
+    }
+
+    FileBuffer& operator=(FileBuffer&& other) noexcept
+    {
+        if (this != &other)
+        {
+            release();
+            take(other);
+        }
+        return *this;
+    }
+
+    ~FileBuffer()
+    {
+        release();
     }
 
     bool ensure(FilePages* pool, usize count)

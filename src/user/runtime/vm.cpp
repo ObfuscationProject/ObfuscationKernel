@@ -1696,7 +1696,7 @@ Status replace_native_pages(sched::ProcessResources& resources, Pages& candidate
     {
         return Status::fault("native address space requires exact mapping frame tokens");
     }
-    sched::MemoryMap memory;
+    sched::MemoryMap memory{&page_pool};
     if (auto status = updated_memory_map(resources.memory, candidate, begin, end, memory); !status)
     {
         return status;
@@ -1707,7 +1707,7 @@ Status replace_native_pages(sched::ProcessResources& resources, Pages& candidate
         return status;
     }
     resources.native_pages.swap(candidate);
-    resources.memory = memory;
+    resources.memory = std::move(memory);
     // A page that changed its frame had no translation for a moment.
     resources.mm.translations_changed();
     return Status::success();
@@ -3430,7 +3430,7 @@ i64 fork_process(
                 return status;
             }
         }
-        sched::MemoryMap child_memory;
+        sched::MemoryMap child_memory{&page_pool};
         if (auto status = page_memory_map(pages, child_memory); !status)
         {
             return status;
@@ -3443,7 +3443,7 @@ i64 fork_process(
         // The child is not runnable yet and no other CPU can name it: its
         // handle is stored without its own mm (one mm per CPU).
         child->resources().native_space = child_space.value();
-        child->resources().memory = child_memory;
+        child->resources().memory = std::move(child_memory);
 #ifdef OK_NATIVE_COW_FORK
         // One protect over the parent's records: one quiesce.
         check_translation_writer(parent, "fork withholds the parent's writes");

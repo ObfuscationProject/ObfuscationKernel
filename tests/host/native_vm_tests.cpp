@@ -790,9 +790,13 @@ void check_backend_and_metadata_limits()
     {
         CHECK(hw::destroy_space(space));
     }
+    // The model has fewer frames than a process may have areas: the areas
+    // past the fixture's stand in the map alone.
     for (usize i = 0; i < sched::max_memory_areas - 2; ++i)
     {
-        CHECK(fixture.map(4096, hw::user_begin + 0x2000000 + i * 8192));
+        CHECK(resources.memory.add_area(
+            {hw::user_begin + 0x2000000 + i * 8192, 4096, memory::page_read | memory::page_user}
+        ));
     }
     CHECK(resources.memory.area_count() == sched::max_memory_areas);
     const auto previous = resources.native_space;
@@ -800,6 +804,9 @@ void check_backend_and_metadata_limits()
     CHECK(fixture.map(4096, hw::user_begin + 0x4000000).status().code() == StatusCode::no_memory);
     CHECK(mock::used_frames() == count && mock::live_spaces() == 1);
     CHECK(resources.native_space.root == previous.root && resources.native_space.generation == previous.generation);
+    CHECK(resources.memory.area_count() == sched::max_memory_areas);
+    CHECK(native::page_memory_map(resources.native_pages, resources.memory = sched::MemoryMap{&native::page_pool}));
+    CHECK(fixture.map(4096, hw::user_begin + 0x4000000) && resources.memory.area_count() == 3);
 }
 
 void check_pool_failure_rolls_back_partial_allocation()

@@ -607,6 +607,40 @@ void test_positioned_io_and_descriptor_errors()
     CHECK(f.posix.close(pipe.value()[0]) && f.posix.close(pipe.value()[1]));
 }
 
+// Areas ascend whatever the order they come in, take pages past the local
+// ones, and move or copy whole.
+void test_memory_map_areas()
+{
+    constexpr usize count = sched::max_memory_areas;
+    constexpr usize readable = memory::page_read | memory::page_user;
+    const auto base = [](usize i) { return uptr{0x100000} + i * 0x2000; };
+    sched::MemoryMap map;
+    for (usize i = 0; i < count; ++i)
+    {
+        // 1237 has no factor in common with the capacity.
+        CHECK(map.add_area({base(i * 1237 % count), 0x1000, readable}));
+    }
+    CHECK(map.area_count() == count && !map.area(count));
+    for (usize i = 0; i < count; ++i)
+    {
+        CHECK(map.area(i)->base == base(i));
+        CHECK(map.contains(base(i) + 0xfff, 1) && !map.contains(base(i) + 0xfff, 2) && !map.contains(base(i) - 1, 1));
+        CHECK(map.allows_user_access(base(i), 0x1000, memory::page_read));
+        CHECK(!map.allows_user_access(base(i), 1, memory::page_write));
+    }
+    CHECK(map.add_area({base(7) + 0xfff, 2, readable}).code() == StatusCode::already_exists);
+    CHECK(map.add_area({base(7) - 1, 2, readable}).code() == StatusCode::already_exists);
+    CHECK(map.add_area({base(count), 0x1000, readable}).code() == StatusCode::overflow);
+    sched::MemoryMap copy;
+    CHECK(copy.clone_from(map) && copy.area_count() == count && map.area_count() == count);
+    auto moved = std::move(copy);
+    CHECK(!copy.area_count() && !copy.contains(base(0), 1) && moved.contains(base(count - 1), 0x1000));
+    CHECK(moved.replace_with({base(3), 0x1000, readable}));
+    CHECK(moved.area_count() == 1 && moved.contains(base(3), 1) && !moved.contains(base(4), 1));
+    map = std::move(moved);
+    CHECK(map.area_count() == 1 && map.add_area({base(1), 0x1000, readable}) && map.area(0)->base == base(1));
+}
+
 void test_exec_metadata_and_rollback()
 {
     static Fixture f;
@@ -1348,6 +1382,7 @@ void test_monotonic_time_moves_forward_only()
 int main()
 {
     test_monotonic_time_moves_forward_only();
+    test_memory_map_areas();
     test_unix_socketpair_lifetime_and_streams();
     test_fork_capacity_and_tid_identity();
     test_open_admission_and_errors();
