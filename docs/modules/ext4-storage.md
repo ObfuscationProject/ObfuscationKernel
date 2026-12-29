@@ -134,6 +134,40 @@ interval, the classic orphan head or the `orphan_present` flag still
 blocks read-only admission, even with `needs_recovery` clear. A writable
 retry finishes reclamation before publishing the root.
 
+### Torn primary superblock
+
+The primary superblock is written in place: with each change of
+`needs_recovery`, outside the journal, and as a home block after a commit
+that changed the free counts or the orphan head. The flag and those fields
+are in its first 512-byte sector and `s_checksum` is in the second, so a
+power cut between the sectors leaves a checksum mismatch. Without
+`metadata_csum` there is no mismatch and either half is usable.
+
+A writable mount of a journalled volume repairs exactly these two cases:
+
+1. The checksum matches once `needs_recovery` is inverted. The write of the
+   flag was torn. After the other admission checks, the mount writes the
+   first sector back, flushes, and goes on as usual. One sector is
+   assumed not to tear, so another cut leaves either version.
+2. Otherwise the flag must be set and the log must hold a committed,
+   unrevoked image of the superblock with a valid checksum. One sector on
+   disk must equal that image. The other may differ only in the free
+   counts, the orphan head, `orphan_present` and the checksum. The mount
+   checks this over the whole log before it writes, and then the
+   ordinary replay writes the image. A cut during the replay leaves a
+   mix that the same rule admits again.
+
+Nothing is written before the evidence is complete. Any other mismatch is
+refused with "ext4 superblock checksum mismatch", as is case 2 on a
+read-only mount. Case 1 on a read-only mount returns `denied`. Backup
+superblocks are neither read nor written.
+
+The format would allow `needs_recovery` to stay set from the first commit
+to a clean unmount, as Linux does. That saves two superblock writes per
+explicit sync. This writer still clears it: persistent sync promises an
+image that is clean without recovery, and read-only mounts and image checks
+rely on that. Home writes could tear either way.
+
 ## Durable journal reservations
 
 Under the provider gate each mutation reserves its worst case before its
@@ -885,6 +919,10 @@ growth transaction and includes a submitted batch in the recovery matrix.
 The large and fragmented shrink matrices use delayed submissions under
 journal pressure. They also check recovery after another cut during
 cleanup and last release while a detached file's shrink is pending.
+The matrix also tears primary superblock writes between their sectors. A
+separate lane does so for every such write in both orders, cuts samples of
+the repair at each of its own operations, and checks that other damage is
+refused without a write.
 These are hosted models.
 
 `python3 scripts/test_ext4_fs.py` builds a hosted file-backed block adapter,

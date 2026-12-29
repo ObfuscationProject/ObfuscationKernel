@@ -136,6 +136,20 @@ inline constexpr usize superblock_checksum_offset = 0x3fc;
     return crc32c(~u32{0}, super, superblock_checksum_offset);
 }
 
+// The recovery flag and the checksum lie in different sectors, so a power cut
+// can keep one half of a flag write. Exactly then does the checksum match the
+// other value of the flag. Leaves that version in `super` and returns true.
+[[nodiscard]] constexpr bool settle_recovery_flag(std::byte* super)
+{
+    super[96] ^= std::byte{4};
+    if (superblock_checksum(super) == le32(super + superblock_checksum_offset))
+    {
+        return true;
+    }
+    super[96] ^= std::byte{4};
+    return false;
+}
+
 // Filesystem checksum seed: s_checksum_seed with INCOMPAT_CSUM_SEED, else the
 // crc32c of the filesystem UUID.
 [[nodiscard]] constexpr u32 filesystem_seed(const std::byte* super, bool explicit_seed)

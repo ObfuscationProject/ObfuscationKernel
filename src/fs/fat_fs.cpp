@@ -196,7 +196,7 @@ FatFileSystem::Guard::Guard(FatFileSystem& owner)
 {
     if (status)
     {
-        fs.cache_busy_ = true;
+        fs.set_cache_busy(true);
     }
     if (!status)
     {
@@ -204,11 +204,21 @@ FatFileSystem::Guard::Guard(FatFileSystem& owner)
     }
 }
 
+// Reclaim tests the mark and evicts under one lock. A plain store could
+// overlap an eviction that had already seen the volume idle.
+void FatFileSystem::set_cache_busy(bool busy)
+{
+    if (options_.memory)
+    {
+        options_.memory->frames().set_cache_busy(cache_busy_, busy);
+    }
+}
+
 FatFileSystem::Guard::~Guard()
 {
     if (status)
     {
-        fs.cache_busy_ = false;
+        fs.set_cache_busy(false);
         fs.gate_.leave();
     }
 }
@@ -1811,11 +1821,17 @@ Status FatFileSystem::mount(driver::BlockDevice& device, bool writable, MediaOpt
             }
         }
     }
-    if (auto* memory = options_.memory ? options_.memory : storage_page_memory())
+    if (!options_.memory)
     {
+        options_.memory = storage_page_memory();
+    }
+    if (options_.memory)
+    {
+        // The mount's guard was taken before this memory was known.
+        set_cache_busy(true);
         for (auto& cache : caches_)
         {
-            if (auto s = cache.bind(*memory, pages_, &cache_busy_); !s)
+            if (auto s = cache.bind(*options_.memory, pages_, &cache_busy_); !s)
             {
                 return s;
             }

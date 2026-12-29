@@ -1121,11 +1121,29 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
             return Status::invalid_argument("unsupported ext4 superblock");
         }
         const bool journalled = (r32(s + 92) & 4u) != 0;
+        // The bytes on disk stay as they are until the evidence is complete.
+        bool flag_torn = false, home_torn = false;
         if (journalled)
         {
+            const u32 stored = r32(s + ext4_detail::superblock_checksum_offset);
+            if (!pass && (r32(s + 100) & 0x400u) && ext4_detail::superblock_checksum(s) != stored)
+            {
+                flag_torn = ext4_detail::settle_recovery_flag(super.data());
+                // Home writes run with the flag set, and only then is there a log to ask.
+                home_torn = !flag_torn && writable && (r32(s + 96) & 4u);
+            }
+            if (home_torn)
+            {
+                w32(super.data() + ext4_detail::superblock_checksum_offset, ext4_detail::superblock_checksum(s));
+            }
             if (auto status = admit_durable(s, writable); !status)
             {
                 return status;
+            }
+            w32(super.data() + ext4_detail::superblock_checksum_offset, stored);
+            if (flag_torn && !writable)
+            {
+                return Status::denied("ext4 superblock repair needs a writable mount");
             }
         }
         else
@@ -1284,6 +1302,18 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
             {
                 return status;
             }
+            if (flag_torn)
+            {
+                // One sector goes back, so another cut leaves either version.
+                if (auto status = io_status(device.write_blocks(2, std::span{super}.first(512))); !status)
+                {
+                    return status;
+                }
+                if (auto status = io_status(device.flush()); !status)
+                {
+                    return status;
+                }
+            }
             if (r32(s + 96) & 4u)
             {
                 if (pass)
@@ -1294,7 +1324,7 @@ Status Ext4FileSystem::mount_active(driver::BlockDevice& device, Ext4MountOption
                 {
                     return Status::denied("ext4 journal needs recovery; mount writable to replay it");
                 }
-                if (auto status = recover_journal(); !status)
+                if (auto status = recover_journal(home_torn ? s : nullptr); !status)
                 {
                     return status;
                 }

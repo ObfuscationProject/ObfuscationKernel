@@ -269,6 +269,7 @@ private:
     memory::ChargeAccount pages_{64};
     std::array<FilePageCache, max_nodes> caches_{};
     bool cache_busy_{};
+    void set_cache_busy(bool busy);
     std::array<Run, max_runs + 1> runs_{};
     u32 run_count_{}, sector_size_{}, blocks_per_sector_{}, next_free_{2}, free_count_{0xffffffff},
         label_slot_{0xffffffff};
