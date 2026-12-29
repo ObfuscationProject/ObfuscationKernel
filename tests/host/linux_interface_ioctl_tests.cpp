@@ -329,6 +329,14 @@ void requests()
     h.route({}, {}, std::nullopt, lu::rtf_up);
     CHECK(h.call(Op::delete_route, h.request, false) == eperm);
     CHECK(h.call(Op::delete_route) == 0 && !h.nic.config().ipv4->gateway && h.call(Op::delete_route) == esrch);
+    // An unplugged cable leaves the interface up but not running.
+    h.nic.set_carrier(false, 0);
+    auto unplugged = h.ifreq();
+    CHECK(
+        h.call(Op::get_flags) == 0
+        && L::load16(unplugged, L::ifreq_union) == (lu::iff_up | lu::iff_broadcast | lu::iff_multicast)
+    );
+    h.nic.set_carrier(true, 0);
     // SIOCSIFFLAGS: down flushes the IPv4 routes; up restores the connected one.
     auto down = h.ifreq();
     L::store16(down, L::ifreq_union, lu::iff_broadcast);

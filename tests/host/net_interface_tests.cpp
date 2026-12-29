@@ -541,6 +541,47 @@ void expiry_before_ingress()
     }
 }
 
+void carrier()
+{
+    net::EthernetInterface nic;
+    bring_up(nic);
+    CHECK(nic.carrier() && nic.running());
+    const auto ra = router_advertisement(1800, 86400, 14400);
+    CHECK(nic.receive(ra, 2000).family == net::Delivery::control && nic.tick(2000));
+    take(nic);
+    CHECK(nic.tick(3000) && nic.local(global6) && nic.routes6().size() == 3);
+    CHECK(
+        nic.receive(arp(1, wire::broadcast_mac, router_mac, router4, {}, self4), 3000).family == net::Delivery::control
+    );
+    take(nic);
+
+    // Loss takes nothing away but the running state.
+    const auto routes4 = nic.routes4().size();
+    nic.set_carrier(false, 4000);
+    CHECK(nic.up() && !nic.running() && nic.local(global6) && nic.arp().find(router4));
+    CHECK(nic.routes4().size() == routes4 && nic.routes6().size() == 3);
+
+    // The same network: the router answers the new solicitation.
+    nic.set_carrier(true, 5000);
+    CHECK(nic.running() && !nic.arp().find(router4) && !nic.neighbours().find(router6));
+    CHECK(nic.tick(5000));
+    CHECK(icmp6(take(nic)).message.type == wire::icmpv6::router_solicitation);
+    CHECK(nic.receive(ra, 5100).family == net::Delivery::control);
+    CHECK(nic.tick(21000) && nic.source(remote6) && nic.source(remote6).value() == global6);
+    CHECK(nic.routable(remote6) && nic.routes6().size() == 3);
+    while (nic.control())
+    {
+        nic.pop_control();
+    }
+
+    // Another network: no router repeats the old prefix.
+    nic.set_carrier(false, 30000);
+    nic.set_carrier(true, 31000);
+    CHECK(nic.tick(45999) && nic.routable(remote6));
+    CHECK(nic.tick(46000) && !nic.routable(remote6) && nic.routes6().size() == 1 && nic.local(global6));
+    CHECK(nic.routes4().size() == routes4);
+}
+
 void ipv6_router_and_slaac()
 {
     net::EthernetInterface nic;
@@ -706,6 +747,7 @@ int main()
     arp_and_routed_output();
     ipv4_delivery_and_errors();
     expiry_before_ingress();
+    carrier();
     ipv6_router_and_slaac();
     filtering();
     std::printf("PASS net interface scope=model checks=%zu\n", checks);

@@ -378,6 +378,18 @@ public:
         return Status::success();
     }
 
+    // The link may now lead to other neighbours at the same addresses.
+    void forget()
+    {
+        for (auto& entry : entries_)
+        {
+            if (entry.used && entry.state != NeighbourState::permanent)
+            {
+                drop(entry);
+            }
+        }
+    }
+
     // Moves timed states and reports the solicitations now due; a neighbour
     // whose probes are exhausted is deleted with its held packets.
     Result<usize> tick(u64 now, std::span<Solicitation<Address>> out)

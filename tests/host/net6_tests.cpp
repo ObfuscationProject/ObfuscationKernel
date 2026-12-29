@@ -108,6 +108,26 @@ void dumps(const EthernetInterface& nic)
     CHECK(L::load16(routes.bytes, 4) == 24 && routes.bytes[16] == 10 && L::load16(routes.bytes, routes.size - 16) == 3);
 }
 
+template <lu::Profile P>
+void link_flags()
+{
+    using L = lu::InterfaceIoctlLayout<P>;
+    EthernetInterface nic;
+    CHECK(nic.configure({self, 1500, {}, true, {}}));
+    const auto flags = [&]
+    {
+        user::linux_bootstrap::RouteReply<P> links{};
+        links.encode({.sequence = 1, .type = 18}, nic);
+        CHECK(L::load16(links.bytes, 4) == 16 && L::load(links.bytes, 20, 4) == 1);
+        return L::load(links.bytes, 24, 4);
+    };
+    CHECK(flags() == 0x11043);
+    nic.set_carrier(false, 0);
+    CHECK(flags() == 0x1003);
+    nic.set_carrier(true, 0);
+    CHECK(nic.set_up(false) && flags() == 0x1002);
+}
+
 void autoconfiguration()
 {
     EthernetInterface nic;
@@ -123,6 +143,8 @@ void autoconfiguration()
     CHECK(route && route.value().length == 64 && route.value().metric == 512);
     dumps<lu::Profile::mips>(nic);
     dumps<lu::Profile::x86_64>(nic);
+    link_flags<lu::Profile::mips>();
+    link_flags<lu::Profile::x86_64>();
     CHECK(nic.tick(1200) && nic.control_pending() == 4);
     while (nic.control())
     {

@@ -407,6 +407,10 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
     not the gateway, as on Linux. IPv6 addresses and routes are kept across
     both (Linux would restart autoconfiguration), and so is the neighbour
     cache.
+  - A lost carrier clears IFF_RUNNING only. When it returns, neighbours are
+    resolved again and routers solicited; advertised routes, DNS servers and
+    preferred lifetimes end after 15 s unless a router repeats them (Linux
+    leaves this to its network daemons).
   - Without an IPv4 address only limited broadcasts are delivered; unicast
     to an address the interface does not hold is filtered as on Linux, so a
     client without an address asks for broadcast replies (the RFC 2131
@@ -470,7 +474,7 @@ off the guest (OS `docs/qualification/NET_SERVICES.md`, module ABI 83:
   | --- | --- |
   | `SIOCGIFCONF` | the interface while it has an IPv4 address (size query with a null buffer) |
   | `SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFMTU`, `SIOCGIFHWADDR` | index 1, MTU, `ARPHRD_ETHER` and the MAC |
-  | `SIOCGIFFLAGS` / `SIOCSIFFLAGS` | `IFF_UP`, `IFF_BROADCAST`, `IFF_RUNNING`, `IFF_MULTICAST`; only `IFF_UP` changes |
+  | `SIOCGIFFLAGS` / `SIOCSIFFLAGS` | `IFF_UP`, `IFF_BROADCAST`, `IFF_RUNNING`, `IFF_MULTICAST`; only `IFF_UP` changes; `IFF_RUNNING` needs the device's carrier too |
   | `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR` | EADDRNOTAVAIL without an address; the broadcast is 0 for /31 and /32 |
   | `SIOCSIFADDR` | the classful prefix (`inet_abc_len`); 0.0.0.0 removes the address; class D/E EINVAL; the same address changes nothing |
   | `SIOCSIFNETMASK` | contiguous masks only (EINVAL); EADDRNOTAVAIL without an address |

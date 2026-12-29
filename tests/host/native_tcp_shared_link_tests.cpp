@@ -48,7 +48,7 @@ public:
         }
         expect(budget == net::NativeTcpEthernetExecutor::budget);
         return failure == StatusCode::ok
-                   ? Result<net::NativeUdpTransmitState>{net::NativeUdpTransmitState{0, credit}}
+                   ? Result<net::NativeUdpTransmitState>{net::NativeUdpTransmitState{0, credit, plugged}}
                    : Result<net::NativeUdpTransmitState>{Status{failure, "hosted original NIC failure"}};
     }
 
@@ -83,7 +83,7 @@ public:
         return reaps + receives + submissions;
     }
 
-    bool limited{};
+    bool limited{}, plugged{true};
     usize returned{};
     usize arp{}, credit{8}, reaps{}, receives{}, submissions{};
     StatusCode failure{StatusCode::ok};
@@ -343,6 +343,13 @@ void udp_clock(Kernel& kernel, Link& extension)
         left -= size;
     }
     expect(mock::clock_reads - reads == 45);
+    // The driver's reaper carries the link state to the interface.
+    extension.plugged = false;
+    CHECK(kernel.poll_network());
+    expect(kernel.network_interface().up() && !kernel.network_interface().running());
+    extension.plugged = true;
+    CHECK(kernel.poll_network());
+    expect(kernel.network_interface().running());
     // Direct TX and backlog exhaustion between two positive observations.
     extension.limited = true;
     extension.credit = 1;

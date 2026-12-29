@@ -1230,5 +1230,6 @@ batched page faults, reservation credits per processor and optional compressed
 memory. The IRQ router, `Kernel`, `FrameAllocator`, `MemoryManager`,
 `SchedulerState`, `ProcessResources`, `IdleWindow`, `FilePageCache`,
 `Ext4FileSystem`, the socket services and the process information types change
-layout. Storage drivers sample the line before they probe readiness. The public
+layout. Storage drivers sample the line before they probe readiness.
+`net::NativeUdpTransmitState` gains `carrier`, true by default. The public
 UAPI stays 0.24.0.
