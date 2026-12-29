@@ -623,17 +623,9 @@ Result<AddressSpace> create_space(MappingView mappings)
     {
         return Status::not_initialized("native execution backend is not initialized");
     }
-    if (!mappings.valid() || mappings.empty())
+    if (!admit_mappings(mappings, admissible))
     {
-        return Status::invalid_argument("invalid native mapping directory");
-    }
-    for (const auto& mapping : mappings)
-    {
-        ok::smp::rcu_checkpoint();
-        if (!admissible(mapping))
-        {
-            return Status::invalid_argument("invalid native user-page mapping or writable executable page");
-        }
+        return Status::invalid_argument("invalid native user mapping directory or permissions");
     }
     auto entry = [&]() -> Result<decltype(spaces)::Entry*>
     {
@@ -669,30 +661,24 @@ Result<AddressSpace> create_space(MappingView mappings)
     value.pml4->entries[0] = reinterpret_cast<uptr>(value.pdpt) | present | writable | user;
     kernel_slots.visit([&](usize i) { value.pdpt->entries[i] = kernel_pdpt[i]; });
     value.pdpt->entries[1] = reinterpret_cast<uptr>(value.directory) | present | writable | user;
-    for (const auto& mapping : mappings)
+    auto open = [&](usize index) -> Result<u64*>
     {
-        ok::smp::rcu_checkpoint();
-        if (!mapping.flags && !mapping.deferred)
-        {
-            continue; // PROT_NONE owns backing without a PTE.
-        }
-        auto& directory_entry = value.directory->entries[(mapping.virtual_address >> 21) & 511];
+        auto& directory_entry = value.directory->entries[index];
         if ((directory_entry & present) == 0)
         {
             auto table = allocate_table();
             if (!table)
             {
-                return fail(table.status());
+                return table.status();
             }
             directory_entry = reinterpret_cast<uptr>(table.value()) | present | writable | user;
-            value.tables.add((mapping.virtual_address >> 21) & 511);
+            value.tables.add(index);
         }
-        if (!mapping.flags)
-        {
-            continue; // A reservation needs its table before first touch.
-        }
-        reinterpret_cast<Table*>(directory_entry & address_mask)->entries[(mapping.virtual_address >> 12) & 511] =
-            leaf_entry(mapping);
+        return &reinterpret_cast<Table*>(directory_entry & address_mask)->entries[0];
+    };
+    if (auto status = build_leaves(mappings, open, leaf_entry); !status)
+    {
+        return fail(status);
     }
     {
         const SpacesGuard guard(spaces_lock);
@@ -710,8 +696,7 @@ static void bump_generation(Space& value)
 // Writer order (the owning process's mm held) for the present leaves of
 // `mappings`. Ordinary permission changes are published in place, then the TLB
 // generation moves and quiesce_root returns. A frame or W^X switch is
-// cleared first and installed only after quiesce_root, then the generation
-// moves again: no CPU reaches the old and the new frame at the same time. A
+// cleared first and installed only after quiesce_root: no CPU reaches the old and the new frame at the same time. A
 // user access in the gap faults (the runtime resumes it once the page is
 // mapped) and a kernel copy fails (uaccess retries). A CPU that cached an old
 // translation drops it at its next entry: an untagged CR3 load flushes it,
@@ -719,6 +704,8 @@ static void bump_generation(Space& value)
 // caller frees what an old entry reached only after this returns.
 static Status rewrite(const AddressSpace& space, Space& value, MappingView mappings)
 {
+    LeafCursor<u64, 512> cursor;
+    auto leaf_at = [&](uptr address) { return cursor.get(address, [&](uptr base) { return leaf_word(value, base); }); };
     Status result{};
     usize changed = 0, moved = 0, done = 0;
     for (; done < mappings.size(); ++done)
@@ -734,7 +721,7 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
             result = Status::invalid_argument("invalid native user-page remap");
             break;
         }
-        auto* entry = leaf_word(value, mapping.virtual_address);
+        auto* entry = leaf_at(mapping.virtual_address);
         const auto old = entry ? std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) : 0;
         if ((old & present) == 0)
         {
@@ -766,13 +753,13 @@ static Status rewrite(const AddressSpace& space, Space& value, MappingView mappi
         {
             continue;
         }
-        auto* entry = leaf_word(value, mapping.virtual_address);
+        auto* entry = leaf_at(mapping.virtual_address);
         if (std::atomic_ref<u64>{*entry}.load(std::memory_order_relaxed) == 0)
         {
             std::atomic_ref<u64>{*entry}.store(leaf_entry(mapping), std::memory_order_release);
         }
     }
-    bump_generation(value);
+    // Non-present entries cannot leave a cached x86 translation.
     return result;
 }
 
@@ -838,10 +825,17 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
         const AddressSpace& space;
         Space& value;
         StagedTables<Table> staged{};
+        LeafCursor<u64, 512> cursor{};
+
+        u64* word(uptr address)
+        {
+            return cursor.get(address, [&](uptr base) { return leaf_word(value, base); });
+        }
 
         void install(usize index, Table* table)
         {
             install_table(value, index, table);
+            cursor.installed();
         }
 
         Status prepare(const PageMapping& page, bool described)
@@ -854,7 +848,7 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             {
                 return {}; // PROT_NONE owns backing without a PTE.
             }
-            auto* entry = leaf_word(value, page.virtual_address);
+            auto* entry = word(page.virtual_address);
             if (!entry)
             {
                 return staged.stage((page.virtual_address >> 21) & 511, allocate_table);
@@ -866,15 +860,12 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
 
         void write(const PageMapping& page)
         {
-            std::atomic_ref<u64>{*leaf_word(value, page.virtual_address)}.store(
-                leaf_entry(page),
-                std::memory_order_release
-            );
+            std::atomic_ref<u64>{*word(page.virtual_address)}.store(leaf_entry(page), std::memory_order_release);
         }
 
         void clear(uptr address)
         {
-            std::atomic_ref<u64>{*leaf_word(value, address)}.store(0, std::memory_order_release);
+            std::atomic_ref<u64>{*word(address)}.store(0, std::memory_order_release);
         }
 
         void settle()
@@ -882,14 +873,11 @@ Status update_space(const AddressSpace& space, MappingView previous, MappingView
             bump_generation(value);
             smp::quiesce_root(space.root);
         }
-
-        void publish()
-        {
-            bump_generation(value);
-        }
     };
 
-    return update_tables(previous, next, Tables{space, *value});
+    // The old leaf was already invalidated on removal. x86 does not
+    // cache a non-present translation, even under a retained PCID.
+    return update_tables<false, false>(previous, next, Tables{space, *value});
 }
 
 // Driver-backed pages (execution.hpp). The attribute selects a PAT entry:
@@ -986,7 +974,6 @@ Status destroy_space(AddressSpace& space)
     {
         const SpacesGuard guard(spaces_lock);
         static_cast<void>(spaces.retire(*value));
-        value->tlb.changed();
     }
     smp::quiesce_root(space.root);
     const auto released = release_tables(*value);

@@ -11,6 +11,8 @@ namespace ok::user::native
 {
 template <abi::linux_user::Profile Selected>
 class SharedNativeCapture;
+template <abi::linux_user::Profile Selected>
+class SyscallOriginTable;
 
 // Private serialized service-loop prototype. This owns copied statx requests;
 // it neither parks a kernel stack nor publishes a signal instruction restart.
@@ -49,6 +51,14 @@ public:
         {
             return status;
         }
+        return prepare_validated(thread);
+    }
+
+private:
+    friend class SyscallOriginTable<Selected>;
+
+    Status prepare_validated(const sched::ThreadControlBlock& thread)
+    {
         auto& record = records_[thread.entry_stack.slot];
         if (record.pending)
         {
@@ -66,6 +76,7 @@ public:
         return {};
     }
 
+public:
     // What prepare checks that exec's retirement does not settle first (it
     // cancels a pending request), for exec to check before it evicts siblings.
     [[nodiscard]] Status preflight_prepare(Lease lease) const

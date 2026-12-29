@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/kernel_entry_stack.hpp"
 #include "ok/core/types.hpp"
 #include "ok/memory/owner_rows.hpp"
@@ -93,7 +94,7 @@ public:
 
     static constexpr usize page_size = 4096;
 #ifdef OK_HOSTED_LOCK_MODEL
-    static inline thread_local usize full_checks{};
+    static inline thread_local usize full_checks{}, guard_words{};
 #endif
     static constexpr usize usable_bytes = 65536;
     static constexpr usize canary_bytes = page_size;
@@ -703,12 +704,20 @@ private:
     void set_canaries(usize slot, u64 generation)
     {
         auto* bytes = reinterpret_cast<std::byte*>(records_[slot].lower - canary_bytes);
-        for (usize i = 0; i < canary_bytes; i += sizeof(u64))
+        constexpr usize period = 256;
+        for (usize i = 0; i < period; i += sizeof(u64))
         {
             const auto word = canary(slot, generation, i);
+#ifdef OK_HOSTED_LOCK_MODEL
+            ++guard_words;
+#endif
             __builtin_memcpy(bytes + i, &word, sizeof(word));
-            __builtin_memcpy(bytes + canary_bytes + usable_bytes + i, &word, sizeof(word));
         }
+        for (usize size = period; size < canary_bytes; size *= 2)
+        {
+            bulk::copy(bytes + size, bytes, size);
+        }
+        bulk::copy(bytes + canary_bytes + usable_bytes, bytes, canary_bytes);
     }
 
     [[nodiscard]] Status check_canaries(usize slot) const
@@ -825,6 +834,11 @@ private:
 
     static void scrub(uptr base, usize bytes)
     {
+        if constexpr (bulk::detail::strings)
+        {
+            bulk::fill(reinterpret_cast<void*>(base), 0, bytes);
+            return;
+        }
         using Word [[gnu::may_alias]] = uptr;
         auto* words = reinterpret_cast<volatile Word*>(base);
         for (usize i = 0; i < bytes / sizeof(Word); i += 8)

@@ -210,7 +210,8 @@ void count_entry(std::atomic<uptr> EntryCpu::* counter);
 struct ProcessCost
 {
     void (*after_snapshot)(sched::ProcessResources&){};
-    usize owner_batches{}, checked_frames{}, release_batches{};
+    usize owner_batches{}, checked_frames{}, release_batches{}, zero_batches{}, image_batches{}, image_hits{},
+        fault_holds{}, lookups{}, map_rebuilds{};
     usize fork_batches{}, owners{}, areas{}, aliases{}, retirement{}, zero_bytes{}, image_bytes{}, protects{},
         protected_pages{};
 };
@@ -1478,10 +1479,6 @@ bool same_space(const hw::AddressSpace& a, const hw::AddressSpace& b);
 // Counts translation_writer_asserts when a translation writer on a published
 // space runs without its owner's mm.
 void check_translation_writer(const sched::ProcessResources& resources, const char* site);
-// A user page fault of the process that owns `resources`, under its mm: a
-// write to a withheld page, or a fault on a translation replaced meanwhile.
-// True when the thread may resume.
-bool resolve_user_fault(sched::ProcessResources& resources, const hw::Trap& trap, u32 translations);
 // Kept free below the main stack, as Linux does (stack_guard_gap).
 inline constexpr usize stack_gap = 256 * hw::page_size;
 [[nodiscard]] uptr stack_floor(const sched::ProcessResources& resources);
@@ -1510,6 +1507,13 @@ enum class ModuleFaultResult : u8
     bus_error,    // The module refused the page (SIGBUS).
     segmentation, // The access is not permitted (SIGSEGV).
 };
+// Ordinary faults resolve under one mm hold. File callbacks run outside it.
+bool resolve_user_fault(
+    sched::ProcessResources& resources,
+    const hw::Trap& trap,
+    u32 translations,
+    ModuleFaultResult* file = nullptr
+);
 // A user fault in a module file mapping: asks the module for the frame with
 // no lock held and installs it under mm, asking again after a zap or unmap
 // that raced it. `translations` is the mm translation sequence the entry saw.

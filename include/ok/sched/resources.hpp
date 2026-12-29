@@ -527,6 +527,96 @@ public:
     }
 
     Status add_area(memory::VmArea area);
+
+    // A uniform native edit needs at most two surviving edges and one new
+    // area. Preflight capacity before the backend changes any translation.
+    template <typename Publish>
+    Status edit_native(FilePages& pool, uptr begin, uptr end, usize permissions, Publish publish)
+    {
+        if (begin >= end)
+        {
+            return Status::invalid_argument("invalid memory map edit");
+        }
+        usize first = begin ? above(begin - 1) : 0;
+        if (first && areas_[first - 1].base + areas_[first - 1].length >= begin)
+        {
+            --first;
+        }
+        const auto last = above(end);
+        std::array<memory::VmArea, 3> edges;
+        usize n = 0;
+        auto add = [&](uptr base, uptr limit, usize access)
+        {
+            if (n && edges[n - 1].base + edges[n - 1].length == base && edges[n - 1].permissions == access)
+            {
+                edges[n - 1].length += limit - base;
+            }
+            else
+            {
+                edges[n++] = {base, limit - base, access};
+            }
+        };
+        if (first < last && areas_[first].base < begin)
+        {
+            const auto& left = areas_[first];
+            add(left.base, begin, left.permissions);
+        }
+        if (permissions)
+        {
+            add(begin, end, permissions);
+        }
+        if (first < last)
+        {
+            const auto& right = areas_[last - 1];
+            if (right.base + right.length > end)
+            {
+                add(end, right.base + right.length, right.permissions);
+            }
+        }
+        const usize total = count_ - (last - first) + n;
+        if (count_ <= local)
+        {
+            pool_ = &pool;
+        }
+        if (!areas_.ensure(pool_, total))
+        {
+            areas_.trim(count_);
+            return Status::no_memory("native VM area capacity exceeded");
+        }
+        if (auto status = publish(); !status)
+        {
+            areas_.trim(count_);
+            return status;
+        }
+        if (total < count_)
+        {
+            for (usize i = last; i < count_; ++i)
+            {
+                areas_[i - (count_ - total)] = areas_[i];
+            }
+        }
+        else if (total > count_)
+        {
+            for (usize i = count_; i > last; --i)
+            {
+                areas_[i - 1 + (total - count_)] = areas_[i - 1];
+            }
+        }
+        for (usize i = 0; i < n; ++i)
+        {
+            areas_[first + i] = edges[i];
+        }
+        count_ = total;
+        areas_.trim(count_);
+        return {};
+    }
+
+    [[nodiscard]] usize first_ending_after(uptr address) const
+    {
+        const auto index = above(address);
+        return index && areas_[index - 1].contains(address) ? index - 1 : index;
+    }
+
     void merge_neighbours();
     Status clone_from(const MemoryMap& source);
     Status replace_with(memory::VmArea area);

@@ -1313,7 +1313,9 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             return fail(status);
         }
     }
-    for (uptr address = stack_top - stack_size + cold * hw::page_size; address < stack_top; address += hw::page_size)
+    const auto first_hot = image.pages.size();
+    const uptr hot_begin = stack_top - stack_size + cold * hw::page_size;
+    for (uptr address = hot_begin; address < stack_top; address += hw::page_size)
     {
         if (auto status = allocate(image.pages, address, hw::page_read | hw::page_write); !status.ok())
         {
@@ -1329,6 +1331,32 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     {
         return fail(status);
     }
+    // The admitted stack follows all segments. Index its resident suffix
+    // directly, even when a later clock mapping moves directory storage.
+    auto stack_store = [&](uptr address, const void* data, usize count) -> Status
+    {
+        if (address < hot_begin || address > stack_top || count > stack_top - address)
+        {
+            return Status::fault("initial stack write exceeds backed pages");
+        }
+        const auto* source = static_cast<const std::byte*>(data);
+        while (count)
+        {
+            const auto index = first_hot + (address - hot_begin) / hw::page_size;
+            const auto offset = address % hw::page_size;
+            if (index >= image.pages.size() || image.pages[index].virtual_address != address - offset
+                || !image.pages[index].physical_address || !(image.pages[index].flags & hw::page_write))
+            {
+                return Status::fault("initial stack lost its backing");
+            }
+            const auto chunk = count < hw::page_size - offset ? count : hw::page_size - offset;
+            copy_bytes(reinterpret_cast<void*>(image.pages[index].physical_address + offset), source, chunk);
+            address += chunk;
+            source += chunk;
+            count -= chunk;
+        }
+        return {};
+    };
     // Strings ascend from argv[0] to the last environment string, as on Linux.
     const uptr strings_begin = stack_top - string_bytes;
     uptr sp = strings_begin;
@@ -1340,7 +1368,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             {
                 const auto text = environment ? args.envp(i) : args.argv(i);
                 // Arguments owns the trailing NUL as well.
-                if (auto status = store(image.pages, cursor, text.data(), text.size() + 1); !status.ok())
+                if (auto status = stack_store(cursor, text.data(), text.size() + 1); !status.ok())
                 {
                     return status;
                 }
@@ -1364,12 +1392,12 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
     if (image.personality == Personality::linux)
     {
         sp -= path.size() + 1;
-        if (auto status = store(image.pages, sp, path.data(), path.size()); !status.ok())
+        if (auto status = stack_store(sp, path.data(), path.size()); !status.ok())
         {
             return fail(status);
         }
         const char terminator = 0;
-        if (auto status = store(image.pages, sp + path.size(), &terminator, 1); !status.ok())
+        if (auto status = stack_store(sp + path.size(), &terminator, 1); !status.ok())
         {
             return fail(status);
         }
@@ -1384,7 +1412,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
             return fail(Status::would_block("incomplete AT_RANDOM entropy"));
         }
         sp -= random.size();
-        if (auto status = store(image.pages, sp, random.data(), random.size()); !status.ok())
+        if (auto status = stack_store(sp, random.data(), random.size()); !status.ok())
         {
             return fail(status);
         }
@@ -1433,7 +1461,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         uptr cursor = sp, string = strings_begin;
         auto word = [&](uptr value) -> Status
         {
-            const auto status = store(image.pages, cursor, &value, sizeof(value));
+            const auto status = stack_store(cursor, &value, sizeof(value));
             cursor += sizeof(value);
             return status;
         };
@@ -1468,7 +1496,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         static_assert(auxv_capacity <= std::tuple_size_v<decltype(image.vectors.auxiliary)>);
         image.vectors.auxiliary_bytes = auxv_bytes;
         copy_bytes(image.vectors.auxiliary.data(), auxv.data(), auxv_bytes);
-        if (auto status = store(image.pages, cursor, auxv.data(), auxv_bytes); !status.ok())
+        if (auto status = stack_store(cursor, auxv.data(), auxv_bytes); !status.ok())
         {
             return fail(status);
         }
@@ -1697,15 +1725,11 @@ Status install(
     thread.native_deadline.cancel();
     thread.wait_registration.cancel();
     process.memory_map() = std::move(image.memory);
-    if (auto status = syscall_origins.prepare(thread); !status)
+    if (auto status = syscall_origins.prepare_image(thread, vfs_continuations); !status)
     {
         return fail_prepare(status);
     }
     origin_prepared = true;
-    if (auto status = vfs_continuations.prepare(thread); !status)
-    {
-        return fail_prepare(status);
-    }
 #ifdef OK_PRIVATE_PPC32_SIGNAL
     if (image.personality == Personality::linux && !private_ppc_initial(process, thread, image.signal_image))
     {
@@ -2274,15 +2298,15 @@ i64 exec_image(
         return error(status); // The quota survives exec.
     }
     auto context = kernel.arch().make_user_context({image.value().frame.pc, image.value().frame.sp});
+    auto& caller = *kernel.scheduler().find_thread(pid, calling_tid);
 #ifdef OK_PRIVATE_POLL_MASK
-    const auto& mask_owner = *kernel.scheduler().find_thread(pid, calling_tid);
+    const auto& mask_owner = caller;
     const auto inherited_mask =
         signal_waits.find(mask_owner) ? signal_waits.exec_mask(mask_owner) : poll_signal_masks.exec_mask(mask_owner);
 #else
-    const auto inherited_mask = kernel.scheduler().find_thread(pid, calling_tid)->native_signal_mask;
+    const auto inherited_mask = caller.native_signal_mask;
 #endif
-    const auto inherited_affinity =
-        kernel.scheduler().thread_affinity(*process, *kernel.scheduler().find_thread(pid, calling_tid));
+    const auto inherited_affinity = kernel.scheduler().thread_affinity(*process, caller);
     // The old image owns these leases through commit, including the surviving leader's.
     std::array<RetainedEntryStack, sched::max_threads_per_process> old_owners{};
     usize old_owner_count{};
@@ -2297,8 +2321,8 @@ i64 exec_image(
     && (defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || defined(__arm__) || defined(__riscv)       \
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
     const auto personality_before_exec = process->resources().personality;
-    auto* pending_before_exec = private_signal_queue(*kernel.scheduler().find_thread(pid, calling_tid));
-    const auto altstack_before_exec = *private_signal_altstack(*kernel.scheduler().find_thread(pid, calling_tid));
+    auto* pending_before_exec = private_signal_queue(caller);
+    const auto altstack_before_exec = *private_signal_altstack(caller);
 #endif
     ExecRetirement retirement{*process, calling_tid};
     VfsImageRetirement vfs_retirement;

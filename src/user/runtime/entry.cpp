@@ -5276,20 +5276,12 @@ user_entry:
             auto fault =
                 linux ? linux_fault<profile>(cause, running->native_frame, instruction) : sched::PendingSignalInfo{};
             const bool paging = !fault.signal && cause.kind == hw::TrapKind::page_fault;
-            const auto file = paging ? resolve_file_fault(process->resources(), cause.fault_address, translations)
-                                     : ModuleFaultResult::none;
-            if (file == ModuleFaultResult::resolved)
-            {
-                // Retry the load or store.
-            }
-            else if (
-                paging && file == ModuleFaultResult::none
-                && resolve_user_fault(process->resources(), cause, translations)
-            )
+            auto file = ModuleFaultResult::none;
+            if (paging && resolve_user_fault(process->resources(), cause, translations, &file))
             {
                 smp::count_syscall_family(smp::KernelFamily::cow_fault, !lock.held(), false, false);
             }
-            else
+            else if (file != ModuleFaultResult::resolved) // Otherwise retry the load or store.
             {
                 lock.take();
 #if defined(OK_STEP_SIGNALS)

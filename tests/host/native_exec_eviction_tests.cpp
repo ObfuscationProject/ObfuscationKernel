@@ -1215,6 +1215,7 @@ void thread_cost(Kernel& kernel)
     EXPECT(!r.memory.allows_user_access(stack.value(), 1, memory::page_write));
     EXPECT(r.memory.allows_user_access(stack.value() + 2 * page, size - 2 * page, memory::page_write));
     EXPECT(native::resolve_user_access(r.native_space, stack.value() + size - 2 * page, 1, true, nullptr));
+    const auto words = native::entry_stacks.guard_words;
     const auto before = native::entry_stacks.full_checks;
     auto result = kernel.scheduler().create_thread_prepared(
         group.pid,
@@ -1228,7 +1229,8 @@ void thread_cost(Kernel& kernel)
     EXPECT(native::retire_native_thread(created));
     const auto retired = native::entry_stacks.full_checks;
     std::printf("cost model=thread prepare_checks=%zu retire_checks=%zu\n", prepared - before, retired - prepared);
-    EXPECT(prepared - before == 2 && retired - prepared == 1);
+    EXPECT(prepared - before == 1 && retired - prepared == 1);
+    EXPECT(native::entry_stacks.guard_words - words == 32);
     EXPECT(!native::entry_stacks.validate_inactive(lease, {group.pid, result.value()}));
     EXPECT(native::native_munmap(r, stack.value(), size));
     EXPECT(native::page_pool.charged() == charges);
@@ -1243,7 +1245,7 @@ void thread_cost(Kernel& kernel)
         cost.owner_batches,
         cost.release_batches
     );
-    EXPECT(!protection_runs && !cost.areas && !cost.owners && !cost.retirement);
+    EXPECT(!protection_runs && !cost.map_rebuilds && !cost.areas && !cost.owners && !cost.retirement);
     EXPECT(cost.owner_batches == 1 && cost.checked_frames == 1 && cost.release_batches == 1);
     retire(kernel, group.pid);
 }
@@ -1291,6 +1293,7 @@ void lifecycle_cost(Kernel& kernel, bool dynamic)
         const bool fork = number == OK_SYS_FORK;
         const bool exec = number == OK_SYS_EXECVE;
         EXPECT(complete == fork);
+        EXPECT(!exec || c.lookups <= (dynamic ? 2u : 1u));
         EXPECT(!f.leaves && f.slots <= (fork ? 6u : exec ? 0u : 9u));
         EXPECT(!c.areas && !c.aliases);
         constexpr usize cold = 15;
@@ -1760,10 +1763,12 @@ void cached_text(Kernel& kernel)
     const auto reads = native::process_cost.image_bytes;
     const auto generation = b.mm.translation_sequence.load();
     const auto warm_before = native::page_pool.reserved_count();
+    native::process_cost.image_batches = native::process_cost.image_hits = 0;
     EXPECT(fault(b, 9) == native::ModuleFaultResult::resolved);
     const auto warm = warm_before - native::page_pool.reserved_count();
     const usize updates = b.mm.translation_sequence.load() - generation;
     EXPECT(warm == 16 && updates == 1);
+    EXPECT(native::process_cost.image_batches == 1 && native::process_cost.image_hits == 16);
     for (usize i = 1; i <= 16; ++i)
     {
         EXPECT(b.native_pages[i].physical_address == a.native_pages[i].physical_address);

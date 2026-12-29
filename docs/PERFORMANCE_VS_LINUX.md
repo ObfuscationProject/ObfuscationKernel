@@ -54,7 +54,9 @@ Use the table here in place of the original VM estimates in sections 4–5.
 `968292c4`, x86_64 release, one CPU, QEMU icount, rounded median virtual
 nanoseconds per operation (roughly guest instructions). The projections
 assume a warm process, COW fork and unchanged syscall entry. They are
-predictions for the next paired run. No post-change guest timings are available.
+historical projections. The [fault and lifetime follow-up](qualification/astra-faultcost.md)
+gives the subsequent work counts and the caller's newer fork/exec comparison.
+The changes in that follow-up still need a paired guest run.
 
 | Operation | Before | Expected after |
 |---|---:|---:|
@@ -71,22 +73,22 @@ predictions for the next paired run. No post-change guest timings are available.
 62k in the map/unmap and protect pairs. Untouched mappings avoid the
 roughly 58k increase from one to sixteen eager pages. The remaining work
 includes area edits and moving an ordered suffix when the record count
-changes. Writing all sixteen pages still pays for sixteen zeroes, plus two
-first-touch traps, so this case can regress. Compare it separately after
-entry changes. The wider lifecycle ranges assume a scrubbed kernel stack
+changes. The projection assumed two first-touch traps for sixteen pages. With
+headroom a sequential touch can now cover all sixteen in one trap.
+Compare it separately after entry changes. The wider lifecycle ranges assume a scrubbed kernel stack
 is reused, a small fraction of the thread stack is touched, and ordinary
 fork still builds an independent set of tables. Sixteen individual child
 writes still incur COW traps. Exec depends heavily on how many code pages
 are touched and whether a live immutable archive mapping can supply them.
 
 **Hosted model counts.** `native_vm_tests` checks a 16-page cold pair
-with zero pool allocations in existing capacity, an eight-page first
-touch and one update per 16-page protection change. In
+with zero pool allocations in existing capacity, one 16-page first
+touch with headroom, a single page under pressure and one update per
+16-page protection change. In
 `native_exec_eviction_tests` the 18-record parent needs two private
 retain batches and one parent protect. The old 36 individual frame
 ownership checks disappear. Borrowed vfork constructs no child directory
-or root. The small exec fixture zeros 8 KiB of initial stack instead of
-64 KiB. Two executions and a private file mapping share one cold text
+or root. The small exec fixture zeros 4 KiB of initial stack. Two executions and a private file mapping share one cold text
 fill while the next code page stays absent. On a warm kernel stack,
 release still scrubs the complete run. Reserve skips the old 72 KiB clear
 and rewrites both guards. Hosted tests exercise counts and failure paths.

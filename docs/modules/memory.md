@@ -209,13 +209,15 @@ the memory layer is safe for callers that do not hold the big kernel lock
 Each process's address space has a class B gate, `ProcessResources::mm` (rank
 `mm`): VM records, the program break, the memory limits and the publication of
 `native_space` (a seqcount) change under it. Writers hold the gate during
-`remap`, `protect`, `update_space` and `destroy_space`. Ordinary anonymous mmap reserves
+`remap`, `protect`, `update_space` and `destroy_space`. Anonymous mmap reserves
 user quota, physical backing and directory records. Large inaccessible
 Linux mappings can start with just an area, as described below. A hardware fault
-commits a frame under mm, then tries up to seven contiguous neighbours
-with the same access. Kernel copies populate only pages in the requested
-transfer, including for linked images. Each
-translation is published only after zeroing. A failed table update restores
+commits the faulting page and up to 15 consecutive reservations with the
+same mode. If either unpromised physical memory or unused user quota is
+smaller than that window, it commits just the faulting page. One pool hold
+and one nested frame hold convert the exact prefix. Zeroing runs outside
+both locks, before publication. Kernel copies stay within the requested
+transfer, including for linked images. A failed table update restores
 both records and charges. Eager file fills run outside mm, followed by
 a placement and quota recheck under mm.
 
@@ -245,10 +247,14 @@ contiguous pages of one area with one table update. The window can extend
 backward by up to eight cache hits. On a miss, the first four pages from the
 fault forward may need a copy. All other neighbours require hits. Each copy
 zeroes padding and each hit acquires a generation-checked reference under
-the cache lock. A failed update returns each reference or restores its
+the cache lock. A warm window validates and retains the matching prefix
+in one pool visit. A failed update returns each reference or restores its
 reservation before a single-page retry on memory pressure. The cache owns
 no extra frames and a private write always copies away from it. Mutable
 files, including durable ext4 files, retain eager file-byte snapshots.
+Private snapshots clear the partial page past EOF. Full pages are filled
+before publication and need no preliminary clear. A failed read discards
+the unpublished snapshot.
 
 User translations are reached through windows (`ok/smp/bringup.hpp`). A user
 entry opens a user window, and every kernel user access (`copy_*_user`,
@@ -267,8 +273,9 @@ retries, with a final attempt holding mm.
 On i386, x86_64, aarch64, arm32, rv32 and rv64, each space tracks the
 directory slots that own leaf pages. Deferred mappings acquire any missing
 leaf tables at admission and leave their entries absent until touch.
-The index includes leaves added by
-mapping updates and device faults. Unmapping the last page keeps its leaf
+A range edit reuses its last leaf table until it crosses a directory
+boundary. A staged installation drops a cached miss. The index includes
+leaves added by mapping updates and device faults. Unmapping the last page keeps its leaf
 installed. Retirement visits these slots after translation users have left.
 ARM32 tracks a group of four coarse tables per backing page. On x86_64 each
 new zeroed PDPT receives just the present supervisor slots from boot and
@@ -276,7 +283,7 @@ the new user directory.
 
 Exec and exit validate exact frame tokens in runs of up to 64 before
 destroying the space. After the table drains, ordinary references retire
-in bounded runs under the pool lock. File aliases follow their provider's
+in bounded runs under the pool and frame locks. File aliases follow their provider's
 release protocol. A failed discharge records the consumed prefix and the
 owners still pending for retry. Failed table retirement still pins the
 borrowed directory. Unmap uses the same release path for its validated
@@ -436,7 +443,11 @@ frame uses the native user quota, with one address-space charge per alias.
 The fixed runtime tables hold 64 files, 1024 distinct pages and 4096
 aliases in total. Each process can hold at most 1024 aliases across
 ordinary shared files, including staged mappings and pages beyond EOF.
-Fork charges the child separately. Retirement and rollback return the
+Fork charges the child separately. Under the existing alias lock, a hash
+of the owning process selects a chain of exact owner pointers. A new alias
+uses a recycled slot or the next unused one. Back links allow direct
+unlinking. A detached link keeps its successor until slot reuse so an
+in-progress write-back walk can advance. Retirement and rollback return the
 alias slots. Unwritten pages retain their file slots even after close.
 With 64 such linked files, mapping a new shared file returns ENOMEM
 until a slot is reclaimed. All pages, including inaccessible ones, are allocated

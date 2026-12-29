@@ -283,8 +283,11 @@ use separate rules.
 global allocator, and an entry needs no lock or handshake.
 
 - Every space carries a `TlbSpaceTag`. Its generation advances under
-  `spaces_lock` after revocation and before `quiesce_root`. Installing new
-  leaves advances it again for CPUs that entered during the gap.
+  `spaces_lock` after revocation and before `quiesce_root`. AArch64
+  and RV64 also advance it on installation for CPUs entering during
+  the gap. On x86_64 a non-present entry supplies no cached translation.
+  An insertion into an empty leaf needs no PCID generation change. A
+  replacement still drains the old leaf before installing its successor.
 - On rv64, publishing executable code also requires quiescence for additions.
   A hart that entered while a writable leaf was draining may have fenced
   before the last write, so a same-frame write-to-execute switch drains old
@@ -299,9 +302,14 @@ global allocator, and an entry needs no lock or handshake.
 - Exit returns to the kernel translation without invalidating. CPUs inside a
   user window are covered by `quiesce_root`; CPUs that ran a space earlier
   catch up at their next entry.
-- A destroyed space's leftover entries, walk-cache entries included, are never
-  used again: hardware uses only the current tag, and a tag becomes current for
-  another space only after it was invalidated.
+- Retirement closes the slot to entrants and drains active windows before
+  table release. A dead space needs no generation change. Its leftover
+  entries, including walk-cache entries, cannot be selected again. Reassigning
+  the hardware tag to another space still invalidates it first.
+- On ARM32, RV32, LoongArch, MIPS and PPC, editing an uncached space or
+  changing only absent reservations preserves the current UP context.
+  Eviction from the device cache can affect another space and still
+  invalidates the cached match.
 - Untagged CPUs (x86 without PCID, rv64 with ASIDLEN 0) flush the user TLB on
   every entry.
 
@@ -628,7 +636,10 @@ next full check, at latest on retirement before reuse. Test-point builds
 check both 4 KiB pages at every transition. Inactive epoch lookups check the owner,
 generation, state and quarantine under the pool lock. No hardware writer
 owns the detached view. Preflight, lease top checks and retirement read
-every word using the 256-byte period of the canary pattern.
+every word using the 256-byte period of the canary pattern. Preparation
+expands one period across both guards. The origin and VFS continuation
+records share one full inactive lease check under the kernel lock.
+Independent preparation still checks its own lease.
 The mapped supervisor canaries are separate from the user stack guard.
 With more than one CPU started the interrupt report ends
 with `OK_SMP_CPUS scope=hardware online=N cpuK=<user entries>:<local

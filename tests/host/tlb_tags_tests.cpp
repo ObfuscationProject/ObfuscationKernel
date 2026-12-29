@@ -50,6 +50,10 @@ void check_repeats()
     {
         assert(!single.select(a));
     }
+    single.changed(b);
+    assert(!single.select(a));
+    single.changed(a);
+    assert(single.select(a));
     assert(single.select(b) && single.select(a));
     ++a.generation;
     assert(single.select(a));

@@ -405,6 +405,9 @@ constexpr Status for_each_change(MappingView previous, MappingView next, F&& vis
     usize left = 0, right = 0;
     while (left < previous.size() || right < next.size())
     {
+#ifdef OK_TABLE_VISIT
+        OK_TABLE_VISIT();
+#endif
         const auto* before = left < previous.size() ? &previous[left] : nullptr;
         const auto* after = right < next.size() ? &next[right] : nullptr;
         if (before && after && before->virtual_address == after->virtual_address)
@@ -499,6 +502,97 @@ constexpr bool narrow_change(MappingView& previous, MappingView& next)
     return std::atomic_ref<u64>{entry}.load(std::memory_order_acquire);
 }
 
+// A fresh directory has no active readers. Validate order and access
+// together before allocating anything, then open each leaf table once.
+template <bool Checkpoint = true>
+inline bool admit_mappings(MappingView mappings, auto admissible)
+{
+    if (!mappings.records || !mappings.count || mappings.count > user_window_pages)
+    {
+        return false;
+    }
+    for (usize i = 0; i < mappings.size(); ++i)
+    {
+        if (Checkpoint && !(i % 64))
+        {
+            smp::rcu_checkpoint();
+        }
+        if ((i && mappings[i].virtual_address <= mappings[i - 1].virtual_address) || !admissible(mappings[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The 512-entry backends preallocate even for deferred mappings.
+template <bool Checkpoint = true>
+inline Status build_leaves(MappingView mappings, auto open, auto encode)
+{
+    uptr current = ~uptr{};
+    u64* entries{};
+    for (usize i = 0; i < mappings.size(); ++i)
+    {
+        if (Checkpoint && !(i % 64))
+        {
+            smp::rcu_checkpoint();
+        }
+        const auto& page = mappings[i];
+        if (!page.flags && !page.deferred)
+        {
+            continue;
+        }
+        const auto number = page.virtual_address / page_size;
+        if (current != number / 512)
+        {
+            current = number / 512;
+            auto table = open(current % 512);
+            if (!table)
+            {
+                return table.status();
+            }
+            entries = table.value();
+        }
+        if (page.flags)
+        {
+            entries[number % 512] = encode(page);
+        }
+    }
+    return {};
+}
+
+// One writer owns the directory throughout an edit. An installed leaf
+// survives until space retirement. Drop a cached miss when staging commits.
+template <typename Word, usize Entries>
+class LeafCursor
+{
+public:
+    Word* get(uptr address, auto walk)
+    {
+        constexpr uptr mask = Entries * page_size - 1;
+        static_assert(std::has_single_bit(Entries));
+        const uptr base = address & ~mask;
+        if (base != base_)
+        {
+            base_ = base;
+            entries_ = walk(base);
+        }
+        return entries_ ? entries_ + (address - base) / page_size : nullptr;
+    }
+
+    void installed()
+    {
+        if (!entries_)
+        {
+            base_ = ~uptr{};
+        }
+    }
+
+private:
+    uptr base_{~uptr{}};
+    Word* entries_{};
+};
+
 // Changes arrive in address order. Link the private, zeroed pages through
 // their first two words so staging needs neither extra frames nor a large stack.
 template <typename Table>
@@ -564,7 +658,7 @@ private:
 // A frame or W^X switch first revokes the old leaf and drains its users.
 // Where instruction fetch needs a local fence, even new code in an empty
 // range waits for active CPUs to leave before execute permission appears.
-template <bool SyncCode = false, typename Tables>
+template <bool SyncCode = false, bool PublishNew = true, typename Tables>
 Status update_tables(MappingView previous, MappingView next, Tables&& tables)
 {
     if (next.empty() || !narrow_change(previous, next))
@@ -582,45 +676,60 @@ Status update_tables(MappingView previous, MappingView next, Tables&& tables)
                && !((before->flags & page_write) && (after->flags & page_execute))
                && !((before->flags & page_execute) && (after->flags & page_write)) && !new_code(before, after);
     };
-    if (auto prepared = for_each_change(
+    bool revoke = false, install = false;
+    if (next.empty())
+    {
+        revoke = true;
+    }
+    else
+    {
+        auto prepared = for_each_change(
             previous,
             next,
             [&](const PageMapping* before, const PageMapping* after)
-            { return after ? tables.prepare(*after, before && before->flags) : Status{}; }
+            {
+                revoke |= (before && before->flags) || new_code(before, after);
+                install |= after && after->flags && !in_place(before, after);
+                return after ? tables.prepare(*after, before && before->flags) : Status{};
+            }
         );
-        !prepared)
-    {
-        return tables.staged.discard(prepared);
-    }
-    tables.staged.commit(tables);
-    bool settle = false, drain_writers = false, written = false;
-    static_cast<void>(for_each_change(
-        previous,
-        next,
-        [&](const PageMapping* before, const PageMapping* after)
+        if (!prepared)
         {
-            if (in_place(before, after))
-            {
-                tables.write(*after);
-                settle = true;
-            }
-            else if (before && before->flags)
-            {
-                tables.clear(before->virtual_address);
-                settle = true;
-                if (new_code(before, after) && (before->flags & page_write)
-                    && before->physical_address == after->physical_address)
-                {
-                    drain_writers = true;
-                }
-            }
-            else if (new_code(before, after))
-            {
-                settle = true;
-            }
-            return Status{};
+            return tables.staged.discard(prepared);
         }
-    ));
+        tables.staged.commit(tables);
+    }
+    bool settle = false, drain_writers = false;
+    if (revoke)
+    {
+        static_cast<void>(for_each_change(
+            previous,
+            next,
+            [&](const PageMapping* before, const PageMapping* after)
+            {
+                if (in_place(before, after))
+                {
+                    tables.write(*after);
+                    settle = true;
+                }
+                else if (before && before->flags)
+                {
+                    tables.clear(before->virtual_address);
+                    settle = true;
+                    if (new_code(before, after) && (before->flags & page_write)
+                        && before->physical_address == after->physical_address)
+                    {
+                        drain_writers = true;
+                    }
+                }
+                else if (new_code(before, after))
+                {
+                    settle = true;
+                }
+                return Status{};
+            }
+        ));
+    }
     if (drain_writers)
     {
         // A hart might re-enter during the drain, before the last write.
@@ -630,6 +739,10 @@ Status update_tables(MappingView previous, MappingView next, Tables&& tables)
     {
         tables.settle();
     }
+    if (!install)
+    {
+        return {};
+    }
     static_cast<void>(for_each_change(
         previous,
         next,
@@ -638,12 +751,11 @@ Status update_tables(MappingView previous, MappingView next, Tables&& tables)
             if (after && after->flags && !in_place(before, after))
             {
                 tables.write(*after);
-                written = true;
             }
             return Status{};
         }
     ));
-    if (written)
+    if constexpr (PublishNew)
     {
         tables.publish();
     }
