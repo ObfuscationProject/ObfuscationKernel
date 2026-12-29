@@ -35,5 +35,8 @@ enum class WaitStage
     admitted
 };
 inline void (*model_wait)(WaitStage){};
+inline void (*model_controller)(){};
+inline void (*model_completed)(IrqLine){};
+inline bool model_routed{};
 #endif
 } // namespace ok::interrupt

@@ -36,6 +36,7 @@ static_assert(requires(DeviceIrq<DeviceWait::entropy>& irq) {
 static_assert(requires(EventSequence& event, u64 deadline) {
     signal_event(event);
     wait_for_event(event, event.observe(), deadline, 1);
+    wait_for_event(event, event.observe(), deadline, software_event);
 });
 }
 """

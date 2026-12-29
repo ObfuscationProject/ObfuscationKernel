@@ -489,7 +489,12 @@ Status wait_other_steps(Kernel& kernel)
         kicked = 0;
 #if defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_SMP_START)
         if (start && start.value() < ~u64{0} - sched::quiesce_report_ns
-            && interrupt::wait_for_event(interrupt::step_exit, observed, start.value() + sched::quiesce_report_ns))
+            && interrupt::wait_for_event(
+                interrupt::step_exit,
+                observed,
+                start.value() + sched::quiesce_report_ns,
+                interrupt::software_event
+            ))
         {
             static_cast<void>(interrupt::drain_platform_irqs());
         }

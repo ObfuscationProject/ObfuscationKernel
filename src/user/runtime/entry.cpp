@@ -2477,6 +2477,30 @@ void service_job_signals(Kernel& kernel)
     }
 }
 
+bool service_deadlines(Kernel& kernel)
+{
+    // Due deadlines (spec 4.6): thread keys time out, retry or probe their
+    // wait here; due process keys run their timers below. Poll timeouts,
+    // sleeps and PTY VTIME timers are thread keys, so no step scans them.
+    std::array<u16, sched::max_processes> due_timers;
+    usize due_timer_count = 0;
+    // Publish seat readiness at the expiry sample before completing polls.
+    const auto expiry =
+        expire_at_sample(kernel.scheduler(), [&] { return display_service(kernel); }, due_timers, due_timer_count);
+    if (!expiry)
+    {
+        fail_runtime(expiry.status());
+        return false;
+    }
+    const auto now = expiry.value();
+    kernel.posix().set_monotonic_time(now, arch::clock_resolution_ns());
+#if defined(OK_STEP_SIGNALS)
+    // A picked waiter also checks its own timer key if this pass leaves a backlog.
+    private_timer_service_due(kernel, now, {due_timers.data(), due_timer_count});
+#endif
+    return true;
+}
+
 // Housekeeping (spec 4.10): pending process work and the global
 // wait tables, run by one CPU at a time (the try-only housekeeping token)
 // under the kernel lock, which their tables still need. CPU 0 runs them on
@@ -2585,24 +2609,11 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         started = false;
         return false;
     }
-    // Due deadlines (spec 4.6): thread keys time out, retry or probe their
-    // wait here; due process keys run their timers below. Poll timeouts,
-    // sleeps and PTY VTIME timers are thread keys, so no step scans them.
-    std::array<u16, sched::max_processes> due_timers;
-    usize due_timer_count = 0;
-    // Publish seat readiness at the expiry sample before completing polls.
-    const auto expiry =
-        expire_at_sample(kernel.scheduler(), [&] { return display_service(kernel); }, due_timers, due_timer_count);
-    if (!expiry)
+    if (!service_deadlines(kernel))
     {
-        fail_runtime(expiry.status());
         return false;
     }
-    now = expiry.value();
-    kernel.posix().set_monotonic_time(now, arch::clock_resolution_ns());
 #if defined(OK_STEP_SIGNALS)
-    // A picked waiter also checks its own timer key if this pass leaves a backlog.
-    private_timer_service_due(kernel, now, {due_timers.data(), due_timer_count});
     // Terminal signals queued by scheduler paths, then kernel signals owed to
     // waits that could not take them, retry here.
     tty_drain_outbox(kernel);
@@ -2614,8 +2625,6 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
         started = false;
         return false;
     }
-#else
-    static_cast<void>(due_timer_count);
 #endif
 #ifdef OK_PRIVATE_POLL_MASK
     // A stop never interrupts a wait; settle the ones only parked threads can take.
@@ -4494,6 +4503,59 @@ bool runtime_detail::repeat_immediate(
 #endif
     return true;
 }
+
+#if defined(OK_KERNEL_FREESTANDING)
+bool wait_for_module_event(interrupt::EventSequence& progress, usize expected, u64 deadline)
+{
+    const auto wait = [&](u64 target) { return interrupt::wait_for_event(progress, expected, target); };
+    if (!runtime_kernel || !started || shutdown_admission_closed || native_shutdown_pending())
+    {
+        return wait(deadline);
+    }
+    auto& kernel = *runtime_kernel;
+    const auto review = []
+    {
+#if defined(OK_STEP_SIGNALS)
+        // A sleeping caller consumes no user CPU timer budget.
+        return private_timer_review_pending(false);
+#else
+        return false;
+#endif
+    };
+    const auto service = [&]
+    {
+        // A teardown holding either gate can itself be waiting for this module.
+        StepLock lock;
+        const bool owned = signal_gate.owned_by_current_cpu();
+        std::optional<HousekeepingTurn> turn;
+        if (!owned || lock.held())
+        {
+            turn.emplace(lock, false);
+        }
+        if (!owned && !signal_gate.try_enter())
+        {
+            return;
+        }
+        if (turn && *turn)
+        {
+            sched::idle_window.reviewing_clock();
+            static_cast<void>(service_deadlines(kernel));
+        }
+        else if (!display_service_due())
+        {
+            if (const auto now = arch::monotonic_nanoseconds())
+            {
+                kernel.scheduler().expire_wait_deadlines(now.value());
+            }
+        }
+        if (!owned)
+        {
+            signal_gate.leave();
+        }
+    };
+    return wait_with_deadlines(kernel.scheduler(), deadline, arch::monotonic_nanoseconds, review, service, wait);
+}
+#endif
 
 // The last step found nothing, and nothing was queued here since: CPU 0's
 // loop may complete waits between its step and its idle wait.

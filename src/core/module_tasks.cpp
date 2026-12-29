@@ -17,6 +17,12 @@
 #include "ok/arch/task_switch.hpp"
 #include "ok/interrupt/platform.hpp"
 #include "ok/smp/bringup.hpp"
+
+namespace ok::user::native
+{
+// Images without a native runtime have no scheduler tickets to expire.
+bool wait_for_module_event(interrupt::EventSequence&, usize, u64) __attribute__((weak));
+} // namespace ok::user::native
 #endif
 
 #include <new>
@@ -92,9 +98,11 @@ struct Platform
 
     static void await(usize expected, u64 deadline)
     {
-        if (interrupt::wait_for_event(progress, expected, deadline))
+        const bool owner = cpu() == 0 && &user::native::wait_for_module_event != nullptr;
+        if (owner ? user::native::wait_for_module_event(progress, expected, deadline)
+                  : interrupt::wait_for_event(progress, expected, deadline))
         {
-            static_cast<void>(interrupt::drain_platform_irqs());
+            interrupt::service_slice_interrupts();
         }
         else
         {

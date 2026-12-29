@@ -414,10 +414,15 @@ not call exports that take the kernel lock (none of the services below do).
 Outside a task the caller samples a shared event sequence before checking
 the condition. Even a wake on an empty queue advances it. CPU 0 runs
 ready work, checks RCU and includes the next module timer in the wait.
-An earlier timer head signals progress. Any caller driving a grace period
-keeps checking it because a quiescent report need not wake the CPU.
-Callers drain IRQs on return and
-retry the predicate. Interruptible waits recheck signals and exits within
+An earlier module timer signals progress. With the native runtime active,
+CPU 0 also opens its idle window before sampling the scheduler head and
+takes the earlier limit. A new earlier scheduler deadline cancels the
+window and kicks a remote owner. CPU 0 services due tickets and process
+timers before sleeping again. If the service locks are busy it retries
+without sleeping past a due head. Any caller driving a grace period keeps
+checking it because a quiescent report need not wake the CPU.
+Callers serve the controller and drain IRQs on return, then retry the
+predicate. Interruptible waits recheck signals and exits within
 1 ms because those need not wake the module queue. If halt admission is
 unavailable, the caller keeps serving local interrupts.
 

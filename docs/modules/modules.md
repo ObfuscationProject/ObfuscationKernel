@@ -51,10 +51,20 @@ three functions in `ok::interrupt` from `ok/interrupt/platform.hpp`.
   registered remote CPU. Publish the completion first. Signals may coalesce.
 - `wait_for_event(EventSequence&, usize expected, u64 deadline, IrqLine line = max_irq_lines)`
   makes one wait attempt. The deadline is absolute monotonic time in ns.
-  All ones means no deadline. A line restricts remote top-half notifications,
-  never the sequence signal. The default accepts any line.
+  All ones means no deadline. A line restricts remote notifications for new
+  and republished IRQ work. The default accepts any line. Sequence signals
+  always reach registered waiters.
 - `poll_device_irq(DeviceBinding&, IrqPoll)` requests bounded queue service
   from the binding's own bottom half.
+
+Use a bound line or the default for any wait that depends on device
+service. On x86_64 with the 8259 fallback, only CPU 0 receives device
+interrupts. Secondary device waits return false even with a deadline.
+Serve local interrupts and poll the device there. For a purely software
+condition that can progress independently of IRQ drains, pass
+`software_event` as the last argument. This skips line subscription and
+allows a secondary to sleep until a software signal, deadline or other
+wake on either PC route.
 
 Keep the event and binding alive until users and callbacks have stopped.
 Sample `EventSequence::observe()` **before** testing readiness. Use the
@@ -101,6 +111,12 @@ uses the kernel's per-line sequence, drains handlers and samples again
 before the caller's next check. The existing `wait()` keeps a bounded
 retry. Always check the request itself, including on shared lines.
 
+For module wait queues and completions outside a kernel task, CPU 0
+also drives scheduler deadlines while the native runtime is active.
+An earlier scheduler timer can end a sleep attempt. Keep the original
+request deadline across rechecks. The [module wait rules](module-services.md)
+describe how these waits run ready tasks and service timers.
+
 For moderation, acknowledge device causes and call
 `poll_device_irq(irq, {notify, one, pending, 64, 200'000})` on every
 invocation, including a deferred pass with no fresh cause. All three
@@ -109,14 +125,19 @@ disables or enables this queue's notifications and completes the required
 device writes. `one(void*)` consumes at most one record and returns false
 on empty. `pending(void*)` checks for work without consuming it. The
 driver supplies DMA synchronization, MMIO ordering and bounded callbacks.
-The kernel checks time between records and limits each call to the smaller
-of the requested and kernel limits (256 records, 1 ms). Both budgets must
-be positive. Defaults are 64 records and 200 µs.
+Both budgets must be positive. Defaults are 64 records and 200 µs,
+capped at 256 records and 1 ms. The first bounded `one` attempt runs even
+if disabling notifications already took the time budget. The kernel
+checks elapsed time between records. Allow for a callback in progress
+and the final pending and rearm checks when choosing the budget.
 
 A busy queue stays suppressed and runs on a subsequent drain. On empty,
 the kernel enables notifications, fences and checks again. A racing
 record suppresses notifications again and schedules another pass. Other
-sharers can still interrupt. The kernel retains no poll callback pointers.
+sharers can still interrupt. Between pending batches the kernel gives
+the local controller a bounded opportunity to deliver fresh interrupts.
+Republishing a retry wakes line and any-line waiters without moving the
+line. The kernel retains no poll callback pointers.
 Handle errors with the driver's normal fallback and quiesce before removal.
 
 The new `EventSequence` holds an atomic machine word and an atomic CPU
@@ -124,8 +145,10 @@ mask. `IrqPoll` holds the three callbacks, record budget and ns limit.
 `DeviceBinding` gains a sequence pointer, affecting derived `DeviceIrq`
 objects. `DeviceCompletion` gains the expected machine word.
 `IrqRouter::Line` gains a deferred-sharer mask. The router adds
-`polling_here`, `defer` and a drain overload with a completion callback.
-Task and wait queue layouts are unchanged.
+`polling_here`, `defer` and drain overloads for completion and retry
+publication. The `software_event` selector is an inline constant. It adds
+no import or storage to a binding. The inline `sched::IdleWindow::cancelled`
+query uses existing state. Task and wait queue layouts are unchanged.
 
 ## Lifecycle
 

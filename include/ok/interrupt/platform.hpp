@@ -178,6 +178,8 @@ private:
 };
 
 void signal_event(EventSequence& event);
+// Only an explicit software event can sleep on a CPU without device lines.
+inline constexpr IrqLine software_event = max_irq_lines + 1;
 // One wait, with an absolute monotonic ns deadline. True means recheck,
 // including after unrelated interrupts. False requires a polling fallback.
 [[nodiscard]] bool wait_for_event(EventSequence& event, usize expected, u64 deadline, IrqLine line = max_irq_lines);

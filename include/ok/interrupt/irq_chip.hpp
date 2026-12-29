@@ -627,8 +627,13 @@ public:
         return drain([](IrqLine) {});
     }
 
-    // Complete the snapshot before dropping running ownership.
     usize drain(auto completed)
+    {
+        return drain(completed, [](IrqLine) {});
+    }
+
+    // Complete under running ownership. Publish retries outside the lock.
+    usize drain(auto completed, auto republished)
     {
         if (smp::current_cpu() >= smp::max_cpus || !any_pending_.exchange(false, std::memory_order_acq_rel))
         {
@@ -639,6 +644,7 @@ public:
         for (IrqLine line = 0; line < max_irq_lines; ++line)
         {
             auto& entry = lines_[line];
+            bool retry = false;
             // The recheck after the handlers: an edge that arrived while they
             // ran (an unmasked I/O APIC line), or a pending flag a concurrent
             // drain left pending, is served now, once. A line that is pending
@@ -648,7 +654,7 @@ public:
             {
                 if (pass == drain_passes)
                 {
-                    republish();
+                    retry = true;
                     break;
                 }
                 // This CPU owns the line until it unmasks it and clears
@@ -667,7 +673,7 @@ public:
                     {
                         // Another CPU (or this one, from inside a handler)
                         // runs the line: it serves the flag at its recheck.
-                        republish();
+                        retry = true;
                         break;
                     }
                     entry.pending.store(false, std::memory_order_relaxed);
@@ -707,9 +713,15 @@ public:
                 entry.running.store(0, std::memory_order_release);
                 if (entry.deferred)
                 {
-                    republish();
+                    retry = true;
                     break;
                 }
+            }
+            if (retry)
+            {
+                any_pending_.store(true, std::memory_order_seq_cst);
+                smp::return_work[0].post();
+                republished(line);
             }
         }
         return serviced;
@@ -772,13 +784,6 @@ public:
     }
 
 private:
-    // CPU 0 may have checked while a drain owned the pending bit.
-    void republish()
-    {
-        any_pending_.store(true, std::memory_order_seq_cst);
-        smp::return_work[0].post();
-    }
-
     using Guard = smp::RankedSpinGuard<smp::LockRank::irq_router>;
 
     struct Handler

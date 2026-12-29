@@ -188,6 +188,8 @@ using PlatformIrqChip = ModelIrqChip;
     return true;
 #elif defined(OK_PLATFORM_IRQ_WAIT) && defined(__x86_64__)
     return arch::x86::ioapic::active();
+#elif defined(OK_IRQ_WAIT_TIME_MODEL)
+    return model_routed;
 #else
     return false;
 #endif
@@ -246,7 +248,7 @@ void bump(std::atomic<usize>& counter, usize amount = 1)
 // The fence orders the pending store before the `waiting_line` loads, against
 // the waiter's opposite order.
 // Follow a sole waiter so the next completion ends its halt directly.
-void wake_waiters(smp::CpuId self, IrqLine line)
+void wake_waiters(smp::CpuId self, IrqLine line, bool follow)
 {
     const u32 others = smp::online_mask() & ~(u32{1} << self);
     if (others == 0)
@@ -266,7 +268,7 @@ void wake_waiters(smp::CpuId self, IrqLine line)
             ++woken;
         }
     }
-    if (woken == 1)
+    if (follow && woken == 1)
     {
         static_cast<void>(router.follow(line, waiter));
     }
@@ -329,6 +331,10 @@ bool admit_halt(const HaltDeadline* idle)
         {
             return false;
         }
+    }
+    if (!idle->loop && smp::current_cpu() == 0 && sched::idle_window.cancelled())
+    {
+        return false;
     }
     if (idle->loop
         && (!sched::idle_window.valid() || smp::return_work[smp::current_cpu()].pending() || events_posted()))
@@ -861,8 +867,16 @@ Status poll_device_irq(DeviceBinding& binding, IrqPoll poll)
     poll.notify(device, false);
     for (usize work = 0; work < poll.budget && work < max_records; ++work)
     {
-        const auto now = arch::monotonic_nanoseconds();
-        if (!now || now.value() - start.value() >= duration || !poll.one(device))
+        // Even suppression and its MMIO flush may consume the time budget.
+        if (work)
+        {
+            const auto now = arch::monotonic_nanoseconds();
+            if (!now || now.value() - start.value() >= duration)
+            {
+                break;
+            }
+        }
+        if (!poll.one(device))
         {
             break;
         }
@@ -1072,7 +1086,9 @@ void InputIrq::post(InputCount count) const
     }
 }
 
-usize drain_platform_irqs()
+namespace
+{
+usize drain_pending_irqs()
 {
     if (retired.load(std::memory_order_acquire))
     {
@@ -1086,7 +1102,14 @@ usize drain_platform_irqs()
         {
             signal_event(line_events[line]);
             signal_event(housekeeping_event);
-        }
+#if defined(OK_IRQ_WAIT_TIME_MODEL)
+            if (model_completed)
+            {
+                model_completed(line);
+            }
+#endif
+        },
+        [](IrqLine line) { wake_waiters(smp::current_cpu(), line, false); }
     );
     if (serviced != 0)
     {
@@ -1095,6 +1118,7 @@ usize drain_platform_irqs()
     }
     return serviced;
 }
+} // namespace
 
 smp::CpuId platform_irq_target(IrqLine line)
 {
@@ -1223,12 +1247,21 @@ void serve_local_interrupts()
 #endif
 }
 
-void service_slice_interrupts()
+namespace
+{
+// A software backlog may keep every halt and user entry closed.
+void serve_controller()
 {
     if (!platform_irqs_started())
     {
         return;
     }
+#if defined(OK_IRQ_WAIT_TIME_MODEL)
+    if (model_controller)
+    {
+        model_controller();
+    }
+#endif
     if (secondary_device_lines())
     {
         serve_local_interrupts();
@@ -1273,9 +1306,25 @@ void service_slice_interrupts()
         claim_platform_irq();
 #endif
     }
+}
+} // namespace
+
+usize drain_platform_irqs()
+{
+    if (!platform_irq_pending())
+    {
+        return 0;
+    }
+    serve_controller();
+    return drain_pending_irqs();
+}
+
+void service_slice_interrupts()
+{
+    serve_controller();
     if (platform_irq_pending())
     {
-        static_cast<void>(drain_platform_irqs());
+        static_cast<void>(drain_pending_irqs());
     }
 }
 
@@ -1334,8 +1383,7 @@ void claim_platform_irq()
 namespace
 {
 // `waits`: the line (waiting_value) or waiting_any a device waiter drains
-// itself, so top halves of it on other CPUs end the wait (wake_waiters); 0
-// for the kernel loop's idle.
+// itself. Zero skips line subscription for idle and software-only waits.
 bool wait_here(u32 waits, HaltDeadline* idle = nullptr)
 {
     auto& self = local_interrupts();
@@ -1354,7 +1402,8 @@ bool wait_here(u32 waits, HaltDeadline* idle = nullptr)
 #endif
     // Only legacy waits lack a completion notification.
     if (router.pending() || (waits != 0 && !idle && router.running())
-        || (!waits && smp::current_cpu() == event_consumer && seat_work_pending.load(std::memory_order_acquire)))
+        || (idle && idle->loop && smp::current_cpu() == event_consumer
+            && seat_work_pending.load(std::memory_order_acquire)))
     {
         self.waiting_line.store(0, std::memory_order_relaxed);
         return true;
@@ -1396,9 +1445,9 @@ bool wait_device(u32 waits, HaltDeadline* deadline = nullptr)
     }
     // A free syscall waits like a kernel-lock holder and drains its bottom
     // halves itself (WP7a).
-    // An event IPI can reach a secondary even on the 8259 fallback.
+    // A software signal needs only an IPI. A device needs a CPU serving its line.
     if (!platform_irqs_started() || !platform_irqs_supported()
-        || (!deadline && smp::current_cpu() != 0 && !secondary_device_lines()))
+        || (waits && smp::current_cpu() != 0 && !secondary_device_lines()))
     {
         return false;
     }
@@ -1435,7 +1484,8 @@ bool wait_for_event(EventSequence& event, usize expected, u64 deadline, IrqLine 
     {
         const EventWait subscription(event, expected);
         HaltDeadline halt{{deadline}, subscription, false};
-        result = wait_device(line < max_irq_lines ? waiting_value(line) : waiting_any, &halt);
+        const auto waits = line == software_event ? 0 : line < max_irq_lines ? waiting_value(line) : waiting_any;
+        result = wait_device(waits, &halt);
     }
     smp::KernelInterruptMask::restore_interrupts(saved);
     return result;
@@ -1792,7 +1842,7 @@ extern "C" void ok_interrupt_top_half(ok::interrupt::IrqLine line)
     if (pending)
     {
         ok::smp::return_work[0].post();
-        wake_waiters(ok::smp::current_cpu(), line);
+        wake_waiters(ok::smp::current_cpu(), line, true);
     }
 }
 

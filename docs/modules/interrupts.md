@@ -64,13 +64,19 @@ returns busy inside a local snapshot of the line. Defer removal of self
 or peer until the snapshot finishes. A failed final mask leaves the
 handler registered for retry.
 
-If the line is already running, a drain leaves it pending. Both that
-path and the two-pass limit republish the summary and post CPU 0.
+If the line is already running, a drain leaves it pending. Every retry
+(running line, two-pass limit or deferred handler) republishes the summary,
+posts CPU 0 and scans line and any-line waiters outside the router lock.
+A waiter can have sampled the completed batch before this publication.
+Only hardware arrivals can move affinity to a sole waiter.
 A handler can use [bounded polling](modules.md#device-completion-and-irq-polling).
 The router combines deferred sharers with the hardware snapshot, drops
 removed sharers and yields the line after a deferred pass. The device
 suppresses its own notifications. The controller reopens the shared line
-unless another hardware interrupt is pending.
+unless another hardware interrupt is pending. Before draining a pending
+batch the CPU serves its local controller once, as for a file slice.
+This bounded service runs without halting or recursively draining, even
+when a busy queue prevents both idle and user entry.
 
 Any CPU can drain pending lines. CPU 0's loop keeps the big kernel lock
 (BKL) during boot and forced dispatch (`smp_unlocked=n`). In the normal
@@ -140,7 +146,9 @@ the waiter's controller until its halt claims it, so no wake is lost. On
 aarch64, rv64 and x86_64 (on the I/O APIC) a driver waiting inside a
 syscall on a secondary CPU can halt there. A caller that already holds the
 kernel lock retains it across the wait. An x86_64 boot left on the 8259
-fallback polls there.
+fallback polls there. This includes finite and unlimited event waits on
+specific lines and on any line. The `software_event` selector omits the
+line subscription for a condition independent of device service.
 
 A line wait alone cannot detect a remote completion that already drained
 the line. For a predicate use `wait_for_event`. Sample before the predicate.

@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace ok;
@@ -2321,6 +2322,18 @@ static void check_event_wait()
             CHECK(smp::receive_ipi() & smp::ipi_device);
         }
     };
+    // The 8259 only reaches CPU 0. An IPI-only event is still usable.
+    {
+        const smp::ScopedHostedCpu here(1);
+        model_routed = false;
+        stage = 3;
+        halts = 0;
+        CHECK(!wait_for_event(event, event.observe(), 100, 7));
+        CHECK(!wait_for_event(event, event.observe(), ~u64{0}, 7));
+        CHECK(!wait_for_event(event, event.observe(), ~u64{0}));
+        CHECK(!halts && wait_for_event(event, event.observe(), ~u64{0}, software_event) && halts == 1);
+    }
+    model_routed = true;
     for (smp::CpuId cpu : {0, 1})
     {
         const smp::ScopedHostedCpu here(cpu);
@@ -2358,6 +2371,20 @@ static void check_event_wait()
         }
     };
     CHECK(wait_for_event(event, event.observe(), 100));
+
+    // An earlier head can have its IPI consumed before the halt.
+    sched::idle_window.begin();
+    model_wait = [](WaitStage point)
+    {
+        CHECK(point != WaitStage::admitted);
+        if (point == WaitStage::armed)
+        {
+            const smp::ScopedHostedCpu other(1);
+            CHECK(sched::idle_window.earlier(true));
+        }
+    };
+    CHECK(wait_for_event(event, event.observe(), 100));
+    sched::idle_window.end();
 
     // Expiry during timer programming and a signal on a spurious retry.
     model_wait = [](WaitStage point)
@@ -2443,8 +2470,9 @@ static void check_event_wait()
             finish_step(active, closed);
         }
     };
-    CHECK(wait_for_event(step_exit, step_exit.observe(), 200) && !active);
+    CHECK(wait_for_event(step_exit, step_exit.observe(), 200, software_event) && !active);
     CHECK(platform_irq_statistics().ticks == ticks);
+    model_routed = false;
     model_wait = nullptr;
     smp::detail::ipi_sender = nullptr;
     smp::detail::ipi_wake = nullptr;
@@ -2461,13 +2489,17 @@ static void check_irq_poll()
     {
         usize records{}, consumed{}, rearmed{};
         bool enabled{true}, race{}, edge{};
-        u64 cost{};
+        u64 cost{}, suppress_cost{};
         DeviceIrq<DeviceWait::block> binding{*this, handle};
 
         static void notify(void* owner, bool enabled)
         {
             auto& q = *static_cast<Queue*>(owner);
             q.enabled = enabled;
+            if (!enabled)
+            {
+                idle_now += q.suppress_cost;
+            }
             if (enabled)
             {
                 ++q.rearmed;
@@ -2512,7 +2544,9 @@ static void check_irq_poll()
 
     unsigned peer{};
     const auto handler = +[](void* context, IrqLine) { ++*static_cast<unsigned*>(context); };
+    smp::detail::online.store(3);
     CHECK(bind_platform_irq(7, IrqTrigger::level, handler, &peer));
+    CHECK(platform_irq_target(7) == 1);
     CHECK(q.binding.request_gate().enter() && bind_device_irq(q.binding, 7, IrqTrigger::level));
     CHECK(!poll_device_irq(q.binding, {Queue::notify, Queue::one, Queue::pending}));
     q.records = 6;
@@ -2531,13 +2565,109 @@ static void check_irq_poll()
     ok_interrupt_top_half(7);
     CHECK(drain_platform_irqs() == 1 && q.records == 2 && peer == 2);
     CHECK(drain_platform_irqs() == 1 && q.enabled && !q.records && peer == 3);
+    // Suppression alone exceeds the time limit on every batch.
+    q.suppress_cost = 101;
+    q.records = 3;
+    ok_interrupt_top_half(7);
+    CHECK(drain_platform_irqs() == 1 && q.records == 2 && !q.enabled);
+    CHECK(drain_platform_irqs() == 1 && q.records == 1 && !q.enabled);
+    CHECK(drain_platform_irqs() == 1 && q.records == 0 && q.enabled);
+    q.suppress_cost = 0;
+
+    // Fresh assertions are held by the controller until the kernel serves it.
+    unsigned unrelated{};
+    CHECK(bind_platform_irq(8, IrqTrigger::level, handler, &unrelated));
+    q.records = 12;
+    ok_interrupt_top_half(7);
+    CHECK(drain_platform_irqs() == 1 && q.records == 9 && !q.enabled);
+    const auto previous = peer;
+    static IrqLine asserted{};
+    model_controller = []
+    {
+        CHECK(asserted);
+        ok_interrupt_top_half(std::exchange(asserted, 0));
+    };
+    asserted = 7;
+    CHECK(drain_platform_irqs() == 1 && !asserted && peer == previous + 1 && q.records == 6);
+    asserted = 8;
+    model_wait = [](WaitStage stage) { CHECK(stage == WaitStage::published); };
+    DeviceCompletion request(q.binding);
+    CHECK(request.wait(~u64{0}) && !asserted && unrelated == 1 && q.records == 3);
+    model_controller = nullptr;
+    model_wait = nullptr;
+    CHECK(drain_platform_irqs() == 1 && q.enabled && !q.records);
+    CHECK(unbind_platform_irq(8, handler, &unrelated));
+
+    // The waiter registers after the line completion, while the remote
+    // drainer owns the summary. Only republication can end this halt.
+    static std::atomic<unsigned> phase{};
+    static EventSequence progress;
+    smp::detail::online.store(3);
+    smp::detail::ipi_sender = [](smp::CpuId cpu, u64) noexcept { CHECK(cpu == 0); };
+    smp::detail::ipi_wake = []() noexcept { ok_interrupt_wake(); };
+    const auto ticks = platform_irq_statistics().ticks;
+    for (const auto line : {IrqLine{7}, IrqLine{max_irq_lines}})
+    {
+        phase = 0;
+        q.records = 4;
+        smp::return_work[0].begin();
+        smp::cpu_record(0).ipi_pending.store(0);
+        model_completed = [](IrqLine done)
+        {
+            CHECK(done == 7 && !platform_irq_pending());
+            phase = 1;
+            while (phase.load() != 2)
+            {
+                std::this_thread::yield();
+            }
+        };
+        model_wait = [](WaitStage stage)
+        {
+            if (stage == WaitStage::admitted)
+            {
+                CHECK(!platform_irq_pending() && !smp::cpu_record(0).ipi_pending.load());
+                phase = 2;
+                while (phase.load() != 3)
+                {
+                    std::this_thread::yield();
+                }
+                CHECK(platform_irq_pending() && (smp::receive_ipi() & smp::ipi_device));
+            }
+        };
+        std::thread drain(
+            []
+            {
+                const smp::ScopedHostedCpu other(1);
+                ok_interrupt_top_half(7);
+                CHECK(drain_platform_irqs() == 1);
+                phase = 3;
+            }
+        );
+        while (!phase.load())
+        {
+            std::this_thread::yield();
+        }
+        CHECK(!q.enabled && q.records == 1);
+        CHECK(wait_for_event(progress, progress.observe(), ~u64{0}, line));
+        CHECK(phase == 3);
+        drain.join();
+        CHECK(platform_irq_target(7) == 1);
+        model_completed = nullptr;
+        CHECK(drain_platform_irqs() == 1 && q.enabled && !q.records);
+    }
+    CHECK(platform_irq_statistics().ticks == ticks);
+    smp::detail::online.store(1);
+    smp::detail::ipi_sender = nullptr;
+    smp::detail::ipi_wake = nullptr;
+    model_wait = nullptr;
+    const auto before_remove = peer;
     q.records = 4;
     ok_interrupt_top_half(7);
     CHECK(drain_platform_irqs() == 1 && platform_irq_pending());
     CHECK(unbind_device_irq(q.binding));
     q.binding.request_gate().leave();
     static_cast<void>(drain_platform_irqs());
-    CHECK(!platform_irq_pending() && peer == 4 && q.records == 1);
+    CHECK(!platform_irq_pending() && peer == before_remove + 1 && q.records == 1);
     CHECK(unbind_platform_irq(7, handler, &peer));
 }
 
@@ -2551,8 +2681,10 @@ static void check_final_flush()
         const smp::ScopedHostedCpu secondary{1};
         DeviceBinding::RequestGate::Guard guard(block.request_gate());
         CHECK(guard.status() && bind_device_irq(block, 9, IrqTrigger::level));
+        model_wait = [](WaitStage) { CHECK(false); };
         DeviceCompletion fallback(block);
         CHECK(fallback.interrupt_mode() && !fallback.wait());
+        model_wait = nullptr;
         CHECK(!fallback.interrupt_mode() && block.bound());
         count_device_wait(fallback);
     }
