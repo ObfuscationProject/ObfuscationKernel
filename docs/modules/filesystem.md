@@ -286,9 +286,12 @@ entry type 6, no blocks, no extent tree and no flags, as Linux and e2fsck
 expect of a special inode), the binding retains the ext4 node (stable while
 retained, so `connect` finds the listener by identity), and the binding's
 release releases it like any retained path, outside the scheduler's
-`ofd_table` lock. `unlink` removes the inode like a blockless file. The
-read-only and non-durable ext4 profiles and the mounted-metadata lane refuse
-socket creation (EOPNOTSUPP). The mounted metadata provider enforces its
+`ofd_table` lock. Rename preserves the socket identity within a directory
+and across directories on the same mount. It may replace another
+non-directory, whose open references keep the old inode alive.
+`unlink` removes the inode like a blockless file. The read-only and
+non-durable ext4 profiles and the mounted-metadata lane refuse socket
+creation (EOPNOTSUPP). The mounted metadata provider enforces its
 31-byte planner limit at lookup, creation, rename and removal
 (`include/ok/fs/ext4/dir.hpp`).
 

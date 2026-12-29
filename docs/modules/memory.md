@@ -343,15 +343,16 @@ alias slots. Unwritten pages retain their file slots even after close.
 With 64 such linked files, mapping a new shared file returns ENOMEM
 until a slot is reclaimed. All pages, including inaccessible ones, are allocated
 during mmap. Limits and failed staging return an error without publishing
-partial mappings. Clean unused frames are released on retirement. There is
-no eviction of live mappings or swap. mremap can shrink, but cannot
-extend or move these mappings.
+partial mappings. Retirement queues clean unused frames for release
+by the next drain. There is no eviction of live mappings or swap.
+mremap can shrink, but cannot extend or move these mappings.
 
 Writable access starts withheld in every new alias, including fork and
 mprotect. The existing fault and kernel copy recovery paths mark the
 page dirty before granting write access in place, even with eager fork.
-Write-back takes the current dirty list, clears each page's queued bit
-before rearming its aliases and quiesces the old translations. A writer
+Background write-back takes a bounded FIFO prefix. Explicit sync takes
+the entire dirty list for each selected file. Both clear each page's queued bit
+before rearming its aliases and quiescing the old translations. A writer
 that faults again queues the page for the next pass. Stores before
 revocation are visible to the provider. Stores racing the provider can
 also reach that pass, and the new dirty entry is preserved.

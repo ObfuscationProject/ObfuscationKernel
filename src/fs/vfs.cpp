@@ -1,5 +1,6 @@
 #include "ok/fs/vfs.hpp"
 
+#include "lookup_caller.hpp"
 #include "mapped_file.hpp"
 #include "ok/core/lowest_bit.hpp"
 #include "ok/fs/archive_directory_profile.hpp"
@@ -2900,6 +2901,7 @@ Result<PathReference> VirtualFileSystem::create_unlocked(
             {
                 return Status::not_found("creation parent was removed");
             }
+            const LookupCaller caller{context.credentials.uid};
             auto existing = lookup_for_change(parent, resolved.leaf.view());
             if (existing)
             {
@@ -3289,6 +3291,7 @@ Status VirtualFileSystem::link(
                     {
                         return status;
                     }
+                    const LookupCaller caller{target_context.credentials.uid};
                     auto existing = lookup_for_change(destination.node, target.value().leaf.view());
                     if (existing)
                     {
@@ -3367,6 +3370,7 @@ Status VirtualFileSystem::rename_unlocked(
             {
                 const auto old_parent = from.value().object;
                 const auto old_leaf = shared ? source_leaf : from.value().leaf.view();
+                const LookupCaller caller{source_context.credentials.uid};
                 auto source_found = lookup_for_change(old_parent.node, old_leaf);
                 if (!source_found)
                 {
@@ -3377,6 +3381,7 @@ Status VirtualFileSystem::rename_unlocked(
                     source_hold,
                     [&]() -> Status
                     {
+                        const LookupCaller caller{target_context.credentials.uid};
                         auto target_found = lookup_for_change(new_parent.node, target_leaf);
                         if (!target_found && target_found.status().code() != StatusCode::not_found)
                         {
@@ -3514,6 +3519,7 @@ Status VirtualFileSystem::remove_unlocked(
         {
             auto& resolved = result.value();
             auto* parent = resolved.object.node;
+            const LookupCaller caller{context.credentials.uid};
             auto found = lookup_for_change(parent, resolved.leaf.view());
             if (!found)
             {
@@ -4004,6 +4010,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     ModuleDevice* device
 )
 {
+    const LookupCaller caller{context.credentials.uid};
     OK_PATH_COUNT(walks);
     if (path.empty())
     {

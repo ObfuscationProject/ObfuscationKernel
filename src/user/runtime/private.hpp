@@ -1496,12 +1496,13 @@ Result<uptr> native_mmap_module(
 // Process teardown under its mm: retires the space and every frame, then
 // marks the address space dead.
 void release_address_space(sched::ProcessResources& resources);
+bool mapped_files_pending();
 void drain_mapped_files();
 // After userland retired: writes what is left once more, then reports and
 // drops pages refused for lack of space or unsupported writes.
 Status shutdown_mapped_files(bool& data_lost);
 
-// Retirement only queues file work under mm. The outer call drains it.
+// An unlocked outer call can help retirement after dropping mm.
 struct MappedRetirement
 {
     sched::ProcessResources& owner;

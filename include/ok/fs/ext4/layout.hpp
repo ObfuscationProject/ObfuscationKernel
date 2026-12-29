@@ -438,6 +438,14 @@ private:
     // Durable write-back: this node's file pages; dirty until written home.
     FilePageCache cache_{};
     bool cache_dirty_{false};
+    bool reserved_{};
+    Ext4Node* hash_next_{};
+    Ext4Node* owner_next_{};
+    // Vacant, idle or ready for last-close cleanup, under identity_lock_.
+    Ext4Node* next_{};
+    Ext4Node** previous_{};
+    void enqueue(Ext4Node*& head);
+    void dequeue();
 };
 
 // ext4 writer with two admitted profiles; unsupported on-disk features are
@@ -828,9 +836,13 @@ private:
     Status zero_tail(const Inode& inode);
     Status resize(Ext4Node& owner, Inode& inode, usize size, SyncTicket* ticket = nullptr);
     Status destroy(u32 ino);
-    Ext4Node* evict_locked();
-    Ext4Node* node(u32 ino, std::string_view name);
-    Ext4Node* node_locked(u32 ino, std::string_view name);
+    void add_slot(Ext4Node& slot, bool reserved);
+    bool grow_nodes();
+    Ext4Node* reserve_node(bool system);
+    Result<Ext4Node*> node(u32 ino, std::string_view name, bool system, bool retained = false, bool exposed = false);
+    Ext4Node* find_locked(u32 ino);
+    void publish_locked(Ext4Node& node, u32 ino);
+    void retire_locked(Ext4Node& node);
     Metadata metadata(const Inode& inode) const;
     Status writable(const Inode& inode, bool recovering = false) const;
     // A socket inode the durable writer accepts: no flags, size, blocks or
@@ -931,7 +943,47 @@ private:
     MountedRootRetentionDomain root_retention_{};
     Ext4DurableReport report_{};
     Ext4DurableReport published_report_{};
-    std::array<Ext4Node, 128> nodes_{};
+
+    // Stable addresses and indices, including across a split checkpoint.
+    struct NodeTable
+    {
+        static constexpr usize ordinary = 128, reserve = 32, page_bytes = 4096;
+        static constexpr usize width = page_bytes / sizeof(Ext4Node);
+        using Page = std::array<Ext4Node, width>;
+        static_assert(width && sizeof(Page) <= page_bytes);
+        std::array<Ext4Node, ordinary + reserve> local{};
+        std::array<Page*, 512> pages{};
+        memory::MemoryManager* memory{};
+        memory::ChargeAccount bytes{};
+        usize count{};
+
+        ~NodeTable();
+
+        usize size() const
+        {
+            return local.size() + count * width;
+        }
+
+        Ext4Node& operator[](usize index)
+        {
+            return const_cast<Ext4Node&>(static_cast<const NodeTable&>(*this)[index]);
+        }
+
+        const Ext4Node& operator[](usize index) const
+        {
+            if (index < local.size())
+            {
+                return local[index];
+            }
+            index -= local.size();
+            return (*pages[index / width])[index % width];
+        }
+    } nodes_{};
+
+    std::array<Ext4Node*, 512> identities_{}, owners_{};
+    Ext4Node* vacant_[2]{};
+    Ext4Node* idle_[2]{};
+    Ext4Node* ready_{};
     // Under identity_lock_: unlinked identities and the subset with no references.
     usize detached_{}, ready_detached_{};
     FixedString<name_capacity + 64> seal_refusal_{};

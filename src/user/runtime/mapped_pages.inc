@@ -14,7 +14,7 @@ struct Page
     Page* next{};
     Page* dirty_next{};
     u16 aliases{};
-    bool dirty{};
+    bool dirty{}, selected{};
 };
 
 struct File
@@ -23,6 +23,8 @@ struct File
     usize size{};
     Page* pages{};
     Page* dirty{};
+    Page* tail{};
+    Page* through{};
     Status error{};
     u16 aliases{};
     bool pending{};
@@ -52,7 +54,12 @@ constinit std::array<Alias, 4097> aliases{}; // Zero ends a list.
 constinit smp::FineLock<smp::LockRank::page_cache> lock{};
 using Guard = decltype(lock)::Guard;
 constinit std::atomic<bool> pending{};
-constinit Page* writing{};
+// One writer under mapped_file. Keep the gather buffer off the entry stack.
+constexpr usize run_pages = 8, background_pages = 32;
+constinit std::array<std::byte, run_pages * hw::page_size> gathered{};
+constinit File* writing{};
+constinit usize accepted{};
+constinit usize next_file{};
 
 File* find(const fs::Node& node)
 {
@@ -167,6 +174,7 @@ void detach(u16 slot)
     }
     alias.owner = nullptr;
     --page.file->aliases;
+    page.file->through = nullptr;
     page.file->pending = true;
     pending.store(true, std::memory_order_release);
 }
@@ -177,8 +185,10 @@ void mark(Page& page)
     if (!page.dirty)
     {
         page.dirty = true;
-        page.dirty_next = page.file->dirty;
-        page.file->dirty = &page;
+        auto& file = *page.file;
+        page.dirty_next = nullptr;
+        (file.tail ? file.tail->dirty_next : file.dirty) = &page;
+        file.tail = &page;
     }
 }
 
@@ -239,31 +249,51 @@ Status protect(Page& page)
     return {};
 }
 
-Status writeback(Page& page)
+void record_failure(Status& result, Status status)
 {
-    auto& file = *page.file;
-    if (page.offset >= file.size)
+    // A device failure must still stop shutdown after a space refusal.
+    if (result || (fs::mapped::can_drop(result) && !fs::mapped::can_drop(status)))
     {
-        return {};
+        result = status;
     }
+}
+
+void writeback(Page* first, usize length, Status& result)
+{
+    auto& file = *first->file;
+    usize done{};
+    while (done < length)
     {
-        const ShmGate::Guard mappings(shm_gate);
-        if (!mappings.status())
+        writing = &file;
+        accepted = 0;
+        const auto status = file.node->write(first->offset, {gathered.data() + done, length - done});
+        writing = nullptr;
+        if (status)
         {
-            return mappings.status();
+            return;
         }
-        if (auto status = protect(page); !status)
+        record_failure(result, status);
+        // A short write left an accepted prefix. Retry the failed page
+        // later, but give the following overwrites a chance even on ENOSPC.
+        if (accepted == length - done)
         {
-            return status;
+            // The final checkpoint failed after copying the whole run.
+            for (; done < length; done += hw::page_size)
+            {
+                mark(*first);
+                first = first->next;
+            }
+            return;
         }
+        done += accepted;
+        for (usize skip = 0; skip < accepted; skip += hw::page_size)
+        {
+            first = first->next;
+        }
+        mark(*first);
+        first = first->next;
+        done += hw::page_size;
     }
-    // A fault during or after rearming queues another pass. Never mirror
-    // this write back into the frame over a newer user store.
-    const auto count = file.size - page.offset;
-    writing = &page;
-    const auto status = file.node->write(page.offset, {bytes(page), count < hw::page_size ? count : hw::page_size});
-    writing = nullptr;
-    return status;
 }
 
 // No alias is left, so no store can queue a page meanwhile.
@@ -276,6 +306,7 @@ void drop_dirty(File& file)
         page.dirty = false;
         page.dirty_next = nullptr;
     }
+    file.tail = file.through = nullptr;
     file.error = {};
 }
 
@@ -299,7 +330,47 @@ void discard_unlinked(File& file)
 
 using fs::mapped::Flush;
 
-Status flush_file(File& file, Flush mode, bool targeted = false)
+Page* take_dirty(File& file, usize* budget)
+{
+    const Guard guard(lock);
+    auto* batch = file.dirty;
+    if (!budget)
+    {
+        file.dirty = file.tail = file.through = nullptr;
+        return batch;
+    }
+    // A pass ends at its original tail. Failures and new stores go behind it.
+    if (!file.through)
+    {
+        file.through = file.tail;
+    }
+    while (file.dirty)
+    {
+        auto* current = file.dirty;
+        file.dirty = current->dirty_next;
+        --*budget;
+        if (current == file.through)
+        {
+            file.through = nullptr;
+            current->dirty_next = nullptr;
+            if (!file.dirty)
+            {
+                file.tail = nullptr;
+            }
+            break;
+        }
+        if (!*budget)
+        {
+            current->dirty_next = nullptr;
+            file.pending = true;
+            pending.store(true, std::memory_order_release);
+            break;
+        }
+    }
+    return batch;
+}
+
+Status flush_file(File& file, Flush mode, bool targeted = false, usize* budget = nullptr)
 {
     // A failed page may have lost its last name since retirement.
     const bool retry = file.retry_reclaim || !file.error;
@@ -307,29 +378,50 @@ Status flush_file(File& file, Flush mode, bool targeted = false)
     {
         discard_unlinked(file);
     }
-    Page* batch;
+    auto* batch = take_dirty(file, budget);
+    // The index is in offset order even when faults arrived out of order.
+    for (auto* page = batch; page; page = page->dirty_next)
     {
-        const Guard guard(lock);
-        batch = std::exchange(file.dirty, nullptr);
+        page->selected = true;
     }
     Status result{};
-    while (batch)
+    auto* page = batch ? file.pages : nullptr;
+    while (page)
     {
-        auto& page = *batch;
+        if (!page->selected)
         {
-            const Guard guard(lock);
-            batch = page.dirty_next;
-            page.dirty = false;
+            page = page->next;
+            continue;
         }
-        if (auto status = writeback(page); !status)
+        auto* first = page;
+        usize length{};
         {
-            mark(page);
-            // Keep any failure that must hold shutdown.
-            if (result || (fs::mapped::can_drop(result) && !fs::mapped::can_drop(status)))
+            const ShmGate::Guard mappings(shm_gate);
+            while (page && page->selected && length < gathered.size() && page->offset - first->offset == length)
             {
-                result = status;
+                auto& current = *page;
+                page = page->next;
+                {
+                    const Guard guard(lock);
+                    current.selected = current.dirty = false;
+                }
+                if (current.offset >= file.size)
+                {
+                    break;
+                }
+                if (auto status = mappings.status() ? protect(current) : mappings.status(); !status)
+                {
+                    mark(current);
+                    record_failure(result, status);
+                    break;
+                }
+                const usize left = file.size - current.offset;
+                const usize count = left < hw::page_size ? left : hw::page_size;
+                copy_bytes(gathered.data() + length, bytes(current), count);
+                length += count;
             }
         }
+        writeback(first, length, result);
     }
     if (!targeted && !result && file.error)
     {
@@ -388,8 +480,55 @@ Status reclaim(File& file, bool seal = false)
     return {};
 }
 
+bool drain_allowed()
+{
+    return !smp::kernel_lock.owned_by_current_cpu() && !signal_gate.owned_by_current_cpu()
+           && !smp::housekeeping.owned_by_current_cpu();
+}
+
+void drain(const void* filesystem)
+{
+    usize budget = drain_allowed() ? background_pages : 0;
+    const auto start = next_file;
+    for (usize i = 0; i < files.size(); ++i)
+    {
+        const auto index = (start + i) % files.size();
+        auto& file = files[index];
+        if (!file.node || (filesystem && file.node->filesystem_identity() != filesystem))
+        {
+            continue;
+        }
+        {
+            const Guard guard(lock);
+            if (!budget)
+            {
+                // A periodic pass also covers live mappings without a detach.
+                if (file.pending || (filesystem && file.dirty))
+                {
+                    file.pending = true;
+                    pending.store(true, std::memory_order_release);
+                }
+                continue;
+            }
+            if (!filesystem && !file.pending)
+            {
+                continue;
+            }
+            file.pending = false;
+        }
+        static_cast<void>(flush_file(file, Flush::background, false, &budget));
+        static_cast<void>(reclaim(file));
+        next_file = (index + 1) % files.size();
+    }
+}
+
 Status flush(const void* filesystem, Flush mode, const fs::Node* target)
 {
+    if (mode == Flush::background)
+    {
+        drain(filesystem);
+        return {};
+    }
     Status result{};
     for (auto& file : files)
     {
@@ -403,7 +542,7 @@ Status flush(const void* filesystem, Flush mode, const fs::Node* target)
         }
         if (file.retry_reclaim || mode == Flush::seal)
         {
-            if (auto status = reclaim(file, mode == Flush::seal); !status && result && mode != Flush::background)
+            if (auto status = reclaim(file, mode == Flush::seal); !status && result)
             {
                 result = status;
             }
@@ -486,6 +625,7 @@ void resized(fs::Node& node, usize size)
         // dirty entry would allocate a hole if growth came before sync.
         const Guard guard(lock);
         auto** link = &file->dirty;
+        file->tail = file->through = nullptr;
         while (*link)
         {
             auto& page = **link;
@@ -497,6 +637,7 @@ void resized(fs::Node& node, usize size)
             }
             else
             {
+                file->tail = &page;
                 link = &page.dirty_next;
             }
         }
@@ -529,12 +670,18 @@ void written(fs::Node& node, usize offset, std::span<const std::byte> data)
     {
         return;
     }
+    // A new fault may already have changed any frame in the run.
+    if (file == writing)
+    {
+        accepted += data.size();
+        return;
+    }
     if (offset + data.size() > file->size)
     {
         resized(node, offset + data.size());
     }
     const auto within = offset % hw::page_size;
-    if (auto* page = lookup(*file, offset - within); page && page != writing)
+    if (auto* page = lookup(*file, offset - within); page)
     {
         copy_bytes(bytes(*page) + within, data.data(), data.size());
     }
@@ -758,10 +905,12 @@ Status check_mapped_dirty_queue()
     // Two aliases queue one page. A shrink to zero discards both pages.
     disk::File file{};
     disk::Page first{&file}, second{&file, hw::page_size};
+    file.pages = &first;
+    first.next = &second;
     disk::mark(first);
     disk::mark(second);
     disk::mark(first);
-    if (file.dirty != &second || second.dirty_next != &first || first.dirty_next)
+    if (file.dirty != &first || first.dirty_next != &second || second.dirty_next)
     {
         return Status::fault("mapped file dirty queue lost page identity");
     }
@@ -773,26 +922,20 @@ Status check_mapped_dirty_queue()
 }
 #endif
 
+bool mapped_files_pending()
+{
+    return disk::pending.load(std::memory_order_acquire);
+}
+
 void drain_mapped_files()
 {
-    if (!disk::pending.load(std::memory_order_acquire))
+    if (!mapped_files_pending() || !disk::drain_allowed())
     {
         return;
     }
     const fs::mapped::Hold hold;
     disk::pending.store(false, std::memory_order_relaxed);
-    for (auto& file : disk::files)
-    {
-        {
-            const disk::Guard guard(disk::lock);
-            if (!file.node || !std::exchange(file.pending, false))
-            {
-                continue;
-            }
-        }
-        static_cast<void>(disk::flush_file(file, fs::mapped::Flush::background));
-        static_cast<void>(disk::reclaim(file));
-    }
+    disk::drain(nullptr);
 }
 
 Status shutdown_mapped_files(bool& data_lost)
@@ -845,6 +988,7 @@ Status shutdown_mapped_files(bool& data_lost)
             return released;
         }
     }
+    disk::pending.store(false, std::memory_order_release);
     return {};
 }
 
