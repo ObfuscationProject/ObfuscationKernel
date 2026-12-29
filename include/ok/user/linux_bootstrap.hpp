@@ -3257,7 +3257,7 @@ i64 dispatch(
         {
             return -38;
         }
-        FixedString<256> path;
+        PathString path;
         if (auto status = copy_pathname(space, static_cast<uptr>(a[at ? 1 : 0]), path); !status)
         {
             return -syscall::ErrnoMapper::errno_for(status);

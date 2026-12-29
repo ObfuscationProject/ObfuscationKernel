@@ -438,8 +438,6 @@ public:
         return resize(handle, size);
     }
 
-    // ftruncate: grows with zeroed pages, shrinks by releasing pages nobody
-    // maps (busy otherwise) and zeroing the cut part of the last page.
     Status allocate_to(SharedFileHandle handle, usize end, bool keep)
     {
         return change_size(
@@ -456,10 +454,13 @@ public:
                 }
                 return keep || end < file.size ? file.size : end;
             },
-            [](File&) {}
+            {},
+            {}
         );
     }
 
+    // ftruncate: grows with zeroed pages, shrinks by releasing pages nobody
+    // maps (busy otherwise) and zeroing the cut part of the last page.
     Status resize(SharedFileHandle handle, usize size)
     {
         return change_size(
