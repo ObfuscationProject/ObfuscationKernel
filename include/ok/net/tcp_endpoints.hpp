@@ -389,7 +389,7 @@ public:
         return {};
     }
 
-    Result<Handle> connect(Endpoint local, Endpoint peer, u32 iss, u64 now, u32 uid = 0)
+    Result<Handle> connect(Endpoint local, Endpoint peer, u32 iss, u64 now, u32 uid = 0, bool reuse = false)
     {
         if (auto s = command_time(now); !s)
         {
@@ -421,6 +421,7 @@ public:
             return opened;
         }
         allocate(slot);
+        slot.reuse_port = reuse;
         now_ = now;
         return connection_handle(i);
     }
@@ -1091,7 +1092,7 @@ private:
             }
             return result;
         }
-        usize owner = Listeners, first = Listeners;
+        usize first = Listeners;
         for (usize i = 0; i < Listeners; ++i)
         {
             if (listeners_[i].used && listeners_[i].references && !listeners_[i].terminal
@@ -1101,30 +1102,31 @@ private:
                 if (first == Listeners
                     || (listeners_[first].local.address.unspecified() && !listeners_[i].local.address.unspecified()))
                 {
-                    first = owner = i;
-                }
-                else if (
-                    listeners_[first].local == listeners_[i].local && owner < listeners_[first].next_listener
-                    && i >= listeners_[first].next_listener
-                )
-                {
-                    owner = i;
+                    first = i;
                 }
             }
         }
-        if (owner == Listeners || !(fields.flags & tcp_syn) || (fields.flags & (tcp_ack | tcp_rst | tcp_fin)))
+        if (first == Listeners || !(fields.flags & tcp_syn) || (fields.flags & (tcp_ack | tcp_rst | tcp_fin)))
         {
             return IngressResult{false, false, true};
         }
+        usize owner = Listeners;
+        for (usize offset = 0; offset < Listeners; ++offset)
+        {
+            const usize i = (listeners_[first].next_listener + offset) % Listeners;
+            const auto& candidate = listeners_[i];
+            if (candidate.used && candidate.references && !candidate.terminal
+                && candidate.local == listeners_[first].local && children(i) < candidate.backlog)
+            {
+                owner = i;
+                break;
+            }
+        }
+        if (owner == Listeners || !ensure_listener(owner))
+        {
+            return IngressResult{true, false, true};
+        }
         auto& listener_slot = listeners_[owner];
-        if (!ensure_listener(owner))
-        {
-            return IngressResult{true, false, true};
-        }
-        if (children(owner) >= listener_slot.backlog)
-        {
-            return IngressResult{true, false, true};
-        }
         auto available = vacant(listener_slot.uid);
         if (!available)
         {

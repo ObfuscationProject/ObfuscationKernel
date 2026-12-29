@@ -44,7 +44,8 @@ i64 tcp_batch_message(
     net::TcpStreamHandle stream,
     BatchAccess& access,
     const lu::UdpRequest& request,
-    bool receive
+    bool receive,
+    bool prior_message
 )
 {
     using Message = lu::UnixMessageCodec<P>;
@@ -82,14 +83,37 @@ i64 tcp_batch_message(
         auto left = vector.value().length;
         while (left)
         {
+            const auto protocol = service.endpoints().state(*snapshot.value().endpoint);
+            if (!protocol || protocol.value().terminal)
+            {
+                return total ? static_cast<i64>(total) : -5;
+            }
+            const usize skipped = (request.flags & 2) ? total : 0;
+            u32 semantic{};
+            // Batch completion translates generic errno values to the caller's profile.
+            const auto ready = TcpImmediateRuntime::transfer_ready(
+                service,
+                stream,
+                protocol.value().transport,
+                {},
+                {.send = !receive, .done = total, .skipped = skipped, .prior_message = prior_message},
+                semantic
+            );
+            if (!ready && !total)
+            {
+                return semantic ? -static_cast<i64>(semantic) : -syscall::ErrnoMapper::errno_for(ready.status());
+            }
+            if (!ready || !ready.value())
+            {
+                break;
+            }
             const usize count = left < buffer.size() ? left : buffer.size();
             auto piece = std::span{buffer}.first(count);
             if (!receive && !access.read(address, piece))
             {
                 return total ? static_cast<i64>(total) : -14;
             }
-            auto moved =
-                receive ? service.peek(stream, piece, (request.flags & 2) ? total : 0) : service.write(stream, piece);
+            auto moved = receive ? service.peek(stream, piece, skipped) : service.write(stream, piece);
             if (!moved)
             {
                 if (!total)
@@ -207,6 +231,7 @@ i64 batch_messages(
                        : now.value() + seconds * second + nanos;
     }
     const posix::PosixService::FileBinding binding(kernel.posix(), fd, &pin);
+    u32 done{};
     bool short_write = false;
     const auto one = [&](u64 header, u32 options) -> i64
     {
@@ -222,7 +247,9 @@ i64 batch_messages(
                 [&](u64 address, std::span<const u8> bytes)
                 { return uaccess::copy_to_user(space, address, bytes.data(), bytes.size()); },
                 [&](u64 address, usize size) { return uaccess::user_range(space, address, size, true); },
-                [&] { return scheduler.unix_name(pin.id(), true); }
+                [&] { return scheduler.unix_name(pin.id(), true); },
+                nullptr,
+                &short_write
             );
         }
         const net::ServiceScope gate{net::ServiceScope::Access::update};
@@ -238,7 +265,8 @@ i64 batch_messages(
             {
                 return -syscall::ErrnoMapper::errno_for(request.status());
             }
-            const auto moved = tcp_batch_message<P>(kernel, pin->native_tcp_handle, access, request.value(), receive);
+            const auto moved =
+                tcp_batch_message<P>(kernel, pin->native_tcp_handle, access, request.value(), receive, done != 0);
             if (!kernel.native_tcp_waits().notify_changed() && moved <= 0)
             {
                 return -5;
@@ -279,7 +307,6 @@ i64 batch_messages(
 
     constexpr usize stride = Message::header_bytes + Message::word_bytes;
     const u32 count = static_cast<u32>(a[2]);
-    u32 done{};
     while (done < count && done < 1024)
     {
         const u64 offset = done * stride;
@@ -311,9 +338,47 @@ i64 batch_messages(
             {
                 return -5;
             }
-            if (timed && now.value() >= deadline)
+            u64 socket_deadline = thread.batch_socket_deadline;
+            if (!thread.batch_installation && !local)
+            {
+                const net::ServiceScope gate;
+                u64 timeout_us{};
+                if (pin->native_tcp_handle)
+                {
+                    const auto stream = kernel.native_tcp().snapshot(pin->native_tcp_handle);
+                    if (!stream)
+                    {
+                        return -5;
+                    }
+                    const auto& options = stream.value().options;
+                    timeout_us = receive ? options.receive_timeout_us : options.send_timeout_us;
+                }
+                else if (receive)
+                {
+                    const auto options = kernel.native_udp().options(pin->native_udp_handle);
+                    if (!options)
+                    {
+                        return -5;
+                    }
+                    timeout_us = options.value().receive_timeout_us;
+                }
+                if (timeout_us == TcpTimeout<P>::immediate)
+                {
+                    return -11;
+                }
+                if (timeout_us)
+                {
+                    socket_deadline =
+                        timeout_us > (~u64{0} - now.value()) / 1000 ? ~u64{0} : now.value() + timeout_us * 1000;
+                }
+            }
+            if (timed && now.value() >= deadline && (!socket_deadline || deadline <= socket_deadline))
             {
                 break;
+            }
+            if (socket_deadline && now.value() >= socket_deadline)
+            {
+                return -11;
             }
             // Recheck under the service gate on the next tick. No pin crosses a park.
             const auto key = 0x4d00000000000000ULL | thread.tid;
@@ -322,21 +387,29 @@ i64 batch_messages(
             {
                 return -11;
             }
-            auto retry = now.value() + 1'000'000;
+            auto retry = now.value() > ~u64{0} - 1'000'000 ? ~u64{0} : now.value() + 1'000'000;
             if (timed && deadline < retry)
             {
                 retry = deadline;
             }
+            if (socket_deadline && socket_deadline < retry)
+            {
+                retry = socket_deadline;
+            }
             const sched::AddressSpaceGate::Hold hold(process.resources().mm);
             const auto identity = syscall_origins.identity(process, thread);
-            if (!syscall_origins.bind_module_call(identity, frame, {ticket.value(), fd, key})
-                || !scheduler.arm_wait_deadline(ticket.value(), retry, sched::DeadlineAction::retry))
+            if (identity.capture && !syscall_origins.bind_module_call(identity, frame, {ticket.value(), fd, key}))
+            {
+                syscall_origins.revoke(thread);
+            }
+            if (!scheduler.arm_wait_deadline(ticket.value(), retry, sched::DeadlineAction::retry))
             {
                 scheduler.cancel_current_wait(ticket.value());
                 return -11;
             }
             thread.batch_installation = installation;
             thread.batch_deadline = deadline;
+            thread.batch_socket_deadline = socket_deadline;
             complete = false;
             return -11;
         }
@@ -351,7 +424,7 @@ i64 batch_messages(
             break;
         }
         ++done;
-        if (pin->native_tcp_handle && ((!moved && receive) || short_write))
+        if (short_write || (pin->native_tcp_handle && !moved && receive))
         {
             break;
         }

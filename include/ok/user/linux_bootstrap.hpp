@@ -1834,11 +1834,11 @@ i64 dispatch(
     if (memfd_create)
     {
         const u32 requested = static_cast<u32>(a[1]);
-        if ((requested & 0x18) == 0x18 || (requested & ~(0x1fu | ((requested & 4) ? 0xfc000000u : 0u))))
+        if (requested & ~(0x7u | ((requested & 4) ? 0xfc000000u : 0u)))
         {
             return -22;
         }
-        if (requested & 0x1c)
+        if (requested & 4)
         {
             return -95;
         }
@@ -3885,7 +3885,15 @@ Status complete(hw::UserFrame& frame, i64 result)
     {
         error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_netunreach);
     }
-    if (error == 90)
+    else if (error == 89)
+    {
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_destaddrreq);
+    }
+    else if (error == 105)
+    {
+        error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_nobufs);
+    }
+    else if (error == 90)
     {
         error = *lu::UdpConstants<Profile>::errno_number(lu::UdpErrno::e_msgsize);
     }
@@ -3900,6 +3908,22 @@ Status complete(hw::UserFrame& frame, i64 result)
     else if (error == 111)
     {
         error = lu::tcp_errno_econnrefused[static_cast<usize>(Profile)];
+    }
+    else if (error == 104)
+    {
+        error = lu::tcp_errno_econnreset[static_cast<usize>(Profile)];
+    }
+    else if (error == 103)
+    {
+        error = lu::tcp_errno_econnaborted[static_cast<usize>(Profile)];
+    }
+    else if (error == 113)
+    {
+        error = lu::tcp_errno_ehostunreach[static_cast<usize>(Profile)];
+    }
+    else if (error == 71)
+    {
+        error = lu::tcp_errno_eproto[static_cast<usize>(Profile)];
     }
     else if (error == 106)
     {

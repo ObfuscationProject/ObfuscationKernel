@@ -213,7 +213,7 @@ struct ThreadControlBlock
     WaitRegistration wait_registration{};
 
     // The first transfer in a batch may sleep before making progress.
-    u64 batch_deadline{}, batch_installation{};
+    u64 batch_deadline{}, batch_socket_deadline{}, batch_installation{};
 
     // A parked module read borrows no reference across a wait.
     ModuleFileHandle module_read{};

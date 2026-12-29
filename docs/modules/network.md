@@ -146,7 +146,7 @@ Layers:
 - An empty blocking Linux UDP receive reserves the caller’s stack lease
   slot. The pending bitmap lists occupied slots only. Reservations count
   during allocation, and poll notifications continue with no receivers.
-- `SO_RCVTIMEO` limits Linux TCP receives, accept and UDP recvfrom.
+- `SO_RCVTIMEO` limits Linux TCP receives, accept and UDP receives.
   `SO_SNDTIMEO` also limits TCP sends. Zero disables the deadline.
   With no progress, expiry gives EAGAIN and a caught signal gives EINTR.
   Only untimed calls can restart with `SA_RESTART`. A signal, timeout or
@@ -339,21 +339,38 @@ Sendmsg accepts a single IP_PKTINFO, checks the interface against the
 route and checks a requested source against local addresses.
 
 Set SO_REUSEPORT before binding. Each overlapping owner must opt in and
-have the same effective UID at socket creation. UDP rotates among equally
-specific eligible receivers. TCP selects a listener in turn for new SYNs
-and routes further segments by connection tuple. This is round robin,
-without Linux's flow hashing or BPF selection. TCP_QUICKACK, TCP_KEEPIDLE,
-TCP_KEEPINTVL, TCP_KEEPCNT, TCP_USER_TIMEOUT and SO_LINGER return
-ENOPROTOOPT. No per-socket probe schedule, user timeout, delayed ACK
-override or close-time wait is offered. SO_KEEPALIVE stores a preference.
+have the same effective UID at socket creation. UDP hashes the source
+address and port among equally specific receivers. A peer keeps the same
+receiver while the eligible group stays unchanged. TCP rotates new SYNs
+among listeners with backlog space in the most specific group. When all
+are full the SYN is dropped for retransmission. Further segments follow
+the connection tuple. An outgoing TCP connection retains port sharing
+after an explicit bind. A port assigned by connect stays exclusive and
+each four-tuple remains unique. There is no BPF selection.
+
+TCP_QUICKACK, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_USER_TIMEOUT
+and SO_LINGER return ENOPROTOOPT. No per-socket probe schedule, user
+timeout, delayed ACK override or close-time wait is offered. SO_KEEPALIVE
+stores a preference.
 
 The Linux sendmmsg and recvmmsg adapters use the target msghdr stride,
 write each completed length and return the completed prefix on a later
 failure. A batch processes at most 1024 messages. UDP shares the immediate
-message path. Unix sockets use their existing message handler. TCP copies
-a stream through bounded chunks. A blocking first operation retries on
-the scheduler clock, checking the descriptor installation after a wait.
-Recvmmsg accepts relative legacy and time64 timeouts where numbered.
+message path. Unix sockets use their existing message handler. A short
+Unix or TCP stream send ends the batch after publishing its length.
+TCP copies bounded chunks and uses the ordinary stream state checks.
+An incomplete handshake can block. A write after shutdown gives EPIPE
+and queues SIGPIPE unless MSG_NOSIGNAL is set. A receive drains buffered
+data before reporting ECONNRESET once, even across a batch boundary.
+
+A blocking first operation retries on the scheduler clock, checking the
+descriptor installation after a wait. It can still wait without a
+restart origin. SO_RCVTIMEO bounds TCP and UDP receives and SO_SNDTIMEO
+bounds TCP sends. Socket timeout expiry without progress gives EAGAIN.
+With a restart origin and a socket timeout, a caught signal interrupts
+the wait with EINTR even under SA_RESTART.
+Recvmmsg also accepts relative legacy and time64 timeouts where numbered.
+If that deadline comes first, expiry returns zero messages.
 After progress it returns on backpressure, including with MSG_WAITFORONE.
 The adapter does not implement a separate blocking wait to fill the rest
 of a partially received batch. It refuses a MIPS delay slot.

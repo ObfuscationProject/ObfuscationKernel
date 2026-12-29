@@ -4107,6 +4107,73 @@ private:
         return {};
     }
 
+public:
+    struct TransferProgress
+    {
+        bool send{};
+        usize done{}, skipped{};
+        bool wait_all{}, prior_message{};
+    };
+
+    // False ends the current message. Only consume errors the caller will see.
+    static Result<bool> transfer_ready(
+        net::NativeTcpStreamService& service,
+        net::TcpStreamHandle handle,
+        const net::tcp::Snapshot& t,
+        const Request& request,
+        TransferProgress io,
+        u32& semantic
+    )
+    {
+        if (t.error_pending && (io.send || t.receive_buffered <= io.skipped))
+        {
+            if (io.done)
+            {
+                return false;
+            }
+            if (io.prior_message)
+            {
+                return Status::would_block("TCP batch returns its completed prefix");
+            }
+            auto failure = service.take_error(handle);
+            if (!failure)
+            {
+                return failure.status();
+            }
+            semantic = tcp_failure_errno(request, failure.value());
+            return Status::fault();
+        }
+        using State = net::tcp::State;
+        if (t.state == State::syn_sent || t.state == State::syn_received)
+        {
+            return Status::would_block("TCP handshake pending");
+        }
+        if (io.send)
+        {
+            if (t.write_shutdown || (t.state != State::established && t.state != State::close_wait))
+            {
+                semantic = tcp_error(request, lu::tcp_errno_epipe, 32);
+                return Status::fault();
+            }
+            const auto room = net::NativeTcpStreamService::Table::send_bytes - t.send_buffered;
+            if (!room)
+            {
+                return Status::would_block("TCP send buffer full");
+            }
+        }
+        else if (t.receive_buffered <= io.skipped)
+        {
+            if (t.eof || t.state == State::closed || t.state == State::time_wait || (io.done && !io.wait_all)
+                || (io.skipped && !t.receive_window))
+            {
+                return false;
+            }
+            return Status::would_block("TCP receive needs more bytes");
+        }
+        return true;
+    }
+
+private:
     Result<lu::Return> transfer(Kernel& kernel, Access& access, TcpOriginalDescription& original, TcpTransfer& io)
     {
         const auto& request = io.request;
@@ -4170,24 +4237,15 @@ private:
                     io.peek_head = t.receive_consumed;
                 }
                 const usize skipped = io.peek ? io.done : 0;
-                if (t.error_pending && (io.send || t.receive_buffered <= skipped))
+                const auto ready =
+                    transfer_ready(service, handle, t, request, {io.send, io.done, skipped, io.wait_all}, semantic);
+                if (!ready)
                 {
-                    if (io.done)
-                    {
-                        break;
-                    }
-                    auto failure = service.take_error(handle);
-                    if (!failure)
-                    {
-                        return failure.status();
-                    }
-                    semantic = tcp_failure_errno(request, failure.value());
-                    return Status::fault();
+                    return ready.status();
                 }
-                using State = net::tcp::State;
-                if (t.state == State::syn_sent || t.state == State::syn_received)
+                if (!ready.value())
                 {
-                    return Status::would_block("TCP handshake pending");
+                    break;
                 }
                 const auto remaining = vector.length - io.offset;
                 const auto address = vector.base + io.offset;
@@ -4198,16 +4256,6 @@ private:
                 usize moved{};
                 if (io.send)
                 {
-                    if (t.write_shutdown || (t.state != State::established && t.state != State::close_wait))
-                    {
-                        semantic = tcp_error(request, lu::tcp_errno_epipe, 32);
-                        return Status::fault();
-                    }
-                    const auto room = net::NativeTcpStreamService::Table::send_bytes - t.send_buffered;
-                    if (!room)
-                    {
-                        return Status::would_block("TCP send buffer full");
-                    }
                     const auto queued = service.endpoints().transfer<true>(
                         endpoint,
                         remaining,
@@ -4230,15 +4278,6 @@ private:
                 }
                 else
                 {
-                    if (t.receive_buffered <= skipped)
-                    {
-                        if (t.eof || t.state == State::closed || t.state == State::time_wait
-                            || (io.done && !io.wait_all) || (skipped && !t.receive_window))
-                        {
-                            break;
-                        }
-                        return Status::would_block("TCP receive needs more bytes");
-                    }
                     const auto copied = service.endpoints().transfer<false>(
                         endpoint,
                         remaining,

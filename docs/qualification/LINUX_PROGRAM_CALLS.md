@@ -5,9 +5,16 @@
 Run the hosted Linux file I/O equivalence test. Its program call cases
 exercise the Linux register, stack and user-copy adapters on i386, x86_64,
 aarch64, arm32, rv64, rv32, loongarch64, mips, mips64 and ppc. The batch
-model exercises UDP and Unix datagrams and TCP loopback with hosted
-storage. It checks zero and malformed receive timeouts. These models do
-not trap from user mode.
+model exercises UDP, Unix datagrams and streams, TCP loopback and a
+pending handshake. It checks zero and malformed receive timeouts, a
+retry without a restart origin, a reader draining a short Unix write,
+reset reporting and MIPS result registers. The hosted TCP immediate
+runtime model checks socket deadlines across retries and SIGPIPE with
+and without MSG_NOSIGNAL. The module file signal model checks restart
+and interruption of a blocked batch with a captured syscall origin.
+The TCP binding and UDP models cover backlog selection, active port
+sharing and UDP peer affinity. These models do not trap from user mode.
+
 The ext4 concurrency model uses two hosted CPUs and a common provider
 gate independent of Linux word size. It holds one update open, observes
 the competing writer spinning, then verifies the resulting data.

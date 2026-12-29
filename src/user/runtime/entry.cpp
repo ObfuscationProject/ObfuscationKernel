@@ -4162,7 +4162,7 @@ user_entry:
     if (!running->syscall_pending)
     {
         running->unix_connect = {};
-        running->batch_installation = running->batch_deadline = 0;
+        running->batch_installation = running->batch_deadline = running->batch_socket_deadline = 0;
         running->module_read = {};
 #if defined(OK_STEP_SIGNALS)
         if (lock.held())

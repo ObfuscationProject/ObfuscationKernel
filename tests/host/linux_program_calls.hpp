@@ -141,6 +141,11 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
     put(input + 250, 0, 1);
     CHECK(model.locked(raw(lu::MemfdCodec<P>::number, {input, 0})) == -22);
     put(input + 249, 0, 1);
+    for (u32 flag : {8u, 16u, 24u})
+    {
+        CHECK(model.locked(raw(lu::MemfdCodec<P>::number, {input, flag | 3})) == -22);
+    }
+    CHECK(model.locked(raw(lu::MemfdCodec<P>::number, {input, 4})) == -95);
     const auto memfd = model.locked(raw(lu::MemfdCodec<P>::number, {input, 3}));
     CHECK(memfd >= 0 && process.fd_table().entry(memfd)->close_on_exec);
     const auto shared_fd = static_cast<u64>(memfd);
@@ -302,10 +307,8 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         }
         CHECK(udp.bind(a.value(), lo, 8099) && udp.bind(b.value(), lo, 8099));
         CHECK(udp.bind(c.value(), lo, 8099).code() == StatusCode::already_exists);
-        CHECK(udp.connect(c.value(), lo, 8099));
-        const auto client = service.install_native_udp(c.value(), false, true),
-                   server = service.install_native_udp(a.value(), false, true);
-        CHECK(client && server);
+        const auto client = service.install_native_udp(c.value(), false, true);
+        CHECK(client);
         constexpr auto numbers = lu::batch_numbers<P>;
         const auto batch = [&](u32 number, i32 descriptor, u32 count, u32 flags = 64, u64 timeout = 0)
         {
@@ -327,6 +330,21 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
             put(vector + M::word_bytes, 1);
             put(output + i, 42 + i, 1);
         }
+        const auto missing = batch(numbers.send, client.value(), 1);
+        CHECK(missing == -89);
+        const auto check_error = [&](i64 result, u32 expected)
+        {
+            auto frame = raw(numbers.send, {});
+            CHECK(user::linux_bootstrap::complete<P>(frame, result));
+            if constexpr (mips)
+            {
+                CHECK(frame.registers[2] == expected && frame.registers[7] == 1);
+            }
+        };
+        check_error(missing, *U::errno_number(lu::UdpErrno::e_destaddrreq));
+        check_error(-105, *U::errno_number(lu::UdpErrno::e_nobufs));
+        check_error(-38, *U::errno_number(lu::UdpErrno::e_nosys));
+        CHECK(udp.connect(c.value(), lo, 8099));
         const auto info = output + 64;
         put(input + M::control_offset, info);
         put(input + M::control_length_offset, M::cmsg_header_bytes + 12);
@@ -339,12 +357,16 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         put(info + M::cmsg_header_bytes, 2, 4);
         CHECK(batch(numbers.send, client.value(), 4) == 4);
         CHECK(get(input + 3 * stride + M::header_bytes, 4) == 1);
-        CHECK(udp.peek(b.value()) && udp.consume(b.value()) && udp.consume(b.value()) && !udp.peek(b.value()));
+        const bool first_receiver = !!udp.peek(a.value());
+        const auto selected = first_receiver ? a.value() : b.value(), idle = first_receiver ? b.value() : a.value();
+        CHECK(!udp.peek(idle));
+        const auto server = service.install_native_udp(selected, false, true);
+        CHECK(server);
         put(input + M::control_offset, output + 64);
         put(input + M::control_length_offset, 64);
         const auto receive = numbers.time64 ? numbers.time64 : numbers.receive;
-        CHECK(batch(receive, server.value(), 4, 0x10040) == 2);
-        CHECK(get(output, 1) == 42 && get(output + 1, 1) == 44);
+        CHECK(batch(receive, server.value(), 4, 0x10040) == 4);
+        CHECK(get(output, 1) == 42 && get(output + 1, 1) == 43 && get(output + 3, 1) == 45);
         CHECK(get(output + 64) == M::cmsg_header_bytes + 12 && get(output + 64 + M::word_bytes + 4, 4) == 8);
         CHECK(get(output + 64 + M::cmsg_header_bytes, 4) == 2 && get(output + 64 + M::cmsg_header_bytes + 8, 1) == 127);
         CHECK(get(input + stride + M::flags_offset, 4) & 8);
@@ -355,7 +377,16 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         CHECK(batch(receive, server.value(), 1, 0, record) == 0);
         put(record + 8, 1'000'000'000, 8);
         CHECK(batch(receive, server.value(), 1, 0, record) == -22);
-        CHECK(service.close(client.value()) && service.close(server.value()) && udp.close(b.value()));
+        // No captured restart origin in this model. The timer still owns a retry.
+        t.native_frame = raw(receive, {static_cast<u64>(server.value()), input, 1});
+        bool complete = true;
+        CHECK(native::batch_messages<P>(kernel, process, t, native::linux_udp_operations(), complete) == -11);
+        const auto wait = scheduler.wait_snapshot(process, t);
+        CHECK(!complete && wait.active && t.batch_installation);
+        scheduler.cancel_current_wait(wait.ticket);
+        scheduler.settle_wait_links(0);
+        t.batch_installation = 0;
+        CHECK(service.close(client.value()) && service.close(server.value()) && udp.close(idle));
         auto pair = service.unix_socketpair(posix::o_NONBLOCK, true);
         CHECK(pair);
         put(input + M::control_length_offset, 0);
@@ -363,7 +394,28 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         CHECK(batch(numbers.send, pair.value()[0], 2) == 1);
         CHECK(batch(receive, pair.value()[1], 1) == 1 && get(output, 1) == 42);
         CHECK(service.close(pair.value()[0]) && service.close(pair.value()[1]));
+        put(input + stride + M::vectors_offset, input + 528);
+        auto stream_pair = service.unix_socketpair(0, false);
+        CHECK(stream_pair);
+        const auto [writer, reader] = stream_pair.value();
+        std::array<std::byte, sched::pipe_capacity> fill{};
+        const auto prefix = std::span{fill}.first(fill.size() - 2);
+        CHECK(service.write(writer, prefix).value() == prefix.size());
+        put(input + 512 + M::word_bytes, 8);
+        put(input + stride + M::header_bytes, 0, 4);
+        // The reader frees room just as the first msg_len is published.
+        mock::after_copy_out = [&] { CHECK(service.read(reader, prefix).value() == prefix.size()); };
+        CHECK(batch(numbers.send, writer, 2) == 1 && !mock::after_copy_out);
+        CHECK(get(input + M::header_bytes, 4) == 2 && !get(input + stride + M::header_bytes, 4));
+        CHECK(service.read(reader, fill).value() == 2 && fill[0] == std::byte{42} && fill[1] == std::byte{43});
+        CHECK(service.close(writer) && service.close(reader));
+        put(input + 512 + M::word_bytes, 1);
         auto& streams = kernel.native_tcp_operations();
+        const auto connecting = streams.open(pid, true);
+        CHECK(connecting && streams.bind(pid, connecting.value(), {{192, 0, 2, 2}, static_cast<u16>(20000 + profile)}));
+        CHECK(streams.connect(pid, connecting.value(), {{192, 0, 2, 1}, 8080}, 100, 0));
+        CHECK(batch(numbers.send, connecting.value(), 1) == -11);
+        CHECK(service.close(connecting.value()));
         const auto listening = streams.open(pid, true), sending = streams.open(pid, true);
         CHECK(listening && sending);
         const net::tcp::Endpoint local{lo, static_cast<u16>(18000 + profile)};
@@ -374,12 +426,32 @@ void program_calls(Model<P>& model, sched::ProcessControlBlock& process)
         CHECK(tcp_service.endpoints().loopback(0, seed));
         const auto peer_fd = streams.accept(pid, listening.value(), true);
         CHECK(peer_fd);
-        put(input + stride + M::vectors_offset, input + 528);
         put(output, 17, 1);
         put(output + 1, 23, 1);
         CHECK(batch(numbers.send, sending.value(), 2) == 2);
         put(output, 0, 2);
         CHECK(batch(receive, peer_fd.value(), 2) == 2 && get(output, 1) == 17 && get(output + 1, 1) == 23);
+        CHECK(batch(numbers.send, sending.value(), 1) == 1);
+        const auto peer = process.fd_table().entry(peer_fd.value())->open->native_tcp_handle;
+        const auto endpoint = *tcp_service.snapshot(peer).value().endpoint;
+        const auto state = tcp_service.endpoints().state(endpoint).value();
+        std::array<std::byte, 64> reset{};
+        const auto length = net::wire::build_tcp(
+            reset,
+            lo.ipv4(),
+            lo.ipv4(),
+            0,
+            64,
+            {state.peer.port, local.port, state.transport.receive_next, 0, net::wire::tcp_rst},
+            {},
+            {}
+        );
+        CHECK(length && tcp_service.endpoints().ingest(std::span{reset}.first(length.value()), 0, seed));
+        CHECK(batch(receive, peer_fd.value(), 2) == 1 && get(output, 1) == 17);
+        const auto failure = batch(receive, peer_fd.value(), 1);
+        CHECK(failure == -104);
+        check_error(failure, lu::tcp_errno_econnreset[profile]);
+        CHECK(batch(receive, peer_fd.value(), 1) == 1 && !get(input + M::header_bytes, 4));
         CHECK(service.close(peer_fd.value()) && service.close(sending.value()) && service.close(listening.value()));
     }
     using namespace net;

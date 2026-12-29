@@ -321,7 +321,7 @@ private:
         NativeUdpOptions options{};
         usize head{}, count{};
         std::array<u8, burst_capacity> queue{};
-        usize owner{}, next_receiver{};
+        usize owner{};
     };
 
     struct Owner

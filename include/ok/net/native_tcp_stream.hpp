@@ -329,7 +329,8 @@ public:
         {
             local.address = source;
         }
-        auto endpoint = table_.connect(local, peer, iss, now, entry->uid);
+        auto endpoint =
+            table_.connect(local, peer, iss, now, entry->uid, entry->options.reuse_port && !entry->automatic);
         if (!endpoint)
         {
             return endpoint.status();

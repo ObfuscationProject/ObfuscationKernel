@@ -131,6 +131,47 @@ std::unique_ptr<Fixture> fixture()
     return std::make_unique<Fixture>();
 }
 
+void reuse_port()
+{
+    for (bool automatic : {false, true})
+    {
+        auto f = fixture();
+        const auto first = f->open(), next = f->open();
+        CHECK(f->service.set_options(first, {.reuse_port = true}));
+        CHECK(f->service.set_options(next, {.reuse_port = true}));
+        CHECK(f->service.bind(first, local, automatic));
+        CHECK(f->service.connect(first, peer, 100, 0));
+        CHECK(f->service.endpoints().reserved_for_bind(local, 0, true).value() == automatic);
+        if (automatic)
+        {
+            f->refused(next);
+        }
+        else
+        {
+            CHECK(f->service.bind(next, local));
+            CHECK(f->service.connect(next, peer, 200, 0).code() == StatusCode::already_exists);
+            CHECK(f->service.connect(next, {peer.address, 8081}, 200, 0));
+        }
+    }
+
+    tcp::EndpointTable<16, 4, 4> group{{identity++}};
+    const tcp::Endpoint at{{127, 0, 0, 1}, 9099};
+    const auto stalled = group.listen(at, 1, 1000, true), active = group.listen(at, 1, 1000, true);
+    CHECK(stalled && active);
+    Iss iss;
+    for (u16 i = 0; i < 6; ++i)
+    {
+        const auto client = group.connect({at.address, static_cast<u16>(12000 + i)}, at, 100 + i, 0);
+        CHECK(client && group.loopback(0, iss));
+        CHECK(group.state(client.value()).value().transport.state == tcp::State::established);
+        if (i)
+        {
+            CHECK(group.accept(active.value()));
+        }
+    }
+    CHECK(group.accept(stalled.value()) && !group.accept(stalled.value()));
+}
+
 void bound_owners()
 {
     auto owner = fixture();
@@ -310,6 +351,7 @@ void callback_and_terminal_guards()
 
 int main()
 {
+    reuse_port();
     bound_owners();
     failed_start_preserves_binding();
     direct_protocol_owners_and_selected_packet();

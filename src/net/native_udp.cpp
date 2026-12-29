@@ -829,9 +829,9 @@ Result<NativeUdpFrame> NativeUdpService::queue(
     const wire::Udp& udp
 )
 {
-    usize best = sockets_.size();
+    std::array<u8, socket_capacity> candidates{};
+    usize count{};
     unsigned specificity = 0;
-    usize first = best;
     for (usize index = 0; index < sockets_.size(); ++index)
     {
         const auto& socket = sockets_[index];
@@ -843,25 +843,32 @@ Result<NativeUdpFrame> NativeUdpService::queue(
             continue;
         }
         const unsigned score = !socket.address.unspecified() + socket.associated + (socket.peer_port != 0);
-        if (best == sockets_.size() || score > specificity)
+        if (score > specificity)
         {
-            first = best = index;
+            count = 0;
             specificity = score;
         }
-        else if (score == specificity)
+        if (score == specificity)
         {
-            const auto next = sockets_[first].next_receiver;
-            if (best < next && index >= next)
-            {
-                best = index;
-            }
+            candidates[count++] = static_cast<u8>(index);
         }
     }
-    if (best == sockets_.size())
+    if (!count)
     {
         return NativeUdpFrame{NativeUdpFrameKind::unbound};
     }
-    sockets_[first].next_receiver = best + 1;
+    usize best = candidates[0];
+    if (count > 1)
+    {
+        // Keep a peer on one receiver while the eligible group is unchanged.
+        u32 hash = 2166136261u;
+        for (const auto byte : source.bytes)
+        {
+            hash = (hash ^ byte) * 16777619u;
+        }
+        hash = (hash ^ udp.source_port) * 16777619u;
+        best = candidates[(hash ^ (hash >> 16)) % count];
+    }
     auto& socket = sockets_[best];
     const bool shared = socket.count >= queue_capacity;
     auto& owner = owners_[socket.owner];

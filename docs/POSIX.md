@@ -167,9 +167,10 @@ invalid combinations return `EINVAL` without changing the namespace.
 and `AT_SYMLINK_NOFOLLOW`. Unknown bits give `EINVAL`.
 
 `memfd_create` accepts names up to 249 bytes, `MFD_CLOEXEC` and
-`MFD_ALLOW_SEALING`. Huge pages and explicit exec or no-exec seal policy
-are unavailable (`EOPNOTSUPP`). Unknown bits, huge page sizes without
-`MFD_HUGETLB` and conflicting exec flags return `EINVAL`.
+`MFD_ALLOW_SEALING`. The kernel returns `EINVAL` for `MFD_NOEXEC_SEAL`
+or `MFD_EXEC` so callers can retry without them. Unknown bits and huge
+page sizes without `MFD_HUGETLB` also give `EINVAL`. A valid huge page
+request returns `EOPNOTSUPP`.
 
 ## Names of threads
 

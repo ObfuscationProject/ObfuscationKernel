@@ -1724,6 +1724,7 @@ struct ModuleCallAccess
     struct Selection
     {
         SyscallOrigins::ModuleCallBinding binding{};
+        bool timed_socket{};
     };
 
     static bool find(
@@ -1740,6 +1741,7 @@ struct ModuleCallAccess
             return false;
         }
         out.binding = *bound;
+        out.timed_socket = thread.batch_socket_deadline != 0;
         return true;
     }
 
@@ -1748,9 +1750,9 @@ struct ModuleCallAccess
         return false;
     }
 
-    static bool restartable(const Selection&)
+    static bool restartable(const Selection& selection)
     {
-        return true;
+        return !selection.timed_socket;
     }
 
     static i64 interrupted_result(const Selection&)
