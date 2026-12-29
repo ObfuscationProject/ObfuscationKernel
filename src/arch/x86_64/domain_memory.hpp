@@ -1,9 +1,19 @@
 #pragma once
 
-#include "../../domain/service.hpp"
+#include "../../domain/network.hpp"
+#include "../x86_common/pit.hpp"
 
 namespace ok::domain::x86
 {
+// The native clock leaves channel zero stopped between one-shots.
+inline void start_probe_clock(auto out)
+{
+    constexpr u16 period = arch::x86::Pit::frequency / (1000000000u / LL_TICK_NS);
+    out(0x43, 0x34);
+    out(0x40, static_cast<u8>(period));
+    out(0x40, period >> 8);
+}
+
 constexpr u64 address_mask = 0x000ffffffffff000ull;
 constexpr u64 nx = u64{1} << 63;
 constexpr u64 rx = 1, ro = nx | 1, rw = nx | 3;
@@ -19,7 +29,7 @@ inline Table* table(u64 entry)
     return reinterpret_cast<Table*>(static_cast<uptr>(entry & address_mask));
 }
 
-// Before AP startup only the boot CR3 can have cached these aliases.
+// Private roots run on CPU 0. Flush its global kernel window aliases too.
 inline void flush()
 {
     uptr cr4, root;
@@ -36,7 +46,8 @@ public:
         return reinterpret_cast<uptr>(&pml4_);
     }
 
-    bool initialize(uptr native, Storage& s)
+    template <class Backing>
+    bool initialize(uptr native, Backing& s)
     {
         if (!native || (native & 4095) || reinterpret_cast<uptr>(&s) + sizeof(s) > LL_CODE_BASE)
         {
@@ -53,7 +64,18 @@ public:
         {
             return false;
         }
-        storage_ = &s;
+        if constexpr (std::same_as<Backing, Storage>)
+        {
+            storage_ = &s;
+        }
+        else
+        {
+            net_ = &s;
+            for (usize i = 0; i < sizeof(s.net); i += LL_PAGE)
+            {
+                worker_.entries[(LL_NET_BASE - LL_CODE_BASE + i) / LL_PAGE] = (reinterpret_cast<uptr>(&s.net) + i) | rw;
+            }
+        }
         pml4_.entries[0] = reinterpret_cast<uptr>(&pdpt_) | 3;
         pdpt_.entries[0] = reinterpret_cast<uptr>(&low_dir_) | 3;
         pdpt_.entries[1] = reinterpret_cast<uptr>(&worker_dir_) | 3;
@@ -61,7 +83,7 @@ public:
         for (usize i = 0; i < sizeof(s.image.text); i += LL_PAGE)
         {
             const auto address = reinterpret_cast<uptr>(s.image.text + i);
-            if (!seal(address))
+            if (!net_ && !seal(address))
             {
                 return false;
             }
@@ -86,9 +108,18 @@ public:
             pinned && writing ? reinterpret_cast<uptr>(&storage_->dma) | rw : 0;
     }
 
+    void permissions(u32 mask)
+    {
+        for (u32 i = 0; i < 2 * LL_NET_COUNT; ++i)
+        {
+            worker_.entries[(LL_NET_DMA - LL_CODE_BASE) / LL_PAGE + i] =
+                (mask & (1u << i)) ? reinterpret_cast<uptr>(net_->buffers[i]) | rw : 0;
+        }
+    }
+
     bool identity(uptr address, u64 access)
     {
-        if (address >= LL_CODE_BASE || (address & 4095) || (access == rx && !seal(address)))
+        if (address >= LL_CODE_BASE || (address & 4095) || (access == rx && !net_ && !seal(address)))
         {
             return false;
         }
@@ -113,7 +144,7 @@ public:
     // A supervisor-only UC mapping of the existing BAR. Never move the device.
     bool map(u64 address)
     {
-        if (!storage_ || high_->entries[window_index] || (address & 0x3fff))
+        if ((!storage_ && !net_) || high_->entries[window_index] || (address & 0x3fff))
         {
             return false;
         }
@@ -188,6 +219,7 @@ private:
     Table* low_{};
     Table* high_{};
     Storage* storage_{};
+    NetStorage* net_{};
     Split split_[3]{};
     usize count_{}, used_{};
     bool mapped_{};

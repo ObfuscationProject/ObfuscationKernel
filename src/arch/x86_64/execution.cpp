@@ -1301,6 +1301,19 @@ extern "C" [[noreturn]] void ok_x86_fatal_trap(uptr vector, uptr pc, uptr error)
     }
 }
 
+#if defined(OK_LIBLINUX_NET)
+bool domain_interrupt(uptr vector)
+{
+    if (platform_vector(vector))
+    {
+        complete_irq(vector);
+        return vector == ioapic::tick_vector();
+    }
+    static_cast<void>(complete_local(vector));
+    return vector == lapic::timer_vector;
+}
+#endif
+
 // Interrupts the kernel takes in its explicit waits, on any CPU: the tick,
 // device lines routed here, the local timer and IPIs. A secondary CPU's local
 // timer ends its interrupt wait, as an IPI does (receive_ipi()).

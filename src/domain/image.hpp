@@ -1,6 +1,6 @@
 #pragma once
 
-#include "liblinux/split_block.h"
+#include "liblinux/split_net.h"
 #include "ok/core/types.hpp"
 
 #include <array>
@@ -33,5 +33,12 @@ struct Image
 };
 
 [[nodiscard]] Digest sha256(Bytes bytes);
-[[nodiscard]] Status admit(Image& image, Bytes file, Bytes manifest, const Policy& policy);
+[[nodiscard]] Status admit(
+    Image& image,
+    Bytes file,
+    Bytes manifest,
+    const Policy& policy,
+    u32 target = LL_X86_64,
+    u32 profile = LL_SPLIT_BLOCK
+);
 } // namespace ok::domain

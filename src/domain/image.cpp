@@ -99,7 +99,7 @@ Digest sha256(Bytes bytes)
     return out;
 }
 
-Status admit(Image& image, Bytes file, Bytes manifest, const Policy& policy)
+Status admit(Image& image, Bytes file, Bytes manifest, const Policy& policy, u32 target, u32 profile)
 {
     image.size = 0;
     image.entry = 0;
@@ -117,16 +117,22 @@ Status admit(Image& image, Bytes file, Bytes manifest, const Policy& policy)
     {
         return Status::denied("domain digest");
     }
-    constexpr u32 expected[] = {
+    const bool network = profile == LL_SPLIT_NET;
+    if ((!network && (profile != LL_SPLIT_BLOCK || target != LL_X86_64))
+        || (target != LL_X86_64 && target != LL_AARCH64))
+    {
+        return Status::unsupported("domain profile");
+    }
+    const u32 expected[] = {
         LL_MAGIC,
         LL_MAJOR,
-        LL_MINOR,
-        LL_X86_64,
+        network ? LL_NET_MINOR : LL_MINOR,
+        target,
         LL_PAGE,
-        LL_SPLIT_BLOCK,
-        LL_SLOT,
-        LL_PCI_ID,
-        LL_ARENA_PAGES,
+        profile,
+        network ? (target == LL_X86_64 ? LL_NET_SLOT : 0u) : LL_SLOT,
+        network ? (target == LL_X86_64 ? LL_NET_PCI_ID : 1u) : LL_PCI_ID,
+        network ? 0u : LL_ARENA_PAGES,
         LL_QUEUE_SIZE,
         LL_TICK_NS,
         LL_SLOTS,
@@ -145,13 +151,13 @@ Status admit(Image& image, Bytes file, Bytes manifest, const Policy& policy)
     // Exactly one RX PT_LOAD and only null, text and section-name sections.
     const auto pc = little(elf, 24), sections = little(elf, 40), size = little(elf, 96);
     if (little(elf, 0) != 0x00010102464c457full || little(elf, 8) != 0 || little(elf, 16, 2) != 3
-        || little(elf, 18, 2) != LL_X86_64 || little(elf, 20, 4) != 1 || little(elf, 32) != 64
-        || little(elf, 48, 4) != 0 || little(elf, 52, 2) != 64 || little(elf, 54, 2) != 56 || little(elf, 56, 2) != 1
-        || little(elf, 58, 2) != 64 || little(elf, 60, 2) != 3 || little(elf, 62, 2) != 2 || little(elf, 64, 4) != 1
-        || little(elf, 68, 4) != 5 || little(elf, 72) != LL_PAGE || little(elf, 80) != LL_PAGE
-        || little(elf, 88) != LL_PAGE || !size || size > sizeof(image.text) || size > elf.size() - LL_PAGE
-        || little(elf, 104) != size || little(elf, 112) != LL_PAGE || pc < LL_PAGE || pc - LL_PAGE >= size
-        || sections < LL_PAGE + size || sections != elf.size() - 192 || (sections & 7))
+        || little(elf, 18, 2) != target || little(elf, 20, 4) != 1 || little(elf, 32) != 64 || little(elf, 48, 4) != 0
+        || little(elf, 52, 2) != 64 || little(elf, 54, 2) != 56 || little(elf, 56, 2) != 1 || little(elf, 58, 2) != 64
+        || little(elf, 60, 2) != 3 || little(elf, 62, 2) != 2 || little(elf, 64, 4) != 1 || little(elf, 68, 4) != 5
+        || little(elf, 72) != LL_PAGE || little(elf, 80) != LL_PAGE || little(elf, 88) != LL_PAGE || !size
+        || size > sizeof(image.text) || size > elf.size() - LL_PAGE || little(elf, 104) != size
+        || little(elf, 112) != LL_PAGE || pc < LL_PAGE || pc - LL_PAGE >= size || sections < LL_PAGE + size
+        || sections != elf.size() - 192 || (sections & 7))
     {
         return Status::exec_format("domain load segment");
     }

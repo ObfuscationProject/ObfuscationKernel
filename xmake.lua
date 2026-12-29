@@ -7,7 +7,7 @@ set_languages("c++23")
 option("liblinux")
     set_default(false)
     set_showmenu(true)
-    set_description("Run the early, single-CPU liblinux block fixture (execution on x86_64 only)")
+    set_description("Run the experimental liblinux fixtures (x86_64 and aarch64)")
 option_end()
 
 option("private_futex_peer_fixture")
@@ -333,7 +333,7 @@ local function build_domain(target)
     local cxx = assert(target:tool("cxx"))
     local prefix = path.join(path.directory(cxx), configured_arch_spec.triple)
     os.vrunv("python3", {"-B", path.join(os.projectdir(), "tools", "build_domain.py"),
-                         domain_dir, prefix .. "-gcc", prefix .. "-ld"})
+                         domain_dir, prefix .. "-gcc", prefix .. "-ld", target:values("ok.arch")})
 end
 
 local function build_module_fixtures(target)
@@ -388,8 +388,10 @@ target("okernel")
     add_ok_kernel_sources(false)
     if has_config("liblinux") then
         add_files("src/domain/*.cpp")
-        if ok_current_arch() == "x86_64" then
-            add_files("src/arch/x86_64/domain.cpp", "src/arch/x86_64/domain.S")
+        if ok_current_arch() == "x86_64" or ok_current_arch() == "aarch64" then
+            add_defines("OK_LIBLINUX_NET")
+            local backend = "src/arch/" .. ok_current_arch() .. "/domain"
+            add_files(backend .. ".cpp", backend .. ".S")
             add_includedirs(domain_dir)
         end
     end
@@ -451,7 +453,7 @@ target("okernel")
         add_asflags('-DOK_MODULE_FIXTURE_INCLUDE="' .. path.join(module_fixture_dir, "fixtures.inc") .. '"',
                     {force = true})
     end
-    if has_config("liblinux") and ok_current_arch() == "x86_64" then
+    if has_config("liblinux") and (ok_current_arch() == "x86_64" or ok_current_arch() == "aarch64") then
         before_build(function (target)
             if configured_mode == "debug" then build_module_fixtures(target) end
             build_domain(target)

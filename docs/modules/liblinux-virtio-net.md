@@ -3,9 +3,10 @@
 The next build target is one external, byte-identical `virtio_net.c`
 from the owner's Linux 6.18.68 baseline, linked with the independent
 MIT runtime in the liblinux repository. Keep the Linux tree external.
-The kernel [block proof](liblinux.md) establishes the shape of the
-boundary. Its two-page loader, read-only block operations and boot-only
-execution cannot host the network package as they stand.
+The kernel [network fixture](liblinux.md) exercises a scheduled worker,
+a bounded Ethernet exchange and checked split queues. Its two-page
+text-only loader and fixed DMA profile cannot yet host the external
+package. See the [porting order](../design/LIBLINUX_PORTING.md).
 
 This inventory is an estimate from the owner's design, the independent
 review and public interface documentation. It is **not** a preprocessor,
@@ -60,8 +61,9 @@ planning ranges, not measured symbol counts. The latter estimate
 includes refusal and unwind for excluded facilities. Full offloads,
 XDP, multi-queue, SMP, a second driver and physical qualification are
 outside it. Allow another **4–8** weeks across the kernel and OS for
-a persistent domain, larger image and grant support, asynchronous
-Ethernet proxy and detachable external-link generation.
+the original domain, image, grant and proxy work. Re-estimate the
+remaining loader, allocation and external package work against the
+current fixture before using this historical allowance.
 
 ## Exit checks in the separate repository
 
@@ -78,7 +80,7 @@ Ethernet proxy and detachable external-link generation.
    readers. Prove negative probe paths, including CPU notification failure
    after device readiness. Publish only after registration, open and
    carrier checks. Reverse every partial acquisition.
-3. Extend the broker with bounded network queue grants. Preserve the
+3. Adapt the driver to the bounded network queue grants. Preserve the
    complete Ethernet frame including the saved MAC header. Copy before
    releasing the last fragment or DMA reference. Test zero RX budget,
    exact-budget repoll, notification recheck and refill under pressure.

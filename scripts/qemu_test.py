@@ -138,6 +138,15 @@ def domain_disk(command: list[str], disk: Path) -> None:
     ]
 
 
+def domain_network(arch: str, command: list[str]) -> None:
+    if arch == "aarch64":
+        command += ["-global", "virtio-mmio.force-legacy=false", "-nic", "none"]
+        device = "virtio-net-device"
+    else:
+        device = "virtio-net-pci,disable-legacy=on,addr=0x8,romfile="
+    command += ["-netdev", "user,id=domain", "-device", device + ",netdev=domain,mac=52:54:00:12:34:56"]
+
+
 def domain_passed(arch: str, stdout: str) -> bool:
     expected = [
         "OK_LIBLINUX admission=checked",
@@ -145,7 +154,12 @@ def domain_passed(arch: str, stdout: str) -> bool:
         "OK_LIBLINUX guard=retired",
         "OK_LIBLINUX dma_timeout=reset",
         "OK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0",
-    ] if arch == "x86_64" else ["OK_LIBLINUX refused=unsupported-architecture"]
+    ] if arch == "x86_64" else []
+    if arch in ("x86_64", "aarch64"):
+        expected += ["OK_LIBLINUX net_spin=retired", "OK_LIBLINUX net_guard=retired",
+                     "OK_LIBLINUX net=live tx=1 irq=1 timer=1"]
+    else:
+        expected = ["OK_LIBLINUX refused=unsupported-architecture"]
     return [line for line in stdout.splitlines() if line.startswith("OK_LIBLINUX ")] == expected
 
 
@@ -331,6 +345,8 @@ def run_kernel(
         command = qemu_command(arch, qemu, runnable_kernel, display, debug_exit, scratch_disk, cpus)
         if liblinux and arch == "x86_64":
             domain_disk(command, scratch_disk)
+        if liblinux and arch in ("x86_64", "aarch64"):
+            domain_network(arch, command)
         if not debug_exit:
             return run_until_marker(command, timeout)
         return subprocess.run(command, text=True, capture_output=True, check=False, timeout=timeout)
@@ -984,7 +1000,7 @@ def main() -> int:
     parser.add_argument("--qemu", required=True, type=Path, help="SysToolchain QEMU executable")
     parser.add_argument("--display", default="none")
     parser.add_argument("--no-debug-exit", action="store_true")
-    parser.add_argument("--liblinux", action="store_true", help="require the opt-in early driver domain probe")
+    parser.add_argument("--liblinux", action="store_true", help="require the opt-in driver domain fixtures")
     parser.add_argument("--timeout", type=float, default=DEFAULT_QEMU_TIMEOUT_SECONDS)
     parser.add_argument("--smp", type=smp_cpu_count, default=1,
                         help=f"QEMU vCPU count (1..{MAX_QEMU_CPUS}); above 1 requires the hardware OK_SMP marker")

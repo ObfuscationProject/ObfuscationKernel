@@ -348,6 +348,29 @@ void rings()
     producer.join();
 }
 
+void net_pci()
+{
+    for (u32 trial = 0; trial < 3; ++trial)
+    {
+        Model bus;
+        bus.regs[0] = LL_NET_PCI_ID;
+        bus.regs[32] |= 0xa000;
+        bus.regs[40] = 9 | (16 << 16) | (4 << 24);
+        bus.regs[41] = 4;
+        bus.regs[42] = trial == 1 ? 0x1000 : 0x2000;
+        bus.regs[43] = 4096;
+        bus.regs[28] = trial == 2 ? 0 : 4;
+        BlockLease<Model, LL_NET_PCI_ID> device(bus);
+        assert(device.claim().ok() == (trial == 0));
+        if (!trial)
+        {
+            assert(device.master() && (bus.regs[1] & 4));
+            assert(device.fence() == Fence::drained && bus.resets == 1 && !(bus.regs[1] & 7));
+        }
+        assert(!bus.reserved);
+    }
+}
+
 void failures()
 {
     {
@@ -702,6 +725,16 @@ void mock_flush()
 void mappings()
 {
     using namespace ok::domain::x86;
+    u32 writes[4]{};
+    usize n = 0;
+    const auto output = [&](u16 port, u8 data)
+    {
+        assert(n < 4);
+        writes[n++] = (u32{port} << 8) | data;
+    };
+    start_probe_clock(output);
+    arch::x86::Pit::stop(output);
+    assert(n == 4 && writes[0] == 0x4334 && writes[1] == 0x409b && writes[2] == 0x402e && writes[3] == 0x4330);
     static Translation<mock_flush> root;
     static Storage pool;
     static Table boot, level, low, high;
@@ -746,6 +779,8 @@ void mappings()
 }
 } // namespace
 
+void network_tests();
+
 int main()
 {
     static bool refused;
@@ -756,5 +791,9 @@ int main()
     failures();
     mappings();
     loop();
-    std::puts("liblinux scope=hosted admission=pass rings=pass ownership=pass block=pass failures=pass");
+    net_pci();
+    network_tests();
+    std::puts(
+        "liblinux scope=hosted admission=pass rings=pass ownership=pass block=pass net=pass restart=pass failures=pass"
+    );
 }

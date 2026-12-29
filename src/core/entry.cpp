@@ -1,6 +1,9 @@
-#include "ok/core/entry.hpp"
+#if defined(OK_LIBLINUX_NET)
+#include "../domain/boot.hpp"
+#endif
 
 #include "ok/arch/clock.hpp"
+#include "ok/core/entry.hpp"
 #if defined(OK_KERNEL_FREESTANDING) && (defined(OK_ARCH_TARGET_I386) || defined(OK_ARCH_TARGET_X86_64))
 #include "../user/runtime/pc_service.hpp"
 #endif
@@ -274,6 +277,12 @@ Status ok_kernel_entry(const KernelEntryConfig& config, KernelEntryResult* resul
         {
             status = config.start_secondary_cpus(kernel);
         }
+#if defined(OK_LIBLINUX_NET)
+        if (status.ok())
+        {
+            domain::start_network(kernel);
+        }
+#endif
         if (result != nullptr)
         {
             result->status = status;
@@ -364,6 +373,9 @@ Status ok_kernel_entry(const KernelEntryConfig& config, KernelEntryResult* resul
             return status;
         }
     }
+#if defined(OK_LIBLINUX_NET)
+    domain::start_network(kernel);
+#endif
     emit_roadmap_markers(sink, kernel);
     emit(sink, "OK_DEBUG fs=pass user=pass display=pass\n");
     emit_pass(sink, kernel);

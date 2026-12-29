@@ -1,9 +1,21 @@
 # Network
 
 The kernel network stack is freestanding and bounded. It uses the kernel
-object allocator for every TCP connection. The OS owns the NIC driver and
-passes Ethernet frames across the extension's network calls. IPv4 loopback
-works before any link is configured.
+object allocator for every TCP connection. By default the OS owns the NIC
+driver and passes Ethernet frames across the extension's network calls.
+IPv4 loopback works before any link is configured.
+
+With `--liblinux=y`, the [experimental network domain](liblinux.md)
+can attach one previously unconfigured interface on x86_64 or aarch64.
+The normal poller, direct UDP submissions, backlog and shutdown TX drain
+use its copy adapter. The distribution extension keeps all other services.
+The fixture provides the MAC, MTU 1500 and IPv6 autoconfiguration. IPv4
+configuration remains with the OS. Carrier loss and restart withdraw TX
+credit and return empty RX without retiring the shared TCP executor.
+The same native interface survives only with the original MAC. A failed
+final restart leaves external credit at zero. COMMIT can reap completed
+TX while the task is parked. Frames still waiting for the worker count
+toward shutdown loss. CPU 0 joins the task before IRQ admission closes.
 
 Layers:
 

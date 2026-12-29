@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the MIT block loop with model PCI/DMA/IRQ and the native supervisor. No VM."""
+"""Run the MIT block and network loops with model PCI/DMA/IRQ and the native supervisor. No VM."""
 import argparse
 import os
 from pathlib import Path
@@ -25,8 +25,11 @@ def main():
         subprocess.run([sys.executable, "-B", "tools/build_domain.py", tmp, cc, "ld"], check=True, cwd=root)
         subprocess.run([cc, "-std=c11", "-DLL_HOST", *flags, "-c", "tests/fixtures/liblinux/block.c",
                         "-o", out / "model.o"], check=True, cwd=root)
+        subprocess.run([cc, "-std=c11", "-DLL_HOST", *flags, "-c", "tests/fixtures/liblinux/net.c",
+                        "-o", out / "net_model.o"], check=True, cwd=root)
         subprocess.run([args.cxx, "-std=c++23", *flags, "-pthread", "-no-pie", "-fno-exceptions",
-                        "tests/host/liblinux_tests.cpp", "src/domain/image.cpp", "src/domain/boot.cpp", out / "model.o",
+                        "tests/host/liblinux_tests.cpp", "tests/host/liblinux_net_tests.cpp", out / "net_model.o",
+                        "src/domain/image.cpp", "src/domain/boot.cpp", out / "model.o",
                         "-o", out / "model"], check=True, cwd=root)
         subprocess.run([out / "model"], check=True, cwd=root)
         disk = out / "scratch"
@@ -40,6 +43,17 @@ def main():
         assert not qemu_test.domain_passed("x86_64", "OK_TEST_PASS\n")
         passed = ("OK_LIBLINUX admission=checked\nOK_LIBLINUX spin=retired\nOK_LIBLINUX guard=retired\n"
                   "OK_LIBLINUX dma_timeout=reset\nOK_LIBLINUX block=pass reads=2 irq=2 timer=1 stop=clean charged=0\n")
+        assert not qemu_test.domain_passed("x86_64", passed)
+        network = ("OK_LIBLINUX net_spin=retired\nOK_LIBLINUX net_guard=retired\n"
+                   "OK_LIBLINUX net=live tx=1 irq=1 timer=1\n")
+        qemu_test.domain_network("x86_64", command)
+        assert any("virtio-net-pci,disable-legacy=on,addr=0x8,romfile=" in arg for arg in command)
+        arm = qemu_test.qemu_command("aarch64", Path("unused"), Path("kernel"), "none", False, disk)
+        qemu_test.domain_network("aarch64", arm)
+        assert "virtio-mmio.force-legacy=false" in arm and any("virtio-net-device," in arg for arg in arm)
+        assert qemu_test.domain_passed("aarch64", network)
+        assert not qemu_test.domain_passed("aarch64", network.replace("irq=1", "irq=0"))
+        passed += network
         assert qemu_test.domain_passed("x86_64", passed)
         assert not qemu_test.domain_passed("x86_64", passed.replace("irq=2", "irq=1"))
         assert qemu_test.domain_passed("ppc", "OK_LIBLINUX refused=unsupported-architecture\n")

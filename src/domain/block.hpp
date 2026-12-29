@@ -42,7 +42,7 @@ concept BlockBus = requires(T& bus, u32 reg, u32 value, u8 line) {
     bus.release();
 };
 
-template <BlockBus Bus>
+template <BlockBus Bus, u32 Device = LL_PCI_ID>
 class BlockLease final
 {
 public:
@@ -56,7 +56,7 @@ public:
 
     Status claim()
     {
-        if (held_ || bus_.config(0) != LL_PCI_ID || (bus_.config(0x0c) & 0xff0000u) || !(bus_.config(4) & 0x100000))
+        if (held_ || bus_.config(0) != Device || (bus_.config(0x0c) & 0xff0000u) || !(bus_.config(4) & 0x100000))
         {
             return Status::denied("domain PCI function");
         }
@@ -116,6 +116,13 @@ public:
             return Status::denied("domain BAR or active device");
         }
         return Status::success();
+    }
+
+    bool master()
+    {
+        mastering_ = true;
+        bus_.configure(4, (command_ & ~0x407u) | 6);
+        return (bus_.config(4) & 0x407) == 6;
     }
 
     [[nodiscard]] bool access(ll_message& r)
@@ -198,9 +205,7 @@ public:
             return false;
         }
         // A pin survives the worker until reset completion.
-        mastering_ = true;
-        bus_.configure(4, (command_ & ~0x407u) | 6);
-        if ((bus_.config(4) & 0x407) != 6)
+        if (!master())
         {
             return false;
         }
@@ -287,7 +292,7 @@ public:
         bus_.mask();
         const bool drained = reset();
         bus_.configure(4, (command_ & ~7u) | 0x400);
-        if (mastering_ && (!drained || (bus_.config(4) & 4)))
+        if ((mastering_ || Device != LL_PCI_ID) && (!drained || (bus_.config(4) & 4)))
         {
             return bus_.confined() ? Fence::confined : Fence::unsafe;
         }
@@ -335,17 +340,18 @@ private:
             {
                 return false;
             }
-            if ((word & 255) == 9 && kind >= 1 && kind <= 3)
+            if ((word & 255) == 9 && kind >= 1 && kind <= (Device == LL_PCI_ID ? 3u : 4u))
             {
                 const u32 length = (word >> 16) & 255;
-                const u32 offset = kind == 1 ? 0 : kind == 2 ? 0x3000 : 0x1000;
+                const u32 offset = kind == 1 ? 0 : kind == 2 ? 0x3000 : kind == 4 ? 0x2000 : 0x1000;
                 if (length < (kind == 2 ? 20u : 16u) || cap + length > 256 || (found & (1u << kind))
                     || (bus_.config(cap + 4) & 255) != 4 || bus_.config(cap + 8) != offset
                     || bus_.config(cap + 12)
                            < (kind == 1   ? 56u
                               : kind == 2 ? 4u
                                           : 1u)
-                    || bus_.config(cap + 12) > 4096)
+                    || bus_.config(cap + 12) > 4096 || (kind == 4 && bus_.config(cap + 12) < 8)
+                    || (Device != LL_PCI_ID && kind == 2 && (bus_.config(cap + 16) != 4 || bus_.config(cap + 12) < 8)))
                 {
                     return false;
                 }
@@ -353,12 +359,13 @@ private:
             }
             cap = (word >> 8) & 255;
         }
-        return !cap && found == 14;
+        return !cap && found == (Device == LL_PCI_ID ? 14u : 30u);
     }
 
     void rollback()
     {
-        bus_.configure(4, command_);
+        // A restarted network generation must explicitly reopen decoding.
+        bus_.configure(4, Device == LL_PCI_ID ? command_ : (command_ & ~7u) | 0x400u);
         bus_.release();
         held_ = false;
     }

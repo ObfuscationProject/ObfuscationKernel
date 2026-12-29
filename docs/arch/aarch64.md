@@ -11,6 +11,16 @@ with GICv2, in addition to the architecture-neutral model tests.
 - `linker.ld` places the kernel at `0x40080000`.
 - `ops.cpp` provides statically selected architecture instructions.
 
+## Driver domain
+
+The opt-in [liblinux worker](../modules/liblinux.md) executes at EL1t
+with a private TTBR0, VBAR and SP_EL0. The exception frame on SP_EL1
+survives a worker stack fault. Local invalidation on both switches drops
+global native translations as well as domain entries. The fixture uses
+general registers only, with FP access disabled during the slice.
+The supervisor handles SVC 0x81, the physical timer PPI and GICv2
+device interrupts. The NIC uses a dedicated modern virtio-mmio slot.
+
 ## Native execution
 
 `execution.cpp` and `execution.S` implement `ok::arch::execution`:

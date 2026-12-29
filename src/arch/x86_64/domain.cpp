@@ -1,10 +1,17 @@
 #include "../../domain/boot.hpp"
+#include "../../domain/runtime.hpp"
 #include "../../interrupt/pic8259.hpp"
+#include "../x86_common/timer.hpp"
 #include "cpu_local.hpp"
 #include "domain_memory.hpp"
 #include "ok/arch/pci_config.hpp"
 #include "ok/smp/kernel_lock.hpp"
 #include "ok/smp/rcu_state.hpp"
+
+namespace ok::arch::execution
+{
+bool domain_interrupt(uptr vector);
+} // namespace ok::arch::execution
 
 namespace ok::domain::x86
 {
@@ -63,7 +70,7 @@ extern "C"
     alignas(16) Context ok_domain_context{};
     void ok_domain_enter(Frame*, uptr, const Pointer*, Context*);
     extern u8 ok_domain_code_end[], ok_domain_park[], ok_domain_park_end[];
-    extern uptr ok_domain_vectors[50];
+    extern uptr ok_domain_vectors[69];
     [[noreturn]] void ok_x86_fatal_trap(uptr, uptr, uptr);
 }
 
@@ -98,8 +105,15 @@ void install_tables()
     tables.tss.ist[1] = reinterpret_cast<uptr>(&emergency) + sizeof(emergency);
     for (usize i = 0; i < 256; ++i)
     {
-        const uptr p = ok_domain_vectors[i < 48 ? i : i == 129 ? 48 : 49];
-        const u8 stack = i == 2 || i == 8 || i == 18 || (i >= 48 && i != 129) ? 2 : 1;
+        const uptr p = ok_domain_vectors
+            [i < 64     ? i
+             : i == 129 ? 64
+             : i == 239 ? 65
+             : i == 240 ? 66
+             : i == 255 ? 67
+                        : 68];
+        const u8 stack =
+            i == 2 || i == 8 || i == 18 || (i >= 64 && i != 129 && i != 239 && i != 240 && i != 255) ? 2 : 1;
         gates[i] = {static_cast<u16>(p), 8, stack, 0x8e, static_cast<u16>(p >> 16), static_cast<u32>(p >> 32), 0};
     }
     const Pointer gdtr{sizeof(tables.gdt) - 1, reinterpret_cast<uptr>(&tables.gdt)};
@@ -114,10 +128,16 @@ void restore_tables()
     asm volatile("lgdt %0; mov $0x28,%%ax; ltr %%ax" ::"m"(gdtr) : "rax", "memory");
 }
 
-class Board final
+class Board
 {
 public:
-    bool publish(Storage& s)
+    explicit Board(u8 slot = LL_SLOT)
+        : slot_(slot)
+    {
+    }
+
+    template <class Backing>
+    bool publish(Backing& s)
     {
         const auto code = reinterpret_cast<uptr>(ok_domain_enter);
         if (reinterpret_cast<uptr>(ok_domain_code_end) != code + LL_PAGE
@@ -130,9 +150,12 @@ public:
         {
             return false;
         }
-        if (s.wire.header.scenario == 2)
+        if constexpr (std::same_as<Backing, Storage>)
         {
-            prime_guard(s);
+            if (s.wire.header.scenario == 2)
+            {
+                prime_guard(s);
+            }
         }
         flush();
         return true;
@@ -150,33 +173,46 @@ public:
 
     u32 config(u32 reg) const
     {
-        return arch::pci_config_read({LL_SLOT, 0}, static_cast<u16>(reg));
+        return arch::pci_config_read({slot_, 0}, static_cast<u16>(reg));
     }
 
     void configure(u32 reg, u32 value)
     {
-        arch::pci_config_write({LL_SLOT, 0}, static_cast<u16>(reg), value);
+        arch::pci_config_write({slot_, 0}, static_cast<u16>(reg), value);
     }
 
     bool reserve(u8 line)
     {
-        // No AP, native driver or router exists yet. Reject any PCI sharer.
+        if (!exclusive(line))
+        {
+            return false;
+        }
+        return borrow_pic(line);
+    }
+
+    bool exclusive(u8 line)
+    {
         for (u8 slot = 0; slot < 32; ++slot)
         {
             for (u8 function = 0; function < 8; ++function)
             {
                 const arch::PciFunction pci{slot, function};
-                if (arch::pci_config_read(pci, 0) == ~0u || (slot == LL_SLOT && !function))
+                if (arch::pci_config_read(pci, 0) == ~0u || (slot == slot_ && !function))
                 {
                     continue;
                 }
                 const auto pin = arch::pci_config_read(pci, 0x3c);
-                if (slot == LL_SLOT || ((pin & 0xff00) && (pin & 255) == line))
+                if (slot == slot_ || ((pin & 0xff00) && (pin & 255) == line))
                 {
                     return false;
                 }
             }
         }
+        return true;
+    }
+
+    bool borrow_pic(u8 line)
+    {
         irq = line;
         master_ = Io::in(0x21);
         slave_ = Io::in(0xa1);
@@ -260,7 +296,7 @@ public:
     u8 irq{};
 
 private:
-    u8 master_{}, slave_{}, elcr_{};
+    u8 slot_, master_{}, slave_{}, elcr_{};
 };
 
 [[noreturn]] void uncertain()
@@ -288,6 +324,7 @@ bool run(Service<Board>& service, Board& board)
     const auto park = reinterpret_cast<uptr>(ok_domain_park);
     Frame suspended{};
     bool guard_fault = false;
+    start_probe_clock(Io::out);
     while (service.live())
     {
         const bool idle = service.waiting();
@@ -357,6 +394,7 @@ bool run(Service<Board>& service, Board& board)
             frame = suspended;
         }
     }
+    arch::x86::Pit::stop(Io::out);
     if (service.report().end == End::unsafe)
     {
         uncertain();
@@ -452,3 +490,224 @@ void probe(Writer write)
     restore_tables();
 }
 } // namespace ok::domain::x86
+
+namespace ok::domain::x86
+{
+namespace
+{
+class NetBus : public Board
+{
+public:
+    NetBus()
+        : Board(LL_NET_SLOT)
+    {
+    }
+
+    bool reserve(u8 line)
+    {
+        irq = line;
+        return exclusive(line);
+    }
+
+    void release()
+    {
+    }
+
+    void mask()
+    {
+        configure(4, (config(4) & 0xffffu) | 0x400u);
+    }
+};
+
+class Machine final : public NetBus
+{
+public:
+    Route<Machine> route{*this};
+
+    bool publish(NetStorage& s)
+    {
+        uptr cr4;
+        asm volatile("mov %%cr3,%0; mov %%cr4,%1" : "=r"(ok_domain_root[0]), "=r"(cr4));
+        if ((cr4 & (1u << 18)) || !Board::publish(s))
+        {
+            return false;
+        }
+        auto& f = traps.frame;
+        f = {};
+        f.pc = LL_CODE_BASE + s.image.entry;
+        f.sp = LL_STACK_TOP - 8;
+        f.cs = 8;
+        f.ss = 16;
+        f.flags = 0x202;
+        limit_ = LL_CODE_BASE + s.image.size;
+        auto& state = ok_domain_context;
+        state = {};
+        state.fp[0] = 0x7f;
+        state.fp[1] = 3;
+        state.fp[24] = 0x80;
+        state.fp[25] = 0x1f;
+        return true;
+    }
+
+    bool claim(u64 generation)
+    {
+        if (!lease_.claim())
+        {
+            return false;
+        }
+        const auto line = interrupt::pci_intx_line(LL_NET_SLOT, 1, irq);
+        return line && route.bind(line.value(), generation);
+    }
+
+    bool acknowledge()
+    {
+        // A remote bottom half borrows only the ISR page until unbind joins it.
+        const bool pending = (read(0x1000, 1) & 3) != 0;
+        asm volatile("invlpg (%0)" ::"r"(window + 0x1000) : "memory");
+        return pending;
+    }
+
+    u64 features()
+    {
+        write(20, 1, 1);
+        write(20, 1, 3);
+        write(0, 4, 0);
+        const u64 low = read(4, 4);
+        write(0, 4, 1);
+        return low | (u64{read(4, 4)} << 32);
+    }
+
+    bool negotiate(u64 features)
+    {
+        for (u32 bank : {0u, 1u})
+        {
+            write(8, 4, bank);
+            write(12, 4, static_cast<u32>(features >> (bank * 32)));
+        }
+        write(20, 1, 11);
+        return read(20, 1) == 11;
+    }
+
+    bool bind(u32 index, Queue& q)
+    {
+        write(22, 2, index);
+        if (read(22, 2) != index || read(24, 2) < LL_NET_COUNT || read(28, 2) || read(30, 2) != index)
+        {
+            return false;
+        }
+        write(24, 2, LL_NET_COUNT);
+        const auto set = [&](u32 reg, const void* field)
+        {
+            const auto address = reinterpret_cast<uptr>(field);
+            write(reg, 4, static_cast<u32>(address));
+            write(reg + 4, 4, static_cast<u32>(address >> 32));
+        };
+        set(32, &q);
+        set(40, &q.flags);
+        set(48, &q.device_flags);
+        write(28, 2, 1);
+        return read(24, 2) == LL_NET_COUNT && read(28, 2) == 1;
+    }
+
+    bool ready()
+    {
+        if (!lease_.master())
+        {
+            return false;
+        }
+        write(20, 1, 15);
+        return read(20, 1) == 15;
+    }
+
+    u64 config()
+    {
+        for (unsigned n = 0; n < 4 && read(20, 1) == 15; ++n)
+        {
+            const u32 before = read(21, 1);
+            const u64 low = read(0x2000, 4);
+            const u64 high = read(0x2004, 4);
+            if (before == read(21, 1))
+            {
+                return low | ((high & 0x1ffff) << 32);
+            }
+        }
+        return ~u64{0};
+    }
+
+    void kick(u32 index)
+    {
+        write(0x3000 + 4 * index, 2, index);
+    }
+
+    void permissions(u32 mask)
+    {
+        translation.permissions(mask);
+    }
+
+    Fence fence()
+    {
+        const bool closed = route.close();
+        const auto result = lease_.fence();
+        return closed ? result : Fence::unsafe;
+    }
+
+    bool retire()
+    {
+        traps = {};
+        ok_domain_context = {};
+        return translation.retire();
+    }
+
+    [[noreturn]] void fail_stop()
+    {
+        uncertain();
+    }
+
+    Exit enter()
+    {
+        auto& f = traps.frame;
+        auto& timer = arch::x86::pc_timer();
+        const Pointer idtr{sizeof(gates) - 1, reinterpret_cast<uptr>(gates)};
+        timer.arm({arch::x86::Shot::never, LL_TICK_NS}, false);
+        install_tables();
+        // No global kernel window translations may survive the switch.
+        flush();
+        ok_domain_enter(&f, translation.root(), &idtr, &ok_domain_context);
+        uptr fault;
+        asm volatile("mov %%cr2,%0" : "=r"(fault));
+        restore_tables();
+        smp::rcu_resume();
+        if (ok_domain_context.root != translation.root() || ok_domain_context.frame != reinterpret_cast<uptr>(&f)
+            || f.cs != 8 || !(f.flags & 0x200) || (f.vector != 14 && (f.pc < LL_CODE_BASE || f.pc >= limit_)))
+        {
+            uncertain();
+        }
+        const auto vector = f.vector;
+        const bool interrupt = (vector >= 32 && vector < 64) || vector == 239 || vector == 240 || vector == 255;
+        const bool expired = interrupt && arch::execution::domain_interrupt(vector);
+        timer.cancel();
+        if (interrupt)
+        {
+            return expired ? Exit::timer : Exit::interrupt;
+        }
+        if (vector == 129 && f.sp >= LL_STACK_BASE && f.sp < LL_STACK_TOP)
+        {
+            return Exit::call;
+        }
+        return vector == 14 && fault == LL_STACK_BASE - 8 && (f.error & 3) == 2 ? Exit::guard : Exit::fault;
+    }
+
+private:
+    BlockLease<NetBus, LL_NET_PCI_ID> lease_{*this};
+    uptr limit_{};
+};
+} // namespace
+} // namespace ok::domain::x86
+
+namespace ok::domain
+{
+int worker(void*)
+{
+    return run_network<x86::Machine, LL_X86_64>();
+}
+} // namespace ok::domain

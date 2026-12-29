@@ -1,42 +1,44 @@
-# Early liblinux driver domain
+# liblinux driver domain
 
-This is an opt-in kernel experiment after alpha 2. The default kernel has
-no domain boot hook, driver image or reserved domain pool. With
-`--liblinux=y`, the boot CPU calls `ok::domain::boot` once after memory
-discovery, outside the kernel lock, before native device, AP, scheduler
-or userland startup. The worker and its leases end before normal boot
-continues. A refused package leaves normal boot available. There is no
-live domain at system shutdown.
+Experimental and disabled by default. Integration follows alpha 2.
+Without `--liblinux=y` the kernel builds no domain supervisor, private
+entry, embedded fixture or reserved pool. The option enables two paths.
 
-Only x86_64 implements entry. The same option on i386, aarch64, arm32,
-rv64, rv32, loongarch64, mips, mips64 and ppc compiles the common code
-and reports an unsupported architecture before claiming anything.
-[Qualification](../qualification/LIBLINUX.md) separates hosted checks,
-guest gates and work still needed.
+* The x86_64 boot CPU runs a read-only block probe before normal driver
+  and AP admission. Its reservations end before boot continues.
+* After secondary bring-up, x86_64 and aarch64 start the platform IRQ
+  service and schedule a persistent network task on CPU 0. It runs
+  alongside the normal network poller and userland. A refused fixture
+  leaves normal boot available. An already configured link takes priority.
+
+The other eight profiles (i386, arm32, rv64, rv32, loongarch64, mips,
+mips64 and ppc) report an unsupported architecture before claiming a
+device. [Qualification](../qualification/LIBLINUX.md) separates hosted
+models, guest checks and external integration.
 
 ## Ownership and licensing
 
-The kernel supervisor under `src/domain/` and the x86_64 backend remain
+The kernel supervisor under `src/domain/` and both architecture backends remain
 under the kernel's GPL-3.0 licence. Only the new C headers in
 [`include/liblinux/`](../../include/liblinux/LICENSE) and the independent
-test driver and linker script in `tests/fixtures/liblinux/` use MIT.
+test drivers and linker script in `tests/fixtures/liblinux/` use MIT.
 Keep the MIT notice with copies of the headers and fixture. No Linux
 implementation, kernel C++ object, native module service or runtime library
 is linked into the driver. The hardware protocol follows the public
 [Virtio 1.2 specification](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html),
-sections 2.4, 2.7, 4.1 and 5.2.
+sections 2.4, 2.7, 4.1, 4.2, 5.1 and 5.2.
 
 Linux-facing headers and implementation belong in the separate MIT
-liblinux repository. ObfuscationOS owns package selection, proxy and
+liblinux repository. ObfuscationOS owns package selection and
 distribution policy. Its existing compatibility models provide no
 runtime here. See the [first network driver inventory](liblinux-virtio-net.md).
 Audit the licences of the actual combination before distribution.
 
 ## Admission
 
-`tools/build_domain.py` builds just the fixed in-tree fixture using the
-selected x86_64 GCC and linker. The owner opts into trusting that build
-by enabling the option. Its immutable native data contains a single
+`tools/build_domain.py` builds the in-tree fixtures with the selected
+target GCC and linker. The owner opts into trusting that build
+by enabling the option. Each fixture has its own immutable
 approved pair of SHA-256 digests, one for the complete ELF and one for the
 manifest. A running worker cannot supply or alter the policy. Changing
 the trusted build changes the approved pair. There is no external package
@@ -50,7 +52,7 @@ The manifest is sixteen little-endian 32-bit words in this order.
 | Words | Required values |
 | --- | --- |
 | 0–3 | Magic, exchange major and minor, ELF machine |
-| 4–7 | Page size, split block feature, bus-zero slot, PCI vendor/device word |
+| 4–7 | Page size, profile, bus-zero slot and PCI ID (MMIO uses zero and device ID 1) |
 | 8–11 | Arena pages, queue size, nanoseconds per nominal tick, ring slots |
 | 12–15 | Maximum code pages, worker count, two zeros |
 
@@ -62,7 +64,7 @@ interpreter, dynamic table, import, relocation, writable segment or BSS.
 The loader copies code to private backing. It never enters an arbitrary
 Linux module or uses the native module loader.
 
-## MIT exchange 1.0
+## Block profile, MIT exchange 1.0
 
 The SDK's existing header export includes the following new layouts.
 No existing native or UAPI layout, module ABI number or exported native
@@ -110,7 +112,7 @@ The synchronous stop call needs no event space or reply.
 | `LL_TIMER`, `LL_IRQ`, `LL_IRQ_ACK` | Sequenced events carry the timer or device handle and elapsed ticks. Only the live subscription and IRQ sequence may unmask the line. |
 | `LL_STOP`, `LL_ABORT` | Stop after freeing scratch pages and draining events and I/O, or abandon without further callbacks. |
 
-## Execution and memory
+## Block execution and memory
 
 One non-migrating service thread has its own registers, 16 KiB guarded
 stack, CR3 and native scheduler continuation. The supervisor switches
@@ -137,14 +139,14 @@ global translations by toggling PGE and uses flushing CR3 loads on each
 switch. Only the boot CPU can have cached these translations. The
 synchronous retirement flush precedes zeroing and reuse.
 
-## Device and failure handling
+## Block device and failure handling
 
 The opt-in owner reserves the single-function modern Virtio block device
 at `00:06.0` through the first native probe. The supported PC setup has
 one dedicated level INTx line (9–11), no enabled MSI/MSI-X and a 16 KiB
 64-bit BAR4 with the QEMU common, ISR and notify regions. The supervisor
 checks the capability chain, other functions and interrupt assignments.
-It uses the kernel's serialized PCI service and borrows the PIC before
+It uses the kernel's serialized PCI service and borrows the PIC and PIT before
 the platform router starts. No runtime rebind is possible. If firmware
 left this dedicated function mastering, reset it before sizing. Keep
 mastering off after that handoff. Save and restore both BAR halves with
@@ -179,3 +181,94 @@ cessation after mastering, a failed CPU revocation or untrustworthy
 transition state requires machine fail-stop under the design's third
 recovery class. A CPU spinning with physical interrupts disabled may
 never reach the supervisor.
+
+## Network profile, MIT exchange 1.1
+
+The only new SDK file is `include/liblinux/split_net.h`. The existing
+control records and block profile keep their layouts. No native, module
+or UAPI layout or module symbol changes. The module ABI stays at 107.
+The new operation numbers start at 32. Network manifests require
+feature 2, machine 62 or 183 and zero general arena pages. The text-only
+ELF bounds and exact pair policy are the same as for block.
+
+| New C layout | Bytes | Contents |
+| --- | ---: | --- |
+| `ll_frame` | 1536 | Generation, sequence, length, reserved word, 1514 bytes and padding |
+| `ll_frames` | 12296 | Two 32-bit indices and eight frames |
+| `ll_net_stats` | 48 | TX and RX packet and byte counts, RX drops and TX busy returns |
+| `ll_net_link` | 64 | Generation, six MAC bytes, carrier, reserved byte and statistics |
+| `ll_net_queue` | 216 | Eight proposed descriptors, available heads, completed entries, indices and reserved word |
+| `ll_net` | 25088 | Link, TX and RX rings and two queue mirrors |
+| `ll_net_buffer` | 1526 | Modern Virtio network header and one Ethernet frame |
+
+A generation starts with a fresh stack and zero rings. `LL_SHARED_BASE`
+still names the control exchange. `LL_NET_BASE` names the network
+records. The 33-page reservation covers three image pages including
+metadata, one control page, seven network pages, two private hardware
+queues, sixteen page buffers and four worker stack pages. A native task
+record and 64 KiB supervisor stack, page tables and transition state
+are fixed additional overhead. No native stack, hardware descriptor
+table or BAR is mapped in the worker. Native kernel aliases and the
+transition state are trusted. The worker root maps text RX and data NX.
+See [x86_64](../arch/x86_64.md) and [aarch64](../arch/aarch64.md).
+
+| Call or event | Contract |
+| --- | --- |
+| `LL_HELLO`, `LL_NET_FEATURES_READ`, `LL_NET_NEGOTIATE` | Check the exact header and require modern Virtio, MAC and status. No packed queues, merged buffers or offloads. |
+| `LL_DMA`, `LL_BIND_QUEUE` | Offset 0 selects RX, 1 selects TX. Grant eight coherent pages per direction once per generation. Return a distinct lease and base device address. Bind a private split queue using that lease. |
+| `LL_NET_READY`, `LL_NET_CONFIG` | Complete device setup. Return the six MAC bytes in the low 48 bits and link up in bit 48 from a stable config generation. |
+| `LL_NOTIFY` | Check the lease, modular distance, unique free heads, address, direction, length and TX header. Copy approved descriptors, withdraw worker mappings, release the available index and kick. |
+| `LL_NET_POLL` | Acquire the used index, verify each head is outstanding and check the written length. Restore CPU access for completed pages and publish the mirror. |
+| `LL_ARM`, `LL_WAIT` | Arm a one-shot for 1–50 nominal 10 ms ticks. Park with all RX buffers posted. The next event consumes the arm. The fixture uses one tick to bound lost-interrupt recovery. |
+| `LL_IRQ`, `LL_IRQ_ACK`, `LL_TIMER`, `LL_NET_WAKE` | Acknowledge the sequenced IRQ before issuing more work. The timer or a queued TX copy can independently wake the worker. Recheck both queues on every wake. |
+| `LL_SHUTDOWN`, `LL_STOP`, `LL_ABORT` | Orderly removal ends in a stop call. Abort or a physical fault goes straight to revocation. |
+
+The fixture writes its split-ring proposals, filters RX headers, posts
+complete frames and refills buffers. Neither endpoint overwrites a full
+frame ring. Each index has a single writer, with release publication and
+acquire observation. Reject distances above eight, wrong generation,
+wrong sequence, reserved bits or lengths outside 14–1514. A full RX
+ring drops and counts the new packet. The native TX adapter returns
+`would_block` on loss of carrier or credit. It never waits for a worker
+under the network stack lock. Hardware completion returns credit when
+the native reaper consumes it. The network gate serializes worker
+slices, copies and replacement. See [network service](network.md).
+
+## Scheduling and recovery
+
+The kernel task scheduler runs the native continuation on CPU 0.
+The worker runs in short interruptible slices between calls. Each
+transition restores native state before dispatch. A blocking wait uses
+the scheduler's timed wait queue, with a pending bit rechecked after
+enqueuing. The interrupt service binds one dedicated device line. Its
+bottom half acknowledges the hardware, coalesces notifications tagged
+with the current generation and wakes the task. The worker sees a
+logical IRQ and acknowledges its sequence. No driver callback runs
+inside the IRQ router.
+
+The PC profile requires a dedicated modern PCI network function at
+`00:08.0`, a 16 KiB BAR4, config at offset 0x2000 and notify stride
+four. The Arm virt profile discovers exactly one modern MMIO NIC
+among 32 transports. Reserve the device exclusively for this experiment
+in the guest configuration. Do not load a distribution driver for it.
+
+Two watchdog timer returns without a call, more than 64 exits without
+parking or a TX head outstanding for 50 ticks end a generation. There
+is no cumulative lifetime limit on healthy waits. Close admission and
+withdraw credit first. Join the IRQ binding, reset and verify status
+zero, disable PCI mastering where applicable, retire the private root
+and flush translations. Only then scrub the pool and permit fresh
+admission. A new worker must present the original MAC. Stale frames,
+lease tokens and IRQs cannot name the replacement. Three restarts are
+available per boot. Debug uses two for the spin and guard trials.
+
+At shutdown COMMIT samples TX completions through the same service.
+The native loss count includes accepted frames still pending at the
+drain bound. CPU 0 requests stop, wakes and joins the worker before
+closing interrupt or scheduler admission. Reset retires outstanding
+buffers including RX. Quarantined storage stays charged. Unproved
+reset or revocation with no confinement requires fail-stop. Both real
+backends assume trusted privileged code and coherent identity DMA.
+Neither provides an IOMMU or protection against a worker disabling
+physical interrupts. See the [porting plan](../design/LIBLINUX_PORTING.md)
+for the missing facilities of a real Linux driver.

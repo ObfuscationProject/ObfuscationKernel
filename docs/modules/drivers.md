@@ -112,8 +112,11 @@ exported native Kernel SDK. The native fake PCI driver is a test fixture under
 
 The experimental [liblinux supervisor](liblinux.md) owns a separate early
 lease on one dedicated x86_64 Virtio block function when explicitly enabled.
-The MIT C fixture tests a read-only split queue before native probe. The
-Linux-facing runtime belongs in the separate liblinux repository.
+The MIT C fixture tests a read-only split queue before native probe.
+A second fixture uses a dedicated network function on x86_64 or a modern
+virtio-mmio transport on aarch64. It runs as a scheduled domain after
+platform IRQ startup. The Linux-facing runtime belongs in the separate
+liblinux repository.
 
 The ABI is still in-kernel and fixed-capacity. It is stable enough for 0.1.x
 driver bring-up tests, but external driver loading, relocation, signing,

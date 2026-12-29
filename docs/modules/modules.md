@@ -83,7 +83,7 @@ and its own compatibility model tests.
 The parser does not allocate, relocate, verify signatures or execute module text.
 Native relocatable objects use the [native loader](native-module-loader.md).
 The optional [liblinux domain](liblinux.md) admits its own restricted
-`ET_DYN` image by hash through a separate boot path. Neither path executes
+`ET_DYN` fixtures by hash at boot and on each network restart. Neither path executes
 Linux `.ko` files.
 An optional distribution `KernelExtension` may accept an OKMOD configuration
 package and activate a component already statically linked into the image. The

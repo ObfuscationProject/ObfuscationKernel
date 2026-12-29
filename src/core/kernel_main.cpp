@@ -369,7 +369,7 @@ extern "C" [[noreturn]] void kernel_main()
         ok::arch::discover_realtime_source([](std::string_view text) { platform_write(text); });
     }
 #if defined(OK_LIBLINUX)
-    // The boot CPU still owns every device. Retire before driver or AP admission.
+    // Only the block probe borrows the controller before AP admission.
     if (status.ok())
     {
         ok::smp::bkl_unlock();
@@ -441,6 +441,12 @@ extern "C" [[noreturn]] void kernel_main()
             }
             ok::detail::desktop_loop(false);
         }
+#if defined(OK_LIBLINUX) && !defined(OK_ENABLE_KERNEL_GUI)
+        if (ok::domain::network_running())
+        {
+            ok::detail::desktop_loop(false);
+        }
+#endif
 #if defined(OK_ENABLE_KERNEL_GUI)
         ok::detail::desktop_loop(true);
 #endif

@@ -14,10 +14,11 @@ ramfb/input integration and an IPv4/UDP/TCP loopback stack. See
 [Native execution](docs/NATIVE_EXECUTION.md) and [ext4 storage](docs/modules/ext4-storage.md)
 for QEMU execution coverage and remaining limits.
 
-The optional [liblinux driver domain](docs/modules/liblinux.md) runs an
-independent MIT block fixture on the x86_64 boot CPU. It is disabled by
+The optional [liblinux driver domain](docs/modules/liblinux.md) runs a
+scheduled MIT Virtio network fixture on x86_64 and aarch64. The x86_64
+boot CPU also runs an early MIT block fixture. Both are disabled by
 default. See the [guest checks](docs/qualification/LIBLINUX.md) before
-reserving a test device.
+reserving test devices.
 
 This is not yet a complete production POSIX kernel. The implementation defines
 the ABI, module boundaries, architecture profiles, build flow, and regression
