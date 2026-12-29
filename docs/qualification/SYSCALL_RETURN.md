@@ -20,6 +20,9 @@ retain the single-trap contract. Every profile shares the same admission.
   including delay slots. The private MIPS and PPC paths check their hardware
   observations too. The pinned slot supplies the process and thread, which
   must still be running with the same IDs, owner, lease, top and generation.
+  A sole caller can reuse identity and lease validation across Linux
+  scalar calls in one backend invocation. The capture address, active
+  epoch, generation, top and both canary edges remain live checks.
   Monotonic time can use the admission sample for a resident output.
   Private WAKE can return zero when its locked bucket is empty. A private
   untimed WAIT can reject an atomic mismatch on a resident word. A plain
@@ -30,7 +33,8 @@ retain the single-trap contract. Every profile shares the same admission.
   A resident Linux mask update can complete under a nonblocking signal
   hold when neither mask admits a queued signal.
   [IPC cost](astra-ipccost.md) extends the pinned path to ready local
-  Linux socket transfers and x86_64 self-handler entry and return.
+  Linux socket transfers, one-chunk RAM pread and x86_64 self-handler
+  entry and return.
   These paths spill a resident FP bank before taking serving gates.
 * The final trap reaches the TCB. The restart and VFS observers share a
   single claim over the frame, CPU pin, lease, epoch, sequence and space.

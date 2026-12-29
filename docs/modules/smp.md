@@ -624,9 +624,10 @@ and immediate return check both inner canary edges (32 bytes each).
 The return budget caches the expected words for the current lease.
 Every trap rereads the stack bytes. RCU entry and resumption each use one
 lookup of the local CPU record and retain the pass exchange with the coordinator.
-Immediate returns verify the CPU, owner, lease, epoch, top and captured
-stack pointer. Detachment invalidates the view. Contiguous growth crosses
-an edge first. A discontinuous overwrite can escape detection until the
+The CPU pin holds the owner and lease across a sole caller's scalar
+repeats. Each checks the active epoch, generation, top, capture address
+and live bytes. Other operations renew the full owner check. Detachment
+invalidates the view. Contiguous growth crosses an edge first. A discontinuous overwrite can escape detection until the
 next full check, at latest on retirement before reuse. Test-point builds
 check both 4 KiB pages at every transition. Inactive epoch lookups check the owner,
 generation, state and quarantine under the pool lock. No hardware writer

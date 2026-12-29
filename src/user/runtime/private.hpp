@@ -590,6 +590,7 @@ struct RepeatContext
     u64 pid, tid;
     smp::CpuId cpu;
     bool checked_io{};
+    bool checked_owner{};
 #ifdef OK_GPR_ENTRY
     hw::EntryFp* fp{};
 #endif
@@ -613,6 +614,7 @@ struct RepeatContext
 #if defined(OK_ARCH_TARGET_X86_64) && defined(__x86_64__)
     std::optional<bool> repeat_signal_frame(lu::Operation op);
 #endif
+    bool repeat_other(const hw::Trap& trap, u64& last_trap, lu::Operation op);
     bool repeat_immediate(const hw::Trap& trap, u64& last_trap);
 };
 

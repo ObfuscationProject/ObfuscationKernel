@@ -248,12 +248,16 @@ use the normal pick path.
 The backend itself can complete identity reads, monotonic clock reads,
 empty private Linux futex wakes, untimed private futex mismatches,
 small scalar plain-pipe transfers, immediately ready [local socket
-transfers](network.md), and eligible polls. A sole caller proves absence
+transfers](network.md), eligible polls and a Linux positioned RAM read
+of at most one page and one transfer chunk. A sole caller proves absence
 of I/O continuations on first use in that backend invocation. Installing
-one or creating a sibling requires leaving the invocation. The descriptor
-and user addresses are checked for each operation. Local socket and
-x86_64 signal-frame operations also match the entered address-space
-generation, slot and root and exclude active waits and deferred calls.
+one or creating a sibling requires leaving the invocation. A sole caller
+can reuse its identity and lease proof across Linux identity, clock,
+mask and empty-wake calls until a different operation or backend exit.
+Each trap still checks the view and both stack edges. Each operation
+checks its descriptor and user addresses. Local socket transfers, x86_64
+signal frames and synchronous RAM reads also match the entered address
+space's generation, slot and root and exclude active waits and deferrals.
 Linux `rt_sigprocmask` can also complete here under the signal gate
 when both masks block all queued signals. Exposing a signal, recovery
 of user memory or contention on the gate moves the call to dispatch.

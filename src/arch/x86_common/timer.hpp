@@ -111,12 +111,18 @@ struct alignas(64) PcTimer
 
     bool arm(Shot shot, bool idle, bool direct = false, ok::smp::CpuId cpu = ok::smp::current_cpu())
     {
-        const bool boot = cpu == 0;
         const bool owned = !idle && !direct;
         if (owned && retained.matches(shot) && !ok::smp::return_work[cpu].pending())
         {
             return true;
         }
+        return program(shot, idle, direct, cpu);
+    }
+
+    [[gnu::noinline]] bool program(Shot shot, bool idle, bool direct, ok::smp::CpuId cpu)
+    {
+        const bool boot = cpu == 0;
+        const bool owned = !idle && !direct;
         if (retained.live || local || pit)
         {
             cancel();

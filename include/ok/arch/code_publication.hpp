@@ -60,10 +60,9 @@ inline constinit std::array<std::atomic<u64>, ::ok::smp::max_cpus> synchronized_
 // CPU passes to another through shared memory outside those paths needs the
 // receiver to call this before the call. A no-op on the uniprocessor
 // profiles and in hosted builds.
-inline void synchronize_published_code() noexcept
+inline void synchronize_published_code_on([[maybe_unused]] ::ok::smp::CpuId cpu) noexcept
 {
 #if defined(OK_CODE_PUBLICATION_SMP)
-    const auto cpu = ::ok::smp::current_cpu();
     if (cpu >= ::ok::smp::max_cpus)
     {
         return;
@@ -82,6 +81,13 @@ inline void synchronize_published_code() noexcept
     asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "+c"(ecx), "=d"(edx)::"memory");
 #endif
     detail::synchronized_generation[cpu].store(published, std::memory_order_release);
+#endif
+}
+
+inline void synchronize_published_code() noexcept
+{
+#if defined(OK_CODE_PUBLICATION_SMP)
+    synchronize_published_code_on(::ok::smp::current_cpu());
 #endif
 }
 

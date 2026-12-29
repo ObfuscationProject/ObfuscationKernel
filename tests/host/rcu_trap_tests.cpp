@@ -96,8 +96,45 @@ void check_ist(uptr vector, uptr cs)
     assert(!resumed && std::strcmp(line, expected) == 0);
 }
 
+// Exercise only the translation and movement inside a window.
+void check_copies()
+{
+    using namespace arch::execution;
+    Table directory{}, leaves{};
+    alignas(page_size) u8 low[page_size]{}, high[page_size]{};
+    Space space{};
+    space.directory = &directory;
+    directory.entries[(user_begin >> 21) & 511] = reinterpret_cast<uptr>(&leaves) | present | arch::execution::user;
+    auto& first = leaves.entries[(user_begin >> 12) & 511];
+    auto& second = leaves.entries[((user_begin >> 12) + 1) & 511];
+    first = reinterpret_cast<uptr>(low) | present | arch::execution::user | writable;
+    const auto address = user_begin + page_size;
+    for (usize n : {1u, 8u, 16u, 63u, 64u, 4096u})
+    {
+        u8 source[page_size], result[page_size];
+        std::memset(source, 31, n);
+        const auto at = address - (n > 1 ? n / 2 : 1);
+        second = reinterpret_cast<uptr>(high) | present | arch::execution::user | writable;
+        assert(copy_pages<true>(space, at, source, n));
+        assert(copy_pages<false>(space, at, result, n) && !std::memcmp(result, source, n));
+        if (n > 1)
+        {
+            second &= ~writable;
+            source[0] = 9;
+            assert(!copy_pages<true>(space, at, source, n) && low[at - user_begin] == 31);
+            assert(copy_pages<false>(space, at, result, n) && result[0] == 31);
+            second &= ~arch::execution::user;
+            result[0] = 42;
+            assert(!copy_pages<false>(space, at, result, n) && result[0] == 42);
+        }
+    }
+    assert(!copy_pages<true>(space, user_end, low, 1));
+    assert(!copy_pages<false>(space, user_begin - 1, high, 8));
+}
+
 int main()
 {
+    check_copies();
     for (usize width : {1u, 8u, 16u, 17u})
     {
         for (usize offset : {0u, 1u, 3u})

@@ -278,7 +278,7 @@ namespace detail
 // Counters written only by their own CPU: a load and a store, never a
 // read-modify-write atomic (32-bit profiles have no 64-bit one, i386 no
 // compare-exchange).
-inline void owner_add(std::atomic<uptr>& counter, uptr amount = 1) noexcept
+[[gnu::always_inline]] inline void owner_add(std::atomic<uptr>& counter, uptr amount = 1) noexcept
 {
     counter.store(counter.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
 }

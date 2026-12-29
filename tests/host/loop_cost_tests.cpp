@@ -33,7 +33,8 @@ bool copy_callback();
 
 struct
 {
-    unsigned tty{}, udp{}, display{}, storage{}, clock{}, owners{}, polls{}, descriptions{}, signal_scans{};
+    unsigned pinned_signals{}, scalar{}, paths{}, path_words{}, ram_reads{}, tty{}, udp{}, display{}, storage{},
+        clock{}, owners{}, polls{}, descriptions{}, signal_scans{};
 } services;
 } // namespace
 
@@ -180,6 +181,18 @@ void trap(hw::AddressSpace&, hw::UserFrame& f, const hw::KernelEntryStackView&)
             f.registers[11] = f.registers[5] = f.registers[6] = 0;
             f.registers[7] = info_address + 64;
         }
+        if (number == 17)
+        {
+            f.registers[9] = 3;
+            f.registers[11] = hw::page_size;
+            f.registers[5] = 0;
+        }
+        if (number == 262)
+        {
+            f.registers[9] = -100;
+            f.registers[11] = info_address + 256;
+            f.registers[5] = 0;
+        }
         if (number == 257)
         {
             f.registers[14] = calls % 2 ? 257 : 3;
@@ -320,12 +333,14 @@ void costs(bool direct)
     const auto outputs = mock::outputs;
     const auto queued = t.queue_sequence;
     const auto fast_clocks = services.clock;
+    const auto scalar = services.scalar;
     const auto activations = native::entry_stacks.accounting().activations;
     const auto reads = mock::clock_reads;
     measure("clock", 8, direct);
     CHECK(!direct || mock::clock_reads - reads <= 14);
     CHECK(native::entry_stacks.accounting().activations - activations == (direct ? 1 : 8));
     CHECK(services.clock == fast_clocks + 8);
+    CHECK(services.scalar - scalar == (direct ? 7u : 0u));
     CHECK(t.queue_sequence == queued + (direct ? 1 : 8) && t.queued_cpu == 0);
     CHECK(t.fair_lag_ns == (direct ? 8 : 1) * static_cast<i64>(quantum));
     u64 result[2]{};
@@ -365,7 +380,9 @@ void identities(bool direct)
             const auto time = t.user_ns;
             const auto fp = t.native_frame.fp_state;
             const auto loads = hw::loads;
+            const auto scalar = services.scalar;
             measure(call == 39 ? "getpid" : "gettid", 8, direct);
+            CHECK(services.scalar - scalar == (direct && personality == sched::UserPersonality::linux ? 7u : 0u));
             CHECK(captures == (direct ? 1u : 8u));
             CHECK(hw::loads - loads == (direct ? 2u : 8u));
             CHECK(native::entry_stacks.accounting().activations == before + captures);
@@ -429,7 +446,9 @@ void ordinary()
     };
     run(102, "getuid");
     const auto futex_locks = smp::lock_stat_total(smp::LockStat::futex, false);
+    const auto scalar = services.scalar;
     run(202, "futex-wake");
+    CHECK(services.scalar == scalar + 7);
     CHECK(smp::lock_stat_total(smp::LockStat::futex, false) == futex_locks + 8);
     mismatch = true;
     std::memset(mock::memory.data() + info_address - hw::user_begin, 0, sizeof(u32));
@@ -440,6 +459,7 @@ void ordinary()
     const auto in = mock::copies;
     mask_round = true;
     run(14, "sigprocmask");
+    CHECK(services.scalar == scalar + 14);
     mask_round = false;
     // The terminal staged input is discarded and read again under dispatch.
     CHECK(mock::outputs == out + 4 && mock::copies == in + 9 && !t.native_signal_mask.words[0]);
@@ -555,7 +575,7 @@ void self_signals()
         action(kernel, pid, handler, native::X86SignalDelivery::restart);
         t.native_frame.fp_state[160] = 0x58;
         bad_return = corrupt;
-        calls = captures = services.signal_scans = 0;
+        calls = captures = services.pinned_signals = services.signal_scans = 0;
         const auto before = native::entry_stacks.accounting().activations;
         const auto outputs = mock::outputs;
         const auto expected = corrupt ? 2u : 8u;
@@ -564,6 +584,7 @@ void self_signals()
         CHECK(captures == 1 && !services.signal_scans && mock::outputs - outputs == expected);
         CHECK(native::entry_stacks.accounting().activations - before == 1);
         CHECK(net_cost::counts.signal_frames == expected - 1);
+        CHECK(services.pinned_signals == expected / 2);
         CHECK(kernel.scheduler().exit_pending(pid) == corrupt);
         if (!corrupt)
         {
@@ -833,16 +854,35 @@ void polling_costs()
     auto& p = *s.find(pid);
     auto& t = p.leader();
     CHECK(kernel.posix().activate(pid));
-    const auto held = kernel.posix().open("/cost", posix::o_CREAT | posix::o_RDWR, 0600);
-    CHECK(held && held.value() == 3 && kernel.posix().activate(0));
+    constexpr char path[] = "/cost-file";
+    const auto held = kernel.posix().open(path, posix::o_CREAT | posix::o_RDWR, 0600);
+    CHECK(held && held.value() == 3);
+    std::array<std::byte, hw::page_size> page{};
+    page.front() = std::byte{42};
+    page.back() = std::byte{99};
+    const auto written = kernel.posix().write(held.value(), page);
+    CHECK(written && written.value() == page.size() && kernel.posix().activate(0));
     auto* bytes = mock::memory.data() + info_address - hw::user_begin;
-    std::memcpy(bytes, "/cost", 6);
+    mock::entry_trap = {hw::TrapKind::syscall, 256};
+    number = 17;
+    calls = captures = services.ram_reads = 0;
+    const auto requests = native::file_request_count();
+    measure("pread4k", 8, true);
+    CHECK(captures == 1 && services.ram_reads == 7 && t.native_frame.registers[14] == page.size());
+    CHECK(native::file_request_count() == requests && !std::memcmp(bytes, page.data(), page.size()));
+    CHECK(!native::file_io::owners && !native::file_io::requests[p.thread_index(t)].caller.tid);
+    std::memcpy(bytes, path, sizeof(path));
+    number = 262;
+    calls = captures = services.paths = services.path_words = 0;
+    measure("stat", 8, true);
+    CHECK(!t.native_frame.registers[14] && captures == 8 && services.paths == 8 && services.path_words == 8);
     mock::entry_trap = {hw::TrapKind::syscall, 256};
     number = 257;
     calls = captures = 0;
     const auto pages_before = smp::lock_stat_total(smp::LockStat::page_pool, false);
     measure("open-close", 8, true);
     CHECK(!t.native_frame.registers[14] && captures == 5 && !t.syscall_pending);
+    CHECK(services.paths == 12 && services.path_words == 12);
     CHECK(smp::lock_stat_total(smp::LockStat::page_pool, false) == pages_before);
     CHECK(kernel.posix().activate(pid) && kernel.posix().close(held.value()));
     auto pipe = kernel.posix().pipe(posix::o_NONBLOCK);

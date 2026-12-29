@@ -393,6 +393,33 @@ public:
         friend class KernelEntryStackPool;
         KernelEntryStackHandle lease_{};
         std::array<u64, 8> words_{};
+
+        [[gnu::always_inline]] bool intact(uptr lower, uptr top) const
+        {
+            const auto intact = [&](usize i) __attribute__((always_inline))
+            {
+                u64 low, high;
+                __builtin_memcpy(&low, reinterpret_cast<const void*>(lower - 32 + 8 * i), sizeof(low));
+                __builtin_memcpy(&high, reinterpret_cast<const void*>(top + 8 * i), sizeof(high));
+                return low == words_[i] && high == words_[i + 4];
+            };
+            return intact(0) && intact(1) && intact(2) && intact(3);
+        }
+
+    public:
+        // Only after can_repeat on this activation. The pinned owner alone
+        // can end it, change its bounds or replace the lease.
+        [[nodiscard, gnu::always_inline]] bool still_active(
+            const arch::execution::KernelEntryStackView& view,
+            uptr capture,
+            uptr top
+        ) const
+        {
+            const auto* record = view.record_;
+            return record && record->state == arch::execution::KernelEntryStackView::State::active
+                   && record->epoch == view.epoch_ && record->generation == view.generation_ && record->top == top
+                   && capture >= record->lower && capture < top && intact(record->lower, top);
+        }
     };
 
     [[nodiscard]] bool can_repeat(
@@ -428,14 +455,7 @@ public:
                     edges->words_[i + 4] = canary(handle.slot, handle.generation, 8 * i);
                 }
             }
-            const auto intact = [&](usize i)
-            {
-                u64 low, high;
-                __builtin_memcpy(&low, reinterpret_cast<const void*>(record.lower - 32 + 8 * i), sizeof(low));
-                __builtin_memcpy(&high, reinterpret_cast<const void*>(record.top + 8 * i), sizeof(high));
-                return low == edges->words_[i] && high == edges->words_[i + 4];
-            };
-            return intact(0) && intact(1) && intact(2) && intact(3);
+            return edges->intact(record.lower, record.top);
         }
 #endif
         return check_edges(record, handle.slot).ok();

@@ -22,6 +22,17 @@ the user mapping, stack pointer, TLS bases and flags and uses IRETQ.
 Direct Linux calls read only the required register words. O32 arguments
 beyond the fourth still need the checked stack decoder.
 
+On x86_64 a pinned return borrows the CPU trap record until re-entry.
+Small user copies check both leaves before touching either half of a
+split value. Mask and monotonic clock transfers have fixed-width helpers.
+All retain the translation window and live permission checks.
+
+A sole Linux caller can complete a one-chunk RAM `pread64` in the
+backend after FP spill. Stop and exec admission still apply. The
+installed descriptor stays live for the synchronous read. POSIX handles
+the read and notifications, and user access handles copy recovery.
+Requests that might park use captured file dispatch.
+
 The public downstream header is `include/ok/uapi/syscall.h`. It is C-compatible
 and freezes the 0.1.x syscall numbers, errno values, file flags, memory flags,
 and simple native ABI structs used by the Linux-style dispatcher. Kernel C++

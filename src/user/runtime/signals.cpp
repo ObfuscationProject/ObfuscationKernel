@@ -1413,27 +1413,16 @@ bool private_signal_unusable_frame(Kernel& kernel, sched::ProcessControlBlock& p
 #endif
 } // namespace
 
-bool private_signal_deliver(
+static bool deliver_pending(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
     bool defer_exit,
-    hw::UserFrame* backend
+    hw::UserFrame& frame,
+    PrivateSignalActions* owner,
+    PrivateSignalView queue
 )
 {
-    auto& frame = backend ? *backend : thread.native_frame;
-    if (process.resources().personality != Personality::linux)
-    {
-        return true;
-    }
-    PrivateSignalActions* owner{};
-    auto queue = private_signal_pending(kernel, process, thread, &owner);
-    if (!queue || !owner)
-    {
-        runtime_failure = Status::fault("private signal owner missing");
-        started = false;
-        return false;
-    }
     auto* actions = &owner->table;
     SignalDequeue dequeue{queue, process.pid()};
     for (;;)
@@ -1654,6 +1643,30 @@ bool private_signal_deliver(
         }
         return false;
     }
+}
+
+bool private_signal_deliver(
+    Kernel& kernel,
+    sched::ProcessControlBlock& process,
+    sched::ThreadControlBlock& thread,
+    bool defer_exit,
+    hw::UserFrame* backend
+)
+{
+    auto& frame = backend ? *backend : thread.native_frame;
+    if (process.resources().personality != Personality::linux)
+    {
+        return true;
+    }
+    PrivateSignalActions* owner{};
+    auto queue = private_signal_pending(kernel, process, thread, &owner);
+    if (!queue || !owner)
+    {
+        runtime_failure = Status::fault("private signal owner missing");
+        started = false;
+        return false;
+    }
+    return deliver_pending(kernel, process, thread, defer_exit, frame, owner, queue);
 }
 
 using PrivateSleepInterruption = LinuxSleepInterruption<private_signal_profile>;
@@ -4021,6 +4034,13 @@ static bool self_handler(
     {
         return false;
     }
+    // The pinned backend has already checked the running thread and lease.
+    // The signal hold keeps both queue owners through dequeue.
+    auto* directed = backend ? private_signal_queue(thread) : nullptr;
+    if (backend && !directed)
+    {
+        return false;
+    }
     const sched::PendingSignalInfo info{
         signal,
         0,
@@ -4040,8 +4060,20 @@ static bool self_handler(
         fail_runtime(status);
         return true;
     }
-    frame_ready = private_signal_deliver(kernel, process, thread, true, backend);
-    if (!frame_ready || private_signal_maybe_pending(kernel, process, thread))
+    if (backend)
+    {
+#ifdef OK_SERVICE_POINT
+        OK_SERVICE_POINT(pinned_signals);
+#endif
+        frame_ready = deliver_pending(kernel, process, thread, true, *backend, state, {directed, &state->shared});
+    }
+    else
+    {
+        frame_ready = private_signal_deliver(kernel, process, thread, true);
+    }
+    if (!frame_ready
+        || (backend ? directed->maybe_pending() || state->shared.maybe_pending()
+                    : private_signal_maybe_pending(kernel, process, thread)))
     {
         kernel.scheduler().post_group_work(process);
     }
@@ -4071,8 +4103,9 @@ std::optional<bool> RepeatContext::repeat_signal_frame(lu::Operation op)
         return ready;
     }
     if (op != lu::Operation::rt_sigreturn || signal_waits.find(thread) || poll_signal_masks.find(thread)
-        || private_signal_maybe_pending(kernel, process, thread) || !private_signal_process(kernel, process.pid())
-        || !private_signal_queue(thread))
+        || private_signal_queues[thread.entry_stack.slot].maybe_pending()
+        || private_signal_actions[process.process_slot()].shared.maybe_pending()
+        || !private_signal_process(kernel, process.pid()) || !private_signal_queue(thread))
     {
         return {};
     }

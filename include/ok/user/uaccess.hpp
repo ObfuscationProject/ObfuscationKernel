@@ -164,6 +164,21 @@ template <usize Limit, typename String>
             count /= 2;
         }
         usize used = 0;
+        // Only scan bytes already copied. The zero-byte test is endian independent.
+        constexpr uptr ones = ~uptr{0} / 255;
+        while (count - used >= sizeof(uptr))
+        {
+            uptr word;
+            __builtin_memcpy(&word, chunk.data() + used, sizeof(word));
+            if ((word - ones) & ~word & (ones * 128))
+            {
+                break;
+            }
+            used += sizeof(word);
+#ifdef OK_SERVICE_POINT
+            OK_SERVICE_POINT(path_words);
+#endif
+        }
         while (used < count && chunk[used])
         {
             ++used;

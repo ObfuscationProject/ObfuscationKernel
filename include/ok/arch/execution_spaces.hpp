@@ -297,7 +297,8 @@ private:
     {
         if constexpr (fixed)
         {
-            return chunks_[i / chunk][i % chunk];
+            // The first allocation covers small working sets without a quotient.
+            return i < chunk ? chunks_[0][i] : chunks_[i / chunk][i % chunk];
         }
         else
         {

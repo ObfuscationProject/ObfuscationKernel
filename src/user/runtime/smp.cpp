@@ -259,7 +259,7 @@ Result<hw::Trap> enter_unlocked(
         OK_RETURN_POINT(enter);
 #endif
 #ifdef OK_GPR_ENTRY
-        auto trap = entered ? fp.enter(space, view) : Result<hw::Trap>{Status::denied("nested user entry")};
+        auto trap = entered ? fp.enter(space, view) : fp.refused();
 #else
         auto trap =
             entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
@@ -281,6 +281,12 @@ Result<hw::Trap> enter_unlocked(
         {
             continue;
         }
+#if defined(OK_GPR_ENTRY) && defined(OK_KERNEL_FREESTANDING) && defined(OK_ARCH_TARGET_X86_64)
+        if (trap && trap.value().kernel_stack_pointer && !view.contains(trap.value().kernel_stack_pointer))
+        {
+            trap = fp.invalid_capture();
+        }
+#endif
         record_return_time(cpu, scheduler.account_user_mode(trap ? Entry::trapped : Entry::refused, last_trap));
         if (held)
         {
