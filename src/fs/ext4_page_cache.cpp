@@ -59,8 +59,9 @@ Status Ext4FileSystem::cache_bind(memory::MemoryManager* memory, u32 pages)
     }
     cache_account_.~ChargeAccount();
     ::new (&cache_account_) memory::ChargeAccount(pages);
-    for (auto& node : nodes_)
+    for (usize i = 0; i < nodes_.size(); ++i)
     {
+        auto& node = nodes_[i];
         if (!node.cache_.bound())
         {
             if (auto status = node.cache_.bind(*memory, cache_account_); !status)
@@ -517,8 +518,9 @@ Status Ext4FileSystem::cache_reclaim()
     usize evicted = 0;
     const auto evict = [&]() -> Status
     {
-        for (auto& node : nodes_)
+        for (usize i = 0; i < nodes_.size(); ++i)
         {
+            auto& node = nodes_[i];
             if (node.cache_.bound())
             {
                 auto pages = node.cache_.evict_clean();

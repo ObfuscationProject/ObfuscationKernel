@@ -456,7 +456,7 @@ The last pin holder runs `map_close` and the file put after dropping
 `module_maps`, so removal never waits for a fault callback. A deferred
 close runs without `mm`. Fork and range splits run `map_open` under
 `mm` after dropping `module_maps`. Exit marks the address space dead under `mm`,
-then drops the gate before draining mapped files and detaching module
+queues ordinary file retirement and drops the gate before detaching module
 areas. Window callbacks take `window` after `module_maps` has been released.
 
 `RankedSpinLock::lock_as<R>()` records a different rank for one acquisition,
@@ -477,10 +477,13 @@ borrows no VM frames. Never call a provider under `shm_gate`, `mm` or `page_cach
 
 A write fault holds mm and takes `page_cache` only to queue its page.
 Admission and retirement update the alias links and per-process counts
-under the same spin lock. The outer VM call drains queued file work after
-releasing mm, including when a fixed module mapping replaces a file page.
-The periodic runtime pass retries cleanup if a pin or quarantine held
-up release.
+under the same spin lock. Exit only queues file work. CPU 0 drains a
+bounded batch after housekeeping returns, outside `HousekeepingTurn`,
+`SignalHold` and the BKL. A caller-owned BKL is released and reacquired
+around the drain. Other unlocked VM calls can help after dropping mm.
+The periodic storage pass obeys the same budget and defers mapped work
+when locked. The gather buffer and write progress belong to `mapped_file`.
+The provider runs after the reverse-link walk drops `shm_gate` and mm.
 
 A write-back or shrink walk holds `mapped_file` and `shm_gate`, excluding
 alias creation by mmap and fork and keeping process owners alive. It
@@ -516,6 +519,12 @@ provider gates. The step poller tries the list gate and the mount gate,
 polls the named device request and releases the mount and device gates
 before completing the scheduler wait. Removing a waiter precedes reuse
 of its ticket and release of its description.
+
+The ext4 provider gate serializes node table growth and slot reuse.
+The identity lock protects the hashes, free and idle lists, ready
+orphans and reference counts. The provider binds new pages before
+publication and clears an eviction candidate's file cache outside the
+identity lock. A split checkpoint keeps every node index stable.
 
 The clean metadata tags and images share the per-mount `fs_provider`
 gate (19) with transaction lookup, staging, forget and checkpoint. No

@@ -617,7 +617,7 @@ Status remember_shm(sched::ProcessResources& resources)
 
 void release_address_space(sched::ProcessResources& resources)
 {
-    const MappedRetirement retired_files{resources};
+    // Exit only queues dirty pages. The step drains them outside the kernel lock.
     const ShmGate::Guard mappings(shm_gate);
     if (!mappings.status())
     {

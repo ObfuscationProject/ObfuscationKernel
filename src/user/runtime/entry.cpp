@@ -2436,7 +2436,6 @@ bool housekeeping(Kernel& kernel, StepLock& lock, smp::CpuId cpu, u64 now)
     {
         runtime_failure = retired;
     }
-    drain_mapped_files();
     if (auto retired = shared_files.retry_retirement(); !retired)
     {
         runtime_failure = retired;
@@ -3834,6 +3833,20 @@ bool runtime_detail::run_step(Kernel& kernel, bool direct)
     // runnable, and each CPU takes the next one from its own queue or steals
     // one. UP profiles and -smp 1 use queue 0.
     lock.release();
+    if (cpu == 0 && mapped_files_pending())
+    {
+        // The forced-lock arm entered the step with its caller's hold.
+        if (lock.caller_held())
+        {
+            smp::bkl_unlock();
+        }
+        drain_mapped_files();
+        if (lock.caller_held())
+        {
+            ServingAcquire::take();
+            smp::bkl_mark_work();
+        }
+    }
     if (!runtime_failure || !started)
     {
         started = false;
