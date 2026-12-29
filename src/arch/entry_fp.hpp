@@ -21,6 +21,42 @@ bool write_mask_word(const AddressSpace&, uptr, const void*);
 bool write_clock_pair(const AddressSpace&, uptr, const void*);
 #endif
 
+#if defined(OK_ARCH_TARGET_X86_64) && (defined(OK_KERNEL_FREESTANDING) || defined(OK_WORD_PAIR_MODEL))
+// The two words must share a page. The destination expires with the caller's kernel window.
+std::byte* read_word_pair(const AddressSpace&, uptr input, uptr output, void* word);
+
+constexpr bool same_word_page(uptr input, uptr output)
+{
+    return input / page_size == output / page_size && input % page_size <= page_size - sizeof(u64)
+           && output % page_size <= page_size - sizeof(u64);
+}
+#endif
+
+#if defined(OK_ARCH_TARGET_X86_64) && (defined(OK_KERNEL_FREESTANDING) || defined(OK_POLL_OUTPUT_MODEL))
+bool write_poll_results(const AddressSpace&, uptr, std::span<const u16>);
+
+// The caller holds one window. Only the final two bytes of each record belong to us.
+inline bool store_poll_results(uptr address, std::span<const u16> events, auto resolve)
+{
+    constexpr usize stride = 8;
+    if (events.empty() || events.size() > (page_size - address % page_size) / stride)
+    {
+        return false;
+    }
+    auto* bytes = resolve(address, events.size() * stride);
+    if (!bytes)
+    {
+        return false;
+    }
+    for (const auto& value : events)
+    {
+        __builtin_memcpy(bytes + stride - sizeof(value), &value, sizeof(value));
+        bytes += stride;
+    }
+    return true;
+}
+#endif
+
 class EntryFp final : private NonCopyable
 {
 public:

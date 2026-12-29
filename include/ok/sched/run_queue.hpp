@@ -78,19 +78,18 @@ concept RunQueue = requires(Q& queue, const Q& view, typename Q::Entry ref, AnyT
     { view.size() } -> std::same_as<usize>;
 };
 
-// With competition, each trap ends a turn. Plain FIFO would give a full
-// 10 ms quantum to a computing thread for each short call by its peer.
-//
 // Each queue has a virtual clock that advances by the CPU time its threads
 // use, divided among them. A thread's position is its lag from that clock: it
 // grows by the time the thread runs and shrinks while it sleeps. A pop takes
 // the thread furthest behind; threads within `fair_granule_ns` of it take
-// turns in FIFO order, so short calls alternate as before.
+// turns in FIFO order.
 //
 // An entry's position is fixed while it waits and the clock passes it after a
 // bounded amount of others' work, so no thread that spins or keeps waking can
 // hold another back for good.
 inline constexpr i64 fair_granule_ns = 2'000'000;
+// A small fraction of the FIFO window for completed calls beside a peer.
+inline constexpr u64 contested_turn_ns = 125'000;
 // How far a thread that slept may be behind the clock: it runs soon, and its
 // sleep is no store of CPU time.
 inline constexpr i64 fair_credit_ns = 5'000'000;
@@ -560,6 +559,14 @@ public:
     bool contains(Entry ref) const
     {
         return any([&](Entry other) { return ref == other; });
+    }
+
+    // Only compare positions on this queue's clock. A steal carries its lag.
+    bool preempts(i64 running_lag) const
+    {
+        const typename Lock::Guard guard(lock_);
+        const auto* root = tree_.root();
+        return root && root->minimum - clock_ + static_cast<i64>(contested_turn_ns) <= running_lag;
     }
 
     usize size() const

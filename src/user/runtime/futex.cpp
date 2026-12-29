@@ -258,10 +258,9 @@ Status cancel_futex(Kernel& kernel, memory::ObjectHandle object, std::string_vie
     static_cast<void>(owner_unlink(*resolved.value(), [](bool listed) { return listed; }));
     const auto wait = *resolved.value();
     const auto ticket = wait.ticket;
-    syscall_origins.retire_binding(
-        kernel.scheduler().find_thread(wait.pid, wait.tid),
-        futex_origin_binding(object, wait)
-    );
+    const auto* owner = kernel.scheduler().find_thread(wait.pid, wait.tid);
+    const auto slot = owner && owner->entry_stack.pool ? owner->entry_stack.slot : futex_waits.size();
+    syscall_origins.retire_binding(owner, futex_origin_binding(object, wait));
     if (ticket.generation)
     {
         static_cast<void>(kernel.scheduler().complete_wait(ticket, sched::WaitCompletion::cancelled));
@@ -291,12 +290,25 @@ Status cancel_futex(Kernel& kernel, memory::ObjectHandle object, std::string_vie
     }
     // Only the waiter's own entry names its record (another CPU may be
     // publishing or clearing its own entry meanwhile).
-    for (auto& entry : futex_waits)
+    const auto clear = [&](FutexWaitIndex& entry)
     {
         if (entry.pid.load(std::memory_order_acquire) == wait.pid
             && entry.tid.load(std::memory_order_relaxed) == wait.tid && entry.object == object)
         {
             entry = {};
+            return true;
+        }
+        return false;
+    };
+    if (slot >= futex_waits.size() || !clear(futex_waits[slot]))
+    {
+        // Quiescence can already have detached the lease.
+        for (auto& entry : futex_waits)
+        {
+            if (clear(entry))
+            {
+                break;
+            }
         }
     }
     if (auto status = futex_objects.destroy(object); !status)
@@ -754,18 +766,25 @@ i64 wake_futex(Kernel& kernel, sched::ProcessId pid, uptr address, FutexKeyDomai
     {
         return error(key.status());
     }
-    const auto index = futex_bucket_of(key.value());
+    return static_cast<i64>(wake_futex_key(kernel, key.value(), limit));
+}
+} // namespace
+
+usize wake_futex_key(Kernel& kernel, const FutexWait::Key& key, u32 value)
+{
+    // Legacy WAKE counts the first match before comparing the signed limit.
+    const u32 limit = static_cast<i32>(value) <= 0 ? 1 : value;
+    const auto index = futex_bucket_of(key);
     u32 kicks = 0;
     usize count = 0;
     {
         const FutexBucketTable::Guard guard{futex_buckets, index};
-        count = wake_queued(kernel, index, key.value(), limit, kicks);
+        count = wake_queued(kernel, index, key, limit, kicks);
     }
     kernel.scheduler().notify_cpus(kicks);
-    emit_shared_futex_wake(key.value(), count);
-    return static_cast<i64>(count);
+    emit_shared_futex_wake(key, count);
+    return count;
 }
-} // namespace
 } // namespace runtime_detail
 
 i64 futex_wake_operation(Kernel& kernel, sched::ProcessId pid, const FutexWakeOperationRequest& request)
@@ -1222,10 +1241,7 @@ i64 futex(Kernel& kernel, sched::ProcessId pid, const FutexRequest& request, boo
     }
     if (request.operation == FutexOperation::wake)
     {
-        // The Linux legacy WAKE loop increments before comparing a signed
-        // count. Zero and negative counts therefore wake one matching waiter.
-        const u32 limit = static_cast<i32>(request.value) <= 0 ? 1 : request.value;
-        return wake_futex(kernel, pid, request.address, request.domain, limit);
+        return wake_futex(kernel, pid, request.address, request.domain, request.value);
     }
     auto key = resolve_futex_key(*process, request.address, request.domain);
     if (!key)

@@ -2147,6 +2147,17 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
 
 Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool nonblocking, bool reserve)
 {
+    return read_pipe_data(pipe, out, nonblocking, reserve, true);
+}
+
+Result<usize> SchedulerState::read_pipe_data(
+    u16 pipe,
+    std::span<std::byte> out,
+    bool nonblocking,
+    bool reserve,
+    bool rights
+)
+{
     if (pipe >= pipes_.size())
     {
         return Status::invalid_argument("invalid pipe");
@@ -2190,6 +2201,11 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         }
         u16 record = invalid_description;
         count = unix_read_count(pipe, out.size(), record);
+        // Releasing a queued right can invoke a provider. Leave it for dispatch.
+        if (!rights && record != invalid_description)
+        {
+            return Status::would_block("stream read needs rights retirement");
+        }
         buffer.transfer(0, out.first(count));
         if (reserve)
         {
