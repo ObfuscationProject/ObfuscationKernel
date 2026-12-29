@@ -58,3 +58,22 @@ Tests include shared/fork offsets, negative/overflow ordering, unaligned and
 faulting `_llseek` output, and failed-copy position retention on actual 32-bit
 MMU mappings. Hosted models, QEMU execution and physical hardware remain
 separate evidence categories.
+
+## Allocation and access hints
+
+Linux fallocate mode zero reserves space in fixed RAM files and grows
+page-backed shared files through the existing zeroed-page reservation.
+Neither changes the file position or shrinks existing contents. KEEP_SIZE
+works within already committed capacity. Other modes and providers without
+a reservation operation return EOPNOTSUPP. In particular, sparse ext4
+truncate does not reserve disk blocks.
+
+The fadvise calls behind posix_fadvise validate descriptor, range and hint.
+Hints 0 through 5 have no effect on these providers' read-ahead policy.
+O32 reads the seventh word from the user stack. ARM and the wide PPC
+call place advice before the offset and length pairs.
+
+For madvise, NORMAL, RANDOM, SEQUENTIAL and WILLNEED validate the range
+of resident pages. DONTNEED replaces private anonymous mmap pages with
+zeroed pages in one mapping transaction. Other backing types return
+EOPNOTSUPP for discard. Other advice values return EINVAL.

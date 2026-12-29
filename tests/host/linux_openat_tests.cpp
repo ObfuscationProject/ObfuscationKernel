@@ -350,6 +350,7 @@ void test_profile(
     CHECK(slot && slot->close_on_exec);
     const auto* desc = kernel.scheduler().open_description(slot->description);
     CHECK(desc && desc->flags == (posix::o_RDWR | posix::o_CREAT | posix::o_EXCL | posix::o_NONBLOCK));
+    CHECK(desc->path.view() == "/work/file");
     // O_NOCTTY is decoded (it gates a terminal open's acquisition) but is never
     // kept in the description, so F_GETFL omits it.
     CHECK(Open::decode(Open::no_ctty).value().native_flags == posix::o_NOCTTY);
@@ -387,6 +388,35 @@ void test_profile(
     CHECK(kernel.posix().close(4));
     CHECK(kernel.posix().stat("/work/file").value().size == 2 * (sizeof(data) - 1));
     CHECK(open("/work/link", Open::nofollow) == -40);
+    CHECK(open("/work/link", Open::path | Open::nofollow | Open::truncate | 2) == 4);
+    CHECK(kernel.posix().fstat(4).value().type == fs::NodeType::symlink);
+    CHECK(kernel.posix().readlinkat(4, "", {&first, 1}).value() == 1);
+    CHECK(!kernel.posix().read(4, {&first, 1}));
+    CHECK(kernel.posix().close(4));
+    CHECK(open("/work/file", Open::path | Open::truncate | Open::cloexec) == 4);
+    CHECK(kernel.posix().fstat(4).value().size == 2 * (sizeof(data) - 1));
+    {
+        native::runtime_detail::Executable input;
+        CHECK(
+            input.open(kernel, "/dev/fd/4", 4, posix::at_EMPTY_PATH, true)
+            && input.reference->node() == kernel.posix().pin(4)->node
+        );
+        CHECK(input.open(kernel, "/dev/fd/77", 77, posix::at_EMPTY_PATH, true).code() == StatusCode::bad_descriptor);
+    }
+    CHECK(process->fd_table().entry(4)->close_on_exec);
+    CHECK(Open::status_flags(*kernel.posix().pin(4).get()) == Open::path);
+    CHECK(
+        native::retained_description_readiness<posix::ReadinessPolicy::linux>(
+            kernel,
+            pid,
+            kernel.posix().pin(4).id(),
+            posix::ReadyEvents::readable
+        )
+            .value()
+            .events
+        == posix::ReadyEvents::invalid
+    );
+    CHECK(kernel.posix().close(4));
     CHECK(open("/work/link", 0) == 4);
     CHECK(kernel.posix().close(4));
     CHECK(open("", Open::create) == -2);

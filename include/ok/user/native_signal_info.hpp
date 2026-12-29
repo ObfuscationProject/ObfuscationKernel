@@ -23,6 +23,8 @@ struct SignalInfoCodec
     static constexpr usize overrun_offset = pid_offset + 4, value_offset = pid_offset + 8;
     static constexpr i32 timer_code = sched::PendingSignalInfo::timer_code(maximum_signal);
     static constexpr u32 alarm_signal = 14;
+    static constexpr u32 virtual_alarm = job::translate(job::generic, job::linux_numbering<Profile>, 26);
+    static constexpr u32 profiling_alarm = job::translate(job::generic, job::linux_numbering<Profile>, 27);
     static constexpr usize utime_offset = Abi::profile.word_bytes == 8 ? 32 : 24;
     static constexpr usize stime_offset = utime_offset + Abi::profile.word_bytes;
 
@@ -59,8 +61,8 @@ struct SignalInfoCodec
     {
         return valid(info)
                && (info.code != 128 || (AllowKernelFpe && info.signal == 8)
-                   || static_cast<u32>(info.signal) == alarm_signal
-                   || kernel_terminal_signal(static_cast<u32>(info.signal)));
+                   || static_cast<u32>(info.signal) == alarm_signal || info.signal == virtual_alarm
+                   || info.signal == profiling_alarm || kernel_terminal_signal(static_cast<u32>(info.signal)));
     }
 
     template <typename Info>
@@ -80,10 +82,18 @@ struct SignalInfoCodec
         };
         put(0, static_cast<u32>(info.signal));
         put(code_offset, static_cast<u32>(info.code));
-        if (info.code == timer_code)
+        if (info.code == timer_code || info.code == -1)
         {
-            put(pid_offset, static_cast<u32>(info.timer));
-            put(overrun_offset, static_cast<u32>(info.overrun));
+            if (info.code == -1)
+            {
+                put(pid_offset, info.sender_pid);
+                put(uid_offset, info.sender_uid);
+            }
+            else
+            {
+                put(pid_offset, static_cast<u32>(info.timer));
+                put(overrun_offset, static_cast<u32>(info.overrun));
+            }
             // The sigevent value word round-trips in target byte order.
             constexpr usize word = Abi::profile.word_bytes;
             for (usize i = 0; i < word; ++i)

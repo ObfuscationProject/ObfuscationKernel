@@ -46,6 +46,7 @@ struct PageMapping
     // Named tmpfs file slot or ordinary file alias across EOF invalidation.
     u8 shm{};
     u16 shm_slot{};
+    bool private_anonymous{};
     u32 shm_page{};
 };
 

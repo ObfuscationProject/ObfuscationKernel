@@ -744,9 +744,25 @@ struct Executable
     fs::Metadata metadata{};
     ElfPrefix prefix;
 
-    Status open(Kernel& kernel, std::string_view path)
+    Status open(Kernel& kernel, std::string_view path, i32 dirfd = posix::at_FDCWD, u32 flags = 0, bool by_fd = false)
     {
-        auto resolved = kernel.posix().resolve_node(posix::at_FDCWD, path);
+        auto resolved = [&]() -> Result<fs::PathReference>
+        {
+            if (!by_fd)
+            {
+                return kernel.posix().resolve_node(
+                    dirfd,
+                    path,
+                    flags & posix::at_SYMLINK_NOFOLLOW ? fs::FinalComponent::no_follow : fs::FinalComponent::follow
+                );
+            }
+            const auto pin = kernel.posix().pin(dirfd);
+            if (!pin)
+            {
+                return Status::bad_descriptor("exec descriptor closed");
+            }
+            return fs::PathReference::retain({pin->node, pin->mount_id});
+        }();
         if (!resolved)
         {
             return resolved.status();
@@ -757,6 +773,10 @@ struct Executable
             return queried.status();
         }
         metadata = queried.value();
+        if (metadata.type == fs::NodeType::symlink && (flags & posix::at_SYMLINK_NOFOLLOW))
+        {
+            return Status::too_many_symlinks("exec link");
+        }
         if (metadata.type != fs::NodeType::regular || (metadata.mode & 0111u) == 0)
         {
             return Status::denied("file is not executable");
@@ -1862,11 +1882,21 @@ Result<bool> script_interpreter(std::span<const std::byte> bytes, Script& out)
 }
 
 // Rewrites `path` and `arguments` through at most four nested interpreters.
-Status resolve_scripts(Kernel& kernel, FixedString<256>& path, Arguments& arguments, Executable& input)
+Status resolve_scripts(
+    Kernel& kernel,
+    FixedString<256>& path,
+    Arguments& arguments,
+    Executable& input,
+    i32 dirfd = posix::at_FDCWD,
+    u32 flags = 0,
+    bool by_fd = false
+)
 {
     for (usize depth = 0;; ++depth)
     {
-        if (auto status = input.open(kernel, path.view()); !status)
+        if (auto status =
+                input.open(kernel, path.view(), depth ? posix::at_FDCWD : dirfd, depth ? 0 : flags, !depth && by_fd);
+            !status)
         {
             return status;
         }
@@ -1884,6 +1914,14 @@ Status resolve_scripts(Kernel& kernel, FixedString<256>& path, Arguments& argume
         if (found && !found.value())
         {
             return {};
+        }
+        if (!depth && by_fd)
+        {
+            const auto slot = kernel.posix().fcntl(dirfd, posix::f_GETFD, 0);
+            if (slot && slot.value())
+            {
+                return Status::not_found("script descriptor closes on exec");
+            }
         }
         input.prefix.release();
         if (auto status = input.reference->release(); !status)
@@ -2007,9 +2045,36 @@ i64 exec_image(
     {
         return error(status);
     }
+    const bool at = process->resources().personality == Personality::linux && a[5];
+    const auto dirfd = at ? static_cast<i32>(a[3]) : posix::at_FDCWD;
+    const u32 flags = at ? a[4] : 0;
+    const bool by_fd = path.empty();
+    if (by_fd)
+    {
+        if (!(flags & posix::at_EMPTY_PATH))
+        {
+            return -2;
+        }
+        if (dirfd < 0)
+        {
+            return -9;
+        }
+        static_cast<void>(path.assign("/dev/fd/"));
+        char digits[10];
+        usize n = 0;
+        u32 fd = dirfd;
+        do
+        {
+            digits[n++] = static_cast<char>('0' + fd % 10);
+        } while ((fd /= 10));
+        while (n)
+        {
+            static_cast<void>(path.append(digits[--n]));
+        }
+    }
     const auto command = path; // A script keeps its own name (Linux comm).
     Executable input;
-    if (auto status = resolve_scripts(kernel, path, arguments, input); !status.ok())
+    if (auto status = resolve_scripts(kernel, path, arguments, input, dirfd, flags, by_fd); !status.ok())
     {
         return error(status);
     }

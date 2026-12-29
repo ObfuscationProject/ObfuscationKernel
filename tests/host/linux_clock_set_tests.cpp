@@ -1,4 +1,5 @@
 // Actual Linux/native dispatch and checked copies, with hosted mapping/provider.
+#define OK_MODEL_REALTIME_SAMPLE
 #include "native_clock_model.hpp"
 #include "ok/fs/procfs.hpp"
 

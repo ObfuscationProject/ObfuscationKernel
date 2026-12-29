@@ -10,6 +10,11 @@
 namespace ok
 {
 class Kernel;
+
+namespace sched
+{
+struct ProcessResources;
+} // namespace sched
 } // namespace ok
 
 namespace ok::user::native
@@ -37,7 +42,7 @@ i64 desktop_eventfd(
 );
 // LOCK_SH (1), LOCK_EX (2), LOCK_UN (8); `nonblocking` is LOCK_NB.
 i64 desktop_flock(Kernel& kernel, sched::ProcessId pid, i32 fd, u32 operation, bool nonblocking, bool& complete);
-// timerfd_create: CLOCK_REALTIME (relative times only), CLOCK_MONOTONIC,
+// timerfd_create: CLOCK_REALTIME, CLOCK_MONOTONIC,
 // CLOCK_BOOTTIME. settime and gettime take and give nanoseconds; settime
 // reports the previous setting.
 i64 desktop_timerfd_create(Kernel& kernel, sched::ProcessId pid, i32 clock, bool close_on_exec, bool nonblocking);
@@ -62,6 +67,12 @@ i64 desktop_signalfd(
     bool close_on_exec,
     bool nonblocking
 );
+
+inline namespace runtime_detail
+{
+Status native_madvise(sched::ProcessResources& resources, uptr address, usize length, u32 advice);
+} // namespace runtime_detail
+
 // MREMAP_MAYMOVE only: grows in place when the pages after the mapping are
 // free, else moves it; shrinks in place.
 i64 desktop_mremap(Kernel& kernel, sched::ProcessId pid, uptr address, usize old_size, usize new_size, bool may_move);

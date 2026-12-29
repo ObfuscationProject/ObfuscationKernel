@@ -68,6 +68,75 @@ namespace hw = arch::execution;
 
 using uaccess::copy_pathname;
 
+inline i64 linux_priority(
+    Kernel& kernel,
+    sched::ProcessControlBlock& caller,
+    bool set,
+    u32 which,
+    u32 who,
+    i32 requested
+)
+{
+    if (which > 2)
+    {
+        return -22;
+    }
+    auto& scheduler = kernel.scheduler();
+    const auto uid = caller.credentials().euid;
+    if (!who)
+    {
+        who = which == 0 ? kernel.posix().gettid() : which == 1 ? caller.process_group_id() : caller.credentials().uid;
+    }
+    const i32 value = requested < -20 ? -20 : requested > 19 ? 19 : requested;
+    i32 best = 20;
+    i32 failure = 0;
+    for (auto& process : scheduler.processes())
+    {
+        auto pin = scheduler.pin(process.pid());
+        if (!pin)
+        {
+            continue;
+        }
+        const sched::TaskGuard task{*pin.slot()};
+        if ((which == 1 && pin->process_group_id() != who) || (which == 2 && pin->credentials().uid != who))
+        {
+            continue;
+        }
+        for (auto& thread : pin->thread_records())
+        {
+            if (thread.slot_state != sched::ThreadSlotState::live || (which == 0 && thread.tid != who))
+            {
+                continue;
+            }
+            if (thread.nice < best)
+            {
+                best = thread.nice;
+            }
+            if (!set)
+            {
+                continue;
+            }
+            if (uid && uid != pin->credentials().uid && uid != pin->credentials().euid)
+            {
+                failure = -1;
+            }
+            else if (uid && value < thread.nice)
+            {
+                failure = -13;
+            }
+            else
+            {
+                thread.nice = static_cast<i8>(value);
+            }
+        }
+    }
+    if (best == 20)
+    {
+        return -3;
+    }
+    return set ? failure : 20 - best;
+}
+
 // Linux struct utsname: six NUL-padded 65-byte fields on every profile. The
 // personality reports the Linux ABI the adapter follows (6.13).
 template <lu::Profile Profile>
@@ -91,9 +160,9 @@ i64 linux_uname(Kernel& kernel, const hw::AddressSpace& space, uptr output)
             bytes[field * 65 + i] = text[i];
         }
     };
-    const auto native = kernel.posix().uname();
+
     put(0, "Linux");
-    put(1, native.nodename.view());
+    put(1, kernel.posix().hostname());
     put(2, "6.13.0-obfuscation");
     put(3, "#1 ObfuscationKernel");
     put(4, machine);
@@ -352,8 +421,7 @@ i64 linux_utimensat(Kernel& kernel, const hw::AddressSpace& space, const std::ar
     return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
 }
 
-// statfs/fstatfs on LP64 profiles and statfs64/fstatfs64 on ILP32 ones, the
-// calls musl makes, in each architecture's Linux record layout.
+// ILP32 also has an older record with word-sized counters.
 template <lu::Profile Profile>
 i64 linux_statfs(Kernel& kernel, const hw::AddressSpace& space, bool by_fd, bool sized, const std::array<u64, 6>& a)
 {
@@ -370,8 +438,12 @@ i64 linux_statfs(Kernel& kernel, const hw::AddressSpace& space, bool by_fd, bool
         usize size;
     };
 
-    constexpr Layout layout =
-        Profile == lu::Profile::mips64
+    const Layout layout =
+        !sized && Codec::profile.word_bytes == 4
+            ? (Profile == lu::Profile::mips
+                   ? Layout{{0, 4}, {4, 4}, {12, 4}, {16, 4}, {28, 4}, {20, 4}, {24, 4}, {40, 4}, {8, 4}, {44, 4}, 68}
+                   : Layout{{0, 4}, {4, 4}, {8, 4}, {12, 4}, {16, 4}, {20, 4}, {24, 4}, {36, 4}, {40, 4}, {44, 4}, 64})
+        : Profile == lu::Profile::mips64
             ? Layout{{0, 8}, {8, 8}, {24, 8}, {32, 8}, {56, 8}, {40, 8}, {48, 8}, {72, 8}, {16, 8}, {80, 8}, 128}
         : Profile == lu::Profile::mips
             ? Layout{{0, 4}, {4, 4}, {16, 8}, {24, 8}, {48, 8}, {32, 8}, {40, 8}, {64, 4}, {8, 4}, {68, 4}, 96}
@@ -1136,7 +1208,9 @@ i64 dispatch(
         access_call = lu::AccessCall::faccessat2;
     }
     const auto credential_call = linux_credentials::select<Profile>(number);
-    if (credential_call || access_call || is(Operation::ioctl))
+    const bool changing_ids =
+        (credential_call && !credential_call->getter) || is(Operation::setgroups) || is(Operation::setgroups32);
+    if (credential_call || changing_ids || access_call || is(Operation::ioctl))
     {
         // An exported adapter caller cannot select another PCB merely by
         // supplying its PID. Bind identity access before decoding user memory.
@@ -1309,6 +1383,10 @@ i64 dispatch(
     {
         count = 2;
     }
+    else if (is(Operation::execveat))
+    {
+        count = 5;
+    }
     else if (is(Operation::execve))
     {
         count = 3;
@@ -1316,6 +1394,22 @@ i64 dispatch(
     else if (is(Operation::wait4))
     {
         count = 4;
+    }
+    else if (is(Operation::fallocate))
+    {
+        count = Codec::profile.word_bytes == 8 ? 4 : 6;
+    }
+    else if (is(Operation::fadvise64) || is(Operation::fadvise64_64) || is(Operation::arm_fadvise64_64))
+    {
+        count = Codec::profile.word_bytes == 8 ? 4 : (Profile == lu::Profile::i386 && is(Operation::fadvise64)) ? 5 : 6;
+    }
+    else if (is(Operation::getpriority) || is(Operation::setpriority))
+    {
+        count = is(Operation::getpriority) ? 2 : 3;
+    }
+    else if (is(Operation::pidfd_open))
+    {
+        count = 2;
     }
     else if (is(Operation::waitid))
     {
@@ -1370,7 +1464,7 @@ i64 dispatch(
     }
     else if (
         is(Operation::read) || is(Operation::write) || is(Operation::readv) || is(Operation::writev)
-        || is(Operation::getrandom) || is(Operation::mprotect)
+        || is(Operation::getrandom) || is(Operation::madvise) || is(Operation::mprotect)
     )
     {
         count = 3;
@@ -1409,6 +1503,10 @@ i64 dispatch(
     else if (is(Operation::vfork))
     {
         count = 0;
+    }
+    else if (is(Operation::sethostname))
+    {
+        count = 2;
     }
     else if (is(Operation::uname) || is(Operation::sysinfo))
     {
@@ -1452,7 +1550,7 @@ i64 dispatch(
     {
         count = 4;
     }
-    else if (Codec::profile.word_bytes == 8 && (is(Operation::statfs) || is(Operation::fstatfs)))
+    else if (is(Operation::statfs) || is(Operation::fstatfs))
     {
         count = 2;
     }
@@ -1475,6 +1573,15 @@ i64 dispatch(
         return -14;
     }
     const auto& a = decoded.value().arguments;
+    if (is(Operation::fchmod) || is(Operation::fchown) || is(Operation::fchown32) || is(Operation::fsync)
+        || is(Operation::fdatasync) || is(Operation::ioctl))
+    {
+        const auto pin = kernel.posix().pin(static_cast<i32>(a[0]));
+        if (pin && (pin->flags & posix::o_PATH))
+        {
+            return -9;
+        }
+    }
     if (is(Operation::ioctl))
     {
         // Display, input and seat nodes (docs/modules/display-input.md): the
@@ -1735,27 +1842,57 @@ i64 dispatch(
         }
         return 0;
     }
-    if (credential_call)
+
+    struct Thaw
     {
-        return linux_credentials::dispatch<Profile>(
-            *process,
-            *credential_call,
-            a,
-            [&](u64 address, std::span<const u8> bytes)
-            { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
-        );
-    }
-    if (const auto groups = linux_credentials::groups<Profile>(
-            *process,
-            number,
-            a,
-            [&](u64 address, std::span<u8> bytes)
-            { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
-            [&](u64 address, std::span<const u8> bytes)
-            { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
-        ))
+        sched::SchedulerState& scheduler;
+        sched::ProcessId pid;
+        sched::ThreadId tid{};
+
+        ~Thaw()
+        {
+            if (tid)
+            {
+                scheduler.unfreeze(pid, tid);
+            }
+        }
+    };
+
+    if (credential_call || is(Operation::setgroups) || is(Operation::setgroups32) || is(Operation::getgroups)
+        || is(Operation::getgroups32))
     {
-        return *groups;
+        Thaw thaw{kernel.scheduler(), pid};
+        if (changing_ids && process->live_count() > 1)
+        {
+            const auto tid = kernel.posix().gettid();
+            if (!linux_credentials::freeze(kernel, pid, tid, complete))
+            {
+                return complete ? -3 : 0;
+            }
+            thaw.tid = tid;
+        }
+        if (credential_call)
+        {
+            return linux_credentials::dispatch<Profile>(
+                *process,
+                *credential_call,
+                a,
+                [&](u64 address, std::span<const u8> bytes)
+                { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+            );
+        }
+        if (const auto groups = linux_credentials::groups<Profile>(
+                *process,
+                number,
+                a,
+                [&](u64 address, std::span<u8> bytes)
+                { return uaccess::copy_from_user(space, bytes.data(), static_cast<uptr>(address), bytes.size()); },
+                [&](u64 address, std::span<const u8> bytes)
+                { return uaccess::copy_to_user(space, static_cast<uptr>(address), bytes.data(), bytes.size()); }
+            ))
+        {
+            return *groups;
+        }
     }
     if (is(Operation::rt_sigprocmask))
     {
@@ -2080,6 +2217,10 @@ i64 dispatch(
         const auto fd = static_cast<i32>(static_cast<u32>(a[0]));
         const auto pinned = kernel.posix().pin(fd);
         auto* open = pinned.get();
+        if (open && (open->flags & posix::o_PATH))
+        {
+            return -9;
+        }
         if (is(Operation::pwrite64) && open && open->writable && open->control.kind == fs::ControlNodeKind::cpu_online)
         {
             return native::cpu_control_write(
@@ -2572,6 +2713,10 @@ i64 dispatch(
             ));
         }
         const auto command = static_cast<u32>(a[1]);
+        if ((description->flags & posix::o_PATH) && command > 3 && command != 1030)
+        {
+            return -9;
+        }
         using Locks = native::RecordLockCodec<Profile>;
         if (Locks::matches(command, is(Operation::fcntl64)))
         {
@@ -2716,6 +2861,25 @@ i64 dispatch(
             is(Operation::statfs64) || is(Operation::fstatfs64),
             a
         );
+    }
+    if (is(Operation::sethostname))
+    {
+        if (kernel.posix().euid())
+        {
+            return -1;
+        }
+        const u32 size = a[1];
+        std::array<char, 64> name{};
+        if (size > name.size())
+        {
+            return -22;
+        }
+        if (size && !uaccess::copy_from_user(space, name.data(), a[0], size))
+        {
+            return -14;
+        }
+        auto status = kernel.posix().sethostname({name.data(), size});
+        return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
     }
     if (is(Operation::uname))
     {
@@ -2966,7 +3130,30 @@ i64 dispatch(
     }
     if (is(Operation::execve))
     {
-        return shared(syscall::Number::execve);
+        hw::Syscall call{
+            static_cast<uptr>(syscall::Number::execve),
+            {static_cast<uptr>(a[0]), static_cast<uptr>(a[1]), static_cast<uptr>(a[2])}
+        };
+        return native(call, complete);
+    }
+    if (is(Operation::execveat))
+    {
+        const u32 flags = a[4];
+        if (flags & ~(posix::at_EMPTY_PATH | posix::at_SYMLINK_NOFOLLOW))
+        {
+            return -22;
+        }
+        // Keep the native ABI unchanged. Only Linux exec consumes the extra slots.
+        hw::Syscall call{
+            static_cast<uptr>(syscall::Number::execve),
+            {static_cast<uptr>(a[1]),
+             static_cast<uptr>(a[2]),
+             static_cast<uptr>(a[3]),
+             static_cast<uptr>(a[0]),
+             flags,
+             1}
+        };
+        return native(call, complete);
     }
     if (is(Operation::wait4))
     {
@@ -3000,15 +3187,30 @@ i64 dispatch(
         request.word_bytes = Codec::profile.word_bytes;
         return native::begin_child_wait(kernel, pid, request, complete);
     }
+    if (is(Operation::getpriority) || is(Operation::setpriority))
+    {
+        return linux_priority(kernel, *process, is(Operation::setpriority), a[0], a[1], static_cast<i32>(a[2]));
+    }
+    if (is(Operation::pidfd_open))
+    {
+        const auto target = static_cast<i32>(a[0]);
+        const u32 flags = a[1];
+        if (target <= 0 || (flags & ~lu::OpenCodec<Profile>::nonblock))
+        {
+            return -22;
+        }
+        auto fd = kernel.scheduler().create_pidfd(pid, target, flags ? posix::o_NONBLOCK : 0);
+        return fd ? fd.value() : -syscall::ErrnoMapper::errno_for(fd.status());
+    }
     if (is(Operation::waitid))
     {
-        // P_ALL, P_PID and P_PGID (0 = the caller's group); WEXITED 4,
+        // P_ALL, P_PID, P_PGID (0 = the caller's group) and P_PIDFD; WEXITED 4,
         // WSTOPPED 2, WCONTINUED 8, WNOHANG 1 and WNOWAIT 0x01000000. RV32
         // musl implements waitpid through this call.
         const u32 kind = static_cast<u32>(a[0]), id = static_cast<u32>(a[1]);
         const u32 options = static_cast<u32>(a[3]);
         constexpr u32 nowait = 0x01000000U;
-        if (kind > 2 || (kind == 1 && (id == 0 || id > 0x7fffffffU)) || (kind == 2 && id > 0x7fffffffU)
+        if (kind > 3 || (kind == 1 && (id == 0 || id > 0x7fffffffU)) || (kind == 2 && id > 0x7fffffffU)
             || (options & ~(15U | nowait)) || !(options & 14U))
         {
             return -22;
@@ -3020,6 +3222,17 @@ i64 dispatch(
             true,
             Codec::profile.big_endian
         };
+        if (kind == 3)
+        {
+            auto file = kernel.posix().pin(static_cast<i32>(id));
+            if (!file || !file->pid_target)
+            {
+                return -9;
+            }
+            request.pidfd = static_cast<i32>(id);
+            request.selector = file->pid_target;
+            request.nonblock = file->flags & posix::o_NONBLOCK;
+        }
         if (kind == 2)
         {
             request.group = id ? id : process->process_group_id();
@@ -3145,6 +3358,78 @@ i64 dispatch(
     {
         return shared(syscall::Number::exit_group);
     }
+    if (is(Operation::fallocate) || is(Operation::fadvise64) || is(Operation::fadvise64_64)
+        || is(Operation::arm_fadvise64_64))
+    {
+        constexpr bool wide = Codec::profile.word_bytes == 8;
+        const auto pair = [&](usize at) -> i64
+        {
+            if constexpr (wide)
+            {
+                return static_cast<i64>(a[at]);
+            }
+            return Codec::profile.big_endian ? lu::SeekCodec<Profile>::wide_offset(a[at], a[at + 1])
+                                             : lu::SeekCodec<Profile>::wide_offset(a[at + 1], a[at]);
+        };
+        const auto fd = static_cast<i32>(a[0]);
+        if (is(Operation::fallocate))
+        {
+            auto status = kernel.posix().fallocate(fd, a[1], pair(2), pair(wide ? 3 : 4));
+            return status                                     ? 0
+                   : status.code() == StatusCode::unsupported ? -95
+                                                              : -syscall::ErrnoMapper::errno_for(status);
+        }
+        // ARM and PPC place advice before aligned pairs. O32 passes it on the stack.
+        const bool reordered =
+            Profile == lu::Profile::arm32 || (Profile == lu::Profile::ppc && is(Operation::fadvise64_64));
+        const bool short_length =
+            is(Operation::fadvise64) && (Profile == lu::Profile::i386 || Profile == lu::Profile::ppc);
+        const usize start = Codec::profile.aligned_64bit_pairs ? 2 : 1;
+        const i64 offset = pair(start);
+        const i64 length = short_length ? static_cast<u32>(a[start + 2]) : pair(start + (wide ? 1 : 2));
+        u32 advice{};
+        if constexpr (Profile == lu::Profile::mips)
+        {
+            const auto sp = static_cast<u32>(frame.sp);
+            std::array<u8, 4> bytes{};
+            if (sp > 0xffffffffU - 27 || !uaccess::copy_from_user(space, bytes.data(), sp + 24, 4))
+            {
+                return -14;
+            }
+            for (auto byte : bytes)
+            {
+                advice = (advice << 8) | byte;
+            }
+        }
+        else
+        {
+            advice = a[reordered ? 1 : wide ? 3 : start + (short_length ? 3 : 4)];
+        }
+        auto file = kernel.posix().pin(fd);
+        if (!file || (file->flags & posix::o_PATH))
+        {
+            return -9;
+        }
+        if (file->pipe != sched::invalid_description)
+        {
+            return -29;
+        }
+        if (!file->node && !file->native_shared_file)
+        {
+            return -22;
+        }
+        if (offset < 0 || length < 0 || advice > 5)
+        {
+            return -22;
+        }
+        // Hints are nonbinding. These providers have no per-open read-ahead policy.
+        return 0;
+    }
+    if (is(Operation::madvise))
+    {
+        auto status = native::native_madvise(process->resources(), a[0], a[1], a[2]);
+        return status ? 0 : status.code() == StatusCode::unsupported ? -95 : -syscall::ErrnoMapper::errno_for(status);
+    }
     if (is(Operation::mprotect))
     {
         return shared(syscall::Number::mprotect);
@@ -3222,6 +3507,10 @@ i64 dispatch(
             process->credentials(),
             [](time::EpochTime epoch) { return arch::set_realtime_now(epoch); }
         );
+        if (status)
+        {
+            kernel.scheduler().timerfd_clock_changed();
+        }
         return status ? 0 : -syscall::ErrnoMapper::errno_for(status);
     }
     if (is(Operation::clock_gettime) || is(Operation::clock_gettime32) || is(Operation::clock_gettime64)

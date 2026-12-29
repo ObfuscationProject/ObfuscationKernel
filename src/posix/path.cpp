@@ -103,7 +103,23 @@ Result<usize> PosixService::readlinkat(Fd dirfd, std::string_view path, std::spa
     {
         return Status::invalid_argument("empty readlink buffer");
     }
-    auto resolved = resolve_node(dirfd, path, fs::FinalComponent::no_follow);
+    auto resolved = [&]() -> Result<fs::PathReference>
+    {
+        if (!path.empty() || dirfd == at_FDCWD)
+        {
+            return resolve_node(dirfd, path, fs::FinalComponent::no_follow);
+        }
+        const auto file = pin(dirfd);
+        if (!file)
+        {
+            return Status::bad_descriptor("readlink descriptor closed");
+        }
+        if (!file->node)
+        {
+            return Status::not_found("no symlink");
+        }
+        return fs::PathReference::retain({file->node, file->mount_id});
+    }();
     if (!resolved)
     {
         return resolved.status();

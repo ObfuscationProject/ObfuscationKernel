@@ -121,7 +121,16 @@ struct Model
                 return false;
             },
             .system = [](void* context) { return static_cast<Model*>(context)->system; },
-            .self = [](void* context) { return static_cast<Model*>(context)->self; }
+            .self = [](void* context) { return static_cast<Model*>(context)->self; },
+            .descriptor = [](void*, u64, i32 start, FixedString<96>& path) -> Result<i32>
+            {
+                if (start > 42)
+                {
+                    return i32{-1};
+                }
+                static_cast<void>(path.assign("/etc/test"));
+                return start ? 42 : 0;
+            }
         };
     }
 };
@@ -204,12 +213,12 @@ void tree()
     CHECK(part && part.value().size == 2 && static_cast<char>(part.value().data[0]) == '2');
     CHECK(at(constant, "uptime")->read(100, 10).value().size == 0);
 
-    // Strict names; nothing that would need the ptrace check.
+    // Strict names and absent files.
     for (const auto name : {"0", "01", "+1", "2", "42x", "", "99999999999999999999", "kcore"})
     {
         CHECK(!at(constant, name));
     }
-    for (const auto name : {"environ", "maps", "mem", "fd", "exe", "cwd", "root"})
+    for (const auto name : {"environ", "maps", "mem", "exe", "cwd", "root"})
     {
         CHECK(!at(constant, "1", name));
     }
@@ -222,7 +231,11 @@ void tree()
         && listing.value().entries[7].name.view() == "7" && listing.value().entries[8].name.view() == "42"
         && listing.value().entries[8].metadata.uid == 1000
     );
-    CHECK(at(constant, "42")->list().value().count == 5);
+    CHECK(at(constant, "42")->list().value().count == 6);
+    auto* fds = at(constant, "42")->lookup("fd");
+    CHECK(fds && fds->list().value().count == 2);
+    CHECK(fds->list_from(1).value().entries[0].name.view() == "42");
+    CHECK(!fds->lookup("01") && !fds->lookup("1") && text(fds->lookup("0")) == "/etc/test");
 }
 
 // More processes than a listing page, and than the spare nodes.
@@ -384,6 +397,8 @@ usize opens()
         std::array<std::byte, 8> link;
         const auto size = f->posix.readlinkat(-100, "/proc/self", link);
         CHECK(size && std::string(reinterpret_cast<const char*>(link.data()), size.value()) == std::to_string(pid));
+        CHECK(f->posix.readlinkat(-100, "/proc/self/fd/42", link).value() == 8);
+        CHECK(std::string_view(reinterpret_cast<const char*>(link.data()), 8) == "/etc/tes");
         const auto status = f->posix.stat("/proc/self/stat");
         CHECK(status && status.value().uid == (pid == user.value() ? 1000u : 0u));
     }

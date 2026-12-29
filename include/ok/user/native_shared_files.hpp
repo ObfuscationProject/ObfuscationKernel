@@ -440,6 +440,26 @@ public:
 
     // ftruncate: grows with zeroed pages, shrinks by releasing pages nobody
     // maps (busy otherwise) and zeroing the cut part of the last page.
+    Status allocate_to(SharedFileHandle handle, usize end, bool keep)
+    {
+        return change_size(
+            handle,
+            [=](const File& file) -> Result<usize>
+            {
+                if ((file.seals & seal_write) || (!keep && end > file.size && (file.seals & seal_grow)))
+                {
+                    return Status::permission("shared file is sealed");
+                }
+                if (keep && end > file.pages * page_size)
+                {
+                    return Status::unsupported("no reservation beyond shared pages");
+                }
+                return keep || end < file.size ? file.size : end;
+            },
+            [](File&) {}
+        );
+    }
+
     Status resize(SharedFileHandle handle, usize size)
     {
         return change_size(

@@ -15,12 +15,15 @@ inline Status check_devfs_terminal_namespace_model()
 {
     fs::DeviceFileSystem devfs;
     fs::TerminalNamespace terminals;
-    constexpr std::array<std::string_view, 8> names{"null", "zero", "full", "tty", "console", "ptmx", "pts", "shm"};
-    constexpr std::array<fs::FilesystemDevice, 6> numbers{{{1, 3}, {1, 5}, {1, 7}, {5, 0}, {5, 1}, {5, 2}}};
+    constexpr std::array<std::string_view, 11>
+        names{"null", "zero", "full", "tty", "console", "ptmx", "random", "urandom", "pts", "shm", "fd"};
+    constexpr std::array<fs::FilesystemDevice, 8> numbers{
+        {{1, 3}, {1, 5}, {1, 7}, {5, 0}, {5, 1}, {5, 2}, {1, 8}, {1, 9}}
+    };
     auto listing = devfs.root().list();
     if (!listing || listing.value().count != names.size())
     {
-        return Status::fault("devfs root does not list eight nodes");
+        return Status::fault("devfs root node count differs");
     }
     for (usize i = 0; i < names.size(); ++i)
     {

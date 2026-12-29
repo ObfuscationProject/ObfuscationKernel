@@ -1864,7 +1864,7 @@ void SchedulerState::vacate_cpu_slot(usize cpu)
                 thread->state = ProcessState::runnable;
             }
             thread->cpu_ns += ran;
-            thread->fair_lag_ns = lag_after_run(thread->fair_lag_ns, ran);
+            thread->fair_lag_ns = lag_after_run(thread->fair_lag_ns, nice_runtime(ran, thread->nice));
             placed = enqueue_locked(slot, *thread);
             // Off the queue it sleeps: its lag shrinks until it is queued again.
             if (placed == no_cpu)
@@ -2021,6 +2021,7 @@ void SchedulerState::install_thread(
     // It also starts where its creator is on the run queue's clock, so that
     // creating threads yields no CPU time.
     u16 mask = cpu_affinity_any;
+    i8 nice = 0;
     i64 lag = 0;
     if (const auto cpu = smp::current_cpu(); cpu < cpu_count_)
     {
@@ -2028,6 +2029,7 @@ void SchedulerState::install_thread(
         {
             mask = thread_affinity(process, *creator.thread);
             lag = creator.thread->fair_lag_ns;
+            nice = creator.thread->nice;
         }
     }
     smp::CpuId placed = no_cpu;
@@ -2042,6 +2044,7 @@ void SchedulerState::install_thread(
         slot_thread.on_cpu = no_cpu;
         slot_thread.queued_cpu = no_cpu;
         slot_thread.fair_lag_ns = lag;
+        slot_thread.nice = nice;
         set_on_cpu_locked(slot, slot_thread, no_cpu);
         set_queued_locked(slot, slot_thread, no_cpu);
         store_thread_affinity(process, slot_thread, mask);
@@ -3194,6 +3197,7 @@ Result<ProcessId> SchedulerState::fork_process(ProcessId parent, bool publish)
     task_slot(*child).affinity.store(source->cpu_affinity_mask(), std::memory_order_release);
     auto& child_thread = child->leader();
     child_thread.priority = calling_thread->priority;
+    child_thread.nice = calling_thread->nice;
     // Forking yields no CPU time either (install_thread).
     child_thread.fair_lag_ns = calling_thread->fair_lag_ns;
     child_thread.tls = calling_thread->tls;

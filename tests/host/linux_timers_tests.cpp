@@ -234,14 +234,41 @@ void service(Kernel& kernel, u64 at)
     expect(native::runtime_status().ok());
 }
 
+void cpu_timers(Kernel& kernel)
+{
+    const auto g = create(kernel);
+    auto& scheduler = kernel.scheduler();
+    mock::now = ms;
+    scheduler.set_accounting_clock([]() noexcept -> u64 { return mock::now; });
+    CHECK(kernel.posix().activate(g.pid));
+    action(kernel, g, 26);
+    action(kernel, g, 27);
+    itimerval(scratch, 10000, 10000);
+    for (u32 which : {1u, 2u})
+    {
+        expect(call(kernel, g, g.pid, Op::setitimer, {which, scratch, 0}) == 0);
+    }
+    service(kernel, 12 * ms);
+    expect(pending(kernel, g, 27) && !pending(kernel, g, 26));
+    expect(call(kernel, g, g.pid, Op::getitimer, {1, scratch + 64}) == 0 && get(scratch + 88) == 10000);
+    scheduler.account_user_mode(sched::SchedulerState::UserEntry::begin);
+    mock::now += 11 * ms;
+    scheduler.account_user_mode(sched::SchedulerState::UserEntry::trapped);
+    service(kernel, mock::now);
+    expect(pending(kernel, g, 26));
+    expect(call(kernel, g, g.pid, Op::getitimer, {1, scratch + 64}) == 0 && get(scratch + 88) == 9000);
+    scheduler.set_accounting_clock(nullptr);
+    retire(kernel, g);
+}
+
 void itimer_real(Kernel& kernel)
 {
     const auto g = create(kernel);
     mock::now = 1000 * ms;
-    // ITIMER_VIRTUAL/PROF and malformed timevals change nothing.
+    // Unknown selectors and malformed timevals change nothing.
     itimerval(scratch, 0, 30000);
-    expect(call(kernel, g, g.pid, Op::setitimer, {1, scratch, 0}) == -22);
-    expect(call(kernel, g, g.pid, Op::getitimer, {2, scratch + 64}) == -22);
+    expect(call(kernel, g, g.pid, Op::setitimer, {3, scratch, 0}) == -22);
+    expect(call(kernel, g, g.pid, Op::getitimer, {3, scratch + 64}) == -22);
     itimerval(scratch, 1000000, 30000);
     put(scratch + 8, 1000000);
     expect(call(kernel, g, g.pid, Op::setitimer, {0, scratch, 0}) == -22);
@@ -1072,6 +1099,7 @@ int main()
     CHECK(kernel.boot({}));
     CHECK(native::entry_stacks.activate(native::entry_stack_arena));
     itimer_real(kernel);
+    cpu_timers(kernel);
     posix_timers(kernel);
     timer_id_wrap(kernel);
     secondary_dequeue(kernel);

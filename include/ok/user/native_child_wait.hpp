@@ -25,12 +25,14 @@ struct ChildWaitRequest
     bool big_endian{std::endian::native == std::endian::big};
     u32 group{};
     bool exited{true}, stopped{}, continued{}, nowait{};
-    u8 idtype{};       // waitid P_ALL 0, P_PID 1, P_PGID 2.
+    u8 idtype{};       // waitid P_ALL 0, P_PID 1, P_PGID 2, P_PIDFD 3.
     u32 raw_options{}; // Exact options word, revalidated by the restart binding.
     uptr usage{};
     u8 word_bytes{sizeof(uptr)};
     u8 siginfo_code{8};  // Offset of si_code; MIPS has it before si_errno.
     u8 child_signal{17}; // SIGCHLD in the caller's numbering.
+    i32 pidfd{-1};
+    bool nonblock{};
     [[nodiscard]] constexpr bool operator==(const ChildWaitRequest&) const = default;
 };
 

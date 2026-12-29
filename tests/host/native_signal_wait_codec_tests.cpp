@@ -216,7 +216,7 @@ static void exercise(Layout layout)
         for (sched::PendingSignalInfo bad :
              {sched::PendingSignalInfo{0, 0, 0, 0},
               {maximum + 1, 0, 0, 0},
-              {10, -1, 1, 2},
+              {10, -4, 1, 2},
               {8, 128, 1, 0},
               {8, 128, 0, 1}})
         {

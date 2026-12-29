@@ -103,6 +103,35 @@ inline constexpr i64 fair_debt_ns = 250'000'000;
     return lag < -fair_credit_ns ? -fair_credit_ns : lag > fair_debt_ns ? fair_debt_ns : lag;
 }
 
+// Charge 25 percent more virtual time per nice step. Bound the product
+// before scaling, independently of the actual CPU accounting.
+[[nodiscard]] constexpr u64 nice_runtime(u64 ran, i8 nice)
+{
+    if (!nice)
+    {
+        return ran;
+    }
+    static constexpr auto factors = []
+    {
+        std::array<u32, 40> values{};
+        values[20] = 65536;
+        for (usize i = 21; i < 40; ++i)
+        {
+            values[i] = values[i - 1] * 5 / 4;
+        }
+        for (usize i = 20; i > 0; --i)
+        {
+            values[i - 1] = values[i] * 4 / 5;
+        }
+        return values;
+    }();
+    if (ran > 100000000000ULL)
+    {
+        return 2 * fair_debt_ns;
+    }
+    return (ran * factors[20 + nice]) >> 16;
+}
+
 // The lag after `ns` more on the CPU, or after a sleep of `ns`.
 [[nodiscard]] constexpr i64 lag_after_run(i64 lag, u64 ns)
 {

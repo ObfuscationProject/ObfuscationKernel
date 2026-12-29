@@ -179,6 +179,7 @@ struct OpenFileDescription
     bool large_file{false};   // Size policy admitted when opening the description.
     bool child_events{false}; // Process-local poll of waitable exits.
     u16 process_job{};
+    u32 pid_target{}; // Process IDs are never recycled.
     DescriptionFlags flags{};
     usize offset{0};
     usize references{0};

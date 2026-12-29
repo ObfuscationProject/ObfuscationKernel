@@ -1509,6 +1509,23 @@ public:
         }
     }
 
+    Status discard_private(const Pages& pages, usize first, usize count)
+    {
+        if (auto status = pages_.reserve(page_pool, count, true); !status)
+        {
+            return status;
+        }
+        for (usize i = 0; i < count; ++i)
+        {
+            if (auto status = allocate(pages_, i * hw::page_size, intended_access(pages[first + i])); !status)
+            {
+                return status;
+            }
+            pages_[i].private_anonymous = true;
+        }
+        return {};
+    }
+
     Status stage(
         usize size,
         u8 flags,
@@ -1563,6 +1580,10 @@ public:
                 // Private file pages wholly beyond EOF stay inaccessible.
                 const bool beyond_eof = source && mapping_offset >= file_size - offset;
                 status = allocate(pages_, mapping_offset, beyond_eof ? u8{0} : flags, shared);
+                if (status && !source && !shared_file && !shared)
+                {
+                    pages_[pages_.size() - 1].private_anonymous = true;
+                }
             }
             if (!status)
             {
@@ -2689,6 +2710,57 @@ Status protect_native_pages(
 }
 } // namespace
 
+Status native_madvise(sched::ProcessResources& resources, uptr address, usize length, u32 advice)
+{
+    if (address % hw::page_size || advice > 4 || length > ~usize{0} - (hw::page_size - 1))
+    {
+        return Status::invalid_argument("invalid memory advice");
+    }
+    if (!length)
+    {
+        return {};
+    }
+    const usize size = (length + hw::page_size - 1) & ~(hw::page_size - 1);
+    if (!valid_native_range(address, size))
+    {
+        return Status::no_memory("unmapped advice range");
+    }
+    const sched::AddressSpaceGate::Hold hold(resources.mm);
+    if (resources.mm.dead)
+    {
+        return Status::no_process("address space retired");
+    }
+    const auto& pages = resources.native_pages;
+    const usize first = record_at(pages, address), count = size / hw::page_size;
+    if (record_at(pages, address + size) - first != count)
+    {
+        return Status::no_memory("unmapped advice range");
+    }
+    // All pages are resident. DONTNEED must also discard private contents.
+    if (advice != 4)
+    {
+        return {};
+    }
+    for (usize i = 0; i < count; ++i)
+    {
+        if (!pages[first + i].private_anonymous)
+        {
+            return Status::unsupported("mapping cannot be discarded");
+        }
+    }
+    auto retirement = PageRetirementReservation::reserve();
+    if (!retirement)
+    {
+        return retirement.status();
+    }
+    StagedRange fresh;
+    if (auto status = fresh.discard_private(pages, first, count); !status)
+    {
+        return status;
+    }
+    return install_range(resources, fresh, retirement.value(), address, size, first, count);
+}
+
 Status native_mprotect(sched::ProcessResources& resources, uptr address, usize length, uptr protection)
 {
     const sched::AddressSpaceGate::Hold hold(resources.mm);
@@ -3480,6 +3552,7 @@ i64 fork_process(
             {
                 copy_bytes(destination.data(), reinterpret_cast<const void*>(source_frame->address), hw::page_size);
             }
+            pages[pages.size() - 1].private_anonymous = page.private_anonymous;
             if (page.shm)
             {
                 auto& copy = pages[pages.size() - 1];
