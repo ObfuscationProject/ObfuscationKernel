@@ -1,4 +1,5 @@
 #include "../arm_common/gicv2.hpp"
+#include "../entry_fp.hpp"
 #include "../installed_leaves.hpp"
 #include "../tlb_tags.hpp"
 #include "ok/arch/clock.hpp"
@@ -122,7 +123,7 @@ CpuBlock& this_cpu()
     return *reinterpret_cast<CpuBlock*>(block);
 }
 
-extern "C" void ok_arm_execution_enter(UserFrame*);
+extern "C" void ok_arm_execution_enter(UserFrame*, u32*);
 extern "C" void ok_arm_execution_vectors();
 extern "C" void ok_platform_console_write_char(char);
 
@@ -996,7 +997,7 @@ Result<u32*> user_word(const AddressSpace& space, uptr address, bool write)
     return reinterpret_cast<u32*>(word);
 }
 
-static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top)
+static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top, u32* resident = nullptr)
 {
     if (!initialized)
     {
@@ -1048,7 +1049,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     cpu.executing = true;
     select_user_root(space.root, cpu.tlb_tags.select(tlb));
     asm volatile("msr cntp_tval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(timer_period), "r"(u64{1}) : "memory");
-    ok_arm_execution_enter(&frame);
+    ok_arm_execution_enter(&frame, resident);
     asm volatile("msr cntp_ctl_el0, xzr; isb" : : : "memory");
     select_kernel_root();
     // Records this CPU's synchronization with module code published meanwhile.
@@ -1068,12 +1069,17 @@ Result<Trap> enter(AddressSpace& space, UserFrame& frame)
 
 Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack)
 {
+    return enter_batched(space, frame, stack, nullptr);
+}
+
+Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack, u32* resident)
+{
     if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
         || stack.top() - stack.lower() < 4096)
     {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
     }
-    auto result = enter_impl(space, frame, stack.top());
+    auto result = enter_impl(space, frame, stack.top(), resident);
     if (result && result.value().kernel_stack_pointer
         && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
     {

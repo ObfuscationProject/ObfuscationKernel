@@ -418,13 +418,20 @@ void wake_node(Kernel& kernel, fs::DisplayNode node, bool all, sched::WakeSource
     scheduler.wake_waiters(sched::ThreadWaitReason::device_read, node_key(node), source);
 }
 
+// Retirement and read-side revocation can end a lease between passes.
+constinit display::SeatPid last_holder{};
+constinit u64 last_generation{};
+
+bool seat_changed()
+{
+    const auto& seat = display::seat();
+    return last_holder != seat.holder() || last_generation != seat.generation();
+}
+
 void wake_nodes(Kernel& kernel)
 {
-    // Retirement and read-side revocation can end a lease between passes.
-    static constinit display::SeatPid last_holder{};
-    static constinit u64 last_generation{};
     const auto& seat = display::seat();
-    const bool all = last_holder != seat.holder() || last_generation != seat.generation();
+    const bool all = seat_changed();
     if (!all && !seat.holder())
     {
         return;
@@ -483,6 +490,15 @@ Result<u64> display_service(Kernel& kernel)
 {
     smp::check_bkl("display.service");
     auto& seat = display::seat();
+    if (!seat.holder() && !seat.retirement_pending() && !seat_changed() && !display_service_due()
+        && !interrupt::seat_work_pending.load(std::memory_order_acquire))
+    {
+        // Deadline expiry still needs a sample after the other services.
+        return arch::monotonic_nanoseconds();
+    }
+#ifdef OK_SERVICE_POINT
+    OK_SERVICE_POINT(display);
+#endif
     // The CPU servicing the seat takes the marks. Racing posts survive for the next pass.
     {
         const interrupt::SeatPostLock::Guard guard(interrupt::seat_post_lock);

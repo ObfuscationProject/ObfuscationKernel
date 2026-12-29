@@ -268,7 +268,8 @@ public:
         {
             return Status::busy("entry stack lease is active on another CPU");
         }
-        if (auto status = check_canaries(handle.slot); !status)
+        const bool handoff = !record.epoch || record.cpu != cpu;
+        if (auto status = handoff ? check_canaries(handle.slot) : check_edges(record, handle.slot); !status)
         {
             return quarantine(record, status);
         }
@@ -318,11 +319,29 @@ public:
         // Revoke every copied view even when a damaged canary prevents reuse.
         record.state = State::reserved;
         active_slot_[cpu] = capacity;
-        if (auto status = check_canaries(handle.slot); !status)
+        if (auto status = check_edges(record, handle.slot); !status)
         {
             return quarantine(record, status);
         }
         return Status::success();
+    }
+
+    // Only the pinned owner may repeat. Failure goes through normal deactivation.
+    [[nodiscard]] bool can_repeat(
+        KernelEntryStackHandle handle,
+        KernelEntryStackOwner owner,
+        u16 cpu,
+        const arch::execution::KernelEntryStackView& view
+    ) const
+    {
+        if (handle.pool != this || cpu >= smp::max_cpus || handle.slot >= capacity || active_slot_[cpu] != handle.slot
+            || !view.valid())
+        {
+            return false;
+        }
+        const auto& record = records_[handle.slot];
+        return view.record_ == &record && record.generation == handle.generation && record.cpu == cpu
+               && record.pid == owner.pid && record.tid == owner.tid && check_edges(record, handle.slot).ok();
     }
 
     Status release(KernelEntryStackHandle handle, KernelEntryStackOwner owner)
@@ -571,15 +590,31 @@ private:
 
     [[nodiscard]] Status check_canaries(usize slot) const
     {
-        const auto* bytes = reinterpret_cast<std::byte*>(records_[slot].lower - canary_bytes);
-        const u64 generation = records_[slot].generation;
-        for (usize i = 0; i < canary_bytes; i += sizeof(u64))
+        return check_lanes<canary_bytes>(records_[slot], slot);
+    }
+
+    static Status check_edges(const Record& record, usize slot)
+    {
+#ifdef OK_ENABLE_TEST_POINTS
+        return check_lanes<canary_bytes>(record, slot);
+#else
+        // Contiguous growth crosses the inner edges first. Handoff checks gaps.
+        return check_lanes<32>(record, slot);
+#endif
+    }
+
+    template <usize Bytes>
+    static Status check_lanes(const Record& record, usize slot)
+    {
+        const auto* low = reinterpret_cast<const std::byte*>(record.lower - Bytes);
+        const auto* high = reinterpret_cast<const std::byte*>(record.top);
+        for (usize i = 0; i < Bytes; i += sizeof(u64))
         {
-            const auto expected = canary(slot, generation, i);
             u64 prefix, suffix;
-            __builtin_memcpy(&prefix, bytes + i, sizeof(prefix));
-            __builtin_memcpy(&suffix, bytes + canary_bytes + usable_bytes + i, sizeof(suffix));
-            if (prefix != expected || suffix != expected)
+            __builtin_memcpy(&prefix, low + i, sizeof(prefix));
+            __builtin_memcpy(&suffix, high + i, sizeof(suffix));
+            if (prefix != canary(slot, record.generation, canary_bytes - Bytes + i)
+                || suffix != canary(slot, record.generation, i))
             {
                 return Status::fault("entry stack canary corruption detected");
             }

@@ -54,6 +54,13 @@ constinit std::array<Alias, 4097> aliases{}; // Zero ends a list.
 constinit smp::FineLock<smp::LockRank::page_cache> lock{};
 using Guard = decltype(lock)::Guard;
 constinit std::atomic<bool> pending{};
+
+void post_drain()
+{
+    pending.store(true, std::memory_order_release);
+    smp::return_work[0].post();
+}
+
 // One writer under mapped_file. Keep the gather buffer off the entry stack.
 constexpr usize run_pages = 8, background_pages = 32;
 constinit std::array<std::byte, run_pages * hw::page_size> gathered{};
@@ -176,7 +183,7 @@ void detach(u16 slot)
     --page.file->aliases;
     page.file->through = nullptr;
     page.file->pending = true;
-    pending.store(true, std::memory_order_release);
+    post_drain();
 }
 
 void mark(Page& page)
@@ -363,7 +370,7 @@ Page* take_dirty(File& file, usize* budget)
         {
             current->dirty_next = nullptr;
             file.pending = true;
-            pending.store(true, std::memory_order_release);
+            post_drain();
             break;
         }
     }
@@ -461,7 +468,7 @@ Status reclaim(File& file, bool seal = false)
                 continue;
             }
             file.pending = true;
-            pending.store(true, std::memory_order_release);
+            post_drain();
         }
         link = &page.next;
     }
@@ -506,7 +513,7 @@ void drain(const void* filesystem)
                 if (file.pending || (filesystem && file.dirty))
                 {
                     file.pending = true;
-                    pending.store(true, std::memory_order_release);
+                    post_drain();
                 }
                 continue;
             }
@@ -832,7 +839,7 @@ Result<File*> open(fs::Node& node)
     slot->node = &node;
     slot->size = metadata.value().size;
     slot->pending = true;
-    pending.store(true, std::memory_order_release);
+    post_drain();
     return slot;
 }
 
@@ -888,7 +895,7 @@ Result<Page*> obtain(File& file, usize offset)
         {
             const Guard guard(lock);
             file.pending = true;
-            pending.store(true, std::memory_order_release);
+            post_drain();
         }
         page = {&file, offset, frame.value(), *link};
         *link = &page;

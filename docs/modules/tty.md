@@ -98,7 +98,10 @@ window, `NTty<4096, 512>` ldisc, session, foreground, console lease epoch, an
 slot = PTY slave), `TerminalSide`, `TerminalSubject` (keyed by the open file
 description) and `TerminalJobFacts`. The scheduler owns the console terminal
 and queues terminal signals in its outbox. A new entry posts CPU 0 under
-the tty lock. The runtime sends outside that lock during housekeeping,
+the tty lock and marks the outboxes pending. A drain skips the terminal
+scan on a clear mark. Otherwise it clears the mark under the same lock
+and snapshots which outboxes need service. A send that queues more work
+sets the mark again. The runtime sends outside that lock during housekeeping,
 after locked terminal paths and in the exit commit (before orphaned-group
 signals). An unlocked write must leave the retained turn for the drain. Lease claim, revoke and retirement reset
 the whole console terminal: compat termios, wiped ldisc, 24×80 window, no

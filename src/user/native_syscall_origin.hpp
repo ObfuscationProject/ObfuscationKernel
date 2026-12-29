@@ -15,6 +15,7 @@
 #include "ok/user/native_syscall_restart.hpp"
 #include "ok/user/uaccess.hpp"
 #include "ok/user/unix_pathname_operation.hpp"
+#include "runtime/dispatch_policy.hpp"
 #include "tcp_immediate_operation.hpp"
 
 namespace ok::user::native
@@ -854,6 +855,11 @@ public:
         if (process.resources().personality == sched::UserPersonality::native)
         {
             const auto call = hw::syscall(observation.frame());
+            const auto dispatch_family = dispatch_policy::native_family(call.number);
+            if (dispatch_family == smp::KernelFamily::identity || dispatch_family == smp::KernelFamily::clock)
+            {
+                return {};
+            }
             if (native_unix_path_call(call, scheduler, process) != abi::linux_user::UnixPathCall::none)
             {
                 return {}; // Immediate UNIX owner pins before its first user copy.
@@ -916,6 +922,13 @@ public:
             return Status::overflow("syscall origin capture sequence exhausted");
         }
         const u64 sequence = capture_sequence_.next();
+        // These operations never arm a wait or grant a restart capability.
+        const auto dispatch_family =
+            dispatch_policy::linux_number_family<Selected>(Adapter::Bridge::syscall_number(observation.frame()));
+        if (dispatch_family == smp::KernelFamily::identity || dispatch_family == smp::KernelFamily::clock)
+        {
+            return {};
+        }
         const auto raw_call = Adapter::Bridge::decode_call(observation.frame(), 0);
         // UNIX precedes TCP and UDP origin capture. Its calls that may wait
         // keep a restart origin; the others are immediate.

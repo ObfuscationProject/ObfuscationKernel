@@ -88,7 +88,6 @@ ok_arm32_enter_native:
     mcr p15, 0, r3, c3, c0, 0
     mov r3, #0
     dsb sy
-    mcr p15, 0, r3, c8, c7, 0
     mcr p15, 0, r3, c7, c5, 0
     mcr p15, 0, r3, c7, c5, 6
     ldr r3, [sp, #40]
@@ -284,8 +283,6 @@ ok_arm32_return:
     mcr p15, 0, r3, c13, c0, 2
     ldr r3, [sp, #80]
     mcr p15, 0, r3, c13, c0, 3
-    mov r3, #0
-    mcr p15, 0, r3, c8, c7, 0
     dsb sy
     isb
     mov r4, sp

@@ -5,6 +5,15 @@
 .set FRAME_FLAGS, 136
 .set FRAME_FP, 160
 
+.global ok_spill_user_fp
+.type ok_spill_user_fp, @function
+ok_spill_user_fp:
+    mov 4(%esp), %eax
+    fxsave FRAME_FP(%eax)
+    fxrstor ok_i386_execution_kernel_fp
+    ret
+.size ok_spill_user_fp, . - ok_spill_user_fp
+
 .global ok_i386_execution_enter
 .type ok_i386_execution_enter, @function
 ok_i386_execution_enter:
@@ -17,8 +26,15 @@ ok_i386_execution_enter:
     mov %esp, ok_i386_execution_resume_esp
     mov 24(%esp), %eax
     mov %eax, ok_i386_execution_active_frame
+    mov 28(%esp), %edx
+    test %edx, %edx
+    jz .Lload_fp
+    cmpl $0, (%edx)
+    jne .Lfp_ready
+.Lload_fp:
     fxsave ok_i386_execution_kernel_fp
     fxrstor FRAME_FP(%eax)
+.Lfp_ready:
     pushl 48(%eax)
     pushl FRAME_SP(%eax)
     pushl FRAME_FLAGS(%eax)
@@ -118,9 +134,20 @@ ok_i386_trap_common:
     mov %ax, %es
     testb $3, 60(%esp)
     jz 1f
+    mov ok_i386_execution_resume_esp, %edx
+    mov 28(%edx), %edx
+    test %edx, %edx
+    jz .Lspill_fp
+    cmpl $128, 48(%esp)
+    sete %cl
+    movzbl %cl, %ecx
+    mov %ecx, (%edx)
+    je .Lfp_saved
+.Lspill_fp:
     mov ok_i386_execution_active_frame, %eax
     fxsave FRAME_FP(%eax)
     fxrstor ok_i386_execution_kernel_fp
+.Lfp_saved:
     mov ok_i386_execution_kernel_fs, %ax
     mov %ax, %fs
     mov ok_i386_execution_kernel_gs, %ax

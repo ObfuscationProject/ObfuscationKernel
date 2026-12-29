@@ -7,7 +7,7 @@
 
 namespace ok::user::native
 {
-// One real backend entry per active lease epoch. Both observers consume this
+// One backend invocation per active lease epoch. Both observers consume its final
 // private active-view capability before the runtime deactivates the view.
 class BackendCapture final : private NonCopyable
 {
@@ -315,8 +315,8 @@ public:
 
     [[nodiscard]] static bool same_frame(const Frame& a, const Frame& b)
     {
-        return a.registers == b.registers && a.pc == b.pc && a.sp == b.sp && a.flags == b.flags
-               && a.fs_base == b.fs_base && a.gs_base == b.gs_base && a.fp_state == b.fp_state;
+        return a.pc == b.pc && a.sp == b.sp && a.flags == b.flags && a.fs_base == b.fs_base && a.gs_base == b.gs_base
+               && same_bank(a.registers, b.registers) && same_bank(a.fp_state, b.fp_state);
     }
 
     [[nodiscard]] static bool same_space(Space a, Space b)
@@ -330,15 +330,47 @@ public:
     }
 
 private:
+    // Equality needs neither memcmp's byte ordering nor a check for alignment per word.
+    template <class T, usize N>
+    static bool same_bank(const std::array<T, N>& a, const std::array<T, N>& b)
+    {
+        constexpr usize stride = 8 * sizeof(uptr) / sizeof(T);
+        static_assert(N % stride == 0);
+        for (usize i = 0; i < N; i += stride)
+        {
+#ifdef OK_CAPTURE_BLOCK
+            OK_CAPTURE_BLOCK();
+#endif
+            uptr left[8], right[8];
+            __builtin_memcpy(left, a.data() + i, sizeof(left));
+            __builtin_memcpy(right, b.data() + i, sizeof(right));
+            uptr different{};
+            for (usize j = 0; j < 8; ++j)
+            {
+                different |= left[j] ^ right[j];
+            }
+            if (different)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static bool canonical(
         sched::SchedulerState& scheduler,
         sched::ProcessControlBlock& process,
         sched::ThreadControlBlock& thread
     )
     {
-        return process.pid() == thread.owner && scheduler.find(process.pid()) == &process
-               && scheduler.find_thread(thread.owner, thread.tid) == &thread && scheduler.current_thread() == &thread
-               && scheduler.current_pid() == process.pid();
+        const auto cpu = smp::current_cpu();
+        if (cpu >= scheduler.cpu_count())
+        {
+            return false;
+        }
+        const auto& slot = scheduler.cpu_slot(cpu);
+        return slot.occupied() && slot.pid && slot.pid == process.pid() && slot.pid == thread.owner
+               && slot.tid == thread.tid && slot.process == &process && slot.thread == &thread;
     }
 
     struct Record

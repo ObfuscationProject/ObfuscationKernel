@@ -55,7 +55,9 @@ and the installed GCC does not supply an SPE floating-point ABI.
   PCI MMIO. Boot programs the outbound PCI window and a 256 MiB inbound identity
   DMA window. PCI config address is big-endian; config data is little-endian.
 - 4 KiB mappings cover user virtual addresses in `[0x40000000, 0x80000000)`;
-  refill searches the space's ordered records. TLB1 slots 3–15 cache user mappings. Real DTLB/ITLB
+  refill searches the space's ordered records. TLB1 slots 3–15 cache user
+  mappings under TID 1. Entry selects PID 1 and exit restores the kernel PID.
+  An edit invalidates reuse on the next entry. Real DTLB/ITLB
   misses refill from the current address space; switching spaces invalidates
   every user cache entry. The refill path does not restart the decrementer.
 - Hardware UR/UW/UX permissions enforce supervisor isolation, read-only text

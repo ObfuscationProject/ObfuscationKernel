@@ -5,6 +5,13 @@ The rankings and code references below describe the baseline. The
 the notification of idle CPUs only, the periodic PC timers, the 200 ms
 calibration and the clocks that needed a system call (sections 3 and 11).
 
+**Baseline and follow-up.** The study below describes the original release
+snapshot. The caller's one-vCPU x86_64 icount run at `968292c4` measured
+30,924 virtual ns per getpid versus 342 on Linux. The
+[syscall return follow-up](qualification/SYSCALL_RETURN.md) supersedes the
+entry, canary, FP and translation descriptions in §1 for the current tree.
+It separates hosted operation counts and projected costs from measurements.
+
 ## Summary and order of work
 
 **Estimated.** Start with the cost paid even by an empty system call. On this branch, one successful trip through user mode reads **16 KiB of stack canaries under a shared lock**, even if the same thread runs again. Next investigate work that grows with the size of a process or holds up unrelated CPUs. For a large build, synchronous storage could move to first place. For a saturated server, socket serialization could do the same. These were hypotheses for the release build; the measurements below support the first.
