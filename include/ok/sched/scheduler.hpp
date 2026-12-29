@@ -269,6 +269,8 @@ struct ThreadControlBlock
     // admits it so that its resume re-evaluates the wait (spec 4.7). Written
     // under the task lock and consumed when the owner starts its check.
     bool probe{false};
+    // Task lock. Expiry can leave this set until completion or teardown.
+    bool deadline_armed{};
     // Whether a signal can interrupt the active wait (spec 4.7), recorded by
     // the owner when it parks, so that generation decides from it without
     // reading the wait's objects; unknown from the arm until then.
@@ -2821,8 +2823,7 @@ private:
     void release_wait_links(u32 index);
     void publish_earliest_locked();
     [[nodiscard]] static ThreadControlBlock* pending_wait_locked(ProcessSlot& slot, WaitTicket ticket);
-    // The full ticket of the pending wait a compact one names, if still pending.
-    [[nodiscard]] std::optional<WaitTicket> pending_ticket(u32 index, u32 owner, u32 thread, u32 generation);
+    void wake_linked(WaitHashTicket item, WakeSource source, u32& kicks);
     void count_wake(WakeSource source);
     [[nodiscard]] bool steal_eligible(ThreadHandle handle, smp::CpuId victim, smp::CpuId cpu) const;
     // The CPU 0 fallback of select_cpu admits a thread whose affinity names no configured CPU.
@@ -2883,8 +2884,14 @@ private:
     private_pty::RawPtyTable<> pty_transport_{}; // One stable table; handles never cross scheduler domains.
     mutable TtyLock tty_lock_{};
     ConsoleInputLease console_input_{};
+
     // Completed waits by CPU and source, each row written by its CPU.
-    std::array<std::array<std::atomic<uptr>, wake_source_count>, smp::max_cpus> wakes_{};
+    struct alignas(64) WakeCounts
+    {
+        std::array<std::atomic<uptr>, wake_source_count> counts{};
+    };
+
+    std::array<WakeCounts, smp::max_cpus> wakes_{};
     // The idle handshake: a CPU's idle flag, and the wake a pusher owes it.
     std::array<std::atomic<bool>, smp::max_cpus> idle_{};
     std::array<std::atomic<u32>, smp::max_cpus> wake_requests_{};

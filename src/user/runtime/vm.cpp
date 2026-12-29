@@ -5,6 +5,7 @@
 #include "../../arch/user_clock_elf.hpp"
 #include "ok/arch/realtime.hpp"
 #endif
+#include "image_cache.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/fs/display_node.hpp"
 #include "ok/uapi/window.h"

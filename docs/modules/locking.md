@@ -53,9 +53,18 @@ class B and ranks from `files` up are class A (`lock_class`,
 `FineLock<R>` is the real `RankedSpinLock<R>` on profiles that start secondary
 CPUs and in hosted race tests (`OK_HOSTED_LOCK_MODEL`). On the seven UP
 profiles it is `UpLock<R>`, which keeps the owner word and the order checks
-under `OK_LOCK_DEBUG` and compiles to nothing otherwise. Every primitive uses
-an atomic flag swap or plain loads and stores, so i386 (no compare-exchange)
-has them all.
+under `OK_LOCK_DEBUG` and compiles to nothing otherwise. UP paths need only
+flag swaps and loads and stores, including on i386.
+
+On SMP, a `SharedGate` reader publishes on its own cache line and rechecks
+the ticket counters before entering. A writer takes a ticket before checking
+all reader flags. Sequentially consistent publication and checks keep the
+two sides from missing each other. A reader arriving behind a writer also
+takes a ticket. It publishes its flag before passing the turn, so adjacent
+readers may run together and the next writer must wait for them. Try calls
+cannot jump the queue. Waiters continue serving interrupts. Native modules
+import `fs::name_gate`, so `shared_smp_state` selects the same layout and
+ticket operations for a module without the kernel's startup define.
 
 ## Rank table
 
@@ -82,7 +91,7 @@ has them all.
 | 36 | `tty` | A | 1 | PTY transport, every terminal, console input, terminal namespace |
 | 38 | `net_stack` | A | 1 | Ethernet executor and outgoing queue |
 | 39 | `ram_topology` | A | per owning VFS | Parent links, entry lists and the hard link entry pool of its RAM trees, index construction and locked lookup fallback |
-| 40 | `page_cache` | A | 1 | Mapped file reverse links, dirty lists and deferred retirement. The ext4 storage cache itself stays under `fs_provider` |
+| 40 | `page_cache` | A | separate | Mapped file reverse links, dirty lists and deferred retirement. A separate lock serializes weak archive page publication. The ext4 storage cache itself stays under `fs_provider` |
 | 41 | `inotify` | A | 1 | Weak watches, staged records and instance queues. Never nested with the window lock. Copies and wakes run outside. |
 | 41 | `window` | A | 1 | The window service: connections, desktops, windows, buffer records, unread events (`window-service.md`); inside it a file reference (`module_files`) or the lock deadline sample (`monotonic_clock` on UP) |
 | 42 | `futex_bucket` | A | 64 | Bucket list and sequence; compare and queue in one hold |
@@ -113,7 +122,7 @@ has them all.
 | 71 | `module_pages` | A | 1 | Native modules' page-run reference counts (`module-services.md`) |
 | 72 | `slab` | A | 1 | Slab allocator |
 | 73 | `reclaim` | A | per allocator | Idle file caches, provider exclusion and clean eviction. Drop the frame lock before taking this lock |
-| 74 | `frame` | A | 1 | Frame bitmap, counts, promises, generation |
+| 74 | `frame` | A | 1 | Frame bitmap, per-CPU free index hints, counts, promises and generation |
 | 80 | `irq_router` | A | 3 | Separate locks for routing, timer histograms and seat posts, the lowest rank a top half takes |
 | 82 | `realtime_clock` | A | 1 | Realtime anchors |
 | 84 | `monotonic_clock` | A | 1 | Clock initialization; every sample on the UP profiles |
@@ -586,6 +595,12 @@ polling the devices under the BKL. A rescue input poll cannot clear it.
   The bucket lock protects both the channel heads and each FIFO. Removing
   its oldest entry promotes a successor under the same lock. Only copied
   tickets and the insertion cutoff pass to the waker after unlock.
+  On SMP the empty-bucket wake exchanges zero for zero after publishing
+  its serial. The first insertion exchanges in one under the lock before
+  rechecking readiness. If the waker sees one it must take the lock.
+  Last removal publishes zero. The task lock covers both ticket validation
+  and completion. The waker sends one notification per destination CPU
+  after each batch.
 - Each pending wait bitmap has a writer lock. Readers use the published
   words and recheck the owner. A pipe slot lock can enclose a bit update.
 
@@ -727,6 +742,7 @@ CPUs; none is AP start, IPI or hardware SMP evidence.
 | `scripts/test_wait_park_race.py` | Park against complete, steal against re-enqueue, idle against push, offline against affinity |
 | `scripts/test_native_pipe_signal.py` | Pipe and UNIX stream owner, waker, signal, timeout, teardown and prune races, singleton checks against a held task lock, two writers on the console, a key during a write and at its end, and a writer waiting for a page |
 | `scripts/test_wait_hash.py` | Wait channels: insert against wake, owner release, and the cutoff of a wake |
+| `scripts/test_smp_scaling.py` | [Throughput and lock wait by rank](../qualification/SMP_SCALING.md) with one to eight hosted workers |
 | `scripts/test_descriptor_races.py` | Files and IPC locks (`files`, `ofd_table`, `pipe`, `tty`, `ram_topology`) under free calls, pipe retirement during a wake, and the rights collector against the last pin |
 | `scripts/test_ram_name_races.py` | Creation, removal, rename and enumeration in the RAM file systems, each stopped where another CPU's change matters, and random concurrent operations compared with a serial model. Hard links and nested paths can interleave after the first lookup. Relative symlinks resolve from their containing directory. `--controls` takes each safeguard out |
 | `scripts/test_static_dispatch.py` | The `bkl_required` rows on all ten profiles |

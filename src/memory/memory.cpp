@@ -228,6 +228,10 @@ Status FrameAllocator::initialize(std::span<const MemoryRegion> regions, usize p
     page_size_ = page_size;
     frame_count_ = frames;
     next_free_hint_ = next_run_ = 0;
+    for (auto& cache : local_)
+    {
+        cache.count = 0;
+    }
     // Preserve the generation sequence across reinitialization so old handles stay stale.
     return Status::success();
 }
@@ -469,9 +473,9 @@ Status FrameAllocator::cancel(usize count)
     return {};
 }
 
-Result<PhysicalFrame> FrameAllocator::commit()
+Result<PhysicalFrame> FrameAllocator::commit_locked()
 {
-    const Guard guard(lock_);
+    smp::check_held(lock_, "FrameAllocator::commit_locked");
     if (!promised_)
     {
         return Status::fault("missing physical frame promise");
@@ -514,6 +518,18 @@ Result<PhysicalFrame> FrameAllocator::allocate_locked(usize reserve)
     if (next_generation_ == 0)
     {
         return Status::overflow("physical frame ownership sequence exhausted");
+    }
+    if (const auto cpu = smp::current_cpu(); cpu < local_.size())
+    {
+        auto& cache = local_[cpu];
+        while (cache.count)
+        {
+            const auto index = cache.indices[--cache.count];
+            if (!used(index))
+            {
+                return take(index);
+            }
+        }
     }
     const usize words = bitmap_.size();
     for (usize scanned = 0; scanned <= words; ++scanned)
@@ -679,6 +695,14 @@ Status FrameAllocator::release_locked(PhysicalFrame frame)
     if (!exact(frame) || !used(frame.index))
     {
         return Status::invalid_argument("physical frame ownership handle is invalid or stale");
+    }
+    if (const auto cpu = smp::current_cpu(); cpu < local_.size() && frame_count_ >= 128 && frame.index <= ~u32{0})
+    {
+        auto& cache = local_[cpu];
+        if (cache.count < cache.indices.size())
+        {
+            cache.indices[cache.count++] = static_cast<u32>(frame.index);
+        }
     }
     mark(frame.index, false);
     descriptors_[frame.index] = {};

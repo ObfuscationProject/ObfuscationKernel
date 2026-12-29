@@ -208,7 +208,7 @@ private:
     friend class user::native::NativePagePool;
     Status promise(usize count);
     Status cancel(usize count);
-    Result<PhysicalFrame> commit();
+    Result<PhysicalFrame> commit_locked();
     Status restore(PhysicalFrame frame);
 
     using Lock = smp::FineLock<smp::LockRank::frame>;
@@ -261,6 +261,16 @@ private:
     usize page_size_{4096};
     usize frame_count_{0};
     std::atomic<usize> used_count_{0};
+
+    // Weak free-frame cache. Another CPU or a contiguous run can take
+    // any entry via the bitmap, even after this CPU goes offline.
+    struct LocalFrames
+    {
+        std::array<u32, 8> indices{};
+        u32 count{};
+    };
+
+    std::array<LocalFrames, smp::shared_smp_state ? smp::max_cpus : 0> local_{};
     usize next_free_hint_{0}, next_run_{};
     u64 next_generation_{1};
     std::span<u64> bitmap_{};

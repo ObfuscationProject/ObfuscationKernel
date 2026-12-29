@@ -49,40 +49,16 @@ namespace
 {
 using Mapping = hw::PageMapping;
 
-// The linked archive outlives every address space. Cache entries are weak:
-// a generation check and retain under the pool lock precede every reuse.
-struct ImagePage
-{
-    const std::byte* bytes{};
-    u16 start{}, size{};
-    memory::PhysicalFrame frame{};
-};
-
-constinit std::array<ImagePage, 512> image_pages{};
-constinit smp::FineLock<smp::LockRank::page_cache> image_lock{};
-
-ImagePage& cache_slot(const Mapping& page)
-{
-    return image_pages[reinterpret_cast<uptr>(page.image) / hw::page_size % image_pages.size()];
-}
-
-void cache_image(const Mapping& page, const memory::PhysicalFrame& frame)
-{
-    const decltype(image_lock)::Guard guard(image_lock);
-    cache_slot(page) = {page.image, page.image_start, page.image_size, frame};
-}
+constinit ImageCache image_pages{};
 
 Result<memory::PhysicalFrame> supply(const Mapping& page, bool& hit, bool cache_only = false)
 {
     if (page.image)
     {
-        const decltype(image_lock)::Guard guard(image_lock);
-        const auto& slot = cache_slot(page);
-        if (slot.bytes == page.image && slot.start == page.image_start && slot.size == page.image_size
-            && page_pool.retain_copy(slot.frame))
+        if (auto frame = image_pages.retain(page, page_pool))
         {
             hit = true;
-            return slot.frame;
+            return *frame;
         }
         if (cache_only)
         {
@@ -189,7 +165,7 @@ Status prepare_image_range(Pages& pages, uptr address, usize bytes)
         }
         else if (page.image)
         {
-            cache_image(page, frame.value());
+            image_pages.remember(page, frame.value());
         }
     }
     return {};
@@ -197,7 +173,7 @@ Status prepare_image_range(Pages& pages, uptr address, usize bytes)
 
 namespace
 {
-constexpr usize fault_batch = 8;
+constexpr usize fault_batch = NativePagePool::fault_batch;
 constexpr usize image_window = 16, image_ahead = 4;
 
 // The required frame comes first. A single undo log covers both directions.
@@ -212,26 +188,53 @@ Result<usize> try_populate_batch(sched::ProcessResources& resources, usize first
     std::array<Mapping, center + batch> saved;
     std::array<memory::PhysicalFrame, center + batch> frames;
     std::array<bool, center + batch> hits{};
-    auto take = [&](usize index, usize slot, bool cache_only) -> Status
-    {
-        auto& page = pages[index];
-        auto frame = supply(page, hits[slot], cache_only);
-        if (!frame)
-        {
-            return frame.status();
-        }
-        saved[slot] = page;
-        frames[slot] = frame.value();
-        materialize(page, frame.value());
-        return {};
-    };
-    if (auto status = take(first, center, false); !status)
-    {
-        return status;
-    }
     usize left = center, right = center + 1;
-    if constexpr (Image)
+    if constexpr (!Image)
     {
+        while (!single && right < batch && first + right < limit)
+        {
+            const auto& page = pages[first + right];
+            if (page.virtual_address != base + right * hw::page_size || page.deferred != mode)
+            {
+                break;
+            }
+            ++right;
+        }
+        auto committed = page_pool.commit_user(std::span{frames}.first(right), mode & Mapping::demand_shared);
+        if (!committed)
+        {
+            return committed.status();
+        }
+        right = committed.value();
+        for (usize i = 0; i < right; ++i)
+        {
+            NativePagePool::clear_pages(frames[i].address, 1);
+            saved[i] = pages[first + i];
+            materialize(pages[first + i], frames[i]);
+        }
+#ifdef OK_PROCESS_COST_MODEL
+        process_cost.zero_bytes += right * hw::page_size;
+#endif
+    }
+    else
+    {
+        auto take = [&](usize index, usize slot, bool cache_only) -> Status
+        {
+            auto& page = pages[index];
+            auto frame = supply(page, hits[slot], cache_only);
+            if (!frame)
+            {
+                return frame.status();
+            }
+            saved[slot] = page;
+            frames[slot] = frame.value();
+            materialize(page, frame.value());
+            return {};
+        };
+        if (auto status = take(first, center, false); !status)
+        {
+            return status;
+        }
         while (!single && left && first > center - left)
         {
             const auto index = first - (center - left) - 1;
@@ -245,27 +248,24 @@ Result<usize> try_populate_batch(sched::ProcessResources& resources, usize first
             }
             --left;
         }
-    }
-    for (; !single && right - left < batch && first + right - center < limit; ++right)
-    {
-        const auto index = first + right - center;
-        const auto& page = pages[index];
-        if (page.virtual_address != base + (right - center) * hw::page_size || page.deferred != mode)
+        for (; !single && right - left < batch && first + right - center < limit; ++right)
         {
-            break;
-        }
-        if constexpr (Image)
-        {
+            const auto index = first + right - center;
+            const auto& page = pages[index];
+            if (page.virtual_address != base + (right - center) * hw::page_size || page.deferred != mode)
+            {
+                break;
+            }
             const auto& previous = pages[index - 1];
             if (previous.image + previous.image_size != page.image
                 || !resources.memory.contains(base, (right - center + 1) * hw::page_size))
             {
                 break;
             }
-        }
-        if (!take(index, right, Image && (hits[center] || right - center >= image_ahead)))
-        {
-            break;
+            if (!take(index, right, hits[center] || right - center >= image_ahead))
+            {
+                break;
+            }
         }
     }
     if (auto status = pages.publish_slice(
@@ -294,7 +294,7 @@ Result<usize> try_populate_batch(sched::ProcessResources& resources, usize first
             }
             else
             {
-                cache_image(saved[i], frames[i]);
+                image_pages.remember(saved[i], frames[i]);
             }
         }
         if (retained)

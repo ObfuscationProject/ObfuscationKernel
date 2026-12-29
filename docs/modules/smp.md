@@ -761,7 +761,10 @@ The step and most syscalls run without the kernel lock
     everything else;
   - the UDP and TCP services, under the network service gate;
   - the descriptions table, the terminals, the task table and the deadline
-    heap, each under one class A lock.
+    trees, each under one class A lock. Untimed waits skip deadline removal.
+    Channel and timeout completions batch kicks by destination CPU.
+  - page promises and ownership, under the native page pool and frame
+    locks. [Batching and local caches](memory.md) shorten these sections.
 - **Per object:**
   - each filesystem runs one operation at a time (its provider gate);
   - each description serializes its own offset-dependent I/O;

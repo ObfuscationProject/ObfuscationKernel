@@ -62,6 +62,21 @@ exchange. Both single-frame and contiguous allocations leave promises
 intact, in addition to any reserve requested by the caller. The physical
 free count includes promised frames until commit.
 
+On SMP, for pools of at least 128 frames each CPU caches up to eight
+recently freed 32-bit indexes. Under the frame lock, single allocations
+check reserves and promises first, discard occupied hints, then fall back
+to the bitmap. Reuse issues a fresh generation. Contiguous allocations and
+other CPUs can take the same free pages immediately. A successful
+reinitialization clears all hints. Offlining needs no drain.
+
+Anonymous faults commit up to eight adjacent reservations under one
+`page_pool` then `frame` acquisition. The returned prefix includes only
+successful exchanges. Both locks drop before zeroing or publishing the
+slice. A failed update restores one promise per unpublished frame.
+Unmapping releases a prefix under the pool lock, dropping the frame lock
+at least every 64 records. File pages still stop the prefix for separate
+retirement, and pins still defer the last release.
+
 On physical pressure the allocator drops the frame lock, reclaims clean
 unpinned pages from idle file caches and retries once if it freed pages.
 For a busy cache it records a request. The provider returns eligible
@@ -239,9 +254,11 @@ the space. Whole BSS pages can stay cold. A fault can install up to 16
 contiguous pages of one area with one table update. The window can extend
 backward by up to eight cache hits. On a miss, the first four pages from the
 fault forward may need a copy. All other neighbours require hits. Each copy
-zeroes padding and each hit acquires a generation-checked reference under
-the cache lock. A failed update returns each reference or restores its
-reservation before a single-page retry on memory pressure. The cache owns
+zeroes padding. SMP checks eight direct-mapped weak page handles per CPU
+before consulting a 512-slot [RCU index](rcu.md). UP copies the entry under
+the cache lock. In both cases the pool checks the exact generation and
+acquires a reference after lookup. A failed update returns each reference
+or restores its reservation before a single-page retry on memory pressure. The cache owns
 no extra frames and a private write always copies away from it. Mutable
 files, including durable ext4 files, retain eager file-byte snapshots.
 

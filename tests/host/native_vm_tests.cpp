@@ -15,6 +15,22 @@ using namespace ok;
 namespace native = ok::user::native;
 namespace hw = ok::arch::execution;
 
+// No reclaim worker can make progress in this fixture.
+Result<u64> ok::arch::monotonic_nanoseconds()
+{
+    std::abort();
+}
+
+void ok::interrupt::serve_local_interrupts()
+{
+    std::abort();
+}
+
+void ok::interrupt::lock_kernel_serving_interrupts()
+{
+    std::abort();
+}
+
 namespace ok::user::native
 {
 struct MappingPagesFaultProbe

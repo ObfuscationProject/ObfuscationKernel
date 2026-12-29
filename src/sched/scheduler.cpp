@@ -4517,26 +4517,26 @@ void SchedulerState::release_wait_links(u32 index)
     }
 }
 
-std::optional<WaitTicket> SchedulerState::pending_ticket(u32 index, u32 owner, u32 thread, u32 generation)
+void SchedulerState::wake_linked(WaitHashTicket item, WakeSource source, u32& kicks)
 {
-    if (index >= max_thread_slots)
+    if (item.index >= max_thread_slots)
     {
-        return std::nullopt;
+        return;
     }
-    auto& slot = slots_[index / max_threads_per_process];
+    auto& slot = slots_[item.index / max_threads_per_process];
     TaskHold hold{slot};
-    if (!live_wait_owner(slot, owner))
+    if (!live_wait_owner(slot, item.owner))
     {
-        return std::nullopt;
+        return;
     }
-    const auto& tcb = slot.block().thread_slot(index % max_threads_per_process);
+    const auto& tcb = slot.block().thread_slot(item.index % max_threads_per_process);
     const auto ticket = tcb.wait_registration.ticket();
-    if (tcb.slot_state != ThreadSlotState::live || tcb.tid != thread || ticket.owner != owner
-        || !tcb.wait_registration.active() || static_cast<u32>(ticket.generation) != generation)
+    if (ticket.index == item.index && ticket.thread == item.thread && ticket.owner == item.owner
+        && static_cast<u32>(ticket.generation) == item.generation)
     {
-        return std::nullopt;
+        // claim_wait borrows this task hold. No notification under it.
+        static_cast<void>(complete_wait(ticket, WaitCompletion::ready, source, kicks));
     }
-    return ticket;
 }
 
 void SchedulerState::release_wait_links(const ProcessControlBlock& process, const ThreadControlBlock& thread)
@@ -4576,9 +4576,13 @@ void SchedulerState::settle_wait_links(smp::CpuId cpu)
 void SchedulerState::publish_earliest_locked()
 {
     const auto next = first_deadline();
-    const bool earlier = next < earliest_.load(std::memory_order_relaxed);
+    const auto previous = earliest_.load(std::memory_order_relaxed);
+    if (next == previous)
+    {
+        return;
+    }
     earliest_.store(next, std::memory_order_release);
-    if (earlier)
+    if (next < previous)
     {
         smp::return_work[0].post_before_wake();
     }
@@ -4590,8 +4594,14 @@ void SchedulerState::forget_wait_deadline_locked(u32 index)
     {
         return;
     }
+    auto& thread = indexed_thread(index);
+    if (!thread.deadline_armed)
+    {
+        return;
+    }
+    thread.deadline_armed = false;
     const DeadlineLock::Guard guard{deadline_lock_};
-    if (deadlines_.remove(indexed_thread(index).wait_deadline))
+    if (deadlines_.remove(thread.wait_deadline))
     {
         publish_earliest_locked();
     }
@@ -4641,6 +4651,7 @@ bool SchedulerState::arm_wait_deadline(WaitTicket ticket, u64 deadline, Deadline
 
         earlier = deadline < first_deadline();
         deadlines_.set(node, armed, deadline);
+        indexed_thread(ticket.index).deadline_armed = true;
         publish_earliest_locked();
     }
     wake_timer_owner(earlier);
@@ -4756,6 +4767,7 @@ usize SchedulerState::expire_batch(u64 now, std::span<u16> processes)
                 record.store(static_cast<uptr>(late / 1000), std::memory_order_relaxed);
             }
         }
+        u32 kicks = 0;
         for (usize i = 0; i < count; ++i)
         {
             const auto& item = due[i];
@@ -4767,27 +4779,22 @@ usize SchedulerState::expire_batch(u64 now, std::span<u16> processes)
                 }
                 continue;
             }
-            // Only the wait the key was armed for: one that completed or
-            // re-armed meanwhile does not match.
-            const auto ticket =
-                pending_ticket(item.key, item.entry.owner, item.entry.thread, static_cast<u32>(item.entry.generation));
-            if (!ticket || ticket->generation != item.entry.generation)
-            {
-                continue;
-            }
+            // The tree already carried the full ticket. The claim checks it.
+            const WaitTicket ticket{item.entry.owner, item.entry.thread, item.entry.generation, item.key};
             switch (item.entry.action)
             {
                 case DeadlineAction::timeout:
-                    static_cast<void>(complete_wait(*ticket, WaitCompletion::timeout));
+                    static_cast<void>(complete_wait(ticket, WaitCompletion::timeout, WakeSource::timer, kicks));
                     break;
                 case DeadlineAction::retry:
-                    static_cast<void>(complete_wait(*ticket, WaitCompletion::ready, WakeSource::timer));
+                    static_cast<void>(complete_wait(ticket, WaitCompletion::ready, WakeSource::timer, kicks));
                     break;
                 case DeadlineAction::probe:
-                    static_cast<void>(probe_wait(*ticket));
+                    static_cast<void>(probe_wait(ticket));
                     break;
             }
         }
+        notify_cpus(kicks);
         if (count < due.size())
         {
             break;
@@ -4997,7 +5004,7 @@ void SchedulerState::count_wake(WakeSource source)
     const auto cpu = smp::current_cpu();
     if (cpu < smp::max_cpus)
     {
-        smp::detail::owner_add(wakes_[cpu][static_cast<usize>(source)]);
+        smp::detail::owner_add(wakes_[cpu].counts[static_cast<usize>(source)]);
     }
 }
 
@@ -5006,7 +5013,7 @@ u64 SchedulerState::wakes(WakeSource source) const
     u64 total = 0;
     for (const auto& cpu : wakes_)
     {
-        total += cpu[static_cast<usize>(source)].load(std::memory_order_relaxed);
+        total += cpu.counts[static_cast<usize>(source)].load(std::memory_order_relaxed);
     }
     return total;
 }
@@ -5028,6 +5035,10 @@ void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource s
         serial = wake_serial_.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
     wake_sequences_[wake_sequence_bucket(reason, key)].store(serial, std::memory_order_release);
+    if (wait_channels_.wake_empty(static_cast<u8>(reason), key))
+    {
+        return;
+    }
     std::array<WaitHashTicket, WaitChannels::wake_batch> batch{};
     u64 cutoff{};
     for (;;)
@@ -5037,14 +5048,12 @@ void SchedulerState::wake_waiters(ThreadWaitReason reason, u64 key, WakeSource s
         // since it linked the entry does not match.
         const auto taken = wait_channels_.take(static_cast<u8>(reason), key, batch, cutoff);
         cutoff = taken.cutoff;
+        u32 kicks = 0;
         for (usize i = 0; i < taken.count; ++i)
         {
-            const auto& item = batch[i];
-            if (const auto ticket = pending_ticket(item.index, item.owner, item.thread, item.generation))
-            {
-                static_cast<void>(complete_wait(*ticket, WaitCompletion::ready, source));
-            }
+            wake_linked(batch[i], source, kicks);
         }
+        notify_cpus(kicks);
         if (!taken.more)
         {
             break;

@@ -129,22 +129,28 @@ slots on every return, including early test failures.
   slot holds that tid (`thread_at`). `WaitTicket` carries the same index, so
   `complete_wait` finds its waiter without a search; a ticket armed outside
   `register_current_wait` (no index) is still found by its identities.
-  Detached channel and deadline batches carry the PID as well as the slot,
-  TID and low 32 bits of the wait generation. Under the task lock, lookup
-  checks that the slot is live and still names that PID before reading the
-  PCB. Completion and probing repeat the check after reacquiring the lock.
+  Detached channel batches carry the PID as well as the slot, TID and
+  low 32 bits of the wait generation. The waker validates the slot and
+  identities and claims the full ticket under one task hold. Deadline
+  batches already have the full generation and go straight to the claim
+  or probe. Both check the live owner under the task lock.
   Signal interruption distinguishes a matching completion from a stale
   ticket under the task lock. See [locking](locking.md).
 - A pipe or UNIX stream waiter links its ticket before checking the ring
   under the pipe lock. It drops that lock before completing a ready ticket.
   Each bucket lists one FIFO per channel. A wake looks through FIFO heads
   and detaches up to 16 tickets from the matching channel. If more remain,
-  it puts that FIFO first for the next batch. The common single-channel
-  wake still takes one lock and needs no allocation. Insertion and owner
-  removal at either end can inspect one head per colliding channel.
+  it puts that FIFO first for the next batch. An empty SMP bucket can
+  acknowledge a wake without taking its lock using the [first insertion
+  handshake](locking.md). A populated bucket takes one lock per batch.
+  Insertion and owner removal at either end can inspect one head per
+  colliding channel.
   A wake records the bucket's last insertion sequence with its first
   batch. Later batches stop at that cutoff, leaving new and rearmed
   waiters for another wake. Completion runs outside the bucket lock.
+  Channel and deadline completions collect destination CPUs in a mask
+  and notify each once per batch after releasing the task locks. Probes
+  keep their own placement and notification rules.
   Exit and exec retire a waiter's queue membership and reset its wait under
   the task lock, so a racing completion cannot leave a retired slot queued.
 - A step can expire due thread tickets under the signal gate before taking
@@ -749,6 +755,10 @@ unlink. Exhausting link storage fails a wide poll with ENOMEM.
 [Epoll waits](desktop-abi.md#page-pressure) keep partial links and use
 the same periodic readiness check as sources without a channel.
 
+Arming a wait sets `deadline_armed` under the task lock. A clear bit lets
+completion skip the deadline lock. Expiry can leave the bit set until
+completion or teardown, which checks the tree and clears the bit.
+The scheduler publishes the minimum only when its value changes.
 Deadline service detaches up to 32 keys per lock hold and 256 per pass.
 It alternates due threads and timers, taking the oldest due entry in each
 tree. Reinserted timers join the tail even at deadline zero. Both minima

@@ -87,6 +87,17 @@ enum class LockRank : u8
     pci_config = 96,     // Leaf: the machine's one PCI configuration address and data pair.
 };
 
+#if defined(OK_HOSTED_LOCK_TIMING) && defined(OK_HOSTED_LOCK_MODEL)
+struct HostedLockWait
+{
+    explicit HostedLockWait(LockRank rank) noexcept;
+    ~HostedLockWait();
+    LockRank rank;
+    u64 start;
+    static inline thread_local usize deadlines{};
+};
+#endif
+
 enum class LockClass : u8
 {
     serving, // Class B: the holder may wait; waiters serve their interrupts.
@@ -110,6 +121,15 @@ inline constexpr LockRank bottom_half_floor = LockRank::device;
 constexpr bool concurrent_locks = true;
 #else
 constexpr bool concurrent_locks = false;
+#endif
+
+// SDK code accesses exported objects such as fs::name_gate without
+// OK_ARCH_SMP_START. Its layout and ticket operations must match the kernel.
+#if (defined(OK_KERNEL_FREESTANDING) || defined(OK_NATIVE_MODULE_BUILD))                                               \
+    && (defined(OK_ARCH_TARGET_X86_64) || defined(OK_ARCH_TARGET_AARCH64) || defined(OK_ARCH_TARGET_RV64))
+constexpr bool shared_smp_state = true;
+#else
+constexpr bool shared_smp_state = concurrent_locks;
 #endif
 
 enum class LockViolationKind : u8
@@ -626,6 +646,9 @@ inline void lock_debug_acquired(const void* lock, LockRank rank, CpuId cpu) noex
     {
         record.max_depth = record.depth;
     }
+#if defined(OK_HOSTED_LOCK_TIMING) && defined(OK_HOSTED_LOCK_MODEL)
+    HostedLockWait::deadlines += rank == LockRank::deadline;
+#endif
     if (const auto stat = lock_stat(rank); stat != LockStat::none)
     {
         owner_add(lock_stat_cpus[cpu].acquired[static_cast<usize>(stat)]);
@@ -922,6 +945,9 @@ private:
         bool waited = false;
         if (locked_.test_and_set(std::memory_order_acquire))
         {
+#if defined(OK_HOSTED_LOCK_TIMING) && defined(OK_HOSTED_LOCK_MODEL)
+            const HostedLockWait timer(recorded);
+#endif
             waited = true;
             count_lock_contended(recorded, cpu);
             const SpinningScope spinning;

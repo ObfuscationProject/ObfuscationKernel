@@ -6,6 +6,7 @@
 // poll against a waker, and wakes against owner releases. Host threads stand
 // in for CPUs; no AP starts, no IPI is sent and no guest runs (scope=model).
 #include "ok/sched/scheduler.hpp"
+#include "ok/smp/kernel_work.hpp"
 #include "race_coverage.hpp"
 
 #include <atomic>
@@ -381,6 +382,54 @@ void wake_cutoff()
     f.scheduler.settle_wait_links(0);
     CHECK(hash.claimed() == 0);
     expect_clean_checks();
+}
+
+void batched_notifications()
+{
+    using smp::LockStat;
+    for (bool timer : {false, true})
+    {
+        Fixture f;
+        auto& scheduler = f.scheduler;
+        constexpr auto reason = ThreadWaitReason::pipe_read;
+        const auto locks = smp::lock_stat_total(LockStat::wait_hash, false);
+        const auto serial = scheduler.wake_sequence(reason, 17);
+        scheduler.wake_waiters(reason, 17);
+        CHECK(scheduler.wake_sequence(reason, 17) != serial);
+        CHECK(smp::lock_stat_total(LockStat::wait_hash, false) == locks);
+        constexpr usize count = 5;
+        for (usize i = 0; i < count; ++i)
+        {
+            const auto pid = f.process();
+            CHECK(scheduler.set_thread_affinity(*scheduler.find(pid), f.thread(pid), 1));
+            f.run(pid);
+            auto ticket = scheduler.register_current_wait(reason, 17);
+            CHECK(ticket && (!timer || scheduler.arm_wait_deadline(ticket.value(), 12)));
+            scheduler.put_prev(0);
+        }
+        std::thread waker(
+            [&]
+            {
+                const smp::ScopedHostedCpu cpu{1};
+                const auto tasks = smp::lock_stat_total(LockStat::task, false);
+                const auto before = smp::evidence_cpus[1].remote_wakes.load();
+                if (timer)
+                {
+                    scheduler.expire_wait_deadlines(12);
+                }
+                else
+                {
+                    scheduler.wake_waiters(reason, 17);
+                }
+                CHECK(smp::evidence_cpus[1].remote_wakes.load() == before + 1);
+                CHECK(smp::lock_stat_total(LockStat::task, false) == tasks + count);
+            }
+        );
+        waker.join();
+        CHECK(scheduler.wakes(timer ? WakeSource::timer : WakeSource::thread) == count);
+        CHECK(scheduler.earliest_deadline() == never);
+        expect_clean_checks();
+    }
 }
 
 // A1 arms link the wait on its own channel; A2 completes and unlinks it. A
@@ -793,6 +842,7 @@ int main()
     large_collision();
     hash_batches();
     wake_cutoff();
+    batched_notifications();
     scheduler_owner_unlink();
     scheduler_exhaustion();
     scheduler_poll_audit();
