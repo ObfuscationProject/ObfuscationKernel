@@ -3022,6 +3022,9 @@ private:
     // places an entry again (offline, affinity) whatever its process kind.
     smp::CpuId enqueue_locked(ProcessSlot& slot, ThreadControlBlock& thread, bool requeue = false, bool ipc = false);
     [[nodiscard]] smp::CpuId select_from(const ThreadControlBlock& thread, u32 allowed) const;
+    // Where a woken thread goes instead of `last` while that CPU is busy: an
+    // idle CPU of `allowed` with an empty queue, or else still `last`.
+    [[nodiscard]] smp::CpuId spare_cpu(smp::CpuId last, u32 allowed) const;
     // Pops every entry of `cpu`'s queue and places the live ones again.
     void drain_queue(smp::CpuId cpu);
     void notify_cpu(smp::CpuId cpu);

@@ -529,6 +529,11 @@ the previous action back to the caller fails.
   (idle first, then lowest id on a tie), and otherwise CPU 0, never an offline CPU. CPU 0 runs
   such an entry only when the affinity names no configured CPU. A push a
   closed queue refuses tries the next allowed CPU.
+- A woken thread whose last CPU is busy goes to an allowed CPU that reads
+  idle and has an empty queue (`spare_cpu`), if there is one. This reads the
+  idle flags, which share a cache line, and only the queue counts of idle
+  CPUs. A thread put back after a slice, an entry placed again and an IPC
+  handoff on the waker's CPU keep their CPU.
 - `audit_queues()`, run by CPU 0 every 256th step in debug and release
   kernels (spec 4.10), visits every live user process under `task_table` and
   then its `task` lock. A thread that may run but is neither on a CPU nor

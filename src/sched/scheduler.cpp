@@ -843,6 +843,28 @@ smp::CpuId SchedulerState::select_from(const ThreadControlBlock& thread, u32 all
     return best != no_cpu ? best : 0;
 }
 
+smp::CpuId SchedulerState::spare_cpu(smp::CpuId last, u32 allowed) const
+{
+    // The flags share one cache line. A queue is looked at only where the CPU
+    // reads idle: an earlier wake may have taken it already.
+    const auto spare = [&](smp::CpuId cpu) { return cpu_idle(cpu) && run_queues_.get(cpu).size() == 0; };
+    if ((allowed & ~(1u << last)) == 0 || spare(last))
+    {
+        return last;
+    }
+    // From the next id on, so that CPU 0 is not everyone's first choice.
+    for (smp::CpuId step = 1; step < cpu_count_; ++step)
+    {
+        const usize next = usize{last} + step;
+        const auto cpu = static_cast<smp::CpuId>(next < cpu_count_ ? next : next - cpu_count_);
+        if ((allowed & (1u << cpu)) != 0 && spare(cpu))
+        {
+            return cpu;
+        }
+    }
+    return last;
+}
+
 smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock& thread, bool requeue, bool ipc)
 {
     auto& process = slot.block();
@@ -873,10 +895,16 @@ smp::CpuId SchedulerState::enqueue_locked(ProcessSlot& slot, ThreadControlBlock&
         thread.fair_slept_ns = 0;
     }
     const bool refill = handle.tid == audio::refill_tid.load(std::memory_order_relaxed);
+    // A thread its CPU puts back after a slice stays there.
+    const bool woken = !requeue && thread.on_cpu == no_cpu;
     for (;;)
     {
-        const auto cpu = select_from(thread, allowed);
+        auto cpu = select_from(thread, allowed);
         const bool handoff = ipc && cpu == smp::current_cpu() && cpu_slots_[cpu].occupied();
+        if (woken && !handoff)
+        {
+            cpu = spare_cpu(cpu, allowed);
+        }
         if (run_queues_.get(cpu).push(thread.queue_node, handle, thread.fair_lag_ns, refill, handoff))
         {
             set_queued_locked(slot, thread, cpu);

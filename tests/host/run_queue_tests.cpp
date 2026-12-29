@@ -1095,6 +1095,88 @@ void test_ipc_handoff()
     CHECK(queue.pop()->tid == 3 && queue.empty());
 }
 
+// A woken thread leaves a busy last CPU for an idle one it may use. A thread
+// that ends its slice, an IPC handoff and a second wake do not take that CPU.
+void test_woken_placement()
+{
+    TimeModel model(4);
+    auto& s = model.scheduler;
+    const auto work = [] { return TimeModel::Turn{us, 0}; };
+    // Runs a new thread on CPU 1, where nothing else is queued.
+    const auto start = [&]
+    {
+        const auto pid = model.add(work).pid;
+        CHECK(s.set_cpu_affinity(pid, 0x2));
+        const smp::ScopedHostedCpu cpu{1};
+        CHECK(s.pick(1)->ref.pid == pid);
+        return pid;
+    };
+    const auto park = [&](ThreadWaitReason reason, u16 affinity)
+    {
+        const auto pid = start();
+        const smp::ScopedHostedCpu cpu{1};
+        const auto wait = s.register_current_wait(reason, 7);
+        CHECK(wait);
+        s.put_prev(1);
+        CHECK(s.set_cpu_affinity(pid, affinity));
+        return wait.value();
+    };
+    const auto idle = [&](smp::CpuId cpu)
+    {
+        const smp::ScopedHostedCpu bound{cpu};
+        CHECK(s.enter_idle(cpu) == Scheduler::IdleCheck::halt);
+    };
+    const auto wake = [&](WaitTicket wait)
+    {
+        const smp::ScopedHostedCpu cpu{1};
+        CHECK(s.complete_wait(wait, WaitCompletion::ready));
+        return s.find_thread(wait.owner, wait.thread)->queued_cpu;
+    };
+    const auto first = park(ThreadWaitReason::deadline, 0xf);
+    const auto confined = park(ThreadWaitReason::deadline, 0x3);
+    const auto second = park(ThreadWaitReason::deadline, 0xf);
+    const auto third = park(ThreadWaitReason::deadline, 0xf);
+    const auto reader = park(ThreadWaitReason::pipe_read, 0xf);
+    const auto home = park(ThreadWaitReason::deadline, 0xf);
+    idle(1);
+    CHECK(wake(home) == 1);
+    {
+        const smp::ScopedHostedCpu cpu{1};
+        CHECK(s.pick(1)->ref.pid == home.owner);
+        s.leave_idle(1);
+    }
+    idle(2);
+    idle(3);
+    CHECK(wake(reader) == 1);
+    CHECK(wake(confined) == 1);
+    CHECK(wake(first) == 2);
+    CHECK(wake(second) == 3);
+    CHECK(wake(third) == 1);
+    {
+        const smp::ScopedHostedCpu cpu{2};
+        CHECK(s.pick(2)->ref.pid == first.owner);
+        s.put_prev(2);
+        CHECK(s.pick(2)->ref.pid == first.owner);
+        s.leave_idle(2);
+        s.put_prev(2);
+        CHECK(s.find_thread(first.owner, first.thread)->queued_cpu == 2);
+    }
+    {
+        const smp::ScopedHostedCpu cpu{3};
+        CHECK(s.pick(3)->ref.pid == second.owner);
+        CHECK(s.register_current_wait(ThreadWaitReason::deadline, 7));
+        s.put_prev(3);
+        // The other queues hold entries, but its flag is published.
+        static_cast<void>(s.enter_idle(3));
+        CHECK(s.cpu_idle(3));
+    }
+    {
+        const smp::ScopedHostedCpu cpu{1};
+        s.put_prev(1);
+        CHECK(s.find_thread(home.owner, home.thread)->queued_cpu == 1);
+    }
+}
+
 void test_refill_turn()
 {
     const smp::ScopedHostedCpu cpu{0};
@@ -1339,6 +1421,7 @@ int main()
     active_model();
     test_queue_fifo_overflow_and_removal();
     test_ipc_handoff();
+    test_woken_placement();
     test_online_mask();
     test_placement();
     test_stealing();
