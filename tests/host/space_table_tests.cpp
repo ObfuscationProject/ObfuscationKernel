@@ -15,8 +15,10 @@ static unsigned table_visits;
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace
@@ -846,8 +848,40 @@ int leaf_walks()
     return 0;
 }
 
+// A weakly ordered CPU: plain stores wait in a buffer that only a release
+// drains, and a sibling walks to a new leaf in the moment it is stored.
+int leaf_publication()
+{
+    struct Machine
+    {
+        ok::u64 frame{0xdead}; // What the frame's last owner left.
+        std::optional<ok::u64> buffered{};
+        ok::u64 seen{};
+    } machine;
+
+    struct Word
+    {
+        Machine& cpu;
+
+        void store(ok::u64 leaf, std::memory_order order) const
+        {
+            if (order == std::memory_order_release && cpu.buffered)
+            {
+                cpu.frame = *std::exchange(cpu.buffered, {});
+            }
+            cpu.seen = leaf ? cpu.frame : 0;
+        }
+    };
+
+    machine.buffered = 0; // clear_pages
+    ok::arch::execution::publish_leaf(Word{machine}, ok::u64{0x1003});
+    CHECK(machine.seen == 0 && !machine.buffered);
+    return 0;
+}
+
 int main()
 {
+    CHECK(!leaf_publication());
     CHECK(!fresh_directory());
     CHECK(!leaf_walks());
     CHECK(!patch_update());
