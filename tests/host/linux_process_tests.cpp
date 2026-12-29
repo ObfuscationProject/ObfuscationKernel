@@ -338,8 +338,8 @@ void profile(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array
     CHECK(std::get<0>(call(lu::Operation::clone, {sigchld | 0x4000, hw::user_begin, 0, 0}, -11)) == -11);
     auto rejected = call(lu::Operation::clone, {sigchld | 0x100, 0, 0, 0});
     CHECK(std::get<0>(rejected) == -38 && std::get<1>(rejected) == 0);
-    rejected = call(lu::Operation::clone, {sigchld, hw::user_begin, 0, 0});
-    CHECK(std::get<0>(rejected) == -22 && std::get<1>(rejected) == 0);
+    auto stacked = call(lu::Operation::clone, {sigchld, hw::user_begin, 0, 0}, -11);
+    CHECK(std::get<0>(stacked) == -11 && std::get<1>(stacked) == 1);
     {
         // A vfork-style clone's stack reaches the fork before the child is
         // published (the native runtime's fork takes it and writes the SP

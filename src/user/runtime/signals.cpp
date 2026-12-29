@@ -1044,6 +1044,7 @@ struct SignalDequeue
 {
     PrivateSignalView& queue;
     sched::ProcessId pid;
+    const sched::PendingSignalInfo* fault{};
 
     struct Delivery
     {
@@ -1051,14 +1052,20 @@ struct SignalDequeue
         sched::PendingSignalInfo info{};
     };
 
-    void prepare(Delivery& out)
+    void prepare(Delivery& out) const
     {
         out.info = out.ticket.info;
         private_timer_preview(pid, out.info);
     }
 
-    bool peek(const sched::SignalMask& blocked, Delivery& out)
+    bool peek(const sched::SignalMask& blocked, Delivery& out) const
     {
+        // A trap belongs to this frame, ahead of any queued signal.
+        if (fault)
+        {
+            out.info = *fault;
+            return true;
+        }
         if (!queue.peek(blocked, out.ticket))
         {
             return false;
@@ -1076,7 +1083,7 @@ struct SignalDequeue
 
     bool consume(const Delivery& selected)
     {
-        return consume_signal(pid, queue, selected.ticket, selected.ticket.from_shared, &selected.info);
+        return fault || consume_signal(pid, queue, selected.ticket, selected.ticket.from_shared, &selected.info);
     }
 };
 
@@ -1253,7 +1260,13 @@ bool private_signal_restorer(const sched::ProcessControlBlock& process, u64& add
 }
 } // namespace
 
-Status private_signal_fork(Kernel& kernel, sched::ProcessId parent, sched::ThreadId caller, sched::ProcessId child)
+Status private_signal_fork(
+    Kernel& kernel,
+    sched::ProcessId parent,
+    sched::ThreadId caller,
+    sched::ProcessId child,
+    bool clear_handlers
+)
 {
     const SignalHold signal_hold; // Signal state (WP7b).
     auto* parent_thread = kernel.scheduler().find_thread(parent, caller);
@@ -1299,6 +1312,10 @@ Status private_signal_fork(Kernel& kernel, sched::ProcessId parent, sched::Threa
     }
 #endif
     to->table = from->fork_copy();
+    if (clear_handlers)
+    {
+        to->table.reset_for_exec();
+    }
     *child_stack = *parent_stack;
     private_timer_retire(child); // Neither itimers nor POSIX timers are inherited.
     return PrivateChildExit::inherit(
@@ -1417,7 +1434,8 @@ bool private_signal_deliver(
     Kernel& kernel,
     sched::ProcessControlBlock& process,
     sched::ThreadControlBlock& thread,
-    bool defer_exit
+    bool defer_exit,
+    const sched::PendingSignalInfo* fault
 )
 {
     if (process.resources().personality != Personality::linux)
@@ -1433,10 +1451,20 @@ bool private_signal_deliver(
         return false;
     }
     auto* actions = &owner->table;
-    SignalDequeue dequeue{queue, process.pid()};
+    SignalDequeue dequeue{queue, process.pid(), fault};
+    if (fault)
+    {
+        const auto* action = actions->find(fault->signal);
+        if (!action || thread.native_signal_mask.contains(fault->signal)
+            || action->handler == sched::SignalAction::ignored_handler)
+        {
+            signal_delivery_exit(kernel, process.pid(), static_cast<u8>(fault->signal), defer_exit);
+            return false;
+        }
+    }
     for (;;)
     {
-        if (process.pid() == sched::user_init_pid)
+        if (!fault && process.pid() == sched::user_init_pid)
         {
             // Linux get_signal drops init's SIG_DFL fatal signals at dequeue.
             PrivateSignalView::Delivery next;
@@ -1471,8 +1499,8 @@ bool private_signal_deliver(
             started = false;
             return false;
         }
-        PrivateSignalView::Delivery pending;
-        if (queue.peek(thread.native_signal_mask, pending))
+        SignalDequeue::Delivery pending;
+        if (dequeue.peek(thread.native_signal_mask, pending))
         {
             const auto* action = actions->find(pending.info.signal);
             if (action && !PrivateSignalDelivery::Actions::ignored(pending.info.signal, *action)
@@ -1499,7 +1527,7 @@ bool private_signal_deliver(
         const auto identity = private_n64_identity(process, thread);
         const auto capability = private_n64_backend::capability();
         const auto gate = mips64_n64_handler_gate(
-            queue,
+            dequeue,
             *actions,
             thread.native_signal_mask,
             *readiness,
@@ -1527,7 +1555,7 @@ bool private_signal_deliver(
         const auto identity = private_mips_identity(thread);
         const auto capability = private_mips_backend::capability();
         const auto gate =
-            mips_o32_handler_gate(queue, *actions, thread.native_signal_mask, *readiness, identity, capability);
+            mips_o32_handler_gate(dequeue, *actions, thread.native_signal_mask, *readiness, identity, capability);
         if (gate == MipsO32HandlerGate::defer_handler)
         {
             return !signal_waits.saved(thread);

@@ -885,9 +885,12 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     using K = mips_o32_private::CaptureKind;
     const bool interrupted =
         result.kind == TrapKind::timer || result.kind == TrapKind::interrupt || result.kind == TrapKind::page_fault;
+    const bool synchronous = (result.kind == TrapKind::exception && result.vector >= 9 && result.vector <= 15)
+                             || (result.kind == TrapKind::page_fault && (result.vector == 4 || result.vector == 5));
     private_signal_capture.publish(
         frame,
         result.kind == TrapKind::syscall ? K::syscall_normalized
+        : synchronous                    ? K::synchronous
         : interrupted ? ((result.error_code & 0x80000000u) ? K::interrupted_bd : K::interrupted_non_bd)
                       : K::unverified
     );

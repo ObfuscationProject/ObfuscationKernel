@@ -5,6 +5,7 @@
 #include "dispatch_policy.hpp"
 #include "file_io.hpp"
 #include "immediate_poll.hpp"
+#include "linux_fault.hpp"
 #include "ok/audio/node.hpp"
 #include "ok/fs/page_cache.hpp"
 #include "ok/fs/procfs.hpp"
@@ -1201,6 +1202,12 @@ i64 dispatch(Kernel& kernel, sched::ProcessId pid, hw::Syscall call, bool& compl
                 complete = false;
                 return error(runtime_failure);
             }
+#ifdef OK_PRIVATE_POLL_MASK
+            if (live > 1)
+            {
+                notify_parent_death(kernel, *process, calling_tid);
+            }
+#endif
             auto retired = kernel.scheduler().exit_thread(pid, calling_tid);
             if (!retired)
             {
@@ -4030,6 +4037,10 @@ bool retain_call(const sched::ProcessControlBlock& process, const hw::UserFrame&
         return false;
     }
     // A vfork caller must pass through put_prev even if it has return budget left.
+    if (classified.number() == lu::LinuxNumbers<lu::configured_native_profile()>::clone3)
+    {
+        return false;
+    }
     if (op == O::clone)
     {
         const auto call = lu::NativeBridge<lu::configured_native_profile()>::decode_call(frame, 1);
@@ -5016,7 +5027,8 @@ user_entry:
 #if defined(OK_PRIVATE_MIPS64_N64_SIGNAL) || defined(OK_PRIVATE_MIPS_O32_SIGNAL)
         // A copy-on-write fault resumes the same frame. Its capture keeps the
         // handler readiness; without one the thread stays unverified.
-        const bool resumable_fault = captured && trap.value().kind == hw::TrapKind::page_fault;
+        const bool resumable_fault =
+            captured && (trap.value().kind == hw::TrapKind::page_fault || trap.value().kind == hw::TrapKind::exception);
         // The entry was turned back before user mode, for instance because the
         // turn ended during dispatch. A handler that comes due before the next
         // entry must still find the frame as it was.
@@ -5239,34 +5251,74 @@ user_entry:
                 emit_line("OK_NATIVE scope=hardware timer=preempted\n");
             }
         }
-        else if (
-            const auto module_fault =
-                trap.value().kind == hw::TrapKind::page_fault
-                    ? resolve_file_fault(process->resources(), trap.value().fault_address, translations)
-                    : ModuleFaultResult::none;
-            module_fault != ModuleFaultResult::none
-        )
-        {
-            // A file mapping supplied the page or refused the access.
-            if (module_fault != ModuleFaultResult::resolved)
-            {
-                lock.take();
-                finish_file_fault(kernel, *process, chosen.pid, module_fault);
-            }
-        }
-        else if (
-            trap.value().kind == hw::TrapKind::page_fault
-            && resolve_user_fault(process->resources(), trap.value(), translations)
-        )
-        {
-            // A copy-on-write fault, resolved under mm without the kernel lock.
-            smp::count_syscall_family(smp::KernelFamily::cow_fault, !lock.held(), false, false);
-        }
         else
         {
-            lock.take();
-            emit("OK_NATIVE scope=hardware fault=contained\n");
-            finish(kernel, chosen.pid, 0, 11);
+            const auto& cause = trap.value();
+            const bool linux = process->resources().personality == Personality::linux;
+            constexpr auto profile = lu::configured_native_profile();
+            u32 instruction = 0;
+            if constexpr (
+                profile == lu::Profile::mips || profile == lu::Profile::mips64 || profile == lu::Profile::loongarch64
+            )
+            {
+                if (linux && cause.kind == hw::TrapKind::exception
+                    && (cause.vector == 9 || cause.vector == 12 || cause.vector == 13))
+                {
+                    const uptr offset = profile != lu::Profile::loongarch64 && (cause.error_code & 0x80000000) ? 4 : 0;
+                    static_cast<void>(uaccess::copy_from_user(
+                        process->resources().vm().native_space,
+                        &instruction,
+                        running->native_frame.pc + offset,
+                        sizeof(instruction)
+                    ));
+                }
+            }
+            auto fault =
+                linux ? linux_fault<profile>(cause, running->native_frame, instruction) : sched::PendingSignalInfo{};
+            const bool paging = !fault.signal && cause.kind == hw::TrapKind::page_fault;
+            const auto file = paging ? resolve_file_fault(process->resources(), cause.fault_address, translations)
+                                     : ModuleFaultResult::none;
+            if (file == ModuleFaultResult::resolved)
+            {
+                // Retry the load or store.
+            }
+            else if (
+                paging && file == ModuleFaultResult::none
+                && resolve_user_fault(process->resources(), cause, translations)
+            )
+            {
+                smp::count_syscall_family(smp::KernelFamily::cow_fault, !lock.held(), false, false);
+            }
+            else
+            {
+                lock.take();
+#if defined(OK_STEP_SIGNALS)
+                if (linux)
+                {
+                    if (!fault.signal)
+                    {
+                        auto& vm = process->resources().vm();
+                        const sched::AddressSpaceGate::Hold mm{vm.mm};
+                        const bool bus = file == ModuleFaultResult::bus_error;
+                        fault.signal = bus ? job::translate(job::generic, job::linux_numbering<profile>, 7) : 11;
+                        fault.code =
+                            bus || file == ModuleFaultResult::segmentation || vm.memory.contains(cause.fault_address, 1)
+                                ? 2
+                                : 1;
+                        fault.value = cause.fault_address;
+                    }
+                    const SignalHold signals;
+                    if (!private_signal_deliver(kernel, *process, *running, false, &fault))
+                    {
+                        emit("OK_NATIVE scope=hardware fault=contained\n");
+                    }
+                }
+                else
+#endif
+                {
+                    finish_file_fault(kernel, *process, chosen.pid, file);
+                }
+            }
         }
     }
     // A call whose wait the owner settled above is not dispatched again; a

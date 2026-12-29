@@ -532,7 +532,7 @@ void shared_files(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
         }
     }
     CHECK(call(truncation, truncate_arguments) == 0);
-    CHECK(fcntl(Memfd::f_add_seals, Memfd::f_seal_grow | Memfd::f_seal_future_write) == -38);
+    CHECK(fcntl(Memfd::f_add_seals, Memfd::f_seal_grow | 0x80000000u) == -22);
     CHECK(fcntl(Memfd::f_get_seals) == 0);
     CHECK(fcntl(Memfd::f_add_seals, Memfd::f_seal_grow | Memfd::f_seal_shrink) == 0);
     CHECK(fcntl(Memfd::f_get_seals) == 6);
@@ -550,6 +550,7 @@ void shared_files(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::
     CHECK(native::shared_files.retain_alias(frame));
     CHECK(fcntl(Memfd::f_add_seals, Memfd::f_seal_write) == 0);
     CHECK(fcntl(Memfd::f_get_seals) == 14);
+    CHECK(!fcntl(Memfd::f_add_seals, Memfd::f_seal_future_write) && fcntl(Memfd::f_get_seals) == 30);
     CHECK(call(lu::Operation::write, {3, name, 1, 0}) == -1);
     CHECK(call(lu::Operation::write, {3, name, 0, 0}) == 0);
     CHECK(kernel.posix().seek(4, 0, posix::SeekWhence::current).value() == 7);
@@ -660,6 +661,8 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
     CHECK(native::prepare_native_thread(thread));
     native::Arguments args;
     CHECK(args.push_argv("loaded-cleanup"));
+    // The tiny image owns one text frame and one hot stack frame.
+    constexpr usize resident = 2;
     auto load = [&]() { return native::load(kernel, "/loaded-cleanup", args); };
     auto retire = [&](hw::AddressSpace identity)
     {
@@ -1063,7 +1066,7 @@ void loaded_image_cleanup(Kernel& kernel, sched::ProcessId pid)
     );
     std::puts(
         "PASS native preparation cleanup: actual_loader=1 actual_install=1 actual_thread_prepare=1 origin_retired=1 "
-        "vfs_overflow=1 exact_tokens=17 hosted_backend=1 guest=0"
+        "vfs_overflow=1 exact_tokens=2 lazy_stack=15 hosted_backend=1 guest=0"
     );
 }
 

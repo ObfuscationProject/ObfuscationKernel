@@ -987,7 +987,7 @@ public:
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;
-    Status allocate_to(usize end, bool keep);
+    Status allocate_to(usize end, bool keep, usize clear_from = ~usize{0});
 
     // Data and metadata change under the node's own lock (WP7a: RAM file
     // I/O runs without the kernel lock).
@@ -1220,10 +1220,10 @@ public:
         return bytes;
     }
 
-    Status allocate_ram(Node* node, usize end, bool keep)
+    Status allocate_ram(Node* node, usize end, bool keep, usize clear_from = ~usize{0})
     {
         auto* ram = ram_node(node);
-        return ram ? ram->allocate_to(end, keep) : Status::unsupported("provider cannot reserve storage");
+        return ram ? ram->allocate_to(end, keep, clear_from) : Status::unsupported("provider cannot reserve storage");
     }
 
     [[nodiscard]] bool shm_mounted() const

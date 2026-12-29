@@ -1641,12 +1641,17 @@ uptr stack_floor(const sched::ProcessResources& resources)
 
 namespace
 {
-// The end of the last mapped page in [address, address + size), 0 when none is
-// mapped. The range is inside the user window.
-uptr mapped_until(const Pages& pages, uptr address, usize size)
+bool occupied_range(const sched::ProcessResources& resources, uptr address, usize size)
 {
+    const auto& pages = resources.native_pages;
     const auto end = record_at(pages, address + size);
-    return end && pages[end - 1].virtual_address >= address ? pages[end - 1].virtual_address + hw::page_size : 0;
+    return (end && pages[end - 1].virtual_address >= address)
+           || resources.memory.unbacked_bytes(address, address + size);
+}
+
+usize virtual_pages(const sched::ProcessResources& resources)
+{
+    return resources.native_pages.size() + resources.memory.unbacked_bytes() / hw::page_size;
 }
 
 // The lowest free range of `size` bytes above the conventional ELF base that
@@ -1882,7 +1887,8 @@ public:
         usize offset,
         fs::Node* source,
         usize file_size,
-        bool named = false
+        bool named = false,
+        bool sealed_readonly = false
     )
     {
 #ifndef OK_KERNEL_FREESTANDING
@@ -1917,6 +1923,10 @@ public:
                 else
                 {
                     status = pages_.push_back({mapping_offset, frame.value().address, flags}, frame.value());
+                    if (status)
+                    {
+                        pages_[pages_.size() - 1].sealed_readonly = sealed_readonly;
+                    }
                     if (!status)
                     {
                         static_cast<void>(shared_files.release_alias(frame.value()));
@@ -2123,7 +2133,8 @@ Status replace_native_pages(
     Pages& candidate,
     uptr begin,
     uptr end,
-    bool over_modules = false
+    bool over_modules = false,
+    const sched::MemoryMap* previous = nullptr
 )
 {
     smp::check_held(resources.mm, "replace_native_pages");
@@ -2137,7 +2148,8 @@ Status replace_native_pages(
         return Status::fault("native address space requires exact mapping frame tokens");
     }
     sched::MemoryMap memory{&page_pool};
-    if (auto status = updated_memory_map(resources.memory, candidate, begin, end, memory); !status)
+    if (auto status = updated_memory_map(previous ? *previous : resources.memory, candidate, begin, end, memory);
+        !status)
     {
         return status;
     }
@@ -2312,6 +2324,21 @@ Result<usize> grow_stack(sched::ProcessResources& resources, uptr address)
     {
         lowest = pages[first - 1].virtual_address + hw::page_size + gap;
     }
+    for (usize i = 0; const auto* area = resources.memory.area(i); ++i)
+    {
+        if (area->base >= begin)
+        {
+            break;
+        }
+        if ((area->permissions & memory::page_unbacked) && area->base + area->length + gap > lowest)
+        {
+            lowest = area->base + area->length + gap;
+        }
+    }
+    if (lowest >= begin)
+    {
+        return usize{0};
+    }
     if (const auto area_end = module_mappings.occupied(&resources, lowest - gap, begin); area_end)
     {
         lowest = *area_end + gap > lowest ? *area_end + gap : lowest;
@@ -2326,7 +2353,7 @@ Result<usize> grow_stack(sched::ProcessResources& resources, uptr address)
     {
         const usize added = (begin - from) / hw::page_size;
         return added <= Pages::capacity - pages.size()
-               && resources.limits.admit(pages.size() + added, hw::page_size).ok();
+               && resources.limits.admit(virtual_pages(resources) + added, hw::page_size).ok();
     };
     if (const uptr more = begin - lowest < batch ? lowest : begin - batch; more < target && fits(more))
     {
@@ -2337,7 +2364,7 @@ Result<usize> grow_stack(sched::ProcessResources& resources, uptr address)
     {
         return Status::no_memory("native process page capacity exceeded");
     }
-    if (auto status = resources.limits.admit(pages.size() + size / hw::page_size, hw::page_size); !status)
+    if (auto status = resources.limits.admit(virtual_pages(resources) + size / hw::page_size, hw::page_size); !status)
     {
         return status;
     }
@@ -2916,6 +2943,7 @@ Result<uptr> mmap_once(
     auto& resources = caller.vm();
     const MappedRetirement retired_files{resources};
     std::optional<ShmGate::Guard> mappings;
+    bool sealed_readonly = false;
     if (shared_file)
     {
         auto info = shared_files.info(shared_file);
@@ -2923,6 +2951,7 @@ Result<uptr> mmap_once(
         {
             return info.status();
         }
+        sealed_readonly = info.value().seals & SharedMemoryFiles::seal_future_write;
         if (info.value().named)
         {
             mappings.emplace(shm_gate);
@@ -2942,7 +2971,13 @@ Result<uptr> mmap_once(
             }
         }
     }
-    const bool fixed = flags & posix::map_FIXED;
+    const bool linux_process = resources.personality == Personality::linux;
+    const bool exclusive = linux_process && (flags & linux_map_fixed_noreplace);
+    if (exclusive)
+    {
+        flags &= ~linux_map_fixed_noreplace;
+    }
+    const bool fixed = exclusive || (flags & posix::map_FIXED);
     const bool anonymous = flags & posix::map_ANONYMOUS;
     const bool shared = flags & posix::map_SHARED;
     const bool private_mapping = flags & posix::map_PRIVATE;
@@ -3006,8 +3041,8 @@ Result<uptr> mmap_once(
     }
     auto page_flags = native_page_flags(
         protection,
-        shared && (disk_mapping || static_cast<bool>(shared_file)),
-        resources.personality == Personality::linux
+        linux_process || (shared && (disk_mapping || static_cast<bool>(shared_file))),
+        linux_process
     );
     if (!page_flags)
     {
@@ -3072,9 +3107,13 @@ Result<uptr> mmap_once(
                 return false;
             }
             return !module_mappings.occupied(&resources, candidate_address, candidate_address + size)
-                   && !mapped_until(resources.native_pages, candidate_address, size);
+                   && !occupied_range(resources, candidate_address, size);
         };
         uptr address = hint & ~(hw::page_size - 1);
+        if (exclusive && !available(address))
+        {
+            return Status::already_exists("fixed mapping overlaps a mapping");
+        }
         if (fixed && reserved_image_range(resources, address, size))
         {
             return Status::denied("kernel-provided user page is reserved");
@@ -3108,8 +3147,9 @@ Result<uptr> mmap_once(
         {
             return Status::no_memory("native process page capacity exceeded");
         }
+        const auto replaced = removed + resources.memory.unbacked_bytes(address, address + size) / hw::page_size;
         if (auto status =
-                caller.limits.admit(resources.native_pages.size() - removed + size / hw::page_size, hw::page_size);
+                caller.limits.admit(virtual_pages(resources) - replaced + size / hw::page_size, hw::page_size);
             !status)
         {
             return status;
@@ -3124,6 +3164,35 @@ Result<uptr> mmap_once(
             return planned.status();
         }
         const auto& pages = resources.native_pages;
+        // Runtime arenas reserve address space first, then commit small pieces.
+        if (linux_process && anonymous && private_mapping && !protection && !planned.value().removed
+            && size / hw::page_size > small_reservation)
+        {
+            const auto address = planned.value().address;
+            sched::MemoryMap map{&page_pool};
+            if (auto status = updated_memory_map(
+                    resources.memory,
+                    {},
+                    address,
+                    address + size,
+                    map,
+                    memory::page_user | memory::page_unbacked
+                );
+                !status)
+            {
+                return status;
+            }
+            if (fixed)
+            {
+                if (auto status = remove_module_range(resources, address, address + size); !status)
+                {
+                    return status;
+                }
+            }
+            resources.memory = std::move(map);
+            resources.mm.translations_changed();
+            return address;
+        }
         if (anonymous && !(flags & posix::map_POPULATE) && !planned.value().removed
             && (!fixed
                 || !module_mappings.occupied(&resources, planned.value().address, planned.value().address + size))
@@ -3166,7 +3235,8 @@ Result<uptr> mmap_once(
                                            offset,
                                            source,
                                            file_size,
-                                           mappings.has_value()
+                                           mappings.has_value(),
+                                           sealed_readonly
                                        );
         !status)
     {
@@ -3323,20 +3393,55 @@ Status protect_native_pages(
     usize size,
     usize first,
     usize last,
-    u8 flags
+    u8 flags,
+    usize missing
 )
 {
     Pages candidate, saved;
-    if (auto status = candidate.reserve(page_pool, last - first, true); !status)
+    const auto& live = resources.native_pages;
+    if (auto status = candidate.reserve(page_pool, missing ? live.size() + missing : last - first, true); !status)
     {
         return status;
     }
-    if (auto status = candidate.append(resources.native_pages, first, last); !status)
+    if (missing)
+    {
+        if (auto status = candidate.append(live, 0, first); !status)
+        {
+            return status;
+        }
+        usize index = first;
+        for (uptr at = address; at < address + size; at += hw::page_size)
+        {
+            smp::rcu_checkpoint();
+            if (index < last && live[index].virtual_address == at)
+            {
+                if (auto status = candidate.append(live, index, index + 1); !status)
+                {
+                    return status;
+                }
+                ++index;
+                continue;
+            }
+            Mapping page{at, 0, 0};
+            page.private_anonymous = true;
+            page.deferred = Mapping::demand_zero;
+            if (auto status = candidate.push_back(page, {}); !status)
+            {
+                return status;
+            }
+        }
+        if (auto status = candidate.append(live, last, live.size()); !status)
+        {
+            return status;
+        }
+    }
+    else if (auto status = candidate.append(live, first, last); !status)
     {
         return status;
     }
-    for (auto& page : candidate)
+    for (usize i = 0; i < last - first + missing; ++i)
     {
+        auto& page = candidate[(missing ? first : 0) + i];
         smp::rcu_checkpoint();
         if (page.deferred)
         {
@@ -3350,6 +3455,22 @@ Status protect_native_pages(
         }
         settle_access(page, flags, !page.image && !ordinary(page) && exclusive_frame(page_pool, page.physical_address));
     }
+    if (missing)
+    {
+        if (auto status = page_pool.reserve_user(missing); !status)
+        {
+            return status;
+        }
+        auto status = replace_native_pages(resources, candidate, address, address + size);
+        if (!status)
+        {
+            if (auto cancelled = page_pool.cancel_user(missing); !cancelled)
+            {
+                runtime_failure = cancelled;
+            }
+        }
+        return status;
+    }
     return edit_range(resources, first, last - first, address, address + size, candidate, saved);
 }
 } // namespace
@@ -3357,7 +3478,10 @@ Status protect_native_pages(
 Status native_madvise(sched::ProcessResources& caller, uptr address, usize length, u32 advice)
 {
     auto& resources = caller.vm();
-    if (address % hw::page_size || advice > 4 || length > ~usize{0} - (hw::page_size - 1))
+    // THP, dump and reclaim preferences do not require a change to the PTEs.
+    const bool hint = advice <= 3 || (advice >= 14 && advice <= 17) || advice == 20 || advice == 21;
+    if (address % hw::page_size || (!hint && advice != 4 && advice != 8) || length > ~usize{0} - (hw::page_size - 1)
+        || address + length < address)
     {
         return Status::invalid_argument("invalid memory advice");
     }
@@ -3376,40 +3500,62 @@ Status native_madvise(sched::ProcessResources& caller, uptr address, usize lengt
         return Status::no_process("address space retired");
     }
     const auto& pages = resources.native_pages;
-    const usize first = record_at(pages, address), count = size / hw::page_size;
-    if (record_at(pages, address + size) - first != count)
+    const usize first = record_at(pages, address), last = record_at(pages, address + size);
+    if ((last - first) * hw::page_size + resources.memory.unbacked_bytes(address, address + size) != size)
     {
         return Status::no_memory("unmapped advice range");
     }
-    // A cold private reservation already reads as zero.
-    if (advice != 4)
+    if (hint)
     {
         return {};
     }
-    bool resident = false;
-    for (usize i = 0; i < count; ++i)
+    for (usize i = first; i < last; ++i)
     {
-        if (!pages[first + i].private_anonymous)
+        if (!pages[i].private_anonymous)
         {
-            return Status::unsupported("mapping cannot be discarded");
+            return advice == 8 ? Status::invalid_argument("MADV_FREE requires private anonymous memory")
+                               : Status::unsupported("mapping cannot be discarded");
         }
-        resident |= !pages[first + i].deferred;
     }
-    if (!resident)
+    // FREE permits immediate reclaim. Leave uncommitted parts of an arena sparse.
+    for (usize start = first; start < last;)
     {
-        return {};
+        const uptr base = pages[start].virtual_address;
+        usize end = start;
+        bool resident = false;
+        while (end < last && pages[end].virtual_address == base + (end - start) * hw::page_size)
+        {
+            resident |= !pages[end++].deferred;
+        }
+        if (resident)
+        {
+            auto retirement = PageRetirementReservation::reserve();
+            if (!retirement)
+            {
+                return retirement.status();
+            }
+            StagedRange fresh;
+            if (auto status = fresh.discard_private(pages, start, end - start); !status)
+            {
+                return status;
+            }
+            if (auto status = install_range(
+                    resources,
+                    fresh,
+                    retirement.value(),
+                    base,
+                    (end - start) * hw::page_size,
+                    start,
+                    end - start
+                );
+                !status)
+            {
+                return status;
+            }
+        }
+        start = end;
     }
-    auto retirement = PageRetirementReservation::reserve();
-    if (!retirement)
-    {
-        return retirement.status();
-    }
-    StagedRange fresh;
-    if (auto status = fresh.discard_private(pages, first, count); !status)
-    {
-        return status;
-    }
-    return install_range(resources, fresh, retirement.value(), address, size, first, count);
+    return {};
 }
 
 Status native_mprotect(sched::ProcessResources& caller, uptr address, usize length, uptr protection)
@@ -3493,7 +3639,7 @@ Status native_mprotect(sched::ProcessResources& caller, uptr address, usize leng
         {
             return Status::fault("native protection lost exact frame authority");
         }
-        if ((page.shm & shm_readonly) && (protection & posix::prot_WRITE))
+        if (((page.shm & shm_readonly) || page.sealed_readonly) && (protection & posix::prot_WRITE))
         {
             return Status::denied("read-only shared mapping cannot gain write access");
         }
@@ -3511,15 +3657,21 @@ Status native_mprotect(sched::ProcessResources& caller, uptr address, usize leng
         }
         ++admitted;
     }
-    if (admitted != rounded.value() / hw::page_size)
+    const usize missing = resources.memory.unbacked_bytes(address, address + rounded.value()) / hw::page_size;
+    if (admitted + missing != rounded.value() / hw::page_size || (missing && module_pages))
     {
         return Status::no_memory("native protection range contains unmapped pages");
     }
+    if (missing && !count && !flags.value())
+    {
+        return {};
+    }
     // The native pages first: that can still run out of memory. Nothing of the
     // module part can fail once admitted, for its areas change only under mm.
-    if (first != last)
+    if (first != last || missing)
     {
-        if (auto status = protect_native_pages(resources, address, rounded.value(), first, last, flags.value());
+        if (auto status =
+                protect_native_pages(resources, address, rounded.value(), first, last, flags.value(), missing);
             !status)
         {
             return status;
@@ -3551,6 +3703,16 @@ Status unmap_native_pages(sched::ProcessResources& resources, uptr address, usiz
     const usize removed = last - first;
     if (!removed)
     {
+        if (resources.memory.unbacked_bytes(address, address + size))
+        {
+            sched::MemoryMap map{&page_pool};
+            if (auto status = updated_memory_map(resources.memory, {}, address, address + size, map); !status)
+            {
+                return status;
+            }
+            resources.memory = std::move(map);
+            resources.mm.translations_changed();
+        }
         return Status::success();
     }
     if (removed <= small_reservation && removed == size / hw::page_size)
@@ -3695,7 +3857,7 @@ Result<uptr> native_mmap_module(
             return false;
         }
         return !module_mappings.occupied(&resources, candidate, candidate + size)
-               && !mapped_until(resources.native_pages, candidate, size);
+               && !occupied_range(resources, candidate, size);
     };
     uptr address = hint & ~(hw::page_size - 1);
     if (hint == 0 || !available(address) || meets_stack(resources, address, size))
@@ -3779,7 +3941,7 @@ Result<uptr> native_mremap(
     // What the old range is, from the records now (mm held for the read).
     struct Kind
     {
-        bool shared_anonymous{};
+        bool shared_anonymous{}, sealed_readonly{};
         SharedFileHandle file{};
         usize next_page{}, file_size{};
         u8 flags{};
@@ -3814,6 +3976,7 @@ Result<uptr> native_mremap(
             {
                 return Status::unsupported("mremap cannot extend a named or ordinary file mapping");
             }
+            kind.sealed_readonly |= page->sealed_readonly;
             auto located = shared_files.file_page(*frame);
             if (first)
             {
@@ -3862,7 +4025,7 @@ Result<uptr> native_mremap(
             return valid_native_range(candidate_address, size)
                    && !reserved_image_range(resources, candidate_address, size)
                    && !module_mappings.occupied(&resources, candidate_address, candidate_address + size)
-                   && !mapped_until(resources.native_pages, candidate_address, size);
+                   && !occupied_range(resources, candidate_address, size);
         };
         if (address <= hw::user_end - new_size && free_range(address + old_size, added))
         {
@@ -3888,8 +4051,7 @@ Result<uptr> native_mremap(
         {
             return Status::no_memory("native process page capacity exceeded");
         }
-        if (auto status = caller.limits.admit(resources.native_pages.size() + added / hw::page_size, hw::page_size);
-            !status)
+        if (auto status = caller.limits.admit(virtual_pages(resources) + added / hw::page_size, hw::page_size); !status)
         {
             return status;
         }
@@ -3909,7 +4071,9 @@ Result<uptr> native_mremap(
                                       kind.file,
                                       kind.next_page * hw::page_size,
                                       nullptr,
-                                      kind.file_size
+                                      kind.file_size,
+                                      false,
+                                      kind.sealed_readonly
                                   )
                                 : staged.defer(added, kind.flags, kind.shared_anonymous);
         !status)
@@ -3923,8 +4087,7 @@ Result<uptr> native_mremap(
         return planned.status();
     }
     const uptr target = planned.value();
-    if (auto status = caller.limits.admit(resources.native_pages.size() + added / hw::page_size, hw::page_size);
-        !status)
+    if (auto status = caller.limits.admit(virtual_pages(resources) + added / hw::page_size, hw::page_size); !status)
     {
         return status;
     }
@@ -3995,9 +4158,13 @@ Result<uptr> native_mremap(
     }
     if (status)
     {
-        const uptr begin = target < address ? target : address;
-        const uptr old_end = address + old_size, new_end = target + old_size + added;
-        status = replace_native_pages(resources, candidate, begin, old_end > new_end ? old_end : new_end);
+        // Rebuilding the gap from page records would lose unbacked arenas.
+        sched::MemoryMap trimmed{&page_pool};
+        status = updated_memory_map(resources.memory, {}, address, address + old_size, trimmed);
+        if (status)
+        {
+            status = replace_native_pages(resources, candidate, target, target + new_size, false, &trimmed);
+        }
     }
     if (!status)
     {
@@ -4040,7 +4207,7 @@ Result<uptr> native_brk(sched::ProcessResources& caller, uptr address)
     if (new_end > old_end)
     {
         // Unlike MAP_FIXED, brk must never replace an intervening mapping.
-        if (mapped_until(resources.native_pages, old_end, new_end - old_end))
+        if (occupied_range(resources, old_end, new_end - old_end))
         {
             return Status::no_memory("native heap growth overlaps an existing mapping");
         }
@@ -4112,6 +4279,7 @@ struct ForkRequest
 {
     uptr stack;
     bool vfork;
+    linux_bootstrap::ForkAttributes attributes;
     ForkRetry retry{};
 };
 
@@ -4256,6 +4424,7 @@ i64 fork_attempt(
                 return status;
             }
         }
+        child->resources().vectors = parent.vectors;
         child->resources().stack_begin = parent.stack_begin;
         child->resources().stack_end = parent.stack_end;
         auto& pages = child->resources().native_pages;
@@ -4402,6 +4571,7 @@ i64 fork_attempt(
                 writes.add(first);
             }
             pages[pages.size() - 1].private_anonymous = page.private_anonymous;
+            pages[pages.size() - 1].sealed_readonly = page.sealed_readonly;
             if (page.shm)
             {
                 auto& copy = pages[pages.size() - 1];
@@ -4497,6 +4667,26 @@ i64 fork_attempt(
         rollback();
         return error(areas_copied);
     }
+    // Reserve after copying the file table so the child cannot inherit its pidfd.
+    std::optional<sched::DescriptorReservation> pidfd;
+    if (spawn.attributes.pidfd)
+    {
+        auto reserved = kernel.scheduler().prepare_descriptor(pid);
+        if (!reserved)
+        {
+            rollback();
+            return error(reserved.status());
+        }
+        pidfd.emplace(std::move(reserved.value()));
+        const i32 fd = pidfd->descriptor();
+        if (!uaccess::copy_to_user(process->resources().vm().native_space, spawn.attributes.pidfd_address, &fd, sizeof(fd)))
+        {
+            rollback();
+            return -14;
+        }
+    }
+    child->leader().tls.set_tid_address = spawn.attributes.set_tid ? spawn.attributes.child_tid : 0;
+    child->leader().tls.clear_tid_address = spawn.attributes.clear_tid ? spawn.attributes.child_tid : 0;
     if (spawn.stack)
     {
         lu::NativeBridge<lu::configured_native_profile()>::set_stack_pointer(child->leader().native_frame, spawn.stack);
@@ -4511,7 +4701,7 @@ i64 fork_attempt(
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
     // Keep the hidden signal owner reserved through publication or rollback.
     const SignalHold signal_hold;
-    if (auto status = private_signal_fork(kernel, pid, calling_tid, child_pid); !status)
+    if (auto status = private_signal_fork(kernel, pid, calling_tid, child_pid, attributes.clear_handlers); !status)
     {
         rollback();
         return error(status);
@@ -4542,6 +4732,10 @@ i64 fork_attempt(
         complete = false;
         return 0;
     }
+    if (pidfd)
+    {
+        pidfd->publish_pidfd(static_cast<u32>(child_pid));
+    }
     return static_cast<i64>(child_pid);
 }
 } // namespace
@@ -4557,7 +4751,9 @@ i64 fork_process(
 {
     // A vfork-style clone's child stack (linux_vfork), taken before any
     // failure path so that it never outlives this call.
-    ForkRequest spawn{linux_bootstrap::take_vfork_stack(), linux_bootstrap::take_vfork_request()};
+    ForkRequest spawn{
+        linux_bootstrap::take_vfork_stack(), linux_bootstrap::take_vfork_request(), linux_bootstrap::take_fork_attributes()
+    };
     // A stop won the signal gate before dispatch. SIGCONT requeues the caller.
     if (fork_stopped(kernel, *process, calling_tid, complete))
     {

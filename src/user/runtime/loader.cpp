@@ -725,6 +725,7 @@ struct Image
         frame = other.frame;
         memory = std::move(other.memory);
         program_break = other.program_break;
+        vectors = other.vectors;
         stack_begin = other.stack_begin;
         stack_end = other.stack_end;
     }
@@ -769,6 +770,7 @@ struct Image
     sched::MemoryMap memory{&page_pool};
     uptr program_break{hw::user_begin};
     uptr stack_begin{}, stack_end{};
+    sched::ExecVectors vectors{};
 };
 
 namespace
@@ -778,9 +780,12 @@ struct Executable
     std::optional<fs::PathReference> reference;
     fs::Metadata metadata{};
     ElfPrefix prefix;
+    PathString location;
 
     Status open(Kernel& kernel, std::string_view path, i32 dirfd = posix::at_FDCWD, u32 flags = 0, bool by_fd = false)
     {
+        // Keep the final interpreter path separate from AT_EXECFN and argv.
+        location.clear();
         auto resolved = [&]() -> Result<fs::PathReference>
         {
             if (!by_fd)
@@ -796,11 +801,31 @@ struct Executable
             {
                 return Status::bad_descriptor("exec descriptor closed");
             }
+            static_cast<void>(location.assign(pin->path.view()));
             return fs::PathReference::retain({pin->node, pin->mount_id});
         }();
         if (!resolved)
         {
             return resolved.status();
+        }
+        if (!by_fd && !path.starts_with('/'))
+        {
+            if (dirfd == posix::at_FDCWD)
+            {
+                if (auto cwd = kernel.posix().current_directory(); cwd)
+                {
+                    location = std::move(cwd.value());
+                }
+            }
+            else if (auto directory = kernel.posix().pin(dirfd); directory)
+            {
+                static_cast<void>(location.assign(directory->path.view()));
+            }
+            if (!location.view().starts_with('/') || (!(location == "/") && !location.append('/'))
+                || !location.append(path))
+            {
+                location.clear();
+            }
         }
         auto queried = resolved.value().node()->query_metadata();
         if (!queried)
@@ -1427,6 +1452,7 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         {
             return fail(status);
         }
+        image.vectors.environment = string;
         for (usize i = 0; i < args.envc(); string += args.envp(i).size() + 1, ++i)
         {
             if (auto status = word(string); !status.ok())
@@ -1438,6 +1464,10 @@ Result<Image> load(Kernel& kernel, std::string_view path, const Arguments& args,
         {
             return fail(status);
         }
+        image.vectors.environment_bytes = string - image.vectors.environment;
+        static_assert(auxv_capacity <= std::tuple_size_v<decltype(image.vectors.auxiliary)>);
+        image.vectors.auxiliary_bytes = auxv_bytes;
+        copy_bytes(image.vectors.auxiliary.data(), auxv.data(), auxv_bytes);
         if (auto status = store(image.pages, cursor, auxv.data(), auxv_bytes); !status.ok())
         {
             return fail(status);
@@ -1650,6 +1680,7 @@ Status install(
     sched::publish_native_space(resources, image.space);
     resources.program_break_base = image.program_break;
     resources.program_break = image.program_break;
+    resources.vectors = image.vectors;
     resources.stack_begin = image.stack_begin;
     resources.stack_end = image.stack_end;
     resources.program_break_limit = stack_floor(resources) - stack_gap;
@@ -2464,7 +2495,10 @@ i64 exec_image(
                 auto status = install(*process, image.value(), inherited_mask, inherited_affinity);
                 if (status)
                 {
-                    process->set_command(command.view(), arguments.command_line(command_line));
+                    process->set_command(
+                        input.location.empty() ? path.view() : input.location.view(),
+                        arguments.command_line(command_line)
+                    );
                 }
                 return status;
             }

@@ -137,7 +137,8 @@ void invoke(
     bool select,
     bool timed = true,
     unsigned error = 0,
-    uptr stack = hw::user_begin + 8192
+    uptr stack = hw::user_begin + 8192,
+    bool epoll = false
 )
 {
     auto* t = kernel.scheduler().find_thread(g.pid, g.waiter);
@@ -160,7 +161,28 @@ void invoke(
     put(mask_address, requested.words[0]);
     put(mask_pair, mask_address);
     put(mask_pair + 8, error == 1 ? 16 : 8);
-    if (select)
+    if (epoll)
+    {
+        auto instance = native::desktop_epoll_create(kernel, g.pid, false);
+        expect(instance >= 0);
+        expect(!native::desktop_epoll_control(kernel, g.pid, instance, 1, fd, 1, 42));
+        // A packed event count can be valid even if the buffer exceeds the user window.
+        native::EpollOutput layout{};
+        layout.capacity = 1u << 27;
+        layout.record_bytes = 12;
+        native::PollRequest request{};
+        request.output = output;
+        bool complete = true;
+        expect(native::desktop_epoll_wait(kernel, g.pid, instance, request, layout, complete) == -14 && complete);
+        f.registers[14] = 441;
+        f.registers[9] = instance;
+        f.registers[10] = output;
+        f.registers[11] = 1;
+        f.registers[5] = timeout;
+        f.registers[7] = mask_address;
+        f.registers[6] = 8;
+    }
+    else if (select)
     {
         put(output, u64{1} << fd);
         f.registers[9] = error == 3 ? ~u64{0} : fd + 1;
@@ -219,7 +241,7 @@ void sigreturn(Kernel& kernel, Group g, hw::UserFrame frame)
     expect(!complete && result == 0);
 }
 
-void interruption(Kernel& kernel, bool select, bool nested)
+void interruption(Kernel& kernel, bool select, bool nested, bool epoll = false)
 {
     auto g = create(kernel);
     auto pipes = kernel.posix().pipe(0);
@@ -230,7 +252,7 @@ void interruption(Kernel& kernel, bool select, bool nested)
     caught(kernel, g);
     caught(kernel, g, 14);
     enqueue(kernel, g); // Pending before entry, blocked only by original mask.
-    invoke(kernel, g, pipes.value()[0], select);
+    invoke(kernel, g, pipes.value()[0], select, true, 0, hw::user_begin + 8192, epoll);
     expect(t->syscall_pending && t->native_signal_mask.words == temporary_mask().words);
     const auto object = native::poll_object(g.pid, g.waiter);
     expect(native::poll_signal_masks.find(*t)->phase == native::PollSignalMasks::Phase::waiting);
@@ -665,6 +687,7 @@ int main()
     {
         stop_keeps_temporary_mask(kernel, select);
     }
+    interruption(kernel, false, false, true);
     nested_wait(kernel);
     interrupted_fault(kernel);
     ignored_after_completion(kernel);

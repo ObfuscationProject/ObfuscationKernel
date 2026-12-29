@@ -530,6 +530,7 @@ public:
     void merge_neighbours();
     Status clone_from(const MemoryMap& source);
     Status replace_with(memory::VmArea area);
+    [[nodiscard]] usize unbacked_bytes(uptr begin = 0, uptr end = ~uptr{0}) const;
     [[nodiscard]] bool contains(uptr address, usize length) const;
     [[nodiscard]] bool allows_user_access(uptr address, usize length, usize permissions) const;
     [[nodiscard]] Status require_user_access(uptr address, usize length, usize permissions) const;
@@ -592,6 +593,15 @@ struct ResourceLimits
     ResourceLimit data{};
     ResourceLimit stack{default_stack_limit, ~u64{0}};
     ResourceLimit open_files{max_process_fds, max_process_fds};
+    // Retain Linux policy values even for resources without an accounting hook.
+    std::array<ResourceLimit, 16> other = []()
+    {
+        std::array<ResourceLimit, 16> values{};
+        values.fill(ResourceLimit{});
+        values[4] = {0, ~u64{0}};
+        values[13] = values[14] = {0, 0};
+        return values;
+    }();
 
     // Common UAPI resource numbers (x86_64 Linux): RLIMIT_DATA 2,
     // RLIMIT_STACK 3, RLIMIT_NPROC 6, RLIMIT_NOFILE 7, RLIMIT_AS 9.
@@ -612,6 +622,12 @@ struct ResourceLimits
             default:
                 return nullptr;
         }
+    }
+
+    [[nodiscard]] ResourceLimit& linux_limit(usize index)
+    {
+        auto* enforced = find(index);
+        return enforced ? *enforced : other[index];
     }
 
     [[nodiscard]] Status admit(usize pages, usize page_size) const
@@ -786,6 +802,13 @@ private:
     Lock lock_{};
 };
 
+struct ExecVectors
+{
+    uptr environment{};
+    usize environment_bytes{}, auxiliary_bytes{};
+    std::array<u8, 30 * sizeof(uptr)> auxiliary{};
+};
+
 struct ProcessResources
 {
     usize unix_receive_operations{};        // Prepared UNIX receives/accepts prevent resource retirement.
@@ -809,6 +832,7 @@ struct ProcessResources
     // The main thread's stack, [stack_begin, stack_end): it grows down on
     // demand (docs/modules/process-resources.md). Guarded by mm.
     uptr stack_begin{}, stack_end{};
+    ExecVectors vectors{};
     uptr next_mapping_address{0x2000'0000};
     u32 file_mode_mask{0022};
     ResourceLimits limits{};
@@ -926,6 +950,7 @@ struct PipeBuffer
     u16 writers{0};
     u16 closing{}; // Keep the channel reserved until all endpoint wakes finish.
     bool shut{};
+    bool splice_read{};
     fs::Node* fifo{};
     u64 reader_generation{1}, writer_generation{1};
     bool datagram{};

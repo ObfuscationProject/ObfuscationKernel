@@ -1310,10 +1310,11 @@ void owed(Kernel& kernel)
     process.resources().personality = sched::UserPersonality::linux;
     handle(kernel, pid, 2, 0);
     expect(!native::private_jobctl_service(kernel) && !shared(pid).pending_mask().contains(1));
-    // A user kill of the same signal is refused instead (EOPNOTSUPP).
+    // A user signal stays pending without disturbing the wait.
     ticket = park(kernel, pid);
     const auto sender = create(kernel);
-    expect(linux_kill(kernel, sender, pid, 1) == -95);
+    expect(linux_kill(kernel, sender, pid, 1) == 0 && shared(pid).pending_mask().contains(1));
+    drain(pid);
     release(kernel, sender);
     // Group form: counts per member.
     const auto group = native::send_kernel_group_signal(kernel, pid, OK_SIGHUP);
@@ -1328,7 +1329,7 @@ void owed(Kernel& kernel)
 
 // A caught CONT or stop has acted at generation (discards, continue), so a
 // user sender gets 0 and the signal is queued, even when no thread can take
-// it now; other caught signals still refuse.
+// it now. Other caught signals wait for normal completion.
 void acted_not_refused(Kernel& kernel)
 {
     const auto pid = create(kernel), sender = create(kernel);
@@ -1347,7 +1348,9 @@ void acted_not_refused(Kernel& kernel)
         && native::private_signal_queue(*kernel.scheduler().find_thread(pid, pid))->pending_mask().contains(18)
     );
     expect(linux_kill(kernel, sender, negative(pid), 18) == 0 && shared(pid).pending_mask().contains(18));
-    expect(linux_kill(kernel, sender, pid, 1) == -95);
+    expect(linux_kill(kernel, sender, pid, 1) == 0 && shared(pid).pending_mask().contains(1));
+    expect(linux_call(kernel, sender, lu::Operation::tgkill, {pid, pid, 1}) == 0);
+    expect(native::private_signal_queue(*kernel.scheduler().find_thread(pid, pid))->pending_mask().contains(1));
     unpark(kernel, pid, ticket);
     release(kernel, sender);
     release(kernel, pid);

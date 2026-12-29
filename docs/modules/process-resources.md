@@ -328,11 +328,20 @@ Linux-personality processes have `prlimit64`, `getrlimit`, `ugetrlimit` and
 `setrlimit` on every profile that has the call, over the same limits and rules
 (`include/ok/abi/linux_rlimit.hpp`: MIPS numbers 5 to 9 differently; the 32-bit
 profiles keep a limit in 32 bits, name unlimited `0xffffffff`, or `0x7fffffff`
-on MIPS, and their old `getrlimit` saturates at `0x7fffffff`). Resources nothing enforces read as unlimited, or as 0 for
-`RLIMIT_CORE`, `RLIMIT_NICE` and `RLIMIT_RTPRIO`; a request may keep the soft
-value and gets `EINVAL` for another one, so no program is told of a bound that
-does not exist. The pid of `prlimit64` is 0, the caller's, or
-one of its threads'; another process's is `ESRCH`.
+on MIPS, and their old `getrlimit` saturates at `0x7fffffff`). The other Linux resource pairs retain their
+values across fork and exec. They default to unlimited except for a
+zero core soft limit and zero NICE and RTPRIO pairs. Only the five
+resources above have enforcement hooks. Linux prlimit64 accepts zero or a
+live TID. A foreign group requires matching real, effective and saved IDs
+against the caller's real IDs, or effective UID 0. Denial gives EPERM and
+an unknown target gives ESRCH.
+
+Linux PR_SET_PDEATHSIG and PR_GET_PDEATHSIG use the calling thread's
+setting. The child remembers which parent thread created it. Exit of that
+thread queues the selected signal to the child before adoption. Fork starts
+with the setting cleared. An ordinary exec keeps the caller's setting and
+an effective UID or GID change clears it. Exec retires robust lists and
+clears the old clear-child-TID registration before installing new TLS.
 
 ## CPU accounting
 

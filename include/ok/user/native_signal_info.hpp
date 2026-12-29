@@ -28,6 +28,18 @@ struct SignalInfoCodec
     static constexpr usize utime_offset = Abi::profile.word_bytes == 8 ? 32 : 24;
     static constexpr usize stime_offset = utime_offset + Abi::profile.word_bytes;
 
+    // The synchronous delivery path uses the value word for si_addr.
+    template <typename Info>
+    [[nodiscard]] static constexpr bool fault(const Info& info)
+    {
+        const auto signal = static_cast<u32>(info.signal);
+        const auto code = info.code;
+        return !info.sender_pid && !info.sender_uid && !info.child_status && !info.timer && !info.overrun && code > 0
+               && ((signal == 4 && code <= 8) || (signal == 5 && code <= 4)
+                   || (signal == 8 && (code <= 8 || code == 14)) || (signal == 11 && code <= 2)
+                   || (signal == (Mask::mips ? 10u : 7u) && code <= 3));
+    }
+
     template <typename Info>
     [[nodiscard]] static constexpr bool valid(const Info& info)
     {
@@ -41,7 +53,7 @@ struct SignalInfoCodec
             info.overrun,
             info.value
         };
-        return value.valid(maximum_signal);
+        return value.valid(maximum_signal) || fault(info);
     }
 
     // Terminal, hangup and orphan signals the kernel sends as SI_KERNEL, in
@@ -60,7 +72,7 @@ struct SignalInfoCodec
     [[nodiscard]] static constexpr bool frame_valid(const Info& info)
     {
         return valid(info)
-               && (info.code != 128 || (AllowKernelFpe && info.signal == 8)
+               && (info.code != 128 || (AllowKernelFpe && info.signal == 8) || info.signal == 5
                    || static_cast<u32>(info.signal) == alarm_signal || info.signal == virtual_alarm
                    || info.signal == profiling_alarm || kernel_terminal_signal(static_cast<u32>(info.signal)));
     }
@@ -82,6 +94,17 @@ struct SignalInfoCodec
         };
         put(0, static_cast<u32>(info.signal));
         put(code_offset, static_cast<u32>(info.code));
+        if (fault(info))
+        {
+            constexpr usize word = Abi::profile.word_bytes;
+            for (usize i = 0; i < word; ++i)
+            {
+                next[pid_offset + i] =
+                    static_cast<std::byte>(info.value >> (8 * (Abi::profile.big_endian ? word - 1 - i : i)));
+            }
+            out = next;
+            return true;
+        }
         if (info.code == timer_code || info.code == -1)
         {
             if (info.code == -1)

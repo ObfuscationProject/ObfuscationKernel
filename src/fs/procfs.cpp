@@ -6,9 +6,45 @@ namespace
 {
 using Kind = ProcFileSystem::Kind;
 constexpr std::array<std::string_view, ProcFileSystem::system_file_count>
-    system_names{"stat", "meminfo", "uptime", "loadavg", "version"};
-constexpr std::array<std::string_view, ProcFileSystem::pid_file_count>
-    pid_names{"stat", "statm", "status", "cmdline", "comm", "fd"};
+    system_names{"stat", "meminfo", "uptime", "loadavg", "version", "cpuinfo", "sys"};
+constexpr std::array<std::string_view, ProcFileSystem::pid_file_count> pid_names{
+    "stat",
+    "statm",
+    "status",
+    "cmdline",
+    "comm",
+    "exe",
+    "task",
+    "fd",
+    "maps",
+    "limits",
+    "environ",
+    "auxv",
+    "mountinfo"
+};
+constexpr std::array<std::string_view, 7>
+    control_names{"kernel", "vm", "random", "overcommit_memory", "uuid", "boot_id", "pid_max"};
+
+constexpr Kind parent_of(Kind kind)
+{
+    switch (kind)
+    {
+        case Kind::kernel:
+        case Kind::vm:
+            return Kind::sys;
+        case Kind::random:
+        case Kind::pid_max:
+            return Kind::kernel;
+        case Kind::uuid:
+        case Kind::boot_id:
+            return Kind::random;
+        case Kind::overcommit:
+            return Kind::vm;
+        default:
+            return Kind::root;
+    }
+}
+
 constexpr u64 tick_ns = 1000000000 / ProcFileSystem::user_hz;
 constexpr u64 pid_inode_stride = 65536;
 
@@ -18,6 +54,10 @@ constexpr u64 pid_inode_stride = 65536;
     {
         return "self";
     }
+    if (kind >= Kind::kernel && kind < Kind::self)
+    {
+        return control_names[static_cast<usize>(kind) - static_cast<usize>(Kind::kernel)];
+    }
     if (kind > Kind::pid)
     {
         return pid_names[static_cast<usize>(kind) - static_cast<usize>(Kind::pid_stat)];
@@ -25,81 +65,7 @@ constexpr u64 pid_inode_stride = 65536;
     return kind == Kind::root ? "/" : system_names[static_cast<usize>(kind) - static_cast<usize>(Kind::stat)];
 }
 
-// Formats a whole file and keeps the bytes a read asked for.
-class Text final
-{
-public:
-    Text(FileBuffer& out, usize offset, usize count)
-        : out_(out)
-        , offset_(offset)
-        , end_(count > out.data.size() ? out.data.size() : count)
-    {
-    }
-
-    Text& put(char value)
-    {
-        if (at_ >= offset_ && out_.size < end_)
-        {
-            out_.data[out_.size++] = static_cast<std::byte>(value);
-        }
-        ++at_;
-        return *this;
-    }
-
-    Text& put(std::string_view text)
-    {
-        for (const char value : text)
-        {
-            put(value);
-        }
-        return *this;
-    }
-
-    Text& number(u64 value, usize width = 0, char fill = ' ')
-    {
-        char digits[20];
-        usize count = 0;
-        do
-        {
-            digits[count++] = static_cast<char>('0' + value % 10);
-        } while ((value /= 10) != 0);
-        for (usize i = count; i < width; ++i)
-        {
-            put(fill);
-        }
-        while (count)
-        {
-            put(digits[--count]);
-        }
-        return *this;
-    }
-
-    // A name set by its process: controls and the escape character are not
-    // printed raw (they would forge lines of status), as on Linux.
-    Text& name(std::string_view text)
-    {
-        for (const char value : text)
-        {
-            if (value == '\\')
-            {
-                put("\\\\");
-            }
-            else if (value == '\n')
-            {
-                put("\\n");
-            }
-            else
-            {
-                put(static_cast<unsigned char>(value) < 0x20 || value == 0x7f ? '?' : value);
-            }
-        }
-        return *this;
-    }
-
-private:
-    FileBuffer& out_;
-    usize offset_, end_, at_{};
-};
+using Text = ProcText;
 
 [[nodiscard]] bool parse_pid(std::string_view text, u64& pid)
 {
@@ -195,7 +161,11 @@ void meminfo(Text& text, const ProcSystem& system)
 
 void pid_stat(Text& text, const ProcProcess& process, u64 page_size)
 {
-    text.number(process.pid).put(" (").name(process.name.view()).put(") ").put(process.state);
+    text.number(process.tid ? process.tid : process.pid)
+        .put(" (")
+        .name(process.name.view())
+        .put(") ")
+        .put(process.state);
     for (const u64 value : {process.parent, process.group, process.session})
     {
         text.put(' ').number(value);
@@ -228,7 +198,7 @@ void pid_status(Text& text, const ProcProcess& process, u64 page_size)
             text.put(words);
         }
     }
-    text.put("\nTgid:\t").number(process.pid).put("\nPid:\t").number(process.pid);
+    text.put("\nTgid:\t").number(process.pid).put("\nPid:\t").number(process.tid ? process.tid : process.pid);
     text.put("\nPPid:\t").number(process.parent).put("\nTracerPid:\t0");
     // Real, effective, saved and filesystem IDs.
     const auto& ids = process.credentials;
@@ -268,8 +238,9 @@ std::string_view ProcFileSystem::ProcNode::name() const
 
 Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* process) const
 {
-    const bool folder = kind == Kind::root || kind == Kind::pid || kind == Kind::fd,
-               link = kind == Kind::self || kind == Kind::link;
+    const bool folder = kind == Kind::root || (kind >= Kind::sys && kind <= Kind::random) || kind == Kind::pid
+                        || kind == Kind::task || kind == Kind::fd,
+               link = kind == Kind::self || kind == Kind::exe || kind == Kind::link;
     const auto type = folder ? NodeType::directory : link ? NodeType::symlink : NodeType::regular;
     // Linux gives procfs files size 0; a symlink's size is its target's here,
     // which the path walk reads by.
@@ -278,10 +249,11 @@ Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* proc
         .size = 0,
         .mode = mode_for(
             type,
-            kind == Kind::fd ? 0500u
-            : folder         ? 0555u
-            : link           ? 0777u
-                             : 0444u
+            (kind == Kind::auxv || kind == Kind::environ) ? 0400u
+            : kind == Kind::fd                            ? 0500u
+            : folder                                      ? 0555u
+            : link                                        ? 0777u
+                                                          : 0444u
         ),
         .uid = 0,
         .gid = 0,
@@ -303,6 +275,10 @@ Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* proc
     }
     auto& attributes = result.attributes;
     attributes.inode = pid ? pid * pid_inode_stride + static_cast<u64>(kind) : 1 + static_cast<u64>(kind);
+    if (process && process->tid)
+    {
+        attributes.inode = process->tid * pid_inode_stride + pid_inode_stride / 2 + static_cast<u64>(kind);
+    }
     attributes.mark(Attribute::inode);
     attributes.mark(Attribute::blocks512);
     for (auto* time : {&attributes.access, &attributes.modification, &attributes.change})
@@ -341,11 +317,20 @@ Result<Metadata> ProcFileSystem::ProcNode::query_metadata() const
     }
     const u64 pid = owner_->entries_[entry_].pid;
     ProcProcess process;
-    if (!owner_->source_.process || !owner_->source_.process(owner_->source_.context, pid, process))
+    if (!owner_->describe(owner_->entries_[entry_], process))
     {
         return Status::not_found("process ended");
     }
     auto meta = owner_->metadata_of(kind_, pid, &process);
+    if (kind_ == Kind::exe && owner_->source_.executable)
+    {
+        auto path = owner_->source_.executable(owner_->source_.context, pid);
+        if (!path)
+        {
+            return path.status();
+        }
+        meta.size = path.value().size();
+    }
     if (kind_ == Kind::link)
     {
         const auto fd = owner_->links_[link_].fd;
@@ -409,12 +394,21 @@ Status ProcFileSystem::ProcNode::release()
     return Status::success();
 }
 
-ProcFileSystem::Entry* ProcFileSystem::entry_of(u64 pid)
+bool ProcFileSystem::describe(const Entry& entry, ProcProcess& out) const
+{
+    if (entry.tid)
+    {
+        return source_.task && source_.task(source_.context, entry.pid, entry.tid - 1, out) && out.tid == entry.tid;
+    }
+    return source_.process && source_.process(source_.context, entry.pid, out);
+}
+
+ProcFileSystem::Entry* ProcFileSystem::entry_of(u64 pid, u64 tid)
 {
     Entry *free = nullptr, *idle = nullptr;
     for (auto& entry : entries_)
     {
-        if (entry.pid == pid)
+        if (entry.pid == pid && entry.tid == tid)
         {
             return &entry;
         }
@@ -426,7 +420,7 @@ ProcFileSystem::Entry* ProcFileSystem::entry_of(u64 pid)
         {
             free = free ? free : &entry;
         }
-        else if (ProcProcess process; !source_.process(source_.context, entry.pid, process))
+        else if (ProcProcess process; !describe(entry, process))
         {
             free = free ? free : &entry;
         }
@@ -441,7 +435,8 @@ ProcFileSystem::Entry* ProcFileSystem::entry_of(u64 pid)
         return nullptr; // Every cached node is retained.
     }
     entry->pid = pid;
-    entry->name = decimal(pid);
+    entry->tid = tid;
+    entry->name = decimal(tid ? tid : pid);
     return entry;
 }
 
@@ -479,6 +474,29 @@ Result<Node*> ProcFileSystem::ProcNode::lookup_child_retained(std::string_view c
 Node* ProcFileSystem::ProcNode::find(std::string_view child)
 {
     auto& owner = *owner_;
+    if (kind_ >= Kind::sys && kind_ <= Kind::random)
+    {
+        if (child == "..")
+        {
+            if (kind_ == Kind::sys)
+            {
+                return &owner.root_;
+            }
+            if (parent_of(kind_) == Kind::sys)
+            {
+                return &owner.system_.back();
+            }
+            return &owner.controls_[0];
+        }
+        for (auto& item : owner.controls_)
+        {
+            if (parent_of(item.kind_) == kind_ && item.name() == child)
+            {
+                return &item;
+            }
+        }
+        return nullptr;
+    }
     if (kind_ == Kind::fd)
     {
         if (child == "..")
@@ -514,19 +532,50 @@ Node* ProcFileSystem::ProcNode::find(std::string_view child)
         free->node.link_ = free - owner.links_.data();
         return &free->node;
     }
-    if (kind_ == Kind::pid)
+    if (kind_ == Kind::task)
     {
         if (child == "..")
         {
-            return &owner.root_;
+            return &owner.entries_[entry_].directory;
+        }
+        const auto pid = owner.entries_[entry_].pid;
+        u64 tid{};
+        ProcProcess process;
+        if (!parse_pid(child, tid) || !owner.source_.task
+            || !owner.source_.task(owner.source_.context, pid, tid - 1, process) || process.tid != tid)
+        {
+            return nullptr;
+        }
+        auto* entry = owner.entry_of(pid, tid);
+        return entry ? &entry->directory : nullptr;
+    }
+    if (kind_ == Kind::pid)
+    {
+        const auto& entry = owner.entries_[entry_];
+        if (child == "..")
+        {
+            if (!entry.tid)
+            {
+                return &owner.root_;
+            }
+            auto* parent = owner.entry_of(entry.pid);
+            return parent ? parent->directory.find("task") : nullptr;
+        }
+        if (entry.tid && (child == "task" || child == "fd" || child == "exe"))
+        {
+            return nullptr;
         }
         ProcProcess process;
-        if (!owner.source_.process(owner.source_.context, owner.entries_[entry_].pid, process))
+        if (!owner.describe(entry, process))
         {
             return nullptr;
         }
         for (auto& file : owner.entries_[entry_].files)
         {
+            if (entry.tid && file.kind_ >= Kind::exe)
+            {
+                break;
+            }
             if (file.name() == child)
             {
                 return &file;
@@ -572,6 +621,10 @@ usize ProcFileSystem::ProcNode::next_directory_cookie(usize current, const Direc
     if (kind_ == Kind::fd)
     {
         return entry.metadata.attributes.inode % pid_inode_stride - static_cast<u64>(Kind::link) + 1;
+    }
+    if (kind_ == Kind::task)
+    {
+        return entry.metadata.attributes.inode / pid_inode_stride;
     }
     if (kind_ != Kind::root || entry.metadata.type != NodeType::directory)
     {
@@ -620,6 +673,17 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         entry.metadata = metadata;
         static_cast<void>(entry.name.assign(name));
     };
+    if (kind_ >= Kind::sys && kind_ <= Kind::random)
+    {
+        for (const auto& item : owner_->controls_)
+        {
+            if (parent_of(item.kind_) == kind_)
+            {
+                add(item.name(), item.metadata());
+            }
+        }
+        return result;
+    }
     if (kind_ == Kind::fd)
     {
         const auto pid = owner_->entries_[entry_].pid;
@@ -649,10 +713,32 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         }
         return result;
     }
+    if (kind_ == Kind::task)
+    {
+        const auto pid = owner_->entries_[entry_].pid;
+        ProcProcess process;
+        if (!source.process(source.context, pid, process))
+        {
+            return Status::no_process("process ended");
+        }
+        skip = 0;
+        while (source.task && listing.count < listing.entries.size() && source.task(source.context, pid, start, process)
+               && process.tid > start)
+        {
+            add(decimal(process.tid).view(), owner_->metadata_of(Kind::pid, pid, &process));
+            start = process.tid;
+        }
+        return result;
+    }
     if (kind_ == Kind::pid)
     {
-        for (const auto& file : owner_->entries_[entry_].files)
+        const auto& entry = owner_->entries_[entry_];
+        for (const auto& file : entry.files)
         {
+            if (entry.tid && file.kind_ >= Kind::exe)
+            {
+                break;
+            }
             add(file.name(), file.metadata());
         }
         return result;
@@ -696,12 +782,32 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
     {
         return path;
     }
-    if ((kind_ != Kind::pid && kind_ != Kind::fd) || &root != &owner_->root_)
+    if (&root == &owner_->root_ && kind_ >= Kind::sys && kind_ <= Kind::random)
+    {
+        static_cast<void>(path.assign(
+            kind_ == Kind::sys      ? "/sys"
+            : kind_ == Kind::kernel ? "/sys/kernel"
+            : kind_ == Kind::vm     ? "/sys/vm"
+                                    : "/sys/kernel/random"
+        ));
+        return path;
+    }
+    if ((kind_ != Kind::pid && kind_ != Kind::fd && kind_ != Kind::task) || &root != &owner_->root_)
     {
         return Status::not_found("directory is outside this root");
     }
     static_cast<void>(path.append('/'));
-    static_cast<void>(path.append(owner_->entries_[entry_].name.view()));
+    const auto& entry = owner_->entries_[entry_];
+    static_cast<void>(path.append(decimal(entry.pid).view()));
+    if (kind_ == Kind::task || entry.tid)
+    {
+        static_cast<void>(path.append("/task"));
+    }
+    if (entry.tid)
+    {
+        static_cast<void>(path.append('/'));
+        static_cast<void>(path.append(entry.name.view()));
+    }
     if (kind_ == Kind::fd)
     {
         static_cast<void>(path.append("/fd"));
@@ -712,7 +818,7 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
 // The kernfs rule of /sys: opening a 0444 file for writing is EACCES for root too.
 ControlNode ProcFileSystem::ProcNode::control_node() const
 {
-    if (directory() || kind_ == Kind::self || kind_ == Kind::link)
+    if (directory() || kind_ == Kind::self || kind_ == Kind::exe || kind_ == Kind::link)
     {
         return {};
     }
@@ -734,6 +840,11 @@ Result<usize> ProcFileSystem::ProcNode::read_link(std::span<std::byte> out) cons
     if (kind_ == Kind::link)
     {
         const auto path = owner_->target(entry_, owner_->links_[link_].fd);
+        return path ? Result<usize>{copy(path.value().view())} : path.status();
+    }
+    if (kind_ == Kind::exe && source.executable)
+    {
+        auto path = source.executable(source.context, owner_->entries_[entry_].pid);
         return path ? Result<usize>{copy(path.value().view())} : path.status();
     }
     if (kind_ != Kind::self || !source.self)
@@ -770,6 +881,20 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
         text.put(path.value().view());
         return result;
     }
+    if (kind_ == Kind::exe)
+    {
+        if (!source.executable)
+        {
+            return Status::not_found("no executable path");
+        }
+        auto path = source.executable(source.context, owner_->entries_[entry_].pid);
+        if (!path)
+        {
+            return path.status();
+        }
+        text.put(path.value().view());
+        return result;
+    }
     if (!source.system || !source.process)
     {
         return Status::not_initialized("procfs has no source");
@@ -778,9 +903,22 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
     if (kind_ > Kind::pid)
     {
         ProcProcess process;
-        if (!source.process(source.context, owner_->entries_[entry_].pid, process))
+        if (!owner_->describe(owner_->entries_[entry_], process))
         {
             return Status::no_process("process ended");
+        }
+        if (kind_ >= Kind::maps && kind_ <= Kind::mountinfo)
+        {
+            if (!source.detail)
+            {
+                return Status::not_found("no process detail source");
+            }
+            auto detail = static_cast<ProcDetail>(static_cast<u8>(kind_) - static_cast<u8>(Kind::maps));
+            if (auto status = source.detail(source.context, process.pid, detail, text); !status)
+            {
+                return status;
+            }
+            return result;
         }
         switch (kind_)
         {
@@ -805,6 +943,73 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
     }
     switch (kind_)
     {
+        case Kind::cpuinfo:
+            for (u32 cpu = 0; cpu < 32; ++cpu)
+            {
+                if (!(system.online_cpus & (1u << cpu)))
+                {
+                    continue;
+                }
+                text.put("processor\t: ").number(cpu).put("\nmodel name\t: ").put(source.machine).put("\n\n");
+            }
+            break;
+        case Kind::overcommit:
+            text.put("0\n");
+            break;
+        case Kind::pid_max:
+            text.put("1073741824\n");
+            break;
+        case Kind::uuid:
+        case Kind::boot_id:
+        {
+            const bool boot = kind_ == Kind::boot_id;
+            std::array<std::byte, 16> id{};
+            if (boot && owner_->boot_state_.load(std::memory_order_acquire) == 2)
+            {
+                id = owner_->boot_id_;
+            }
+            else
+            {
+                if (!source.random)
+                {
+                    return Status::would_block("no entropy source");
+                }
+                auto read = source.random(source.context, id);
+                if (!read || read.value() != id.size())
+                {
+                    return Status::would_block("entropy unavailable");
+                }
+                id[6] = (id[6] & std::byte{15}) | std::byte{0x40};
+                id[8] = (id[8] & std::byte{63}) | std::byte{0x80};
+                if (boot)
+                {
+                    u8 empty = 0;
+                    if (owner_->boot_state_.compare_exchange_strong(empty, 1))
+                    {
+                        owner_->boot_id_ = id;
+                        owner_->boot_state_.store(2, std::memory_order_release);
+                    }
+                    else if (empty == 2)
+                    {
+                        id = owner_->boot_id_;
+                    }
+                    else
+                    {
+                        return Status::would_block("boot ID initialization in progress");
+                    }
+                }
+            }
+            for (usize i = 0; i < id.size(); ++i)
+            {
+                if (i == 4 || i == 6 || i == 8 || i == 10)
+                {
+                    text.put('-');
+                }
+                text.hex(static_cast<u8>(id[i]), 2);
+            }
+            text.put('\n');
+            break;
+        }
         case Kind::stat:
             system_stat(text, system);
             break;

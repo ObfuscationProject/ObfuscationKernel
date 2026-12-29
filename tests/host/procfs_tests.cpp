@@ -130,7 +130,52 @@ struct Model
                 }
                 static_cast<void>(path.assign("/etc/test"));
                 return start ? 42 : 0;
-            }
+            },
+            .executable = [](void*, u64 pid) -> Result<PathString>
+            {
+                if (pid != 1)
+                {
+                    return Status::denied("private path");
+                }
+                return PathString{"/bin/init"};
+            },
+            .task =
+                [](void* context, u64 pid, u64 after, fs::ProcProcess& out)
+            {
+                auto& model = *static_cast<Model*>(context);
+                if (pid != 42 || !model.source().process(context, pid, out))
+                {
+                    return false;
+                }
+                for (const u64 tid : {42, 49, 51})
+                {
+                    if (tid > after && (tid == 42 || out.threads > 1))
+                    {
+                        out.tid = tid;
+                        if (tid != 42)
+                        {
+                            CHECK(out.name.assign("worker"));
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            },
+            .detail = [](void*, u64, fs::ProcDetail kind, fs::ProcText& text) -> Status
+            {
+                text.put("record ").number(static_cast<u8>(kind));
+                return {};
+            },
+            .random = [](void*, std::span<std::byte> bytes) -> Result<usize>
+            {
+                static u8 seed = 0;
+                for (auto& b : bytes)
+                {
+                    b = static_cast<std::byte>(++seed);
+                }
+                return bytes.size();
+            },
+            .machine = "test"
         };
     }
 };
@@ -218,7 +263,7 @@ void tree()
     {
         CHECK(!at(constant, name));
     }
-    for (const auto name : {"environ", "maps", "mem", "exe", "cwd", "root"})
+    for (const auto name : {"mem", "cwd", "root"})
     {
         CHECK(!at(constant, "1", name));
     }
@@ -227,11 +272,46 @@ void tree()
     CHECK(at(constant, "42")->lookup("..") == &constant.root() && constant.root().lookup("..") == &constant.root());
     auto listing = constant.root().list();
     CHECK(
-        listing && listing.value().count == 9 && listing.value().entries[6].name.view() == "1"
-        && listing.value().entries[7].name.view() == "7" && listing.value().entries[8].name.view() == "42"
-        && listing.value().entries[8].metadata.uid == 1000
+        listing && listing.value().count == 11 && listing.value().entries[8].name.view() == "1"
+        && listing.value().entries[9].name.view() == "7" && listing.value().entries[10].name.view() == "42"
+        && listing.value().entries[10].metadata.uid == 1000
     );
-    CHECK(at(constant, "42")->list().value().count == 6);
+    CHECK(at(constant, "42")->list().value().count == 13);
+    CHECK(has(text(at(constant, "cpuinfo")), "processor\t: 2"));
+    auto* sys = at(constant, "sys");
+    CHECK(sys && sys->list().value().count == 2);
+    auto* random = sys->lookup("kernel")->lookup("random");
+    CHECK(random && random->lookup("..") == sys->lookup("kernel"));
+    CHECK(text(random->lookup("uuid")) != text(random->lookup("uuid")));
+    auto id = text(random->lookup("boot_id"));
+    CHECK(id.size() == 37 && id[14] == '4' && id == text(random->lookup("boot_id")));
+    CHECK(text(sys->lookup("vm")->lookup("overcommit_memory")) == "0\n");
+    unsigned index = 0;
+    for (const auto name : {"maps", "limits", "environ", "auxv", "mountinfo"})
+    {
+        CHECK(text(at(constant, "42", name)) == "record " + std::to_string(index++));
+    }
+    auto* exe = at(constant, "1", "exe");
+    std::array<std::byte, 4> bytes{};
+    CHECK(
+        exe && exe->metadata().size == 9 && exe->metadata().type == fs::NodeType::symlink
+        && exe->read_link(bytes).value() == 4
+    );
+    CHECK(text(exe) == "/bin/init" && std::string_view(reinterpret_cast<char*>(bytes.data()), 4) == "/bin");
+    CHECK(at(constant, "42", "exe")->read_link(bytes).status().code() == StatusCode::denied);
+    auto* tasks = at(constant, "42", "task");
+    CHECK(tasks && tasks->list().value().count == 3 && !tasks->lookup("43"));
+    const auto next = tasks->next_directory_cookie(0, tasks->list().value().entries[0]);
+    CHECK(next == 42 && tasks->list_from(next).value().entries[0].name.view() == "49");
+    auto* worker = tasks->lookup("49");
+    CHECK(worker && worker->directory_path(constant.root()).value().view() == "/42/task/49");
+    CHECK(!worker->lookup("task") && text(worker->lookup("comm")) == "worker\n");
+    CHECK(text(worker->lookup("stat")).starts_with("49 (worker)"));
+    auto* status_file = worker->lookup("status");
+    CHECK(status_file->retain() && has(text(status_file), "Tgid:\t42\nPid:\t49\n"));
+    shell.threads = 1;
+    CHECK(!tasks->lookup("49") && status_file->read(0, 1).status().code() == StatusCode::no_process);
+    CHECK(status_file->release());
     auto* fds = at(constant, "42")->lookup("fd");
     CHECK(fds && fds->list().value().count == 2);
     CHECK(fds->list_from(1).value().entries[0].name.view() == "42");
@@ -533,9 +613,11 @@ void accounting()
     CHECK(scheduler->cpu_stats(0).dispatches == 4);
     CHECK(scheduler->cpu_slot(0).times.read().current.pid == 0);
     pa.set_command("/usr/bin/a-program-with-a-long-name", std::string_view("one\0two\0", 8));
+    CHECK(pa.executable() == "/usr/bin/a-program-with-a-long-name");
     CHECK(pa.command_name() == "a-program-with-" && pa.command_line() == std::string_view("one\0two\0", 8));
     const std::string longer(300, 'x');
     pa.set_command("plain", longer);
+    CHECK(pa.executable().empty());
     CHECK(pa.command_name() == "plain" && pa.command_line().size() == 128 && pa.command_line().back() == '\0');
 }
 } // namespace

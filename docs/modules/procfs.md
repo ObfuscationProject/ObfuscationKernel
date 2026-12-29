@@ -15,13 +15,23 @@ model in the hosted tests.
 | `meminfo` | total and free memory; buffers, cache and swap are 0 |
 | `uptime` | uptime, then all CPUs' idle time, in seconds |
 | `loadavg` | load averages 0.00 (not kept), running/total processes, the newest PID |
+| `cpuinfo` | Online processor numbers and the architecture name |
+| `sys/kernel/pid_max` | Exclusive task number limit |
+| `sys/kernel/random/boot_id`, `sys/kernel/random/uuid` | Version 4 UUID from trusted random bytes, cached for the boot or fresh per read. EAGAIN without entropy |
+| `sys/vm/overcommit_memory` | Read-only 0 for ordinary admission. Quotas and backing availability still apply |
 | `version` | the kernel's name and release |
 | `self` | a symlink to the reading process's PID |
 | `PID/fd/N` | Descriptor links, also under `self/fd` and through the devfs link `/dev/fd` |
 | `PID/stat` | Linux's 52 fields |
 | `PID/statm`, `PID/status` | sizes in pages; name, state, IDs, memory, threads |
 | `PID/cmdline` | the arguments of the last exec with their NULs |
-| `PID/comm` | the name: the last component of the executed path, 15 bytes |
+| `PID/comm` | The leader's current name, initially the last component of the executed path, up to 15 bytes |
+| `PID/maps` | User area ranges, permissions, private/shared mode and stack or heap markers. File offsets, devices and inode numbers are placeholders |
+| `PID/limits` | Linux resource names, current and maximum values and units |
+| `PID/environ`, `PID/auxv` | Initial environment range and saved binary auxiliary vector in target word order |
+| `PID/mountinfo` | Mount slots with escaped paths, parent links and inferred types. Per-mount options and propagation are incomplete |
+| `PID/exe` | Symlink to the recorded absolute exec path, where available |
+| `PID/task/TID/` | Live threads, with `stat`, `statm`, `status`, `comm` and `cmdline` |
 
 The usual 4095-byte pathname limit includes the mount prefix. Reading
 `self` copies the caller's decimal PID directly into the link buffer,
@@ -30,7 +40,8 @@ without a terminating NUL. Following it preserves the remaining path.
 The kernel's own records (idle, drivers, modules) are listed in state I,
 as idle kernel threads without memory; `ps` shows their names in brackets.
 Fields the kernel has no value for are zero (page faults, the
-controlling terminal). `VmSize` includes deferred pages. `VmRSS` counts
+controlling terminal). `VmSize` includes deferred pages and unbacked Linux
+address reservations. `VmRSS` counts
 resident mappings, including a shared page in each process that maps it.
 For a vfork borrower the reader releases the child's mm gate before
 checking the lender's root, slot and generation. If the loan ends between
@@ -46,6 +57,20 @@ and is independent of wall-clock settings.
 
 ## Who may read what
 
+Maps, environ and auxv use the private-link credential check. Exec records
+the environment addresses and a copy of the auxiliary vector. Reading
+environ uses the current bytes at those original addresses under the
+address-space gate. Changing the libc environment pointer does not move
+that range. Fork copies the vector information with the image.
+
+The executable link uses the descriptor access check. Exec saves the
+selected file's path under the address-space gate. A script names its
+interpreter. The path is independent of the arguments and of PR_SET_NAME.
+Fork inherits it. A relative exec uses the available cwd or directory fd
+path. An unrecorded path or ended process gives ENOENT. Like a descriptor
+path this is a snapshot. Symlinks and dot components can remain in it,
+and following it after rename or unlink can fail or reach a different file.
+
 Descriptor directories are 0500. The source checks the reader against the
 target IDs for other processes unless the reader is root. Listings resume
 at the next descriptor number. Links show the recorded open path or a
@@ -56,7 +81,7 @@ Every ordinary file is 0444 and belongs to the process's effective user, so ever
 may list all processes and read the files above, as on Linux without
 `hidepid`. Ending a process is `kill`, whose own permission rules do not
 change. What Linux puts behind its ptrace check does not exist here:
-`environ`, `maps`, `mem`, `exe`, `cwd` and `root` are absent, and the
+`environ`, `maps`, `mem`, `cwd` and `root` are absent, and the
 code, stack and register addresses, signal masks and `wchan` in `stat` are 0.
 Opening a file for writing is EACCES, for root too. A name's control
 characters and backslashes are escaped, so a process cannot forge a line of
@@ -67,6 +92,13 @@ program that changes its arguments in place is not seen, and nothing reads
 another process's memory.
 
 ## Nodes and ended processes
+
+Thread directories share the 80-entry cache with process directories.
+Task listings advance by TID within one group. Each read checks both IDs
+again. An exited worker's open status file cannot turn into the next
+worker's. Thread stat reports the scheduler's accumulated CPU nanoseconds
+in USER_HZ ticks, the last CPU, nice value and state. Status distinguishes
+Pid and Tgid. Memory, command line and start time come from the group.
 
 The scheduler admits up to 1,024 processes. Directory cookies page through
 their PIDs independently of the 80 cached process nodes. A lookup can

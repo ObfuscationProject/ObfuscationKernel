@@ -59,12 +59,22 @@ faulting `_llseek` output, and failed-copy position retention on actual 32-bit
 MMU mappings. Hosted models, QEMU execution and physical hardware remain
 separate evidence categories.
 
+Linux splice between a regular file and a plain pipe uses the file-copy
+path and 64-bit explicit offsets. A pipe offset gives ESPIPE. NONBLOCK
+requests EAGAIN on a full or empty live pipe. MOVE, MORE and GIFT are
+hints. Unknown bits and pipe-to-pipe requests give EINVAL. A pipe source
+reserves its prefix during the provider write and consumes only the bytes
+accepted. No provider callback runs under the pipe lock.
+
 ## Allocation and access hints
 
 Linux fallocate mode zero reserves space in fixed RAM files and grows
 page-backed shared files through the existing zeroed-page reservation.
 Neither changes the file position or shrinks existing contents. KEEP_SIZE
-works within already committed capacity. Other modes and providers without
+works within already committed capacity. PUNCH_HOLE with KEEP_SIZE zeroes
+the range within EOF on RAM and shared files. Fixed and mapped pages remain
+allocated. ZERO_RANGE with optional KEEP_SIZE works on fixed RAM files.
+Other modes and providers without
 a reservation operation return EOPNOTSUPP. In particular, sparse ext4
 truncate does not reserve disk blocks.
 
@@ -73,7 +83,11 @@ Hints 0 through 5 have no effect on these providers' read-ahead policy.
 O32 reads the seventh word from the user stack. ARM and the wide PPC
 call place advice before the offset and length pairs.
 
-For madvise, NORMAL, RANDOM, SEQUENTIAL and WILLNEED validate the range
-of resident pages. DONTNEED replaces private anonymous mmap pages with
-zeroed pages in one mapping transaction. Other backing types return
-EOPNOTSUPP for discard. Other advice values return EINVAL.
+For madvise, NORMAL, RANDOM, SEQUENTIAL, WILLNEED, HUGEPAGE, NOHUGEPAGE,
+DONTDUMP, DODUMP, COLD and PAGEOUT validate the mapped range. They are
+hints. There is no huge-page promotion, core dumper or swap writeout.
+DONTNEED and FREE discard private anonymous pages, one contiguous run at
+a time. FREE takes the immediate reclamation option. The next touch reads
+zero. Untouched reservations stay cold. On other backing DONTNEED returns
+EOPNOTSUPP and FREE returns EINVAL. Holes give ENOMEM. Unsupported advice,
+unaligned addresses and wrapping intervals give EINVAL.

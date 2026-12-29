@@ -25,14 +25,12 @@ recipe ([MUSL_USERLAND](../../../ObfuscationOS/docs/qualification/MUSL_USERLAND.
 `Node` vtable, so under PLAN rule 2 the merge needs a module ABI bump that the
 paired ObfuscationOS branch consumes.
 
-## Still open
+## Later changes and remaining limits
 
-- **Path component length.** `max_path_segment` stays 32 (31-byte names).
-  `DirectoryEntry` names, the journalled writer's 16 retained names per node
-  and SimpleFS's on-disk name capacity are sized by it, and listings are
-  returned on the kernel stack; 255-byte names need those decoupled first.
-- **FIFOs.** `mknod`/`mknodat` remain unrouted: named pipes need FIFO nodes in
-  the VFS and the providers. `mkfifo` and `mknod` stay held back.
+- **Paths and FIFOs.** The VFS now admits 255-byte components.
+  Linux mknod/mknodat can create [named pipes](../abi/linux-pipes.md)
+  on RAM filesystems and writable ext4. See the current
+  [program comparison](LINUX_PROGRAMS.md) for per-workload constraints.
 - **`/proc`.** Processes, CPU time and memory are there since
   docs/modules/procfs.md, enough for `ps`, `top`, `free` and `pidof`. `df`
   still needs a mount table (`/proc/mounts` or `/etc/mtab`) as well as

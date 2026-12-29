@@ -9,8 +9,9 @@ virtual interface.
 ## Supported interface
 
 - `mmap`: exactly one of `MAP_PRIVATE` and `MAP_SHARED`, optionally with
-  `MAP_ANONYMOUS`, `MAP_POPULATE` and `MAP_FIXED`. Anonymous mappings require file descriptor
-  `-1` and offset zero. `MAP_SHARED | MAP_ANONYMOUS` retains the same backing
+  `MAP_ANONYMOUS`, `MAP_POPULATE` and `MAP_FIXED`. The Linux adapter also
+  admits `MAP_FIXED_NOREPLACE` and [placement hints](../modules/memory.md#linux-file-mappings).
+  `MAP_SHARED | MAP_ANONYMOUS` retains the same backing
   frames across `fork`; private mappings are shared copy-on-write
   ([NATIVE_COW_FORK](NATIVE_COW_FORK.md)), or copied eagerly with
   `--native_cow_fork=n`.
@@ -33,17 +34,19 @@ virtual interface.
   reserves demand-zero read/write pages and shrink retires complete pages. Growth rejects
   collisions, including `PROT_NONE` mappings. Failed Linux raw `brk` returns
   the unchanged break; the native operation retains its explicit error.
-- `mprotect`: page-aligned address, nonzero page-rounded length and a completely
-  allocated range. Supported protection values are `PROT_NONE`, `PROT_READ` and
-  `PROT_READ | PROT_WRITE`; Linux-personality processes may also use
+- `mprotect` requires a page-aligned address and a completely mapped range.
+  Native requests require nonzero length. Linux accepts zero length.
+  Supported protections include `PROT_NONE`, `PROT_READ` and
+  `PROT_READ | PROT_WRITE`. Linux also accepts `PROT_WRITE` as read/write,
   `PROT_EXEC` and `PROT_READ | PROT_EXEC` (see below). A range containing a
   hole fails with `ENOMEM` without partially changing existing pages.
 - `munmap`: page-aligned address and nonzero page-rounded length in the user
   window. Partial unmap splits existing mapped ranges. Already-unmapped pages
   are harmless, including a range spanning both mapped pages and holes.
 
-Unknown flags, ambiguous private/shared selection and invalid anonymous
-fd/offset fail with `EINVAL`. A shared file mapping with write authority
+Unknown flags and ambiguous private/shared selection give `EINVAL`.
+Native anonymous mappings require fd -1 and offset zero. Linux ignores
+the fd and any aligned offset. A shared file mapping with write authority
 accepts `PROT_WRITE` as read/write. Ordinary files require a provider
 with mapped-file support. Only cached durable ext4 opts in today.
 
@@ -126,7 +129,11 @@ after all pins retire.
 Hardware backends receive the same kernel-accessible backing addresses as the
 ELF loader; the MIPS backend retains its existing alias-to-physical translation.
 
-`PROT_NONE` pages keep their reservation or existing backing in `native_pages`. The
+Large new Linux private anonymous `PROT_NONE` reservations may use only
+[VM areas](../modules/memory.md#linux-file-mappings). The Linux adapter
+also accepts aligned zero-length mprotect and normalizes write-only
+protection to read/write. Other `PROT_NONE` pages keep their reservation
+or existing backing in `native_pages`. The
 backend view includes their records, but each backend omits their user
 translation. Restoring protection remaps the same contents. Fork shares
 private pages copy-on-write (or copies them eagerly), including inaccessible

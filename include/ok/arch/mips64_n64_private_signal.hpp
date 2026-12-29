@@ -153,7 +153,8 @@ enum class CaptureKind : u8
     unverified,
     syscall_normalized,
     interrupted_non_bd,
-    interrupted_bd
+    interrupted_bd,
+    synchronous
 };
 
 class Observation final
@@ -263,7 +264,14 @@ public:
         {
             kind = CaptureKind::syscall_normalized;
         }
-        // Timers and page faults leave EPC at an instruction that has not completed.
+        // Synchronous faults preserve EPC, including the branch on a delay-slot fault.
+        else if (
+            (trap.kind == TrapKind::exception && trap.vector >= 9 && trap.vector <= 15)
+            || (trap.kind == TrapKind::page_fault && (trap.vector == 4 || trap.vector == 5))
+        )
+        {
+            kind = CaptureKind::synchronous;
+        }
         else if (trap.kind == TrapKind::timer || trap.kind == TrapKind::interrupt || trap.kind == TrapKind::page_fault)
         {
             kind = (static_cast<u32>(trap.error_code) & 0x80000000u) ? CaptureKind::interrupted_bd

@@ -483,10 +483,25 @@ the connection tuple. An outgoing TCP connection retains port sharing
 after an explicit bind. A port assigned by connect stays exclusive and
 each four-tuple remains unique. There is no BPF selection.
 
-TCP_QUICKACK, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT, TCP_USER_TIMEOUT
-and SO_LINGER return ENOPROTOOPT. No per-socket probe schedule, user
-timeout, delayed ACK override or close-time wait is offered. SO_KEEPALIVE
-stores a preference.
+Linux FIONREAD samples the stream receive queue or the first UDP datagram
+without consuming data. A TCP listener returns EINVAL. Connected Unix
+streams use the incoming pipe's byte count.
+
+Linux TCP_CORK holds a short tail until uncork, write shutdown or a 200 ms
+deadline. Enabling TCP_NODELAY flushes a held tail. TCP_QUICKACK requests
+immediate acknowledgments, including an already delayed ACK. TCP_USER_TIMEOUT
+counts milliseconds without progress for outstanding or zero-window data.
+SO_KEEPALIVE enables idle probes. TCP_KEEPIDLE and TCP_KEEPINTVL take 1 to
+32767 seconds and TCP_KEEPCNT takes 1 to 127 probes. Defaults are 7200, 75
+and 9. A reply resets the idle period. A nonzero user timeout takes the
+place of the retry count once probing begins. Accept inherits the listener's
+policy. SO_LINGER remains unavailable (ENOPROTOOPT).
+
+TCP_INFO copies up to 104 bytes and returns the length copied. It includes
+the Linux state number, current retries and probes, RTO, MSS, flight and
+congestion estimates, smoothed RTT and variance, receive window and total
+retransmissions. Time fields are in microseconds at millisecond resolution.
+Untracked fields are zero. This is a read-only prefix.
 
 The Linux sendmmsg and recvmmsg adapters use the target msghdr stride,
 write each completed length and return the completed prefix on a later

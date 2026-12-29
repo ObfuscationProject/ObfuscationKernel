@@ -1924,12 +1924,46 @@ void check_write_seal_mapping_refusals_are_read_only()
         file
     );
     CHECK(before_seal);
+    CHECK(native::shared_files.add_linux_seals(file, 16));
+    CHECK(native::shared_files.check_write(file, 1).code() == StatusCode::permission);
+    CHECK(
+        native::native_mprotect(
+            fixture.resources,
+            before_seal.value(),
+            hw::page_size,
+            posix::prot_READ | posix::prot_WRITE
+        )
+    );
+    auto after = native::native_mmap(
+        fixture.resources,
+        0,
+        hw::page_size,
+        posix::prot_READ,
+        posix::map_SHARED,
+        3,
+        0,
+        nullptr,
+        hw::page_size,
+        file
+    );
+    CHECK(
+        after
+        && native::native_mprotect(
+               fixture.resources,
+               after.value(),
+               hw::page_size,
+               posix::prot_READ | posix::prot_WRITE
+           )
+                   .code()
+               == StatusCode::denied
+    );
+    CHECK(native::native_munmap(fixture.resources, after.value(), hw::page_size));
     CHECK(native::shared_files.add_seals(file, 8 | 1).code() == StatusCode::busy);
-    CHECK(native::shared_files.info(file).value().seals == 6);
+    CHECK(native::shared_files.info(file).value().seals == 22);
     CHECK(native::native_mprotect(fixture.resources, before_seal.value(), hw::page_size, posix::prot_NONE));
     CHECK(!mock::page(fixture.resources.native_space, before_seal.value()));
     CHECK(native::shared_files.add_seals(file, 8).code() == StatusCode::busy);
-    CHECK(native::shared_files.info(file).value().seals == 6);
+    CHECK(native::shared_files.info(file).value().seals == 22);
     CHECK(native::native_munmap(fixture.resources, before_seal.value(), hw::page_size));
     CHECK(native::shared_files.info(file).value().aliases == 0 && native::page_pool.pin_count(frame).value() == 0);
     CHECK(native::shared_files.add_seals(file, 8));
@@ -2017,7 +2051,7 @@ void check_write_seal_mapping_refusals_are_read_only()
     CHECK(native::page_pool.user_count() == users && native::page_pool.object_count() == objects);
     CHECK(
         native::shared_files.info(file).value().aliases == aliases
-        && native::shared_files.info(file).value().seals == 14
+        && native::shared_files.info(file).value().seals == 30
     );
     CHECK(
         native::page_pool.reference_count(frame.address) == references
@@ -2888,8 +2922,53 @@ void check_areas_follow_the_records()
     CHECK(mock::used_frames() == 2 && native::runtime_failure);
 }
 
-// mremap (desktop ABI): grow in place, move with the same frames, shrink,
-// refusals that change nothing.
+void check_linux_arena()
+{
+    Fixture fixture;
+    auto& r = fixture.resources;
+    r.personality = sched::UserPersonality::linux;
+    constexpr usize page = hw::page_size, length = 256 * 1024 * 1024;
+    auto reserve = native::native_mmap(r, 0, length, 0, 0x22, ~uptr{0}, 0);
+    CHECK(reserve && r.native_pages.size() == 2 && !native::page_pool.reserved_count());
+    const auto base = reserve.value(), middle = base + length / 2;
+    CHECK(r.memory.unbacked_bytes() == length && !r.memory.allows_user_access(middle, page, memory::page_read));
+    CHECK(native::native_msync(r, base, length, 4));
+    CHECK(native::native_madvise(r, base, length, 15));
+    auto clash = native::native_mmap(r, middle, page, 3, 0x100022, ~uptr{0}, 0);
+    CHECK(!clash && clash.status().code() == StatusCode::already_exists);
+    const auto hinted = fixture.map(page, middle);
+    CHECK(hinted && (hinted.value() < base || hinted.value() >= base + length));
+    CHECK(native::native_munmap(r, hinted.value(), page));
+    r.limits.address_space.current = length + 2 * page;
+    CHECK(fixture.map(page).status().code() == StatusCode::no_memory);
+    mock::fail_update = true;
+    CHECK(!native::native_mprotect(r, middle, page, 3));
+    mock::fail_update = false;
+    CHECK(r.memory.unbacked_bytes() == length && !native::page_pool.reserved_count());
+    CHECK(native::native_mprotect(r, middle, page, 3));
+    CHECK(native::native_mprotect(r, middle - page, 3 * page, 3));
+    CHECK(r.native_pages.size() == 5 && native::page_pool.reserved_count() == 3);
+    CHECK(native::native_mmap(r, base, page, 2, 0x32, ~uptr{0}, 0));
+    CHECK(r.memory.unbacked_bytes() == length - 4 * page);
+    hw::Trap trap{hw::TrapKind::page_fault, 0, 0, middle};
+    CHECK(native::resolve_user_fault(r, trap, r.mm.translation_sequence.load()));
+    CHECK(mock::page(r.native_space, middle));
+    CHECK(native::native_madvise(r, base, length, 4) && !mock::page(r.native_space, middle));
+    CHECK(native::native_munmap(r, base + page, page));
+    CHECK(native::native_madvise(r, base, length, 0).code() == StatusCode::no_memory);
+    CHECK(native::native_mmap(r, base + page, page, 3, 0x100022, ~uptr{0}, 0));
+    CHECK(native::native_munmap(r, base, length));
+    CHECK(!r.memory.unbacked_bytes() && !native::page_pool.reserved_count() && r.native_pages.size() == 2);
+
+    r.limits.address_space.current = ~u64{0};
+    auto first = fixture.map(page);
+    auto gap = native::native_mmap(r, 0, length, 0, 0x22, ~uptr{0}, 0);
+    CHECK(first && gap && gap.value() == first.value() + page);
+    auto moved = native::native_mremap(r, first.value(), page, 2 * page, true);
+    CHECK(moved && moved.value() >= gap.value() + length && r.memory.unbacked_bytes() == length);
+    CHECK(native::native_munmap(r, gap.value(), length));
+}
+
 void check_madvise()
 {
     Fixture fixture;
@@ -2900,7 +2979,15 @@ void check_madvise()
     auto byte = [&]() -> unsigned char&
     { return *reinterpret_cast<unsigned char*>(mock::page(resources.native_space, address)->physical_address); };
     byte() = 77;
-    CHECK(native::native_madvise(resources, address, 1, 3) && byte() == 77);
+    for (const u32 advice : {3, 14, 15, 16, 17, 20, 21})
+    {
+        CHECK(native::native_madvise(resources, address, 1, advice) && byte() == 77);
+    }
+    CHECK(native::native_madvise(resources, address, 1, 99).code() == StatusCode::invalid_argument);
+    CHECK(native::native_madvise(resources, address, 1, 8));
+    hw::Trap reclaim{hw::TrapKind::page_fault, 0, 0, address};
+    CHECK(native::resolve_user_fault(resources, reclaim, resources.mm.translation_sequence.load()) && !byte());
+    byte() = 77;
     CHECK(!native::native_madvise(resources, address + 1, 1, 4) && byte() == 77);
     CHECK(native::native_madvise(resources, address, 1, 4));
     CHECK(!mock::page(resources.native_space, address) && native::page_pool.reserved_count() == 1);
@@ -2910,6 +2997,8 @@ void check_madvise()
     CHECK(native::resolve_user_fault(resources, trap, resources.mm.translation_sequence.load()) && !byte());
 }
 
+// mremap (desktop ABI): grow in place, move with the same frames, shrink,
+// refusals that change nothing.
 void check_mremap_anonymous()
 {
     Fixture fixture;
@@ -3371,6 +3460,7 @@ int main(int argc, char** argv)
     check_fixed_replacement();
     check_program_break();
     check_areas_follow_the_records();
+    check_linux_arena();
     check_madvise();
     check_mremap_anonymous();
     check_resizable_unsealed_shared_file();

@@ -1,6 +1,7 @@
 // poll/select readiness waits and wait4 child waits.
 #include <ok/abi/linux_desktop.hpp>
 #include <ok/net/tcp_stream_poll.hpp>
+#include "ok/abi/linux_dispatch.hpp"
 #include "ok/abi/linux_usage.hpp"
 #include "ok/smp/hotplug.hpp"
 #include "private.hpp"
@@ -88,7 +89,10 @@ u64 poll_syscall_number(const hw::UserFrame& frame, const PollWait& wait)
     {
         using Desktop = lu::DesktopCodec<lu::configured_native_profile()>;
         const auto number = call.value().number;
-        return number != lu::unavailable_number && (number == Desktop::epoll_wait || number == Desktop::epoll_pwait)
+        using Numbers = lu::LinuxNumbers<lu::configured_native_profile()>;
+        return number != lu::unavailable_number
+                       && (number == Desktop::epoll_wait || number == Desktop::epoll_pwait
+                           || number == Numbers::epoll_pwait2)
                    ? number
                    : 0;
     }

@@ -347,6 +347,22 @@ const memory::VmArea* MemoryMap::ending_at(uptr address) const
     return position > 1 && areas_[position - 2].contains(address, 0) ? &areas_[position - 2] : nullptr;
 }
 
+usize MemoryMap::unbacked_bytes(uptr begin, uptr end) const
+{
+    usize bytes = 0;
+    const usize next = above(begin);
+    for (usize i = next ? next - 1 : 0; i < count_ && areas_[i].base < end; ++i)
+    {
+        const auto& area = areas_[i];
+        const uptr limit = area.base + area.length;
+        if ((area.permissions & memory::page_unbacked) && limit > begin)
+        {
+            bytes += (limit < end ? limit : end) - (area.base > begin ? area.base : begin);
+        }
+    }
+    return bytes;
+}
+
 bool MemoryMap::contains(uptr address, usize length) const
 {
     return containing(address, length) || (!length && ending_at(address));
@@ -437,6 +453,11 @@ Status ProcessControlBlock::configure(ProcessId pid, ProcessId parent, std::stri
 void ProcessControlBlock::set_command(std::string_view path, std::string_view arguments)
 {
     const AddressSpaceGate::Hold hold(resources_.mm);
+    executable_.clear();
+    if (path.starts_with('/'))
+    {
+        static_cast<void>(executable_.assign(path));
+    }
     if (const auto slash = path.rfind('/'); slash != std::string_view::npos)
     {
         path.remove_prefix(slash + 1);

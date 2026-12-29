@@ -1165,7 +1165,7 @@ extern "C" void ok_arm_execution_trap(u64 vector, uptr capture_sp)
                                                : TrapKind::exception,
         static_cast<u32>(exception_class),
         syndrome,
-        page_fault ? fault_address : 0,
+        page_fault || exception_class == 0x34 ? fault_address : 0,
         capture_sp
     };
 }

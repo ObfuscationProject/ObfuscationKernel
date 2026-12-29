@@ -468,7 +468,7 @@ Status initialize()
     }
     for (usize i = 0; i < 96; ++i)
     {
-        install_gate(i, ok_i386_execution_vectors[i]);
+        install_gate(i, ok_i386_execution_vectors[i], i == 3 || i == 4 ? 0xee : 0x8e);
     }
     install_gate(lapic::timer_vector, reinterpret_cast<uptr>(ok_i386_trap_239));
     install_gate(128, reinterpret_cast<uptr>(ok_i386_syscall_entry), 0xee);

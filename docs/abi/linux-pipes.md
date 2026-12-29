@@ -49,8 +49,11 @@ publishing any byte. Larger writes can commit a prefix. FIONREAD copies
 the unread byte count to a target int. FIONBIO changes O_NONBLOCK on
 the open description, including its duplicates and inherited descriptors.
 Every open file takes it, sockets and terminals included, as in Linux.
-It updates only that bit in the shared atomic status word. F_GETFL decodes
-one snapshot, and pipe I/O checks the same word before parking.
+FIONBIO updates only that bit in the shared atomic status word. F_GETFL
+decodes one snapshot, and pipe I/O checks the same word before parking.
+
+FIOCLEX and FIONCLEX set and clear FD_CLOEXEC on one descriptor slot.
+These two ioctls take no argument pointer.
 
 Both ends of an anonymous pipe report the same FIFO inode, mode 0600 and creator UID/GID.
 The Linux adapter encodes this metadata through statx and the existing

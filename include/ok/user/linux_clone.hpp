@@ -18,6 +18,94 @@ inline constexpr u32 supported =
     shared_group | sysvsem | settls | parent_settid | child_cleartid | detached | child_settid;
 } // namespace clone_flags
 
+// Consumed by the staged fork before a child can run on another CPU.
+struct ForkAttributes
+{
+    uptr child_tid{};
+    bool set_tid{}, clear_tid{}, clear_handlers{};
+    uptr pidfd_address{};
+    bool pidfd{};
+};
+
+inline constinit std::array<ForkAttributes, smp::max_cpus> fork_attributes{};
+
+inline ForkAttributes take_fork_attributes()
+{
+    return std::exchange(fork_attributes[smp::current_cpu()], {});
+}
+
+template <abi::linux_user::Profile P>
+i64 decode_clone3(const arch::execution::AddressSpace& space, abi::linux_user::Call& call, bool& clear)
+{
+    namespace lu = abi::linux_user;
+    using C = lu::Codec<P>;
+    auto& a = call.arguments;
+    const auto size = a[1];
+    if (size < 64 || size > 4096)
+    {
+        return size < 64 ? -22 : -7;
+    }
+    std::array<u8, 88> bytes{};
+    for (usize offset = 88; offset < size;)
+    {
+        const auto count = size - offset < bytes.size() ? size - offset : bytes.size();
+        if (!uaccess::copy_from_user(space, bytes.data(), a[0] + offset, count))
+        {
+            return -14;
+        }
+        for (usize i = 0; i < count; ++i)
+        {
+            if (bytes[i])
+            {
+                return -7;
+            }
+        }
+        offset += count;
+    }
+    bytes.fill(0);
+    if (!uaccess::copy_from_user(space, bytes.data(), a[0], size < bytes.size() ? size : bytes.size()))
+    {
+        return -14;
+    }
+    auto field = [&](usize offset)
+    {
+        u64 value = 0;
+        for (usize i = 0; i < 8; ++i)
+        {
+            value |= u64{bytes[offset + i]} << (8 * (C::profile.big_endian ? 7 - i : i));
+        }
+        return value;
+    };
+    const u64 flags = field(0), signal = field(32), stack = field(40), length = field(48);
+    clear = flags & (u64{1} << 32);
+    if ((flags & 0xff) || (flags & clone_flags::detached) || (flags >> 34) || (clear && (flags & clone_flags::sighand))
+        || (signal && (flags & (clone_flags::thread | 0x8000)))
+        || signal > (P == lu::Profile::mips || P == lu::Profile::mips64 ? 128u : 64u) || field(72) > 32
+        || (field(72) && !field(64)) || (!field(72) && field(64)) || (!stack != !length) || stack > C::word_mask
+        || length > C::word_mask - stack)
+    {
+        return -22;
+    }
+    if (field(72))
+    {
+        return -1;
+    }
+    if (flags & (u64{1} << 33))
+    {
+        return -95;
+    }
+    if ((flags & 0x1000) && (flags & clone_flags::parent_settid) && field(8) == field(24))
+    {
+        return -22;
+    }
+    constexpr bool backwards = P != lu::Profile::x86_64 && P != lu::Profile::loongarch64;
+    a = {static_cast<u32>(flags) | signal, stack + length, field(24) & C::word_mask};
+    a[5] = field(8) & C::word_mask;
+    a[backwards ? 3 : 4] = field(56) & C::word_mask;
+    a[backwards ? 4 : 3] = field(16) & C::word_mask;
+    return 0;
+}
+
 struct RejectThreadPreparation
 {
     Status operator()(sched::ThreadControlBlock&) const

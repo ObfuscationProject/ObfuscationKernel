@@ -6,6 +6,7 @@
 // Linux profiles with a hosted mapping/copy backend. No guest executes; the
 // hardware lane is the OS SMP stress gate.
 #include "native_runtime_units.hpp"
+#include "ok/fs/procfs.hpp"
 #include "tcp_test_storage.hpp"
 
 #include <atomic>

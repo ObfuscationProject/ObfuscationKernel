@@ -205,8 +205,9 @@ the memory layer is safe for callers that do not hold the big kernel lock
 Each process's address space has a class B gate, `ProcessResources::mm` (rank
 `mm`): VM records, the program break, the memory limits and the publication of
 `native_space` (a seqcount) change under it. Writers hold the gate during
-`remap`, `protect`, `update_space` and `destroy_space`. Anonymous mmap reserves
-user quota, physical backing and directory records. A hardware fault
+`remap`, `protect`, `update_space` and `destroy_space`. Ordinary anonymous mmap reserves
+user quota, physical backing and directory records. Large inaccessible
+Linux mappings can start with just an area, as described below. A hardware fault
 commits a frame under mm, then tries up to seven contiguous neighbours
 with the same access. Kernel copies populate only pages in the requested
 transfer, including for linked images. Each
@@ -315,9 +316,24 @@ real RAM discovery, hardware mappings or process isolation.
 
 ## Linux file mappings
 
-The mmap and mmap2 adapters accept MAP_NORESERVE and discard the hint.
-The kernel has no swap reservation to waive. All other flag checks and
-resource limits still apply.
+The Linux mmap and mmap2 adapters recognize MAP_STACK, MAP_NORESERVE,
+MAP_DENYWRITE and MAP_EXECUTABLE as hints. Anonymous mappings ignore the fd
+and aligned offset. MAP_FIXED_NOREPLACE checks the exact address under mm
+on each placement pass. A collision with a page record, reserved area or
+module mapping returns EEXIST. Write-only Linux requests use read/write
+translations. The ban on writable executable pages still applies.
+
+A fresh Linux private anonymous PROT_NONE mapping larger than 48 pages
+can occupy a `page_unbacked` area without page records, promises or leaf
+translations. Placement, stack growth, brk, RLIMIT_AS and procfs include
+this space. Fork copies the area. A fixed mapping replaces its slice and
+munmap can cut holes. Mprotect that grants access builds the new records
+and reserves backing before publication. A failed page-table update
+refunds the promises. Changing an already backed page to PROT_NONE keeps
+its contents. This does not expand the architecture's user window.
+
+See [memory advice](../abi/linux-seek.md#allocation-and-access-hints)
+and the [program comparison](../qualification/LINUX_PROGRAMS.md).
 
 The regular files of all RAM filesystems and memfds share the native file store. File growth
 allocates whole user frames on demand at resize or write time. These

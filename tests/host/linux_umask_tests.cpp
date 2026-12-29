@@ -305,20 +305,26 @@ void limits(Kernel& kernel, sched::ProcessId parent, usize number_slot, std::arr
     };
     // The caller under its own number, its limits and what is not enforced.
     CHECK(get(files, open_max, open_max) && get(3, 8u << 20, most) && get(2, most, most) && get(space, most, most));
-    CHECK(get(processes, most, most) && get(0, most, most) && get(4, 0, 0) && get(15, most, most));
+    CHECK(get(processes, most, most) && get(0, most, most) && get(4, 0, most) && get(15, most, most));
     CHECK(raw(O::prlimit64, {pid, files, 0, out}) == 0 && got(8, false) == open_max);
     CHECK(raw(O::prlimit64, {pid + 1000, files, 0, out}) == -3 && raw(O::prlimit64, {0, 16, 0, out}) == -22);
     CHECK(raw(O::prlimit64, {0, files, 0, 0}) == 0);
     CHECK(raw(O::prlimit64, {0, files, 0, 8}) == -14 && raw(O::prlimit64, {0, files, 8, 0}) == -14);
     // Rules: soft above hard, the table's size, what nothing enforces.
     CHECK(set(files, 9, 8) == -22 && set(files, open_max, open_max + 1) == -1 && get(files, open_max, open_max));
-    CHECK(set(4, 0, most) == 0 && set(4, most, most) == -22 && set(0, 5, 5) == -22 && set(0, most, most) == 0);
+    CHECK(
+        set(4, 0, most) == 0 && set(4, most, most) == 0 && get(4, most, most) && set(4, 0, most) == 0
+        && set(0, 5, 5) == 0 && get(0, 5, 5) && set(0, most, most) == 0
+    );
     // Old and new in one call.
     put(8, 6, open_max);
     CHECK(raw(O::prlimit64, {0, files, in, out}) == 0 && got(8, false) == open_max && get(files, 6, open_max));
     // The soft limit bounds every number handed out; a child inherits it.
     auto child = kernel.posix().fork(parent);
-    CHECK(child && kernel.posix().activate(child.value()));
+    CHECK(
+        child && raw(O::prlimit64, {child.value(), files, 0, out}) == 0 && got(8, false) == 6
+        && kernel.posix().activate(child.value())
+    );
     pid = child.value();
     CHECK(get(files, 6, open_max));
     std::array<posix::Fd, 8> opened{};

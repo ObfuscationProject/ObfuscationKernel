@@ -34,7 +34,8 @@ struct RecordLockCodec
 
     static constexpr bool matches(u32 command, bool fcntl64)
     {
-        return command == get || command == 6 || command == 7 || (fcntl64 && wide_command(command));
+        return ((fcntl64 || !narrow) && command >= 36 && command <= 38) || command == get || command == 6
+               || command == 7 || (fcntl64 && wide_command(command));
     }
 
     template <class Read, class Write, class Relative = std::nullptr_t>
@@ -52,9 +53,10 @@ struct RecordLockCodec
         i64 position_base = 0
     )
     {
-        const bool query = command == get || command == get64;
-        const bool wait = command == 7 || command == get64 + 2;
-        const usize width = narrow && !wide_command(command) ? 4 : 8;
+        const bool ofd = command >= 36 && command <= 38;
+        const bool query = command == 36 || command == get || command == get64;
+        const bool wait = command == 38 || command == 7 || command == get64 + 2;
+        const usize width = narrow && !ofd && !wide_command(command) ? 4 : 8;
         const usize start = width == 4 || Profile == P::i386 ? 4 : 8;
         const usize pid = start + width * 2;
         const usize size = Profile == P::mips && width == 4 ? 36 : start == 8 ? 32 : pid + 4;
@@ -87,7 +89,7 @@ struct RecordLockCodec
         };
         const auto type = static_cast<u16>(field(0, 2));
         const auto whence = field(2, 2);
-        if (type > 2 || (query && type == 2) || whence > 2)
+        if ((ofd && field(pid, 4)) || type > 2 || (query && type == 2) || whence > 2)
         {
             return -22;
         }
@@ -152,6 +154,11 @@ struct RecordLockCodec
         }
         sched::RecordLock
             request{sched::lock_file_key(pin.id(), *pin.get()), process.pid(), &process.resources(), first, last, type};
+        if (ofd)
+        {
+            request.pid = ~u64{};
+            request.owner = pin.get();
+        }
         if (wait)
         {
             return blocking_lock(scheduler, process, pin, fd, request, 0, complete);

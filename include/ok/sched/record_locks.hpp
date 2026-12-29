@@ -8,7 +8,7 @@ namespace ok::sched
 struct RecordLock
 {
     u64 key{}, pid{};
-    const ProcessResources* owner{};
+    const void* owner{};
     i64 first{}, last{};
     u16 type{2};
     u32 uid{};
@@ -141,7 +141,8 @@ public:
         return true;
     }
 
-    bool close(const ProcessResources& owner, u64 key)
+    template <class Owner>
+    bool close(const Owner& owner, u64 key)
     {
         usize kept{};
         for (usize i = 0; i < count_; ++i)
@@ -161,7 +162,7 @@ public:
     template <class Pending>
     bool cycle(const RecordLock& request, Pending pending)
     {
-        std::array<const ProcessResources*, limit + 1> reached{};
+        std::array<const void*, limit + 1> reached{};
         usize total = 1;
         reached[0] = request.owner;
         for (auto& wait : waits)
@@ -170,6 +171,10 @@ public:
             {
                 wait = {};
             }
+        }
+        if (request.pid == ~u64{})
+        {
+            return false; // OFD waits do not participate in deadlock detection.
         }
         auto visit = [&](const RecordLock& wanted)
         {

@@ -535,6 +535,7 @@ Status SchedulerState::release_description(u16 id)
     // flock keys this release unlocked; their waiters are woken below.
     std::array<u64, max_flock_entries> unlocked_keys{};
     usize unlocked = 0;
+    u64 record_wake{};
     // The peers' wakes (pipe ends, PTY endpoints), owed from the change they
     // report until wake_waiters returned (spec 4.10).
     OwedWakeBatch owed{owed_wakes_};
@@ -589,6 +590,12 @@ Status SchedulerState::release_description(u16 id)
                 OK_PATH_COUNT(desktop_purges);
                 unlocked = desktop_objects_.purge_description(id, watches, unlocked_keys);
             }
+            const auto key = lock_file_key(id, *open);
+            if (record_locks_.close(*open, key))
+            {
+                record_wake = record_wait_key(key);
+                owed.owe(static_cast<u8>(ThreadWaitReason::device_read), record_wake);
+            }
             descriptions_.retire(id);
             for (usize index = 0; index < unlocked; ++index)
             {
@@ -598,6 +605,10 @@ Status SchedulerState::release_description(u16 id)
         }
     }
     notices.reset();
+    if (record_wake)
+    {
+        wake_waiters(ThreadWaitReason::device_read, record_wake);
+    }
     for (usize index = 0; index < unlocked; ++index)
     {
         wake_waiters(ThreadWaitReason::device_read, flock_wait_key(unlocked_keys[index]));
@@ -2010,7 +2021,7 @@ Result<std::array<i32, 2>> SchedulerState::create_unix_socketpair(
     return fds;
 }
 
-Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool nonblocking)
+Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool nonblocking, bool reserve)
 {
     if (pipe >= pipes_.size())
     {
@@ -2032,6 +2043,10 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         {
             return usize{0};
         }
+        if (buffer.splice_read)
+        {
+            return Status::would_block("pipe head reserved");
+        }
         if (buffer.size == 0)
         {
             if (buffer.shut || !pipe_has_endpoint(pipe, true))
@@ -2052,6 +2067,12 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         u16 record = invalid_description;
         count = unix_read_count(pipe, out.size(), record);
         buffer.transfer(0, out.first(count));
+        if (reserve)
+        {
+            // The provider may fail or accept only a prefix outside the pipe lock.
+            buffer.splice_read = count != 0;
+            return count;
+        }
         detached = consume_unix_bytes_locked(pipe, count, record);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
@@ -2061,6 +2082,33 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         record_resource_failure(release_unix_record(detached), -1, invalid_description, 0, false);
     }
     return count;
+}
+
+void SchedulerState::finish_splice(u16 pipe, usize consumed)
+{
+    OwedWakeBatch owed{owed_wakes_};
+    {
+        const PipeGuard guard(pipe_locks_[pipe]);
+        auto& buffer = pipes_[pipe];
+        if (!buffer.splice_read)
+        {
+            return;
+        }
+        buffer.splice_read = false;
+        // Only plain pipe ends can reserve a prefix.
+        consume_unix_bytes_locked(pipe, consumed, invalid_description);
+        owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
+        if (consumed)
+        {
+            owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
+        }
+    }
+    wake_waiters(ThreadWaitReason::pipe_read, pipe);
+    if (consumed)
+    {
+        announce_pipe(pipe, false);
+        wake_waiters(ThreadWaitReason::pipe_write, pipe);
+    }
 }
 
 Result<usize> SchedulerState::write_pipe(

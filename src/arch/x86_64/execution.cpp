@@ -294,8 +294,15 @@ void fill_descriptors(CpuLocal& cpu, uptr rsp0, uptr ist)
 
 void install_gate(usize vector, uptr entry, u8 ist = 0)
 {
-    idt[vector] =
-        {static_cast<u16>(entry), 0x08, ist, 0x8e, static_cast<u16>(entry >> 16), static_cast<u32>(entry >> 32), 0};
+    idt[vector] = {
+        static_cast<u16>(entry),
+        0x08,
+        ist,
+        static_cast<u8>(vector == 3 || vector == 4 ? 0xee : 0x8e),
+        static_cast<u16>(entry >> 16),
+        static_cast<u32>(entry >> 32),
+        0
+    };
 }
 
 Space* storage(const AddressSpace& space)

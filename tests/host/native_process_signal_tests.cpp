@@ -690,7 +690,7 @@ void blocked_fatal(Kernel& kernel)
         thread(kernel, g.pid, tid).syscall_pending = true;
         kernel.scheduler().settle_park(0, sched::WaitClass::none, false);
     }
-    expect(kill(kernel, sender, g.pid, 10) == -95);
+    expect(kill(kernel, sender, g.pid, 10) == 0 && shared(kernel, g).pending_mask().contains(10));
     // A terminating default no thread can take now is the Linux fatal shortcut.
     expect(kill(kernel, sender, g.pid, 15) == 0 && native::private_signal_find(g.pid)->deferred_fatal == 15);
     expect(!shared(kernel, g).pending_mask().contains(15));

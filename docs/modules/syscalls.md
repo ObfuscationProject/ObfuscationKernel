@@ -9,7 +9,36 @@ the private TLS number separately and aliases select the first generated
 row. Holes retain the locked fallback, including separate socket decoders.
 Positioned vector calls remain locked and count in `other`. Identity reads
 use the selected thread. Realtime and monotonic reads use the clock record
-encoder directly. CPU clocks keep their scheduler accounting path.
+encoder directly. Linux MONOTONIC_RAW, MONOTONIC_COARSE and BOOTTIME
+use the monotonic provider. REALTIME_COARSE uses realtime. There is no
+suspend interval or clock slew to account for. CPU clocks keep their
+scheduler accounting path.
+
+The Linux getrandom adapter accepts NONBLOCK, RANDOM and INSECURE.
+RANDOM with INSECURE or unknown flags gives EINVAL. All valid requests
+use the same trusted source. A missing source returns EAGAIN for a
+nonempty read. The native flag contract is unchanged. See the
+[Linux program comparison](../qualification/LINUX_PROGRAMS.md).
+
+Linux clone checks incompatible thread, signal, namespace and PIDFD
+flags before task admission. Invalid combinations give EINVAL.
+Linux clone3 reads a target-endian record of 64 to 4096 bytes, checks
+extension bytes, and converts the stack base and size into the initial
+stack pointer. Pthread clones use the thread path. SIGCHLD forks and
+vfork-style spawns use the staged child path with optional TID stores,
+CLEAR_SIGHAND and a close-on-exec pidfd. Unsupported sharing patterns
+give ENOSYS. Linux rseq is absent and gives ENOSYS. The Linux adapter also routes
+[epoll_pwait2](desktop-abi.md), [FIOCLEX and FIONCLEX](../abi/linux-pipes.md)
+and [socket FIONREAD](network.md) through the existing services.
+
+Linux synchronous user exceptions enter the ordinary signal frame builder
+before the thread can resume. The architecture selects SIGILL, SIGTRAP,
+SIGFPE or SIGBUS and the corresponding code and address. Alignment traps
+bypass demand paging. A failed translation or protection check gives
+SIGSEGV with MAPERR or ACCERR, or SIGBUS for a file backing error. A
+blocked or ignored synchronous fault terminates the faulting process.
+See the [fault matrix](../qualification/LINUX_PROGRAMS.md#linux-613-interface-checks).
+
 The [bounded return](scheduler.md#bounded-return) applies to both
 personalities and preserves the forced kernel-lock option.
 

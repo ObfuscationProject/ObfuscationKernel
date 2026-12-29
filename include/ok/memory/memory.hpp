@@ -34,6 +34,7 @@ enum PagePermission : usize
     page_no_cache = 1u << 6,
     page_copy_on_write = 1u << 7,
     page_shared = 1u << 8,
+    page_unbacked = 1u << 9, // VM area only, no page records or frame promises.
 };
 
 struct VmArea
