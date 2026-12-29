@@ -367,6 +367,11 @@ Status SimpleDiskFileSystem::write_file(std::string_view path, std::span<const s
             return allocation.status();
         }
         start_block = allocation.value();
+        // The new extent may overlap the old file.
+        if (auto status = device_->prepare_write(start_block, required_blocks * driver::block_sector_size); !status)
+        {
+            return status;
+        }
 
         Block block{};
         usize written = 0;

@@ -293,6 +293,18 @@ Status Kernel::boot(KernelConfig config)
         {
             return status;
         }
+        if (auto status = gui_module_.compositor().bind_storage(memory_.objects()); !status)
+        {
+            return status;
+        }
+        if (auto status = ram_block_driver_.bind_storage(memory_.objects()); !status)
+        {
+            return status;
+        }
+        if (auto status = virtio_block_driver_.bind_storage(memory_.objects()); !status)
+        {
+            return status;
+        }
         if (auto status = native_tcp_.endpoints().attach_storage(memory_.objects()); !status)
         {
             return status;
@@ -455,7 +467,9 @@ Status Kernel::boot(KernelConfig config)
     {
         return status;
     }
-    if (auto status = gui_module_.compositor().play_startup_animation(); !status.ok())
+    // A missing splash surface must not prevent text boot.
+    if (auto status = gui_module_.compositor().play_startup_animation();
+        !status && status.code() != StatusCode::no_memory)
     {
         return status;
     }
