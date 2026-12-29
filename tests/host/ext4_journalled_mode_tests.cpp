@@ -122,7 +122,9 @@ void codec(const posix::FileStatus& value)
         }
         return v;
     };
-    CHECK(load(0, 4) == 0x7ff && load(28, 2) == value.mode && load(32, 8) == value.attributes.inode);
+    const bool mounted = value.mount_id != fs::VirtualFileSystem::automatic_mount_id;
+    CHECK(load(0, 4) == (mounted ? 0x17ffu : 0x7ffu) && (!mounted || load(144, 8) == value.mount_id));
+    CHECK(load(28, 2) == value.mode && load(32, 8) == value.attributes.inode);
     CHECK(load(48, 8) == value.blocks && load(96, 8) == static_cast<u64>(value.attributes.change.seconds));
     CHECK(load(104, 4) == value.attributes.change.nanoseconds);
     auto invalid = value;
