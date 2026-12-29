@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 using namespace ok;
 namespace native = ok::user::native;
@@ -238,7 +239,8 @@ T get(usize offset)
 
 struct PagePressure
 {
-    std::array<native::NativePagePool::Lease, native::kernel_reserve_pages> held{};
+    // On the heap: several of these in one function would exceed the stack.
+    std::vector<native::NativePagePool::Lease> held{native::kernel_reserve_pages};
     usize count{};
 
     explicit PagePressure(usize spare)
