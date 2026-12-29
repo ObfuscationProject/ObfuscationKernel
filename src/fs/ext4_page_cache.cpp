@@ -21,6 +21,7 @@
 #include "mapped_file.hpp"
 #include "ok/arch/bytes.hpp"
 #include "ok/fs/ext4/layout.hpp"
+#include "path_metrics.hpp"
 
 #include <new>
 
@@ -41,11 +42,6 @@ std::byte* bytes_of(const memory::PhysicalFrame& frame)
     return reinterpret_cast<std::byte*>(frame.address);
 }
 
-bool is_dirty(const FilePageCache& cache, u64 index)
-{
-    auto next = cache.next_dirty(index);
-    return next && next.value() == index;
-}
 } // namespace
 
 Status Ext4FileSystem::cache_bind(memory::MemoryManager* memory, u32 pages)
@@ -92,6 +88,14 @@ Result<memory::PhysicalFrame> Ext4FileSystem::cache_page(
     if (auto found = node.cache_.lookup(index); found)
     {
         return found;
+    }
+    if (report_.dirty_pages && cache_pressure())
+    {
+        OK_PATH_COUNT(pressure_drains);
+        if (auto status = cache_reclaim(); !status)
+        {
+            return status;
+        }
     }
     auto frame = node.cache_.obtain(index);
     if (!frame && frame.status().code() == StatusCode::no_memory)
@@ -255,19 +259,42 @@ Status Ext4FileSystem::fill_run(Ext4Node& node, u64 index, std::byte* first, u32
     return {};
 }
 
+void Ext4Node::observe(u32 page)
+{
+    if (page != last_page_)
+    {
+        const bool sequential = page && page - 1 == last_page_;
+        const usize next = sequential ? 2 * ahead_ + 1 : 0;
+        ahead_ = next < block::Batch::capacity ? next : block::Batch::capacity - 1;
+        last_page_ = page;
+    }
+}
+
+bool Ext4FileSystem::resident(Ext4Node& node, usize offset, std::span<std::byte> out)
+{
+    if (out.size() <= positioned_bytes && node.cache_.read_resident(offset, out))
+    {
+        const auto last = (offset + out.size() - 1) / page_bytes;
+        for (auto page = offset / page_bytes; page <= last; ++page)
+        {
+            node.observe(static_cast<u32>(page));
+        }
+        return true;
+    }
+    return false;
+}
+
 Status Ext4FileSystem::cache_read(Ext4Node& node, u32 ino, const Inode& inode, usize offset, std::span<std::byte> out)
 {
+    if (resident(node, offset, out))
+    {
+        return {};
+    }
     for (usize done = 0; done < out.size();)
     {
         const usize position = offset + done;
         const auto page = static_cast<u32>(position / page_bytes);
-        if (page != node.last_page_)
-        {
-            const bool sequential = page && page - 1 == node.last_page_;
-            const usize next = sequential ? 2 * node.ahead_ + 1 : 0;
-            node.ahead_ = next < block::Batch::capacity ? next : block::Batch::capacity - 1;
-            node.last_page_ = page;
-        }
+        node.observe(page);
         auto frame = cache_page(node, ino, inode, page, node.ahead_);
         if (!frame)
         {
@@ -297,6 +324,53 @@ Status Ext4FileSystem::cache_write(
     Ext4Node::WritePrefix* prefix
 )
 {
+    // An overwrite in one checked extent needs neither allocation nor
+    // intermediate inode saves. Cold and sparse writes keep prefix accounting.
+    if (in.size() <= positioned_bytes && offset + in.size() <= le32(inode.data() + 4))
+    {
+        u32 run{};
+        auto block = map(inode, static_cast<u32>(offset / block_size_), ino, false, &run);
+        if (!block)
+        {
+            return block.status();
+        }
+        if (block.value() && u64{run} * block_size_ >= offset % block_size_ + in.size())
+        {
+            auto copied = node.cache_.overwrite_resident(offset, in);
+            if (copied)
+            {
+                node.cache_dirty_ = true;
+                report_.dirty_pages += static_cast<u32>(copied.value());
+                if (maintained())
+                {
+                    if (auto status = save_inode(ino, inode); !status)
+                    {
+                        return io_status(status);
+                    }
+                }
+                else if (io_ino_ != ino)
+                {
+                    io_record_ = inode;
+                    io_ino_ = ino;
+                }
+                undo_checkpoint();
+                if (prefix)
+                {
+                    prefix->observe(report_.commits);
+                    prefix->accepted = in.size();
+                }
+                if (mapped::operations)
+                {
+                    mapped::operations->written(node, offset, in);
+                }
+                return {};
+            }
+            if (copied.status().code() != StatusCode::not_found)
+            {
+                return io_status(copied.status());
+            }
+        }
+    }
     for (usize done = 0; done < in.size();)
     {
         const usize position = offset + done;
@@ -321,7 +395,17 @@ Status Ext4FileSystem::cache_write(
         {
             return frame.status();
         }
-        for (u32 logical = first; logical <= last; ++logical)
+        bool deferred{};
+        if (!done && !offset && in.size() <= page_bytes && !le32(inode.data() + 4))
+        {
+            auto reserve = reserve_small(ino, inode);
+            if (!reserve)
+            {
+                return reserve.status();
+            }
+            deferred = reserve.value();
+        }
+        for (u32 logical = first; !deferred && logical <= last; ++logical)
         {
             auto mapped = map(inode, logical, ino);
             if (!mapped)
@@ -342,13 +426,13 @@ Status Ext4FileSystem::cache_write(
                 return status;
             }
         }
-        const bool was_dirty = is_dirty(node.cache_, index);
-        bulk::copy(bytes_of(frame.value()) + within, in.data() + done, length);
-        if (auto status = node.cache_.mark_dirty(index); !status)
+        auto dirty = node.cache_.dirty_frame(frame.value());
+        if (!dirty)
         {
-            return status;
+            return io_status(dirty.status());
         }
-        if (!was_dirty)
+        bulk::copy(bytes_of(frame.value()) + within, in.data() + done, length);
+        if (dirty.value())
         {
             ++report_.dirty_pages;
         }
@@ -365,6 +449,11 @@ Status Ext4FileSystem::cache_write(
         if (auto status = save_inode(ino, inode); !status.ok())
         {
             return status;
+        }
+        if (deferred)
+        {
+            OK_PATH_COUNT(delayed_files);
+            delayed_.files[delayed_.count++] = ino;
         }
         // This page is part of the batch now; only later pages can be undone.
         undo_checkpoint();
@@ -453,10 +542,13 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
         {
             return frame.status();
         }
-        const bool submitted = !fresh_only && node.cache_.submitted(index);
-        const auto before = state.blocks;
-        for (auto& k = cursor.block; !submitted && k < per; ++k)
+        const u8 submitted = fresh_only ? 0 : node.cache_.submitted_blocks(index);
+        for (auto& k = cursor.block; k < per; ++k)
         {
+            if (submitted & (1u << k))
+            {
+                continue;
+            }
             const u64 logical = index * per + k;
             if (logical * block_size_ >= size)
             {
@@ -506,6 +598,15 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
             {
                 state.writes[state.count++] = {sector, {bytes, block_size_}};
             }
+            if (fresh_only)
+            {
+                if (!state.pages || state.completed[state.pages - 1] != index)
+                {
+                    state.completed[state.pages] = index;
+                    state.masks[state.pages++] = 0;
+                }
+                state.masks[state.pages - 1] |= static_cast<u8>(1u << k);
+            }
             ++state.blocks;
             if (!queue_ && k + 1 < per)
             {
@@ -515,8 +616,7 @@ Result<Ext4FileSystem::WritebackStep> Ext4FileSystem::cache_writeback(
         }
         cursor.block = 0;
         cursor.page = index + 1;
-        // A sub-page block can share a page with committed data.
-        if (!fresh_only || (per == 1 && state.blocks != before))
+        if (!fresh_only)
         {
             state.completed[state.pages++] = index;
         }
@@ -556,7 +656,7 @@ Status Ext4FileSystem::complete_writeback(bool ordered)
     for (usize i = 0; i < state.pages; ++i)
     {
         const auto page = state.completed[i];
-        if (auto status = ordered ? cache.mark_submitted(page) : cache.mark_clean(page); !status)
+        if (auto status = ordered ? cache.mark_submitted(page, state.masks[i]) : cache.mark_clean(page); !status)
         {
             return status;
         }
@@ -664,6 +764,13 @@ void Ext4FileSystem::cache_drop(Ext4Node& node)
     node.cache_dirty_ = false;
 }
 
+bool Ext4FileSystem::cache_pressure() const
+{
+    const auto& frames = cache_memory_->frames();
+    return cache_account_.used() >= cache_account_.limit()
+           || frames.free_frames() <= cache_memory_->objects().reserve_frames() + frames.total_frames() / 32 + 1;
+}
+
 Status Ext4FileSystem::cache_reclaim()
 {
     usize evicted = 0;
@@ -686,7 +793,7 @@ Status Ext4FileSystem::cache_reclaim()
     };
     // Clean pages equal their home blocks: a reader of more than the cache
     // holds drops them without a commit. Only a mostly dirty cache flushes.
-    if (auto status = evict(); !status || evicted * 8 >= cache_account_.limit())
+    if (auto status = evict(); !status || (evicted && evicted * 8 >= cache_account_.limit()))
     {
         return status;
     }

@@ -432,10 +432,23 @@ directories. For stat, ext4 and FAT opt into reusing the last component's
 checked metadata during that walk. A mount crossing discards it. Symlink
 expansion, search permissions and retained-reference cleanup still apply.
 
-FAT caches the last successful range of up to 4 KiB under the volume
+A scalar positioned transfer can stage up to 64 KiB for providers that
+opt in through `positioned_range()` and for native shared files. Two
+nonblocking staging buffers bound this memory. Contention, append,
+unsupported providers and a failed wide user copy use the ordinary
+4 KiB chunks. A failed read copy retries smaller pieces to preserve the
+accessible prefix.
+
+FAT caches the last successful range of up to 64 KiB under the volume
 gate. A contained read on that node skips chain traversal and sector
 reads. A miss invalidates the range before loading, and every sector
 write invalidates it before dispatch, including a write that fails.
+A contained overwrite of validated sectors reuses their addresses and
+unmodified bytes. It publishes the updated range only after success.
+Overwriting valid bytes leaves directory size and valid length intact.
+A tagged device can merge adjacent cached sectors up to its transfer
+limit. FAT drains the batch before releasing its volume gate. A device
+without a queue keeps individual sector writes.
 The [ext4 read window](ext4-storage.md#sequential-reads) uses charged
 file pages shared by reads, executable loading and shared mapping fills.
 
@@ -443,8 +456,13 @@ file pages shared by reads, executable loading and shared mapping fills.
 
 RAM nodes inspect the backing handle and copy inline data under one
 node lock. A backed read releases that lock before entering storage.
-A shared-memory read contained in one page resolves and validates its
-frame once. Multi-page reads still check the whole range before copying.
+A non-append descriptor write holds the backing through its description.
+It samples the explicit timestamp generation before copying, then locks
+the inode once to update ctime and, if the generation still matches, mtime.
+Shared-memory reads and in-size writes up to 64 KiB resolve each frame
+once and validate the entire range in one page-pool hold. Exclusive
+frames without mappings, pins or aliases use bulk copies across contiguous
+runs. Shared views keep their atomic access rules.
 
 When the native runtime mounts /dev/shm, it also binds the storage of every
 RAM filesystem of the VFS. From then on each new regular file, in `/tmp` and

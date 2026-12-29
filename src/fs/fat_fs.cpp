@@ -1,11 +1,43 @@
 #include "ok/fs/fat_fs.hpp"
 
 #include "inotify.hpp"
+#include "ok/block/submission.hpp"
+#include "path_metrics.hpp"
 
 namespace ok::fs
 {
 namespace
 {
+Status write_runs(driver::BlockQueue& queue, std::span<const u64> sectors, const std::byte* data)
+{
+    const auto limit = queue.limits().bytes / 512;
+    block::Batch batch;
+    while (!sectors.empty())
+    {
+        batch.reset();
+        for (usize i = 0; i < block::Batch::capacity && !sectors.empty(); ++i)
+        {
+            usize run = 1;
+            while (run < sectors.size() && run < limit && sectors[run] == sectors[0] + run)
+            {
+                ++run;
+            }
+            if (auto status = batch.add({driver::BlockTransfer::Kind::write, sectors[0], {}, {data, run * 512}});
+                !status)
+            {
+                return status;
+            }
+            data += run * 512;
+            sectors = sectors.subspan(run);
+        }
+        if (auto status = batch.drain(queue); !status)
+        {
+            return status;
+        }
+    }
+    return {};
+}
+
 u16 r16(const std::byte* p)
 {
     return std::to_integer<u16>(p[0]) | (std::to_integer<u16>(p[1]) << 8);
@@ -191,7 +223,7 @@ Status FatFileSystem::read_sector(u64 s, Sector& out) const
     return device_->read_blocks(s, out);
 }
 
-Status FatFileSystem::write_sector(u64 s, const Sector& in)
+Status FatFileSystem::write_sector(u64 s, std::span<const std::byte, 512> in)
 {
     if (!writable_ || failed_)
     {
@@ -1595,11 +1627,12 @@ Result<usize> FatFileSystem::read(const FatNode& node, u64 offset, std::span<std
     {
         return usize{0};
     }
-    const usize room = destination.size() < max_file_data ? destination.size() : max_file_data;
+    const usize room = destination.size() < positioned_bytes ? destination.size() : positioned_bytes;
     const usize count = node.size_ - offset < room ? static_cast<usize>(node.size_ - offset) : room;
     if (cached_node_ == &node && offset >= cached_offset_ && offset - cached_offset_ <= cached_.size
         && count <= cached_.size - (offset - cached_offset_))
     {
+        OK_PATH_COUNT(fat_hits);
         bulk::copy(destination.data(), cached_.data.data() + (offset - cached_offset_), count);
         return count;
     }
@@ -1629,8 +1662,13 @@ Result<usize> FatFileSystem::read(const FatNode& node, u64 offset, std::span<std
         {
             return base.status();
         }
-        Sector s{};
-        if (auto st = read_sector(base.value() + (at % cb) / 512, s); !st)
+        Sector s;
+        const auto sector = base.value() + (at % cb) / 512;
+        if (!(offset % 512))
+        {
+            out.sectors[copied / 512] = sector;
+        }
+        if (auto st = read_sector(sector, s); !st)
         {
             return st;
         }
@@ -1671,6 +1709,45 @@ Status FatFileSystem::write(FatNode& node, u64 offset, std::span<const std::byte
         return st;
     }
     const u64 end = offset + bytes.size();
+    // A complete validated sector supplies both the address and untouched bytes.
+    if (cached_node_ == &node && !(cached_offset_ % 512) && offset >= cached_offset_ && end <= node.valid_
+        && end - cached_offset_ <= cached_.size / 512 * 512)
+    {
+        const usize start = static_cast<usize>(offset - cached_offset_);
+        bulk::copy(cached_.data.data() + start, bytes.data(), bytes.size());
+        const auto first = start / 512, last = (start + bytes.size() - 1) / 512;
+        auto* queue = first == last ? nullptr : device_->block_queue();
+        if (queue && queue->limits().depth && queue->limits().bytes >= 512)
+        {
+            // Cached sectors are valid, disjoint and already allocated.
+            cached_node_ = nullptr;
+            ++write_sequence_;
+            if (auto status = write_runs(
+                    *queue,
+                    {cached_.sectors.data() + first, last - first + 1},
+                    cached_.data.data() + first * 512
+                );
+                !status)
+            {
+                failed_ = true;
+                return status;
+            }
+        }
+        else
+        {
+            for (usize i = first; i <= last; ++i)
+            {
+                const std::span<const std::byte, 512> sector(cached_.data.data() + i * 512, 512);
+                if (auto status = write_sector(cached_.sectors[i], sector); !status)
+                {
+                    return status;
+                }
+            }
+        }
+        cached_node_ = &node;
+        OK_PATH_COUNT(fat_hits);
+        return {};
+    }
     if (end > node.size_)
     {
         if (auto st = resize(node, end); !st)
@@ -1704,19 +1781,23 @@ Status FatFileSystem::write(FatNode& node, u64 offset, std::span<const std::byte
             return base.status();
         }
         const u64 sector = base.value() + (at % cb) / 512;
-        Sector s{};
-        if (auto st = read_sector(sector, s); !st)
-        {
-            return st;
-        }
+        Sector s;
         usize chunk = 512 - at % 512;
         if (chunk > bytes.size() - copied)
         {
             chunk = bytes.size() - copied;
         }
-        for (usize i = 0; i < chunk; ++i)
+        if (chunk != 512)
         {
-            s[at % 512 + i] = bytes[copied + i];
+            if (auto st = read_sector(sector, s); !st)
+            {
+                return st;
+            }
+        }
+        bulk::copy(s.data() + at % 512, bytes.data() + copied, chunk);
+        if (!(offset % 512) && bytes.size() <= positioned_bytes)
+        {
+            cached_.sectors[copied / 512] = sector;
         }
         if (auto st = write_sector(sector, s); !st)
         {
@@ -1727,8 +1808,19 @@ Status FatFileSystem::write(FatNode& node, u64 offset, std::span<const std::byte
     if (end > node.valid_)
     {
         node.valid_ = end;
+        if (auto status = publish(node); !status)
+        {
+            return status;
+        }
     }
-    return publish(node);
+    if (bytes.size() <= positioned_bytes)
+    {
+        cached_offset_ = offset;
+        cached_.size = bytes.size();
+        bulk::copy(cached_.data.data(), bytes.data(), bytes.size());
+        cached_node_ = &node;
+    }
+    return {};
 }
 
 Result<Node*> FatFileSystem::create(FatNode& parent, std::string_view name, const InitialNodeAttributes& attributes)

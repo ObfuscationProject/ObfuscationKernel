@@ -112,6 +112,10 @@ It follows the allocation contract below:
 
 The node-owned [page cache skeleton](filesystem.md#page-cache-skeleton) draws its
 pages from the same allocator (kind `page_cache`) and its index from this slab.
+Durable ext4 checks page charges and free frames before a cache miss
+allocates. Its [write-back tickets](ext4-storage.md#what-can-be-pending)
+drain dirty data outside the allocator. Reclaim in the allocator itself
+still releases only eligible clean pages.
 
 Native modules allocate through `ModuleMemory` (`ok/memory/module_memory.hpp`,
 [module services](module-services.md)):

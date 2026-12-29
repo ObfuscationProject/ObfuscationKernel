@@ -27,45 +27,20 @@ memory::MemoryManager* storage_page_memory()
 
 namespace
 {
-StorageHousekeeping housekeeping_hook{};
-void* housekeeping_context{};
-u64 housekeeping_last{};
-bool housekeeping_ran{};
-SyncTicket periodic{};
-} // namespace
+struct StorageWork
+{
+    StorageHousekeeping hook{};
+    void* context{};
+    u64 last{};
+    bool ran{};
+    SyncTicket ticket{};
+};
 
-void set_storage_housekeeping(StorageHousekeeping hook, void* context)
-{
-    if (periodic.mount)
-    {
-        static_cast<void>(periodic.poll(true));
-    }
-    periodic = {};
-    housekeeping_hook = hook;
-    housekeeping_context = context;
-    storage_deadline = hook ? 0 : ~u64{0};
-    housekeeping_ran = false;
-}
+std::array<StorageWork, 8> volumes{};
 
-Status stop_storage_housekeeping()
+Status advance_storage(StorageWork& work, u64 now_ns)
 {
-    housekeeping_hook = nullptr;
-    housekeeping_context = nullptr;
-    storage_deadline = ~u64{0};
-    if (!periodic.mount)
-    {
-        return {};
-    }
-    // The driver bounds each request by its own deadline. A limit here would
-    // give up on a slow but healthy disk, and a failed boundary is final.
-    const smp::SpinningScope spinning;
-    return periodic.poll(true);
-}
-
-namespace
-{
-Status advance_storage(u64 now_ns)
-{
+    auto& [housekeeping_hook, housekeeping_context, housekeeping_last, housekeeping_ran, periodic] = work;
     if (!housekeeping_hook)
     {
         return Status::success();
@@ -124,21 +99,90 @@ Status advance_storage(u64 now_ns)
 
 } // namespace
 
+Status add_storage_housekeeping(StorageHousekeeping hook, void* context)
+{
+    if (!hook)
+    {
+        return Status::invalid_argument();
+    }
+    StorageWork* available{};
+    for (auto& work : volumes)
+    {
+        if (work.hook && work.context == context)
+        {
+            return Status::already_exists();
+        }
+        if (!available && !work.hook)
+        {
+            available = &work;
+        }
+    }
+    if (!available)
+    {
+        return Status::no_memory("storage housekeeping slots exhausted");
+    }
+    *available = {hook, context};
+    storage_deadline = 0;
+    return {};
+}
+
+Status stop_storage_housekeeping()
+{
+    storage_deadline = ~u64{0};
+    Status status{};
+    const smp::SpinningScope spinning;
+    for (auto& work : volumes)
+    {
+        if (work.ticket.mount)
+        {
+            if (auto drained = work.ticket.poll(true); !drained && status)
+            {
+                status = drained;
+            }
+        }
+        work = {};
+    }
+    return status;
+}
+
+void set_storage_housekeeping(StorageHousekeeping hook, void* context)
+{
+    static_cast<void>(stop_storage_housekeeping());
+    if (hook)
+    {
+        static_cast<void>(add_storage_housekeeping(hook, context));
+    }
+}
+
 Status run_storage_housekeeping(u64 now_ns)
 {
-    const auto status = advance_storage(now_ns);
-    if (!housekeeping_hook)
+    Status result{};
+    storage_deadline = ~u64{0};
+    // A pending tag on one device must not consume another device's turn.
+    for (auto& work : volumes)
     {
-        storage_deadline = ~u64{0};
-        return status;
+        if (!work.hook)
+        {
+            continue;
+        }
+        if (auto status = advance_storage(work, now_ns); !status && result)
+        {
+            result = status;
+        }
+        if (!work.hook)
+        {
+            continue;
+        }
+        const auto& ticket = work.ticket;
+        const auto start = ticket.mount ? now_ns : work.last;
+        const u64 delay = ticket.mount ? 1'000'000 : storage_housekeeping_interval_ns;
+        const auto next = ticket.mount && !ticket.waiting ? 0 : (start > ~u64{0} - delay ? ~u64{0} : start + delay);
+        if (next < storage_deadline)
+        {
+            storage_deadline = next;
+        }
     }
-    // A yielded slice needs CPU time. For device waits the IRQ may arrive
-    // earlier, but a missed edge must not leave the journal asleep.
-    constexpr u64 retry_ns = 1'000'000;
-    const auto start = periodic.mount ? now_ns : housekeeping_last;
-    const auto delay = periodic.mount ? retry_ns : storage_housekeeping_interval_ns;
-    storage_deadline = periodic.mount && !periodic.waiting ? 0 : (start > ~u64{0} - delay ? ~u64{0} : start + delay);
-    return status;
+    return result;
 }
 
 FilePageCache::~FilePageCache()
@@ -337,15 +381,109 @@ Status FilePageCache::mark_dirty(u64 index)
     return Status::success();
 }
 
-Status FilePageCache::mark_submitted(u64 index)
+bool FilePageCache::read_resident(usize offset, std::span<std::byte> out) const
+{
+    constexpr usize page = 4096;
+    const usize first = offset / page;
+    const usize count = (offset % page + out.size() + page - 1) / page;
+    const usize at = position(first);
+    // A sorted index with unique keys cannot have a hole between these endpoints.
+    if (!count || count > count_ - at || entries_[at].index != first
+        || entries_[at + count - 1].index != first + count - 1)
+    {
+        return false;
+    }
+    OK_PATH_COUNT(page_lookups);
+    OK_PATH_COUNT(range_reads);
+    usize within = offset % page;
+    for (usize i = 0; i < count;)
+    {
+        const auto start = entries_[at + i++].frame.address;
+        usize bytes = page;
+        while (i < count && entries_[at + i].frame.address == start + bytes)
+        {
+            bytes += page;
+            ++i;
+        }
+        const auto length = out.size() < bytes - within ? out.size() : bytes - within;
+        OK_PATH_COUNT(provider_copies);
+        bulk::copy(out.data(), reinterpret_cast<const void*>(start + within), length);
+        within = 0;
+        out = out.subspan(length);
+    }
+    return true;
+}
+
+Result<bool> FilePageCache::dirty_frame(const memory::PhysicalFrame& frame)
+{
+    auto* descriptor = memory_->frames().descriptor(frame);
+    if (!descriptor || !(descriptor->flags & uptodate_flag)
+        || descriptor->kind != static_cast<u8>(memory::PageKind::page_cache))
+    {
+        return Status::fault("invalid dirty file frame");
+    }
+    const bool fresh = !(descriptor->flags & dirty_flag);
+    descriptor->flags = static_cast<u8>((descriptor->flags | dirty_flag) & ~submitted_flag);
+    return fresh;
+}
+
+Result<usize> FilePageCache::overwrite_resident(usize offset, std::span<const std::byte> in)
+{
+    constexpr usize page = 4096;
+    const usize first = offset / page;
+    const usize count = (offset % page + in.size() + page - 1) / page;
+    const usize at = position(first);
+    if (!count || count > count_ - at || entries_[at].index != first
+        || entries_[at + count - 1].index != first + count - 1)
+    {
+        return Status::not_found();
+    }
+    OK_PATH_COUNT(page_lookups);
+    OK_PATH_COUNT(range_writes);
+    usize dirty{};
+    for (usize i = 0; i < count; ++i)
+    {
+        auto fresh = dirty_frame(entries_[at + i].frame);
+        if (!fresh)
+        {
+            return fresh.status();
+        }
+        dirty += fresh.value();
+    }
+    usize within = offset % page;
+    for (usize i = 0; i < count;)
+    {
+        const auto start = entries_[at + i++].frame.address;
+        usize bytes = page;
+        while (i < count && entries_[at + i].frame.address == start + bytes)
+        {
+            bytes += page;
+            ++i;
+        }
+        const auto length = in.size() < bytes - within ? in.size() : bytes - within;
+        OK_PATH_COUNT(provider_copies);
+        bulk::copy(reinterpret_cast<void*>(start + within), in.data(), length);
+        within = 0;
+        in = in.subspan(length);
+    }
+    return dirty;
+}
+
+Status FilePageCache::mark_submitted(u64 index, u8 mask)
 {
     auto* descriptor = memory_ ? state(index) : nullptr;
     if (!descriptor || !(descriptor->flags & dirty_flag))
     {
         return Status::invalid_argument("only a dirty page can be submitted");
     }
-    descriptor->flags |= submitted_flag;
+    descriptor->flags |= static_cast<u8>((mask & 15) << 2);
     return Status::success();
+}
+
+u8 FilePageCache::submitted_blocks(u64 index) const
+{
+    const auto* descriptor = memory_ ? state(index) : nullptr;
+    return descriptor ? (descriptor->flags & submitted_flag) >> 2 : 0;
 }
 
 bool FilePageCache::submitted(u64 index) const

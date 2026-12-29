@@ -286,8 +286,8 @@ void path_walks(const Bytes& image, bool mounted)
     CHECK(disk.trace.empty() && !work.ram_metadata && !work.crc_bytes && !work.page_probes);
     if (mounted)
     {
-        CHECK(work.operations == 32 && work.metadata == 32 && work.hits == 32);
-        CHECK(work.page_lookups == 96 && work.cache_bytes == 32 * 256);
+        CHECK(work.operations == 32 && !work.metadata && !work.hits);
+        CHECK(work.page_lookups == 32 && !work.cache_bytes && work.range_reads == 32);
     }
     else
     {
@@ -477,7 +477,7 @@ void path_walks(const Bytes& image, bool mounted)
         );
         if (round)
         {
-            CHECK(!deep && !start && m.hits == 46 && !m.crc_bytes);
+            CHECK(!deep && !start && m.hits == 43 && !m.crc_bytes);
         }
         std::printf("round=%d deep=%zu start=%zu\n", round, deep, start);
     }

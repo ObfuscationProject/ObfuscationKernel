@@ -783,7 +783,8 @@ Status shrink(fs::Node& node, usize size)
     return {};
 }
 
-constexpr fs::mapped::Operations operations{overlay, written, shrink, resized, flush};
+constexpr fs::mapped::Operations
+    operations{overlay, written, shrink, resized, flush, [](const fs::Node& node) { return find(node) != nullptr; }};
 
 Result<File*> open(fs::Node& node)
 {

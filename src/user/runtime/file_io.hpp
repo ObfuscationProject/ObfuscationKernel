@@ -118,6 +118,7 @@ inline constinit ThreadTable<Request> requests{};
 using Lock = smp::FineLock<smp::LockRank::file_requests>;
 inline constinit Lock lock{};
 inline constinit Request* owners{};
+inline constinit std::array<std::atomic<u32>, sched::max_processes> readers{};
 inline constinit ThreadTable<std::atomic<u32>> active{};
 inline constinit std::array<std::atomic<u32>, sched::max_processes> stops{};
 
@@ -231,7 +232,8 @@ inline bool prepare_stop(sched::SchedulerState& scheduler, sched::ProcessControl
     bool ready = true;
     {
         const Lock::Guard guard(lock);
-        stops[process.process_slot()].store(signal, std::memory_order_release);
+        stops[process.process_slot()].store(signal, std::memory_order_seq_cst);
+        ready = !readers[process.process_slot()].load(std::memory_order_seq_cst);
         scheduler.post_group_work(process);
         for (auto* item = owners; item;)
         {
@@ -1011,6 +1013,50 @@ i64 begin(
     const bool borrow = !source && !call.writing && !call.vectors.count && call.size <= sched::pipe_capacity
                         && (call.kind == Kind::positioned || call.kind == Kind::linux_positioned)
                         && !scheduler.shutdown_admission_closed();
+    if (borrow && !exec_drain[process.process_slot()])
+    {
+        // Pair with prepare_stop. A read has no FIFO claim and only a
+        // checkpoint can require a continuation for a single chunk.
+        auto& count = readers[process.process_slot()];
+        count.fetch_add(1, std::memory_order_seq_cst);
+        if (!stops[process.process_slot()].load(std::memory_order_seq_cst))
+        {
+            publish(request, {process.pid(), thread->tid}, process.thread_index(*thread));
+            linux_file_io::ProcessAccess access{kernel.posix(), process.resources(), fd, pin.get()};
+            const auto result = [&]
+            {
+                const fs::SyncScope scope(pin->node, request.sync);
+                return linux_file_io::positioned_rw<posix::PositionedWritePolicy::native>(
+                    access,
+                    false,
+                    fd,
+                    call.address,
+                    call.size,
+                    call.offset,
+                    call.limit
+                );
+            }();
+            if (!request.sync.mount)
+            {
+                request.caller = {};
+                active[request.index].store(0, std::memory_order_release);
+                count.fetch_sub(1, std::memory_order_release);
+                return result;
+            }
+            if (auto status = scheduler.retain_description(pin.id()); !status)
+            {
+                unpublish(request);
+                count.fetch_sub(1, std::memory_order_release);
+                return error(status);
+            }
+            request.description = pin.id();
+            request.fd = fd;
+            request.call = call;
+            count.fetch_sub(1, std::memory_order_release);
+            return park_sync(scheduler, request, complete);
+        }
+        count.fetch_sub(1, std::memory_order_release);
+    }
     if (!borrow)
     {
         if (auto status = scheduler.retain_description(pin.id()); !status)

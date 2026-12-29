@@ -22,6 +22,26 @@ adds a nonvirtual method. The shared memory store changes inline code.
 and the user ABI keep their layouts. The [virtio-blk adapter contract](../modules/drivers.md#tagged-block-io)
 describes tag ownership, progress, barriers and shutdown.
 
+### Cached transfers and group commit
+
+The follow-up on this branch keeps the ABI number unchanged too.
+
+| Export | Further change |
+| --- | --- |
+| `fs::Node` | Appends `positioned_range() const` with a false default. RAM, FAT and ext4 override it. Rebuild all providers and consumers. |
+| `fs::RamNode` | Overrides the existing `write_some` slot. Its timestamp generation is now an atomic 32-bit value. |
+| `fs::Ext4FileSystem` | Adds the last checked I/O inode, listing cursor, lazy access clock and up to 64 delayed inode numbers. The checkpoint gains log progress, descriptor state, home run counts and per-page submission masks. |
+| `fs::Ext4TimestampPolicy` and `fs::Ext4MountOptions` | Adds `relatime` after `maintained` and changes the default operation limit from 32 to 256. Field widths and option layout stay the same. |
+| `fs::FatFileSystem` | Cached bytes grow from 4096 to 65536 with 128 sector numbers. Check storage for enclosing objects. |
+| `fs::FilePageCache` | `mark_submitted(u64, u8 = 15)` replaces the one-argument symbol. New `submitted_blocks` returns the sub-block mask. Descriptor flag bits 2 through 5 hold that mask. |
+| Native page pool and shared files | Inline range validation and copying. No additional per-file fields. |
+| Positioned I/O and housekeeping | Two static 64 KiB staging buffers and up to eight independent housekeeping tickets. New `fs::add_storage_housekeeping`. |
+
+No further block driver interface change is required. The tagged driver must
+accept log writes, including isolated FUA when advertised, and poll them
+through the same completion path as data. A single-request device can
+continue to supply only the synchronous block interface.
+
 ## Hosted scope
 
 - `block_sessions_tests.cpp` covers bounds, saturation, partition translation,
@@ -40,7 +60,24 @@ describes tag ownership, progress, barriers and shutdown.
 - The POSIX ext4 `walks` mode counts provider entries, metadata reads,
   index probes, copies, timestamp decodes and RAM locks. The shared-file
   model bounds frame index work. FAT `metadata` checks device reads,
-  invalidation and retry. These counts measure work in the model.
+  invalidation and retry. FAT `queued` checks merging on contiguous
+  data sectors and drains late siblings on a failed write. These counts measure work in the model.
+- The split dispatcher measures single-byte, 4 KiB and 64 KiB scalar
+  pread and pwrite on backed RAM, FAT and ext4. It counts mock user
+  copies, provider calls and description retains. It also checks a denied
+  second output page and EOF after truncate.
+- The durable `metadata-work` mode counts writes, flushes, journal blocks,
+  payloads, provider admissions and commits. Standalone mutations include
+  an explicit directory barrier. Small-file fsync starts with a dirty file.
+  The editor has two barriers. The `install-work` mode creates and fills
+  64 files with one final directory sync. The group version joins two
+  fsync callers on one outstanding barrier. Each recorded
+  completion is a recovery cut. The model also checks a shared error,
+  pressure on two devices, a pending FUA and relative access time expiry.
+- `directory-work` creates and enumerates 10,000 files, bounds commits and
+  directory entries visited, and leaves a clean image for `e2fsck -fn`.
+  These are deterministic work counts. Guest instruction counts and
+  throughput require separate measurements.
 
 ## Guest checks
 
@@ -50,6 +87,9 @@ sequential and random reads, dirty write-back, sync and shutdown.
 Trace queue occupancy, transfer lengths, flushes, errors, DMA lifetime
 and IRQ or polling progress. Check restart and replay after power cuts.
 Exercise executable loads and shared faults with memory pressure.
-Repeat the warm 4 KiB pread and stat instruction measurements on one
+Repeat warm pread and pwrite at 1 byte, 4 KiB and 64 KiB for RAM, FAT
+and ext4, plus stat and the metadata workloads. Compare sequential and
+random throughput during background write-back and concurrent fsync on
+slow and fast devices. Measure retired instructions on one
 x86_64 CPU in release mode with the same timestamp policy and disk.
 Record guest evidence separately in ObfuscationEvidence.

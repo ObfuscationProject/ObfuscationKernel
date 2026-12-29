@@ -699,7 +699,7 @@ def main():
                '--cxx', args.cxx]).stdout.strip(), flush=True)
     app = tmp / 'ext4-durable-test'
     flags = ['-std=c++23', '-O1' if args.sanitize else '-O2', '-g', '-Wall', '-Wextra', '-Wpedantic', '-Werror',
-             '-DOK_ARCH_TARGET_X86_64', '-DOK_HOSTED_LOCK_MODEL', '-I' + str(ROOT / 'include')]
+             '-DOK_ARCH_TARGET_X86_64', '-DOK_HOSTED_LOCK_MODEL', '-DOK_HOST_PATH_METRICS', '-I' + str(ROOT / 'include')]
     if args.sanitize:
         flags += ['-fsanitize=address,undefined', '-fno-omit-frame-pointer']
     else:
@@ -708,6 +708,10 @@ def main():
     for report in tmp.glob('*ext4_extent_tree*.su'):
         check_inline_frame(report)
     print(f'compiled {app.name} ({"sanitized" if args.sanitize else "optimised"})', flush=True)
+    work = tmp / 'storage-work.img'
+    mkfs(work, '4096', PROFILES['csum-htree'], '32M', 16384)
+    print(run([app, work, 'directory-work'], mode='batched').stdout.strip(), flush=True)
+    fsck_clean(work, '10k directory')
     image = tmp / 'reservations.img'
     mkfs(image, '1024', PROFILES['csum-htree'], '8M')
     print(run([app, image, 'queued'], mode='batched').stdout.strip(), flush=True)
@@ -740,6 +744,8 @@ def main():
             round_trip(app, tmp, block_size, profile, features)
     automatic = tmp / 'automatic.img'
     mkfs(automatic, '4096', PROFILES['csum-htree'], '8M')
+    print(run([app, automatic, 'install-work'], mode='batched').stdout.strip(), flush=True)
+    print(run([app, automatic, 'metadata-work'], mode='batched').stdout.strip(), flush=True)
     print(run([app, automatic, 'queued'], mode='batched').stdout.strip(), flush=True)
     print(run([app, automatic, 'automatic'], mode='batched').stdout.strip(), flush=True)
     # D11: more than 32 groups (1 KiB blocks, 300 MiB: 39 groups, a

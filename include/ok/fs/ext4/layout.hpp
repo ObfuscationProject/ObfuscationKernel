@@ -207,7 +207,8 @@ inline Status encode_ext4_times(std::span<std::byte> inode, Ext4TimestampFields 
 enum class Ext4TimestampPolicy : u8
 {
     unqualified,
-    maintained
+    maintained,
+    relatime
 };
 
 struct Ext4MountOptions
@@ -226,7 +227,7 @@ struct Ext4MountOptions
     // 1 operation commits every operation (no batching).
     // An access time a read updates is not a mutating operation: it stays in
     // the running transaction until one of these commits it (lazytime).
-    u32 batch_operations{32};
+    u32 batch_operations{256};
     u32 batch_seconds{5};
     // Optional, for the same device and lifetime as the mount.
     driver::BlockSubmission* submission{};
@@ -298,6 +299,8 @@ public:
     Result<Node*> lookup_child_retained(std::string_view child) override;
     Result<FileBuffer> read(usize offset, usize count) const override;
     Result<usize> read_chunk(usize offset, std::span<std::byte> out) const override;
+
+    [[nodiscard]] bool positioned_range() const override;
 
     Result<usize> read_positioned(usize offset, std::span<std::byte> out) const override
     {
@@ -392,6 +395,7 @@ private:
         tombstone
     };
     Result<Metadata> query_metadata_active() const;
+    void observe(u32 page);
     Result<usize> read_active(usize offset, std::span<std::byte> out) const;
 
     struct WritePrefix
@@ -427,7 +431,8 @@ private:
     );
     Status link_active(std::string_view name, Node& target, const ResolveContext& context);
     template <typename Action>
-    auto name_operation(notify::Change& change, Action action, bool retained = false) -> decltype(action());
+    auto name_operation(notify::Change& change, Action action, bool retained = false, bool creating = false)
+        -> decltype(action());
     Result<bool> rename_active(
         std::string_view old_name,
         Node& new_parent,
@@ -523,7 +528,7 @@ public:
 private:
     friend class Ext4Node;
     Status prepare_mapped(const Ext4Node* node);
-    Status begin_operation(const Ext4Node* node, bool mounting = false);
+    Status begin_operation(const Ext4Node* node, bool mounting = false, bool names = false);
     // Drop the provider gate even when a ticket keeps the batch frozen.
     Status finish_operation(
         bool succeeded = true,
@@ -535,6 +540,15 @@ private:
     Status seal_admission();
     void detach(Ext4Node& node, notify::Change& change);
     notify::Change* pending_removal_{};
+
+    struct ListingCursor
+    {
+        u32 ino{}, logical{};
+        usize offset{}, next{};
+    } listing_{};
+
+    bool resident(Ext4Node& node, usize offset, std::span<std::byte> out);
+
     [[nodiscard]] bool owns(const Node& node) const;
 
     template <typename Action>
@@ -543,7 +557,8 @@ private:
         Action&& action,
         bool mounting = false,
         bool retained_result = false,
-        notify::Change* change = nullptr
+        notify::Change* change = nullptr,
+        bool creating = false
     ) -> decltype(action())
     {
         using Value = decltype(action());
@@ -558,7 +573,7 @@ private:
                 return Value{status};
             }
         };
-        if (auto status = begin_operation(node, mounting); !status)
+        if (auto status = begin_operation(node, mounting, change && !creating); !status)
         {
             return failure(status);
         }
@@ -593,6 +608,9 @@ private:
     Status sync_active(SyncTicket* ticket = nullptr);
     using Block = std::array<std::byte, 4096>;
     using Inode = std::array<std::byte, 256>;
+    // Last checked regular file, invalidated before any inode change.
+    u32 io_ino_{};
+    Inode io_record_{};
 
     struct TimestampEvent
     {
@@ -609,14 +627,18 @@ private:
 
     [[nodiscard]] bool maintained() const
     {
-        return timestamps_ == Ext4TimestampPolicy::maintained;
+        return timestamps_ != Ext4TimestampPolicy::unqualified;
     }
 
     Status validate_times(const Inode& record, FileAttributes* times = nullptr) const;
-    Status prepare_event(TimestampEvent& event, std::span<const TimestampTarget> targets);
+    Status prepare_event(
+        TimestampEvent& event,
+        std::span<const TimestampTarget> targets,
+        const FileAttributes* relative = nullptr
+    );
     Status apply_event(const TimestampEvent& event, Inode& record, Ext4TimestampFields fields) const;
     Status apply_mode(u32 ino, Inode& record, u32 mode);
-    Status access_event(u32 ino, Inode& record);
+    Status access_event(u32 ino, Inode& record, const FileAttributes* times = nullptr);
     Status read_regular(Ext4Node& node, const Inode& record, usize offset, std::span<std::byte> out);
     Result<u32> available_number(bool inode, u32 after = 0) const;
     Result<u32> preflight_insert(const Inode& directory, std::string_view name, u32 after = 0);
@@ -670,10 +692,16 @@ private:
     {
         idle,
         ordered,
+        marker_flush,
+        payload,
+        descriptor,
+        log_flush,
+        commit,
         commit_flush,
         home,
         overwrites,
         home_flush,
+        data_barrier,
         prune,
         empty_log,
         empty_flush,
@@ -716,8 +744,11 @@ private:
         block::Batch batch{};
         std::array<std::byte, block::Batch::capacity * 4096> data{};
         std::array<u64, block::Batch::capacity> completed{};
-        usize pages{}, blocks{};
-        u32 head{};
+        std::array<u8, block::Batch::capacity> masks{};
+        usize pages{}, blocks{}, home_count{};
+        u32 head{}, descriptor{};
+        usize logged{}, per_descriptor{};
+        std::array<std::byte, 16> uuid{};
         u32 truncate_ino{};
         usize home{}, count{};
         std::array<driver::BlockWrite, driver::BlockSubmission::batch_limit> writes{};
@@ -729,6 +760,7 @@ private:
     driver::BlockLimits limits_{};
     Status complete_writeback(bool ordered);
     Status prepare_journal();
+    Status stage_log();
     Status start_checkpoint(SyncTicket* ticket, Phase phase, bool quiesce);
     void bind_checkpoint(SyncTicket& ticket);
     bool poll_submission(u64 serial, u64 request);
@@ -784,6 +816,20 @@ private:
     Status cache_zero_tail(Ext4Node& node, u32 ino, const Inode& inode);
     void cache_drop(Ext4Node& node);
     Status cache_reclaim();
+    [[nodiscard]] bool cache_pressure() const;
+
+    // Small new files share a checked free run until placement.
+    struct Delayed
+    {
+        std::array<u32, 64> files{};
+        u32 first{}, count{}, capacity{};
+    } delayed_{};
+
+    Result<bool> reserve_small(u32 ino, const Inode& inode);
+    Status place_small();
+    bool reserved_data(u32 physical) const;
+    u64 lazy_started_{};
+    bool lazy_pending_{};
     Status journal_quiesce(SyncTicket* ticket = nullptr);
     void journal_abort();
     Status journal_reserve(usize blocks, u32 allocations = 0);

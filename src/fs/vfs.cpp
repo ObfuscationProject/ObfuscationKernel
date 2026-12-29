@@ -247,7 +247,7 @@ Status RamNode::set_times(TimestampChange access, TimestampChange modification)
     apply(metadata_.attributes.access, access);
     apply(metadata_.attributes.modification, modification);
     metadata_.attributes.change = time;
-    ++times_set_;
+    times_set_.fetch_add(1, std::memory_order_release);
     return Status::success();
 }
 
@@ -491,14 +491,15 @@ user::native::SharedFileHandle RamNode::backing() const
 user::native::SharedFileHandle RamNode::backing(u32& times) const
 {
     smp::ScopedSpinLock guard(lock_);
-    times = times_set_;
+    times = times_set_.load(std::memory_order_relaxed);
     return backing_;
 }
 
 void RamNode::stored(u32 times)
 {
     smp::ScopedSpinLock guard(lock_);
-    changed_locked(times == times_set_);
+    OK_PATH_COUNT(read_locks);
+    changed_locked(times == times_set_.load(std::memory_order_relaxed));
 }
 
 user::native::SharedFileHandle RamNode::take_backing_locked(void*& link_page)
@@ -1087,9 +1088,9 @@ Result<FileBuffer> RamNode::read(usize offset, usize count) const
 
 Result<usize> RamNode::read_chunk(usize offset, std::span<std::byte> out) const
 {
-    if (out.size() > max_file_data)
+    if (out.size() > positioned_bytes)
     {
-        out = out.first(max_file_data);
+        out = out.first(positioned_bytes);
     }
     user::native::SharedFileHandle handle;
     {
@@ -1154,21 +1155,48 @@ Status RamNode::read_image(usize offset, ImageBuffers buffers) const
     return {};
 }
 
+Result<usize> RamNode::write_some(usize& offset, std::span<const std::byte> data, bool at_end)
+{
+    // The description holds the backing alive. A racing set_times
+    // still wins over our automatic mtime when the write returns.
+    if (at_end || !backing_)
+    {
+        return Node::write_some(offset, data, at_end);
+    }
+    const auto times = times_set_.load(std::memory_order_acquire);
+    const auto& storage = owner_->storage_;
+    if (auto status = storage.write(*storage.owner, backing_, offset, data); !status)
+    {
+        return status;
+    }
+    if (!data.empty())
+    {
+        stored(times);
+    }
+    return data.size();
+}
+
 Status RamNode::write(usize offset, std::span<const std::byte> data)
 {
     u32 times{};
-    if (const auto handle = backing(times))
+    user::native::SharedFileHandle handle;
     {
-        const auto& storage = owner_->storage_;
-        auto status = storage.write(*storage.owner, handle, offset, data);
-        if (status && !data.empty())
+        OK_PATH_COUNT(read_locks);
+        smp::ScopedSpinLock guard(lock_);
+        handle = backing_;
+        if (!handle)
         {
-            stored(times);
+            return write_locked(offset, data);
         }
-        return status;
+        times = times_set_.load(std::memory_order_relaxed);
     }
-    smp::ScopedSpinLock guard(lock_);
-    return write_locked(offset, data);
+    const auto& storage = owner_->storage_;
+    auto status = storage.write(*storage.owner, handle, offset, data);
+    if (status && !data.empty())
+    {
+        stored(times);
+    }
+    return status;
 }
 
 // The end of file and the write under one node lock hold.

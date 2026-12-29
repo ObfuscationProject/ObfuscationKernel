@@ -10,6 +10,7 @@
 #include "ok/user/uaccess.hpp"
 
 #include <array>
+#include <atomic>
 #include <concepts>
 #include <optional>
 
@@ -372,6 +373,53 @@ Result<VectorRequest> vector_request(const hw::AddressSpace& space, const std::a
     return request;
 }
 
+// Large transfers cannot use the entry stack. Contention falls back to
+// ordinary chunks without waiting while a provider or user copy runs.
+class PositionedBuffer final : private NonCopyable
+{
+    struct Storage
+    {
+        std::atomic_flag busy;
+        alignas(16) std::array<std::byte, fs::positioned_bytes> data;
+    };
+
+    inline static constinit Storage slots_[2]{};
+    Storage* slot_{};
+
+public:
+    explicit PositionedBuffer(bool wide)
+    {
+        if (wide)
+        {
+            for (auto& slot : slots_)
+            {
+                if (!slot.busy.test_and_set(std::memory_order_acquire))
+                {
+                    slot_ = &slot;
+                    break;
+                }
+            }
+        }
+    }
+
+    ~PositionedBuffer()
+    {
+        if (slot_)
+        {
+            slot_->busy.clear(std::memory_order_release);
+        }
+    }
+
+    std::span<std::byte> select(std::span<std::byte> local)
+    {
+        return slot_ ? std::span<std::byte>{slot_->data} : local;
+    }
+};
+
+#ifdef OK_HOST_PATH_METRICS
+inline thread_local usize positioned_calls{}, positioned_fallbacks{};
+#endif
+
 // pread(2) and pwrite(2) of a file at `offset`, staged as read and write are
 // but without the description's position. No byte is placed past `limit`.
 template <posix::PositionedWritePolicy Policy, Access A, class Slice = Unbounded>
@@ -404,23 +452,50 @@ i64 positioned_rw(
     {
         return total ? static_cast<i64>(total) : failure(writer.status());
     }
-    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
+    alignas(16) std::array<std::byte, sched::pipe_capacity> local;
+    const bool valid = uaccess::user_bounds(address, requested);
+    const bool ranges = entry->native_shared_file || (entry->node && entry->node->positioned_range());
+    const bool wide = valid && ranges && requested - total > local.size() && !slice.progress.append;
+    PositionedBuffer lease(wide);
+    auto buffer = lease.select(local);
     do
     {
-        const usize wanted = requested - total < buffer.size() ? requested - total : buffer.size();
+        usize wanted = requested - total < buffer.size() ? requested - total : buffer.size();
         const u64 at = offset + total;
         const uptr user = address + total;
         const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
         // Bound the admitted endpoint even when hosted models have wider usize.
         if (at > limit || wanted > limit - at)
         {
-            return stopped(-75);
+            if (at > limit || wanted <= local.size() || local.size() > limit - at)
+            {
+                return stopped(-75);
+            }
+            wanted = local.size();
         }
-        if (!uaccess::user_bounds(address, requested)
-            || (writing && !uaccess::copy_from_user(space, buffer.data(), user, wanted)))
+        // Generic providers can consume input on a read. Check each
+        // destination chunk before dispatching to them.
+        if ((!valid && !uaccess::user_bounds(user, wanted))
+            || (!writing && !ranges && wanted && !uaccess::user_range(space, user, wanted, true)))
         {
             return stopped(-14);
         }
+        if (writing && !uaccess::copy_from_user(space, buffer.data(), user, wanted))
+        {
+            if (wanted <= local.size())
+            {
+                return stopped(-14);
+            }
+            buffer = local;
+            wanted = local.size();
+            if (!uaccess::copy_from_user(space, buffer.data(), user, wanted))
+            {
+                return stopped(-14);
+            }
+        }
+#ifdef OK_HOST_PATH_METRICS
+        ++positioned_calls;
+#endif
         const std::span<std::byte> chunk{buffer.data(), wanted};
         const auto moved =
             writing
@@ -429,12 +504,39 @@ i64 positioned_rw(
                 : access.posix().pread(*entry, chunk, static_cast<usize>(at));
         if (!moved)
         {
+            if (wanted > local.size()
+                && (moved.status().code() == StatusCode::no_memory || moved.status().code() == StatusCode::no_space))
+            {
+                buffer = local;
+                continue;
+            }
             return stopped(failure(moved.status()));
         }
         const auto count = moved.value();
-        if (count > wanted || (!writing && !uaccess::copy_to_user(space, user, buffer.data(), count)))
+        if (count > wanted)
         {
             return stopped(-14);
+        }
+        if (!writing && !uaccess::copy_to_user(space, user, buffer.data(), count))
+        {
+            if (count <= local.size())
+            {
+                return stopped(-14);
+            }
+#ifdef OK_HOST_PATH_METRICS
+            ++positioned_fallbacks;
+#endif
+            // Preserve the prefix before an inaccessible user page.
+            for (usize copied = 0; copied < count;)
+            {
+                const auto chunk_size = count - copied < local.size() ? count - copied : local.size();
+                if (!uaccess::copy_to_user(space, user + copied, buffer.data() + copied, chunk_size))
+                {
+                    total += copied;
+                    return stopped(-14);
+                }
+                copied += chunk_size;
+            }
         }
         total += count;
         if (count < wanted)

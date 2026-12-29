@@ -345,7 +345,9 @@ See [the line-by-line audit and hosted counts](../qualification/ASTRA_LOOP_COST.
 ### File syscall continuations
 
 A regular file transfer checks elapsed monotonic time after each full
-4 KiB chunk when more is requested. After about 2 ms it yields for
+chunk when more is requested. A chunk is normally 4 KiB. A non-append
+scalar positioned transfer to an opted-in provider can use up to 64 KiB.
+After about 2 ms the caller yields for
 runnable work eligible here, a due deadline or service of a started
 interrupt controller. This gives even a lone caller a service boundary.
 The queue check consumes no entry or probe. One chunk can take longer.
@@ -362,10 +364,11 @@ removes the request and wakes its successors. The claims survive the
 slice. The step unwinds the provider, user copy, descriptor binding and
 all CPU locks before another pick.
 
-A scalar positioned read of at most one chunk borrows the syscall's
+A scalar positioned read of at most 4 KiB borrows the syscall's
 description pin for its first turn while shutdown admission is open.
-It skips the slice clock sample and the conflict scan, and remains
-visible to stop and exec. If it parks, it takes its own counted
+An immediate read publishes its thread slot and enters a per-process
+reader count. This skips the slice clock sample and the owner list while
+remaining visible to stop and exec. If it parks, it takes its own counted
 reference before returning the original pin. A failed promotion cancels
 the wait and unwinds the request.
 
@@ -398,7 +401,8 @@ if another checkpoint fails before the caller resumes or exits. Failure
 of the pending chunk returns the earlier prefix or EIO. A call that joined another
 checkpoint keeps its claims and goes on with the refused chunk after that
 generation. Another caller's commit never shortens a read or a write.
-An arriving fsync then runs its own synchronization. Captured sync calls
+An unmapped fsync can share an already active explicit barrier on its
+mount. Other sync calls retry after admission. Captured sync calls
 participate in stop admission without claiming a file position or excluding
 writers. A stop waits for an active checkpoint to finish even on a mount
 without housekeeping. Any caller can still help the mount finish it.

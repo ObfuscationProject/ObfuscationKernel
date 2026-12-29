@@ -60,13 +60,16 @@ sample. Directory `..` changes do not invent an A/M event for the moved director
 Internal emptiness checks use `DirectoryReadIntent::inspection`; ordinary callers
 default to `access`. Enumerated children's stored times are unchanged.
 
-This mode implements strict access updates. It has no relatime, lazytime,
-noatime or O_NOATIME option. Read permission authorizes an automatic atime update;
-it does not require clock-setting root authority. VFS/POSIX permission and path
+The `maintained` mode implements strict access updates. The separate
+`relatime` mount policy and the timing of durable access-only commits are
+described in [ext4 storage](../modules/ext4-storage.md#resident-file-io).
+Neither policy provides a noatime or O_NOATIME option.
+Read permission authorizes an automatic atime update
+without requiring clock-setting root authority. VFS/POSIX permission and path
 admission remain separate. A completed symlink access can precede a later failed
 path operation and keeps its atime.
 
-Reads and listings acquire bounded private data, commit required atime, then
+Reads and listings acquire bounded private data, stage required atime, then
 return that value to their consumer. Clock/encoding/save failure returns no
 provider buffer or listing. The existing POSIX output/offset boundary therefore
 does not publish data from a failed provider call. A later consumer, path-release

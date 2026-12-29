@@ -13,6 +13,7 @@
 //   ext4-durable-test IMAGE automatic     compare batch traces and inject faults
 
 #include "../../src/fs/mapped_file.hpp"
+#include "../../src/fs/path_metrics.hpp"
 #include "../../src/fs/split_sync.hpp"
 #include "ext4_realtime_model.hpp"
 #include "ok/fs/ext4/layout.hpp"
@@ -818,6 +819,10 @@ std::vector<std::string> names(fs::Node& directory)
     std::sort(out.begin(), out.end());
     return out;
 }
+
+#ifdef OK_HOST_PATH_METRICS
+#include "ext4_storage_work.hpp"
+#endif
 
 u64 fnv(std::string_view text)
 {
@@ -2340,6 +2345,23 @@ int main(int argc, char** argv)
         CHECK(argc == 5);
         return commit_cuts(argv[1], argv[3], static_cast<usize>(std::atoi(argv[4])));
     }
+#ifdef OK_HOST_PATH_METRICS
+    if (mode == "install-work")
+    {
+        package_work(load(argv[1]), Install::single);
+        return 0;
+    }
+    if (mode == "metadata-work")
+    {
+        metadata_work(load(argv[1]));
+        return 0;
+    }
+    if (mode == "directory-work")
+    {
+        directory_work(argv[1]);
+        return 0;
+    }
+#endif
     if (mode == "queued")
     {
         queued_io(load(argv[1]));

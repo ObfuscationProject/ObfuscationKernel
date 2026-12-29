@@ -24,6 +24,11 @@ public:
     Result<FileBuffer> read(usize offset, usize count) const override;
     Result<usize> read_chunk(usize offset, std::span<std::byte> out) const override;
 
+    [[nodiscard]] bool positioned_range() const override
+    {
+        return true;
+    }
+
     Result<usize> read_positioned(usize offset, std::span<std::byte> out) const override
     {
         return out.empty() ? Node::read_positioned(offset, out) : read_chunk(offset, out);
@@ -127,7 +132,7 @@ private:
     };
 
     Status read_sector(u64 sector, Sector& out) const;
-    Status write_sector(u64 sector, const Sector& data);
+    Status write_sector(u64 sector, std::span<const std::byte, 512> data);
     Status start_write();
     Status set_dirty(bool dirty);
     Result<u32> fat(u32 cluster) const;
@@ -163,7 +168,14 @@ private:
     Result<usize> read(const FatNode& node, u64 offset, std::span<std::byte> out);
     const FatNode* cached_node_{};
     u64 cached_offset_{};
-    FileBuffer cached_{};
+
+    struct CachedRange
+    {
+        std::array<std::byte, positioned_bytes> data{};
+        std::array<u64, positioned_bytes / 512> sectors{};
+        usize size{};
+    } cached_{};
+
     Result<u32> lookup(const FatNode& directory, std::string_view name) const;
     Result<u32> add(
         FatNode& directory,

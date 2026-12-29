@@ -52,7 +52,8 @@ public:
     Status mark_uptodate(u64 index);
     Status mark_dirty(u64 index);
     // A successful submission keeps the page dirty until the checkpoint.
-    Status mark_submitted(u64 index);
+    Status mark_submitted(u64 index, u8 mask = 15);
+    [[nodiscard]] u8 submitted_blocks(u64 index) const;
     [[nodiscard]] bool submitted(u64 index) const;
     Status mark_clean(u64 index);
     [[nodiscard]] Result<u64> next_dirty(u64 from) const;
@@ -69,13 +70,19 @@ public:
     [[nodiscard]] PageCacheAccounting accounting() const;
 
 private:
+    friend class Ext4FileSystem;
+    // The provider excludes eviction and changes to the index during a range copy.
+    bool read_resident(usize offset, std::span<std::byte> out) const;
+    Result<usize> overwrite_resident(usize offset, std::span<const std::byte> in);
+    Result<bool> dirty_frame(const memory::PhysicalFrame& frame);
+
     struct Entry
     {
         u64 index{};
         memory::PhysicalFrame frame{};
     };
 
-    static constexpr u8 uptodate_flag = 1, dirty_flag = 2, submitted_flag = 4;
+    static constexpr u8 uptodate_flag = 1, dirty_flag = 2, submitted_flag = 0x3c;
 
     [[nodiscard]] usize position(u64 index) const;
     [[nodiscard]] memory::PageDescriptor* state(u64 index) const;
@@ -97,7 +104,7 @@ void set_storage_page_memory(memory::MemoryManager* memory);
 [[nodiscard]] memory::MemoryManager* storage_page_memory();
 
 // Periodic work of the storage provider (the durable ext4 root commits an
-// idle batch by age and writes dirty pages home). One hook; the kernel main
+// idle batch by age and writes dirty pages home). The kernel main
 // loop starts one age check per interval. Pending checkpoints poll on each
 // pass. Joining someone else's checkpoint retries the hook on completion.
 // A failing hook is reported once (returned)
@@ -106,6 +113,8 @@ void set_storage_page_memory(memory::MemoryManager* memory);
 using StorageHousekeeping = Status (*)(void* context, u64 now_ns);
 inline constexpr u64 storage_housekeeping_interval_ns = 1'000'000'000u;
 void set_storage_housekeeping(StorageHousekeeping hook, void* context);
+// Additional mounts have independent deadlines and pending checkpoints.
+[[nodiscard]] Status add_storage_housekeeping(StorageHousekeeping hook, void* context);
 [[nodiscard]] Status run_storage_housekeeping(u64 now_ns);
 // Committed shutdown only. Stop age checks and finish the current checkpoint.
 [[nodiscard]] Status stop_storage_housekeeping();

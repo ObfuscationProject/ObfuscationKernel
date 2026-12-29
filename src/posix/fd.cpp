@@ -1745,10 +1745,6 @@ Result<usize> PosixService::pwrite_held(
         {
             return usize{0};
         }
-        if (auto status = service->check_write(entry.native_shared_file, in.size()); !status)
-        {
-            return status;
-        }
         if constexpr (Policy == PositionedWritePolicy::linux_append)
         {
             if (append)
