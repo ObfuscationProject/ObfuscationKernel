@@ -445,6 +445,11 @@ void schedule_timers(const ProcessTimers& timers)
     timer_reviews.set(index, review);
     const auto reviews = timer_reviews.indices();
     review_pending.store(reviews != reviews.end(), std::memory_order_release);
+    if (review)
+    {
+        // CPU timers and owed signals may have no heap deadline.
+        smp::return_work[0].post();
+    }
     runtime_kernel->scheduler().set_process_deadline(index, deadline);
 }
 

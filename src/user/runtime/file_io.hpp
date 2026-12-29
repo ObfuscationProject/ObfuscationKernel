@@ -277,6 +277,7 @@ inline void unpublish(Request& request)
 using PollGate = smp::ServingGate<smp::LockRank::storage_poll>;
 inline constinit PollGate poll_gate{};
 inline constinit Request* polling{};
+inline constinit std::atomic<bool> poll_pending{};
 
 inline bool complete_storage(sched::SchedulerState& scheduler, Request& request)
 {
@@ -291,10 +292,13 @@ inline bool complete_storage(sched::SchedulerState& scheduler, Request& request)
 
 inline void poll_storage(sched::SchedulerState& scheduler)
 {
-    if (!poll_gate.try_enter())
+    if (!poll_pending.load(std::memory_order_acquire) || !poll_gate.try_enter())
     {
         return;
     }
+#ifdef OK_SERVICE_POINT
+    OK_SERVICE_POINT(storage);
+#endif
     auto** link = &polling;
     while (auto* item = *link)
     {
@@ -307,7 +311,25 @@ inline void poll_storage(sched::SchedulerState& scheduler)
             link = &item->polling_next;
         }
     }
+    poll_pending.store(polling != nullptr, std::memory_order_release);
     poll_gate.leave();
+}
+
+inline void watch(sched::SchedulerState& scheduler, Request& request)
+{
+    const PollGate::Guard guard(poll_gate);
+    request.polling_next = polling;
+    polling = &request;
+    // Completion may have beaten wait registration.
+    if (complete_storage(scheduler, request))
+    {
+        polling = std::exchange(request.polling_next, nullptr);
+    }
+    else
+    {
+        poll_pending.store(true, std::memory_order_release);
+        smp::return_work[0].post();
+    }
 }
 
 inline void unwatch(Request& request)
@@ -323,6 +345,7 @@ inline void unwatch(Request& request)
         if (*link)
         {
             *link = std::exchange(request.polling_next, nullptr);
+            poll_pending.store(polling != nullptr, std::memory_order_release);
         }
     }
 }
@@ -447,14 +470,7 @@ inline i64 park_sync(sched::SchedulerState& scheduler, Request& request, bool& c
                 }
                 else if (request.sync.ready)
                 {
-                    const PollGate::Guard guard(poll_gate);
-                    request.polling_next = polling;
-                    polling = &request;
-                    // Completion may have beaten wait registration.
-                    if (complete_storage(scheduler, request))
-                    {
-                        polling = std::exchange(request.polling_next, nullptr);
-                    }
+                    watch(scheduler, request);
                 }
             }
         }

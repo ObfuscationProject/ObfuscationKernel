@@ -1,3 +1,4 @@
+#include "../entry_fp.hpp"
 #include "../installed_leaves.hpp"
 #include "../x86_common/entry_pic.hpp"
 #include "../x86_common/pit.hpp"
@@ -90,6 +91,7 @@ struct SavedTrap
 
 static_assert(sizeof(TaskState) == 104);
 static_assert(sizeof(InterruptGate) == 8);
+static_assert(offsetof(SavedTrap, vector) == 48);
 static_assert(offsetof(SavedTrap, cs) == 60);
 static_assert(offsetof(UserFrame, pc) == 128);
 static_assert(offsetof(UserFrame, sp) == 132);
@@ -102,7 +104,7 @@ TaskState tss{};
 alignas(16) InterruptGate idt[256]{};
 alignas(16) u8 interrupt_stack[64 * 1024]{};
 
-extern "C" void ok_i386_execution_enter(UserFrame*);
+extern "C" void ok_i386_execution_enter(UserFrame*, u32*);
 extern "C" void ok_i386_syscall_entry();
 extern "C" void ok_i386_trap_255();
 extern "C" const uptr ok_i386_execution_vectors[48];
@@ -853,7 +855,7 @@ Result<u32*> user_word(const AddressSpace& space, uptr address, bool write)
     return reinterpret_cast<u32*>((lookup(space, address) & address_mask) + (address & (page_size - 1)));
 }
 
-static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top)
+static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack_top, u32* resident = nullptr)
 {
     if (!initialized || storage(space) == nullptr)
     {
@@ -910,7 +912,7 @@ static Result<Trap> enter_impl(AddressSpace& space, UserFrame& frame, uptr stack
     gdt[6] = data_descriptor(frame.fs_base);
     gdt[7] = data_descriptor(frame.gs_base);
     write_cr3(space.root);
-    ok_i386_execution_enter(&frame);
+    ok_i386_execution_enter(&frame, resident);
     write_cr3(old_root);
     masks.restore(outb);
     executing = false;
@@ -928,12 +930,17 @@ Result<Trap> enter(AddressSpace& space, UserFrame& frame)
 
 Result<Trap> enter_owned(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack)
 {
+    return enter_batched(space, frame, stack, nullptr);
+}
+
+Result<Trap> enter_batched(AddressSpace& space, UserFrame& frame, const KernelEntryStackView& stack, u32* resident)
+{
     if (!stack.valid() || (stack.lower() & 15) || (stack.top() & 15) || stack.top() <= stack.lower()
         || stack.top() - stack.lower() < 4096)
     {
         return Status::invalid_argument("native entry requires a live owned kernel stack");
     }
-    auto result = enter_impl(space, frame, stack.top());
+    auto result = enter_impl(space, frame, stack.top(), resident);
     if (result && result.value().kernel_stack_pointer
         && (result.value().kernel_stack_pointer < stack.lower() || result.value().kernel_stack_pointer >= stack.top()))
     {

@@ -264,8 +264,11 @@ names the per-CPU block. rv32 keeps its secondary harts parked.
 
 ## User TLB tags
 
-Each CPU tags the user translations it caches; tag 0 is the kernel's
-translation.
+On the three SMP backends each CPU tags the user translations it caches.
+Tag 0 is the kernel translation. The cache probes the last selected slot
+first and compares both space ID and generation on a hit. A miss uses the
+same search and rollover protocol. The [single-CPU backends](../qualification/SYSCALL_RETURN.md)
+use separate rules.
 
 - aarch64: ASIDs in TTBR0_EL1[63:48]. Each CPU sets TCR_EL1.AS from its own
   `ID_AA64MMFR0_EL1.ASIDBits`; an AP starts with 8-bit ASIDs and widens them in
@@ -602,8 +605,14 @@ discarded when popped ([terminal contract](tty.md#93-stop-and-continue--landed-s
 The entry stack pool keeps one active
 lease per CPU; the scheduler's no-argument current thread and activation act
 for the calling CPU. Activation verifies the cached stack top against the
-lease under the pool lock. Activation and deactivation each check both full
-4 KiB canaries in 64-bit chunks, once before and once after user execution.
+lease under the pool lock. In release builds each ordinary transition checks
+the inner 32 bytes of each 4 KiB canary. During a direct identity return the pinned owner checks
+both edges, the active CPU, lease, epoch and view without retaking the pool
+lock. A contiguous overflow crosses the inner edge first. A jump past the
+edge can remain undetected until the full scan on migration, preflight,
+release at exit or first activation of a new lease. Debug checks both lanes
+in full on every transition. On every profile the kernel entry stack uses
+mapped supervisor canaries. The guard below the initial user stack is separate.
 With more than one CPU started the interrupt report ends
 with `OK_SMP_CPUS scope=hardware online=N cpuK=<user entries>:<local
 ticks>:<IPIs received>:<IPIs sent>:<shootdowns waited for>`, where N and the

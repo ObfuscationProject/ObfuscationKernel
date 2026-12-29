@@ -561,6 +561,16 @@ extern std::array<std::atomic<bool>, smp::max_cpus> runtime_step_active;
 extern std::atomic<bool> steps_closed;
 bool any_step_active();
 bool run_step(Kernel& kernel, bool direct);
+bool repeat_identity(
+    Kernel& kernel,
+    const sched::CpuSlot& slot,
+    hw::UserFrame& frame,
+    const hw::Trap& trap,
+    const hw::KernelEntryStackView& view,
+    memory::KernelEntryStackHandle lease,
+    u64 pid,
+    u64 tid
+);
 // The calling CPU's service stack: the linked boot stack on CPU 0, the stack
 // bring-up allocated on a secondary.
 Status require_cpu_service_stack();
@@ -1901,6 +1911,7 @@ i64 resume_native_udp_receive(
     memory::ObjectHandle object,
     bool& complete
 );
+Status service_udp_receives(Kernel& kernel);
 Status scan_native_udp_receives(Kernel& kernel);
 Status notify_udp_receives(Kernel& kernel);
 

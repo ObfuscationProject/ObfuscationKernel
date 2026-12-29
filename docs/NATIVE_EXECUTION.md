@@ -34,11 +34,12 @@ address-space handle and backing-page list; each thread owns the saved integer,
 floating-point and TLS state. See [process resources](modules/process-resources.md).
 The native runtime loop in `src/user/runtime/entry.cpp` (the runtime's units are
 mapped in [src/user/README.md](../src/user/README.md)) selects runnable native threads from
-that table, calls the architecture-selected `execution::enter_owned` with an active [entry stack lease](qualification/NATIVE_ENTRY_STACKS.md), and handles the
-returned syscall, timer or fault. There is no virtual call in architecture entry
-or a duplicate native process table. The existing scheduler policy remains a
-constrained template; native dispatch currently uses a simple bounded round-robin
-scan. Kernel service/desktop operations use POSIX context zero.
+that table, enters the architecture backend with an active [entry stack lease](qualification/NATIVE_ENTRY_STACKS.md)
+and handles the returned syscall, timer or fault. A bounded turn on CPU 0 can
+answer identity calls while the slot and view are still pinned. The
+[return contract](qualification/SYSCALL_RETURN.md) covers the FP bank, user
+translations and work publication. The scheduler uses per-CPU run queues.
+Kernel service/desktop operations use POSIX context zero.
 
 A syscall crosses a checked copying boundary. User addresses are validated against
 all pages in the requested range; the trusted-buffer kernel syscall table never

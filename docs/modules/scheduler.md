@@ -228,10 +228,18 @@ A fresh syscall must complete, encode its result and keep the same active
 thread and slot. Yield and affinity, signal operations, locked process
 operations, unclassified calls, delay-slot exclusions and continuations take
 the full boundary. A wait arm also ends the turn, even if already satisfied.
-Interrupts, ticks, faults and file slices keep their old exits. Each repeat
-drops dispatch gates, pins and bindings, keeps the slot pin and active step,
-takes a fresh entry-stack lease and repeats the ABI, address-space, user
-accounting and RCU transitions. A frozen trap still defers before dispatch.
+Interrupts, ticks, faults and file slices keep their old exits. Ordinary
+repeats drop dispatch gates, pins and bindings, keep the slot pin and active
+step, then activate the entry stack again. A frozen trap still defers before
+dispatch.
+
+On a validated native or Linux `getpid` or `gettid`, the backend can encode
+the result on its private frame and reuse the active view. Neither read
+can wait, inspect user memory, change a mask or issue restart authority.
+Every entry still opens and closes the translation and RCU windows and
+accounts the actual user interval. The last trap alone is copied to the TCB
+and offered to both capture observers. A failed admission hands the original
+trap to the full dispatcher. See the [producer inventory and model](../qualification/SYSCALL_RETURN.md).
 
 The turn starts at the clock sample before housekeeping. Admission to
 another entry stops at 2 ms, at 32 entries even on a stalled clock, or at
@@ -250,7 +258,8 @@ polling, storage, tasks, RCU, housekeeping and input within the usual
 it to repeat. CPU 0 resets before step admission, housekeeping and pick.
 Secondaries reset before checking hotplug, bottom halves and run queues.
 The first repeat checks for peers, pending signals, events, bottom halves,
-hotplug, display service, UDP readiness changes, ready tasks and RCU work.
+hotplug, display service, UDP readiness changes, ready tasks, RCU work,
+storage polling, mapped writeback, audio drain and timer reviews.
 It samples module timers and storage and network deadlines. A nonempty UDP send
 queue makes the network deadline immediate, or 10 ms ahead without NIC credit. A pending
 shutdown stops every repeat. Each repeat checks a
@@ -266,8 +275,10 @@ Consumers still inspect each source under its own synchronization.
   appends post before the signal drain. Affinity changes, earlier deadlines,
   signal generation, deferred stops, display lease acquisition, IRQs
   (including a drain restoring pending work), events, timers, ready
-  tasks, RCU requests, network updates, wall clock changes, hotplug and
-  shutdown invalidate CPU 0's decision.
+  tasks, RCU requests, network updates, wall clock changes, pending storage
+  polls, mapped file drains, audio drain, timer reviews, hotplug and
+  shutdown invalidate CPU 0's decision. See the [publication sites and
+  tests](../qualification/SYSCALL_RETURN.md#work-that-ends-a-turn).
 - Stop, exit and freeze publish run flags and inspect owners under the
   same task lock as pick and vacate. A new owner sees the flag at pick,
   or the writer sees its owner and posts. A signal queued before reset

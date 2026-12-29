@@ -3,6 +3,7 @@
 // A group transition (exec, exit_group) freezes the other threads of its
 // process and waits, with the kernel lock released, until each left its CPU
 // through its own put_prev (spec 4.8).
+#include "../../arch/entry_fp.hpp"
 #include "dispatch_policy.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -139,9 +140,9 @@ Result<hw::Trap> enter_unlocked(
     hw::AddressSpace& space,
     hw::UserFrame& frame,
     const hw::KernelEntryStackView& view,
-    memory::KernelEntryStackHandle,
-    u64,
-    u64
+    memory::KernelEntryStackHandle lease,
+    u64 pid,
+    u64 tid
 )
 {
 #ifdef OK_RETURN_POINT
@@ -162,36 +163,55 @@ Result<hw::Trap> enter_unlocked(
     {
         smp::bkl_unlock();
     }
-#ifdef OK_RETURN_POINT
-    OK_RETURN_POINT(account);
+    const auto cpu = smp::current_cpu();
+    auto& scheduler = runtime_kernel->scheduler();
+    const auto& slot = scheduler.cpu_slot(cpu);
+#ifdef OK_GPR_ENTRY
+    hw::EntryFp fp(frame);
 #endif
-    runtime_kernel->scheduler().account_user_mode(Entry::begin);
-#ifdef OK_RETURN_POINT
-    OK_RETURN_POINT(space);
-#endif
-    smp::begin_user(space.root);
-    // Trap handlers can resume earlier. Always close failed entries here.
-#ifdef OK_RETURN_POINT
-    OK_RETURN_POINT(rcu);
-#endif
-    const bool entered = smp::rcu_enter(smp::RcuMode::user);
-#ifdef OK_RETURN_POINT
-    OK_RETURN_POINT(enter);
-#endif
-    auto trap = entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
-    if (entered)
+    for (;;)
     {
-        smp::rcu_resume();
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(account);
+#endif
+        scheduler.account_user_mode(Entry::begin);
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(space);
+#endif
+        smp::begin_user(space.root);
+        // Trap handlers can resume earlier. Always close failed entries here.
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(rcu);
+#endif
+        const bool entered = smp::rcu_enter(smp::RcuMode::user);
+#ifdef OK_RETURN_POINT
+        OK_RETURN_POINT(enter);
+#endif
+#ifdef OK_GPR_ENTRY
+        auto trap = entered ? fp.enter(space, view) : Result<hw::Trap>{Status::denied("nested user entry")};
+#else
+        auto trap =
+            entered ? hw::enter_owned(space, frame, view) : Result<hw::Trap>{Status::denied("nested user entry")};
+#endif
+        if (entered)
+        {
+            smp::rcu_resume();
+        }
+        smp::end_user();
+        scheduler.account_user_mode(trap ? Entry::trapped : Entry::refused);
+        if (!held && cpu == 0 && trap
+            && repeat_identity(*runtime_kernel, slot, frame, trap.value(), view, lease, pid, tid))
+        {
+            continue;
+        }
+        if (held)
+        {
+            interrupt::lock_kernel_serving_interrupts();
+            // This stretch serves the trap.
+            smp::bkl_mark_work();
+        }
+        return trap;
     }
-    smp::end_user();
-    runtime_kernel->scheduler().account_user_mode(trap ? Entry::trapped : Entry::refused);
-    if (held)
-    {
-        interrupt::lock_kernel_serving_interrupts();
-        // This stretch serves the trap.
-        smp::bkl_mark_work();
-    }
-    return trap;
 }
 
 bool group_frozen(u64 pid) noexcept

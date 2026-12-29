@@ -1,5 +1,9 @@
 # Native kernel entry stack ownership (SDK26)
 
+This note describes the SDK26 implementation. See the current
+[stack checks](../modules/smp.md) and [bounded identity return](SYSCALL_RETURN.md)
+for frame-backed leases, edge checks and repeated entries within one activation.
+
 Scheduled native execution uses `arch::execution::enter_owned` with a
 pool-minted active lease. The two-argument `enter` remains available only to
 standalone architecture diagnostics. Both interfaces are statically selected.

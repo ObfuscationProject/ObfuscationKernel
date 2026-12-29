@@ -26,7 +26,9 @@ generations reject stale handles.
 Platform MMIO below `0x10000000` is mapped privileged-only and non-executable.
 Kernel RAM at `0x40000000..0x50000000` is identity-mapped privileged-only.
 Native mappings are noncacheable, and caches stay disabled during user entry;
-TLB, instruction cache and branch predictor invalidation accompanies a switch.
+instruction cache and branch predictor invalidation accompany every entry.
+The SVC kernel runs with translation off. It invalidates the TLB before
+entering a different or edited root and keeps it across unchanged entries.
 These mappings target the current QEMU board, not arbitrary ARM hardware.
 
 The bridge saves user r0-r15, CPSR condition flags and Thumb IT state,

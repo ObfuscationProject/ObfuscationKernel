@@ -1,5 +1,9 @@
 # CPU 0 between native entries
 
+The [identity return](SYSCALL_RETURN.md) now keeps the active stack view and
+backend frame for a subset of the returns measured here. The line audit below
+describes the original path.
+
 ## Before the change
 
 Line numbers refer to a22833b58e7a5808e45a9c7a2ab978fa9718f8c9.
@@ -72,6 +76,7 @@ the hosted resume check. The clock handler itself runs unlocked.
 | Work | Passes before → after | Picks | Big kernel lock acquisitions | Monotonic reads |
 | --- | ---: | ---: | ---: | ---: |
 | 8 completed clock_gettime calls | 8 → 1 | 8 → 1 | 32 → 4 | 56 → 36 |
+| 8 getpid or gettid calls, either personality | 8 → 1 | 8 → 1 | 32 → 4 | 48 → 28 |
 | Blocking nanosleep | 1 → 1 | 1 → 1 | 4 → 4 | 7 → 7 |
 | Computing thread, timer trap | 1 → 1 | 1 → 1 | 4 → 4 | 6 → 6 |
 | Empty queue, idle decision | 1 → 1 | 0 → 0 | 3 → 3 | 3 → 3 |

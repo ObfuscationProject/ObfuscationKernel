@@ -1742,6 +1742,24 @@ bool udp_executor_wake_owed(Kernel& kernel, bool credit)
            || (credit && state.can_transmit() && state.credit_sequence != udp_credit_seen);
 }
 
+Status service_udp_receives(Kernel& kernel)
+{
+    const net::ServiceScope net;
+    // Live owners still need descriptor and cancellation checks.
+    if (native_receivers)
+    {
+        if (auto status = scan_native_udp_receives(kernel); !status)
+        {
+            return status;
+        }
+    }
+    if (linux_receivers)
+    {
+        return scan_linux_udp_receives(kernel);
+    }
+    return native_receivers ? Status{} : notify_udp_receives(kernel);
+}
+
 Status notify_udp_receives(Kernel& kernel)
 {
     const net::ServiceScope net_service;
@@ -1749,6 +1767,17 @@ Status notify_udp_receives(Kernel& kernel)
     const bool failed = state.failed || !kernel.native_udp().status();
     const bool all = failed != udp_executor_failed_seen;
     const bool credit = state.can_transmit() && state.credit_sequence != udp_credit_seen;
+    if (!all && !credit && !kernel.native_udp().changes_pending())
+    {
+        if (!native_receivers && !linux_receivers)
+        {
+            udp_receive_rescan = false;
+        }
+        return {};
+    }
+#ifdef OK_SERVICE_POINT
+    OK_SERVICE_POINT(udp);
+#endif
     udp_credit_seen = state.credit_sequence;
     udp_executor_failed_seen = failed;
     Status failure{};

@@ -17,6 +17,7 @@ namespace ok::sched
 using ProcessId = u64;
 using TerminalLdisc = tty::NTty<4096, 512>;
 inline constexpr usize terminal_outbox_capacity = 8;
+OK_KERNEL_STATE std::atomic<bool> terminal_outbox_pending OK_KERNEL_STATE_INIT({});
 
 enum class TerminalSide : u8
 {
@@ -158,6 +159,7 @@ struct BasicTerminal
         outbox[outbox_count++] = entry;
         if !consteval
         {
+            terminal_outbox_pending.store(true, std::memory_order_release);
             smp::return_work[0].post();
         }
         return true;
