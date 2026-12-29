@@ -2503,7 +2503,8 @@ void blocking_streams(Kernel& kernel)
         }
         const auto handle = stream(kernel, group, writer);
         invoke(kernel, group, 232, {set, payload_pointer, 2, ~uptr{0}}, true);
-        CHECK(poll_wait(group.pid) && tcp_poll_links(kernel, group, writer));
+        // The set hears from its sockets; the waiter hears from the set.
+        CHECK(poll_wait(group.pid) && !tcp_poll_links(kernel, group, writer));
         CHECK(kernel.scheduler().close_descriptor(process->resources(), writer));
         CHECK(!service.valid(handle));
         resume(1);
