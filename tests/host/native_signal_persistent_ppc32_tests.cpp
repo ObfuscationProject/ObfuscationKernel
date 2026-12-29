@@ -169,7 +169,8 @@ int main(int argc, char** argv)
                        u32 vector,
                        n::TrapKind kind,
                        u32 esr = 0,
-                       u32 dear = 0)
+                       u32 dear = 0,
+                       bool keep = false)
     {
         memory::KernelEntryStackOwner owner{id.pid, id.tid};
         auto view = pool.activate_entry(h, owner, 0);
@@ -189,7 +190,10 @@ int main(int argc, char** argv)
             "consume genuine model backend observation"
         );
         check(!r.ready(id, f, cap()) && !r.pending(id, f, cap()), "no persistent use while owned entry active");
-        check(pool.deactivate_entry(h, owner, 0).ok(), "deactivate consumed lease");
+        check(
+            (keep ? pool.suspend_entry(h, owner, 0, view.value()) : pool.deactivate_entry(h, owner, 0)).ok(),
+            "deactivate consumed lease"
+        );
         check(!observation.valid_for(f, id.space, view.value()), "raw observation cannot outlive activation");
     };
     for (unsigned scenario = 0; scenario < 4; ++scenario)
@@ -336,6 +340,23 @@ int main(int argc, char** argv)
         a.publish_linux_completion(ai, fa, cap(), {0x12345678, 0}) && a.ready(ai, fa, cap()),
         "exact post-adapter completion accepted"
     );
+    // The CPU keeps the entry while it dispatches the call, completes it and
+    // enters again: the proof holds until that entry, not a moment longer.
+    fa = seed();
+    capture(a, ai, fa, ah.value(), 8, n::TrapKind::syscall, 0, 0, true);
+    check(a.pending(ai, fa, cap()) && !al.inactive(), "a kept entry has its call pending");
+    check(R::Bridge::encode_return(fa, {18, 0}).ok(), "stage result of the kept call");
+    check(a.publish_linux_completion(ai, fa, cap(), {18, 0}) && a.ready(ai, fa, cap()), "kept call completes");
+    auto kept = pool.continue_entry(
+        ah.value(),
+        ao,
+        0,
+        arch::execution::Ppc32PrivateViewAccess::inspect_record(pool, ah.value().slot).top
+    );
+    check(kept.ok() && !a.ready(ai, fa, cap()), "the next entry ends the proof");
+    check(a.begin_entry(ai, fa, ai.space, kept.value(), cap()), "the kept lease is active again");
+    a.revoke();
+    check(pool.deactivate_entry(ah.value(), ao, 0).ok(), "deactivate kept lease");
     fa = seed();
     capture(a, ai, fa, ah.value(), 8, n::TrapKind::syscall);
     check(a.stage_relocation(ai, fa, cap()), "stage blocked frame relocation");

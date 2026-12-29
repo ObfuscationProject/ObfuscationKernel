@@ -1120,9 +1120,12 @@ public:
         return pool_ && pool_->validate_inactive(handle_, owner_).ok() && matches(current()) && current().inactive;
     }
 
+    // The canonical frame of this epoch is the thread's: nothing has entered
+    // since. A completed call may publish while its CPU keeps the entry.
     [[nodiscard]] bool retained(u64 epoch) const noexcept
     {
-        return inactive() && current().epoch == epoch;
+        const auto r = current();
+        return matches(r) && r.detached && r.epoch == epoch && pool_->validate_detached(handle_, owner_).ok();
     }
 
     [[nodiscard]] bool active(const arch::execution::KernelEntryStackView& view) const noexcept
