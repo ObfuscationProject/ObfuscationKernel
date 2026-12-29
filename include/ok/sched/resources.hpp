@@ -1,4 +1,5 @@
 #pragma once
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/core/fixed.hpp"
 #include "ok/core/lowest_bit.hpp"
@@ -994,6 +995,27 @@ struct PipeBuffer
             return data[index];
         }
         return reinterpret_cast<std::byte*>(pages[index / pipe_capacity - 1])[index % pipe_capacity];
+    }
+
+    // Growth changes capacity, never the position modulus or a page's address.
+    template <class Byte>
+    void transfer(usize offset, std::span<Byte> bytes)
+    {
+        while (!bytes.empty())
+        {
+            const usize room = pipe_capacity - position(offset) % pipe_capacity;
+            const usize length = bytes.size() < room ? bytes.size() : room;
+            if constexpr (std::is_const_v<Byte>)
+            {
+                bulk::copy(&byte(offset), bytes.data(), length);
+            }
+            else
+            {
+                bulk::copy(bytes.data(), &byte(offset), length);
+            }
+            offset += length;
+            bytes = bytes.subspan(length);
+        }
     }
 
     std::array<UnixRightsRecord, max_unix_records> rights{};

@@ -853,6 +853,38 @@ Status discharge_owners(QuarantinedSpace& saved, bool whole)
 {
     using Ownership = QuarantinedSpace::Ownership;
     Status result{};
+    // Whole spaces have no pins. Only a failed discharge needs a retry log.
+    bool tracking = !whole;
+    auto record = [&](usize first, usize end, bool consumed)
+    {
+        if (!tracking)
+        {
+            if (consumed)
+            {
+                return;
+            }
+            for (usize i = 0; i < first; ++i)
+            {
+                if (!(i % 64))
+                {
+                    smp::rcu_checkpoint();
+                }
+                saved.state(i) = u8(Ownership::discharged);
+            }
+            tracking = true;
+        }
+        for (usize i = first; i < end; ++i)
+        {
+            if (whole)
+            {
+                saved.state(i) = u8(consumed ? Ownership::discharged : Ownership::pending);
+            }
+            else if (consumed)
+            {
+                saved.ownership(i) = Ownership::discharged;
+            }
+        }
+    };
     for (usize index = 0; index < saved.pages.size(); ++index)
     {
         smp::rcu_checkpoint();
@@ -869,15 +901,13 @@ Status discharge_owners(QuarantinedSpace& saved, bool whole)
             {
                 ++next;
             }
-            if (auto status = page_pool.cancel_user(next - index); !status)
+            const auto status = page_pool.cancel_user(next - index);
+            record(index, next, status.ok());
+            if (!status && result)
             {
-                return status;
+                result = status;
             }
-            for (; index < next; ++index)
-            {
-                saved.ownership(index) = Ownership::discharged;
-            }
-            --index;
+            index = next - 1;
             continue;
         }
         // Whole-space teardown validated every exact token before destroying the table.
@@ -888,20 +918,42 @@ Status discharge_owners(QuarantinedSpace& saved, bool whole)
             {
                 result = Status::fault("quarantine lost exact owner discharge authority");
             }
+            record(index, index + 1, false);
             continue;
+        }
+        if (whole && !page.shm)
+        {
+            usize end = index + 1;
+            while (end < saved.pages.size() && end - index < 64 && !saved.pages[end].deferred && !saved.pages[end].shm)
+            {
+                ++end;
+            }
+            usize count{};
+#ifdef OK_PROCESS_COST_MODEL
+            ++process_cost.release_batches;
+#endif
+            const auto status = page_pool.release_unmapped({frame, end - index}, count);
+            record(index, index + count, true);
+            if (!status)
+            {
+                index += count;
+                record(index, index + 1, false);
+                if (result)
+                {
+                    result = status;
+                }
+                continue;
+            }
+            if (count)
+            {
+                index += count - 1;
+                continue;
+            }
         }
         bool consumed{};
         const auto status = release_page_reference(*frame, consumed);
-        // Alias discharge can succeed before a fallible canonical-file
-        // retirement. Such a failure must never retry the consumed alias.
-        if (whole)
-        {
-            saved.state(index) = u8(consumed ? Ownership::discharged : Ownership::pending);
-        }
-        else if (consumed)
-        {
-            saved.ownership(index) = Ownership::discharged;
-        }
+        // An alias can be consumed before canonical-file retirement fails.
+        record(index, index + 1, consumed);
         if (consumed && page.shm)
         {
             if (auto dropped = drop_mapping(page); !dropped && result)
@@ -913,6 +965,11 @@ Status discharge_owners(QuarantinedSpace& saved, bool whole)
         {
             result = status;
         }
+    }
+    if (!result && !tracking)
+    {
+        // A provider failed after consuming its alias. There is nothing to retry here.
+        saved.reset(Ownership::discharged);
     }
     return result;
 }
@@ -927,7 +984,13 @@ Status retire_validated_pages(QuarantinedSpace& saved)
         static_cast<void>(finish_quarantine(saved, false));
         return status;
     }
-    return clear_quarantine(saved);
+    const auto status = clear_quarantine(saved);
+    if (!status)
+    {
+        // Only metadata remains. A retry must never revisit the released owners.
+        saved.reset(QuarantinedSpace::Ownership::discharged);
+    }
+    return status;
 }
 
 Status discharge_quarantine(QuarantinedSpace& saved, bool all, uptr begin, usize size)
@@ -1066,6 +1129,22 @@ public:
             return PageRetirementReservation{*saved};
         }
         return Status::no_memory("native range retirement bookkeeping is full");
+    }
+
+    // A successful splice saved exactly the validated, now unreachable slice.
+    Status release_validated(Pages& pages)
+    {
+        if (!saved_ || !saved_->reserved || saved_->used)
+        {
+            return Status::fault("native range retirement reservation lost its owner");
+        }
+        auto& saved = *std::exchange(saved_, nullptr);
+        saved.pages = std::move(pages);
+        saved.pinned_count = 0;
+        publish_quarantine(saved, {}, true, true);
+        const auto status = retire_validated_pages(saved);
+        unclaim_quarantine(saved);
+        return status;
     }
 
     // Releases the pages of [begin, begin + size) that only `pages` still names,
@@ -1221,17 +1300,10 @@ Status retire_space(hw::AddressSpace& space, Pages& pages)
 
 void release(hw::AddressSpace& space, Pages& pages)
 {
-    for (const auto& page : pages)
+    if (auto status = validate_page_owners(pages); !status)
     {
-        if (page.reservation())
-        {
-            continue;
-        }
-        if (!owned_frame(pages, page))
-        {
-            runtime_failure = Status::fault("native teardown lost exact mapping frame authority");
-            return;
-        }
+        runtime_failure = status;
+        return;
     }
     if (space.root != 0 && !retire_space(space, pages))
     {
@@ -1344,10 +1416,7 @@ Status allocate(Pages& pages, uptr address, u8 flags, bool shared, std::span<std
         process_cost.zero_bytes += bytes.size();
 #endif
 
-        for (auto& byte : bytes)
-        {
-            byte = std::byte{};
-        }
+        NativePagePool::clear_pages(frame.value().address, 1);
     }
     if (shared)
     {
@@ -1373,39 +1442,79 @@ Status allocate(Pages& pages, uptr address, u8 flags, bool shared, std::span<std
     return status;
 }
 
-Result<hw::AddressSpace> create_page_space(const Pages& pages, ImageFrames* range)
+static Status validate_page_range(const Pages& pages, usize first, usize last, bool creating, ImageFrames* range)
 {
-    if (!pages.exact_frames())
+    if (!pages.empty() && !pages.exact_frames())
     {
         return Status::fault("native address space requires exact mapping frame tokens");
     }
     bool accessible = false;
-    for (const auto& page : pages)
+    while (first < last)
     {
-        if (page.reservation())
+        smp::rcu_checkpoint();
+        const usize limit = first + 64 < last ? first + 64 : last;
+        if (pages[first].deferred)
         {
+            do
+            {
+                const auto& token = *pages.frame(first);
+                if (!pages[first].reservation() || token.owner || token.generation || token.address || token.index)
+                {
+                    return Status::fault("invalid native page reservation");
+                }
+                ++first;
+            } while (first < limit && pages[first].deferred);
             continue;
         }
-        if (!owned_frame(pages, page))
+        usize end = first;
+        do
         {
-            return Status::fault("user mapping requires a retained user-purpose frame");
-        }
-        if (range)
+            const auto& page = pages[end];
+            if (pages.frame(end)->address != page.physical_address)
+            {
+                return Status::fault("native page lost its frame token");
+            }
+            if (range)
+            {
+                if (page.physical_address < range->first)
+                {
+                    range->first = page.physical_address;
+                }
+                if (page.physical_address > range->last)
+                {
+                    range->last = page.physical_address;
+                }
+            }
+            accessible |= page.flags != 0;
+            ++end;
+        } while (end < limit && !pages[end].deferred);
+#ifdef OK_PROCESS_COST_MODEL
+        ++process_cost.owner_batches;
+        process_cost.checked_frames += end - first;
+#endif
+        if (auto status = page_pool.check_user_frames({pages.frame(first), end - first}); !status)
         {
-            if (page.physical_address < range->first)
-            {
-                range->first = page.physical_address;
-            }
-            if (page.physical_address > range->last)
-            {
-                range->last = page.physical_address;
-            }
+            return status;
         }
-        accessible |= page.flags != 0;
+        first = end;
     }
-    if (!accessible)
+    if (creating && !accessible)
     {
         return Status::no_memory("native address space requires accessible image pages");
+    }
+    return {};
+}
+
+Status validate_page_owners(const Pages& pages, bool creating, ImageFrames* range)
+{
+    return validate_page_range(pages, 0, pages.size(), creating, range);
+}
+
+Result<hw::AddressSpace> create_page_space(const Pages& pages, ImageFrames* range)
+{
+    if (auto status = validate_page_owners(pages, true, range); !status)
+    {
+        return status;
     }
     return hw::create_space(pages.view());
 }
@@ -2626,7 +2735,7 @@ ModuleFaultResult resolve_shm_fault(sched::ProcessResources& caller, uptr addres
             if (index < pages.size() && pages[index].virtual_address == address
                 && (pages[index].deferred & hw::page_execute))
             {
-                return populate_batch(resources, index, index + 1) ? Fault::resolved : Fault::segmentation;
+                return populate_batch(resources, index, pages.size()) ? Fault::resolved : Fault::segmentation;
             }
             return Fault::none;
         }
@@ -3070,7 +3179,7 @@ namespace
 {
 // Small private protections need neither a temporary mapping directory
 // nor a pool lookup per page. Keep the exact tokens in place.
-constexpr usize small_protection = 32;
+constexpr usize small_protection = small_reservation;
 
 Status protect_private(sched::ProcessResources& resources, usize first, usize count, u8 flags)
 {
@@ -3120,7 +3229,14 @@ Status protect_private(sched::ProcessResources& resources, usize first, usize co
         }
     }
     sched::MemoryMap memory{&page_pool};
-    if (auto status = updated_memory_map(resources.memory, pages, address, address + count * hw::page_size, memory);
+    if (auto status = updated_memory_map(
+            resources.memory,
+            pages,
+            address,
+            address + count * hw::page_size,
+            memory,
+            memory::page_user | flags
+        );
         !status)
     {
         for (usize i = 0; i < count; ++i)
@@ -3371,14 +3487,6 @@ Status unmap_native_pages(sched::ProcessResources& resources, uptr address, usiz
     const auto& pages = resources.native_pages;
     const usize first = record_at(pages, address);
     const usize last = record_at(pages, address + size);
-    for (usize index = first; index < last; ++index)
-    {
-        smp::rcu_checkpoint();
-        if (!owns_pool_page(pages, pages[index]))
-        {
-            return Status::fault("native unmap page has no pool owner");
-        }
-    }
     const usize removed = last - first;
     if (!removed)
     {
@@ -3396,6 +3504,10 @@ Status unmap_native_pages(sched::ProcessResources& resources, uptr address, usiz
             return edit_reservations(resources, first, address, size, 0);
         }
     }
+    if (auto status = validate_page_range(pages, first, last, false, nullptr); !status)
+    {
+        return status;
+    }
     auto retirement_result = PageRetirementReservation::reserve();
     if (!retirement_result)
     {
@@ -3408,11 +3520,7 @@ Status unmap_native_pages(sched::ProcessResources& resources, uptr address, usiz
         return status;
     }
     // No CPU reaches the removed frames any more.
-    if (auto status = retirement.release_range(candidate, address, size); !status)
-    {
-        runtime_failure = status;
-    }
-    if (auto status = candidate.clear(); !status)
+    if (auto status = retirement.release_validated(candidate); !status)
     {
         runtime_failure = status;
     }
@@ -4052,6 +4160,7 @@ i64 fork_process(
             return status;
         }
         bool named = false;
+        ForkWrites writes;
         auto& source = parent.native_pages;
         if (!source.exact_frames())
         {
@@ -4121,7 +4230,14 @@ i64 fork_process(
                         return status;
                     }
                     for (usize i = first; i < first + count; ++i)
-                        settle_access(pages[i], intended_access(pages[i]), false);
+                    {
+                        // Read-only and already withheld mappings are identical.
+                        if (pages[i].flags & hw::page_write)
+                        {
+                            writes.add(i);
+                            settle_access(pages[i], pages[i].flags, false);
+                        }
+                    }
                     auto& counter = copy_on_write_stats.shared;
                     counter.store(counter.load(std::memory_order_relaxed) + count, std::memory_order_relaxed);
                     continue;
@@ -4138,6 +4254,10 @@ i64 fork_process(
                 if (auto status = disk::inherit(child->resources(), page, *source_frame); !status)
                 {
                     return status;
+                }
+                if (share && (page.flags & hw::page_write) && pages[first].copy_on_write)
+                {
+                    writes.add(first);
                 }
                 continue;
             }
@@ -4166,6 +4286,10 @@ i64 fork_process(
             {
                 settle_access(pages[pages.size() - 1], intended_access(page), true);
                 copy_bytes(destination.data(), reinterpret_cast<const void*>(source_frame->address), hw::page_size);
+            }
+            if (share && (page.flags & hw::page_write) && pages[first].copy_on_write)
+            {
+                writes.add(first);
             }
             pages[pages.size() - 1].private_anonymous = page.private_anonymous;
             if (page.shm)
@@ -4212,7 +4336,8 @@ i64 fork_process(
         check_translation_writer(parent, "fork withholds the parent's writes");
         if (share)
         {
-            if (auto status = withhold_shared_writes(parent.native_pages, parent.native_space, page_pool, &pages);
+            if (auto status =
+                    withhold_shared_writes(parent.native_pages, parent.native_space, page_pool, &pages, &writes);
                 !status)
             {
                 fatal = true;

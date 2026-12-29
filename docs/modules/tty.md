@@ -119,6 +119,13 @@ names its slave's terminal with side `pty_master`. On the x86_64 host build the
 `SchedulerState` grows by 14848 bytes (8 × 1856: each pair holds a 5968-byte
 terminal instead of its 4 KiB slave queue).
 
+Raw input without translation, flow control, signals, canonical editing,
+echo or pending literal input can fill the slave ring in contiguous runs.
+The master queue also uses contiguous runs for output without OPOST.
+Read previews split at wrap, and consumption clears only the committed
+bytes and their line markers. Character processing still handles editing,
+echo, signal budgets, output transformations and overrun reporting.
+
 ### PTY input for a window field
 
 The [window service](window-service.md#pty-fields) can guard its one

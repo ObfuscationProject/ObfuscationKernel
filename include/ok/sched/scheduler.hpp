@@ -1561,7 +1561,7 @@ public:
             {
                 return Status::fault("PTY read destination is not writable");
             }
-            std::array<std::byte, private_pty::RawPtyTable<>::queue_capacity> staged{};
+            std::array<std::byte, private_pty::RawPtyTable<>::queue_capacity> staged;
             std::optional<PreparedPtyRead> preview;
             auto size = stage_pty_read(
                 description,

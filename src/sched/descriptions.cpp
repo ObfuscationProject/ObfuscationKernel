@@ -1906,13 +1906,7 @@ Result<usize> SchedulerState::read_pipe(u16 pipe, std::span<std::byte> out, bool
         }
         u16 record = invalid_description;
         count = unix_read_count(pipe, out.size(), record);
-        for (usize i = 0; i < count;)
-        {
-            const auto left = pipe_capacity - buffer.position(i) % pipe_capacity;
-            const auto bytes = count - i < left ? count - i : left;
-            __builtin_memcpy(out.data() + i, &buffer.byte(i), bytes);
-            i += bytes;
-        }
+        buffer.transfer(0, out.first(count));
         detached = consume_unix_bytes_locked(pipe, count, record);
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_write), pipe);
     }
@@ -1988,13 +1982,7 @@ Result<usize> SchedulerState::write_pipe_fragment(
         {
             return Status::would_block("UNIX sender table full");
         }
-        for (usize i = 0; i < count;)
-        {
-            const auto left = pipe_capacity - buffer.position(buffer.size + i) % pipe_capacity;
-            const auto bytes = count - i < left ? count - i : left;
-            __builtin_memcpy(&buffer.byte(buffer.size + i), in.data() + i, bytes);
-            i += bytes;
-        }
+        buffer.transfer(buffer.size, in.first(count));
         buffer.size += count;
         owed.owe(static_cast<u8>(ThreadWaitReason::pipe_read), pipe);
     }

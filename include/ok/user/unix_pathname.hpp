@@ -280,7 +280,7 @@ i64 unix_pathname(
         {
             return -90;
         }
-        std::array<std::byte, sched::pipe_capacity> payload{};
+        std::array<std::byte, sched::pipe_capacity> payload;
         const usize length = static_cast<usize>(arguments[2] < payload.size() ? arguments[2] : payload.size());
         if (length && !(datagram && receive) && !C::range(arguments[1], length))
         {

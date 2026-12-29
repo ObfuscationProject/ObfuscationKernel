@@ -1,6 +1,7 @@
 #include "../installed_leaves.hpp"
 #include "../single_user_tlb.hpp"
 #include "ok/arch/arm32/fp_state.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/clock.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -794,7 +795,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         const auto offset = (source + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
         const auto* input = reinterpret_cast<const std::byte*>(page->physical_address + offset);
-        __builtin_memcpy(output + i, input, chunk);
+        bulk::move(output + i, input, chunk);
         i += chunk;
     }
     return Status::success();
@@ -814,7 +815,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         const auto offset = (destination + i) & (page_size - 1);
         const usize chunk = size - i < page_size - offset ? size - i : page_size - offset;
         auto* output = reinterpret_cast<std::byte*>(page->physical_address + offset);
-        __builtin_memcpy(output, input + i, chunk);
+        bulk::move(output, input + i, chunk);
         i += chunk;
     }
     return Status::success();

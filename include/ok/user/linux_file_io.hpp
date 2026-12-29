@@ -111,10 +111,10 @@ i64 staged_rw(
     const auto first = total;
     const auto stopped = [&](i64 error) { return total ? static_cast<i64>(total) : error; };
     would_block = false;
-    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer{};
+    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
     const auto chunk_of = [&](usize done)
     { return requested - done < buffer.size() ? requested - done : buffer.size(); };
-    if (writing && !copy(first, std::span<std::byte>{buffer.data(), chunk_of(first)}))
+    if (writing && !copy(true, first, std::span<std::byte>{buffer.data(), chunk_of(first)}))
     {
         return stopped(-14);
     }
@@ -138,7 +138,7 @@ i64 staged_rw(
     do
     {
         const std::span<std::byte> chunk{buffer.data(), chunk_of(total)};
-        if (writing && total != first && !copy(total, chunk))
+        if (writing && total != first && !copy(true, total, chunk))
         {
             break;
         }
@@ -173,7 +173,7 @@ i64 staged_rw(
             return failure(moved.status());
         }
         const auto count = moved.value();
-        if (count > chunk.size() || (!writing && !copy(total, chunk.first(count))))
+        if (count > chunk.size() || (!writing && !copy(false, total, chunk.first(count))))
         {
             return total ? static_cast<i64>(total) : -14;
         }
@@ -207,10 +207,10 @@ i64 regular_rw(A& access, bool writing, i32 fd, uptr address, usize requested, b
         fd,
         requested,
         would_block,
-        [&](usize done, std::span<std::byte> bytes)
+        [&](bool from_user, usize done, std::span<std::byte> bytes)
         {
-            return writing ? uaccess::copy_from_user(space, bytes.data(), address + done, bytes.size())
-                           : uaccess::copy_to_user(space, address + done, bytes.data(), bytes.size());
+            return from_user ? uaccess::copy_from_user(space, bytes.data(), address + done, bytes.size())
+                             : uaccess::copy_to_user(space, address + done, bytes.data(), bytes.size());
         },
         slice
     );
@@ -245,7 +245,7 @@ i64 vectored_rw(
         fd,
         requested,
         would_block,
-        [&](usize done, std::span<std::byte> bytes)
+        [&](bool from_user, usize done, std::span<std::byte> bytes)
         {
             for (usize copied = 0; copied < bytes.size();)
             {
@@ -258,8 +258,8 @@ i64 vectored_rw(
                 const usize room = vectors[index].length - inside;
                 const usize count = bytes.size() - copied < room ? bytes.size() - copied : room;
                 const uptr user = vectors[index].base + inside;
-                if (!(writing ? uaccess::copy_from_user(space, bytes.data() + copied, user, count)
-                              : uaccess::copy_to_user(space, user, bytes.data() + copied, count)))
+                if (!(from_user ? uaccess::copy_from_user(space, bytes.data() + copied, user, count)
+                                : uaccess::copy_to_user(space, user, bytes.data() + copied, count)))
                 {
                     return false;
                 }
@@ -389,7 +389,7 @@ i64 positioned_rw(
     {
         return total ? static_cast<i64>(total) : failure(writer.status());
     }
-    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer{};
+    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
     do
     {
         const usize wanted = requested - total < buffer.size() ? requested - total : buffer.size();
@@ -569,7 +569,7 @@ i64 copy_files(
         }
         copy.started = true;
     }
-    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer{};
+    alignas(16) std::array<std::byte, sched::pipe_capacity> buffer;
     while (total < size)
     {
         const usize wanted = size - total < buffer.size() ? size - total : buffer.size();

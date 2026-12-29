@@ -2,6 +2,7 @@
 #include "../installed_leaves.hpp"
 #include "../x86_common/entry_pic.hpp"
 #include "../x86_common/timer.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/execution_spaces.hpp"
 #include "ok/arch/pci_window.hpp"
 #include "ok/interrupt/platform.hpp"
@@ -824,7 +825,7 @@ Status copy_from_user(const AddressSpace& space, void* destination, uptr source,
         const auto offset = source & (page_size - 1);
         const auto length = size < page_size - offset ? size : page_size - offset;
         const auto* in = reinterpret_cast<const u8*>((lookup(space, source) & address_mask) + offset);
-        __builtin_memcpy(out, in, length);
+        bulk::move(out, in, length);
         out += length;
         source += length;
         size -= length;
@@ -844,7 +845,7 @@ Status copy_to_user(const AddressSpace& space, uptr destination, const void* sou
         const auto offset = destination & (page_size - 1);
         const auto length = size < page_size - offset ? size : page_size - offset;
         auto* out = reinterpret_cast<u8*>((lookup(space, destination) & address_mask) + offset);
-        __builtin_memcpy(out, in, length);
+        bulk::move(out, in, length);
         in += length;
         destination += length;
         size -= length;

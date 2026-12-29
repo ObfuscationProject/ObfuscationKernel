@@ -1,4 +1,5 @@
 #pragma once
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/execution.hpp"
 #include "ok/memory/memory.hpp"
 #include "ok/smp/lock.hpp"
@@ -357,7 +358,12 @@ public:
         return Status::success();
     }
 
-    // Kernel-object runs for backend translation tables and mapping metadata:
+    // Whole aligned pages, including the hardware tables, start clean.
+    static void clear_pages(uptr address, usize pages)
+    {
+        bulk::fill(reinterpret_cast<std::byte*>(address), 0, pages * page_size);
+    }
+
     // `pages` zero-filled frames whose first address is aligned to
     // `alignment`. They count against the object reserve like leased pages
     // and are released as the same run. The run is reserved under the lock
@@ -370,11 +376,7 @@ public:
         {
             return reserved;
         }
-        auto* bytes = reinterpret_cast<std::byte*>(reserved.value());
-        for (usize offset = 0; offset < pages * page_size; ++offset)
-        {
-            bytes[offset] = std::byte{};
-        }
+        clear_pages(reserved.value(), pages);
         return reserved;
     }
 
@@ -394,7 +396,7 @@ public:
         }
         for (usize offset = 0; offset < pages; ++offset)
         {
-            auto frame = frames_->handle_at(index.value() + offset);
+            auto frame = offset ? frames_->handle_at(index.value() + offset) : first;
             const auto* descriptor = frame ? state(frame.value(), memory::PageKind::native_object) : nullptr;
             if (!descriptor || (descriptor->flags & quarantined_flag)
                 || frame.value().address != address + offset * page_size)
@@ -572,6 +574,22 @@ public:
     {
         const Guard guard(lock_);
         return release_reference_locked(frame, named);
+    }
+
+    // Report the consumed prefix even on failure. File aliases have their own lock order.
+    Status release_unmapped(std::span<const memory::PhysicalFrame> frames, usize& consumed)
+    {
+        const Guard guard(lock_);
+        consumed = 0;
+        for (const auto& frame : frames)
+        {
+            if (auto status = release_reference_locked(frame, false, true); !status)
+            {
+                return status.code() == StatusCode::unsupported ? Status{} : status;
+            }
+            ++consumed;
+        }
+        return {};
     }
 
     Status release(uptr address)
@@ -838,17 +856,15 @@ private:
         }
         for (usize index = 0; index < pages; ++index)
         {
-            auto* descriptor = frames_->descriptor(frames_->handle_at(first.value().index + index).value());
+            const auto frame = index ? frames_->handle_at(first.value().index + index) : first;
+            auto* descriptor = frame ? frames_->descriptor(frame.value()) : nullptr;
             if (!descriptor || descriptor->kind != static_cast<u8>(memory::PageKind::unowned))
             {
                 static_cast<void>(frames_->release_contiguous(first.value(), pages, runs_));
                 return Status::fault("native frame registry collision");
             }
-        }
-        for (usize index = 0; index < pages; ++index)
-        {
-            frames_->descriptor(frames_->handle_at(first.value().index + index).value())->kind =
-                static_cast<u8>(memory::PageKind::native_object);
+            // The run is private. A failed reservation releases and resets the entire run.
+            descriptor->kind = static_cast<u8>(memory::PageKind::native_object);
         }
         object_count_ += pages;
         allocations_ += pages;
@@ -879,12 +895,16 @@ private:
         return frame.value();
     }
 
-    Status release_reference_locked(const memory::PhysicalFrame& frame, bool named = false)
+    Status release_reference_locked(const memory::PhysicalFrame& frame, bool named = false, bool stop_at_file = false)
     {
         auto* descriptor = state(frame, memory::PageKind::native_user);
         if (!descriptor || !descriptor->references)
         {
             return Status::invalid_argument("native user frame reference is foreign or stale");
+        }
+        if (stop_at_file && (descriptor->flags & file_flag))
+        {
+            return Status::unsupported("file alias requires provider retirement");
         }
 #if defined(OK_ENABLE_TEST_POINTS)
         if (refuse_all_reference_releases_ || (refuse_reference_releases_ && same_frame(refused_reference_, frame)))
@@ -917,7 +937,7 @@ private:
         }
         // Keep the last reference intact if the allocator rejects its
         // canonical handle, so the failed release remains diagnosable.
-        return release_frame(frame);
+        return release_frame(frame, *descriptor);
     }
 
     Status pin_locked(const memory::PhysicalFrame& frame)
@@ -951,7 +971,7 @@ private:
 #endif
         if (descriptor->pins == 1 && (descriptor->flags & pending_flag) && !descriptor->references)
         {
-            return release_frame(frame);
+            return release_frame(frame, *descriptor);
         }
         if (!--descriptor->pins)
         {
@@ -962,8 +982,12 @@ private:
 
     Status release_frame(const memory::PhysicalFrame& frame)
     {
+        return release_frame(frame, *frames_->descriptor(frame));
+    }
+
+    Status release_frame(const memory::PhysicalFrame& frame, memory::PageDescriptor descriptor)
+    {
         smp::check_held(lock_, "NativePagePool::release_frame");
-        const auto descriptor = *frames_->descriptor(frame);
         if (auto status = frames_->release(frame); !status)
         {
             return status;

@@ -1,5 +1,7 @@
 #include "ok/fs/unix.hpp"
 
+#include "ok/core/byte_ring.hpp"
+
 #include <cstddef>
 
 namespace ok::fs
@@ -65,10 +67,7 @@ Result<usize> DeviceNode::read(std::span<std::byte> out)
         case DeviceKind::block:
             return usize{0};
         case DeviceKind::zero:
-            for (auto& byte : out)
-            {
-                byte = std::byte{0};
-            }
+            bulk::fill(out.data(), 0, out.size());
             return out.size();
         case DeviceKind::random:
             return out.empty() ? Result<usize>{usize{0}}
@@ -119,13 +118,10 @@ Result<usize> Pipe::read(std::span<std::byte> out)
     {
         return non_blocking_ ? Result<usize>{Status::would_block("pipe is empty")} : Result<usize>{usize{0}};
     }
-    usize count = 0;
-    while (count < out.size() && size_ > 0)
-    {
-        out[count++] = data_[head_];
-        head_ = (head_ + 1) % data_.size();
-        --size_;
-    }
+    const usize count = out.size() < size_ ? out.size() : size_;
+    bulk::ring_read(data_, head_, out.data(), count);
+    head_ = (head_ + count) % data_.size();
+    size_ -= count;
     return count;
 }
 
@@ -135,13 +131,10 @@ Result<usize> Pipe::write(std::span<const std::byte> in)
     {
         return non_blocking_ ? Result<usize>{Status::would_block("pipe is full")} : Result<usize>{usize{0}};
     }
-    usize count = 0;
-    while (count < in.size() && size_ < data_.size())
-    {
-        data_[tail_] = in[count++];
-        tail_ = (tail_ + 1) % data_.size();
-        ++size_;
-    }
+    const usize count = in.size() < data_.size() - size_ ? in.size() : data_.size() - size_;
+    bulk::ring_write(data_, tail_, in.data(), count);
+    tail_ = (tail_ + count) % data_.size();
+    size_ += count;
     return count;
 }
 
