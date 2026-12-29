@@ -56,10 +56,13 @@ OPERATIONS += ['fadvise64', 'fadvise64_64', 'arm_fadvise64_64', 'fallocate']
 OPERATIONS += ['getpriority', 'setpriority']
 OPERATIONS += ['sethostname']
 OPERATIONS += ['inotify_init', 'inotify_init1', 'inotify_add_watch', 'inotify_rm_watch']
+OPERATIONS += ['shmget', 'shmat', 'shmdt', 'shmctl', 'semget', 'semop', 'semtimedop', 'semtimedop_time64', 'semctl',
+               'msgget', 'msgsnd', 'msgrcv', 'msgctl', 'ipc']
 ERRORS += ['ESRCH']
 ERRORS += ['ENOTTY']
 CONSOLE_IOCTLS = ['TIOCSCTTY', 'TIOCGSID', 'TIOCGPGRP', 'TIOCSPGRP']
 ERRORS += ['ENXIO', 'ENOSPC']
+ERRORS += ['ENOMSG', 'EIDRM', 'E2BIG', 'EFBIG', 'ERANGE']
 # Order is the generated TtyIoctlOperation order.
 TTY_IOCTLS = {'TCGETS': 'get_attributes', 'TCSETS': 'set_now', 'TCSETSW': 'set_drain', 'TCSETSF': 'set_flush',
               'TCSBRK': 'drain_break', 'TCFLSH': 'flush', 'TIOCGWINSZ': 'get_window', 'TIOCSWINSZ': 'set_window',

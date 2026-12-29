@@ -1772,14 +1772,15 @@ struct ModuleCallAccess
         return true;
     }
 
-    static bool ready_now(Kernel&, const sched::ProcessControlBlock&, const Selection&)
+    static bool ready_now(Kernel&, const sched::ProcessControlBlock&, const Selection& selection)
     {
-        return false;
+        // A completed IPC vector or receive has already consumed its input.
+        return ipc::sysv::wait_key(selection.binding.key) && sysv_completed(selection.binding.ticket);
     }
 
     static bool restartable(const Selection& selection)
     {
-        return !selection.timed_socket;
+        return !selection.timed_socket && !ipc::sysv::wait_key(selection.binding.key);
     }
 
     static i64 interrupted_result(const Selection&)
@@ -1798,6 +1799,10 @@ struct ModuleCallAccess
         syscall_origins.retire_binding(&thread, selection.binding);
         interrupt_file_wait(kernel, thread, selection.binding.ticket);
         cancel_lock_waits(kernel, thread.owner, thread.tid);
+        if (ipc::sysv::wait_key(selection.binding.key))
+        {
+            sysv_cancel(thread.owner, thread.tid);
+        }
     }
 };
 

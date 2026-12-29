@@ -107,6 +107,12 @@ class ClassifiedCall
                 case Operation::clone:
                 case Operation::wait4:
                 case Operation::waitid:
+                case Operation::semop:
+                case Operation::semtimedop:
+                case Operation::semtimedop_time64:
+                case Operation::msgsnd:
+                case Operation::msgrcv:
+                case Operation::ipc:
                 case Operation::futex:
                 case Operation::futex_time64:
                     row.restart = true;

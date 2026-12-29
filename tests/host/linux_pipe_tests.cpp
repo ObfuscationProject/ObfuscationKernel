@@ -187,6 +187,8 @@ usize descriptor_count(const sched::ProcessResources& resources)
     return count;
 }
 
+#include "linux_sysv_calls.hpp"
+
 template <lu::Profile P>
 void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<usize, 4> slots)
 {
@@ -195,7 +197,7 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
     auto& resources = kernel.scheduler().find(pid)->resources();
     const usize original_descriptions = kernel.scheduler().open_description_count();
     hw::UserFrame returned_frame{};
-    auto call = [&](lu::Operation operation, std::array<uptr, 4> arguments)
+    auto call = [&](lu::Operation operation, std::array<uptr, 4> arguments, uptr fifth = 0)
     {
         auto number = lu::Codec<P>::syscall_number(operation);
         CHECK(number);
@@ -204,6 +206,21 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
         for (usize i = 0; i < arguments.size(); ++i)
         {
             frame.registers[slots[i]] = arguments[i];
+        }
+        if (operation == lu::Operation::ipc || operation == lu::Operation::msgrcv)
+        {
+            if constexpr (P == lu::Profile::mips)
+            {
+                frame.sp = hw::user_begin + 512;
+                lu::SysvWire::target<P>().store(reinterpret_cast<u8*>(mock::memory.data() + 528), fifth, 4);
+            }
+            else
+            {
+                constexpr usize slot = P == lu::Profile::i386     ? 0
+                                       : P == lu::Profile::x86_64 ? 7
+                                                                  : lu::Codec<P>::profile.argument_registers[4];
+                frame.registers[slot] = fifth;
+            }
         }
         bool done = true;
         const i64 result = user::linux_bootstrap::dispatch<P>(
@@ -222,8 +239,9 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
         }
         else
         {
-            const auto expected =
-                result == -75 ? *lu::Codec<P>::errno_number(lu::Error::e_overflow) : static_cast<u32>(-result);
+            const auto expected = result == -42   ? *lu::Codec<P>::errno_number(lu::Error::e_nomsg)
+                                  : result == -75 ? *lu::Codec<P>::errno_number(lu::Error::e_overflow)
+                                                  : static_cast<u32>(-result);
             CHECK(returned.value().error == expected);
         }
         returned_frame = frame;
@@ -553,6 +571,7 @@ void pipes(Kernel& kernel, sched::ProcessId pid, usize number_slot, std::array<u
     close(3);
     close(4);
     clean();
+    sysv_calls<P>(call);
     std::printf(
         "PASS Linux pipes %s: target codec, two-register ABI, flags, EAGAIN/EOF/EPIPE, references, copy rollback and "
         "capacity\n",

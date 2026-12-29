@@ -1,5 +1,7 @@
 #include "ok/fs/procfs.hpp"
 
+#include "ok/ipc/sysv.hpp"
+
 namespace ok::fs
 {
 namespace
@@ -18,6 +20,7 @@ constexpr std::array<std::string_view, ProcFileSystem::system_file_count> system
     "mounts",
     "filesystems",
     "net",
+    "sysvipc",
     "sys"
 };
 constexpr std::array<std::string_view, ProcFileSystem::pid_file_count> pid_names{
@@ -25,24 +28,13 @@ constexpr std::array<std::string_view, ProcFileSystem::pid_file_count> pid_names
     "root", "io",    "smaps_rollup", "wchan",   "maps", "limits", "environ", "auxv", "mountinfo", "oom_score_adj"
 };
 constexpr std::array<std::string_view, ProcFileSystem::control_count> control_names{
-    "kernel",
-    "vm",
-    "random",
-    "overcommit_memory",
-    "uuid",
-    "boot_id",
-    "pid_max",
-    "hostname",
-    "ostype",
-    "osrelease",
-    "version",
-    "domainname",
-    "memory",
-    "dev",
-    "tcp",
-    "tcp6",
-    "udp",
-    "unix"
+    "kernel", "vm",        "random",  "overcommit_memory",
+    "uuid",   "boot_id",   "pid_max", "hostname",
+    "ostype", "osrelease", "version", "domainname",
+    "shmmax", "shmall",    "shmmni",  "sem",
+    "msgmax", "msgmnb",    "msgmni",  "shm",
+    "sem",    "msg",       "memory",  "dev",
+    "tcp",    "tcp6",      "udp",     "unix"
 };
 
 constexpr Kind parent_of(Kind kind)
@@ -60,6 +52,10 @@ constexpr Kind parent_of(Kind kind)
             return Kind::random;
         case Kind::overcommit:
             return Kind::vm;
+        case Kind::ipc_shm:
+        case Kind::ipc_sem:
+        case Kind::ipc_msg:
+            return Kind::sysvipc;
         case Kind::memory:
             return Kind::pressure;
         default:
@@ -98,6 +94,72 @@ constexpr u64 pid_inode_stride = 65536;
 }
 
 using Text = ProcText;
+using IpcLimits = ipc::sysv::Limits;
+
+void ipc_inventory(Text& text, Kind kind)
+{
+    auto& objects = ipc::sysv::objects;
+    const ipc::sysv::Service::Lock::Guard guard(objects.lock);
+    const auto prefix = [&](const ipc::sysv::Permission& p)
+    {
+        if (p.key < 0)
+        {
+            text.put('-');
+        }
+        text.number(p.key < 0 ? -i64{p.key} : p.key).put(' ').number(p.id).put(' ').base(p.mode, 1, 8).put(' ');
+    };
+    const auto ids = [&](const ipc::sysv::Permission& p)
+    { text.put(' ').number(p.uid).put(' ').number(p.gid).put(' ').number(p.cuid).put(' ').number(p.cgid).put(' '); };
+    if (kind == Kind::ipc_shm)
+    {
+        text.put("key shmid perms size cpid lpid nattch uid gid cuid cgid atime dtime ctime rss swap\n");
+        for (const auto& s : objects.segments.slots)
+        {
+            if (s.id)
+            {
+                prefix(s);
+                text.number(s.bytes).put(' ').number(s.creator).put(' ').number(s.last).put(' ').number(s.attached);
+                ids(s);
+                text.number(s.attach_time)
+                    .put(' ')
+                    .number(s.detach_time)
+                    .put(' ')
+                    .number(s.change)
+                    .put(' ')
+                    .number(s.pages() * IpcLimits::page)
+                    .put(" 0\n");
+            }
+        }
+    }
+    else if (kind == Kind::ipc_sem)
+    {
+        text.put("key semid perms nsems uid gid cuid cgid otime ctime\n");
+        for (const auto& s : objects.sets.slots)
+        {
+            if (s.id)
+            {
+                prefix(s);
+                text.number(s.count);
+                ids(s);
+                text.number(s.operation).put(' ').number(s.change).put('\n');
+            }
+        }
+    }
+    else
+    {
+        text.put("key msqid perms cbytes qnum lspid lrpid uid gid cuid cgid stime rtime ctime\n");
+        for (const auto& q : objects.queues.slots)
+        {
+            if (q.id)
+            {
+                prefix(q);
+                text.number(q.bytes).put(' ').number(q.count).put(' ').number(q.sender).put(' ').number(q.receiver);
+                ids(q);
+                text.number(q.sent).put(' ').number(q.received).put(' ').number(q.change).put('\n');
+            }
+        }
+    }
+}
 
 [[nodiscard]] bool parse_pid(std::string_view text, u64& pid)
 {
@@ -606,7 +668,7 @@ std::string_view ProcFileSystem::ProcNode::name() const
 Metadata ProcFileSystem::metadata_of(Kind kind, u64 pid, const ProcProcess* process) const
 {
     const bool folder = kind == Kind::root || kind == Kind::pid || kind == Kind::task || kind == Kind::fd
-                        || kind == Kind::fdinfo || kind == Kind::net || kind == Kind::sys
+                        || kind == Kind::fdinfo || kind == Kind::net || kind == Kind::sysvipc || kind == Kind::sys
                         || (kind >= Kind::kernel && kind <= Kind::random) || kind == Kind::pressure,
                link = kind == Kind::self || process_link(kind) || kind == Kind::link;
     const auto type = folder ? NodeType::directory : link ? NodeType::symlink : NodeType::regular;
@@ -876,11 +938,12 @@ Result<Node*> ProcFileSystem::ProcNode::lookup_child_retained(std::string_view c
 Node* ProcFileSystem::ProcNode::find(std::string_view child)
 {
     auto& owner = *owner_;
-    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random))
+    if (kind_ == Kind::pressure || kind_ == Kind::net || kind_ == Kind::sysvipc
+        || (kind_ >= Kind::sys && kind_ <= Kind::random))
     {
         if (child == "..")
         {
-            if (kind_ == Kind::sys || kind_ == Kind::net || kind_ == Kind::pressure)
+            if (kind_ == Kind::sys || kind_ == Kind::net || kind_ == Kind::sysvipc || kind_ == Kind::pressure)
             {
                 return &owner.root_;
             }
@@ -1076,7 +1139,8 @@ Result<DirectoryListing> ProcFileSystem::ProcNode::list_from(usize start, Direct
         entry.metadata = metadata;
         static_cast<void>(entry.name.assign(name));
     };
-    if (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random))
+    if (kind_ == Kind::pressure || kind_ == Kind::net || kind_ == Kind::sysvipc
+        || (kind_ >= Kind::sys && kind_ <= Kind::random))
     {
         for (const auto& item : owner_->controls_)
         {
@@ -1199,15 +1263,17 @@ Result<PathString> ProcFileSystem::ProcNode::directory_path(const Node& root) co
         return path;
     }
     if (&root == &owner_->root_
-        && (kind_ == Kind::pressure || kind_ == Kind::net || (kind_ >= Kind::sys && kind_ <= Kind::random)))
+        && (kind_ == Kind::pressure || kind_ == Kind::net || kind_ == Kind::sysvipc
+            || (kind_ >= Kind::sys && kind_ <= Kind::random)))
     {
         static_cast<void>(path.assign(
-            kind_ == Kind::pressure ? "/pressure"
-            : kind_ == Kind::net    ? "/net"
-            : kind_ == Kind::sys    ? "/sys"
-            : kind_ == Kind::kernel ? "/sys/kernel"
-            : kind_ == Kind::vm     ? "/sys/vm"
-                                    : "/sys/kernel/random"
+            kind_ == Kind::pressure  ? "/pressure"
+            : kind_ == Kind::net     ? "/net"
+            : kind_ == Kind::sysvipc ? "/sysvipc"
+            : kind_ == Kind::sys     ? "/sys"
+            : kind_ == Kind::kernel  ? "/sys/kernel"
+            : kind_ == Kind::vm      ? "/sys/vm"
+                                     : "/sys/kernel/random"
         ));
         return path;
     }
@@ -1479,6 +1545,39 @@ Result<FileBuffer> ProcFileSystem::ProcNode::read(usize offset, usize count) con
             return result;
         case Kind::filesystems:
             text.put("nodev\tramfs\nnodev\tproc\nnodev\tsysfs\nnodev\tdevfs\nnodev\ttmpfs\n\text4\n\tvfat\n");
+            return result;
+        case Kind::sysvipc:
+            return Status::is_directory("sysvipc");
+        case Kind::ipc_shm:
+        case Kind::ipc_sem:
+        case Kind::ipc_msg:
+            ipc_inventory(text, kind_);
+            return result;
+        case Kind::sem_limits:
+            text.number(IpcLimits::semmsl)
+                .put('\t')
+                .number(IpcLimits::semmns)
+                .put('\t')
+                .number(IpcLimits::semopm)
+                .put('\t')
+                .number(IpcLimits::semmni)
+                .put('\n');
+            return result;
+        case Kind::shmmax:
+        case Kind::shmall:
+        case Kind::shmmni:
+        case Kind::msgmax:
+        case Kind::msgmnb:
+        case Kind::msgmni:
+            text.number(
+                    kind_ == Kind::shmmax   ? IpcLimits::shmmax
+                    : kind_ == Kind::shmall ? IpcLimits::shmall
+                    : kind_ == Kind::shmmni ? IpcLimits::shmmni
+                    : kind_ == Kind::msgmax ? IpcLimits::msgmax
+                    : kind_ == Kind::msgmnb ? IpcLimits::msgmnb
+                                            : IpcLimits::msgmni
+            )
+                .put('\n');
             return result;
         case Kind::hostname:
             if (!source.hostname)

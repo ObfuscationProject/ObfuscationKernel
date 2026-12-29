@@ -85,11 +85,12 @@ process, network and monitoring uses.
 | htop and runtime probes | [System proc files](https://docs.kernel.org/6.13/filesystems/proc.html) | **Works** for stat, meminfo, loadavg, uptime and cpuinfo. **Missing** measured load averages, hardware feature flags and some memory counters. Zeroes stand in for untracked values. |
 | htop and language runtimes | [Process files](https://docs.kernel.org/6.13/filesystems/proc.html) | **Works** for self or PID status, statm, stat, comm, cmdline, fd, limits, maps, environ, mountinfo and auxv. Private records require access. **Missing** full map file details, exact mount options and command bytes past 128. See [procfs](../modules/procfs.md). |
 | htop and optional startup probes | [Kernel sysctls](https://docs.kernel.org/6.13/admin-guide/sysctl/kernel.html), [VM sysctls](https://docs.kernel.org/6.13/admin-guide/sysctl/vm.html) | **Works** for read-only pid_max, random/boot_id, random/uuid and overcommit_memory. Boot ID is stable after initialization. UUID needs entropy. The VM value is 0. **Missing** writable sysctls, other random controls and Linux commit accounting. |
+| PostgreSQL and older X clients | shmget, shmat, shmdt, shmctl | **Bounded.** SHM_RDONLY, SHM_RND and SHM_REMAP. Removal defers release until the last detach. No huge pages, SHM_EXEC or SHM_LOCK. |
+| Process synchronization | semget, semop, semtimedop, semtimedop_time64, semctl | **Bounded.** Atomic vectors, SEM_UNDO and interruptible waits. Check timeouts and removal during contention. |
+| Local message passing | msgget, msgsnd, msgrcv, msgctl | **Bounded.** Selection by type, MSG_EXCEPT, MSG_NOERROR and MSG_COPY. Verify blocked senders and receivers. |
+| ipcs and ipcrm | /proc/sysvipc/{shm,sem,msg}, /proc/sys/kernel/{shmmax,shmall,shmmni,sem,msgmax,msgmnb,msgmni} | **Present** for read-only inventory and limits. |
 
-System V IPC remains unavailable. Shared memory segments, semaphore
-sets and message queues have no Linux syscall implementation or
-`/proc/sysvipc` inventory. The shared file support above covers memfd
-and named RAM files.
+System V IPC uses [bounded tables and shared-file pages](../modules/sysv-ipc.md). IPC_STAT, IPC_SET, IPC_RMID, IPC_INFO, per-class INFO, indexed STAT and STAT_ANY use target layouts. The ipc multiplexer is available on i386, MIPS O32 and PPC. Check permissions, fork, exec, interruption and cleanup in guests.
 
 ## Programs and first guest checks
 

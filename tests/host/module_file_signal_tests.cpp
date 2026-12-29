@@ -19,6 +19,17 @@
 #include "native_child_exit_runtime_fixture.hpp"
 #include "ok/fs/devfs.hpp"
 
+namespace ok::user::native
+{
+struct SharedMemoryFilesFaultProbe
+{
+    static void fail_after(usize count)
+    {
+        shared_files.refuse_allocation_after_ = count;
+    }
+};
+} // namespace ok::user::native
+
 namespace
 {
 using N = syscall::Number;
@@ -395,6 +406,8 @@ void resume_parked_connect(Kernel& kernel, bool reinstall)
 }
 
 // File locks share the descriptor wait binding and its signal decision.
+#include "linux_sysv_runtime.hpp"
+
 void parked_lock(Kernel& kernel, bool record, bool restart, bool ofd = false)
 {
     const auto pid = create(kernel);
@@ -861,6 +874,7 @@ int main()
         + family_rows<lu::Profile::rv64>(17, {10, 11, 12}) + family_rows<lu::Profile::rv32>(17, {10, 11, 12})
         + family_rows<lu::Profile::loongarch64>(11, {4, 5, 6}) + family_rows<lu::Profile::mips>(2, {4, 5, 6})
         + family_rows<lu::Profile::mips64>(2, {4, 5, 6}) + family_rows<lu::Profile::ppc>(0, {3, 4, 5});
+    sysv_runtime(kernel);
     for (bool record : {false, true})
     {
         parked_lock(kernel, record, false);

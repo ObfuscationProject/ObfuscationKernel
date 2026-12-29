@@ -11,6 +11,7 @@
 #include "ok/abi/linux_open.hpp"
 #include "ok/fs/procfs.hpp"
 #include "ok/interrupt/interrupt.hpp"
+#include "ok/ipc/sysv.hpp"
 #include "ok/posix/posix.hpp"
 
 #include <cstdio>
@@ -433,7 +434,22 @@ void system_files()
     CHECK(!has(text(at(constant, "mounts")), "none / ramfs"));
     CHECK(has(text(at(constant, "filesystems")), "nodev\tproc\n"));
     auto* kernel = at(constant, "sys", "kernel");
-    CHECK(kernel && kernel->lookup("..") == at(constant, "sys") && kernel->list().value().count == 7);
+    CHECK(kernel && kernel->lookup("..") == at(constant, "sys") && kernel->list().value().count == 14);
+    CHECK(text(kernel->lookup("shmmax")) == "1048576\n");
+    CHECK(text(kernel->lookup("shmmni")) == "16\n");
+    CHECK(text(kernel->lookup("shmall")) == "1024\n");
+    CHECK(text(kernel->lookup("sem")) == "32\t512\t32\t16\n");
+    CHECK(text(kernel->lookup("msgmax")) == "2048\n");
+    CHECK(text(kernel->lookup("msgmni")) == "16\n");
+    CHECK(text(kernel->lookup("msgmnb")) == "8192\n");
+    auto* inventory = at(constant, "sysvipc");
+    CHECK(inventory && inventory->list().value().count == 3 && inventory->lookup("..") == &constant.root());
+    auto& ipc_model = ipc::sysv::objects;
+    const auto set = ipc_model.semget({1, 10, 20}, -5, 2, 01640, 99);
+    CHECK(set > 0 && has(text(inventory->lookup("sem")), "-5 32768 640 2 10 20 10 20 0 99\n"));
+    ipc_model.sets.slots[0] = {};
+    CHECK(has(text(inventory->lookup("shm")), "key shmid perms size"));
+    CHECK(has(text(inventory->lookup("msg")), "key msqid perms cbytes"));
     CHECK(text(kernel->lookup("osrelease")) == "6.13.0-obfuscation\n" && text(kernel->lookup("hostname")) == "host\n");
     CHECK(has(text(at(constant, "net", "dev")), "eth0: 71 7 0 3 0 0 0 2 92 9 1 5 "));
     CHECK(has(text(at(constant, "net", "tcp")), "0100007F:01BB 00000000:0000 0A "));

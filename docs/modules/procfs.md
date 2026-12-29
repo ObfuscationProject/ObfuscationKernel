@@ -38,6 +38,8 @@ and the [proc manual](https://man7.org/linux/man-pages/man5/proc.5.html).
 | `PID/wchan` | The single character 0 |
 | `cpuinfo` | Online processor numbers and the architecture name |
 | `sys/kernel/pid_max` | Exclusive task number limit |
+| `sys/kernel/{shmmax,shmall,shmmni,sem,msgmax,msgmnb,msgmni}` | [System V IPC](sysv-ipc.md) limits. Shared memory uses bytes for shmmax and pages for shmall. The semaphore fields are SEMMSL, SEMMNS, SEMOPM and SEMMNI. |
+| `sysvipc/{shm,sem,msg}` | Live objects, including segments awaiting last detach. Keys are signed, permissions octal and timestamps in seconds. |
 | `sys/kernel/random/boot_id`, `sys/kernel/random/uuid` | Version 4 UUID from trusted random bytes, cached for the boot or fresh per read. EAGAIN without entropy |
 | `sys/vm/overcommit_memory` | Read-only 0 for ordinary admission. Quotas and backing availability still apply |
 | `PID/maps` | User area ranges, permissions, private/shared mode and stack or heap markers. File offsets, devices and inode numbers are placeholders |

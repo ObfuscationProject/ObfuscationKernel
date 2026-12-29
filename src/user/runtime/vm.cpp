@@ -1541,6 +1541,7 @@ void release_process_memory(sched::ProcessControlBlock& process, bool frozen_exi
         const smp::ProcessWork work{smp::ProcessPhase::destroy, frozen_exit};
         release_address_space(process.resources());
     }
+    sysv_release(process, true);
     // Module file mappings close once the space is gone (map_close may wait).
     if (auto status = module_mappings.detach(&process.resources()); !status && runtime_failure)
     {
@@ -3096,7 +3097,8 @@ Result<uptr> mmap_once(
     usize file_size,
     SharedFileHandle shared_file,
     bool writable,
-    std::span<const std::byte> archive
+    std::span<const std::byte> archive,
+    ipc::sysv::Attachment* attachment
 )
 {
     auto& resources = caller.vm();
@@ -3110,7 +3112,7 @@ Result<uptr> mmap_once(
         {
             return info.status();
         }
-        sealed_readonly = info.value().seals & SharedMemoryFiles::seal_future_write;
+        sealed_readonly = (attachment && !writable) || (info.value().seals & SharedMemoryFiles::seal_future_write);
         if (info.value().named)
         {
             mappings.emplace(shm_gate);
@@ -3414,6 +3416,14 @@ Result<uptr> mmap_once(
     {
         return status;
     }
+    if (fixed)
+    {
+        sysv_unmap(resources, address, size);
+    }
+    if (attachment)
+    {
+        sysv_mapped(resources, *attachment, address);
+    }
     return address;
 }
 } // namespace
@@ -3430,7 +3440,8 @@ Result<uptr> native_mmap(
     usize file_size,
     SharedFileHandle shared_file,
     bool writable,
-    std::span<const std::byte> archive
+    std::span<const std::byte> archive,
+    ipc::sysv::Attachment* attachment
 )
 {
     return retry_after_reclaim(
@@ -3449,7 +3460,8 @@ Result<uptr> native_mmap(
                 file_size,
                 shared_file,
                 writable,
-                archive
+                archive,
+                attachment
             );
         }
     );
@@ -3951,10 +3963,62 @@ Status unmap_range(sched::ProcessResources& resources, uptr address, usize size)
     {
         return status;
     }
+    sysv_unmap(resources, address, size);
     // Trimmed, split or closed.
     return remove_module_range(resources, address, address + size);
 }
 } // namespace
+
+i64 sysv_detach(sched::ProcessResources& caller, uptr address)
+{
+    auto& resources = caller.vm();
+    const MappedRetirement retired_files{resources};
+    const sched::AddressSpaceGate::Hold hold(resources.mm);
+    if (resources.mm.dead || !address || address % hw::page_size)
+    {
+        return -22;
+    }
+    ipc::sysv::Attachment saved{};
+    {
+        auto& service = ipc::sysv::objects;
+        const ipc::sysv::Service::Lock::Guard guard(service.lock);
+        for (const auto& m : service.mappings)
+        {
+            if (m.space == &resources && m.base == address)
+            {
+                saved = m;
+                if (m.mapped(0))
+                {
+                    break;
+                }
+            }
+        }
+    }
+    if (!saved.id)
+    {
+        return -22;
+    }
+    // Keep replacements in holes punched by munmap or MAP_FIXED.
+    constexpr usize pages = ipc::sysv::Limits::shmmax / hw::page_size;
+    for (usize i = 0; i < pages;)
+    {
+        if (!saved.mapped(i))
+        {
+            ++i;
+            continue;
+        }
+        const auto first = i;
+        while (i < pages && saved.mapped(i))
+        {
+            ++i;
+        }
+        if (auto status = unmap_range(resources, address + first * hw::page_size, (i - first) * hw::page_size); !status)
+        {
+            return -syscall::ErrnoMapper::errno_for(status);
+        }
+    }
+    return 0;
+}
 
 Status native_munmap(sched::ProcessResources& caller, uptr address, usize length)
 {
@@ -4143,6 +4207,23 @@ Result<uptr> native_mremap(
         if (resources.mm.dead)
         {
             return Status::no_process("native address space was torn down");
+        }
+        {
+            auto& service = ipc::sysv::objects;
+            const ipc::sysv::Service::Lock::Guard guard(service.lock);
+            for (const auto& m : service.mappings)
+            {
+                if (m.space == &resources)
+                {
+                    for (usize i = 0; i < ipc::sysv::Limits::shmmax / hw::page_size; ++i)
+                    {
+                        if (m.mapped(i) && m.base + i * hw::page_size - address < old_size)
+                        {
+                            return Status::unsupported("cannot extend a System V attachment");
+                        }
+                    }
+                }
+            }
         }
         const usize begin = record_at(resources.native_pages, address);
         const hw::PageMapping* last = nullptr;
@@ -4828,6 +4909,9 @@ i64 fork_attempt(
             }
             child->resources().memory = std::move(initial);
         }
+        // Copy the attachment masks under the same mm hold as their aliases.
+        if (!sysv_fork(parent, child->resources(), child_pid))
+            return Status::no_memory("System V attachment table is full");
         // Retain and allocation already validated every exact token.
         auto child_space = hw::create_space(pages.view());
         if (!child_space)

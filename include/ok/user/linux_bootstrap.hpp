@@ -17,6 +17,7 @@
 #include "ok/abi/linux_sleep.hpp"
 #include "ok/abi/linux_socketpair.hpp"
 #include "ok/abi/linux_stat_call.hpp"
+#include "ok/abi/linux_sysv.hpp"
 #include "ok/abi/linux_timer.hpp"
 #include "ok/abi/linux_udp_call.hpp"
 #include "ok/abi/linux_usage.hpp"
@@ -58,6 +59,15 @@ namespace ok::user::native
 {
 inline namespace runtime_detail
 {
+std::optional<i64> sysv_resume(Kernel&, sched::ProcessControlBlock&, abi::linux_user::SysvWire);
+i64 sysv_call(
+    Kernel&,
+    sched::ProcessControlBlock&,
+    abi::linux_user::SysvWire,
+    abi::linux_user::Operation,
+    std::array<u64, 6>,
+    bool&
+);
 void queue_pipe_sigpipe(Kernel& kernel, sched::ProcessControlBlock& process, sched::ThreadId tid);
 Status native_msync(sched::ProcessResources& resources, uptr address, usize length, uptr flags);
 } // namespace runtime_detail
@@ -812,6 +822,25 @@ i64 dispatch(
     const bool direct_message = number == Messages::numbers.sendmsg || number == Messages::numbers.recvmsg;
     const bool legacy_socketcall = Sockets::numbers.legacy_socketcall && number == Sockets::numbers.legacy_socketcall;
     const auto is = [&](Operation operation) __attribute__((always_inline)) { return classified.is(operation); };
+    if (const auto op = classified.operation(); op >= Operation::shmget && op <= Operation::ipc)
+    {
+        constexpr auto wire = lu::SysvWire::target<Profile>();
+        if (auto resumed = native::sysv_resume(kernel, *process, wire))
+        {
+            return *resumed;
+        }
+        auto decoded = Bridge::decode_call_copying_stack(
+            frame,
+            wire.arguments(op),
+            [&](uptr address, std::span<u8> destination)
+            { return uaccess::copy_from_user(space, destination.data(), address, destination.size()); }
+        );
+        if (!decoded)
+        {
+            return -14;
+        }
+        return native::sysv_call(kernel, *process, wire, op, decoded.value().arguments, complete);
+    }
 #ifdef OK_MEMORY_PRESSURE
     // munlock immediately follows mlock on each supported ABI.
     constexpr std::array<u32, static_cast<usize>(lu::Profile::count)>
@@ -4141,7 +4170,15 @@ Status complete(hw::UserFrame& frame, i64 result)
             error = 46;
         }
     }
-    if (error == 3)
+    if (error == 42)
+    {
+        error = *Codec::errno_number(lu::Error::e_nomsg);
+    }
+    else if (error == 43)
+    {
+        error = *Codec::errno_number(lu::Error::e_idrm);
+    }
+    else if (error == 3)
     {
         error = *lu::Codec<Profile>::errno_number(lu::Error::e_srch);
     }

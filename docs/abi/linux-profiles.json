@@ -483,7 +483,21 @@
         "inotify_init": 291,
         "inotify_init1": 332,
         "inotify_add_watch": 292,
-        "inotify_rm_watch": 293
+        "inotify_rm_watch": 293,
+        "shmget": 395,
+        "shmat": 397,
+        "shmdt": 398,
+        "shmctl": 396,
+        "semget": 393,
+        "semop": null,
+        "semtimedop": null,
+        "semtimedop_time64": 420,
+        "semctl": 394,
+        "msgget": 399,
+        "msgsnd": 400,
+        "msgrcv": 401,
+        "msgctl": 402,
+        "ipc": 117
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -503,7 +517,12 @@
         "ESRCH": 3,
         "ENOTTY": 25,
         "ENXIO": 6,
-        "ENOSPC": 28
+        "ENOSPC": 28,
+        "ENOMSG": 42,
+        "EIDRM": 43,
+        "E2BIG": 7,
+        "EFBIG": 27,
+        "ERANGE": 34
       },
       "console_ioctl_numbers": {
         "TIOCSCTTY": 21518,
@@ -1062,7 +1081,19 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "shmget",
+        "shmat",
+        "shmdt",
+        "shmctl",
+        "semget",
+        "semtimedop_time64",
+        "semctl",
+        "msgget",
+        "msgsnd",
+        "msgrcv",
+        "msgctl",
+        "ipc"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1082,7 +1113,12 @@
         "ESRCH",
         "ENOTTY",
         "ENXIO",
-        "ENOSPC"
+        "ENOSPC",
+        "ENOMSG",
+        "EIDRM",
+        "E2BIG",
+        "EFBIG",
+        "ERANGE"
       ]
     },
     {
@@ -1324,7 +1360,21 @@
         "inotify_init": 253,
         "inotify_init1": 294,
         "inotify_add_watch": 254,
-        "inotify_rm_watch": 255
+        "inotify_rm_watch": 255,
+        "shmget": 29,
+        "shmat": 30,
+        "shmdt": 67,
+        "shmctl": 31,
+        "semget": 64,
+        "semop": 65,
+        "semtimedop": 220,
+        "semtimedop_time64": null,
+        "semctl": 66,
+        "msgget": 68,
+        "msgsnd": 69,
+        "msgrcv": 70,
+        "msgctl": 71,
+        "ipc": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -1344,7 +1394,12 @@
         "ESRCH": 3,
         "ENOTTY": 25,
         "ENXIO": 6,
-        "ENOSPC": 28
+        "ENOSPC": 28,
+        "ENOMSG": 42,
+        "EIDRM": 43,
+        "E2BIG": 7,
+        "EFBIG": 27,
+        "ERANGE": 34
       },
       "console_ioctl_numbers": {
         "TIOCSCTTY": 21518,
@@ -1862,7 +1917,19 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "shmget",
+        "shmat",
+        "shmdt",
+        "shmctl",
+        "semget",
+        "semop",
+        "semtimedop",
+        "semctl",
+        "msgget",
+        "msgsnd",
+        "msgrcv",
+        "msgctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -1882,7 +1949,12 @@
         "ESRCH",
         "ENOTTY",
         "ENXIO",
-        "ENOSPC"
+        "ENOSPC",
+        "ENOMSG",
+        "EIDRM",
+        "E2BIG",
+        "EFBIG",
+        "ERANGE"
       ]
     },
     {
@@ -2124,7 +2196,21 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "shmget": 194,
+        "shmat": 196,
+        "shmdt": 197,
+        "shmctl": 195,
+        "semget": 190,
+        "semop": 193,
+        "semtimedop": 192,
+        "semtimedop_time64": null,
+        "semctl": 191,
+        "msgget": 186,
+        "msgsnd": 189,
+        "msgrcv": 188,
+        "msgctl": 187,
+        "ipc": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2144,7 +2230,12 @@
         "ESRCH": 3,
         "ENOTTY": 25,
         "ENXIO": 6,
-        "ENOSPC": 28
+        "ENOSPC": 28,
+        "ENOMSG": 42,
+        "EIDRM": 43,
+        "E2BIG": 7,
+        "EFBIG": 27,
+        "ERANGE": 34
       },
       "console_ioctl_numbers": {
         "TIOCSCTTY": 21518,
@@ -2634,7 +2725,19 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "shmget",
+        "shmat",
+        "shmdt",
+        "shmctl",
+        "semget",
+        "semop",
+        "semtimedop",
+        "semctl",
+        "msgget",
+        "msgsnd",
+        "msgrcv",
+        "msgctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -2654,7 +2757,12 @@
         "ESRCH",
         "ENOTTY",
         "ENXIO",
-        "ENOSPC"
+        "ENOSPC",
+        "ENOMSG",
+        "EIDRM",
+        "E2BIG",
+        "EFBIG",
+        "ERANGE"
       ]
     },
     {
@@ -2896,7 +3004,21 @@
         "inotify_init": 316,
         "inotify_init1": 360,
         "inotify_add_watch": 317,
-        "inotify_rm_watch": 318
+        "inotify_rm_watch": 318,
+        "shmget": 307,
+        "shmat": 305,
+        "shmdt": 306,
+        "shmctl": 308,
+        "semget": 299,
+        "semop": 298,
+        "semtimedop": 312,
+        "semtimedop_time64": 420,
+        "semctl": 300,
+        "msgget": 303,
+        "msgsnd": 301,
+        "msgrcv": 302,
+        "msgctl": 304,
+        "ipc": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -2916,7 +3038,12 @@
         "ESRCH": 3,
         "ENOTTY": 25,
         "ENXIO": 6,
-        "ENOSPC": 28
+        "ENOSPC": 28,
+        "ENOMSG": 42,
+        "EIDRM": 43,
+        "E2BIG": 7,
+        "EFBIG": 27,
+        "ERANGE": 34
       },
       "console_ioctl_numbers": {
         "TIOCSCTTY": 21518,
@@ -3470,7 +3597,20 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "shmget",
+        "shmat",
+        "shmdt",
+        "shmctl",
+        "semget",
+        "semop",
+        "semtimedop",
+        "semtimedop_time64",
+        "semctl",
+        "msgget",
+        "msgsnd",
+        "msgrcv",
+        "msgctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -3490,7 +3630,12 @@
         "ESRCH",
         "ENOTTY",
         "ENXIO",
-        "ENOSPC"
+        "ENOSPC",
+        "ENOMSG",
+        "EIDRM",
+        "E2BIG",
+        "EFBIG",
+        "ERANGE"
       ]
     },
     {
@@ -3732,7 +3877,21 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "shmget": 194,
+        "shmat": 196,
+        "shmdt": 197,
+        "shmctl": 195,
+        "semget": 190,
+        "semop": 193,
+        "semtimedop": 192,
+        "semtimedop_time64": null,
+        "semctl": 191,
+        "msgget": 186,
+        "msgsnd": 189,
+        "msgrcv": 188,
+        "msgctl": 187,
+        "ipc": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -3752,7 +3911,12 @@
         "ESRCH": 3,
         "ENOTTY": 25,
         "ENXIO": 6,
-        "ENOSPC": 28
+        "ENOSPC": 28,
+        "ENOMSG": 42,
+        "EIDRM": 43,
+        "E2BIG": 7,
+        "EFBIG": 27,
+        "ERANGE": 34
       },
       "console_ioctl_numbers": {
         "TIOCSCTTY": 21518,
@@ -4241,7 +4405,19 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "shmget",
+        "shmat",
+        "shmdt",
+        "shmctl",
+        "semget",
+        "semop",
+        "semtimedop",
+        "semctl",
+        "msgget",
+        "msgsnd",
+        "msgrcv",
+        "msgctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -4261,7 +4437,12 @@
         "ESRCH",
         "ENOTTY",
         "ENXIO",
-        "ENOSPC"
+        "ENOSPC",
+        "ENOMSG",
+        "EIDRM",
+        "E2BIG",
+        "EFBIG",
+        "ERANGE"
       ]
     },
     {
@@ -4503,7 +4684,21 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "shmget": 194,
+        "shmat": 196,
+        "shmdt": 197,
+        "shmctl": 195,
+        "semget": 190,
+        "semop": 193,
+        "semtimedop": null,
+        "semtimedop_time64": 420,
+        "semctl": 191,
+        "msgget": 186,
+        "msgsnd": 189,
+        "msgrcv": 188,
+        "msgctl": 187,
+        "ipc": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -4523,7 +4718,12 @@
         "ESRCH": 3,
         "ENOTTY": 25,
         "ENXIO": 6,
-        "ENOSPC": 28
+        "ENOSPC": 28,
+        "ENOMSG": 42,
+        "EIDRM": 43,
+        "E2BIG": 7,
+        "EFBIG": 27,
+        "ERANGE": 34
       },
       "console_ioctl_numbers": {
         "TIOCSCTTY": 21518,
@@ -5008,7 +5208,19 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "shmget",
+        "shmat",
+        "shmdt",
+        "shmctl",
+        "semget",
+        "semop",
+        "semtimedop_time64",
+        "semctl",
+        "msgget",
+        "msgsnd",
+        "msgrcv",
+        "msgctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5028,7 +5240,12 @@
         "ESRCH",
         "ENOTTY",
         "ENXIO",
-        "ENOSPC"
+        "ENOSPC",
+        "ENOMSG",
+        "EIDRM",
+        "E2BIG",
+        "EFBIG",
+        "ERANGE"
       ]
     },
     {
@@ -5270,7 +5487,21 @@
         "inotify_init": null,
         "inotify_init1": 26,
         "inotify_add_watch": 27,
-        "inotify_rm_watch": 28
+        "inotify_rm_watch": 28,
+        "shmget": 194,
+        "shmat": 196,
+        "shmdt": 197,
+        "shmctl": 195,
+        "semget": 190,
+        "semop": 193,
+        "semtimedop": 192,
+        "semtimedop_time64": null,
+        "semctl": 191,
+        "msgget": 186,
+        "msgsnd": 189,
+        "msgrcv": 188,
+        "msgctl": 187,
+        "ipc": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -5290,7 +5521,12 @@
         "ESRCH": 3,
         "ENOTTY": 25,
         "ENXIO": 6,
-        "ENOSPC": 28
+        "ENOSPC": 28,
+        "ENOMSG": 42,
+        "EIDRM": 43,
+        "E2BIG": 7,
+        "EFBIG": 27,
+        "ERANGE": 34
       },
       "console_ioctl_numbers": {
         "TIOCSCTTY": 21518,
@@ -5775,7 +6011,19 @@
         "sethostname",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "shmget",
+        "shmat",
+        "shmdt",
+        "shmctl",
+        "semget",
+        "semop",
+        "semtimedop",
+        "semctl",
+        "msgget",
+        "msgsnd",
+        "msgrcv",
+        "msgctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -5795,7 +6043,12 @@
         "ESRCH",
         "ENOTTY",
         "ENXIO",
-        "ENOSPC"
+        "ENOSPC",
+        "ENOMSG",
+        "EIDRM",
+        "E2BIG",
+        "EFBIG",
+        "ERANGE"
       ]
     },
     {
@@ -6037,7 +6290,21 @@
         "inotify_init": 4284,
         "inotify_init1": 4329,
         "inotify_add_watch": 4285,
-        "inotify_rm_watch": 4286
+        "inotify_rm_watch": 4286,
+        "shmget": 4395,
+        "shmat": 4397,
+        "shmdt": 4398,
+        "shmctl": 4396,
+        "semget": 4393,
+        "semop": null,
+        "semtimedop": null,
+        "semtimedop_time64": 4420,
+        "semctl": 4394,
+        "msgget": 4399,
+        "msgsnd": 4400,
+        "msgrcv": 4401,
+        "msgctl": 4402,
+        "ipc": 4117
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6057,7 +6324,12 @@
         "ESRCH": 3,
         "ENOTTY": 25,
         "ENXIO": 6,
-        "ENOSPC": 28
+        "ENOSPC": 28,
+        "ENOMSG": 35,
+        "EIDRM": 36,
+        "E2BIG": 7,
+        "EFBIG": 27,
+        "ERANGE": 34
       },
       "console_ioctl_numbers": {
         "TIOCSCTTY": 21632,
@@ -6598,7 +6870,19 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "shmget",
+        "shmat",
+        "shmdt",
+        "shmctl",
+        "semget",
+        "semtimedop_time64",
+        "semctl",
+        "msgget",
+        "msgsnd",
+        "msgrcv",
+        "msgctl",
+        "ipc"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -6618,7 +6902,12 @@
         "ESRCH",
         "ENOTTY",
         "ENXIO",
-        "ENOSPC"
+        "ENOSPC",
+        "ENOMSG",
+        "EIDRM",
+        "E2BIG",
+        "EFBIG",
+        "ERANGE"
       ]
     },
     {
@@ -6860,7 +7149,21 @@
         "inotify_init": 5243,
         "inotify_init1": 5288,
         "inotify_add_watch": 5244,
-        "inotify_rm_watch": 5245
+        "inotify_rm_watch": 5245,
+        "shmget": 5028,
+        "shmat": 5029,
+        "shmdt": 5065,
+        "shmctl": 5030,
+        "semget": 5062,
+        "semop": 5063,
+        "semtimedop": 5214,
+        "semtimedop_time64": null,
+        "semctl": 5064,
+        "msgget": 5066,
+        "msgsnd": 5067,
+        "msgrcv": 5068,
+        "msgctl": 5069,
+        "ipc": null
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -6880,7 +7183,12 @@
         "ESRCH": 3,
         "ENOTTY": 25,
         "ENXIO": 6,
-        "ENOSPC": 28
+        "ENOSPC": 28,
+        "ENOMSG": 35,
+        "EIDRM": 36,
+        "E2BIG": 7,
+        "EFBIG": 27,
+        "ERANGE": 34
       },
       "console_ioctl_numbers": {
         "TIOCSCTTY": 21632,
@@ -7400,7 +7708,19 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "shmget",
+        "shmat",
+        "shmdt",
+        "shmctl",
+        "semget",
+        "semop",
+        "semtimedop",
+        "semctl",
+        "msgget",
+        "msgsnd",
+        "msgrcv",
+        "msgctl"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -7420,7 +7740,12 @@
         "ESRCH",
         "ENOTTY",
         "ENXIO",
-        "ENOSPC"
+        "ENOSPC",
+        "ENOMSG",
+        "EIDRM",
+        "E2BIG",
+        "EFBIG",
+        "ERANGE"
       ]
     },
     {
@@ -7662,7 +7987,21 @@
         "inotify_init": 275,
         "inotify_init1": 318,
         "inotify_add_watch": 276,
-        "inotify_rm_watch": 277
+        "inotify_rm_watch": 277,
+        "shmget": 395,
+        "shmat": 397,
+        "shmdt": 398,
+        "shmctl": 396,
+        "semget": 393,
+        "semop": null,
+        "semtimedop": null,
+        "semtimedop_time64": 420,
+        "semctl": 394,
+        "msgget": 399,
+        "msgsnd": 400,
+        "msgrcv": 401,
+        "msgctl": 402,
+        "ipc": 117
       },
       "errno_numbers": {
         "EPERM": 1,
@@ -7682,7 +8021,12 @@
         "ESRCH": 3,
         "ENOTTY": 25,
         "ENXIO": 6,
-        "ENOSPC": 28
+        "ENOSPC": 28,
+        "ENOMSG": 42,
+        "EIDRM": 43,
+        "E2BIG": 7,
+        "EFBIG": 27,
+        "ERANGE": 34
       },
       "console_ioctl_numbers": {
         "TIOCSCTTY": 21518,
@@ -8222,7 +8566,19 @@
         "inotify_init",
         "inotify_init1",
         "inotify_add_watch",
-        "inotify_rm_watch"
+        "inotify_rm_watch",
+        "shmget",
+        "shmat",
+        "shmdt",
+        "shmctl",
+        "semget",
+        "semtimedop_time64",
+        "semctl",
+        "msgget",
+        "msgsnd",
+        "msgrcv",
+        "msgctl",
+        "ipc"
       ],
       "linux_errno_crosschecks": [
         "EPERM",
@@ -8242,7 +8598,12 @@
         "ESRCH",
         "ENOTTY",
         "ENXIO",
-        "ENOSPC"
+        "ENOSPC",
+        "ENOMSG",
+        "EIDRM",
+        "E2BIG",
+        "EFBIG",
+        "ERANGE"
       ]
     }
   ],

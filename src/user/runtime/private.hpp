@@ -1227,6 +1227,14 @@ struct LockWait
 };
 
 extern ThreadTable<LockWait> lock_waits;
+i64 sysv_detach(sched::ProcessResources&, uptr);
+void sysv_mapped(sched::ProcessResources&, ipc::sysv::Attachment&, uptr);
+bool sysv_completed(sched::WaitTicket);
+void sysv_cancel(u64 pid, u64 tid = 0);
+void sysv_release(sched::ProcessControlBlock&, bool);
+void sysv_unmap(sched::ProcessResources&, uptr, usize);
+bool sysv_fork(sched::ProcessResources&, sched::ProcessResources&, u64);
+void sysv_shutdown();
 void cancel_lock_waits(Kernel& kernel, sched::ProcessId pid, sched::ThreadId tid = 0);
 usize file_request_count();
 void interrupt_file_wait(Kernel& kernel, sched::ThreadControlBlock& thread, sched::WaitTicket ticket);
@@ -1682,7 +1690,8 @@ Result<uptr> native_mmap(
     usize file_size = 0,
     SharedFileHandle shared_file = {},
     bool writable = true,
-    std::span<const std::byte> archive = {}
+    std::span<const std::byte> archive = {},
+    ipc::sysv::Attachment* attachment = nullptr
 );
 
 Status resize_shm(SharedMemoryFiles& files, SharedFileHandle handle, usize size);
