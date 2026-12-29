@@ -315,7 +315,7 @@ public:
 
     void retire(u16 id)
     {
-        auto& open = *get(id);
+        auto& open = pages_[id / width]->records[id % width];
         if (open.native_tcp_handle || open.native_shared_file)
         {
             auto* link = &providers_[bucket(open)];

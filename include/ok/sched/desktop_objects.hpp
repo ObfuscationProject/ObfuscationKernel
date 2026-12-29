@@ -14,6 +14,8 @@
 #include "ok/sched/signal_mask.hpp"
 
 #include <array>
+#include <atomic>
+#include <bit>
 
 namespace ok::sched
 {
@@ -97,7 +99,6 @@ struct EpollChannel
 struct EpollSource
 {
     std::array<EpollChannel, 2> channels{};
-    u64 deadline{};
     usize registrations{};
 
     void detach()
@@ -121,8 +122,8 @@ struct EpollRegistration
     u16 index{}, previous{}, next{};
     u16 before{0xffff}, after{0xffff};
     bool scan{};
-    bool wall{};
-    u16 earlier{0xffff}, later{0xffff};
+    bool waiting{};
+    u8 timer{0xff}, child{0xff};
 };
 
 struct EpollTicket
@@ -146,6 +147,10 @@ struct EpollCursor
     u16 ready{0xffff}, scan{0xffff};
     u32 generation{};
 };
+
+#ifdef OK_HOSTED_LOCK_MODEL
+inline thread_local usize epoll_node_visits{}, epoll_deadline_steps{};
+#endif
 
 struct EpollObject
 {
@@ -173,48 +178,127 @@ struct EpollObject
     };
 
     List ready{}, scan_list{};
-    std::array<u16, 2> timers{none, none};
 
-    void unschedule(EpollRegistration& node)
+    struct Timer
     {
-        if (auto* prior = at(node.earlier))
-        {
-            prior->later = node.later;
-        }
-        else if (timers[node.wall] == node.index)
-        {
-            timers[node.wall] = node.later;
-        }
-        if (auto* next = at(node.later))
-        {
-            next->earlier = node.earlier;
-        }
-        node.earlier = node.later = none;
+        u64 deadline{}, serial{};
+        List quiet{};
+        u16 description{none}, enabled{};
+        bool wall{};
+    };
+
+    std::array<Timer, max_timerfd_objects> timers{};
+    // A leaf holds slot + 1. Updating one timer touches six ancestors per clock.
+    static_assert(std::has_single_bit(max_timerfd_objects) && max_timerfd_objects < 255);
+    std::array<std::array<u8, 2 * max_timerfd_objects>, 2> winners{};
+    std::array<u16, max_epoll_objects> children{};
+
+    u16 earliest(bool wall) const
+    {
+        const auto winner = winners[wall][1];
+        return winner ? timers[winner - 1].description : none;
     }
 
-    // Expiry is lazy. Only the earliest timer in each clock domain needs a sample.
-    void schedule(EpollRegistration& node, u64 deadline, bool wall)
+    void update(u8 slot, bool wall, bool armed)
     {
-        unschedule(node);
-        node.source->deadline = deadline;
-        if (!deadline || node.entry.disabled)
+        auto& tree = winners[wall];
+        usize i = max_timerfd_objects + slot;
+        tree[i] = armed ? slot + 1 : 0;
+        while ((i /= 2))
         {
-            return;
+#ifdef OK_HOSTED_LOCK_MODEL
+            ++epoll_deadline_steps;
+#endif
+            const auto a = tree[2 * i], b = tree[2 * i + 1];
+            tree[i] = !b || (a && timers[a - 1].deadline <= timers[b - 1].deadline) ? a : b;
         }
-        node.wall = wall;
-        auto* link = &timers[wall];
-        while (auto* next = at(*link))
+    }
+
+    void schedule(u8 slot, u64 deadline, bool wall)
+    {
+        auto& timer = timers[slot];
+        if (timer.deadline && (timer.wall != wall || !deadline))
         {
-            if (next->source->deadline >= deadline)
+            update(slot, timer.wall, false);
+        }
+        timer.deadline = deadline;
+        timer.wall = wall;
+        if (deadline)
+        {
+            update(slot, wall, true);
+        }
+    }
+
+    void disable(EpollRegistration& node)
+    {
+        if (node.child != 0xff)
+        {
+            --children[node.child];
+            node.child = 0xff;
+        }
+        if (node.timer != 0xff)
+        {
+            if (!--timers[node.timer].enabled)
             {
-                next->earlier = node.index;
-                break;
+                schedule(node.timer, 0, false);
             }
-            node.earlier = next->index;
-            link = &next->later;
+            node.timer = 0xff;
         }
-        node.later = *link;
-        *link = node.index;
+    }
+
+    u64 edge(const EpollRegistration& node) const
+    {
+        return node.timer == 0xff ? node.entry.edge : timers[node.timer].serial;
+    }
+
+    bool quiet(const EpollRegistration& node) const
+    {
+        return node.waiting && node.entry.edge == edge(node);
+    }
+
+    // Quiet aliases already form a chain. Reserve their turns together and
+    // number the successors as the waiter visits or removes each predecessor.
+    void expire(u8 slot)
+    {
+        auto& timer = timers[slot];
+        ++timer.serial;
+        if (auto* first = at(timer.quiet.first))
+        {
+            first->turn = turns + 1;
+            turns += max_epoll_entries;
+            first->before = ready.last;
+            if (auto* last = at(ready.last))
+            {
+                last->after = first->index;
+            }
+            else
+            {
+                ready.first = first->index;
+            }
+            ready.last = timer.quiet.last;
+            timer.quiet = {};
+        }
+    }
+
+    void rest(EpollRegistration& node)
+    {
+        if (node.timer != 0xff && (node.entry.events & (1 | 0x40)) && !node.entry.disabled)
+        {
+            auto& timer = timers[node.timer];
+            node.entry.edge = timer.serial;
+            node.waiting = true;
+            auto& list = timer.quiet;
+            node.after = list.first;
+            if (auto* first = at(list.first))
+            {
+                first->before = node.index;
+            }
+            else
+            {
+                list.last = node.index;
+            }
+            list.first = node.index;
+        }
     }
 
     u64 turns{};
@@ -241,6 +325,9 @@ struct EpollObject
 
     EpollRegistration* at(u16 id) const
     {
+#ifdef OK_HOSTED_LOCK_MODEL
+        ++epoll_node_visits;
+#endif
         auto* page = id < max_epoll_entries ? pages[id / width] : nullptr;
         return page && !(page->free & (1u << (id % width))) ? &page->nodes[id % width] : nullptr;
     }
@@ -367,13 +454,23 @@ struct EpollObject
         list.last = node.index;
     }
 
+    EpollRegistration* successor(const EpollRegistration& node) const
+    {
+        auto* next = at(node.after);
+        if (node.turn && next && !next->turn)
+        {
+            next->turn = node.turn + 1;
+        }
+        return next;
+    }
+
     void unlink(EpollRegistration& node)
     {
-        if (!node.turn)
+        if (!node.turn && !node.waiting)
         {
             return;
         }
-        auto& list = node.scan ? scan_list : ready;
+        auto& list = quiet(node) ? timers[node.timer].quiet : node.scan ? scan_list : ready;
         if (auto* previous = at(node.before))
         {
             previous->after = node.after;
@@ -382,7 +479,7 @@ struct EpollObject
         {
             list.first = node.after;
         }
-        if (auto* next = at(node.after))
+        if (auto* next = successor(node))
         {
             next->before = node.before;
         }
@@ -390,6 +487,7 @@ struct EpollObject
         {
             list.last = node.before;
         }
+        node.waiting = false;
         node.turn = 0;
         node.before = node.after = none;
     }
@@ -414,7 +512,7 @@ struct EpollObject
                 next = at(list.first);
                 while (next && next->turn <= cursor.after)
                 {
-                    next = at(next->after);
+                    next = successor(*next);
                 }
             }
             index = next && next->turn <= cursor.cutoff ? next->index : none;
@@ -422,7 +520,15 @@ struct EpollObject
         };
         auto* r = advance(cursor.ready, ready);
         auto* s = advance(cursor.scan, scan_list);
-        return r && (!s || r->turn < s->turn) ? r : s;
+        if (r && (!s || r->turn < s->turn))
+        {
+            if (r->timer != 0xff)
+            {
+                successor(*r);
+            }
+            return r;
+        }
+        return s;
     }
 
     void remove(EpollRegistration& node)
@@ -454,7 +560,7 @@ struct EpollObject
             at(node.next)->previous = node.previous;
         }
         unlink(node);
-        unschedule(node);
+        disable(node);
         if (node.source && !--node.source->registrations)
         {
             node.source->detach();
@@ -482,6 +588,14 @@ struct EventfdObject
     u32 generation{};
     u64 counter{};
     bool semaphore{};
+    mutable u32 readiness{};
+
+    // Pollers holding the file can sample both bits without reading a torn counter.
+    void publish()
+    {
+        const u32 mask = (counter != 0) | ((counter < eventfd_counter_max) << 1);
+        std::atomic_ref<u32>{readiness}.store(mask, std::memory_order_release);
+    }
 };
 
 // Absolute realtime settings keep their wall deadline across clock steps.
@@ -598,6 +712,7 @@ public:
                 if (!eventfds_[slot].used)
                 {
                     eventfds_[slot] = {true, next_generation_++, initial, semaphore};
+                    eventfds_[slot].publish();
                     return DesktopHandle{kind, static_cast<u16>(slot), eventfds_[slot].generation};
                 }
             }
@@ -704,15 +819,27 @@ public:
         return const_cast<DesktopObjects*>(this)->eventfd(handle);
     }
 
-    void expired(u16 description, u32 parents)
+    template <class Visit>
+    void timer_sets(u8 slot, Visit visit)
     {
-        notify_parents(description, parents);
+        for (u8 i = 0; i < epolls_.size(); ++i)
+        {
+            auto& set = epolls_[i];
+            if (set.used && set.timers[slot].enabled)
+            {
+                visit(set, i);
+            }
+        }
+    }
+
+    void expired(u32 parents)
+    {
+        notify_parents(parents);
     }
 
     void changed(EpollObject& object)
     {
-        ++object.revision;
-        notify_parents(object.description);
+        notify_parents(1u << (&object - epolls_.data()));
     }
 
     // A description's last release: Linux drops a closed file from every
@@ -833,37 +960,21 @@ public:
 
 private:
     // Visit each ancestor once even if several paths lead to the same file.
-    void notify_parents(u16 description, u32 parents = 0)
+    void notify_parents(u32 pending)
     {
-        std::array<u16, max_epoll_objects + 1> pending{description};
-        std::array<bool, max_epoll_objects> seen{};
-        usize end = 1;
-        for (usize next = 0; next < end; ++next)
+        u32 seen = pending;
+        while (pending)
         {
-            for (usize slot = 0; slot < epolls_.size(); ++slot)
+            const auto child = lowest_bit(pending);
+            pending &= pending - 1;
+            ++epolls_[child].revision;
+            for (usize i = 0; i < epolls_.size(); ++i)
             {
-                auto& parent = epolls_[slot];
-                if (!parent.used || seen[slot])
+                const auto bit = 1u << i;
+                if (!(seen & bit) && epolls_[i].children[child])
                 {
-                    continue;
-                }
-                if (!next && (parents & (1u << slot)))
-                {
-                    ++parent.revision;
-                    seen[slot] = true;
-                    pending[end++] = parent.description;
-                    continue;
-                }
-                for (auto* node = parent.at(parent.scan_list.first); node; node = parent.at(node->after))
-                {
-                    const auto& entry = node->entry;
-                    if (!entry.disabled && entry.description == pending[next])
-                    {
-                        ++parent.revision;
-                        seen[slot] = true;
-                        pending[end++] = parent.description;
-                        break;
-                    }
+                    seen |= bit;
+                    pending |= bit;
                 }
             }
         }

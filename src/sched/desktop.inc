@@ -174,8 +174,16 @@ void SchedulerState::watch_epoll(EpollRegistration& node, const OpenFileDescript
     }
     else if (auto* timer = desktop_objects_.timerfd(open.desktop))
     {
-        link_epoll_channel(id, 0, desktop_wait, timerfd_wait_key(open.desktop));
-        object.schedule(node, timer->next, timer->realtime);
+        if (node.timer == 0xff)
+        {
+            node.timer = open.desktop.slot;
+            auto& group = object.timers[node.timer];
+            if (!group.enabled++)
+            {
+                group.description = id;
+                object.schedule(node.timer, timer->next, timer->realtime);
+            }
+        }
         ready = timer->expirations && (node.entry.events & epoll_read);
     }
     else if (open.desktop.kind == DesktopKind::inotify)
@@ -232,33 +240,28 @@ void SchedulerState::watch_epoll(EpollRegistration& node, const OpenFileDescript
         const auto state = pipe_readiness(open.pipe);
         ready = !state || pipe_ready(state.value(), open, node.entry.events);
     }
-    else if (open.input_console)
-    {
-        // Console membership belongs to the polling process, not the file.
-        link_epoll_channel(id, 0, R::console_read, 0);
-    }
-    else if (
-        const auto display = open.node ? open.node->display_node() : fs::DisplayNode{};
-        display.kind == fs::DisplayNodeKind::display || display.kind == fs::DisplayNodeKind::input
-    )
-    {
-        link_epoll_channel(id, 0, desktop_wait, (u64{static_cast<u8>(display.kind)} << 8) | display.index);
-    }
     else
     {
+        // Console membership and seat leases belong to the caller.
         node.scan = true;
+        if (open.desktop.kind == DesktopKind::epoll && node.child == 0xff)
+        {
+            node.child = open.desktop.slot;
+            ++object.children[node.child];
+        }
     }
-    if (ready && !added && !node.turn)
+    if (ready && !added && !node.turn && !node.waiting)
     {
         rearm(object, node);
     }
-    else if (ready)
+    else if (ready && !node.waiting)
     {
         object.queue(node);
     }
-    else
+    else if (!ready)
     {
         object.unlink(node);
+        object.rest(node);
     }
 }
 
@@ -338,6 +341,24 @@ void SchedulerState::wake_window_file(ModuleFileHandle file)
 
 void SchedulerState::announce_channel(ThreadWaitReason reason, u64 key, WakeSource source)
 {
+    if (reason == desktop_wait && (key >> 56) == (timerfd_wait_key({}) >> 56))
+    {
+        EpollWakes wakes;
+        OwedWakeBatch owed{owed_wakes_};
+        {
+            const OfdGuard table(ofd_table_);
+            const DesktopHandle timer{DesktopKind::timerfd, static_cast<u16>(key), static_cast<u32>(key >> 16)};
+            if (desktop_objects_.timerfd(timer))
+            {
+                desktop_objects_.timer_sets(
+                    timer.slot,
+                    [&](EpollObject& set, u8 slot) { wakes.add({DesktopKind::epoll, slot, set.generation}, owed); }
+                );
+            }
+        }
+        wakes.send(*this, source);
+        return;
+    }
     auto& bucket = channel_watches_[wake_sequence_bucket(reason, key)];
     if (!bucket.interested.load(std::memory_order_acquire))
     {
@@ -380,12 +401,8 @@ void SchedulerState::announce_channel(ThreadWaitReason reason, u64 key, WakeSour
                     }
                 }
                 wakes.add(open_description(node->owner->description)->desktop, owed);
-                // Settings change the deadline. Only expirations advance timer edges.
-                if (open->desktop.kind != DesktopKind::timerfd)
-                {
-                    ++node->entry.edge;
-                    node->owner->queue(*node);
-                }
+                ++node->entry.edge;
+                node->owner->queue(*node);
             }
         }
     }
@@ -462,10 +479,17 @@ Status SchedulerState::epoll_control(
             {
                 return Status::not_found("epoll_ctl target is not registered");
             }
+            if (object->quiet(*found))
+            {
+                object->unlink(*found);
+            }
             found->entry.events = events;
             found->entry.data = data;
             found->entry.disabled = false;
-            found->entry.edge = 0;
+            if (!found->waiting)
+            {
+                found->entry.edge = 0;
+            }
             ++found->modification;
             watch_epoll(*found, *watched, false, tcp_channel);
         }
@@ -564,7 +588,8 @@ Result<usize> SchedulerState::epoll_registrations(
         {
             return Status::busy("epoll needs the full provider pass");
         }
-        if (!immediate->timers && (object->timers[0] != EpollObject::none || object->timers[1] != EpollObject::none))
+        if (!immediate->timers
+            && (object->earliest(false) != EpollObject::none || object->earliest(true) != EpollObject::none))
         {
             return Status::would_block("epoll timer sample needed");
         }
@@ -596,7 +621,9 @@ Result<usize> SchedulerState::epoll_registrations(
                     immediate->counters[output.count_] = node->entry.events & bits;
                 }
             }
-            output.entries_[output.count_++] = node->entry;
+            auto& sampled = output.entries_[output.count_++];
+            sampled = node->entry;
+            sampled.edge = object->edge(*node);
             // Save the turn and both successors before close or DEL can free this page.
             cursor->after = node->turn;
             (node->scan ? cursor->scan : cursor->ready) = node->after;
@@ -738,14 +765,18 @@ void SchedulerState::epoll_reported_entry(u16 epoll, u16 target, i32 fd, bool on
             // Other parked owners must see a consumed edge or one-shot. It
             // is no edge of this instance for the sets that watch it.
             ++object->retired;
-            if (oneshot)
-            {
-                found->entry.disabled = true;
-                object->unschedule(*found);
-            }
             if (oneshot || !found->scan)
             {
                 object->unlink(*found);
+                if (oneshot)
+                {
+                    found->entry.disabled = true;
+                    object->disable(*found);
+                }
+                else
+                {
+                    object->rest(*found);
+                }
             }
             if (edge && found->scan)
             {
@@ -769,21 +800,24 @@ void SchedulerState::epoll_finish(u16 epoll, EpollTicket ticket, u64 sampled, bo
     auto& entry = node->entry;
     if (!reported)
     {
-        if (!node->scan && entry.edge == sampled)
+        if (!node->scan && object->edge(*node) == sampled)
         {
             object->unlink(*node);
+            object->rest(*node);
         }
         return;
     }
     const bool edge = (entry.events & 0x80000000u) && (!node->scan || !(stamp & epoll_edge_valid));
     entry.disabled = entry.events & 0x40000000u;
-    if (entry.disabled)
-    {
-        object->unschedule(*node);
-    }
     if (edge || entry.disabled || partial)
     {
         ++object->retired;
+    }
+    if (entry.disabled)
+    {
+        object->unlink(*node);
+        object->disable(*node);
+        return;
     }
     if (!node->turn)
     {
@@ -795,9 +829,13 @@ void SchedulerState::epoll_finish(u16 epoll, EpollTicket ticket, u64 sampled, bo
         entry.edge = epoll_edge_valid | stamp;
     }
     // A newer edge is still owed even if the old one was delivered.
-    if (!edge || node->scan || entry.edge != sampled)
+    if (!edge || node->scan || object->edge(*node) != sampled)
     {
         object->queue(*node);
+    }
+    else
+    {
+        object->rest(*node);
     }
 }
 
@@ -871,9 +909,8 @@ SchedulerState::EpollTimer SchedulerState::epoll_timer(u16 epoll, u32 generation
     const auto* set = open ? const_cast<DesktopObjects&>(desktop_objects_).epoll(open->desktop) : nullptr;
     if (set && (!generation || generation == set->generation))
     {
-        if (auto* node = set->at(set->timers[wall]))
+        if (const auto id = set->earliest(wall); id != EpollObject::none)
         {
-            const auto id = node->entry.description;
             return {open_description(id)->desktop, id};
         }
     }
@@ -887,37 +924,23 @@ void SchedulerState::expire_timer(u16 id, TimerfdObject& timer, u64 now, bool se
     {
         return;
     }
-    // All aliases share the old sort key. Remove them before changing it.
-    for (auto* node = descriptions_.watches(id); node; node = node->reverse)
-    {
-        node->owner->unschedule(*node);
-    }
+    const auto slot = open_description(id)->desktop.slot;
     u32 parents{};
-    for (auto* node = descriptions_.watches(id); node; node = node->reverse)
-    {
-        auto& set = *node->owner;
-        set.schedule(*node, timer.next, timer.realtime);
-        if (node->entry.disabled)
+    desktop_objects_.timer_sets(
+        slot,
+        [&](EpollObject& set, u8 instance)
         {
-            continue;
-        }
-        if (expired)
-        {
-            parents |= 1u << open_description(set.description)->desktop.slot;
-            ++node->entry.edge;
-            if (node->entry.events & epoll_read)
+            set.schedule(slot, timer.next, timer.realtime);
+            if (expired)
             {
-                set.queue(*node);
+                parents |= 1u << instance;
+                set.expire(slot);
             }
         }
-        else
-        {
-            set.unlink(*node);
-        }
-    }
+    );
     if (parents)
     {
-        desktop_objects_.expired(id, parents);
+        desktop_objects_.expired(parents);
     }
 }
 
@@ -1092,6 +1115,7 @@ Result<u64> SchedulerState::eventfd_read(u16 description, bool park)
         value = counter->semaphore ? 1 : counter->counter;
         owed.owe(static_cast<u8>(desktop_wait), key);
         counter->counter -= value;
+        counter->publish();
         announce_counter(description, *counter, epoll_write, wakes, owed);
     }
     wakes.send(*this);
@@ -1134,6 +1158,7 @@ Status SchedulerState::eventfd_write(u16 description, u64 value, bool park)
         }
         owed.owe(static_cast<u8>(desktop_wait), key);
         counter->counter += value;
+        counter->publish();
         announce_counter(description, *counter, epoll_read, wakes, owed);
     }
     wakes.send(*this);

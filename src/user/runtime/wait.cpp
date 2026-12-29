@@ -15,7 +15,7 @@ Result<u64> sample_epoll_timers(sched::SchedulerState& scheduler, u16 instance, 
     u64 deadline{};
     for (bool wall : {false, true})
     {
-        // A due head reschedules itself and all its aliases under ofd_table.
+        // A due timer updates its shared deadline under ofd_table.
         for (usize i = 0; i < sched::max_timerfd_objects; ++i)
         {
             auto head = scheduler.epoll_timer(instance, generation, wall);

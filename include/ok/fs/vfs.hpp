@@ -1063,9 +1063,20 @@ private:
     [[nodiscard]] user::native::SharedFileHandle backing(u32& times) const;
     void stored(u32 times);
     template <typename Operation>
-    Result<Node*> with_child_identity(std::string_view child, Operation&& operation);
+    Result<Node*> with_child_identity(
+        std::string_view child,
+        Operation&& operation,
+        const ResolveContext* search = nullptr,
+        notify::Key* parent = nullptr
+    );
     template <bool Changing>
-    Result<Node*> lookup_retained(std::string_view child, bool final = true, NodeType* type = nullptr);
+    Result<Node*> lookup_retained(
+        std::string_view child,
+        bool final = true,
+        NodeType* type = nullptr,
+        const ResolveContext* search = nullptr,
+        notify::Key* parent = nullptr
+    );
 
     // One name in a directory, on the directory's list in creation order.
     // `node` is null exactly while the entry is free. Entries change under

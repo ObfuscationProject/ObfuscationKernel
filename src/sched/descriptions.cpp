@@ -902,7 +902,7 @@ std::optional<Status> SchedulerState::try_close_descriptor(
     u16 id{};
     {
         const FilesGuard files(resources.files_lock.lock());
-        const auto* slot = resources.files.entry(fd);
+        auto* slot = resources.files.mutable_entry(fd);
         if (!slot || !slot->used)
         {
             return linux ? Status::bad_descriptor("bad file descriptor")
@@ -920,7 +920,7 @@ std::optional<Status> SchedulerState::try_close_descriptor(
                 && !descriptions_.watches(id))
             {
                 node = open->node;
-                resources.files.assign(fd, {});
+                resources.files.assign(fd, *slot, {});
                 if (open->alias)
                 {
                     fs::notify::closed_file(*open, notices);
@@ -934,7 +934,7 @@ std::optional<Status> SchedulerState::try_close_descriptor(
             {
                 return {};
             }
-            resources.files.assign(fd, {});
+            resources.files.assign(fd, *slot, {});
             closed.removed(*this, resources, fd, id);
         }
     }
@@ -1110,9 +1110,9 @@ Result<SchedulerState::DescriptorSlot> SchedulerState::reserve_descriptor_slot(P
             {
                 return Status::process_file_limit("file descriptor table full");
             }
-            if (resources.files.entry(fd))
+            if (auto* slot = resources.files.mutable_entry(fd))
             {
-                resources.files.assign(fd, {.reservation = token.value()});
+                resources.files.assign(fd, *slot, {.reservation = token.value()});
                 return DescriptorSlot{fd, token.value()};
             }
         }
@@ -1123,12 +1123,72 @@ Result<SchedulerState::DescriptorSlot> SchedulerState::reserve_descriptor_slot(P
     }
 }
 
+// Issue the installation token and the initial pin in the same table hold.
+Result<u16> SchedulerState::reserve_open(ProcessResources& resources, DescriptorSlot& reserved, bool window_service)
+{
+    if (shutdown_admission_closed_)
+    {
+        return Status::denied("scheduler shutdown admission is closed");
+    }
+    for (;;)
+    {
+        i32 fd;
+        {
+            const FilesGuard files(resources.files_lock.lock());
+            fd = resources.files.lowest_free(0, resources.limits.descriptors());
+            if (fd < 0)
+            {
+                return Status::process_file_limit("file descriptor table full");
+            }
+            if (auto* slot = resources.files.mutable_entry(fd))
+            {
+                const OfdGuard table(ofd_table_);
+                if (next_unix_receive_token_ == ~u64{0})
+                {
+                    return Status::overflow("shared descriptor operation token exhausted");
+                }
+                static constexpr OpenFileDescription empty{};
+                auto id = claim_description_locked(empty, window_service, true);
+                if (!id)
+                {
+                    return id.status();
+                }
+                reserved = {fd, next_unix_receive_token_++};
+                resources.files.assign(fd, *slot, {.reservation = reserved.token});
+                return id;
+            }
+        }
+        if (auto status = resources.files.ensure(fd, pipe_pages_, &resources.files_lock); !status)
+        {
+            return status;
+        }
+    }
+}
+
+static Status finish_open(OpenFileDescription* open, const SchedulerState::FileOpen& file)
+{
+    if (!open || !open->references || open->reservation || !file.node || open->node != file.node)
+    {
+        return Status::bad_descriptor("pending file description lost its node");
+    }
+    // Keep the canonical counts and the provider holds acquired during open.
+    open->readable = file.readable;
+    open->writable = file.writable;
+    open->large_file = file.large_file;
+    open->flags = file.flags;
+    open->mount_id = file.mount_id;
+    open->control = file.control;
+    static_cast<void>(open->path.assign(file.path.view()));
+    return {};
+}
+
 Status SchedulerState::install_reserved_descriptor(
     ProcessResources& resources,
     DescriptorSlot& reserved,
     u16 description,
     bool close_on_exec,
-    DescriptorReference reference
+    DescriptorReference reference,
+    const FileOpen* opening
 )
 {
     if (shutdown_admission_closed_)
@@ -1136,7 +1196,7 @@ Status SchedulerState::install_reserved_descriptor(
         return Status::denied("scheduler shutdown admission is closed");
     }
     std::optional<fs::notify::Batch> notices;
-    auto* slot = resources.files.entry(reserved.fd);
+    auto* slot = resources.files.mutable_entry(reserved.fd);
     if (!reserved || !slot)
     {
         return Status::invalid_argument("invalid descriptor reservation");
@@ -1152,6 +1212,17 @@ Status SchedulerState::install_reserved_descriptor(
         if (reference == DescriptorReference::transfer && !file->references)
         {
             return Status::bad_descriptor("no open description reference to transfer");
+        }
+        if (opening)
+        {
+            if (reference != DescriptorReference::transfer)
+            {
+                return Status::busy("opening requires a transferred reference");
+            }
+            if (auto status = finish_open(file, *opening); !status)
+            {
+                return status;
+            }
         }
     }
     if (reference == DescriptorReference::retain)
@@ -1172,6 +1243,7 @@ Status SchedulerState::install_reserved_descriptor(
             }
             resources.files.assign(
                 reserved.fd,
+                *slot,
                 FileDescriptor{
                     .used = true,
                     .close_on_exec = close_on_exec,
@@ -1512,20 +1584,7 @@ Status SchedulerState::attach_fifo(u16 id, bool nonblocking, u32 uid, u32 gid)
 Status SchedulerState::finish_file_description(u16 id, const FileOpen& file)
 {
     const OfdGuard table(ofd_table_);
-    auto* open = open_description(id);
-    if (!open || !open->references || open->reservation || !file.node || open->node != file.node)
-    {
-        return Status::bad_descriptor("pending file description lost its node");
-    }
-    // Keep the canonical counts and the provider holds acquired during open.
-    open->readable = file.readable;
-    open->writable = file.writable;
-    open->large_file = file.large_file;
-    open->flags = file.flags;
-    open->mount_id = file.mount_id;
-    open->control = file.control;
-    static_cast<void>(open->path.assign(file.path.view()));
-    return {};
+    return finish_open(open_description(id), file);
 }
 
 fs::notify::Alias* SchedulerState::name_description(u16 id)
@@ -1533,7 +1592,8 @@ fs::notify::Alias* SchedulerState::name_description(u16 id)
     // The caller's reference keeps the page, and nobody else knows the record.
     auto* open = open_description(id);
     open->alias = &descriptions_.alias(id);
-    *open->alias = {.slot = id};
+    open->alias->reset();
+    open->alias->slot = id;
     return open->alias;
 }
 

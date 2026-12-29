@@ -120,7 +120,7 @@ auto with_reference(PathReference& reference, Operation&& operation)
 
 Status transfer_retained(std::optional<PathReference>& current, PathReference incoming)
 {
-    auto status = current->release();
+    auto status = current ? current->release() : Status{};
     if (!status)
     {
         static_cast<void>(incoming.release());
@@ -438,6 +438,7 @@ Status RamNode::retain()
 
 Status RamNode::retain_locked()
 {
+    OK_PATH_COUNT(ram_retains);
     if (!used_ || (!metadata_.link_count && !references_))
     {
         return Status::not_found("RAM node is unlinked and closed");
@@ -452,6 +453,7 @@ Status RamNode::retain_locked()
 
 Status RamNode::release()
 {
+    OK_PATH_COUNT(ram_releases);
     std::optional<notify::Key> dead;
     user::native::SharedFileHandle handle{};
     const auto* owner = owner_;
@@ -463,11 +465,15 @@ Status RamNode::release()
             return Status::invalid_argument("RAM node reference count is zero");
         }
         --references_;
-        if (!references_ && !metadata_.link_count && notify::watches.load(std::memory_order_acquire))
+        if (references_ || metadata_.link_count)
+        {
+            return {};
+        }
+        if (notify::watches.load(std::memory_order_acquire))
         {
             dead = notify::identify(*this, metadata_);
         }
-        if (owner && !references_ && !metadata_.link_count && !borrowed_identity_exposed_)
+        if (owner && !borrowed_identity_exposed_)
         {
             ram_reuse_hint.store(pool_index_, std::memory_order_relaxed);
         }
@@ -1366,7 +1372,12 @@ Node* RamNode::find_child(std::string_view child)
 }
 
 template <typename Operation>
-Result<Node*> RamNode::with_child_identity(std::string_view child, Operation&& operation)
+Result<Node*> RamNode::with_child_identity(
+    std::string_view child,
+    Operation&& operation,
+    const ResolveContext* search,
+    notify::Key* parent
+)
 {
     // The lookup step retains (or exposes) the child it found while the
     // topology cannot change (spec 4.13).
@@ -1374,6 +1385,25 @@ Result<Node*> RamNode::with_child_identity(std::string_view child, Operation&& o
     for (;;)
     {
         lock_.lock();
+        if (search)
+        {
+            if (metadata_.type != NodeType::directory)
+            {
+                lock_.unlock();
+                return Status::not_directory("path component is not a directory");
+            }
+            OK_PATH_COUNT(ram_searches);
+            if (search->check_search && !has_access(metadata_, search->credentials, access_execute))
+            {
+                lock_.unlock();
+                return Status::denied("filesystem permission denied");
+            }
+            if (parent)
+            {
+                *parent = notify::identify(*this, metadata_);
+                search->alias->changes = notify::change_count(*parent).load();
+            }
+        }
         auto* node = static_cast<RamNode*>(find_child(child));
         if (!node)
         {
@@ -1427,7 +1457,13 @@ Result<Node*> RamNode::lookup_child_retained(std::string_view child)
 }
 
 template <bool Changing>
-Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] bool final, NodeType* type)
+Result<Node*> RamNode::lookup_retained(
+    std::string_view child,
+    [[maybe_unused]] bool final,
+    NodeType* type,
+    const ResolveContext* search,
+    notify::Key* parent
+)
 {
     if (child.size() >= max_path_segment && child != "." && child != "..")
     {
@@ -1435,7 +1471,7 @@ Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] 
     }
     [[maybe_unused]] const bool ordinary = owner_ && child != "." && child != "..";
 #if defined(OK_RAM_DIRECTORY_INDEX)
-    if (ordinary && index_.load(std::memory_order_relaxed) && smp::rcu_reader_available())
+    if (!search && ordinary && index_.load(std::memory_order_relaxed) && smp::rcu_reader_available())
     {
         Node* found = nullptr;
         if constexpr (Changing)
@@ -1480,7 +1516,9 @@ Result<Node*> RamNode::lookup_retained(std::string_view child, [[maybe_unused]] 
             }
 #endif
             return static_cast<Node*>(&node);
-        }
+        },
+        search,
+        parent
     );
 #if defined(OK_LOCK_DEBUG)
     // with_child_identity holds topology once across all its node retries.
@@ -4354,12 +4392,16 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     {
         return Status::not_found("pathname root unavailable");
     }
-    if (auto status = current.node->retain(); !status)
-    {
-        return status;
-    }
+    // The namespace owns its built-in root for the entire operation.
     std::optional<PathReference> current_hold;
-    current_hold.emplace(PathReference(current));
+    if (current.node != root_ || (policy != FinalComponent::follow && policy != FinalComponent::no_follow))
+    {
+        if (auto status = current.node->retain(); !status)
+        {
+            return status;
+        }
+        current_hold.emplace(PathReference(current));
+    }
     usize cursor = 0, expansions = 0;
     std::string_view segment;
     while (next_segment(pending, cursor, segment))
@@ -4370,21 +4412,38 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             return Status::not_directory("path component has no node");
         }
         OK_PATH_COUNT(searches);
-        auto parent_metadata = current.node->query_metadata();
-        if (!parent_metadata)
+        auto* ram = ram_node(current.node);
+        const ResolveContext* search = nullptr;
+#if !defined(OK_RAM_DIRECTORY_INDEX)
+        // The locked lookup can check the directory in the same hold.
+        if (ram && (policy == FinalComponent::follow || policy == FinalComponent::no_follow) && segment != "."
+            && segment != ".." && segment.size() < name_capacity)
         {
-            return parent_metadata.status();
+            search = &context;
         }
-        if (parent_metadata.value().type != NodeType::directory)
+#endif
+        notify::Key parent_key{}, node_key{};
+        if (!search)
         {
-            return Status::not_directory("path component is not a directory");
-        }
-        if (context.check_search)
-        {
-            if (auto status = require_access(parent_metadata.value(), context.credentials, access_execute);
-                !status.ok())
+            auto parent_metadata = current.node->query_metadata();
+            if (!parent_metadata)
             {
-                return status;
+                return parent_metadata.status();
+            }
+            if (parent_metadata.value().type != NodeType::directory)
+            {
+                return Status::not_directory("path component is not a directory");
+            }
+            if (context.check_search)
+            {
+                if (auto status = require_access(parent_metadata.value(), context.credentials, access_execute); !status)
+                {
+                    return status;
+                }
+            }
+            if (context.alias)
+            {
+                parent_key = notify::identify(*current.node, parent_metadata.value());
             }
         }
         // Keep the exact suffix for symlink expansion and its capacity check.
@@ -4438,20 +4497,18 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         {
             return Status::name_too_long("pathname component exceeds capacity");
         }
-        notify::Key parent_key{}, node_key{};
-        if (final && context.alias)
+        if (!search && final && context.alias)
         {
             // Before the lookup: a later move or removal counts up.
-            parent_key = notify::identify(*current.node, parent_metadata.value());
             context.alias->changes = notify::change_count(parent_key).load();
         }
         const bool changing = context.for_change || policy == FinalComponent::parent
                               || policy == FinalComponent::create_directory || policy == FinalComponent::create_target;
         NodeType type{};
-        auto* ram = ram_node(current.node);
+        auto* parent = final && context.alias ? &parent_key : nullptr;
         auto found = !ram       ? current.node->lookup_child_retained(segment)
-                     : changing ? ram->lookup_retained<true>(segment, final, &type)
-                                : ram->lookup_retained<false>(segment, final, &type);
+                     : changing ? ram->lookup_retained<true>(segment, final, &type, search, parent)
+                                : ram->lookup_retained<false>(segment, final, &type, search, parent);
         if (!found)
         {
             if (found.status().code() != StatusCode::not_found)
@@ -4619,6 +4676,14 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
         {
             return Status::not_directory("trailing slash requires a directory");
         }
+    }
+    if (!current_hold)
+    {
+        if (auto status = current.node->retain(); !status)
+        {
+            return status;
+        }
+        current_hold.emplace(PathReference(current));
     }
     if (context.alias && context.alias->name.empty())
     {

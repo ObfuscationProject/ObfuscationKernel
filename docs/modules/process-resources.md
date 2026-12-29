@@ -89,8 +89,12 @@ Descriptor slots hold a stable pointer and ID in the scheduler's open-file-descr
 Two bootstrap pages cover slots 0 through 7, including stdio. Each additional native object frame holds
 four descriptions, their position locks and their [inotify](inotify.md)
 parent and basename records and the reverse epoll links. The last slot to retire returns the frame.
-An open reserves a description with its initial pin and prepares the
-basename in its private slot. RAM opens transfer the lookup reference.
+An open holds the files lock and `ofd_table` together while reserving the
+descriptor number, issuing its installation token and claiming the description
+with its initial pin. It prepares the basename in its private slot.
+RAM opens transfer the lookup reference. Ordinary opens finish the file
+during the validation for publication. A FIFO or deferred truncation
+needs the finished record earlier.
 Other providers retain their fallible path cleanup. Publication orders
 truncation and open notices before the descriptor becomes visible. A
 sole RAM reference with no watches or locks can retire in the slot removal
@@ -203,7 +207,8 @@ competing collector. Native parents receive no SIGCHLD. See
 
 Threads share the process's descriptor table. Separate opens and duplicates
 observe the same level. Each ready poll entry counts once. The immediate
-backend may borrow a sole caller's slots. The ordinary first poll probe
+backend reads a sole caller's stable slots directly, with no temporary
+pin or files lock. The ordinary first poll probe
 holds descriptor references in local storage. An
 [epoll wait](desktop-abi.md#epoll_wait) holds only its instance and checks
 each registration against its ticket. A ready result
