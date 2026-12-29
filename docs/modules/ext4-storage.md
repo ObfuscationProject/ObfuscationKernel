@@ -91,6 +91,11 @@ data do not enter this cache.
 
 The running transaction wins on every read. A frozen transaction stays
 authoritative until checkpoint completion. Neither supplies cache fills.
+An inode read from a staged table copies just its record. The writer
+remembers the last inode it sealed in that slot. Other records still need
+their own checksum check. Undo and whole-block replacement clear that
+identity. An access event reuses validation under the same provider gate
+and still samples the clock independently.
 Suspending a writer preserves unrelated clean metadata.
 Staging, direct writes and forgetting a freed block invalidate all tags
 for its physical number before reuse. Undo cannot restore a stale tag.
@@ -222,7 +227,68 @@ checkpoints one victim and its cleared, checksummed slot together before
 processing another. Clearing `orphan_present` takes one superblock image
 after all slots are empty.
 
+## Resident file I/O
+
+A write-back mount keeps the last checked non-inline regular inode for
+unqualified I/O under the provider gate. Saving that inode, aborting the
+journal or initializing the mount invalidates it. Quarantine and freeze
+exclude this fast path. A resident read uses the checked size and one
+search in the sorted page index. Matching first and last keys at the
+expected distance prove that the intervening pages are present. The
+provider copies each contiguous frame run once. VM overlays still apply.
+An in-place write within one initialized extent can dirty the range in
+one pass. Maintained mounts stage one timestamp update. Unqualified
+overwrites need no inode write and still get a device barrier.
+
+The maintained timestamp policy keeps strict access updates. The opt-in
+`relatime` policy also accepts an access time newer than both mtime and
+ctime until it is a day old. It skips an unchanged sample. Access-only
+updates join the next journal transaction, explicit sync or clean seal.
+A relative-time mount also checkpoints them after a day of monotonic age
+from the first housekeeping observation. The default policy remains
+unqualified.
+
+Paged directory reads remember one continuation per volume. The next
+matching inode and entry index resume at that byte offset in the checked
+directory block. A namespace change invalidates the cursor.
+
+## Sequential reads
+
+Ordinary reads, executable scatter reads and the storage reads behind
+shared faults use the same file pages on write-back mounts. Each node
+tracks the last distinct page. Forward steps grow the window from one
+page to two, four and eight including demand. A jump resets it to one.
+Hits update the predictor without issuing I/O. Truncate and node reuse
+reset it.
+
+On a miss, read ahead only through whole pages of the same checked,
+initialized extent before EOF. Stop at staged data, a resident page, the
+mount charge limit or the allocator reserve plus a free-frame margin.
+Speculation never forces a checkpoint. The provider protects the frames
+from reclaim and drains the batch before returning. A queue that accepts
+4 KiB transfers reads directly into separate frames. A legacy device
+uses individual block reads. A failed speculative frame is discarded
+without publishing it or failing a successful demand read. The device
+can still quarantine its own session on an I/O error.
+
 ## Durable allocation and ordered data
+
+The default batch holds up to 256 mutating operations. Age, credits,
+dirty limits and explicit sync can end it earlier. Each home block has
+one staging slot. Later changes replace that image.
+
+For a first write of up to 4096 bytes to an empty extent file on a
+4 KiB write-back mount, the writer can defer placement if its inode
+table is already staged. It checks and reserves a contiguous run of up
+to 64 blocks in an initialized group before acknowledging bytes. Free
+space excludes promised blocks. Other allocations skip them. A block
+free in the batch disables new reservations. Placement updates the
+bitmap and counts together, installs one extent per inode and finishes
+before ordered write-back. A conflicting namespace operation or access
+to a pending inode forces placement earlier. Larger, fragmented or
+ineligible writes keep the per-page allocation path. Each pending run
+reserves three further journal images for bitmap, descriptor and
+superblock.
 
 Until the first block free in a batch, a clear allocation bit cannot have
 a committed owner. Allocations only set bits. A group marked
@@ -239,13 +305,12 @@ and home metadata writes have yet to start. A group change replaces the
 snapshot. Journal preparation reuses the buffer for payloads. Each checkpoint
 starts with no group selected.
 
-For a 4 KiB block, a completed ordered write covers the entire dirty
-page. The page stays dirty and ineligible for eviction. The first flush
-makes the data durable before a commit can expose it. After the commit
-barrier, the overwrite pass retires this submission once without writing
-again. Dirtying a page clears its submission flag. An ordered I/O error
-quarantines the mount before commit. Overwrites still wait for commit and
-1 and 2 KiB filesystems retain both passes because one page can mix owners.
+A mask on each dirty page records exactly which 1, 2 or 4 KiB blocks
+completed in the ordered pass. The page stays dirty and ineligible for
+eviction. The log flush makes those blocks durable before a commit can
+expose them. The overwrite pass sends only remaining blocks after the
+commit barrier. Dirtying the page clears the mask. An ordered I/O error
+quarantines the mount before commit.
 
 When a shrink ends inside a mapped block, the writer journals the block
 with its discarded tail zeroed alongside the shorter inode and checkpoints
@@ -596,15 +661,20 @@ recovery and the shutdown seal run to completion.
    blocks in order. It saves the inode image and all three positions. It
    classifies allocations against the committed home blocks synchronously.
    Each fresh block goes home from an immutable mount-owned copy. The page
-   stays dirty throughout this pass.
-2. The writer still prepares the journal synchronously under `fs_provider`.
-   It updates the journal superblock, sets and flushes the recovery marker
+   stays dirty throughout this pass. For a tagged queue, both data passes
+   merge adjacent physical blocks within one file and phase, up to the
+   transfer limit. One batch holds at most eight requests and 32 KiB of
+   copied data. It credits completed pages only after every tag succeeds.
+2. The mount keeps the current descriptor, log position and payload
+   count across queue waits. It updates the journal superblock, sets and flushes the recovery marker
    when required, writes payloads and descriptors, flushes, then writes the
-   commit record.
+   commit record. Adjacent payloads share transfers up to the device
+   limit. All retire before their descriptor. The isolated commit write uses FUA
+   when available. Both the preceding flush and the commit flush remain.
 3. The commit-record flush must complete before home metadata writes begin.
-   Each submission describes up to eight blocks in transaction order. The
-   second pass retires fresh 4 KiB pages without resubmitting them. It writes
-   overwrites and all mapped blocks of dirty pages on smaller block sizes.
+   Each batch describes up to eight blocks in transaction order, merging
+   adjacent home blocks on tagged devices. The second data pass skips
+   every completed ordered block, including on mixed pages.
    It marks a page clean only after its last required block succeeds. The
    home flush must complete before the journal sequence advances, the mount
    drops undo and transaction state or the commit count increases.
@@ -623,14 +693,18 @@ chain holds that inode. A read-only mount refuses the image. A writable
 mount reclaims the orphan. On the live mount, the next sync after last
 close can clear the marker once reclamation commits.
 
-On a durable mount, quarantine also rejects inode reads under either
-timestamp policy. A failed cache fill drops the file's clean pages so
+On a durable mount, quarantine also rejects inode reads under all
+timestamp policies. A failed demand fill drops the file's clean pages so
 the incomplete frame cannot be returned as data.
 
 One transaction image stays frozen across turns. Before touching that
 image, an arriving captured call joins the active generation. It can help
-advance the checkpoint, then retries its own operation. An arriving fsync
-must still perform the explicit sync tail. After eight checkpoints of
+advance the checkpoint, then retries its own operation. An explicit sync
+of a live node without mapped state or pending detached cleanup can join
+an explicit checkpoint through its final flush. The provider admits no
+later mutation between those calls. Peers share that generation's
+success or error. Automatic commits and outstanding mapped work still
+require the caller's own explicit sync. After eight checkpoints of
 others without progress, a captured call drains the next one and keeps
 the provider gate through cleanup, identity checks and undo setup. A path walk
 or mutation that cannot restart safely drains synchronously. Last release can leave a
@@ -638,7 +712,10 @@ detached inode for the checkpoint finisher. Reclaiming it after the
 checkpoint counts as a new mutation and starts the next batch's age
 clock even when no dirty file pages remain.
 
-Each pending device request has a generation within the mount checkpoint.
+Each pending batch has a generation within the mount checkpoint.
+The mount fills free slots up to the advertised depth and polls every
+accepted tag. A refusal or completion error stops further issue and
+drains accepted siblings before the mount releases the borrowed storage.
 The native step polls registered requests before scheduling. The mount gate
 serializes pollers and protects the retired result until a finisher consumes
 it. The runtime completes exact scheduler tickets after releasing the
@@ -647,23 +724,37 @@ retry deadline for lost interrupts. Late polls cannot advance another
 checkpoint. The mount advances its checkpoint serial only on success.
 A write or truncate ticket records ownership independently of its byte
 count. Successful retirement survives a later device or last-close error,
-including during cancellation. Admission joiners, explicit sync waiters
-and subsequent operations still see the failure.
+including during cancellation. A shared explicit barrier also retains
+its successful generation. Admission retries and subsequent operations
+still see the failure.
 
-CPU 0 advances one periodic ticket after each deferred task pass, outside
-timer callbacks. A yielded checkpoint keeps the CPU runnable. A submitted
+CPU 0 advances one periodic ticket per registered hook after each deferred
+task pass, outside timer callbacks. Up to eight mounts have independent
+tickets. A pending device leaves the others runnable. The earliest
+deadline wins. The primary registration replaces the set, while
+`add_storage_housekeeping` appends another mount.
+
+Housekeeping starts write-back at one quarter of the page budget dirty
+or when free frames approach the object reserve plus 1/32 of managed
+frames. A writer above half the dirty budget helps checkpoint. A miss at
+the limit first reclaims clean pages and then drains dirty data when
+necessary. Pinned pages and genuine allocation failures can still stop a
+write.
+
+A yielded checkpoint keeps the CPU runnable. A submitted
 request sets a 1 ms fallback deadline and an IRQ can prompt an earlier poll.
 The same deadline bounds direct user returns and idle. CPU 0 starts new
 age checks at most once per second. If the tick joined another checkpoint
 before it could transfer mapped stores, it retries the hook on the pass
 that finishes the join. After eight joins it drains the next checkpoint
 under the gate. Admission resets the count for the next tick.
-Without a submission companion the same
+Without a queue or submission companion the same
 cursor can yield between synchronous writes and flushes. The 2 ms slice
-target cannot bound a synchronous device wait or journal preparation.
+target cannot bound synchronous device calls, including journal
+superblock reads and recovery marker writes.
 
-After COMMIT, CPU 0 waits for native steps to leave, stops the age hook
-and polls its ticket through the filesystem before storage revalidation.
+After COMMIT, CPU 0 waits for native steps to leave, stops all age hooks
+and drains their tickets through the filesystem before storage revalidation.
 Only the filesystem can consume the completion and advance the journal.
 An error stops shutdown. The driver's deadline for each request is the only
 time limit, so a slow disk delays a shutdown and does not fail it.
@@ -690,8 +781,12 @@ other device users, drop every CPU lock before returning and permit
 another CPU to poll. A synchronous drain must make progress with no
 scheduler turn, including a bounded device timeout.
 
-The `BlockDevice` virtual interface is unchanged. Existing providers use
-synchronous methods, with possible yields between checkpoint steps.
+A [tagged queue](drivers.md#tagged-block-io) returned by
+`BlockDevice::block_queue()` takes precedence if its depth is positive
+and it accepts a filesystem block. There is no new mount option.
+With neither interface, the checkpoint uses synchronous methods and
+can yield between steps.
+
 `Node::write_some` adds a virtual method for counted writes. Its default
 calls `write` or `append` and reports the full successful span. Ext4
 resolves append under the provider gate and returns the actual start and
@@ -707,16 +802,13 @@ discarded allocation or size change.
 When a batch fails, the description position includes earlier completed
 chunks and any checkpointed prefix within the current chunk. An accepted
 write can still require a later sync for durability.
-Module ABI 103 includes the changed mount options, durable report and
-filesystem layout. Rebuild the paired ObfuscationOS consumers with the
-matching SDK. The paired OS mount passes the virtio-blk
-companion when available. The kernel RAM model does not exercise that
-transport.
+See the [pending SDK layout changes](../qualification/ASTRA_4_BLOCKIO.md).
+The hosted model does not exercise the ObfuscationOS virtio-blk transport.
 
 ### Remaining work for fully sleeping commits
 
-- Submitted reads would cover allocation classification, cache fills
-  and metadata traversal. These reads still use the synchronous device.
+- Allocation classification and metadata traversal still use synchronous
+  reads. A queued page fill waits for its tags under the provider gate.
 - Splitting journal preparation and the explicit sync tail requires saving
   the remaining journal and superblock images across turns.
 - Namespace walks, faults, mapped page transfers, orphan cleanup, reclaim and pressure commits

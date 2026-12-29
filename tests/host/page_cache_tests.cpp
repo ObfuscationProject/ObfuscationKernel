@@ -74,6 +74,9 @@ void lifecycle()
     }
     CHECK(pages.used() == 10 && memory().frames().free_frames() < free_before - 10 + 1);
     CHECK(cache.accounting().pages == 10 && cache.accounting().index_capacity == 16);
+    CHECK(cache.pin(40) && !cache.discard_fill(40));
+    CHECK(cache.unpin(40) && cache.discard_fill(40) && !cache.lookup(40));
+    CHECK(cache.obtain(40) && cache.mark_uptodate(40) && !cache.discard_fill(40));
     auto again = cache.obtain(40);
     CHECK(again && again.value().address == cache.lookup(40).value().address && pages.used() == 10);
     CHECK(cache.lookup(41).status().code() == StatusCode::not_found);
@@ -87,12 +90,13 @@ void lifecycle()
         CHECK(cache.mark_uptodate(index) && cache.mark_dirty(index));
     }
     CHECK(cache.next_dirty(0).value() == 2 && cache.next_dirty(3).value() == 9 && cache.next_dirty(10).value() == 100);
-    CHECK(cache.mark_submitted(2) && cache.submitted(2) && cache.accounting().dirty == 3);
+    CHECK(cache.mark_submitted(2, 1) && cache.submitted(2) && cache.accounting().dirty == 3);
+    CHECK(cache.mark_submitted(2, 4) && cache.submitted_blocks(2) == 5);
     CHECK(cache.mark_dirty(2) && !cache.submitted(2));
     CHECK(cache.mark_submitted(2) && cache.mark_clean(2) && !cache.submitted(2));
     CHECK(!cache.mark_submitted(2) && cache.next_dirty(0).value() == 9);
     CHECK(cache.mark_submitted(9));
-    CHECK(cache.accounting().dirty == 2 && cache.accounting().uptodate == 3);
+    CHECK(cache.accounting().dirty == 2 && cache.accounting().uptodate == 4);
 
     // Eviction keeps pinned and dirty pages; truncate respects pins.
     CHECK(cache.pin(3) && cache.pin(3) && cache.accounting().pinned == 1);

@@ -45,6 +45,7 @@ struct Operations
     Status (*shrink)(Node&, usize);
     void (*resized)(Node&, usize);
     Status (*flush)(const void* filesystem, Flush mode, const Node* target);
+    bool (*present)(const Node&){};
 };
 
 inline constinit const Operations* operations{};

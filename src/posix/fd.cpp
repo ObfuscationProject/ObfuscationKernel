@@ -1775,20 +1775,7 @@ Result<usize> PosixService::pread(const FileDescriptor& entry, std::span<std::by
     {
         return Status::bad_descriptor("file descriptor is not readable");
     }
-    auto metadata = entry.node->query_metadata();
-    if (!metadata)
-    {
-        return metadata.status();
-    }
-    if (metadata.value().type == fs::NodeType::directory)
-    {
-        return Status::is_directory("directory cannot be read as a byte stream");
-    }
-    if (out.empty())
-    {
-        return usize{0};
-    }
-    auto count = entry.node->read_chunk(offset, out);
+    auto count = entry.node->read_positioned(offset, out);
     return count ? fs::notify::transferred(entry, fs::notify::access, count.value()) : count;
 }
 
@@ -1849,10 +1836,6 @@ Result<usize> PosixService::pwrite_held(
         if (in.empty())
         {
             return usize{0};
-        }
-        if (auto status = service->check_write(entry.native_shared_file, in.size()); !status)
-        {
-            return status;
         }
         if constexpr (Policy == PositionedWritePolicy::linux_append)
         {

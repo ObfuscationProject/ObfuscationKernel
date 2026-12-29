@@ -4701,7 +4701,7 @@ i64 fork_attempt(
         || defined(__loongarch64) || defined(__mips__) || defined(__powerpc__) || defined(__PPC__))
     // Keep the hidden signal owner reserved through publication or rollback.
     const SignalHold signal_hold;
-    if (auto status = private_signal_fork(kernel, pid, calling_tid, child_pid, attributes.clear_handlers); !status)
+    if (auto status = private_signal_fork(kernel, pid, calling_tid, child_pid, spawn.attributes.clear_handlers); !status)
     {
         rollback();
         return error(status);

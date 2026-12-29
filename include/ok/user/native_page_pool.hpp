@@ -500,6 +500,23 @@ public:
         return live(frame, memory::PageKind::native_user);
     }
 
+    // The canonical file owner excludes new aliases while copying a private range.
+    [[nodiscard]] Result<bool> file_range(std::span<const memory::PhysicalFrame> frames) const
+    {
+        const Guard guard(lock_);
+        bool exclusive = true;
+        for (const auto& frame : frames)
+        {
+            const auto* descriptor = state(frame, memory::PageKind::native_user);
+            if (!descriptor || !descriptor->references)
+            {
+                return Status::fault("shared file lost a canonical frame");
+            }
+            exclusive &= descriptor->references == 1 && !descriptor->pins;
+        }
+        return exclusive;
+    }
+
     [[nodiscard]] bool referenced(const memory::PhysicalFrame& frame) const
     {
         const Guard guard(lock_);

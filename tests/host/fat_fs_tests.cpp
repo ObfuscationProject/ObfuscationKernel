@@ -1,4 +1,5 @@
 #include "../../src/fs/inotify.hpp"
+#include "ok/driver/block_queue.hpp"
 #include "ok/fs/fat_fs.hpp"
 
 #include <cstdio>
@@ -23,14 +24,66 @@ static_assert(!std::is_move_assignable_v<fs::FatFileSystem>);
         }                                                                                                              \
     } while (0)
 
-class Disk final : public driver::BlockDevice
+class Disk final
+    : public driver::BlockDevice
+    , public driver::BlockQueue
 {
     std::FILE* file_;
     u64 size_{};
 
 public:
-    usize writes{}, fail_at{}, fail_read{};
-    bool model{};
+    usize reads{}, writes{}, fail_at{}, fail_read{};
+    bool model{}, tagged{};
+
+    struct Pending
+    {
+        driver::BlockTransfer transfer;
+        u64 tag;
+    };
+
+    std::array<Pending, 3> requests{};
+    usize pending{}, peak{}, issued{};
+
+    driver::BlockQueue* block_queue() override
+    {
+        return tagged ? this : nullptr;
+    }
+
+    driver::BlockLimits limits() const override
+    {
+        return {requests.size(), 8192, false};
+    }
+
+    Result<u64> submit(driver::BlockTransfer transfer) override
+    {
+        CHECK(
+            pending < requests.size() && transfer.kind == driver::BlockTransfer::Kind::write
+            && transfer.in.size() <= 8192
+        );
+        requests[pending++] = {transfer, ++issued};
+        if (peak < pending)
+        {
+            peak = pending;
+        }
+        return issued;
+    }
+
+    Result<bool> poll_tag(u64 tag) override
+    {
+        CHECK(pending);
+        const auto& item = requests[pending - 1];
+        if (tag != item.tag)
+        {
+            return false;
+        }
+        --pending;
+        if (auto status = write_blocks(item.transfer.first_block, item.transfer.in); !status)
+        {
+            return status;
+        }
+        return true;
+    }
+
     fs::Node* probe{};
 
     explicit Disk(const char* path)
@@ -57,6 +110,7 @@ public:
         {
             return Status::invalid_argument();
         }
+        ++reads;
         if (probe)
         {
             auto* node = probe;
@@ -283,6 +337,7 @@ int main(int argc, char** argv)
 {
     CHECK(argc == 3 || argc == 4);
     Disk disk(argv[1]);
+    disk.tagged = std::strcmp(argv[2], "queued") == 0;
     static fs::FatFileSystem volume;
     auto mounted = volume.mount(disk);
     if (std::strcmp(argv[2], "reject") == 0)
@@ -304,6 +359,30 @@ int main(int argc, char** argv)
     }
     auto* root = volume.root();
     CHECK(root);
+    if (disk.tagged)
+    {
+        disk.model = true;
+        auto file = root->create_child_retained("file", {fs::NodeType::regular, 0644, 0, 0});
+        CHECK(file);
+        std::array<std::byte, 65536> range{};
+        CHECK(file.value()->write(0, range));
+        const auto reads = disk.reads, writes = disk.writes;
+        range.front() = std::byte{38};
+        range.back() = std::byte{71};
+        CHECK(file.value()->write(0, range));
+        CHECK(!disk.pending && disk.peak == 3 && disk.writes == writes + 8 && disk.reads == reads);
+        CHECK(file.value()->sync());
+        range = {};
+        CHECK(file.value()->read_positioned(0, range).value() == range.size());
+        CHECK(range.front() == std::byte{38} && range.back() == std::byte{71});
+        CHECK(file.value()->write(0, range));
+        disk.fail_at = disk.writes + 1;
+        CHECK(!file.value()->write(0, range) && !disk.pending);
+        CHECK(!file.value()->write(0, range));
+        CHECK(file.value()->release());
+        std::puts("PASS cached FAT 64 KiB in eight writes, reverse completion and failure drain");
+        return 0;
+    }
     if (std::strcmp(argv[2], "metadata") == 0)
     {
         disk.model = true;
@@ -314,7 +393,44 @@ int main(int argc, char** argv)
         disk.probe = node;
         CHECK(node->read(0, 1) && !disk.probe);
         disk.probe = root;
-        CHECK(node->read(0, 1) && !disk.probe);
+        CHECK(node->read(1, 1) && !disk.probe);
+        std::array<std::byte, 4096> page{};
+        page.back() = std::byte{71};
+        CHECK(node->write(0, page));
+        page.back() = {};
+        CHECK(node->read_positioned(0, page).value() == page.size() && page.back() == std::byte{71});
+        const auto reads = disk.reads;
+        page.back() = {};
+        CHECK(node->read_positioned(0, page).value() == page.size() && page.back() == std::byte{71});
+        CHECK(disk.reads == reads && root->read_positioned(0, page).status().code() == StatusCode::is_directory);
+        std::printf("FAT cached pread bytes=%zu device reads=%zu\n", page.size(), disk.reads - reads);
+        page[1] = std::byte{42};
+        CHECK(node->write(1, {&page[1], 1}));
+        page[1] = {};
+        CHECK(node->read_positioned(0, page).value() == page.size() && page[1] == std::byte{42});
+        CHECK(disk.reads == reads && node->truncate(4097));
+        disk.fail_read = 1;
+        CHECK(!node->read_positioned(0, page) && !disk.fail_read);
+        CHECK(node->read_positioned(0, page).value() == page.size() && page[1] == std::byte{42});
+        std::array<std::byte, 65536> range{};
+        CHECK(node->write(0, range));
+        for (usize length : {1u, 4096u, 65536u})
+        {
+            const auto before = disk.reads, written = disk.writes;
+            auto part = std::span{range}.first(length);
+            part.back() = std::byte{25};
+            CHECK(node->write(0, part));
+            part.back() = {};
+            CHECK(node->read_positioned(0, part).value() == length && part.back() == std::byte{25});
+            CHECK(disk.reads == before && disk.writes - written == (length + 511) / 512);
+            std::printf(
+                "FAT bytes=%zu device reads=%zu writes=%zu\n",
+                length,
+                disk.reads - before,
+                disk.writes - written
+            );
+        }
+        CHECK(node->truncate(123) && node->read_positioned(0, page).value() == 123);
         CHECK(node->metadata().size == 123);
         auto listing = root->list();
         CHECK(listing && listing.value().count == 1 && listing.value().entries[0].metadata.size == 123);

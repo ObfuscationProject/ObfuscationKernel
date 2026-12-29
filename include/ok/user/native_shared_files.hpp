@@ -666,6 +666,15 @@ public:
                 const usize count = offset < file->size
                                         ? (output.size() < file->size - offset ? output.size() : file->size - offset)
                                         : 0;
+                if (count && count <= range_limit)
+                {
+                    if (auto status = transfer<false>(*file, offset, output.first(count)); !status)
+                    {
+                        return status;
+                    }
+                    return count;
+                }
+                // Validate the full range before changing any destination byte.
                 if (count)
                 {
                     for (usize index = offset / page_size; index <= (offset + count - 1) / page_size; ++index)
@@ -824,6 +833,71 @@ private:
         bulk::zero_shared(bytes + file.size % page_size, end - file.size % page_size);
     }
 
+    static constexpr usize range_limit = 65536;
+
+    template <bool writing, typename Bytes>
+    Status transfer(const File& file, usize offset, Bytes buffer) const
+    {
+        const usize count = (offset % page_size + buffer.size() + page_size - 1) / page_size;
+        const auto copy = [&](std::span<const memory::PhysicalFrame> frames) -> Status
+        {
+            auto checked = pool_->file_range(frames);
+            if (!checked)
+            {
+                return checked.status();
+            }
+            const bool exclusive = checked.value() && !file.aliases && !file.mappings;
+            usize within = offset % page_size;
+            for (usize i = 0; i < count;)
+            {
+                const auto first = frames[i++].address;
+                usize length = page_size;
+                while (i < count && frames[i].address == first + length)
+                {
+                    ++i;
+                    length += page_size;
+                }
+                auto* memory = reinterpret_cast<std::byte*>(first + within);
+                const auto n = length - within < buffer.size() ? length - within : buffer.size();
+                if constexpr (writing)
+                {
+                    if (exclusive)
+                    {
+                        bulk::copy(memory, buffer.data(), n);
+                    }
+                    else
+                    {
+                        bulk::write_shared(memory, buffer.data(), n);
+                    }
+                }
+                else
+                {
+                    if (exclusive)
+                    {
+                        bulk::copy(buffer.data(), memory, n);
+                    }
+                    else
+                    {
+                        bulk::read_shared(buffer.data(), memory, n);
+                    }
+                }
+                buffer = buffer.subspan(n);
+                within = 0;
+            }
+            return {};
+        };
+        if (count == 1)
+        {
+            return copy({&file.frames[offset / page_size], 1});
+        }
+        std::array<memory::PhysicalFrame, 1 + range_limit / page_size> frames;
+        for (usize i = 0; i < count; ++i)
+        {
+            frames[i] = file.frames[offset / page_size + i];
+        }
+        return copy({frames.data(), count});
+    }
+
     static void copy_write(const Index& index, usize offset, std::span<const std::byte> input)
     {
         while (!input.empty())
@@ -885,6 +959,14 @@ private:
                     return Status::overflow("shared file size overflows its pages");
                 }
                 const usize pages = (size + page_size - 1) / page_size;
+                if (write.count && size == file->size && write.count <= range_limit)
+                {
+                    if (auto status = transfer<true>(*file, write.offset, input.first(write.count)); !status)
+                    {
+                        return status;
+                    }
+                    return Status::already_exists();
+                }
                 const bool long_write = write.count > page_size;
                 if (pages < file->pages || (pages == file->pages && !long_write))
                 {
@@ -1416,8 +1498,7 @@ private:
 
     [[nodiscard]] bool valid_frame(const memory::PhysicalFrame& frame) const
     {
-        const auto actual = pool_->handle(frame.address);
-        return actual && same_frame(frame, *actual) && pool_->reference_count(frame.address);
+        return pool_->referenced(frame);
     }
 
     [[nodiscard]] Location locate(const memory::PhysicalFrame& frame) const

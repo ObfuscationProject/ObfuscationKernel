@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ok/block/session_counters.hpp"
+#include "ok/block/submission.hpp"
 #include "ok/driver/driver.hpp"
 #include "ok/smp/smp.hpp"
 
@@ -79,7 +80,9 @@ public:
         u64 generation_{};
     };
 
-    class Session final : public driver::BlockDevice
+    class Session final
+        : public driver::BlockDevice
+        , private driver::BlockQueue
     {
         friend class BlockSessions;
 
@@ -91,6 +94,7 @@ public:
         {
             if (service_)
             {
+                static_cast<void>(drain());
                 static_cast<void>(service_->abandon(*this));
             }
         }
@@ -110,20 +114,43 @@ public:
             return {first_, geometry_.block_count};
         }
 
+        driver::BlockQueue* block_queue() override
+        {
+            return limits_.depth ? this : nullptr;
+        }
+
+        // The owner has stopped submitters and pollers before shutdown.
+        Status drain()
+        {
+            return service_ ? service_->drain(*this) : Status::not_initialized();
+        }
+
         Status read_blocks(u64 first, std::span<std::byte> out) override
         {
+            if (limits_.depth)
+            {
+                return transfer({driver::BlockTransfer::Kind::read, first, out});
+            }
             return service_ ? service_->template io<Operation::read>(*this, first, out, {})
                             : Status::not_initialized("block session is unbound");
         }
 
         Status write_blocks(u64 first, std::span<const std::byte> in) override
         {
+            if (limits_.depth)
+            {
+                return transfer({driver::BlockTransfer::Kind::write, first, {}, in});
+            }
             return service_ ? service_->template io<Operation::write>(*this, first, {}, in)
                             : Status::not_initialized("block session is unbound");
         }
 
         Status flush() override
         {
+            if (limits_.depth)
+            {
+                return transfer({driver::BlockTransfer::Kind::flush});
+            }
             return service_ ? service_->template io<Operation::flush>(*this, 0, {}, {})
                             : Status::not_initialized("block session is unbound");
         }
@@ -197,6 +224,41 @@ public:
         }
 
     private:
+        Status transfer(driver::BlockTransfer request)
+        {
+            auto tag = submit(request);
+            if (!tag)
+            {
+                return tag.status();
+            }
+            const smp::SpinningScope spinning;
+            for (;;)
+            {
+                auto result = poll_tag(tag.value());
+                if (!result || result.value())
+                {
+                    return result.status();
+                }
+                smp::serve_while_spinning();
+            }
+        }
+
+        driver::BlockLimits limits() const override
+        {
+            return limits_;
+        }
+
+        Result<u64> submit(driver::BlockTransfer request) override
+        {
+            return service_->submit(*this, request);
+        }
+
+        Result<bool> poll_tag(u64 tag) override
+        {
+            return service_->poll(*this, tag);
+        }
+
+        driver::BlockLimits limits_{};
         BlockSessions* service_{};
         Registration registration_{};
         u64 serial_{}, first_{};
@@ -260,6 +322,8 @@ public:
         // Reserve identity before the unlocked device call: even concurrent
         // duplicate registration must not query owned/quarantined transports.
         const auto geometry = device.geometry();
+        auto* queue = device.block_queue();
+        auto limits = queue ? queue->limits() : driver::BlockLimits{};
         smp::ScopedSpinLock guard(lock_);
         const auto generation = reserved->report.registration_generation;
         if (!geometry.block_count || geometry.block_size < 512 || geometry.block_size > 4096
@@ -269,6 +333,19 @@ public:
             *reserved = {};
             reserved->report.registration_generation = generation;
             return Status::invalid_argument("block registration geometry or transfer bound");
+        }
+        if (queue && limits.depth && limits.bytes >= geometry.block_size)
+        {
+            reserved->queue = queue;
+            if (limits.depth > Batch::capacity)
+            {
+                limits.depth = Batch::capacity;
+            }
+            if (limits.bytes > maximum_transfer)
+            {
+                limits.bytes = maximum_transfer;
+            }
+            reserved->limits = limits;
         }
         reserved->geometry = geometry;
         reserved->maximum_transfer = maximum_transfer;
@@ -317,6 +394,7 @@ public:
         entry->report.registration_generation = generation;
         entry->report.session_serial = serial;
         entry->owner = &session;
+        session.limits_ = entry->limits;
         session.service_ = this;
         session.registration_ = key;
         session.serial_ = serial;
@@ -363,6 +441,15 @@ private:
         flush
     };
 
+    using Transfer = driver::BlockTransfer;
+
+    struct Pending
+    {
+        u64 tag{}, raw{};
+        Transfer::Kind kind{};
+        bool busy{}, barrier{};
+    };
+
     struct Entry
     {
         driver::BlockDevice* device{};
@@ -370,6 +457,11 @@ private:
         driver::BlockGeometry geometry{};
         usize maximum_transfer{};
         SessionReport report{};
+        driver::BlockQueue* queue{};
+        driver::BlockLimits limits{};
+        std::array<Pending, Batch::capacity> pending{};
+        u64 generation{};
+        usize outstanding{};
     };
 
     [[nodiscard]] Entry* find(Registration key)
@@ -564,6 +656,208 @@ private:
         else
         {
             return report.flushes != maximum && report.completed_flushes != maximum;
+        }
+    }
+
+    static void retire(Entry& entry, Pending& slot, Status status)
+    {
+        auto& report = entry.report;
+        report.in_flight = --entry.outstanding != 0;
+        if (!status)
+        {
+            quarantine(entry, status.code());
+        }
+        else if (slot.kind == Transfer::Kind::flush)
+        {
+            ++report.completed_flushes;
+            report.pending_writes = false;
+        }
+        else if (slot.kind == Transfer::Kind::write)
+        {
+            ++report.completed_writes;
+        }
+        else
+        {
+            ++report.completed_reads;
+        }
+        slot = {};
+    }
+
+    Result<u64> submit(Session& session, Transfer request)
+    {
+        Entry* entry{};
+        Pending* slot{};
+        const bool read = request.kind == Transfer::Kind::read;
+        const bool write = request.kind == Transfer::Kind::write;
+        {
+            smp::ScopedSpinLock guard(lock_);
+            entry = find(session);
+            if (!entry || entry->owner != &session || !entry->queue)
+            {
+                return Status::bad_descriptor("inactive block queue");
+            }
+            auto& report = entry->report;
+            if (!read && !session.geometry_.writable)
+            {
+                return Status::denied("readonly block session");
+            }
+            if (request.fua && (!write || !entry->limits.fua))
+            {
+                return Status::unsupported("block FUA unavailable");
+            }
+            const auto size = read ? request.out.size() : request.in.size();
+            const auto unit = session.geometry_.block_size;
+            if ((!write && !request.in.empty()) || (!read && !request.out.empty())
+                || (!read && !write && request.kind != Transfer::Kind::flush)
+                || ((read || write)
+                    && (!size || size % unit || size > entry->limits.bytes
+                        || request.first_block >= session.geometry_.block_count
+                        || size / unit > session.geometry_.block_count - request.first_block)))
+            {
+                return Status::invalid_argument("queued block transfer bounds");
+            }
+            if (entry->outstanding == entry->limits.depth
+                || (report.in_flight && (!entry->outstanding || request.barrier())))
+            {
+                return Status::busy("block queue full or fenced");
+            }
+            for (auto& candidate : entry->pending)
+            {
+                if (candidate.barrier)
+                {
+                    return Status::busy("block barrier pending");
+                }
+                if (!candidate.tag)
+                {
+                    slot = &candidate;
+                }
+            }
+            if (!slot || entry->generation == ~u64{0}
+                || !(
+                    read    ? counters_have_room<Operation::read>(report)
+                    : write ? counters_have_room<Operation::write>(report)
+                            : counters_have_room<Operation::flush>(report)
+                ))
+            {
+                return Status::overflow("block queue history exhausted");
+            }
+            *slot = {++entry->generation, 0, request.kind, true, request.barrier()};
+            ++entry->outstanding;
+            report.in_flight = true;
+            if (write)
+            {
+                ++report.writes;
+            }
+            else if (read)
+            {
+                ++report.reads;
+            }
+            else
+            {
+                ++report.flushes;
+            }
+            if (read || write)
+            {
+                request.first_block += session.first_;
+            }
+        }
+        auto result = same_geometry(entry->device->geometry(), entry->geometry)
+                          ? entry->queue->submit(request)
+                          : Result<u64>{Status::io_error("queued block geometry changed")};
+        smp::ScopedSpinLock guard(lock_);
+        if (!result)
+        {
+            if (result.status().code() == StatusCode::busy || result.status().code() == StatusCode::would_block)
+            {
+                entry->report.in_flight = --entry->outstanding != 0;
+                *slot = {};
+            }
+            else
+            {
+                retire(*entry, *slot, result.status());
+            }
+            return result.status();
+        }
+        entry->report.pending_writes |= write;
+        slot->raw = result.value();
+        slot->busy = false;
+        return slot->tag;
+    }
+
+    Result<bool> poll(Session& session, u64 tag)
+    {
+        Entry* entry{};
+        Pending* slot{};
+        {
+            smp::ScopedSpinLock guard(lock_);
+            entry = find(session);
+            if (entry && tag)
+            {
+                for (auto& candidate : entry->pending)
+                {
+                    if (candidate.tag == tag)
+                    {
+                        slot = &candidate;
+                        break;
+                    }
+                }
+            }
+            if (!slot)
+            {
+                return Status::bad_descriptor("stale block tag");
+            }
+            if (slot->busy)
+            {
+                return false;
+            }
+            slot->busy = true;
+        }
+        auto result = entry->queue->poll_tag(slot->raw);
+        if (result && result.value() && !same_geometry(entry->device->geometry(), entry->geometry))
+        {
+            result = Status::io_error("queued block geometry changed");
+        }
+        smp::ScopedSpinLock guard(lock_);
+        if (result && !result.value())
+        {
+            slot->busy = false;
+            return false;
+        }
+        retire(*entry, *slot, result.status());
+        return result;
+    }
+
+    Status drain(Session& session)
+    {
+        Status status{};
+        for (;;)
+        {
+            u64 tag{};
+            {
+                smp::ScopedSpinLock guard(lock_);
+                auto* entry = find(session);
+                if (!entry || !entry->outstanding)
+                {
+                    return status;
+                }
+                for (auto& slot : entry->pending)
+                {
+                    if (slot.tag)
+                    {
+                        tag = slot.tag;
+                        break;
+                    }
+                }
+            }
+            const auto result = poll(session, tag);
+            if (!result && status)
+            {
+                status = result.status();
+            }
+            if (result && !result.value())
+            {
+                smp::serve_while_spinning();
+            }
         }
     }
 

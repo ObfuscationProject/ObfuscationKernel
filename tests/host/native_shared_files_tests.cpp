@@ -396,6 +396,43 @@ void ownership_and_retry(Fixture& f)
 
 int main()
 {
+    test(
+        [](Fixture& f)
+        {
+            const auto file = f.file();
+            std::array<std::byte, page_size> data{};
+            data.back() = std::byte{73};
+            CHECK(f.store.write(file, 0, data).value() == page_size);
+            data.back() = {};
+            Work::reset();
+            CHECK(f.store.read(file, 0, data).value() == page_size && data.back() == std::byte{73});
+            CHECK(Work::holds == 1 && Work::entries == 1);
+            CHECK(f.store.release_description(file));
+        }
+    );
+    test<Store<64, 12>>(
+        [](auto& f)
+        {
+            const auto file = f.file();
+            std::array<std::byte, 65536> buffer{};
+            CHECK(f.store.resize(file, buffer.size()));
+            for (usize length : {1u, 4096u, 65536u})
+            {
+                const auto pages = (length + page_size - 1) / page_size;
+                auto chunk = std::span{buffer}.first(length);
+                chunk.back() = std::byte{71};
+                Work::reset();
+                CHECK(f.store.write(file, 0, chunk).value() == length);
+                CHECK(Work::holds == 1 && Work::entries == pages);
+                chunk.back() = {};
+                Work::reset();
+                CHECK(f.store.read(file, 0, chunk).value() == length && chunk.back() == std::byte{71});
+                CHECK(Work::holds == 1 && Work::entries == pages);
+                std::printf("RAM bytes=%zu read/write holds=%zu indices=%zu\n", length, Work::holds, Work::entries);
+            }
+            CHECK(f.store.release_description(file));
+        }
+    );
     test(ownership_and_retry);
     test<Store<1024, 32>>(fragmented_growth);
     test<Store<512, 16>>(allocation_boundaries);

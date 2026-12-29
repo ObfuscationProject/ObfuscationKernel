@@ -61,6 +61,7 @@ inline constexpr usize ram_runtime_reserve = 256;
 // A larger RAM directory has no index; its lookups walk the list.
 inline constexpr usize indexed_child_nodes = 64;
 inline constexpr usize max_file_data = 4096;
+inline constexpr usize positioned_bytes = 64 * 1024;
 
 enum class NodeType : u8
 {
@@ -711,6 +712,33 @@ public:
         return ram_;
     }
 
+    // A provider can check the type and read in one admission.
+    virtual Result<usize> read_positioned(usize offset, std::span<std::byte> out) const
+    {
+        auto info = query_metadata();
+        if (!info)
+        {
+            return info.status();
+        }
+        if (info.value().type == NodeType::directory)
+        {
+            return Status::is_directory("directory cannot be read as a byte stream");
+        }
+        return out.empty() ? Result<usize>{usize{0}} : read_chunk(offset, out);
+    }
+
+    // A retained lookup's checked metadata can satisfy the same stat walk.
+    [[nodiscard]] virtual bool reuse_lookup_metadata() const
+    {
+        return false;
+    }
+
+    // Opt in only when a provider accepts a whole staged range.
+    [[nodiscard]] virtual bool positioned_range() const
+    {
+        return false;
+    }
+
     constexpr Node() = default;
 
 private:
@@ -982,8 +1010,20 @@ public:
     [[nodiscard]] Metadata metadata() const override;
     Result<FileBuffer> read(usize offset, usize count) const override;
     Result<usize> read_chunk(usize offset, std::span<std::byte> out) const override;
+
+    [[nodiscard]] bool positioned_range() const override
+    {
+        return static_cast<bool>(backing_);
+    }
+
+    Result<usize> read_positioned(usize offset, std::span<std::byte> out) const override
+    {
+        return out.empty() ? Node::read_positioned(offset, out) : read_chunk(offset, out);
+    }
+
     Result<usize> read_link(std::span<std::byte> out) const override;
     Status read_image(usize offset, ImageBuffers buffers) const override;
+    Result<usize> write_some(usize& offset, std::span<const std::byte> data, bool at_end) override;
     Status write(usize offset, std::span<const std::byte> data) override;
     Result<usize> append(std::span<const std::byte> data) override;
     Status truncate(usize size) override;
@@ -1099,7 +1139,7 @@ private:
     VirtualFileSystem* owner_{nullptr};
     RamNode* parent_{nullptr};
     u32 references_{0};
-    u32 times_set_{}; // Counts set_times.
+    std::atomic<u32> times_set_{}; // Counts set_times.
     u16 pool_index_{};
     bool used_{false};
     bool borrowed_identity_exposed_{false};
@@ -1559,7 +1599,8 @@ private:
         const ResolveContext& context,
         std::string_view path,
         FinalComponent policy,
-        ModuleDevice* device = nullptr
+        ModuleDevice* device = nullptr,
+        std::optional<Metadata>* snapshot = nullptr
     );
     [[nodiscard]] Status parent_access(const ResolveContext& context, PathHandle parent, Node* victim = nullptr);
     [[nodiscard]] Result<bool> protects_mount(Node& node);

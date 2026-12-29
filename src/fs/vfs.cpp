@@ -251,7 +251,7 @@ Status RamNode::set_times(TimestampChange access, TimestampChange modification)
     apply(metadata_.attributes.access, access);
     apply(metadata_.attributes.modification, modification);
     metadata_.attributes.change = time;
-    ++times_set_;
+    times_set_.fetch_add(1, std::memory_order_release);
     return Status::success();
 }
 
@@ -501,14 +501,15 @@ user::native::SharedFileHandle RamNode::backing() const
 user::native::SharedFileHandle RamNode::backing(u32& times) const
 {
     smp::ScopedSpinLock guard(lock_);
-    times = times_set_;
+    times = times_set_.load(std::memory_order_relaxed);
     return backing_;
 }
 
 void RamNode::stored(u32 times)
 {
     smp::ScopedSpinLock guard(lock_);
-    changed_locked(times == times_set_);
+    OK_PATH_COUNT(read_locks);
+    changed_locked(times == times_set_.load(std::memory_order_relaxed));
 }
 
 user::native::SharedFileHandle RamNode::take_backing_locked(void*& link_page)
@@ -1102,38 +1103,47 @@ Result<FileBuffer> RamNode::read(usize offset, usize count) const
 
 Result<usize> RamNode::read_chunk(usize offset, std::span<std::byte> out) const
 {
-    if (out.size() > max_file_data)
+    if (out.size() > positioned_bytes)
     {
-        out = out.first(max_file_data);
+        out = out.first(positioned_bytes);
     }
-    if (const auto handle = backing())
+    user::native::SharedFileHandle handle;
     {
-        const auto& storage = owner_->storage_;
-        return storage.read(*storage.owner, handle, offset, out);
+        OK_PATH_COUNT(read_locks);
+        smp::ScopedSpinLock guard(lock_);
+        handle = backing_;
+        if (!handle)
+        {
+            if (metadata_.type == NodeType::directory)
+            {
+                return Status::is_directory();
+            }
+            if (metadata_.type != NodeType::regular && metadata_.type != NodeType::device
+                && metadata_.type != NodeType::symlink)
+            {
+                return Status::invalid_argument("node is not readable");
+            }
+            if (offset >= metadata_.size)
+            {
+                return usize{0};
+            }
+            const usize available = metadata_.size - offset;
+            const usize length = out.size() < available ? out.size() : available;
+            if (link_)
+            {
+                return copy_link_locked(offset, out.first(length));
+            }
+            if (!data_ && !readonly_)
+            {
+                return Status::invalid_argument("node has no file storage");
+            }
+            const auto* bytes = readonly_ ? readonly_data_.data() : data_->data.data();
+            bulk::copy(out.data(), bytes + offset, length);
+            return length;
+        }
     }
-    smp::ScopedSpinLock guard(lock_);
-    if (metadata_.type != NodeType::regular && metadata_.type != NodeType::device
-        && metadata_.type != NodeType::symlink)
-    {
-        return Status::invalid_argument("node is not readable");
-    }
-    if (offset >= metadata_.size)
-    {
-        return usize{0};
-    }
-    const usize available = metadata_.size - offset;
-    const usize length = out.size() < available ? out.size() : available;
-    if (link_)
-    {
-        return copy_link_locked(offset, out.first(length));
-    }
-    if (!data_ && !readonly_)
-    {
-        return Status::invalid_argument("node has no file storage");
-    }
-    const auto* bytes = readonly_ ? readonly_data_.data() : data_->data.data();
-    bulk::copy(out.data(), bytes + offset, length);
-    return length;
+    const auto& storage = owner_->storage_;
+    return storage.read(*storage.owner, handle, offset, out);
 }
 
 Status RamNode::read_image(usize offset, ImageBuffers buffers) const
@@ -1160,21 +1170,48 @@ Status RamNode::read_image(usize offset, ImageBuffers buffers) const
     return {};
 }
 
+Result<usize> RamNode::write_some(usize& offset, std::span<const std::byte> data, bool at_end)
+{
+    // The description holds the backing alive. A racing set_times
+    // still wins over our automatic mtime when the write returns.
+    if (at_end || !backing_)
+    {
+        return Node::write_some(offset, data, at_end);
+    }
+    const auto times = times_set_.load(std::memory_order_acquire);
+    const auto& storage = owner_->storage_;
+    if (auto status = storage.write(*storage.owner, backing_, offset, data); !status)
+    {
+        return status;
+    }
+    if (!data.empty())
+    {
+        stored(times);
+    }
+    return data.size();
+}
+
 Status RamNode::write(usize offset, std::span<const std::byte> data)
 {
     u32 times{};
-    if (const auto handle = backing(times))
+    user::native::SharedFileHandle handle;
     {
-        const auto& storage = owner_->storage_;
-        auto status = storage.write(*storage.owner, handle, offset, data);
-        if (status && !data.empty())
+        OK_PATH_COUNT(read_locks);
+        smp::ScopedSpinLock guard(lock_);
+        handle = backing_;
+        if (!handle)
         {
-            stored(times);
+            return write_locked(offset, data);
         }
-        return status;
+        times = times_set_.load(std::memory_order_relaxed);
     }
-    smp::ScopedSpinLock guard(lock_);
-    return write_locked(offset, data);
+    const auto& storage = owner_->storage_;
+    auto status = storage.write(*storage.owner, handle, offset, data);
+    if (status && !data.empty())
+    {
+        stored(times);
+    }
+    return status;
 }
 
 // The end of file and the write under one node lock hold.
@@ -4037,7 +4074,8 @@ Result<Metadata> VirtualFileSystem::stat_unlocked(
     usize* mount_id
 )
 {
-    auto resolved = resolve_unlocked(context, path, policy);
+    std::optional<Metadata> snapshot;
+    auto resolved = resolve_unlocked(context, path, policy, nullptr, &snapshot);
     if (!resolved)
     {
         return resolved.status();
@@ -4047,7 +4085,7 @@ Result<Metadata> VirtualFileSystem::stat_unlocked(
         [&]() -> Result<Metadata>
         {
             auto* node = resolved.value().object.node;
-            auto metadata = node->query_metadata();
+            auto metadata = snapshot ? Result<Metadata>{*snapshot} : node->query_metadata();
             if (!metadata)
             {
                 return metadata.status();
@@ -4364,7 +4402,8 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     const ResolveContext& context,
     std::string_view path,
     FinalComponent policy,
-    ModuleDevice* device
+    ModuleDevice* device,
+    std::optional<Metadata>* snapshot
 )
 {
     const LookupCaller caller{context.credentials.uid};
@@ -4549,6 +4588,10 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
             }
             type = metadata.value().type;
             size = metadata.value().size;
+            if (final && snapshot && type != NodeType::symlink && node->reuse_lookup_metadata())
+            {
+                *snapshot = metadata.value();
+            }
             if (final && context.alias)
             {
                 node_key = notify::identify(*node, metadata.value());
@@ -4659,6 +4702,10 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
                     return status;
                 }
                 current = mounted;
+                if (snapshot)
+                {
+                    snapshot->reset();
+                }
                 if (final && context.alias)
                 {
                     context.alias->reset();
@@ -4673,7 +4720,7 @@ Result<VirtualFileSystem::Resolution> VirtualFileSystem::resolve_unlocked(
     }
     if (pending.back() == '/')
     {
-        auto metadata = current.node->query_metadata();
+        auto metadata = snapshot && *snapshot ? Result<Metadata>{**snapshot} : current.node->query_metadata();
         if (!metadata)
         {
             return metadata.status();

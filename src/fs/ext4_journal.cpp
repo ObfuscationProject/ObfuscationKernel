@@ -15,8 +15,10 @@
 #include "ext4/credits.hpp"
 #include "ext4/latch.hpp"
 #include "ext4/metadata_cache.hpp"
+#include "ok/arch/bytes.hpp"
 #include "ok/arch/realtime.hpp"
 #include "ok/fs/ext4/layout.hpp"
+#include "path_metrics.hpp"
 #include "split_sync.hpp"
 
 namespace ok::fs
@@ -798,6 +800,9 @@ Status Ext4FileSystem::set_recovery_flag(bool on, bool defer_flush)
 
 void Ext4FileSystem::journal_abort()
 {
+    io_ino_ = 0;
+    delayed_.count = delayed_.capacity = 0;
+    lazy_pending_ = false;
     static_cast<void>(nodes_[0].cache_.clear());
     blocks_counted_ = false;
     transaction_count_ = 0;
@@ -859,10 +864,7 @@ Status Ext4FileSystem::undo_save(usize slot)
     }
     undo_slot_[undo_count_] = static_cast<u32>(slot);
     undo_block_[undo_count_] = transaction_blocks_[slot];
-    for (usize i = 0; i < block_size_; ++i)
-    {
-        undo_data_[undo_count_][i] = transaction_data_[slot][i];
-    }
+    bulk::copy(undo_data_[undo_count_].data(), transaction_data_[slot].data(), block_size_);
     ++undo_count_;
     return Status::success();
 }
@@ -887,6 +889,7 @@ void Ext4FileSystem::undo_abort()
     for (usize i = 0; i < undo_count_; ++i)
     {
         transaction_blocks_[undo_slot_[i]] = undo_block_[i];
+        sealed_inode_[undo_slot_[i]] = 0;
         for (usize j = 0; j < block_size_; ++j)
         {
             transaction_data_[undo_slot_[i]][j] = undo_data_[i][j];
@@ -989,7 +992,7 @@ Status Ext4FileSystem::reserve_blocks(u32 count)
         return status;
     }
     const u32 free = le32(super.data() + 1024 % block_size_ + 12);
-    if (free >= batch_freed_ && free - batch_freed_ >= count)
+    if (free >= batch_freed_ && free - batch_freed_ >= u64{count} + delayed_.count)
     {
         return Status::success();
     }
@@ -1015,7 +1018,7 @@ Status Ext4FileSystem::journal_reserve(usize blocks, u32 allocations)
     {
         return Status::overflow("ext4 operation exceeds journal capacity");
     }
-    if (fits(transaction_count_ + blocks)
+    if (fits(transaction_count_ + blocks + (delayed_.count ? 3 : 0))
         && (!undo_active_ || undo_base_ <= undo_capacity || undo_count_ + blocks <= undo_capacity))
     {
         return allocations ? reserve_blocks(allocations) : Status{};
@@ -1034,6 +1037,18 @@ Status Ext4FileSystem::journal_commit(SyncTicket* ticket, bool quiesce)
         journal_abort();
         return io_status(Status::io_error("ext4 durable transaction cannot commit"));
     }
+    if (delayed_.count)
+    {
+        const auto active = undo_active_;
+        undo_active_ = false;
+        auto status = place_small();
+        undo_active_ = active;
+        if (!status)
+        {
+            journal_abort();
+            return io_status(status);
+        }
+    }
     return start_checkpoint(ticket, Phase::ordered, quiesce);
 }
 
@@ -1049,8 +1064,6 @@ Status Ext4FileSystem::prepare_journal()
         transaction_count_ = 0;
         return status.code() == StatusCode::io_error ? status : Status::io_error(status.message());
     };
-    // The ordered pass is over. Reuse its bitmap for journal payloads.
-    auto& payload = checkpoint_.bitmap.data;
     // Images of blocks freed inside the batch are dropped, not logged.
     usize live = 0;
     for (usize index = 0; index < transaction_count_; ++index)
@@ -1064,6 +1077,7 @@ Status Ext4FileSystem::prepare_journal()
         {
             transaction_blocks_[live] = transaction_blocks_[index];
             transaction_data_[live] = transaction_data_[index];
+            sealed_inode_[live] = sealed_inode_[index];
         }
         ++live;
     }
@@ -1091,12 +1105,15 @@ Status Ext4FileSystem::prepare_journal()
     const usize count = transaction_count_;
     const usize descriptors = (count + per - 1) / per;
     const usize needed = count + descriptors + 1;
+#ifdef OK_HOST_PATH_METRICS
+    path_metrics.journal_blocks += static_cast<unsigned>(needed + 1);
+    path_metrics.journal_payloads += static_cast<unsigned>(count);
+#endif
     if (needed * 2 > journal_.last - journal_.first)
     {
         return fail(Status::overflow("ext4 durable transaction exceeds the journal"));
     }
     const u32 sequence = journal_.sequence;
-    const auto next = [&](u32 position) { return position + 1 == journal_.last ? journal_.first : position + 1; };
     Block block{};
     // The journal superblock names this transaction as the log start.
     if (auto status = journal_read(0, block); !status)
@@ -1114,45 +1131,82 @@ Status Ext4FileSystem::prepare_journal()
     {
         put_be32(block.data() + jbd2_superblock_checksum_offset, jbd2_superblock_checksum(block.data()));
     }
-    std::array<std::byte, 16> uuid{};
-    for (usize i = 0; i < 16; ++i)
-    {
-        uuid[i] = block[48 + i];
-    }
+    auto& state = checkpoint_;
+    bulk::copy(state.uuid.data(), block.data() + 48, state.uuid.size());
     if (auto status = journal_write(0, block); !status)
     {
         return fail(status);
     }
+    state.phase = Phase::payload;
+    state.head = journal_.head;
+    state.logged = 0;
+    state.per_descriptor = per;
     if (!journal_.recover_on_disk)
     {
-        if (auto status = set_recovery_flag(true); !status)
+        if (auto status = set_recovery_flag(true, true); !status)
         {
             return fail(status);
         }
+        state.phase = Phase::marker_flush;
     }
-    u32 position = journal_.head;
-    for (usize d = 0; d < descriptors; ++d)
+    return {};
+}
+
+// Preserve a partly built descriptor across batches and ring wrap.
+Status Ext4FileSystem::stage_log()
+{
+    auto& state = checkpoint_;
+    auto& block = state.bitmap.data;
+    const bool v3 = journal_.csum_v3 || journal_.upgrade, wide = journal_.wide;
+    const usize tag_bytes = v3 ? 16 : (wide ? 12 : 8);
+    const auto sequence = journal_.sequence;
+    const auto advance = [&] { state.head = state.head + 1 == journal_.last ? journal_.first : state.head + 1; };
+    state.count = 0;
+    const auto stage = [&](u32 position, const std::byte* data) -> Status
     {
-        smp::rcu_checkpoint();
-        const usize first = d * per, last = first + per < count ? first + per : count;
-        block = {};
-        put_be32(block.data(), jbd2_magic);
-        put_be32(block.data() + 4, jbd2_descriptor);
-        put_be32(block.data() + 8, sequence);
-        usize offset = 12;
-        const u32 descriptor_position = position;
-        position = next(position);
-        for (usize index = first; index < last; ++index)
+        auto physical = journal_physical(position);
+        if (!physical)
         {
-            const auto& staged = transaction_data_[index];
-            for (usize i = 0; i < block_size_; ++i)
-            {
-                payload[i] = staged[i];
-            }
+            return physical.status();
+        }
+        const auto sector = static_cast<u64>(physical.value()) * (block_size_ / 512);
+        auto* prev = state.count ? &state.writes[state.count - 1] : nullptr;
+        if (prev && prev->first_block + prev->bytes.size() / 512 == sector
+            && prev->bytes.size() <= limits_.bytes - block_size_)
+        {
+            prev->bytes = {prev->bytes.data(), prev->bytes.size() + block_size_};
+        }
+        else
+        {
+            state.writes[state.count++] = {sector, {data, block_size_}};
+        }
+        return {};
+    };
+    if (state.phase == Phase::payload)
+    {
+        const auto first = state.logged - state.logged % state.per_descriptor;
+        const auto last =
+            first + state.per_descriptor < transaction_count_ ? first + state.per_descriptor : transaction_count_;
+        if (state.logged == first)
+        {
+            state.descriptor = state.head;
+            advance();
+            block = {};
+            put_be32(block.data(), jbd2_magic);
+            put_be32(block.data() + 4, jbd2_descriptor);
+            put_be32(block.data() + 8, sequence);
+        }
+        usize offset = 12 + (state.logged - first) * tag_bytes + (state.logged == first ? 0 : 16);
+        const auto limit = queue_ ? block::Batch::capacity : 1;
+        for (usize queued = 0; queued < limit && state.logged < last; ++queued)
+        {
+            const auto index = state.logged++;
+            auto* payload = state.data.data() + queued * block_size_;
+            bulk::copy(payload, transaction_data_[index].data(), block_size_);
             u32 flags = index == first ? 0 : tag_same_uuid;
-            if (be32(payload.data()) == jbd2_magic)
+            if (be32(payload) == jbd2_magic)
             {
-                put_be32(payload.data(), 0);
+                put_be32(payload, 0);
                 flags |= tag_escape;
             }
             if (index + 1 == last)
@@ -1165,7 +1219,7 @@ Status Ext4FileSystem::prepare_journal()
             {
                 put_be32(t + 4, flags);
                 put_be32(t + 8, 0);
-                put_be32(t + 12, jbd2_tag_checksum(journal_.seed, sequence, payload.data(), block_size_));
+                put_be32(t + 12, jbd2_tag_checksum(journal_.seed, sequence, payload, block_size_));
             }
             else
             {
@@ -1181,16 +1235,20 @@ Status Ext4FileSystem::prepare_journal()
             {
                 for (usize i = 0; i < 16; ++i)
                 {
-                    block[offset + i] = uuid[i];
+                    block[offset + i] = state.uuid[i];
                 }
                 offset += 16;
             }
-            if (auto status = journal_write(position, payload); !status)
+            if (auto status = stage(state.head, payload); !status)
             {
-                return fail(status);
+                return status;
             }
-            position = next(position);
+            advance();
         }
+        return {};
+    }
+    if (state.phase == Phase::descriptor)
+    {
         if (v3)
         {
             put_be32(
@@ -1198,15 +1256,7 @@ Status Ext4FileSystem::prepare_journal()
                 jbd2_block_checksum(journal_.seed, block.data(), block_size_, block_size_ - 4)
             );
         }
-        if (auto status = journal_write(descriptor_position, block); !status)
-        {
-            return fail(status);
-        }
-    }
-    // Ordered data, the log and the superblocks are durable before the commit.
-    if (auto status = io_status(device_->flush()); !status)
-    {
-        return fail(status);
+        return stage(state.descriptor, block.data());
     }
     block = {};
     put_be32(block.data(), jbd2_magic);
@@ -1224,13 +1274,9 @@ Status Ext4FileSystem::prepare_journal()
     {
         put_be32(block.data() + 16, jbd2_block_checksum(journal_.seed, block.data(), block_size_, 16));
     }
-    if (auto status = journal_write(position, block); !status)
-    {
-        return fail(status);
-    }
-    checkpoint_.head = next(position);
-    checkpoint_.phase = Phase::commit_flush;
-    return {};
+    const auto status = stage(state.head, block.data());
+    advance();
+    return status;
 }
 
 Status Ext4FileSystem::journal_quiesce(SyncTicket* ticket)
@@ -1248,6 +1294,7 @@ Status Ext4FileSystem::journal_quiesce(SyncTicket* ticket)
 
 Status Ext4FileSystem::empty_log()
 {
+    OK_PATH_COUNT(journal_blocks);
     Block super{};
     if (auto status = journal_read(0, super); !status)
     {
@@ -1302,11 +1349,18 @@ void Ext4FileSystem::bind_checkpoint(SyncTicket& ticket)
     { return static_cast<Ext4FileSystem*>(mount)->poll_submission(serial, request); };
 }
 
-bool Ext4FileSystem::Submission::poll(driver::BlockSubmission& device)
+bool Ext4FileSystem::Submission::poll(Ext4FileSystem& mount)
 {
     if (!retired)
     {
-        auto result = device.poll();
+        if (mount.queue_)
+        {
+            auto& batch = mount.checkpoint_.batch;
+            retired = batch.poll(*mount.queue_);
+            status = batch.status();
+            return retired;
+        }
+        auto result = mount.submission_->poll();
         status = result.status();
         retired = !result || result.value();
     }
@@ -1330,7 +1384,7 @@ bool Ext4FileSystem::poll_submission(u64 serial, u64 request)
             return true;
         }
     }
-    const bool ready = state.request.poll(*submission_);
+    const bool ready = state.request.poll(*this);
     gate_.leave();
     return ready;
 }
@@ -1358,7 +1412,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
     {
         if (state.request.submitted)
         {
-            if (!state.request.poll(*submission_))
+            if (!state.request.poll(*this))
             {
                 if (ticket)
                 {
@@ -1421,11 +1475,15 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                     {
                         state.phase = transaction_count_ ? Phase::home_flush
                                       : state.quiesce    ? Phase::empty_log
-                                                         : Phase::idle;
+                                                         : Phase::data_barrier;
+                        if (!transaction_count_)
+                        {
+                            batch_pending_ = 0;
+                            batch_clock_ = false;
+                        }
                     }
                     continue;
                 }
-                state.count = 1;
             }
             if (state.phase == Phase::empty_log)
             {
@@ -1455,22 +1513,78 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
                 state.phase = Phase::final_flush;
                 continue;
             }
-            auto* async = ticket ? submission_ : nullptr;
+            const bool log =
+                state.phase == Phase::payload || state.phase == Phase::descriptor || state.phase == Phase::commit;
+            // The legacy submission companion only covers data, home writes and their barriers.
+            auto* async = ticket && !log && state.phase != Phase::log_flush && state.phase != Phase::marker_flush
+                              ? submission_
+                              : nullptr;
+            if (log)
+            {
+                if (auto status = stage_log(); !status)
+                {
+                    return fail(status);
+                }
+            }
             Status status{};
             if (state.phase == Phase::home)
             {
                 const auto remaining = transaction_count_ - state.home;
-                state.count = !async ? 1 : remaining < state.writes.size() ? remaining : state.writes.size();
-                for (usize i = 0; i < state.count; ++i)
+                state.home_count = !async && !queue_                 ? 1
+                                   : remaining < state.writes.size() ? remaining
+                                                                     : state.writes.size();
+                state.count = 0;
+                for (usize i = 0; i < state.home_count; ++i)
                 {
                     const auto index = state.home + i;
-                    state.writes[i] = {
-                        static_cast<u64>(transaction_blocks_[index]) * (block_size_ / 512),
-                        {transaction_data_[index].data(), block_size_}
-                    };
+                    const auto sector = static_cast<u64>(transaction_blocks_[index]) * (block_size_ / 512);
+                    const auto* data = transaction_data_[index].data();
+                    // Borrow singletons directly. Only a merged run needs packing.
+                    auto* prev = state.count ? &state.writes[state.count - 1] : nullptr;
+                    if (queue_ && prev && prev->first_block + prev->bytes.size() / 512 == sector
+                        && prev->bytes.size() <= limits_.bytes - block_size_)
+                    {
+                        auto* next = state.data.data() + i * block_size_;
+                        if (prev->bytes.size() == block_size_)
+                        {
+                            bulk::copy(next - block_size_, prev->bytes.data(), block_size_);
+                        }
+                        bulk::copy(next, data, block_size_);
+                        prev->bytes = {next - prev->bytes.size(), prev->bytes.size() + block_size_};
+                    }
+                    else
+                    {
+                        state.writes[state.count++] = {sector, {data, block_size_}};
+                    }
                 }
             }
-            if (data || state.phase == Phase::home)
+            if (queue_)
+            {
+                state.batch.reset();
+                if (data || log || state.phase == Phase::home)
+                {
+                    for (usize i = 0; i < state.count; ++i)
+                    {
+                        const auto& write = state.writes[i];
+                        status = state.batch.add(
+                            {driver::BlockTransfer::Kind::write,
+                             write.first_block,
+                             {},
+                             write.bytes,
+                             state.phase == Phase::commit && limits_.fua}
+                        );
+                        if (!status)
+                        {
+                            return fail(status);
+                        }
+                    }
+                }
+                else
+                {
+                    status = state.batch.add({driver::BlockTransfer::Kind::flush});
+                }
+            }
+            else if (data || log || state.phase == Phase::home)
             {
                 status = async ? async->submit_writes({state.writes.data(), state.count})
                                : device_->write_blocks(state.writes[0].first_block, state.writes[0].bytes);
@@ -1483,7 +1597,7 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
             {
                 return fail(status);
             }
-            if (async)
+            if (queue_ || async)
             {
                 state.request = {.generation = state.request.generation + 1, .submitted = true};
                 continue;
@@ -1494,30 +1608,46 @@ Status Ext4FileSystem::advance_checkpoint(SyncTicket* ticket)
         switch (state.phase)
         {
             case Phase::ordered:
-                // Only a completed whole page can skip the overwrite pass.
-                if (block_size_ == state.data.size())
-                {
-                    if (auto status = nodes_[state.cursor.node].cache_.mark_submitted(state.cursor.page); !status)
-                    {
-                        return fail(status);
-                    }
-                }
-                [[fallthrough]];
             case Phase::overwrites:
-                ++state.cursor.block;
-                ++write_sequence_;
+                if (auto status = complete_writeback(state.phase == Phase::ordered); !status)
+                {
+                    return fail(status);
+                }
+                break;
+            case Phase::marker_flush:
+                journal_.recover_on_disk = true;
+                state.phase = Phase::payload;
+                break;
+            case Phase::payload:
+                if (state.logged == transaction_count_ || !(state.logged % state.per_descriptor))
+                {
+                    state.phase = Phase::descriptor;
+                }
+                break;
+            case Phase::descriptor:
+                state.phase = state.logged == transaction_count_ ? Phase::log_flush : Phase::payload;
+                break;
+            case Phase::log_flush:
+                state.phase = Phase::commit;
+                break;
+            case Phase::commit:
+                state.phase = Phase::commit_flush;
                 break;
             case Phase::commit_flush:
                 state.phase = Phase::home;
                 break;
             case Phase::home:
-                state.home += state.count;
+                state.home += state.home_count;
                 if (state.home == transaction_count_)
                 {
                     state.phase = Phase::overwrites;
                 }
                 break;
+            case Phase::data_barrier:
+                state.phase = Phase::idle;
+                break;
             case Phase::home_flush:
+                lazy_pending_ = false;
                 write_sequence_ += transaction_count_;
                 journal_.head = checkpoint_.head;
                 ++journal_.sequence;
@@ -1574,6 +1704,166 @@ u32 Ext4FileSystem::inode_seed_of(u32 ino, const Inode& data) const
     return ext4_detail::inode_seed(csum_seed_, ino, le32(data.data() + 0x64));
 }
 
+bool Ext4FileSystem::reserved_data(u32 block) const
+{
+    return block >= delayed_.first && block - delayed_.first < delayed_.count;
+}
+
+// Only a single initialized group and an empty inline extent root need
+// a constant three additional journal credits, regardless of file count.
+Result<bool> Ext4FileSystem::reserve_small(u32 ino, const Inode& record)
+{
+    if (block_size_ != 4096 || batch_operations_ <= 1 || batch_freed_ || blocks_counted_
+        || le16(record.data() + 40) != 0xf30a || le16(record.data() + 42) || le16(record.data() + 44) != 4
+        || le16(record.data() + 46) || !(le32(record.data() + 32) & 0x80000) || le32(record.data() + 28)
+        || !le16(record.data() + 26))
+    {
+        return false;
+    }
+    const auto offset = ((ino - 1) % inodes_per_group_) * inode_size_;
+    const auto table = group_layout_[(ino - 1) / inodes_per_group_].table + offset / block_size_;
+    if (transaction_slot(table) >= transaction_count_)
+    {
+        return false;
+    }
+    if (delayed_.count)
+    {
+        return delayed_.count < delayed_.capacity;
+    }
+    const u32 start = next_block_ >= first_data_ && next_block_ < blocks_ ? next_block_ : first_data_;
+    const u32 group = (start - first_data_) / blocks_per_group_;
+    const auto& layout = group_layout_[group];
+    Block buffer;
+    if (auto status = read_block(descriptor_block(group), buffer); !status)
+    {
+        return status;
+    }
+    const auto* d = buffer.data() + descriptor_offset(group);
+    const auto free = le16(d + 12);
+    if (!free || (le16(d + 18) & 2))
+    {
+        return false;
+    }
+    const BitmapChecksum checksum(d, false, desc_size_, metadata_csum_);
+    if (auto status = read_block(layout.block_bitmap, buffer); !status)
+    {
+        return status;
+    }
+    if (transaction_slot(layout.block_bitmap) >= transaction_count_)
+    {
+        if (auto status = checksum.verify(csum_seed_, buffer.data(), blocks_per_group_ / 8); !status)
+        {
+            return status;
+        }
+    }
+    u32 length{};
+    for (u32 at = start; at < layout.end && length < free && length < delayed_.files.size(); ++at)
+    {
+        const u32 bit = at - layout.begin;
+        if ((std::to_integer<u8>(buffer[bit / 8]) & (1u << (bit % 8))) || !data_block(at))
+        {
+            if (length)
+            {
+                break;
+            }
+            continue;
+        }
+        if (!length)
+        {
+            delayed_.first = at;
+        }
+        ++length;
+    }
+    delayed_.capacity = length;
+    if (!length)
+    {
+        return false;
+    }
+    if (auto status = read_block(1024 / block_size_, buffer); !status)
+    {
+        return status;
+    }
+    const auto available = le32(buffer.data() + 1024 % block_size_ + 12);
+    if (available < length)
+    {
+        return io_status(Status::io_error("invalid ext4 free count"));
+    }
+    return true;
+}
+
+Status Ext4FileSystem::place_small()
+{
+    const auto count = delayed_.count;
+    if (!count)
+    {
+        return {};
+    }
+    const auto first = delayed_.first;
+    const u32 group = (first - first_data_) / blocks_per_group_;
+    const auto& layout = group_layout_[group];
+    Block bitmap;
+    if (auto status = read_block(layout.block_bitmap, bitmap); !status)
+    {
+        return status;
+    }
+    Block descriptor;
+    if (auto status = read_block(descriptor_block(group), descriptor); !status)
+    {
+        return status;
+    }
+    const BitmapChecksum checksum(descriptor.data() + descriptor_offset(group), false, desc_size_, metadata_csum_);
+    if (auto status = checksum.verify(csum_seed_, bitmap.data(), blocks_per_group_ / 8); !status)
+    {
+        return status;
+    }
+    for (u32 i = 0; i < count; ++i)
+    {
+        const u32 bit = first + i - layout.begin;
+        const auto mask = std::byte(1u << (bit % 8));
+        if ((bitmap[bit / 8] & mask) != std::byte{})
+        {
+            return Status::io_error("lost ext4 delayed reservation");
+        }
+        bitmap[bit / 8] |= mask;
+    }
+    if (auto status = write_block(layout.block_bitmap, bitmap); !status)
+    {
+        return status;
+    }
+    if (auto status = update_group(group, false, &bitmap, -static_cast<int>(count), false, 0); !status)
+    {
+        return status;
+    }
+    for (u32 i = 0; i < count; ++i)
+    {
+        const auto ino = delayed_.files[i];
+        auto current = inode(ino);
+        if (!current)
+        {
+            return current.status();
+        }
+        auto* p = current.value().data();
+        if (le16(p + 42) || le16(p + 46) || !le32(p + 4) || le32(p + 4) > block_size_)
+        {
+            return Status::io_error("changed ext4 delayed inode");
+        }
+        put_le16(p + 42, 1);
+        put_le32(p + 52, 0);
+        put_le16(p + 56, 1);
+        put_le16(p + 58, 0);
+        put_le32(p + 60, first + i);
+        put_le32(p + 28, block_size_ / 512);
+        if (auto status = save_inode(ino, current.value()); !status)
+        {
+            return status;
+        }
+    }
+    OK_PATH_COUNT(allocation_runs);
+    next_block_ = first + count;
+    delayed_.count = delayed_.capacity = 0;
+    return {};
+}
+
 Status Ext4FileSystem::update_group(
     u32 group,
     bool is_inode,
@@ -1583,7 +1873,7 @@ Status Ext4FileSystem::update_group(
     u32 used_index
 )
 {
-    if (group >= groups_ || (delta != -1 && delta != 1))
+    if (group >= groups_ || (delta != -1 && delta != 1 && (is_inode || delta >= 0 || delta < -64)))
     {
         return io_status(Status::io_error("invalid ext4 metadata"));
     }
@@ -1634,11 +1924,11 @@ Status Ext4FileSystem::update_group(
     auto* s = super.data() + 1024 % block_size_;
     const usize superfield = is_inode ? 16 : 12;
     const auto old = le32(s + superfield);
-    if ((delta < 0 && !old) || (delta > 0 && old == ~u32{0}))
+    if ((delta < 0 && old < static_cast<u32>(-delta)) || (delta > 0 && old == ~u32{0}))
     {
         return io_status(Status::io_error("invalid ext4 metadata"));
     }
-    put_le32(s + superfield, delta < 0 ? old - 1 : old + 1);
+    put_le32(s + superfield, delta < 0 ? old - static_cast<u32>(-delta) : old + 1);
     return write_block(1024 / block_size_, super);
 }
 

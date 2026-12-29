@@ -6,6 +6,9 @@ namespace ok::fs
 {
 struct PathMetrics
 {
+    unsigned range_reads{}, range_writes{}, dirents{}, provider_copies{}, journal_blocks{}, journal_payloads{};
+    unsigned delayed_files{}, allocation_runs{}, group_syncs{}, pressure_drains{}, inode_stores{}, fat_hits{};
+    unsigned page_lookups{}, page_probes{}, read_locks{}, staged_inodes{};
     unsigned walks{}, searches{}, crossings{}, sweeps{}, parents{}, operations{};
     unsigned clears{}, nodes{}, buffers{};
     unsigned duplicate_slots{}, description_slots{}, detached_slots{};

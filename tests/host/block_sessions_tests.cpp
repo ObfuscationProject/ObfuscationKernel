@@ -28,6 +28,13 @@ void check(bool value, const char* why)
 
 struct Device final : driver::BlockDevice
 {
+    driver::BlockQueue* queue{};
+
+    driver::BlockQueue* block_queue() override
+    {
+        return queue;
+    }
+
     driver::BlockGeometry shape{32, 512, true};
     std::vector<std::byte> data = std::vector<std::byte>(32 * 512);
     usize reads{}, writes{}, flushes{};
@@ -105,10 +112,123 @@ struct Device final : driver::BlockDevice
         return fail_flush ? Status::io_error("injected ambiguous flush") : Status{};
     }
 };
+
+struct Queue final : driver::BlockQueue
+{
+    using Transfer = driver::BlockTransfer;
+
+    struct Item
+    {
+        Transfer request;
+        u64 tag;
+        usize delay;
+    };
+
+    std::vector<Item> pending;
+    u64 next{}, fail{};
+    usize peak{}, completed{}, delay{1};
+
+    driver::BlockLimits limits() const override
+    {
+        return {3, 4096, true};
+    }
+
+    Result<u64> submit(Transfer request) override
+    {
+        check(pending.size() < 3 && (pending.empty() || !request.barrier()), "raw queue admission");
+        pending.push_back({request, ++next, delay});
+        peak = std::max(peak, pending.size());
+        return next;
+    }
+
+    Result<bool> poll_tag(u64 tag) override
+    {
+        check(!pending.empty(), "polling retired request");
+        auto& item = pending.back();
+        if (tag != item.tag || item.delay)
+        {
+            if (tag == item.tag)
+            {
+                --item.delay;
+            }
+            return false;
+        }
+        if (item.request.kind == Transfer::Kind::read)
+        {
+            item.request.out.front() = std::byte(item.request.first_block);
+        }
+        pending.pop_back();
+        ++completed;
+        if (tag == fail)
+        {
+            return Status::io_error("failed queue slot");
+        }
+        return true;
+    }
+};
+
+void queued_sessions()
+{
+    using Transfer = driver::BlockTransfer;
+    using Kind = Transfer::Kind;
+    for (bool failure : {false, true})
+    {
+        Device disk;
+        Queue queue;
+        disk.queue = &queue;
+        Registry service;
+        Registry::Session session;
+        auto key = service.register_device(disk, 1, 1024);
+        check(key && service.acquire(key.value(), {5, 12}, SessionAccess::writable, session), "queue owner");
+        auto* submitter = session.block_queue();
+        check(submitter && submitter->limits().bytes == 1024, "partition queue limit");
+        std::array<std::byte, 512> a{}, b{}, c{};
+        check(
+            !submitter->submit({Kind::read, 12, a}) && !submitter->submit({Kind::read, 1, {a.data(), 1}}),
+            "bad queued read"
+        );
+        auto one = submitter->submit({Kind::read, 0, a});
+        auto two = submitter->submit({Kind::write, 1, {}, b});
+        check(one && two && queue.pending[1].request.first_block == 6, "translated queued transfers");
+        check(!session.flush() && !submitter->submit({Kind::write, 2, {}, b, true}), "exclusive barriers");
+        auto three = submitter->submit({Kind::read, 2, c});
+        check(three && !submitter->submit({Kind::read, 2, a}) && queue.peak == 3, "queue depth");
+        check(!session.close() && !service.detach(key.value()) && session.report().value().in_flight, "queue pin");
+        queue.fail = failure ? 2 : 0;
+        check(!submitter->poll_tag(one.value()).value(), "first completion delayed");
+        check(!submitter->poll_tag(three.value()).value() && submitter->poll_tag(three.value()).value(), "third first");
+        check(!submitter->poll_tag(three.value()) && c.front() == std::byte{7}, "stale tag");
+        check(!submitter->poll_tag(two.value()).value(), "write still pending");
+        auto write = submitter->poll_tag(two.value());
+        check(failure ? write.status().code() == StatusCode::io_error : write && write.value(), "write result");
+        check(
+            !submitter->poll_tag(one.value()).value() && submitter->poll_tag(one.value()).value(),
+            "late read result"
+        );
+        auto report = session.report().value();
+        check(
+            !report.in_flight && report.completed_reads == 2 && report.completed_writes == !failure
+                && a.front() == std::byte{5},
+            "independent credit after out-of-order retirement"
+        );
+        if (failure)
+        {
+            check(report.state == DeviceState::quarantined && !session.read_blocks(0, a), "failed queue quarantine");
+            continue;
+        }
+        auto fua = submitter->submit({Kind::write, 4, {}, b, true});
+        check(fua && queue.pending.back().request.fua && !session.read_blocks(0, a), "FUA fence");
+        check(session.drain() && !session.close(), "drain does not clear earlier writes");
+        auto flush = submitter->submit({Kind::flush});
+        check(flush && !submitter->submit({Kind::write, 1, {}, a}), "no writes across flush");
+        check(session.drain() && session.close() && queue.completed == 5, "flush releases queue pin");
+    }
+}
 } // namespace
 
 int main()
 {
+    queued_sessions();
     static_assert(std::is_same_v<SessionReport::counter_type, u64>);
     static_assert(std::is_same_v<Registry::Session::counter_type, u64>);
     static_assert(std::is_same_v<decltype(SessionReport::reads), u64>);
