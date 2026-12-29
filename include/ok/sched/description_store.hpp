@@ -118,6 +118,23 @@ public:
         // release a subscription independently under the description lock.
         std::atomic<u32> listeners{};
 
+        // Returns the count before. i386 has no XADD, and one CPU that keeps
+        // interrupts masked here.
+        u32 count_listener(bool added)
+        {
+            const u32 step = added ? 1 : ~u32{0};
+            if constexpr (!smp::concurrent_locks && !__STDC_HOSTED__)
+            {
+                const u32 before = listeners.load(std::memory_order_relaxed);
+                listeners.store(before + step, std::memory_order_relaxed);
+                return before;
+            }
+            else
+            {
+                return listeners.fetch_add(step, std::memory_order_acq_rel);
+            }
+        }
+
         struct Image
         {
             RouteDump::Buffer bytes{};
@@ -395,7 +412,7 @@ public:
         open.long_path = nullptr;
         if (open.route.groups)
         {
-            routes.listeners.fetch_sub(1, std::memory_order_release);
+            routes.count_listener(false);
         }
         open.route.clear();
         // Publication overwrites every field before the next lookup.

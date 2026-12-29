@@ -533,14 +533,14 @@ struct RouteNotifications
 
     static void subscription(Monitor& monitor, const net::EthernetInterface& nic, u32 before, u32 after)
     {
-        if (!before && after && !monitor.listeners.fetch_add(1, std::memory_order_acq_rel))
+        if (!before && after && !monitor.count_listener(true))
         {
             monitor.epoch = nic.now();
             sample(monitor.images[monitor.current], nic, monitor.epoch);
         }
         if (before && !after)
         {
-            monitor.listeners.fetch_sub(1, std::memory_order_release);
+            monitor.count_listener(false);
         }
     }
 
